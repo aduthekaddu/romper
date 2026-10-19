@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: ./setup HOST
+
+Run this on your Mac. It installs romper on HOST, an Ubuntu 24.04 x86_64
+machine you can reach over SSH as a user with sudo. Settings come from
+romper.toml in this directory. Start from config/romper.example.toml.
+
+Options:
+  -h, --help  Show this help and exit.
+EOF
+}
+
+case ${1-} in
+  -h | --help)
+    usage
+    ;;
+  "")
+    usage >&2
+    exit 2
+    ;;
+  *)
+    echo "setup: installing on a host is not built yet (docs/plan.md, slice 2)." >&2
+    exit 1
+    ;;
+esac

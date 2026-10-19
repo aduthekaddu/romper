@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+noreply='(@users\.noreply\.github\.com|^noreply@github\.com)$'
+purged_file=scripts/purged-commits.txt
+private=()
+
+note_private() {
+  local label=$1 email
+  shift
+  for email in "$@"; do
+    if [[ ! $email =~ $noreply ]]; then
+      private+=("$label")
+    fi
+  done
+}
+
+git rev-parse --git-dir >/dev/null
+while IFS=$'\t' read -r sha author committer; do
+  note_private "$sha" "$author" "$committer"
+done < <(git log --all --format='%h%x09%ae%x09%ce')
+
+repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
+merged=$(gh api --paginate "repos/$repo/pulls?state=closed&per_page=100" \
+  --jq '.[] | select(.merged_at != null) | .merge_commit_sha')
+while IFS= read -r sha; do
+  [[ -n $sha ]] || continue
+  if [[ -f $purged_file ]] && grep -qxF "$sha" "$purged_file"; then
+    continue
+  fi
+  if ! identity=$(gh api "repos/$repo/commits/$sha" \
+    --jq '[.commit.author.email, .commit.committer.email] | @tsv'); then
+    echo "Could not read merge commit $sha from GitHub. If GitHub Support purged it, add its full SHA to $purged_file." >&2
+    exit 1
+  fi
+  IFS=$'\t' read -r author committer <<<"$identity"
+  note_private "github:${sha:0:7}" "$author" "$committer"
+done <<<"$merged"
+
+if ((${#private[@]})); then
+  echo "These commits carry an email that is not a GitHub noreply address:" >&2
+  printf '%s\n' "${private[@]}" | sort -u >&2
+  exit 1
+fi
+echo "Every commit, local and on GitHub, uses a GitHub noreply address."
