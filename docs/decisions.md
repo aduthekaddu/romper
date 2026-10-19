@@ -1,0 +1,28 @@
+# Decisions for v0.1
+
+Agreed by the owner before any code was written. Each line gives the decision and the reason. [plan.md](plan.md) turns them into slices.
+
+1. **A new project with no inherited code.** An earlier terminal-first gateway proved the features below, but its code grew too large to carry. romper keeps its features and none of its code.
+2. **A desktop workspace with its own login.** It must be useful on its own, and a larger workspace product can consume it later over HTTP and MCP.
+3. **One supported host for v0.1: Ubuntu 24.04 x86_64.** romper runs under a dedicated `romper` user and leaves every other service on the host untouched.
+4. **Personal values stay out of the repository.** The hostname, email and zone live only in a gitignored `romper.toml`. Tracked files use placeholders.
+5. **Cloudflare Access for the browser, Tailscale for machine-to-machine.** The browser login is a one-time email code from Cloudflare Access, so romper has no login code of its own. The computer-use MCP and the fast lane are reachable only over Tailscale, and each MCP client holds its own revocable token.
+6. **Xfce on X11 with a GNOME look, streamed by Selkies over WebSocket.** GNOME itself allows one session per user and needs OpenGL, which means slow software rendering on a host without a GPU. Xfce stays light, works well with Selkies, and can run several displays later.
+7. **Browser first.** Native clients can come after one working version.
+8. **Agents get the whole machine, by opt-in.** `agent_root = true` gives the `romper` user passwordless sudo and polkit approval. It is off by default, because anyone who passes Access, holds an MCP token or controls the `romper` account then has root.
+9. **A pinned app catalog.**
+   - GUI: Chrome, Claude Desktop, ChatGPT/Codex, Cursor and Hermes Desktop.
+   - CLIs: Claude Code, Codex, OpenCode, Grok Build and Hermes.
+   - Each pinned by version and sha256, and updated only on request.
+10. **Computer-use MCP without a shell tool.** Screenshot, click, type, key, scroll and launch an app, with every call logged. SSH already covers the shell.
+11. **A usage ledger, not just quota bars.**
+    - Coverage: cost and tokens by hour, day and month, split by agent, model and machine, for Claude, Codex, OpenCode, Grok, Hermes and Cursor.
+    - A value view sets each plan's price against the API-equivalent cost of what was used.
+    - Numbers romper cannot read show `unknown`.
+12. **Nothing scheduled on the owner's Mac.** Background jobs drain the battery. The Mac syncs its usage only when the owner runs `romper sync`.
+13. **Configurable, encrypted backups.**
+    - restic, with Cloudflare R2 as the default destination.
+    - Hourly by default, keeping 24 hourly, 7 daily, 4 weekly and 6 monthly snapshots.
+    - Restores go to a separate folder, and a monthly check restores a sample.
+14. **Deferred to later versions.** One display per agent and a screen recorder for agent sessions come in v0.2. Filesystem rewind is dropped, because the target host's root filesystem is ext4, not btrfs.
+15. **A bash installer and one Python package.** The bash installer sets up the host. One Python package (`uv`, the MCP SDK) provides the `romper` CLI on both the Mac and the host, plus the web pages and the MCP server. `./setup HOST` runs from the Mac, deploys the package to the host, and is safe to re-run.
