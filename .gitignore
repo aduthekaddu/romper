@@ -1,0 +1,15 @@
+romper.toml
+.env*
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.proof/
+.claude/*
+!.claude/skills/
+.codex/
+.grok/
+.gemini/
+.playwright-mcp/
+.DS_Store
