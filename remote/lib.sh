@@ -111,12 +111,10 @@ forget() {
 
 table_exists() { nft list table inet romper >/dev/null 2>&1; }
 
-# ours_unit NAME succeeds when the unit file is romper's: recorded, or left by
-# an interrupted setup and byte-identical to the unit romper ships.
-ours_unit() {
-  local file=$UNIT_DIR/$1 shipped=${ROMPER_REMOTE:-/nonexistent}/units/$1
-  owned "$file" || { [[ -f $file && -f $shipped ]] && cmp -s "$file" "$shipped"; }
-}
+# ours_unit NAME succeeds when romper recorded creating the unit file. Matching
+# content proves nothing; a unit left by an interrupted setup stops the next
+# run, which names it, until the owner removes it.
+ours_unit() { owned "$UNIT_DIR/$1"; }
 
 # foreign_unit NAME succeeds unless systemd answers that no unit of that name
 # exists, or loads it from romper's own file. A question systemd does not

@@ -235,7 +235,7 @@ def test_a_loaded_unit_at_romper_s_path_without_a_record_is_foreign(tmp_path):
     assert "unit romper-stream.service" in result.stderr
 
 
-def test_a_unit_identical_to_romper_s_own_is_romper_s(tmp_path):
+def test_a_unit_identical_to_romper_s_own_is_still_not_romper_s(tmp_path):
     shipped = tmp_path / "remote" / "units"
     shipped.mkdir(parents=True)
     (shipped / "romper-stream.service").write_text("[Unit]\nDescription=romper\n")
@@ -243,7 +243,6 @@ def test_a_unit_identical_to_romper_s_own_is_romper_s(tmp_path):
     (tmp_path / "units" / "romper-stream.service").write_text(
         "[Unit]\nDescription=romper\n"
     )
-    script = 'ROMPER_REMOTE="$T/remote"; preflight && echo ours'
-    assert run(tmp_path, script).stdout.strip() == "ours"
-    (tmp_path / "units" / "romper-stream.service").write_text("[Unit]\nchanged\n")
-    assert run(tmp_path, script).returncode == 1
+    result = run(tmp_path, 'ROMPER_REMOTE="$T/remote"; preflight')
+    assert result.returncode == 1
+    assert "unit romper-stream.service" in result.stderr

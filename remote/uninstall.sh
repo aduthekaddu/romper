@@ -11,7 +11,6 @@ cloudflare=0
 [[ ${2-} == --cloudflare ]] && cloudflare=1
 # shellcheck source=remote/lib.sh
 source "$stage/remote/lib.sh"
-ROMPER_REMOTE=$stage/remote
 [[ $EUID -eq 0 ]] || die 'uninstall.sh must run as root.'
 lock_host
 
