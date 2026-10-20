@@ -98,17 +98,18 @@ def run_long(host: Host, command: str, seconds: int) -> str:
     return result.stdout
 
 
-# The session's display and bus, for commands run as romper over SSH.
-SESSION = (
-    "env $(tr '\\0' '\\n' </proc/$(pgrep -u romper -x xfce4-session)/environ"
-    " | grep -E '^(DISPLAY|XAUTHORITY|DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR)=')"
-)
-
-
-async def chrome_sandbox_page(page, host: Host, out: Path, results: dict) -> None:
-    """Open chrome://sandbox in the running Chrome and screenshot it."""
-    command = f"{SESSION} setsid -f google-chrome-stable --new-window chrome://sandbox"
-    host.as_romper(f"sh -c {shlex.quote(command + ' >/dev/null 2>&1')}")
+async def chrome_sandbox_page(
+    page, host: Host, out: Path, results: dict, chrome: str
+) -> None:
+    """Open chrome://sandbox in the Chrome window just launched and
+    screenshot it. Chrome does not open chrome:// pages handed to it on its
+    command line, so this types the address into the window."""
+    keys = (
+        f"xdotool windowactivate --sync {chrome} key --clearmodifiers ctrl+l "
+        "type --delay 30 chrome://sandbox"
+    )
+    host.as_romper(f"{X_ENV} {keys}")
+    host.as_romper(f"{X_ENV} xdotool key --clearmodifiers Return")
     window: list[str] = []
     for _ in range(30):
         window = host.as_romper(
@@ -202,7 +203,7 @@ async def main(args) -> int:
                     app["xdotool_search_name"] = read_back(host, recipe, window)
                     await screenshot_window(page, host, window, out / f"{app_id}.png")
                     if app_id == "chrome":
-                        await chrome_sandbox_page(page, host, out, results)
+                        await chrome_sandbox_page(page, host, out, results, window)
                     if recipe.gui:
                         binary = next(r for r in rows if r["id"] == app_id)["binary"]
                         app["sandbox"] = sandbox_report(host, binary)
