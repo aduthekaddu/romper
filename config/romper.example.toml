@@ -1,0 +1,23 @@
+# romper settings. Copy this file to romper.toml in the repository root, which
+# git ignores, and replace each example value with your own.
+
+[access]
+# Public address that Cloudflare Tunnel serves the desktop on.
+hostname = "romper.example.com"
+# Cloudflare zone that holds the hostname.
+zone = "example.com"
+# The one email address that Cloudflare Access sends sign-in codes to.
+email = "you@example.com"
+
+[desktop]
+# true gives the romper user passwordless sudo and polkit approval. Anyone who
+# passes Access, holds an MCP token or controls the romper account then has
+# root on the host.
+agent_root = false
+# Largest screen size the desktop grows to when a browser window resizes it.
+max_width = 3840
+max_height = 2160
+
+[ports]
+# Loopback port for the Selkies stream.
+stream = 8780
