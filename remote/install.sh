@@ -18,6 +18,7 @@ source "$ROMPER_REMOTE/versions.env"
 source /etc/os-release
 [[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]] ||
   die "romper supports Ubuntu 24.04 on x86_64, not $PRETTY_NAME on $(uname -m)."
+preflight
 
 ROMPER_RUN=$(mktemp -d)
 export ROMPER_RUN

@@ -18,7 +18,7 @@ unit-running ssh.service
 
 
 def compare(
-    tmp_path, after: str, packages: str = "xvfb\n"
+    tmp_path, after: str, packages: str = "xvfb\nlibxfoo\n"
 ) -> subprocess.CompletedProcess:
     (tmp_path / "before").write_text(BEFORE)
     (tmp_path / "after").write_text(after)
@@ -72,3 +72,9 @@ def test_compare_flags_a_manual_package_romper_did_not_ask_for(tmp_path):
     result = compare(tmp_path, BEFORE + "package cups 2.4 manual\n")
     assert result.returncode == 1
     assert "UNEXPECTED  + package cups" in result.stdout
+
+
+def test_compare_flags_a_dependency_romper_did_not_pull_in(tmp_path):
+    result = compare(tmp_path, BEFORE + "package libunrelated 1.0 auto\n")
+    assert result.returncode == 1
+    assert "UNEXPECTED  + package libunrelated" in result.stdout

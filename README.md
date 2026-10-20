@@ -56,8 +56,8 @@ romper leaves every other service, port, firewall rule and Tailscale setting alo
 ssh ubuntu@HOST sudo bash -s < remote/host-diff.sh > before.txt
 ./setup ubuntu@HOST
 ssh ubuntu@HOST sudo bash -s < remote/host-diff.sh > after.txt
-ssh ubuntu@HOST cat /var/lib/romper/packages > packages.txt
-bash remote/host-diff.sh compare before.txt after.txt packages.txt
+ssh ubuntu@HOST bash -s deps /var/lib/romper/packages < remote/host-diff.sh > deps.txt
+bash remote/host-diff.sh compare before.txt after.txt deps.txt
 ```
 
 ## Develop

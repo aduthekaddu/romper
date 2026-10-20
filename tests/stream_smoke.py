@@ -249,7 +249,8 @@ async def main(args) -> int:
                 await page.screenshot(path=out / "terminal-typed.png")
                 await browser.close()
             server.close()
-            proof = host.run("stat -c '%U %a %n' /home/romper/proof-sudo || true")
+            # As romper: other accounts cannot look inside its home folder.
+            proof = host.as_romper("stat -c '%U %a %n' /home/romper/proof-sudo || true")
             results["proof_sudo"] = proof.strip() or "missing"
         finally:
             host.close()

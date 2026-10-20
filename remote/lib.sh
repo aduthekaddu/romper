@@ -92,29 +92,73 @@ unit() {
   fi
 }
 
-# account NAME USERADD_ARGUMENT... creates the account and records its name
-# and uid in $ACCOUNTS. An account of that name that romper did not create
-# stops setup, so romper never grants anything to someone else's account.
-account() {
+# owned_account NAME succeeds when NAME is an account romper created and fails
+# when there is no such account. An account of that name that romper did not
+# create stops setup, so romper never grants anything to someone else.
+owned_account() {
   local name=$1
-  shift
-  if id "$name" >/dev/null 2>&1; then
-    grep -qxF "$name $(id -u "$name")" "$ACCOUNTS" 2>/dev/null ||
-      die "an account named $name already exists and romper did not create it. Rename or remove it, then run setup again."
-    return 0
-  fi
+  id "$name" >/dev/null 2>&1 || return 1
+  grep -qxF "$name $(id -u "$name")" "$ACCOUNTS" 2>/dev/null ||
+    die "an account named $name already exists and romper did not create it. Rename or remove it, then run setup again."
+}
+
+# account NAME HOME USERADD_ARGUMENT... creates the account with HOME as its
+# home folder and records its name and uid in $ACCOUNTS. It never adopts a
+# home folder that already exists.
+account() {
+  local name=$1 home=$2
+  shift 2
+  owned_account "$name" && return 0
+  [[ $home == /nonexistent || ! -e $home ]] ||
+    die "$home already exists, but the $name account does not. romper will not reuse a home folder it did not create."
   log "Creating the $name account"
-  useradd "$@" "$name"
+  useradd --home-dir "$home" "$@" "$name"
   install -d -m 0755 "${ACCOUNTS%/*}"
   printf '%s %s\n' "$name" "$(id -u "$name")" >>"$ACCOUNTS"
 }
 
-# port_free PORT stops setup when a process outside romper's units listens
-# on PORT on any address.
+# private_home NAME HOME stops setup unless HOME belongs to NAME and no other
+# account can write to it.
+private_home() {
+  local name=$1 home=$2 owner mode
+  read -r owner mode < <(stat -c '%U %a' "$home")
+  if [[ $owner != "$name" ]] || ((8#$mode & 8#022)); then
+    die "$home must belong to $name, and only $name may write to it."
+  fi
+}
+
+# preflight stops setup before it changes anything when the host already has
+# an account, home folder or command with romper's names that romper did not
+# create.
+preflight() {
+  local name
+  for name in romper romper-tunnel; do
+    owned_account "$name" || true
+  done
+  if ! id romper >/dev/null 2>&1 && [[ -e /home/romper ]]; then
+    die '/home/romper already exists, but the romper account does not. romper will not reuse it.'
+  fi
+  if [[ -e /usr/local/bin/romper || -L /usr/local/bin/romper ]] &&
+    [[ $(readlink /usr/local/bin/romper) != /opt/romper/bin/romper ]]; then
+    die '/usr/local/bin/romper exists and is not romper'"'"'s link. romper will not replace it.'
+  fi
+  if [[ -e /opt/romper && ! -d ${ACCOUNTS%/*} ]]; then
+    die '/opt/romper exists, but romper has no record of installing it. romper will not replace it.'
+  fi
+}
+
+# port_free PORT stops setup when a program outside romper's units listens on
+# PORT on an address that loopback clients reach (127.0.0.0/8, ::1 or a
+# wildcard). Romper's services and firewall use only those addresses, so a
+# program on the same port of another address does not conflict.
 port_free() {
-  local port=$1 pid unit
-  while read -r pid; do
-    unit=$(grep -o 'romper-[a-z]*\.service' "/proc/$pid/cgroup" 2>/dev/null || true)
-    [[ -n $unit ]] || die "port $port is already in use by another program (pid $pid). Pick another port in romper.toml."
-  done < <(ss -Hltnp "sport = :$port" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
+  local port=$1 addr process pid
+  local loopback='^(127\.[0-9.]+|0\.0\.0\.0|\*|\[::\]|\[::1\]|\[::ffff:127\.[0-9.]+\])(%.*)?$'
+  while read -r _ _ _ addr _ process; do
+    [[ ${addr%:*} =~ $loopback ]] || continue
+    while read -r pid; do
+      grep -q 'romper-[a-z]*\.service' "/proc/$pid/cgroup" 2>/dev/null ||
+        die "port $port is already in use on $addr by another program (pid $pid). Pick another port in romper.toml."
+    done < <(grep -o 'pid=[0-9]*' <<<"$process" | cut -d= -f2)
+  done < <(ss -Hltnp "sport = :$port")
 }

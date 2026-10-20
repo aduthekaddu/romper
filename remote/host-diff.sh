@@ -5,7 +5,8 @@ export LC_ALL=C
 usage() {
   cat <<'EOF'
 Usage: host-diff.sh [snapshot]
-       host-diff.sh compare BEFORE AFTER [PACKAGES]
+       host-diff.sh deps PACKAGES
+       host-diff.sh compare BEFORE AFTER [DEPS]
 
 snapshot (run as root on the host) prints one line per listening socket,
 unit file, running service, installed package, account, nftables table and
@@ -13,11 +14,14 @@ the Tailscale serve config. It folds UDP sockets on ephemeral ports into one
 line and leaves out transient units such as login sessions, because both
 change on their own. Pipe it to a file before and after setup.
 
+deps (run on the host) prints the packages in PACKAGES, the list romper
+installed by name (/var/lib/romper/packages), and every installed package
+they depend on.
+
 compare (runs anywhere) prints each line that changed between two snapshots,
 marked "ok" when romper owns it and "UNEXPECTED" otherwise, and exits 1 if
-any line is unexpected. PACKAGES is the list of packages romper installed by
-name (/var/lib/romper/packages on the host); a new package passes when it is
-on that list or was installed as a dependency.
+any line is unexpected. A new package passes only when it is in DEPS, the
+output of deps.
 EOF
 }
 
@@ -83,6 +87,16 @@ nft_tables() {
   done < <(nft list tables)
 }
 
+deps() {
+  local arch names=()
+  arch=$(dpkg --print-architecture)
+  mapfile -t names <"$1"
+  ((${#names[@]})) || return 0
+  apt-cache depends --recurse --installed --no-recommends --no-suggests \
+    --no-conflicts --no-breaks --no-replaces --no-enhances "${names[@]}" |
+    grep -v '^[[:space:]<]' | sed "s/:$arch\$//" | sort -u
+}
+
 tailscale_serve() {
   if command -v tailscale >/dev/null; then
     echo "tailscale-serve $(tailscale serve status --json | jq -cS .)"
@@ -116,7 +130,6 @@ allowed() {
     package)
       [[ $sign == + ]] || return 1
       grep -q "^package $name " "$before" && return 1
-      [[ $rest == *' auto' ]] && return 0
       [[ -n $packages ]] && grep -qxF "$name" "$packages"
       ;;
     *) return 1 ;;
@@ -144,6 +157,13 @@ compare() {
 
 case ${1-snapshot} in
   snapshot) snapshot ;;
+  deps)
+    (($# == 2)) || {
+      usage >&2
+      exit 2
+    }
+    deps "$2"
+    ;;
   compare)
     (($# == 3 || $# == 4)) || {
       usage >&2
