@@ -25,14 +25,30 @@ Xvfb "$DISPLAY" -screen 0 "${ROMPER_MAX_WIDTH}x${ROMPER_MAX_HEIGHT}x24" \
   +extension RANDR +extension RENDER +extension COMPOSITE +extension XFIXES &
 xvfb=$!
 
+# ours_only PID succeeds when the display has listening sockets and every one
+# of them belongs to PID. ss shows process details only for this account's
+# own sockets, so a socket another account holds fails the check.
+ours_only() {
+  local sockets
+  sockets=$(ss -Hxlp | awk -v path="/tmp/.X11-unix/X${DISPLAY#:}" \
+    '$5 == path || $5 == "@" path')
+  [[ -n $sockets ]] && ! grep -v "pid=$1," <<<"$sockets" | grep -q .
+}
+
+# Another X server on this display, run by any account, would see and drive
+# the whole session. Start only on a display that this Xvfb alone serves.
 for ((attempt = 0; attempt < 50; attempt++)); do
-  xdpyinfo >/dev/null 2>&1 && break
-  kill -0 "$xvfb" 2>/dev/null || {
-    echo 'Xvfb exited before the display was ready.' >&2
+  if ! kill -0 "$xvfb" 2>/dev/null; then
+    echo "Xvfb exited before $DISPLAY was ready. Is another X server using it?" >&2
     exit 1
-  }
+  fi
+  ours_only "$xvfb" && xdpyinfo >/dev/null 2>&1 && break
   sleep 0.2
 done
+if ! ours_only "$xvfb"; then
+  echo "Another process also listens on $DISPLAY; refusing to start the desktop on it." >&2
+  exit 1
+fi
 xdpyinfo >/dev/null
 xset s off s noblank -dpms
 
