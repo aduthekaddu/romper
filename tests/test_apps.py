@@ -737,3 +737,14 @@ def test_an_unreadable_apparmor_inventory_stops_the_install(host, monkeypatch):
     with pytest.raises(apps.AppError, match="cannot read the loaded AppArmor"):
         installer.install(["chatgpt"])
     assert system.commands == []
+
+
+def test_profiles_matter_only_to_apps_that_add_them(host, monkeypatch):
+    recipes = catalog.load(ROOT / "catalog")
+    monkeypatch.setattr(apps, "loaded_profiles", lambda: None)
+    installer, _ = make_installer(host, {"codex": recipes["codex"]}, {})
+    installer.preflight([recipes["codex"]])
+    system = apps.System()
+    assert apps.sandbox_state(recipes["chrome"], system) == (
+        "apparmor chrome: unknown (run as root)"
+    )

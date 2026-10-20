@@ -510,16 +510,17 @@ class Installer:
                 problems.append(str(expand(source.checkout)))
             # What the vendor package will add must not be there already, or
             # its removal would take something romper did not bring.
-            loaded = loaded_profiles()
-            if loaded is None:
-                raise AppError(
-                    "cannot read the loaded AppArmor profiles; nothing was changed"
-                )
-            problems += [
-                f"AppArmor profile {name}"
-                for name in recipe.adds_apparmor
-                if name in loaded
-            ]
+            if recipe.adds_apparmor:
+                loaded = loaded_profiles()
+                if loaded is None:
+                    raise AppError(
+                        "cannot read the loaded AppArmor profiles; nothing was changed"
+                    )
+                problems += [
+                    f"AppArmor profile {name}"
+                    for name in recipe.adds_apparmor
+                    if name in loaded
+                ]
             problems += [
                 path
                 for path in (*recipe.adds_keyrings, *recipe.adds_apparmor_files)
@@ -915,10 +916,13 @@ def sandbox_state(recipe: Recipe, system: System) -> str:
     """What keeps the app's Chromium sandbox on, if it has one."""
     parts = []
     if recipe.apparmor:
-        names = loaded_profiles() or set()
-        parts.append(
-            f"apparmor {recipe.apparmor}: {'loaded' if recipe.apparmor in names else 'missing'}"
-        )
+        names = loaded_profiles()
+        if names is None:
+            # Only root can read the list; romper apps list as romper says so.
+            state = "unknown (run as root)"
+        else:
+            state = "loaded" if recipe.apparmor in names else "missing"
+        parts.append(f"apparmor {recipe.apparmor}: {state}")
     if recipe.setuid_helper:
         try:
             info = os.lstat(recipe.setuid_helper)
