@@ -111,17 +111,50 @@ forget() {
 
 table_exists() { nft list table inet romper >/dev/null 2>&1; }
 
+# foreign_unit NAME succeeds when systemd would load a unit of that name from
+# anything other than romper's own recorded file in $UNIT_DIR: a file someone
+# else put there, a runtime or packaged unit, or a mask.
+foreign_unit() {
+  local name=$1 load fragment
+  if [[ -e $UNIT_DIR/$name ]] && ! owned "$UNIT_DIR/$name"; then
+    return 0
+  fi
+  load=$(systemctl show -P LoadState "$name" 2>/dev/null || true)
+  fragment=$(systemctl show -P FragmentPath "$name" 2>/dev/null || true)
+  [[ -n $load && $load != not-found && $fragment != "$UNIT_DIR/$name" ]]
+}
+
+# unowned prints every romper-named unit, root-access file or table that
+# exists without romper's record of creating it.
+unowned() {
+  local name path
+  for name in "${UNITS[@]}"; do
+    if foreign_unit "$name"; then printf '%s\n' "unit $name"; fi
+  done
+  for path in "$SUDOERS" "$POLKIT"; do
+    if [[ -e $path ]] && ! owned "$path"; then printf '%s\n' "$path"; fi
+  done
+  if table_exists && ! owned "$TABLE"; then printf '%s\n' "nftables table inet romper"; fi
+}
+
+# lock_host stops setup or uninstall when another one is already running.
+lock_host() {
+  exec 9>"${LOCK:-/run/romper.lock}"
+  flock -n 9 || die 'another romper setup or uninstall is running on this host.'
+}
+
 # unit NAME... installs units from remote/units, records them as romper's,
 # and reloads systemd when one changed. It prints the names that changed.
 unit() {
   local name updated=()
   for name; do
-    [[ ! -e $UNIT_DIR/$name ]] || owned "$UNIT_DIR/$name" ||
-      die "$UNIT_DIR/$name exists, but romper did not create it."
+    if foreign_unit "$name"; then
+      die "a unit named $name exists, but romper did not create it."
+    fi
+    own "$UNIT_DIR/$name"
     if put "$ROMPER_REMOTE/units/$name" "$UNIT_DIR/$name" 0644; then
       updated+=("$name")
     fi
-    own "$UNIT_DIR/$name"
   done
   if ((${#updated[@]})); then
     systemctl daemon-reload
@@ -190,14 +223,10 @@ preflight() {
   if [[ -e $OPT ]] && ! owned_marker; then
     die "$OPT exists, but romper did not install it. romper will not replace it."
   fi
-  local path
-  for path in "${UNITS[@]/#/$UNIT_DIR/}" "$SUDOERS" "$POLKIT"; do
-    if [[ -e $path ]] && ! owned "$path"; then
-      die "$path exists, but romper did not create it. romper will not replace it."
-    fi
-  done
-  if table_exists && ! owned "$TABLE"; then
-    die 'an nftables table inet romper exists, but romper did not create it. romper will not replace it.'
+  local found
+  found=$(unowned)
+  if [[ -n $found ]]; then
+    die "these exist, but romper did not create them, so setup will not replace them: ${found//$'\n'/, }"
   fi
 }
 

@@ -1,5 +1,8 @@
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 LIB = Path(__file__).resolve().parent.parent / "remote" / "lib.sh"
 
@@ -10,6 +13,13 @@ id() {
 }
 useradd() { touch "$T/exists-${*: -1}"; mkdir -p "$T/home"; }
 table_exists() { [[ -e $T/table ]]; }
+# systemctl show -P LoadState|FragmentPath NAME, from files $T/load-NAME and
+# $T/fragment-NAME; a unit with no load file is not found.
+systemctl() {
+  local key=$3 name=$4
+  if [[ $key == LoadState ]]; then cat "$T/load-$name" 2>/dev/null || echo not-found
+  else cat "$T/fragment-$name" 2>/dev/null || true; fi
+}
 # GNU stat -c '%U %a' and -c '%u' on any system, macOS included.
 stat() {
   python3 -c 'import os, pwd, sys
@@ -28,7 +38,8 @@ def run(tmp_path: Path, script: str) -> subprocess.CompletedProcess:
         f"ACCOUNTS={tmp_path}/accounts\nOPT={tmp_path}/opt\nLINK={tmp_path}/link\n"
         f"HOMES={tmp_path}/homes\nOPT_MARKER={tmp_path}/opt/marker\n"
         f"UNIT_DIR={tmp_path}/units\nSUDOERS={tmp_path}/sudoers\n"
-        f"POLKIT={tmp_path}/polkit\nOWNED={tmp_path}/owned\n{STUBS}\n{script}"
+        f"POLKIT={tmp_path}/polkit\nOWNED={tmp_path}/owned\nLOCK={tmp_path}/lock\n"
+        f"{STUBS}\n{script}"
     )
     return subprocess.run(
         ["bash", "-c", program], capture_output=True, text=True, check=False
@@ -133,7 +144,8 @@ def test_preflight_refuses_a_unit_romper_did_not_create(tmp_path):
     (tmp_path / "units" / "romper-stream.service").write_text("[Unit]\n")
     result = run(tmp_path, "preflight")
     assert result.returncode == 1
-    assert "romper-stream.service exists, but romper did not create it" in result.stderr
+    assert "did not create them" in result.stderr
+    assert "unit romper-stream.service" in result.stderr
     result = run(tmp_path, 'own "$UNIT_DIR/romper-stream.service" && preflight')
     assert result.returncode == 0, result.stderr
 
@@ -142,7 +154,7 @@ def test_preflight_refuses_a_firewall_table_romper_did_not_create(tmp_path):
     (tmp_path / "table").touch()
     result = run(tmp_path, "preflight")
     assert result.returncode == 1
-    assert "inet romper exists, but romper did not create it" in result.stderr
+    assert "nftables table inet romper" in result.stderr
     assert run(tmp_path, 'own "$TABLE" && preflight').returncode == 0
 
 
@@ -158,3 +170,48 @@ def test_own_and_forget_keep_one_line_per_thing(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == "b\n"
+
+
+def test_preflight_refuses_a_unit_of_romper_s_name_loaded_from_elsewhere(tmp_path):
+    (tmp_path / "load-romper-desktop.service").write_text("loaded\n")
+    (tmp_path / "fragment-romper-desktop.service").write_text(
+        "/run/systemd/system/romper-desktop.service\n"
+    )
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "unit romper-desktop.service" in result.stderr
+
+
+def test_romper_s_own_recorded_unit_is_not_foreign(tmp_path):
+    units = tmp_path / "units"
+    units.mkdir()
+    (units / "romper-desktop.service").write_text("[Unit]\n")
+    (tmp_path / "load-romper-desktop.service").write_text("loaded\n")
+    (tmp_path / "fragment-romper-desktop.service").write_text(
+        f"{units}/romper-desktop.service\n"
+    )
+    result = run(tmp_path, 'own "$UNIT_DIR/romper-desktop.service" && preflight')
+    assert result.returncode == 0, result.stderr
+
+
+def test_unowned_lists_everything_romper_did_not_record(tmp_path):
+    (tmp_path / "sudoers").write_text("romper ALL=(ALL) NOPASSWD: ALL\n")
+    (tmp_path / "table").touch()
+    (tmp_path / "load-romper-tunnel.service").write_text("masked\n")
+    result = run(tmp_path, "unowned")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "unit romper-tunnel.service",
+        f"{tmp_path}/sudoers",
+        "nftables table inet romper",
+    ]
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="flock is part of Linux")
+def test_a_second_setup_or_uninstall_waits_for_none(tmp_path):
+    script = (
+        'lock_host && ( LOCK="$LOCK"; lock_host ) 2>&1; echo "first still holds it"'
+    )
+    result = run(tmp_path, script)
+    assert "another romper setup or uninstall is running" in result.stdout
+    assert "first still holds it" in result.stdout

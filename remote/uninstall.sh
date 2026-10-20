@@ -12,10 +12,21 @@ cloudflare=0
 # shellcheck source=remote/lib.sh
 source "$stage/remote/lib.sh"
 [[ $EUID -eq 0 ]] || die 'uninstall.sh must run as root.'
+lock_host
+
+# Remove nothing unless romper recorded creating every romper-named unit,
+# root-access file and table here; a partial uninstall could leave
+# passwordless root behind while looking complete.
+found=$(unowned)
+if [[ -n $found ]]; then
+  die "romper did not record creating these, so uninstall changed nothing. Check and remove them by hand: ${found//$'\n'/, }"
+fi
 
 
 if ((cloudflare)); then
-  systemctl stop romper-tunnel.service 2>/dev/null || true
+  if owned "$UNIT_DIR/romper-tunnel.service"; then
+    systemctl stop romper-tunnel.service 2>/dev/null || true
+  fi
   if [[ -x /opt/romper/bin/romper ]]; then
     /opt/romper/bin/romper node cloudflare --delete
   else
