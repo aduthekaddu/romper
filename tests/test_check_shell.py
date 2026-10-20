@@ -22,20 +22,26 @@ def run_check_shell(root: Path, files: dict[str, str]):
 
 
 def test_shell_files_with_another_shebang_are_rejected(tmp_path):
-    result = run_check_shell(
-        tmp_path,
-        {
-            "ok.sh": GOOD,
-            "lib.sh": "#!/bin/sh\necho lib\n",
-            "tool": "#!/usr/bin/env -S bash -e\necho tool\n",
-            "dash-tool": "#!/bin/dash\necho dash\n",
-            "zsh-tool": "#!/usr/bin/env zsh\necho zsh\n",
-            "script.py": "#!/usr/bin/env python3\nprint('ok')\n",
-        },
-    )
+    other_shells = {
+        "lib.sh": "#!/bin/sh\n",
+        "env-flags": "#!/usr/bin/env -S bash -e\n",
+        "env-path": "#!/usr/bin/env -S /bin/zsh\n",
+        "env-assignment": "#!/usr/bin/env PATH=/bin bash\n",
+        "spaced": "#! /bin/sh\n",
+        "dash-tool": "#!/bin/dash\n",
+        "ash-tool": "#!/bin/ash\n",
+        "yash-tool": "#!/usr/bin/env yash\n",
+        "zsh-tool": "#!/usr/bin/env zsh\n",
+        "fish-tool": "#!/usr/bin/env fish\n",
+    }
+    not_shell = {
+        "script.py": "#!/usr/bin/env python3\n",
+        "unbuffered": "#!/usr/bin/env -S python3 -u\n",
+        "notes.txt": "plain text\n",
+    }
+    result = run_check_shell(tmp_path, {"ok.sh": GOOD, **other_shells, **not_shell})
     assert result.returncode == 1
-    named = set(result.stderr.splitlines()[1:])
-    assert named == {"lib.sh", "tool", "dash-tool", "zsh-tool"}
+    assert set(result.stderr.splitlines()[1:]) == set(other_shells)
 
 
 @pytest.mark.skipif(shutil.which("shellcheck") is None, reason="needs ShellCheck")
