@@ -105,6 +105,14 @@ def test_history_scan_finds_a_value_that_was_later_removed(scratch_repo):
     assert found_values(scan_history(root)) == [PUBLIC_V4]
 
 
+def test_text_files_with_invalid_utf8_are_still_scanned(scratch_repo):
+    root, _ = scratch_repo
+    (root / "latin1.txt").write_bytes(b"caf\xe9 server " + PUBLIC_V4.encode() + b"\n")
+    (root / "image.bin").write_bytes(b"\x89PNG\0\0 " + PUBLIC_V4.encode())
+
+    assert found_values(scan_files(root)) == [PUBLIC_V4]
+
+
 def test_history_scan_reads_added_lines_that_start_with_plus(scratch_repo):
     root, git = scratch_repo
     (root / "notes.txt").write_text(f"++{PERSONAL_EMAIL}\n")

@@ -15,10 +15,11 @@ note_private() {
   done
 }
 
-git rev-parse --git-dir >/dev/null
+identities=$(git log --all --format='%h%x09%ae%x09%ce')
 while IFS=$'\t' read -r sha author committer; do
+  [[ -n $sha ]] || continue
   note_private "$sha" "$author" "$committer"
-done < <(git log --all --format='%h%x09%ae%x09%ce')
+done <<<"$identities"
 
 repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
 merged=$(gh api --paginate "repos/$repo/pulls?state=closed&per_page=100" \

@@ -66,20 +66,15 @@ def repo_files(root: Path) -> list[Path]:
     files = []
     for name in listing.split("\0"):
         path = root / name
-        if not name or not path.is_file():
-            continue
-        try:
-            path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
-        files.append(path)
+        if name and path.is_file() and b"\0" not in path.read_bytes():
+            files.append(path)
     return files
 
 
 def scan_files(root: Path) -> list[str]:
     findings = []
     for path in repo_files(root):
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_bytes().decode("utf-8", errors="replace").splitlines()
         for number, line in enumerate(lines, start=1):
             where = f"{path.relative_to(root)}:{number}"
             findings += [f"{where}: {value}" for value in personal_values(line)]

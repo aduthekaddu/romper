@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-shell_shebang='^#![[:space:]]*/[^[:space:]]*/(env([[:space:]]+-[^[:space:]]+)*[[:space:]]+)?(ba|da|k)?sh([[:space:]]|$)'
+shell_shebang='^#![[:space:]]*/[^[:space:]]*/(env([[:space:]]+-[^[:space:]]+)*[[:space:]]+)?((ba|da|k|mk|z|c|tc)?sh|fish)([[:space:]]|$)'
 files=()
 wrong_shebang=()
 while IFS= read -r -d '' file; do

@@ -29,12 +29,13 @@ def test_shell_files_with_another_shebang_are_rejected(tmp_path):
             "lib.sh": "#!/bin/sh\necho lib\n",
             "tool": "#!/usr/bin/env -S bash -e\necho tool\n",
             "dash-tool": "#!/bin/dash\necho dash\n",
+            "zsh-tool": "#!/usr/bin/env zsh\necho zsh\n",
             "script.py": "#!/usr/bin/env python3\nprint('ok')\n",
         },
     )
     assert result.returncode == 1
     named = set(result.stderr.splitlines()[1:])
-    assert named == {"lib.sh", "tool", "dash-tool"}
+    assert named == {"lib.sh", "tool", "dash-tool", "zsh-tool"}
 
 
 @pytest.mark.skipif(shutil.which("shellcheck") is None, reason="needs ShellCheck")
