@@ -12,6 +12,10 @@ HOMES=/home
 UNIT_DIR=/etc/systemd/system
 SUDOERS=/etc/sudoers.d/romper
 POLKIT=/etc/polkit-1/rules.d/49-romper.rules
+# Puts the app catalog's wrappers on the romper account's PATH.
+PROFILE_D=/etc/profile.d/romper-apps.sh
+# romper's own AppArmor profiles are named romper-*.
+APPARMOR_DIR=/etc/apparmor.d
 UNITS=(romper-firewall.service romper-desktop.service romper-stream.service romper-tunnel.service)
 TABLE='nft inet romper'
 # One line per path or nftables table romper created.
@@ -150,14 +154,15 @@ foreign_unit() {
   ! { [[ $fragment == "$UNIT_DIR/$name" ]] && ours_unit "$name"; }
 }
 
-# unowned prints every romper-named unit, root-access file, config folder or table that
-# exists without romper's record of creating it.
+# unowned prints every romper-named unit, root-access file, config folder,
+# shell profile, AppArmor profile or table that exists without romper's record
+# of creating it.
 unowned() {
   local name path
   for name in "${UNITS[@]}"; do
     if foreign_unit "$name"; then printf '%s\n' "unit $name"; fi
   done
-  for path in "$SUDOERS" "$POLKIT" "$ETC"; do
+  for path in "$SUDOERS" "$POLKIT" "$ETC" "$PROFILE_D" "$APPARMOR_DIR"/romper-*; do
     if [[ -e $path || -L $path ]] && ! owned "$path"; then printf '%s\n' "$path"; fi
   done
   if table_exists && ! owned "$TABLE"; then printf '%s\n' "nftables table inet romper"; fi

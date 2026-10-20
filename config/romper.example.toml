@@ -25,3 +25,9 @@ max_height = 2160
 stream = 8780
 # Loopback port for cloudflared's metrics and readiness check.
 tunnel_metrics = 8781
+
+[apps]
+# The apps setup installs from the catalog in catalog/: "all", or a list of
+# ids such as ["chrome", "claude-code"]. Setup installs the ones that are
+# missing and never removes one; on the host, romper apps remove ID does.
+install = "all"

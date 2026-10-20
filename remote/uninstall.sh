@@ -60,8 +60,16 @@ if owned "$TABLE"; then
   if table_exists; then nft delete table inet romper; fi
   forget "$TABLE"
 fi
-for path in "$SUDOERS" "$POLKIT"; do
+for path in "$SUDOERS" "$POLKIT" "$PROFILE_D"; do
   if owned "$path"; then
+    rm -f "$path"
+    forget "$path"
+  fi
+done
+for path in "$APPARMOR_DIR"/romper-*; do
+  if [[ -e $path ]] && owned "$path"; then
+    log "Removing the AppArmor profile ${path##*/}"
+    apparmor_parser -R "$path" 2>/dev/null || true
     rm -f "$path"
     forget "$path"
   fi
@@ -76,3 +84,4 @@ else
   log "Kept $ETC: settings, secrets and the Cloudflare record, for a later setup or uninstall --cloudflare."
 fi
 log 'Kept the romper account and its home, the packages romper installed, and Tailscale.'
+log 'Kept the apps installed as packages and their /etc/default files, which keep their vendors from adding apt sources. Remove an app first with romper apps remove ID on the host.'

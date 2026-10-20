@@ -109,7 +109,11 @@ def install(remote: Remote, repo: Path, settings: Path, *, tty: bool) -> int:
     remote.output(["true"])
     with tempfile.TemporaryDirectory(prefix="romper-wheel-") as out:
         wheel = build_wheel(repo, Path(out))
-        files = {wheel.name: wheel, "romper.toml": settings}
+        files = {
+            wheel.name: wheel,
+            "romper.toml": settings,
+            "catalog": repo / "catalog",
+        }
         data = bundle(repo / "remote", files)
     return run_staged(remote, data, "setup", "install.sh", tty=tty)
 

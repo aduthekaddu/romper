@@ -41,6 +41,7 @@ def run(tmp_path: Path, script: str) -> subprocess.CompletedProcess:
         f"ETC={tmp_path}/etc\n"
         f"UNIT_DIR={tmp_path}/units\nSUDOERS={tmp_path}/sudoers\n"
         f"POLKIT={tmp_path}/polkit\nOWNED={tmp_path}/owned\nLOCK={tmp_path}/lock\n"
+        f"PROFILE_D={tmp_path}/profile.d/romper-apps.sh\nAPPARMOR_DIR={tmp_path}/apparmor.d\n"
         f"{STUBS}\n{script}"
     )
     return subprocess.run(
@@ -163,6 +164,26 @@ def test_preflight_refuses_a_firewall_table_romper_did_not_create(tmp_path):
 def test_preflight_refuses_root_files_romper_did_not_create(tmp_path):
     (tmp_path / "sudoers").write_text("someone ALL=(ALL) ALL\n")
     assert run(tmp_path, "preflight").returncode == 1
+
+
+@pytest.mark.parametrize(
+    "name", ["profile.d/romper-apps.sh", "apparmor.d/romper-hermes-desktop"]
+)
+def test_preflight_refuses_app_files_romper_did_not_create(tmp_path, name):
+    path = tmp_path / name
+    path.parent.mkdir()
+    path.write_text("someone else's\n")
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert str(path) in result.stderr
+    result = run(tmp_path, f'own "{path}" && preflight')
+    assert result.returncode == 0, result.stderr
+
+
+def test_preflight_ignores_other_apparmor_profiles(tmp_path):
+    (tmp_path / "apparmor.d").mkdir()
+    (tmp_path / "apparmor.d" / "chrome").write_text("profile chrome {}\n")
+    assert run(tmp_path, "preflight").returncode == 0
 
 
 def test_preflight_refuses_an_etc_folder_romper_did_not_create(tmp_path):

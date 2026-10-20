@@ -1,0 +1,841 @@
+"""Install, update, remove and check the catalog's apps on the host.
+
+Every app lands where root alone can change it: a deb through apt, any other
+program under /opt/romper/apps/ID/VERSION behind a wrapper in
+/opt/romper/apps/bin, which only the romper account has on its PATH. The one
+exception is a vendor install script, which runs as the romper user and
+writes into that user's home; romper then checks the commit it installed.
+romper records what each install added in /var/lib/romper/apps.json, so
+remove takes away exactly that, and it records every root file it writes in
+the ownership ledger.
+"""
+
+import datetime
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import sqlite3
+import stat
+import subprocess
+import tarfile
+import tempfile
+from collections.abc import Callable, Iterable
+from pathlib import Path
+
+from romper import catalog
+from romper.catalog import Recipe
+from romper.provision import host
+
+USER = "romper"
+HOME = Path("/home/romper")
+APPS = Path("/opt/romper/apps")
+BIN = APPS / "bin"
+APPLICATIONS = Path("/opt/romper/share/applications")
+ICONS = Path("/opt/romper/share/icons")
+APPARMOR = Path("/etc/apparmor.d")
+PROFILES = Path("/opt/romper/share/apparmor")
+STATE = Path("/var/lib/romper/apps.json")
+PACKAGES = Path("/var/lib/romper/packages")
+ROMPER = "/opt/romper/bin/romper"
+# What a vendor script or build sees: no sudo (no_new_privs) and only this
+# PATH, which leaves out /usr/local, where other software on the host lives.
+USER_PATH = f"{BIN}:/usr/bin:/bin"
+# A vendor script or build that runs longer than this is stopped.
+SCRIPT_HOURS = 1
+
+Runner = Callable[..., subprocess.CompletedProcess]
+
+
+class AppError(RuntimeError):
+    pass
+
+
+def expand(path: str, home: Path | None = None) -> Path:
+    """A recipe path, with ~ meaning the romper user's home."""
+    if not path.startswith("~/"):
+        return Path(path)
+    return (HOME if home is None else home) / path[2:]
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def now() -> str:
+    return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_state(path: Path = STATE) -> dict:
+    data = host.read_json(path)
+    apps = data.get("apps", {})
+    if not isinstance(apps, dict):
+        raise AppError(f"{path} is damaged: apps is not a table")
+    return apps
+
+
+def write_state(apps: dict, path: Path = STATE) -> None:
+    """Readable by the romper user, which reads it to build its dock."""
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    data = json.dumps({"apps": apps}, indent=2, sort_keys=True).encode() + b"\n"
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.chmod(temp, 0o644)
+        os.replace(temp, path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
+def write_file(path: Path, text: str, mode: int) -> None:
+    """Replace path atomically. Files under /opt/romper need no ledger entry:
+    uninstall removes the whole folder, which romper's marker proves it owns."""
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.romper")
+    temp.unlink(missing_ok=True)
+    temp.write_text(text, encoding="utf-8")
+    os.chmod(temp, mode)
+    os.replace(temp, path)
+
+
+def git_head(checkout: Path) -> str | None:
+    """The commit a checkout is at, read from its files rather than by
+    running git as root over a tree another account owns."""
+    git = checkout / ".git"
+    try:
+        head = (git / "HEAD").read_text(encoding="utf-8").strip()
+        if not head.startswith("ref: "):
+            return head
+        ref = head[5:]
+        try:
+            return (git / ref).read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            for line in (git / "packed-refs").read_text(encoding="utf-8").splitlines():
+                sha, _, name = line.partition(" ")
+                if name == ref:
+                    return sha
+    except OSError:
+        return None
+    return None
+
+
+def binary_path(recipe: Recipe, version: str | None = None) -> Path:
+    """Where the app's main program is once installed."""
+    source = recipe.source
+    if source.format == "deb":
+        return Path(source.binary)
+    if source.format == "script":
+        return expand(source.binary)
+    name = source.binary if source.format == "build" else recipe.command
+    return APPS / recipe.id / (version or recipe.version) / name
+
+
+def wrapper_text(recipe: Recipe, target: Path) -> str:
+    lines = [
+        "#!/bin/sh",
+        f"# romper: {recipe.name} {recipe.version}. romper apps update changes it.",
+    ]
+    lines += [f"export {name}={shlex.quote(value)}" for name, value in recipe.env]
+    argv = shlex.join([str(target), *recipe.args])
+    lines.append(f'exec {argv} "$@"')
+    return "\n".join(lines) + "\n"
+
+
+def desktop_entry(recipe: Recipe) -> str:
+    """The dock and menu entry. It runs romper apps launch, so it stays valid
+    across updates; the menu lists CLIs, and the vendor lists its own apps."""
+    icon = recipe.icon
+    if icon.startswith("romper-"):
+        icon = str(ICONS / f"{icon}.svg")
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        f"Name={recipe.name}",
+        f"Exec={ROMPER} apps launch --no-wait {recipe.id}",
+        f"Icon={icon}",
+        "Terminal=false",
+        f"NoDisplay={'true' if recipe.source.format == 'deb' else 'false'}",
+        f"X-Romper-App={recipe.id}",
+    ]
+    if recipe.kind == "cli":
+        lines.append("Categories=Development;")
+    return "\n".join(lines) + "\n"
+
+
+def unpack(archive: Path, name: str, dest: Path) -> None:
+    """Copy one regular file out of a tar archive, and nothing else."""
+    with tarfile.open(archive) as tar:
+        try:
+            member = tar.getmember(name)
+        except KeyError:
+            raise AppError(f"{name} is not in {archive.name}") from None
+        if not member.isfile():
+            raise AppError(f"{name} in the archive is not a file")
+        with tar.extractfile(member) as packed, dest.open("wb") as unpacked:
+            shutil.copyfileobj(packed, unpacked)
+
+
+class System:
+    """The host's commands, behind one runner so tests can replace them."""
+
+    def __init__(self, runner: Runner = subprocess.run, ledger: Path | None = None):
+        self.runner = runner
+        self.ledger = ledger
+        self.apt_updated = False
+
+    def run(self, argv: list[str], *, quiet: bool = True, **kwargs) -> str:
+        """Run a command and return its stdout; fail with its stderr."""
+        if quiet:
+            kwargs.setdefault("capture_output", True)
+            kwargs.setdefault("text", True)
+        result = self.runner(argv, **kwargs)
+        if result.returncode:
+            detail = (result.stderr or "").strip() if quiet else ""
+            raise AppError(
+                f"{shlex.join(argv)} failed{': ' + detail if detail else ''}"
+            )
+        return result.stdout if quiet else ""
+
+    def ok(self, argv: list[str]) -> bool:
+        return self.runner(argv, capture_output=True).returncode == 0
+
+    def as_user(self, argv: list[str], *, quiet: bool = False, stdout=None) -> str:
+        """Run argv as the romper user with a clean environment and no way to
+        gain privileges, so a vendor script cannot use romper's sudo. timeout
+        stops it, and everything it started, after SCRIPT_HOURS."""
+        env = [
+            f"HOME={HOME}",
+            f"USER={USER}",
+            f"LOGNAME={USER}",
+            f"PATH={USER_PATH}",
+            "LANG=C.UTF-8",
+            f"TERM={os.environ.get('TERM', 'dumb')}",
+        ]
+        wrapped = ["runuser", "-u", USER, "--", "setpriv", "--no-new-privs"]
+        wrapped += ["env", "-i", *env]
+        wrapped += ["timeout", "--kill-after=60", f"{SCRIPT_HOURS}h", *argv]
+        extra = {} if stdout is None else {"stdout": stdout}
+        return self.run(
+            wrapped, quiet=quiet, cwd=HOME, stdin=subprocess.DEVNULL, **extra
+        )
+
+    def owned(self, path: Path) -> bool:
+        return host.owned(path, ledger=self.ledger)
+
+    def own(self, path: Path) -> None:
+        host.own(path, ledger=self.ledger)
+
+    def forget(self, path: Path) -> None:
+        ledger = self.ledger or host.OWNED
+        try:
+            lines = ledger.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return
+        kept = [line for line in lines if line != str(path)]
+        ledger.write_text("".join(f"{line}\n" for line in kept), encoding="utf-8")
+
+    def fetch(self, url: str, sha256: str, dest: Path) -> None:
+        """Download url to dest and keep it only when its SHA256 matches."""
+        temp = dest.with_name(dest.name + ".part")
+        self.run(["curl", "-fsSL", "--retry", "3", "-o", str(temp), url])
+        actual = sha256_file(temp)
+        if actual != sha256:
+            temp.unlink(missing_ok=True)
+            raise AppError(f"{url} has SHA256 {actual}, not the pinned {sha256}")
+        temp.rename(dest)
+
+    def dpkg_version(self, package: str) -> str | None:
+        result = self.runner(
+            ["dpkg-query", "-W", "-f", "${db:Status-Status} ${Version}", package],
+            capture_output=True,
+            text=True,
+        )
+        status, _, version = result.stdout.partition(" ")
+        return version if result.returncode == 0 and status == "installed" else None
+
+    def installed_packages(self) -> set[str]:
+        output = self.run(
+            ["dpkg-query", "-W", "-f", "${db:Status-Status} ${Package}\n"]
+        )
+        return {
+            line.split()[1]
+            for line in output.splitlines()
+            if line.startswith("installed ")
+        }
+
+    def apt(self, *args: str) -> None:
+        env = dict(
+            os.environ, DEBIAN_FRONTEND="noninteractive", NEEDRESTART_SUSPEND="1"
+        )
+        if not self.apt_updated:
+            self.run(["apt-get", "update", "-qq"], env=env)
+            self.apt_updated = True
+        self.run(["apt-get", *args], env=env)
+
+    def autoremovable(self) -> set[str]:
+        """Packages apt would remove as no longer needed (simulated only)."""
+        output = self.run(["apt-get", "-s", "autoremove"])
+        return {
+            line.split()[1] for line in output.splitlines() if line.startswith("Remv ")
+        }
+
+
+class Installer:
+    def __init__(
+        self,
+        system: System | None = None,
+        recipes: dict[str, Recipe] | None = None,
+        state_path: Path = STATE,
+        packages_path: Path = PACKAGES,
+        log: Callable[[str], None] | None = None,
+    ):
+        self.system = system or System()
+        self.recipes = recipes if recipes is not None else catalog.load()
+        self.state_path = state_path
+        self.packages_path = packages_path
+        # Flushed: setup's output is a pipe, and its owner watches progress.
+        self.log = log or (lambda line: print(line, flush=True))
+
+    # -- records ---------------------------------------------------------
+
+    def state(self) -> dict:
+        return read_state(self.state_path)
+
+    def save(self, app_id: str, record: dict | None) -> None:
+        apps = self.state()
+        if record is None:
+            apps.pop(app_id, None)
+        else:
+            apps[app_id] = record
+        write_state(apps, self.state_path)
+
+    def record_package(self, package: str) -> None:
+        names = self._packages()
+        if package not in names:
+            self.packages_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            with self.packages_path.open("a", encoding="utf-8") as handle:
+                handle.write(f"{package}\n")
+
+    def drop_package(self, package: str) -> None:
+        names = [name for name in self._packages() if name != package]
+        self.packages_path.write_text(
+            "".join(f"{n}\n" for n in names), encoding="utf-8"
+        )
+
+    def _packages(self) -> list[str]:
+        try:
+            return self.packages_path.read_text(encoding="utf-8").split()
+        except FileNotFoundError:
+            return []
+
+    def put(self, path: Path, text: str, mode: int) -> None:
+        """Write a root file outside /opt/romper, refusing one romper did not
+        create, and record it in the ownership ledger."""
+        if (path.exists() or path.is_symlink()) and not self.system.owned(path):
+            raise AppError(
+                f"{path} exists, but romper did not create it. romper will not replace it."
+            )
+        write_file(path, text, mode)
+        self.system.own(path)
+
+    def unput(self, path: Path) -> None:
+        if self.system.owned(path):
+            path.unlink(missing_ok=True)
+            self.system.forget(path)
+
+    # -- plan ------------------------------------------------------------
+
+    def resolve(self, ids: Iterable[str]) -> list[Recipe]:
+        """The recipes for ids, each after the app it requires."""
+        ordered: list[Recipe] = []
+
+        def visit(app_id: str, chain: tuple[str, ...]) -> None:
+            if app_id not in self.recipes:
+                raise AppError(f"{app_id} is not in the catalog. Run romper apps list.")
+            if app_id in chain:
+                raise AppError(f"{app_id} requires itself through {' -> '.join(chain)}")
+            recipe = self.recipes[app_id]
+            if recipe.requires:
+                visit(recipe.requires, (*chain, app_id))
+            if recipe not in ordered:
+                ordered.append(recipe)
+
+        for app_id in ids:
+            visit(app_id, ())
+        return ordered
+
+    def preflight(self, recipes: list[Recipe]) -> None:
+        """Stop before any change when an app's package or files exist
+        without romper's record of installing them."""
+        state = self.state()
+        problems = []
+        for recipe in recipes:
+            if recipe.id in state:
+                continue
+            source = recipe.source
+            if source.format == "deb":
+                if self.system.dpkg_version(source.package) is not None:
+                    problems.append(f"the {source.package} package")
+                if source.defaults_file:
+                    path = Path(source.defaults_file)
+                    if path.exists() and not self.system.owned(path):
+                        problems.append(str(path))
+            if source.format == "script" and expand(source.checkout).exists():
+                problems.append(str(expand(source.checkout)))
+        if problems:
+            raise AppError(
+                "these exist, but romper did not install them, so it will not "
+                "replace them: " + ", ".join(problems)
+            )
+
+    # -- install ---------------------------------------------------------
+
+    def install(self, ids: Iterable[str], *, update: bool = False) -> list[str]:
+        """Install the apps that are missing; with update, also move installed
+        ones to the version their recipe pins. Returns the ids it changed."""
+        recipes = self.resolve(ids)
+        self.preflight(recipes)
+        changed = []
+        for recipe in recipes:
+            record = self.state().get(recipe.id)
+            if record is not None and not self.present(recipe, record):
+                self.log(
+                    f"==> {recipe.name} is recorded but missing; installing it again"
+                )
+            elif record is not None and (not update or self.current(recipe, record)):
+                continue
+            verb = "Updating" if record and not record.get("pending") else "Installing"
+            self.log(f"==> {verb} {recipe.name} {recipe.version}")
+            if record is None:
+                # Recorded before the first change, so what an interrupted
+                # install leaves is still romper's to retry or remove.
+                self.save(recipe.id, self.pending(recipe))
+            with tempfile.TemporaryDirectory(prefix="romper-app-") as temp:
+                work = Path(temp)
+                os.chmod(work, 0o755)
+                new = getattr(self, f"_install_{recipe.source.format}")(
+                    recipe, work, record
+                )
+            new |= {
+                "version": recipe.version,
+                "format": recipe.source.format,
+                "installed": now(),
+            }
+            self.save(recipe.id, new)
+            write_file(
+                APPLICATIONS / f"romper-{recipe.id}.desktop",
+                desktop_entry(recipe),
+                0o644,
+            )
+            changed.append(recipe.id)
+        return changed
+
+    def pending(self, recipe: Recipe) -> dict:
+        record = {
+            "pending": True,
+            "version": recipe.version,
+            "format": recipe.source.format,
+        }
+        if recipe.source.format == "deb":
+            record["package"] = recipe.source.package
+        if recipe.source.format == "script":
+            record["checkout"] = str(expand(recipe.source.checkout))
+        return record
+
+    def present(self, recipe: Recipe, record: dict) -> bool:
+        """Whether a recorded app is still on the host: uninstall removes
+        /opt/romper and keeps the record."""
+        if record.get("pending"):
+            return False
+        fmt = record.get("format")
+        if fmt == "deb":
+            return self.system.dpkg_version(record.get("package", "")) is not None
+        if fmt == "script":
+            return (
+                Path(record.get("checkout", "")).is_dir()
+                and (BIN / recipe.command).exists()
+            )
+        binary = Path(record.get("binary", ""))
+        if recipe.command and not (BIN / recipe.command).exists():
+            return False
+        extras = [binary.parent / extra.path for extra in recipe.extras]
+        return binary.is_file() and all(path.is_file() for path in extras)
+
+    def current(self, recipe: Recipe, record: dict) -> bool:
+        if record.get("version") != recipe.version:
+            return False
+        if recipe.source.format == "script":
+            return record.get("commit") == recipe.source.commit
+        return True
+
+    def _install_deb(self, recipe: Recipe, work: Path, record: dict | None) -> dict:
+        source = recipe.source
+        if source.defaults_file:
+            self.put(Path(source.defaults_file), source.defaults_text, 0o644)
+        for line in source.debconf:
+            self.system.run(["debconf-set-selections"], input=line + "\n")
+        deb = work / f"{source.package}_{recipe.version}.deb"
+        self.system.fetch(source.download.url, source.download.sha256, deb)
+        os.chmod(deb, 0o644)
+        before = self.system.installed_packages()
+        self.system.apt("install", "-y", "-qq", "--no-install-recommends", str(deb))
+        added = self.system.installed_packages() - before
+        self.record_package(source.package)
+        installed = self.system.dpkg_version(source.package)
+        if installed != recipe.version:
+            raise AppError(f"{source.package} is at {installed}, not {recipe.version}")
+        binary = Path(source.binary)
+        self._check_binary(recipe, binary)
+        packages = set((record or {}).get("packages", [])) | added | {source.package}
+        return {
+            "package": source.package,
+            "packages": sorted(packages),
+            **self._stamp(binary),
+        }
+
+    def _install_binary(self, recipe: Recipe, work: Path, record: dict | None) -> dict:
+        download = work / recipe.command
+        self.system.fetch(
+            recipe.source.download.url, recipe.source.download.sha256, download
+        )
+        return self._place(recipe, download)
+
+    def _install_tar(self, recipe: Recipe, work: Path, record: dict | None) -> dict:
+        archive = work / "download.tar.gz"
+        self.system.fetch(
+            recipe.source.download.url, recipe.source.download.sha256, archive
+        )
+        program = work / recipe.command
+        unpack(archive, recipe.source.member, program)
+        return self._place(recipe, program)
+
+    def _place(self, recipe: Recipe, program: Path) -> dict:
+        """Move a checked program into /opt/romper/apps and point its wrapper at it."""
+        self._check_binary(recipe, program)
+        target = binary_path(recipe)
+        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        os.chmod(program, 0o755)
+        shutil.move(program, target)
+        for extra in recipe.extras:
+            self._place_extra(recipe, extra, program.parent, target.parent)
+        write_file(BIN / recipe.command, wrapper_text(recipe, target), 0o755)
+        self._drop_other_versions(recipe)
+        return self._stamp(target)
+
+    def _place_extra(
+        self, recipe: Recipe, extra: catalog.Extra, work: Path, folder: Path
+    ) -> None:
+        name = Path(extra.path).name
+        download = work / f"extra-{name}.download"
+        self.system.fetch(extra.download.url, extra.download.sha256, download)
+        unpacked = download
+        if extra.member is not None:
+            unpacked = work / f"extra-{name}"
+            unpack(download, extra.member, unpacked)
+        actual = sha256_file(unpacked)
+        expected = extra.download.binary_sha256 or extra.download.sha256
+        if actual != expected:
+            raise AppError(
+                f"{recipe.name}: {extra.path} has SHA256 {actual}, not {expected}"
+            )
+        dest = folder / extra.path
+        dest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        shutil.move(unpacked, dest)
+        self.system.run(["chown", f"root:{extra.group}", str(dest)])
+        os.chmod(dest, extra.mode)
+        if extra.link:
+            link = BIN / extra.link
+            link.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            temp = link.with_name(f".{link.name}.romper")
+            temp.unlink(missing_ok=True)
+            temp.symlink_to(dest)
+            os.replace(temp, link)
+        if extra.apparmor:
+            self.install_profile(extra.apparmor)
+
+    def _install_script(self, recipe: Recipe, work: Path, record: dict | None) -> dict:
+        source = recipe.source
+        script = work / "install.sh"
+        self.system.fetch(source.download.url, source.download.sha256, script)
+        os.chmod(script, 0o644)
+        self.system.as_user(["bash", str(script), *source.args])
+        checkout = expand(source.checkout)
+        head = git_head(checkout)
+        if head != source.commit:
+            raise AppError(f"{checkout} is at {head}, not the pinned {source.commit}")
+        binary = expand(source.binary)
+        if not binary.is_file():
+            raise AppError(f"the {recipe.name} script did not install {binary}")
+        write_file(BIN / recipe.command, wrapper_text(recipe, binary), 0o755)
+        return {"commit": head, "checkout": str(checkout), "binary": str(binary)}
+
+    def _install_build(self, recipe: Recipe, work: Path, record: dict | None) -> dict:
+        source = recipe.source
+        self.system.as_user(list(source.build))
+        output = expand(source.output)
+        built = output / source.binary
+        if not built.is_file() or built.is_symlink():
+            raise AppError(f"the {recipe.name} build left no program at {built}")
+        # The build tree belongs to the romper user, who could point any part
+        # of it at a root-only file. So that user packs it, reading only what
+        # it may read, and root unpacks it where only root can change it,
+        # refusing links out, devices and setuid bits, then checks the copy.
+        archive = work / "build.tar"
+        with archive.open("wb") as handle:
+            self.system.as_user(
+                ["tar", "-C", str(output), "-cf", "-", "."], stdout=handle
+            )
+        target = binary_path(recipe).parent
+        staged = target.with_name(target.name + ".new")
+        shutil.rmtree(staged, ignore_errors=True)
+        staged.mkdir(mode=0o755, parents=True)
+        try:
+            with tarfile.open(archive) as tar:
+                tar.extractall(staged, filter="data")
+        except (tarfile.TarError, OSError) as error:
+            shutil.rmtree(staged, ignore_errors=True)
+            raise AppError(
+                f"the {recipe.name} build could not be copied: {error}"
+            ) from None
+        self.system.run(["chown", "-R", "-h", "-P", "root:root", str(staged)])
+        self.system.run(["chmod", "-R", "u+rwX,go+rX,go-w", str(staged)])
+        # Chromium uses a chrome-sandbox helper whenever one sits next to it
+        # and aborts when it is not setuid root. Without it, Chromium uses the
+        # user-namespace sandbox that romper's AppArmor profile allows.
+        (staged / "chrome-sandbox").unlink(missing_ok=True)
+        self._check_binary(recipe, staged / source.binary)
+        shutil.rmtree(target, ignore_errors=True)
+        staged.rename(target)
+        self._drop_other_versions(recipe)
+        self.install_profile(recipe.apparmor)
+        return self._stamp(target / source.binary)
+
+    def install_profile(self, name: str) -> None:
+        """Install and load one of romper's AppArmor profiles."""
+        path = APPARMOR / name
+        self.put(path, (PROFILES / name).read_text(encoding="utf-8"), 0o644)
+        self.system.run(["apparmor_parser", "-r", "-W", str(path)])
+
+    def _check_binary(self, recipe: Recipe, path: Path) -> None:
+        expected = recipe.source.download.binary_sha256 or recipe.source.download.sha256
+        actual = sha256_file(path)
+        if actual != expected:
+            raise AppError(
+                f"{recipe.name}: {path} has SHA256 {actual}, not the pinned {expected}"
+            )
+
+    def _stamp(self, path: Path) -> dict:
+        info = path.stat()
+        return {
+            "binary": str(path),
+            "binary_sha256": sha256_file(path),
+            "binary_size": info.st_size,
+            "binary_mtime_ns": info.st_mtime_ns,
+        }
+
+    def _drop_other_versions(self, recipe: Recipe) -> None:
+        folder = APPS / recipe.id
+        for path in folder.iterdir():
+            if path.name != recipe.version:
+                shutil.rmtree(path, ignore_errors=True)
+
+    # -- remove ----------------------------------------------------------
+
+    def remove(self, app_id: str) -> None:
+        recipe = self.recipes.get(app_id)
+        record = self.state().get(app_id)
+        if recipe is None or record is None:
+            raise AppError(f"{app_id} is not installed by romper")
+        needed_by = [
+            other.name
+            for other in self.recipes.values()
+            if other.requires == app_id and other.id in self.state()
+        ]
+        if needed_by:
+            raise AppError(
+                f"remove {', '.join(needed_by)} first: it needs {recipe.name}"
+            )
+        self.log(f"==> Removing {recipe.name}")
+        fmt = record.get("format", recipe.source.format)
+        if fmt == "deb":
+            package = record["package"]
+            self.system.apt("purge", "-y", "-qq", package)
+            # Only what this install added and nothing else still needs.
+            leftovers = sorted(
+                set(record.get("packages", [])) & self.system.autoremovable()
+            )
+            if leftovers:
+                self.system.apt("purge", "-y", "-qq", *leftovers)
+            self.drop_package(package)
+            if recipe.source.defaults_file:
+                self.unput(Path(recipe.source.defaults_file))
+        elif fmt == "script":
+            checkout = Path(record["checkout"])
+            self.system.as_user(["rm", "-rf", "--", str(checkout)])
+        else:
+            shutil.rmtree(APPS / app_id, ignore_errors=True)
+        if recipe.command:
+            (BIN / recipe.command).unlink(missing_ok=True)
+        for extra in recipe.extras:
+            if extra.link:
+                (BIN / extra.link).unlink(missing_ok=True)
+            if extra.apparmor:
+                self.remove_profile(extra.apparmor)
+        if fmt == "build" and recipe.apparmor:
+            self.remove_profile(recipe.apparmor)
+        (APPLICATIONS / f"romper-{app_id}.desktop").unlink(missing_ok=True)
+        self.save(app_id, None)
+
+    def remove_profile(self, name: str) -> None:
+        path = APPARMOR / name
+        if self.system.owned(path):
+            self.system.ok(["apparmor_parser", "-R", str(path)])
+            self.unput(path)
+
+
+# -- checks ---------------------------------------------------------------
+
+
+def signin_state(recipe: Recipe, home: Path | None = None) -> str:
+    signin = recipe.signin
+    if not signin.needed:
+        return "not needed"
+    try:
+        if signin.files:
+            paths = [expand(file, home) for file in signin.files]
+            ok = any(path.is_file() and path.stat().st_size > 0 for path in paths)
+        elif signin.json_file:
+            data = json.loads(
+                expand(signin.json_file, home).read_text(encoding="utf-8")
+            )
+            ok = isinstance(data, dict) and bool(data.get(signin.json_key))
+        else:
+            path = expand(signin.sqlite_file, home)
+            if not path.is_file():
+                return "needs sign-in"
+            uri = f"file:{path}?mode=ro"
+            with sqlite3.connect(uri, uri=True, timeout=2) as db:
+                ok = db.execute(signin.sqlite_query).fetchone() is not None
+    except FileNotFoundError:
+        ok = False
+    except (OSError, ValueError, sqlite3.Error):
+        return "unknown"
+    return "signed in" if ok else "needs sign-in"
+
+
+def sandbox_state(recipe: Recipe, system: System) -> str:
+    """What keeps the app's Chromium sandbox on, if it has one."""
+    parts = []
+    if recipe.apparmor:
+        loaded = Path("/sys/kernel/security/apparmor/profiles")
+        try:
+            names = {
+                line.rsplit(" (", 1)[0] for line in loaded.read_text().splitlines()
+            }
+        except OSError:
+            names = set()
+        parts.append(
+            f"apparmor {recipe.apparmor}: {'loaded' if recipe.apparmor in names else 'missing'}"
+        )
+    if recipe.setuid_helper:
+        try:
+            info = os.lstat(recipe.setuid_helper)
+            good = (
+                stat.S_ISREG(info.st_mode)
+                and info.st_uid == 0
+                and stat.S_IMODE(info.st_mode) == 0o4755
+            )
+        except OSError:
+            good = False
+        parts.append(f"setuid helper: {'ok' if good else 'missing'}")
+    return "; ".join(parts) or "none"
+
+
+def check(recipe: Recipe, record: dict | None, *, verify: bool, system: System) -> dict:
+    """One app's state as romper apps list reports it."""
+    result = {
+        "id": recipe.id,
+        "name": recipe.name,
+        "kind": recipe.kind,
+        "pinned": recipe.version,
+        "installed": None,
+        "status": "not installed",
+        "signin": None,
+        "sandbox": None,
+    }
+    if record is None:
+        return result
+    result["installed"] = record.get("version")
+    if record.get("pending"):
+        result["status"] = (
+            f"install did not finish; run romper apps install {recipe.id}"
+        )
+        return result
+    problems = []
+    if record.get("version") != recipe.version:
+        problems.append(f"recipe pins {recipe.version}")
+    fmt = record.get("format")
+    if fmt == "deb":
+        actual = system.dpkg_version(record["package"])
+        if actual != record.get("version"):
+            problems.append(f"dpkg reports {actual}")
+    if fmt == "script":
+        head = git_head(Path(record["checkout"]))
+        result["commit"] = head
+        if head != recipe.source.commit:
+            problems.append("checkout is not at the pinned commit")
+    if "binary" in record:
+        result["binary"] = record["binary"]
+    if "binary" in record and fmt != "script":
+        path = Path(record["binary"])
+        expected = recipe.source.download.binary_sha256 or recipe.source.download.sha256
+        actual = _binary_sha(path, record, verify)
+        result["binary_sha256"] = actual
+        if actual != expected:
+            problems.append("binary does not match the recipe")
+        for extra in recipe.extras:
+            try:
+                extra_sha = sha256_file(path.parent / extra.path)
+            except OSError:
+                extra_sha = None
+            result.setdefault("extras", {})[extra.path] = extra_sha
+            if extra_sha != (extra.download.binary_sha256 or extra.download.sha256):
+                problems.append(f"{extra.path} does not match the recipe")
+    result["status"] = "ok" if not problems else "; ".join(problems)
+    result["signin"] = signin_state(recipe)
+    result["sandbox"] = sandbox_state(recipe, system)
+    return result
+
+
+def _binary_sha(path: Path, record: dict, verify: bool) -> str | None:
+    """The binary's SHA256; without verify, reuse the install's when the file
+    still has the size and time it had then."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    unchanged = info.st_size == record.get(
+        "binary_size"
+    ) and info.st_mtime_ns == record.get("binary_mtime_ns")
+    if unchanged and not verify:
+        return record.get("binary_sha256")
+    return sha256_file(path)
+
+
+def expected_lines(recipes: dict[str, Recipe], state: dict) -> list[str]:
+    """host-diff allow lines for what the installed apps add to the host."""
+    lines = []
+    for app_id in state:
+        recipe = recipes.get(app_id)
+        if recipe is None:
+            continue
+        lines += [f"apparmor-profile {name}" for name in recipe.adds_apparmor]
+        lines += [f"keyring {path}" for path in recipe.adds_keyrings]
+    return sorted(set(lines))
