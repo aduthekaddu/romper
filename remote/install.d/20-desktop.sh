@@ -31,8 +31,9 @@ else
 fi
 
 [[ -n $(unit romper-desktop.service) ]] && restart=1
+[[ -e $ROMPER_RUN/restart-desktop ]] && restart=1
 systemctl enable --quiet romper-desktop.service
 if ((restart)) && systemctl is-active --quiet romper-desktop.service; then
-  log 'Restarting the desktop session to apply the new session script'
+  log 'Restarting the desktop session to apply its new settings'
   systemctl restart romper-desktop.service
 fi

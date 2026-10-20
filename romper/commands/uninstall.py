@@ -20,8 +20,9 @@ def register(subparsers) -> None:
     parser.add_argument(
         "--cloudflare",
         action="store_true",
-        help="also delete the Cloudflare resources romper created (never ones it "
-        "reused), then /etc/romper",
+        help="also delete the Access app, tunnel and DNS record romper created "
+        "(never ones it reused), then /etc/romper. The Zero Trust team and the "
+        "one-time PIN login stay.",
     )
     parser.set_defaults(run=run)
 

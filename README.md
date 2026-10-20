@@ -40,7 +40,7 @@ With `agent_root = true` in `romper.toml`, the `romper` account gets passwordles
 
 - `[host]` `romper stop` stops streaming and keeps it off across reboots. The desktop session and its apps keep running. From the Mac, run it as `ssh ubuntu@HOST romper stop`.
 - `[host]` `romper start` starts streaming again.
-- `[mac]` `uv run romper uninstall ubuntu@HOST` removes romper's units, its firewall table, `/opt/romper`, and the sudoers and polkit files. Add `--cloudflare` to also delete the Cloudflare resources setup created. It leaves the ones setup reused. The `romper` account, its home folder, the packages romper installed, and Tailscale stay.
+- `[mac]` `uv run romper uninstall ubuntu@HOST` removes romper's units, its firewall table, `/opt/romper`, and the sudoers and polkit files. Add `--cloudflare` to also delete the Access app, tunnel and DNS record setup created. It leaves the ones setup reused, and it always keeps the account's Zero Trust team and one-time PIN login, which other Access apps may use. The `romper` account, its home folder, the packages romper installed, and Tailscale stay.
 
 ### What setup changes on the host
 

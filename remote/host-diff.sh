@@ -9,7 +9,9 @@ Usage: host-diff.sh [snapshot]
 
 snapshot (run as root on the host) prints one line per listening socket,
 unit file, running service, installed package, account, nftables table and
-the Tailscale serve config. Pipe it to a file before and after setup.
+the Tailscale serve config. It folds UDP sockets on ephemeral ports into one
+line and leaves out transient units such as login sessions, because both
+change on their own. Pipe it to a file before and after setup.
 
 compare (runs anywhere) prints each line that changed between two snapshots,
 marked "ok" when romper owns it and "UNEXPECTED" otherwise, and exits 1 if
@@ -39,7 +41,9 @@ sockets() {
   read -r low high </proc/sys/net/ipv4/ip_local_port_range
   while read -r netid _ _ _ local_addr _ process; do
     port=${local_addr##*:}
-    if [[ $port =~ ^[0-9]+$ ]] && ((port >= low && port <= high)); then
+    # A UDP socket on an ephemeral port is usually a client socket that moves
+    # each time its program reconnects. TCP listening ports stay exact.
+    if [[ $netid == udp && $port =~ ^[0-9]+$ ]] && ((port >= low && port <= high)); then
       local_addr="${local_addr%:*}:ephemeral"
     fi
     name=- pid=
@@ -52,7 +56,8 @@ sockets() {
 }
 
 units() {
-  systemctl list-unit-files --no-legend --no-pager | awk '{print "unit-file", $1, $2}'
+  systemctl list-unit-files --no-legend --no-pager |
+    awk '$2 != "transient" {print "unit-file", $1, $2}'
   systemctl list-units --type=service --state=running --no-legend --no-pager --plain |
     awk '{print "unit-running", $1}'
 }

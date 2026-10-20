@@ -24,6 +24,8 @@ TOKEN_PERMISSIONS = (
     "and Access Organizations, Identity Providers and Groups Edit"
 )
 # Deleted by `romper uninstall --cloudflare` when romper created them, in this order.
+# The Zero Trust organization and the one-time PIN login are never deleted:
+# they belong to the whole account, and other Access apps may use them.
 DELETABLE = ("dns_record", "tunnel", "access_app")
 
 

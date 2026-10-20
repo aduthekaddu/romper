@@ -11,8 +11,11 @@ source "$ROMPER_REMOTE/lib.sh"
 source "$ROMPER_REMOTE/versions.env"
 
 restart=0
-installed=$(dpkg-query -W -f '${Version}' selkies 2>/dev/null || true)
-if [[ $installed != "$SELKIES_VERSION"-* ]]; then
+installed=$(dpkg-query -W -f '${db:Status-Status} ${Version}' selkies 2>/dev/null || true)
+if [[ $installed == installed* ]] && ! grep -qxF selkies "$PACKAGES" 2>/dev/null; then
+  die 'Selkies is already installed and romper did not install it. romper will not change it.'
+fi
+if [[ $installed != "installed $SELKIES_VERSION"-* ]]; then
   log "Installing Selkies $SELKIES_VERSION"
   deb=$ROMPER_RUN/selkies-$SELKIES_VERSION-ubuntu24.04-amd64.deb
   fetch "https://github.com/selkies-project/selkies/releases/download/$SELKIES_VERSION/${deb##*/}" \

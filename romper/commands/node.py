@@ -95,6 +95,10 @@ def run_cloudflare(args: argparse.Namespace) -> int:
             token = host.secret(cloudflare.API_TOKEN, "Cloudflare API token")
             deleted = cloudflare.delete_created(cloudflare.Api(token), state)
             print("Deleted from Cloudflare: " + (", ".join(deleted) or "nothing"))
+            print(
+                "Kept the Zero Trust team and the one-time PIN login, which "
+                "other Access apps on the account may use."
+            )
             return 0
         token = host.secret(
             cloudflare.API_TOKEN,

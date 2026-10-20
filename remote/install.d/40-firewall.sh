@@ -2,12 +2,16 @@
 set -euo pipefail
 
 # An nftables table of romper's own that lets only the romper and
-# romper-tunnel accounts connect to romper's loopback ports. Every other local
-# account, root included, gets a TCP reset. It touches no other table.
+# romper-tunnel accounts connect to romper's ports on the loopback addresses,
+# where romper's services listen. Every other local account, root included,
+# gets a TCP reset. It touches no other table, and other services that use the
+# same port numbers on other addresses are not affected.
 
 # shellcheck source=remote/lib.sh
 source "$ROMPER_REMOTE/lib.sh"
 
+port_free "$ROMPER_STREAM_PORT"
+port_free "$ROMPER_TUNNEL_METRICS_PORT"
 romper_uid=$(id -u romper)
 tunnel_uid=$(id -u romper-tunnel)
 rules=$ROMPER_RUN/nftables.nft
@@ -23,7 +27,8 @@ table inet romper {
   }
   chain output {
     type filter hook output priority filter; policy accept;
-    tcp dport @ports fib daddr type local meta skuid != { $romper_uid, $tunnel_uid } counter reject with tcp reset
+    tcp dport @ports ip daddr 127.0.0.0/8 meta skuid != { $romper_uid, $tunnel_uid } counter reject with tcp reset
+    tcp dport @ports ip6 daddr ::1 meta skuid != { $romper_uid, $tunnel_uid } counter reject with tcp reset
   }
 }
 RULES

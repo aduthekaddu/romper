@@ -11,16 +11,12 @@ source "$ROMPER_REMOTE/versions.env"
 
 apt_install ca-certificates curl jq nftables sudo
 
-if ! id romper >/dev/null 2>&1; then
-  log 'Creating the romper account'
-  useradd --create-home --user-group --shell /bin/bash --comment 'romper desktop' romper
-  passwd --quiet --lock romper
-fi
-if ! id romper-tunnel >/dev/null 2>&1; then
-  log 'Creating the romper-tunnel account for cloudflared'
-  useradd --system --user-group --no-create-home --home-dir /nonexistent \
-    --shell /usr/sbin/nologin --comment 'romper Cloudflare Tunnel' romper-tunnel
-fi
+# The romper account has a locked password: nobody logs in to it, and with
+# agent_root its sudo needs none.
+account romper --create-home --user-group --shell /bin/bash --comment 'romper desktop'
+passwd --quiet --lock romper
+account romper-tunnel --system --user-group --no-create-home --home-dir /nonexistent \
+  --shell /usr/sbin/nologin --comment 'romper Cloudflare Tunnel'
 
 sudoers=/etc/sudoers.d/romper
 polkit=/etc/polkit-1/rules.d/49-romper.rules

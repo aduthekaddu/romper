@@ -2,6 +2,7 @@
 # Helpers for install.sh and the install.d scripts. Source it; do not run it.
 
 PACKAGES=/var/lib/romper/packages
+ACCOUNTS=/var/lib/romper/accounts
 
 log() { printf '==> %s\n' "$*"; }
 
@@ -63,7 +64,7 @@ put() {
     [[ $(stat -c '%a %U' "$dest") == "${mode#0} root" ]]; then
     return 1
   fi
-  install -D -o root -g root -m "$mode" "$source" "$dest"
+  install -D -o root -g root -m "$mode" "$source" "$dest" || die "could not install $dest"
 }
 
 # put_text DEST MODE writes stdin to DEST, with the same result as put.
@@ -89,4 +90,31 @@ unit() {
     systemctl daemon-reload
     printf '%s\n' "${updated[@]}"
   fi
+}
+
+# account NAME USERADD_ARGUMENT... creates the account and records its name
+# and uid in $ACCOUNTS. An account of that name that romper did not create
+# stops setup, so romper never grants anything to someone else's account.
+account() {
+  local name=$1
+  shift
+  if id "$name" >/dev/null 2>&1; then
+    grep -qxF "$name $(id -u "$name")" "$ACCOUNTS" 2>/dev/null ||
+      die "an account named $name already exists and romper did not create it. Rename or remove it, then run setup again."
+    return 0
+  fi
+  log "Creating the $name account"
+  useradd "$@" "$name"
+  install -d -m 0755 "${ACCOUNTS%/*}"
+  printf '%s %s\n' "$name" "$(id -u "$name")" >>"$ACCOUNTS"
+}
+
+# port_free PORT stops setup when a process outside romper's units listens
+# on PORT on any address.
+port_free() {
+  local port=$1 pid unit
+  while read -r pid; do
+    unit=$(grep -o 'romper-[a-z]*\.service' "/proc/$pid/cgroup" 2>/dev/null || true)
+    [[ -n $unit ]] || die "port $port is already in use by another program (pid $pid). Pick another port in romper.toml."
+  done < <(ss -Hltnp "sport = :$port" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
 }

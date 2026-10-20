@@ -43,11 +43,21 @@ UV_TOOL_DIR=/opt/romper/tools UV_TOOL_BIN_DIR=/opt/romper/bin UV_PYTHON_DOWNLOAD
   --python /usr/bin/python3 "${wheels[0]}"
 ln -sfn /opt/romper/bin/romper /usr/local/bin/romper
 
+env_file=$ROMPER_RUN/romper.env
+/opt/romper/bin/romper node env --config "$stage/romper.toml" >"$env_file"
+echo 'ROMPER_DISPLAY=:77' >>"$env_file"
+if [[ -f /etc/romper/romper.env ]] && ! cmp -s "$env_file" /etc/romper/romper.env; then
+  # Stop what listens on romper's ports before the ports or the firewall
+  # change; romper start brings them back with the new settings.
+  log 'Settings changed; the stream restarts at the end of setup'
+  systemctl stop romper-tunnel.service romper-stream.service 2>/dev/null || true
+  screen='^ROMPER_(DISPLAY|MAX_WIDTH|MAX_HEIGHT)='
+  if ! diff <(grep -E "$screen" "$env_file") <(grep -E "$screen" /etc/romper/romper.env) >/dev/null; then
+    : >"$ROMPER_RUN/restart-desktop"
+  fi
+fi
 put "$stage/romper.toml" /etc/romper/romper.toml 0600 || true
-{
-  /opt/romper/bin/romper node env --config /etc/romper/romper.toml
-  echo 'ROMPER_DISPLAY=:77'
-} | put_text /etc/romper/romper.env 0600 || true
+put "$env_file" /etc/romper/romper.env 0600 || true
 set -a
 # shellcheck source=/dev/null
 source /etc/romper/romper.env
