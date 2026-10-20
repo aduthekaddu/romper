@@ -261,3 +261,15 @@ def test_api_errors_name_the_call_but_never_the_token():
         api.get("/zones")
     assert "GET /zones" in str(error.value)
     assert "secret-token-value" not in str(error.value)
+
+
+def test_check_reads_access_and_ingress_back_without_writing(api, paths):
+    provision(api, paths)
+    before = len(writes(api))
+    facts = Provisioner(api, CONFIG, **paths).check()
+    assert writes(api)[before:] == []
+    assert facts["access_app_aud"] == "aud-tag"
+    assert facts["tunnel_access_aud"] == ["aud-tag"]
+    assert facts["tunnel_access_required"] is True
+    assert facts["policy_emails"] == ["you@example.com"]
+    assert facts["allowed_idps_only_otp"] is True

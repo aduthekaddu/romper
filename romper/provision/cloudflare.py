@@ -414,6 +414,39 @@ class Provisioner:
         )
         return record["id"]
 
+    def check(self) -> dict:
+        """Read the Access app and the tunnel ingress back; change nothing."""
+        for key in ("account_id", "access_app_id", "tunnel_id", "otp_idp_id"):
+            require(self.state.get(key), f"this host has no recorded {key}; run setup")
+        account = self.state["account_id"]
+        app = self.api.get(
+            f"/accounts/{account}/access/apps/{self.state['access_app_id']}"
+        )
+        path = (
+            f"/accounts/{account}/cfd_tunnel/{self.state['tunnel_id']}/configurations"
+        )
+        rules = _ingress(self.api.get(path))
+        access = ((rules[0] if rules else {}).get("originRequest") or {}).get("access")
+        access = access or {}
+        policies = self.app_policies(
+            account, app or {"id": self.state["access_app_id"]}
+        )
+        emails = [
+            rule.get("email", {}).get("email")
+            for policy in policies
+            for rule in policy.get("include") or []
+        ]
+        return {
+            "hostname": self.config.hostname,
+            "access_app_aud": (app or {}).get("aud"),
+            "tunnel_access_aud": access.get("audTag"),
+            "tunnel_access_required": access.get("required"),
+            "tunnel_service": (rules[0] if rules else {}).get("service"),
+            "policy_emails": emails,
+            "allowed_idps_only_otp": (app or {}).get("allowed_idps")
+            == [self.state["otp_idp_id"]],
+        }
+
     def run(self) -> dict:
         account, zone = self.zone()
         team = self.organization(account)

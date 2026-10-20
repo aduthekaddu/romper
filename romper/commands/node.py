@@ -1,6 +1,7 @@
 """romper node: the steps ./setup runs, on the Mac and then on the host."""
 
 import argparse
+import json
 import shlex
 import sys
 from pathlib import Path
@@ -35,7 +36,13 @@ def register(subparsers) -> None:
         help="[host] Create or check the Access app, tunnel and DNS record.",
     )
     access.add_argument("--config", type=Path, default=host.SETTINGS)
-    access.add_argument(
+    mode = access.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--check",
+        action="store_true",
+        help="read the Access app and tunnel ingress back as JSON; change nothing",
+    )
+    mode.add_argument(
         "--delete",
         action="store_true",
         help="delete the Cloudflare resources romper created instead",
@@ -77,6 +84,12 @@ def run_env(args: argparse.Namespace) -> int:
 def run_cloudflare(args: argparse.Namespace) -> int:
     try:
         settings = config.load(args.config)
+        if args.check:
+            token = host.secret(cloudflare.API_TOKEN, "Cloudflare API token")
+            api = cloudflare.Api(token)
+            facts = cloudflare.Provisioner(api, settings).check()
+            print(json.dumps(facts, indent=2))
+            return 0
         if args.delete:
             state = host.read_json(cloudflare.STATE)
             token = host.secret(cloudflare.API_TOKEN, "Cloudflare API token")
