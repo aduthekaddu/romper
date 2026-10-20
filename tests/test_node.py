@@ -1,0 +1,301 @@
+import io
+import json
+import shlex
+import shutil
+import subprocess
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from romper import config
+from romper.cli import main
+from romper.provision import host, services, ssh, tailscale
+
+ROOT = Path(__file__).resolve().parent.parent
+EXAMPLE = ROOT / "config" / "romper.example.toml"
+
+
+def settings(**desktop) -> dict:
+    data = {
+        "access": {
+            "hostname": "romper.example.com",
+            "zone": "example.com",
+            "email": "You@Example.com",
+        },
+        "desktop": desktop,
+    }
+    return data
+
+
+def done(returncode=0, stdout=b"", stderr=b""):
+    return subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+
+# Settings
+
+
+def test_example_config_loads_with_defaults():
+    loaded = config.load(EXAMPLE)
+    assert loaded.agent_root is False
+    assert (loaded.max_width, loaded.max_height) == (3840, 2160)
+    assert (loaded.stream_port, loaded.tunnel_metrics_port) == (8780, 8781)
+
+
+def test_email_is_lowercased_and_agent_root_read():
+    loaded = config.parse(settings(agent_root=True))
+    assert loaded.email == "you@example.com"
+    assert loaded.env()["ROMPER_AGENT_ROOT"] == "true"
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"access": {"hostname": "romper.other.org"}}, "inside access.zone"),
+        ({"access": {"email": "not-an-email"}}, "access.email"),
+        ({"desktop": {"agent_root": "yes"}}, "true or false"),
+        ({"desktop": {"max_width": 3841}}, "even"),
+        ({"desktop": {"max_height": 9000}}, "768 to 4320"),
+        ({"ports": {"stream": 8781}}, "must differ"),
+    ],
+)
+def test_bad_settings_are_rejected(change, message):
+    data = settings()
+    for section, values in change.items():
+        data.setdefault(section, {}).update(values)
+    with pytest.raises(config.ConfigError, match=message):
+        config.parse(data)
+
+
+def test_missing_settings_file_says_what_to_copy(tmp_path):
+    with pytest.raises(config.ConfigError, match="romper.example.toml"):
+        config.load(tmp_path / "romper.toml")
+
+
+def test_node_env_prints_shell_safe_values(capsys):
+    assert main(["node", "env", "--config", str(EXAMPLE)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    values = dict(line.split("=", 1) for line in lines)
+    assert values["ROMPER_MAX_WIDTH"] == "3840"
+    assert values["ROMPER_HOSTNAME"] == "romper.example.com"
+    assert all(shlex.split(v) for v in values.values())
+
+
+# SSH from the Mac
+
+
+@pytest.mark.parametrize("bad", ["-oProxyCommand=x", "user@host;rm", "a b", ""])
+def test_ssh_destinations_cannot_smuggle_options(bad):
+    with pytest.raises(ssh.RemoteError):
+        ssh.Remote(bad)
+
+
+def test_remote_commands_are_quoted_for_the_remote_shell():
+    argv = ssh.Remote("ubuntu@host").argv(["echo", "a b;c"], tty=True)
+    assert argv[:2] == ["ssh", "-t"]
+    assert argv[-2:] == ["ubuntu@host", "echo 'a b;c'"]
+
+
+def test_bundle_holds_wheel_remote_folder_and_settings(tmp_path):
+    wheel = tmp_path / "romper-0.1.0-py3-none-any.whl"
+    wheel.write_bytes(b"wheel")
+    remote = tmp_path / "remote"
+    shutil.copytree(ROOT / "remote", remote)
+    (remote / "stream" / "__pycache__").mkdir()
+    (remote / "stream" / "__pycache__" / "web.pyc").write_bytes(b"")
+    data = ssh.bundle(remote, {wheel.name: wheel, "romper.toml": EXAMPLE})
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        names = tar.getnames()
+        owners = {(m.uid, m.gid) for m in tar.getmembers()}
+    assert wheel.name in names
+    assert "romper.toml" in names
+    assert "remote/install.sh" in names
+    assert "remote/install.d/40-firewall.sh" in names
+    assert not [n for n in names if "__pycache__" in n]
+    assert owners == {(0, 0)}
+
+
+class FakeSsh:
+    def __init__(self, install_exit=0):
+        self.commands = []
+        self.install_exit = install_exit
+
+    def __call__(self, argv, **kwargs):
+        command = argv[-1]
+        self.commands.append(command)
+        if command.startswith("mktemp"):
+            return done(stdout=b"/tmp/romper-setup.AbCd1234\n")
+        if "install.sh" in command:
+            return done(self.install_exit)
+        return done()
+
+
+def test_install_stages_runs_the_installer_with_sudo_and_cleans_up(monkeypatch):
+    fake = FakeSsh(install_exit=5)
+    remote = ssh.Remote("ubuntu@host", runner=fake)
+
+    def build(repo, out, runner=None):
+        wheel = out / "romper-0.1.0-py3-none-any.whl"
+        wheel.write_bytes(b"wheel")
+        return wheel
+
+    monkeypatch.setattr(ssh, "build_wheel", build)
+    assert ssh.install(remote, ROOT, EXAMPLE, tty=False) == 5
+    stage = "/tmp/romper-setup.AbCd1234"
+    assert fake.commands[0] == "true"
+    assert f"tar -x --no-same-owner -C {stage}" in fake.commands
+    assert f"sudo bash {stage}/remote/install.sh {stage}" in fake.commands
+    assert fake.commands[-1] == f"rm -rf -- {stage}"
+
+
+def test_uninstall_sends_only_the_remote_folder_and_passes_cloudflare():
+    fake = FakeSsh()
+    remote = ssh.Remote("ubuntu@host", runner=fake)
+    assert ssh.uninstall(remote, ROOT, cloudflare=True, tty=False) == 0
+    stage = "/tmp/romper-setup.AbCd1234"
+    assert (
+        f"sudo bash {stage}/remote/uninstall.sh {stage} --cloudflare" in fake.commands
+    )
+
+
+def test_an_unexpected_staging_path_is_refused():
+    def runner(argv, **kwargs):
+        return done(stdout=b"/home/ubuntu\n")
+
+    with pytest.raises(ssh.RemoteError, match="staging folder"):
+        ssh.stage(ssh.Remote("ubuntu@host", runner=runner), b"", "setup")
+
+
+# Secrets on the host
+
+
+def test_a_secret_is_asked_once_and_stored_owner_only(tmp_path):
+    asked = []
+
+    def ask(prompt):
+        asked.append(prompt)
+        return " token-value \n"
+
+    first = host.secret(
+        "name", "Label", directory=tmp_path, ask=ask, interactive=lambda: True
+    )
+    second = host.secret("name", "Label", directory=tmp_path, ask=ask)
+    assert first == second == "token-value"
+    assert len(asked) == 1
+    assert oct((tmp_path / "name").stat().st_mode & 0o777) == "0o600"
+
+
+def test_a_missing_secret_without_a_terminal_fails_with_the_fix(tmp_path):
+    with pytest.raises(host.HostError, match="from a terminal"):
+        host.secret("name", "Label", directory=tmp_path, interactive=lambda: False)
+
+
+# Tailscale
+
+
+PINS = tailscale.Pins("1.0.0", "0" * 64)
+
+
+def tailscale_runner(status: dict, calls: list):
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[:2] == ["tailscale", "status"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(status), "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    return run
+
+
+def test_a_running_tailscale_is_reused_without_tailscale_up(tmp_path):
+    calls = []
+    status = {"BackendState": "Running", "Self": {"DNSName": "node.tail.ts.net."}}
+    state = tailscale.ensure(
+        PINS,
+        ask_key=lambda: pytest.fail("no auth key needed"),
+        runner=tailscale_runner(status, calls),
+        which=lambda name: "/usr/bin/tailscale",
+        state_path=tmp_path / "tailscale.json",
+    )
+    assert state == {"installed_by_romper": False, "tailnet_host": "node.tail.ts.net"}
+    assert calls == [["tailscale", "status", "--json"]]
+
+
+def test_a_logged_out_tailscale_is_left_for_the_owner(tmp_path):
+    calls = []
+    with pytest.raises(tailscale.TailscaleError, match="log in yourself"):
+        tailscale.ensure(
+            PINS,
+            ask_key=lambda: "",
+            runner=tailscale_runner({"BackendState": "NeedsLogin"}, calls),
+            which=lambda name: "/usr/bin/tailscale",
+            state_path=tmp_path / "tailscale.json",
+        )
+    assert all("up" not in argv for argv in calls)
+
+
+# Starting the services
+
+
+class FakeSystem:
+    def __init__(self, ready_after=0):
+        self.calls = []
+        self.ready_after = ready_after
+        self.checks = 0
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(argv)
+        if argv[0] == "runuser":
+            self.checks += 1
+            return done(0 if self.checks > self.ready_after else 1)
+        return done()
+
+
+ENV = {"ROMPER_STREAM_PORT": "8780", "ROMPER_TUNNEL_METRICS_PORT": "8781"}
+
+
+def systemctl_calls(fake):
+    return [
+        argv[1:]
+        for argv in fake.calls
+        if argv[0] == "systemctl" and argv[1] != "is-active"
+    ]
+
+
+def test_start_brings_up_the_firewall_before_the_stream_and_tunnel(tmp_path):
+    token = tmp_path / "tunnel-token"
+    token.write_text("t")
+    fake = FakeSystem()
+    started = services.Services(ENV, runner=fake, sleep=lambda s: None).start(token)
+    assert started[-1] == services.TUNNEL
+    assert systemctl_calls(fake) == [
+        ["enable", "--now", services.FIREWALL, services.DESKTOP],
+        ["enable", "--now", services.STREAM],
+        ["enable", "--now", services.TUNNEL],
+    ]
+    checks = [argv for argv in fake.calls if argv[0] == "runuser"]
+    assert all(argv[:4] == ["runuser", "-u", "romper", "--"] for argv in checks)
+
+
+def test_start_without_a_tunnel_token_leaves_the_tunnel_off(tmp_path):
+    fake = FakeSystem()
+    services.Services(ENV, runner=fake, sleep=lambda s: None).start(tmp_path / "none")
+    assert ["enable", "--now", services.TUNNEL] not in systemctl_calls(fake)
+
+
+def test_start_times_out_with_the_journal_to_read(tmp_path):
+    clock = iter(range(0, 1000, 10))
+    fake = FakeSystem(ready_after=10_000)
+    group = services.Services(
+        ENV, runner=fake, sleep=lambda s: None, clock=lambda: next(clock)
+    )
+    with pytest.raises(services.ServiceError, match="journalctl -u romper-desktop"):
+        group.start(tmp_path / "none")
+
+
+def test_env_file_values_are_unquoted(tmp_path):
+    env = tmp_path / "romper.env"
+    env.write_text("ROMPER_HOSTNAME=romper.example.com\nROMPER_DISPLAY=':77'\n")
+    assert services.read_env(env) == {
+        "ROMPER_HOSTNAME": "romper.example.com",
+        "ROMPER_DISPLAY": ":77",
+    }

@@ -1,5 +1,6 @@
 # romper settings. Copy this file to romper.toml in the repository root, which
-# git ignores, and replace each example value with your own.
+# git ignores, and replace each example value with your own. ./setup copies it
+# to /etc/romper/romper.toml on the host.
 
 [access]
 # Public address that Cloudflare Tunnel serves the desktop on.
@@ -15,9 +16,12 @@ email = "you@example.com"
 # root on the host.
 agent_root = false
 # Largest screen size the desktop grows to when a browser window resizes it.
+# The X server starts at this size, and larger requests are scaled down to fit.
 max_width = 3840
 max_height = 2160
 
 [ports]
 # Loopback port for the Selkies stream.
 stream = 8780
+# Loopback port for cloudflared's metrics and readiness check.
+tunnel_metrics = 8781

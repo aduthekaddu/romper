@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Usage: install.sh STAGE
+# ./setup runs this on the host as root. STAGE holds the romper wheel, this
+# remote/ folder and romper.toml. Safe to run again: each step checks what is
+# already in place.
+
+stage=${1:?usage: install.sh STAGE}
+export ROMPER_REMOTE=$stage/remote
+# shellcheck source=remote/lib.sh
+source "$ROMPER_REMOTE/lib.sh"
+# shellcheck source=/dev/null
+source "$ROMPER_REMOTE/versions.env"
+
+[[ $EUID -eq 0 ]] || die 'install.sh must run as root.'
+# shellcheck source=/dev/null
+source /etc/os-release
+[[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]] ||
+  die "romper supports Ubuntu 24.04 on x86_64, not $PRETTY_NAME on $(uname -m)."
+
+ROMPER_RUN=$(mktemp -d)
+export ROMPER_RUN
+trap 'rm -rf "$ROMPER_RUN"' EXIT
+umask 022
+
+install -d -m 0755 /opt/romper /opt/romper/bin /opt/romper/libexec /opt/romper/share
+install -d -m 0700 /etc/romper /etc/romper/secrets
+
+if [[ $(/opt/romper/bin/uv --version 2>/dev/null) != "uv $UV_VERSION"* ]]; then
+  log "Installing uv $UV_VERSION"
+  fetch "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz" \
+    "$UV_SHA256" "$ROMPER_RUN/uv.tar.gz"
+  tar -xzf "$ROMPER_RUN/uv.tar.gz" -C "$ROMPER_RUN" --strip-components=1 \
+    uv-x86_64-unknown-linux-gnu/uv
+  install -m 0755 "$ROMPER_RUN/uv" /opt/romper/bin/uv
+fi
+
+log 'Installing the romper package'
+wheels=("$stage"/romper-*.whl)
+UV_TOOL_DIR=/opt/romper/tools UV_TOOL_BIN_DIR=/opt/romper/bin UV_PYTHON_DOWNLOADS=never \
+  UV_NO_CACHE=1 /opt/romper/bin/uv tool install --quiet --force --reinstall \
+  --python /usr/bin/python3 "${wheels[0]}"
+ln -sfn /opt/romper/bin/romper /usr/local/bin/romper
+
+put "$stage/romper.toml" /etc/romper/romper.toml 0600 || true
+{
+  /opt/romper/bin/romper node env --config /etc/romper/romper.toml
+  echo 'ROMPER_DISPLAY=:77'
+} | put_text /etc/romper/romper.env 0600 || true
+set -a
+# shellcheck source=/dev/null
+source /etc/romper/romper.env
+set +a
+
+for script in "$ROMPER_REMOTE"/install.d/*.sh; do
+  log "Running ${script##*/}"
+  bash "$script"
+done
+
+log 'Starting the desktop stream'
+/opt/romper/bin/romper start

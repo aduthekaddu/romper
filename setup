@@ -6,8 +6,14 @@ usage() {
 Usage: ./setup HOST
 
 Run this on your Mac. It installs romper on HOST, an Ubuntu 24.04 x86_64
-machine you can reach over SSH as a user with sudo. Settings come from
-romper.toml in this directory. Start from config/romper.example.toml.
+machine you can reach over SSH as a user with sudo, for example
+ubuntu@HOST. Settings come from romper.toml in this directory. Start from
+config/romper.example.toml.
+
+The first run asks for a Cloudflare API token, and for a Tailscale auth key
+when the host has no Tailscale. Type them at the prompt: they are stored only
+on the host, in /etc/romper/secrets/. Running setup again updates the host
+and asks for nothing it already has.
 
 Options:
   -h, --help  Show this help and exit.
@@ -17,13 +23,21 @@ EOF
 case ${1-} in
   -h | --help)
     usage
+    exit 0
     ;;
-  "")
+  "" | -*)
     usage >&2
     exit 2
     ;;
-  *)
-    echo "setup: installing on a host is not built yet (docs/plan.md, slice 2)." >&2
-    exit 1
-    ;;
 esac
+(($# == 1)) || {
+  usage >&2
+  exit 2
+}
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+command -v uv >/dev/null || {
+  echo 'setup needs uv: https://docs.astral.sh/uv/' >&2
+  exit 1
+}
+exec uv run --locked --no-dev --quiet romper node install "$1"
