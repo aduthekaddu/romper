@@ -35,6 +35,7 @@ RULES
 nft -c -f "$rules" || die 'the romper nftables rules did not validate'
 
 changed=0
+own "$TABLE"
 put "$rules" /etc/romper/nftables.nft 0600 && changed=1
 [[ -n $(unit romper-firewall.service) ]] && changed=1
 systemctl enable --quiet romper-firewall.service

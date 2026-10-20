@@ -9,6 +9,7 @@ id() {
   if [[ $1 == -u ]]; then echo 1500; else [[ -e $T/exists-$1 ]]; fi
 }
 useradd() { touch "$T/exists-${*: -1}"; mkdir -p "$T/home"; }
+table_exists() { [[ -e $T/table ]]; }
 # GNU stat -c '%U %a' and -c '%u' on any system, macOS included.
 stat() {
   python3 -c 'import os, pwd, sys
@@ -25,7 +26,9 @@ def run(tmp_path: Path, script: str) -> subprocess.CompletedProcess:
     program = (
         f"set -euo pipefail\nsource {LIB}\nT={tmp_path}\n"
         f"ACCOUNTS={tmp_path}/accounts\nOPT={tmp_path}/opt\nLINK={tmp_path}/link\n"
-        f"HOMES={tmp_path}/homes\nOPT_MARKER={tmp_path}/opt/marker\n{STUBS}\n{script}"
+        f"HOMES={tmp_path}/homes\nOPT_MARKER={tmp_path}/opt/marker\n"
+        f"UNIT_DIR={tmp_path}/units\nSUDOERS={tmp_path}/sudoers\n"
+        f"POLKIT={tmp_path}/polkit\nOWNED={tmp_path}/owned\n{STUBS}\n{script}"
     )
     return subprocess.run(
         ["bash", "-c", program], capture_output=True, text=True, check=False
@@ -123,3 +126,35 @@ def test_preflight_checks_the_home_of_romper_s_own_account(tmp_path):
     result = run(tmp_path, "preflight")
     assert result.returncode == 1
     assert "only romper may write" in result.stderr
+
+
+def test_preflight_refuses_a_unit_romper_did_not_create(tmp_path):
+    (tmp_path / "units").mkdir()
+    (tmp_path / "units" / "romper-stream.service").write_text("[Unit]\n")
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "romper-stream.service exists, but romper did not create it" in result.stderr
+    result = run(tmp_path, 'own "$UNIT_DIR/romper-stream.service" && preflight')
+    assert result.returncode == 0, result.stderr
+
+
+def test_preflight_refuses_a_firewall_table_romper_did_not_create(tmp_path):
+    (tmp_path / "table").touch()
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "inet romper exists, but romper did not create it" in result.stderr
+    assert run(tmp_path, 'own "$TABLE" && preflight').returncode == 0
+
+
+def test_preflight_refuses_root_files_romper_did_not_create(tmp_path):
+    (tmp_path / "sudoers").write_text("someone ALL=(ALL) ALL\n")
+    assert run(tmp_path, "preflight").returncode == 1
+
+
+def test_own_and_forget_keep_one_line_per_thing(tmp_path):
+    result = run(
+        tmp_path,
+        'own a && own b && own a && forget a && owned b && ! owned a && cat "$OWNED"',
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "b\n"

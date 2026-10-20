@@ -13,7 +13,6 @@ cloudflare=0
 source "$stage/remote/lib.sh"
 [[ $EUID -eq 0 ]] || die 'uninstall.sh must run as root.'
 
-units=(romper-tunnel.service romper-stream.service romper-desktop.service romper-firewall.service)
 
 if ((cloudflare)); then
   systemctl stop romper-tunnel.service 2>/dev/null || true
@@ -32,19 +31,32 @@ if ((cloudflare)); then
   fi
 fi
 
-for unit in "${units[@]}"; do
-  if [[ -e /etc/systemd/system/$unit ]]; then
-    log "Removing $unit"
-    systemctl disable --now --quiet "$unit" || true
-    rm -f "/etc/systemd/system/$unit"
+# Only what romper recorded creating is removed; anything else of the same
+# name is left alone and named.
+for ((i = ${#UNITS[@]} - 1; i >= 0; i--)); do
+  path=$UNIT_DIR/${UNITS[i]}
+  if owned "$path"; then
+    log "Removing ${UNITS[i]}"
+    systemctl disable --now --quiet "${UNITS[i]}" 2>/dev/null || true
+    rm -f "$path"
+    forget "$path"
+  elif [[ -e $path ]]; then
+    log "Left $path: romper did not create it"
   fi
 done
 systemctl daemon-reload
-nft list table inet romper >/dev/null 2>&1 && nft delete table inet romper
-
-rm -f /etc/sudoers.d/romper /etc/polkit-1/rules.d/49-romper.rules
-rm -rf /opt/romper
-[[ -L /usr/local/bin/romper ]] && rm -f /usr/local/bin/romper
+if owned "$TABLE"; then
+  if table_exists; then nft delete table inet romper; fi
+  forget "$TABLE"
+fi
+for path in "$SUDOERS" "$POLKIT"; do
+  if owned "$path"; then
+    rm -f "$path"
+    forget "$path"
+  fi
+done
+if [[ -e $OPT ]] && owned_marker; then rm -rf "$OPT"; fi
+if [[ -L $LINK && $(readlink "$LINK") == "$OPT/bin/romper" ]]; then rm -f "$LINK"; fi
 
 if ((cloudflare)); then
   rm -rf /etc/romper

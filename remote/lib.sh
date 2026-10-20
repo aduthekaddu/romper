@@ -6,6 +6,13 @@ ACCOUNTS=/var/lib/romper/accounts
 OPT=/opt/romper
 LINK=/usr/local/bin/romper
 HOMES=/home
+UNIT_DIR=/etc/systemd/system
+SUDOERS=/etc/sudoers.d/romper
+POLKIT=/etc/polkit-1/rules.d/49-romper.rules
+UNITS=(romper-firewall.service romper-desktop.service romper-stream.service romper-tunnel.service)
+TABLE='nft inet romper'
+# One line per unit file, root-access file or nftables table romper created.
+OWNED=/var/lib/romper/owned
 # install.sh writes this file into /opt/romper; uninstall removes the folder.
 OPT_MARKER=$OPT/.installed-by-romper
 
@@ -82,14 +89,39 @@ put_text() {
   return "$status"
 }
 
-# unit NAME... installs units from remote/units and reloads systemd when one
-# changed. It prints the names that changed.
+# owned THING succeeds when romper recorded creating THING: a path, or $TABLE.
+owned() { grep -qxF "$1" "$OWNED" 2>/dev/null; }
+
+# own THING records that romper created THING.
+own() {
+  owned "$1" && return 0
+  install -d -m 0755 "${OWNED%/*}"
+  printf '%s\n' "$1" >>"$OWNED"
+}
+
+# forget THING drops the record once romper has removed THING.
+forget() {
+  local temp
+  [[ -f $OWNED ]] || return 0
+  temp=$(mktemp)
+  grep -vxF "$1" "$OWNED" >"$temp" || true
+  cat "$temp" >"$OWNED"
+  rm -f "$temp"
+}
+
+table_exists() { nft list table inet romper >/dev/null 2>&1; }
+
+# unit NAME... installs units from remote/units, records them as romper's,
+# and reloads systemd when one changed. It prints the names that changed.
 unit() {
   local name updated=()
   for name; do
-    if put "$ROMPER_REMOTE/units/$name" "/etc/systemd/system/$name" 0644; then
+    [[ ! -e $UNIT_DIR/$name ]] || owned "$UNIT_DIR/$name" ||
+      die "$UNIT_DIR/$name exists, but romper did not create it."
+    if put "$ROMPER_REMOTE/units/$name" "$UNIT_DIR/$name" 0644; then
       updated+=("$name")
     fi
+    own "$UNIT_DIR/$name"
   done
   if ((${#updated[@]})); then
     systemctl daemon-reload
@@ -157,6 +189,15 @@ preflight() {
   fi
   if [[ -e $OPT ]] && ! owned_marker; then
     die "$OPT exists, but romper did not install it. romper will not replace it."
+  fi
+  local path
+  for path in "${UNITS[@]/#/$UNIT_DIR/}" "$SUDOERS" "$POLKIT"; do
+    if [[ -e $path ]] && ! owned "$path"; then
+      die "$path exists, but romper did not create it. romper will not replace it."
+    fi
+  done
+  if table_exists && ! owned "$TABLE"; then
+    die 'an nftables table inet romper exists, but romper did not create it. romper will not replace it.'
   fi
 }
 

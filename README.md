@@ -40,12 +40,13 @@ With `agent_root = true` in `romper.toml`, the `romper` account gets passwordles
 
 - `[host]` `romper stop` stops streaming and keeps it off across reboots. The desktop session and its apps keep running. From the Mac, run it as `ssh ubuntu@HOST romper stop`.
 - `[host]` `romper start` starts streaming again.
-- `[mac]` `uv run romper uninstall ubuntu@HOST` removes romper's units, its firewall table, `/opt/romper`, and the sudoers and polkit files. Add `--cloudflare` to also delete the Access app, tunnel and DNS record setup created. It leaves the ones setup reused, and it always keeps the account's Zero Trust team and one-time PIN login, which other Access apps may use. The `romper` account, its home folder, the packages romper installed, and Tailscale stay.
+- `[mac]` `uv run romper uninstall ubuntu@HOST` removes the units, the firewall table, `/opt/romper`, and the sudoers and polkit files that setup created, and nothing else of the same name. Add `--cloudflare` to also delete the Access app, tunnel and DNS record setup created. It leaves the ones setup reused, and it always keeps the account's Zero Trust team and one-time PIN login, which other Access apps may use. The `romper` account, its home folder, the packages romper installed, and Tailscale stay.
 
 ### What setup changes on the host
 
 - The `romper` account, which runs the desktop, and `romper-tunnel`, which runs cloudflared.
 - The packages listed in `/var/lib/romper/packages`, installed without recommended extras.
+- `/var/lib/romper`, where setup records each account, unit, firewall table and root-access file it creates. Setup stops before it changes anything if one of those names already exists without its record.
 - `/opt/romper`, `/etc/romper`, and the units `romper-desktop`, `romper-stream`, `romper-firewall` and `romper-tunnel`.
 - An nftables table, `inet romper`. It lets only `romper` and `romper-tunnel` connect to romper's loopback ports. It changes no other table.
 - With `agent_root = true`, `/etc/sudoers.d/romper` and `/etc/polkit-1/rules.d/49-romper.rules`.
