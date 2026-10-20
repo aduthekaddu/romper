@@ -1,6 +1,7 @@
 """Start catalog apps in the running desktop session and find their windows."""
 
 import os
+import secrets
 import shlex
 import subprocess
 import time
@@ -141,8 +142,24 @@ def launch(
         f"exec {shlex.join(launch_argv(recipe, binary))} "
         f">>{shlex.quote(str(log))} 2>&1 </dev/null"
     )
+    argv = as_desktop_user(["sh", "-c", shell], env_for(recipe, env))
+    if os.geteuid() == 0:
+        # From SSH the app would join the SSH session; a scope bound to the
+        # desktop's unit makes it part of the desktop, stopped with it.
+        unit = f"romper-app-{recipe.id}-{secrets.token_hex(4)}"
+        argv = [
+            "systemd-run",
+            "--scope",
+            "--quiet",
+            "--collect",
+            f"--unit={unit}",
+            "--property=BindsTo=romper-desktop.service",
+            "--property=After=romper-desktop.service",
+            "--",
+            *argv,
+        ]
     process = popen(
-        as_desktop_user(["sh", "-c", shell], env_for(recipe, env)),
+        argv,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

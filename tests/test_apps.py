@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import dataclasses
 import fcntl
@@ -7,6 +8,7 @@ import json
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tarfile
 import tomllib
 from pathlib import Path
@@ -74,6 +76,25 @@ class FakeSystem(apps.System):
         if hashlib.sha256(data).hexdigest() != sha256:
             raise apps.AppError("sha mismatch")
         dest.write_bytes(data)
+
+    @contextlib.contextmanager
+    def package_lock(self, **kwargs):
+        self.commands.append(["lock"])
+        try:
+            yield
+        finally:
+            self.commands.append(["unlock"])
+
+    def native_arch(self):
+        return "amd64"
+
+    def package_status(self, key):
+        name, _, arch = key.partition(":")
+        return "installed" if name in self.installed and arch == "amd64" else None
+
+    def stop_processes(self, roots, **kwargs):
+        self.commands.append(["stop", *map(str, roots)])
+        return 0
 
     def checkout_head(self, checkout):
         try:
@@ -271,6 +292,9 @@ def test_a_deb_records_its_package_and_what_apt_added(host):
         system.commands.append(["apt-get", *args])
         if args[0] == "install":
             system.installed |= {"viewer": "2.0-1", "libviewer": "2.0"}
+        if args[0] == "purge":
+            for key in args[3:]:
+                system.installed.pop(key.split(":")[0], None)
         return ""
 
     system.installed = {}
@@ -748,3 +772,96 @@ def test_profiles_matter_only_to_apps_that_add_them(host, monkeypatch):
     assert apps.sandbox_state(recipes["chrome"], system) == (
         "apparmor chrome: unknown (run as root)"
     )
+
+
+def test_removing_an_app_stops_only_its_own_running_programs(tmp_path, monkeypatch):
+    proc = tmp_path / "proc"
+    programs = {
+        "101": "/usr/lib/chatgpt/ChatGPT (deleted)",
+        "102": "/usr/lib/chatgpt/resources/codex",
+        "103": "/usr/lib/chatgpt-other/tool",
+        "104": "/usr/bin/bash",
+    }
+    for pid, exe in programs.items():
+        (proc / pid).mkdir(parents=True)
+        (proc / pid / "exe").symlink_to(exe)
+    monkeypatch.setattr(apps.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(apps.os, "getuid", lambda: (proc / "101").stat().st_uid)
+    signals = []
+
+    def kill(pid, number):
+        signals.append((pid, number))
+        if number == 15:
+            for child in (proc / str(pid)).iterdir():
+                child.unlink()
+            (proc / str(pid)).rmdir()
+
+    stopped = apps.System().stop_processes(
+        [Path("/usr/lib/chatgpt")], proc=proc, kill=kill, sleep=lambda s: None
+    )
+    assert stopped == 2
+    assert sorted(signals) == [(101, 15), (102, 15)]
+
+
+def test_a_purge_that_leaves_the_package_keeps_the_record(host):
+    binary = host / "viewer-bin"
+    binary.write_bytes(b"viewer")
+    recipe = deb_recipe(binary, b"viewer", b"deb")
+    installer, system = make_installer(host, {"viewer": recipe}, {})
+    apps.write_state(
+        {
+            "viewer": {
+                "format": "deb",
+                "package": "viewer",
+                "package_key": "viewer:amd64",
+                "version": "2.0-1",
+                "pending": True,
+            }
+        },
+        host / "apps.json",
+    )
+    system.installed = {"viewer": "2.0-1"}
+    with pytest.raises(apps.AppError, match="still installed"):
+        installer.remove("viewer")
+    assert "viewer" in apps.read_state(host / "apps.json")
+    assert ["lock"] in system.commands and ["unlock"] in system.commands
+
+
+def test_apt_runs_only_while_romper_holds_dpkg_s_frontend_lock(tmp_path):
+    lock = tmp_path / "lock-frontend"
+    ran = []
+
+    def runner(argv, **kwargs):
+        ran.append((argv, kwargs.get("env", {}).get("DPKG_FRONTEND_LOCKED")))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    system = apps.System(runner=runner)
+    system.apt_updated = True
+    with pytest.raises(apps.AppError, match="inside package_lock"):
+        system.apt("install", "x")
+    with system.package_lock(path=lock):
+        system.apt("install", "x")
+    assert ran == [(["apt-get", "-o", "Debug::NoLocking=true", "install", "x"], "1")]
+    # Record locks belong to a process: another one must hold it.
+    hold = (
+        "import fcntl, sys, time\n"
+        "f = open(sys.argv[1], 'w')\n"
+        "fcntl.lockf(f, fcntl.LOCK_EX)\n"
+        "print('held', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", hold, str(lock)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        with (
+            pytest.raises(apps.AppError, match="another package manager"),
+            system.package_lock(path=lock, wait=0),
+        ):
+            pass
+    finally:
+        holder.kill()
+        holder.wait()

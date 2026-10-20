@@ -16,6 +16,7 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 import shlex
 import shutil
 import sqlite3
@@ -23,6 +24,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
@@ -47,6 +49,7 @@ USER_PATH = f"{BIN}:/usr/bin:/bin"
 # setup and uninstall hold this lock; app changes take it too. setup names
 # its descriptor in ROMPER_LOCK_FD, so its own apps install shares the lock.
 LOCK = Path("/run/romper.lock")
+DPKG_FRONTEND = Path("/var/lib/dpkg/lock-frontend")
 LOCK_FD = "ROMPER_LOCK_FD"
 # A vendor script or build that runs longer than this is stopped.
 SCRIPT_HOURS = 1
@@ -131,6 +134,16 @@ def write_doc(doc: dict, path: Path = STATE) -> None:
         raise
 
 
+def app_roots(recipe: Recipe, record: dict) -> list[Path]:
+    """The folders an installed app runs its programs from."""
+    fmt = record.get("format", recipe.source.format)
+    if fmt == "deb":
+        return [Path(record.get("binary") or recipe.source.binary).parent]
+    if fmt == "script":
+        return [Path(record["checkout"])] if record.get("checkout") else []
+    return [APPS / recipe.id]
+
+
 def write_file(path: Path, text: str, mode: int) -> None:
     """Replace path atomically. Files under /opt/romper need no ledger entry:
     uninstall removes the whole folder, which romper's marker proves it owns."""
@@ -198,6 +211,10 @@ def unpack(archive: Path, name: str, dest: Path) -> None:
             shutil.copyfileobj(packed, unpacked)
 
 
+def _romper_uid() -> int:
+    return pwd.getpwnam(USER).pw_uid
+
+
 class System:
     """The host's commands, behind one runner so tests can replace them."""
 
@@ -205,6 +222,8 @@ class System:
         self.runner = runner
         self.ledger = ledger
         self.apt_updated = False
+        self.frontend = None
+        self.arch: str | None = None
 
     def run(self, argv: list[str], *, quiet: bool = True, **kwargs) -> str:
         """Run a command and return its stdout; fail with its stderr."""
@@ -241,6 +260,42 @@ class System:
         return self.run(
             wrapped, quiet=quiet, cwd=HOME, stdin=subprocess.DEVNULL, **extra
         )
+
+    def stop_processes(
+        self,
+        roots: list[Path],
+        *,
+        proc: Path = Path("/proc"),
+        wait: float = 10,
+        kill=os.kill,
+        sleep=None,
+    ) -> int:
+        """Stop the romper account's processes that run a program from one
+        of roots: TERM, then KILL after wait seconds. Returns how many."""
+        sleep = sleep or time.sleep
+        uid = os.getuid() if os.geteuid() != 0 else _romper_uid()
+        found = []
+        for entry in proc.iterdir():
+            if not entry.name.isdigit() or int(entry.name) == os.getpid():
+                continue
+            try:
+                if entry.stat().st_uid != uid:
+                    continue
+                exe = os.readlink(entry / "exe").removesuffix(" (deleted)")
+            except OSError:
+                continue
+            if any(Path(exe).is_relative_to(root) for root in roots):
+                found.append(int(entry.name))
+        for signal_number in (15, 9):
+            alive = [pid for pid in found if (proc / str(pid)).exists()]
+            for pid in alive:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    kill(pid, signal_number)
+            for _ in range(int(wait)):
+                if not any((proc / str(pid)).exists() for pid in alive):
+                    break
+                sleep(1)
+        return len(found)
 
     def checkout_head(self, checkout: Path) -> str | None:
         """The commit a checkout is at, read by the romper user, who owns the
@@ -308,20 +363,68 @@ class System:
             if len(parts) == 3 and parts[0] == "installed"
         }
 
-    def apt(self, *args: str) -> str:
-        env = dict(
+    def apt_env(self) -> dict[str, str]:
+        return dict(
             os.environ, DEBIAN_FRONTEND="noninteractive", NEEDRESTART_SUSPEND="1"
         )
+
+    def apt_update(self) -> None:
         if not self.apt_updated:
-            self.run(["apt-get", "update", "-qq"], env=env)
+            self.run(["apt-get", "update", "-qq"], env=self.apt_env())
             self.apt_updated = True
-        return self.run(["apt-get", *args], env=env)
+
+    def apt(self, *args: str) -> str:
+        """apt-get, inside romper's hold on dpkg's frontend lock: apt is told
+        the lock is held, and no other package manager can run meanwhile."""
+        if self.frontend is None:
+            raise AppError("apt-get runs only inside package_lock()")
+        env = self.apt_env() | {"DPKG_FRONTEND_LOCKED": "1"}
+        return self.run(["apt-get", "-o", "Debug::NoLocking=true", *args], env=env)
+
+    @contextlib.contextmanager
+    def package_lock(self, path: Path = DPKG_FRONTEND, wait: float = 300):
+        """Hold dpkg's frontend lock, as apt does, so that apt's simulation
+        and the real run see the same packages: another package manager
+        waits until romper is done."""
+        self.apt_update()
+        with path.open("w") as handle:
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        raise AppError(
+                            "another package manager holds dpkg's lock; try again later"
+                        ) from None
+                    time.sleep(2)
+            self.frontend = handle
+            try:
+                yield
+            finally:
+                self.frontend = None
+
+    def native_arch(self) -> str:
+        if self.arch is None:
+            self.arch = self.run(["dpkg", "--print-architecture"]).strip()
+        return self.arch
+
+    def package_status(self, key: str) -> str | None:
+        """dpkg's status for name:arch, such as installed or config-files."""
+        result = self.runner(
+            ["dpkg-query", "-W", "-f", "${db:Status-Status}", key],
+            capture_output=True,
+            text=True,
+        )
+        status = result.stdout.strip()
+        return status if result.returncode == 0 and status != "not-installed" else None
 
     def simulate(self, *args: str) -> dict[str, set[str]]:
         """What apt-get would install, upgrade and remove, without doing it,
         each package as name:arch."""
         installed = self.installed_packages()
-        native = self.run(["dpkg", "--print-architecture"]).strip()
+        native = self.native_arch()
         plan: dict[str, set[str]] = {
             "install": set(),
             "upgrade": set(),
@@ -395,8 +498,10 @@ class Installer:
     def mine(self, installed: dict[str, str], allowed: set[str]) -> set[str]:
         """Packages, as name:arch, that romper may change: allowed, what app
         installs added, and what setup installed by name."""
-        names = set(self._packages())
-        node = {key for key in installed if key.split(":")[0] in names}
+        native = self.system.native_arch()
+        node = {
+            f"{name}:{arch}" for name in self._packages() for arch in (native, "all")
+        }
         return allowed | self.owned_packages() | node
 
     def check_apt_plan(self, plan: dict[str, set[str]], allowed: set[str], what: str):
@@ -570,12 +675,12 @@ class Installer:
             changed.append(recipe.id)
         return changed
 
-    def begin(self, recipe: Recipe, record: dict | None) -> None:
+    def begin(self, recipe: Recipe, record: dict | None, **known) -> None:
         """Record the install just before its first change to the host, so
         what an interrupted install leaves stays romper's to retry or remove,
         while an install refused before that leaves no record at all."""
         if record is None:
-            self.save(recipe.id, self.pending(recipe))
+            self.save(recipe.id, self.pending(recipe) | known)
 
     def pending(self, recipe: Recipe) -> dict:
         record = {
@@ -622,38 +727,44 @@ class Installer:
         os.chmod(deb, 0o644)
         options = ("--no-install-recommends", "--no-remove")
         what = f"installing {recipe.name}"
-        plan = self.system.simulate("install", *options, str(deb))
-        app = {
-            key
-            for key in plan["install"] | plan["upgrade"]
-            if key.split(":")[0] == source.package
-        }
-        self.check_apt_plan(plan, app, what)
-        self.begin(recipe, record)
-        # The package's scripts read these, so they go in just before it.
-        if source.defaults_file:
-            self.put(Path(source.defaults_file), source.defaults_text, 0o644)
-        for line in source.debconf:
-            self.system.run(["debconf-set-selections"], input=line + "\n")
-        before = self.system.installed_packages()
-        failure = None
-        try:
-            self.system.apt("install", "-y", "-qq", *options, str(deb))
-        except AppError as error:
-            failure = error
-        # Recorded even when apt failed part way, so a retry still knows them.
-        after = self.system.installed_packages()
-        self.set_owned_packages(self.owned_packages() | (set(after) - set(before)))
-        self.check_changes(before, after, app, what)
-        if failure is not None:
-            raise failure
+        with self.system.package_lock():
+            plan = self.system.simulate("install", *options, str(deb))
+            app = {
+                key
+                for key in plan["install"] | plan["upgrade"]
+                if key.split(":")[0] == source.package
+            }
+            if len(app) != 1:
+                raise AppError(
+                    f"apt's plan for {deb.name} does not install {source.package}"
+                )
+            self.check_apt_plan(plan, app, what)
+            (key,) = app
+            self.begin(recipe, record, package_key=key)
+            # The package's scripts read these, so they go in just before it.
+            if source.defaults_file:
+                self.put(Path(source.defaults_file), source.defaults_text, 0o644)
+            for line in source.debconf:
+                self.system.run(["debconf-set-selections"], input=line + "\n")
+            before = self.system.installed_packages()
+            failure = None
+            try:
+                self.system.apt("install", "-y", "-qq", *options, str(deb))
+            except AppError as error:
+                failure = error
+            # Recorded even when apt failed part way, so a retry still knows them.
+            after = self.system.installed_packages()
+            self.set_owned_packages(self.owned_packages() | (set(after) - set(before)))
+            self.check_changes(before, after, app, what)
+            if failure is not None:
+                raise failure
         self.record_package(source.package)
         installed = self.system.dpkg_version(source.package)
         if installed != recipe.version:
             raise AppError(f"{source.package} is at {installed}, not {recipe.version}")
         binary = Path(source.binary)
         self._check_binary(recipe, binary)
-        return {"package": source.package, **self._stamp(binary)}
+        return {"package": source.package, "package_key": key, **self._stamp(binary)}
 
     def _install_binary(self, recipe: Recipe, work: Path, record: dict | None) -> dict:
         download = work / recipe.command
@@ -823,20 +934,31 @@ class Installer:
             )
         self.log(f"==> Removing {recipe.name}")
         fmt = record.get("format", recipe.source.format)
+        stopped = self.system.stop_processes(app_roots(recipe, record))
+        if stopped:
+            self.log(f"    stopped {stopped} running {recipe.name} processes")
         if fmt == "deb":
             package = record["package"]
+            key = record.get("package_key") or f"{package}:{self.system.native_arch()}"
             what = f"removing {recipe.name}"
-            before = self.system.installed_packages()
-            app = {key for key in before if key.split(":")[0] == package}
-            self.purge(app, before, what)
-            self.drop_package(package)
-            owned = self.owned_packages() - app
-            self.set_owned_packages(owned)
-            # Then what any app's install added that nothing needs any more.
-            leftovers = owned & self.system.autoremovable()
-            if leftovers:
-                self.purge(leftovers, self.system.installed_packages(), what)
-                self.set_owned_packages(owned - leftovers)
+            with self.system.package_lock():
+                # Any state but absent: an interrupted install may have left it
+                # unpacked or half configured.
+                if self.system.package_status(key) is not None:
+                    self.purge({key}, self.system.installed_packages(), what)
+                left = self.system.package_status(key)
+                if left is not None:
+                    raise AppError(
+                        f"{key} is still {left} after the purge; romper kept its record"
+                    )
+                self.drop_package(package)
+                owned = self.owned_packages() - {key}
+                self.set_owned_packages(owned)
+                # Then what any app's install added that nothing needs any more.
+                leftovers = owned & self.system.autoremovable()
+                if leftovers:
+                    self.purge(leftovers, self.system.installed_packages(), what)
+                    self.set_owned_packages(owned - leftovers)
             if recipe.source.defaults_file:
                 self.unput(Path(recipe.source.defaults_file))
         elif fmt == "script":
@@ -862,8 +984,14 @@ class Installer:
             return
         plan = self.system.simulate("purge", *sorted(keys))
         self.check_apt_plan(plan, keys, what)
-        self.system.apt("purge", "-y", "-qq", *sorted(keys))
+        failure = None
+        try:
+            self.system.apt("purge", "-y", "-qq", *sorted(keys))
+        except AppError as error:
+            failure = error
         self.check_changes(before, self.system.installed_packages(), keys, what)
+        if failure is not None:
+            raise failure
 
     def remove_profile(self, name: str) -> None:
         path = APPARMOR / name
