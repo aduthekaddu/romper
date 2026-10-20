@@ -116,6 +116,12 @@ def install(remote: Remote, repo: Path, settings: Path, *, tty: bool) -> int:
 
 def uninstall(remote: Remote, repo: Path, *, cloudflare: bool, tty: bool) -> int:
     remote.output(["true"])
-    args = ["--cloudflare"] if cloudflare else []
-    data = bundle(repo / "remote")
-    return run_staged(remote, data, "remove", "uninstall.sh", *args, tty=tty)
+    if not cloudflare:
+        data = bundle(repo / "remote")
+        return run_staged(remote, data, "remove", "uninstall.sh", tty=tty)
+    # An earlier plain uninstall may have removed /opt/romper, so send the
+    # wheel that deletes the Cloudflare resources along with the script.
+    with tempfile.TemporaryDirectory(prefix="romper-wheel-") as out:
+        wheel = build_wheel(repo, Path(out))
+        data = bundle(repo / "remote", {wheel.name: wheel})
+    return run_staged(remote, data, "remove", "uninstall.sh", "--cloudflare", tty=tty)

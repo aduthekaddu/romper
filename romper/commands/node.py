@@ -83,14 +83,8 @@ def run_env(args: argparse.Namespace) -> int:
 
 def run_cloudflare(args: argparse.Namespace) -> int:
     try:
-        settings = config.load(args.config)
-        if args.check:
-            token = host.secret(cloudflare.API_TOKEN, "Cloudflare API token")
-            api = cloudflare.Api(token)
-            facts = cloudflare.Provisioner(api, settings).check()
-            print(json.dumps(facts, indent=2))
-            return 0
         if args.delete:
+            # Deleting needs only the saved record and the token, not settings.
             state = host.read_json(cloudflare.STATE)
             token = host.secret(cloudflare.API_TOKEN, "Cloudflare API token")
             deleted = cloudflare.delete_created(cloudflare.Api(token), state)
@@ -99,6 +93,13 @@ def run_cloudflare(args: argparse.Namespace) -> int:
                 "Kept the Zero Trust team and the one-time PIN login, which "
                 "other Access apps on the account may use."
             )
+            return 0
+        settings = config.load(args.config)
+        if args.check:
+            token = host.secret(cloudflare.API_TOKEN, "Cloudflare API token")
+            api = cloudflare.Api(token)
+            facts = cloudflare.Provisioner(api, settings).check()
+            print(json.dumps(facts, indent=2))
             return 0
         token = host.secret(
             cloudflare.API_TOKEN,

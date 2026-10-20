@@ -16,10 +16,20 @@ source "$stage/remote/lib.sh"
 units=(romper-tunnel.service romper-stream.service romper-desktop.service romper-firewall.service)
 
 if ((cloudflare)); then
-  [[ -x /opt/romper/bin/romper ]] ||
-    die '/opt/romper is gone, so romper cannot delete its Cloudflare resources.'
   systemctl stop romper-tunnel.service 2>/dev/null || true
-  /opt/romper/bin/romper node cloudflare --delete
+  if [[ -x /opt/romper/bin/romper ]]; then
+    /opt/romper/bin/romper node cloudflare --delete
+  else
+    # A plain uninstall already removed /opt/romper: run the wheel that
+    # romper uninstall sent with this script.
+    wheels=("$stage"/romper-*.whl)
+    [[ -f ${wheels[0]} ]] || die 'romper uninstall sent no romper wheel to delete with.'
+    lib=$(mktemp -d)
+    trap 'rm -rf "$lib"' EXIT
+    python3 -m zipfile -e "${wheels[0]}" "$lib"
+    PYTHONPATH=$lib python3 -c 'import sys; from romper.cli import main; sys.exit(main())' \
+      node cloudflare --delete
+  fi
 fi
 
 for unit in "${units[@]}"; do

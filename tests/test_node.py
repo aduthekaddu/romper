@@ -10,7 +10,7 @@ import pytest
 
 from romper import config
 from romper.cli import main
-from romper.provision import host, services, ssh, tailscale
+from romper.provision import cloudflare, host, services, ssh, tailscale
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config" / "romper.example.toml"
@@ -101,7 +101,7 @@ def test_bundle_holds_wheel_remote_folder_and_settings(tmp_path):
     wheel.write_bytes(b"wheel")
     remote = tmp_path / "remote"
     shutil.copytree(ROOT / "remote", remote)
-    (remote / "stream" / "__pycache__").mkdir()
+    (remote / "stream" / "__pycache__").mkdir(exist_ok=True)
     (remote / "stream" / "__pycache__" / "web.pyc").write_bytes(b"")
     data = ssh.bundle(remote, {wheel.name: wheel, "romper.toml": EXAMPLE})
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
@@ -148,14 +148,53 @@ def test_install_stages_runs_the_installer_with_sudo_and_cleans_up(monkeypatch):
     assert fake.commands[-1] == f"rm -rf -- {stage}"
 
 
-def test_uninstall_sends_only_the_remote_folder_and_passes_cloudflare():
+def fake_wheel(repo, out, runner=None):
+    wheel = out / "romper-0.1.0-py3-none-any.whl"
+    wheel.write_bytes(b"wheel")
+    return wheel
+
+
+def bundled_names(monkeypatch, cloudflare: bool) -> tuple[list, list]:
+    sent = []
+    original = ssh.bundle
+
+    def bundle(remote_dir, files=None):
+        sent.append(sorted(files or {}))
+        return original(remote_dir, files)
+
+    monkeypatch.setattr(ssh, "build_wheel", fake_wheel)
+    monkeypatch.setattr(ssh, "bundle", bundle)
     fake = FakeSsh()
     remote = ssh.Remote("ubuntu@host", runner=fake)
-    assert ssh.uninstall(remote, ROOT, cloudflare=True, tty=False) == 0
+    assert ssh.uninstall(remote, ROOT, cloudflare=cloudflare, tty=False) == 0
+    return sent[0], fake.commands
+
+
+def test_uninstall_sends_the_remote_folder_only(monkeypatch):
+    sent, commands = bundled_names(monkeypatch, cloudflare=False)
     stage = "/tmp/romper-setup.AbCd1234"
-    assert (
-        f"sudo bash {stage}/remote/uninstall.sh {stage} --cloudflare" in fake.commands
+    assert sent == []
+    assert f"sudo bash {stage}/remote/uninstall.sh {stage}" in commands
+
+
+def test_uninstall_cloudflare_also_sends_the_wheel_that_deletes(monkeypatch):
+    sent, commands = bundled_names(monkeypatch, cloudflare=True)
+    stage = "/tmp/romper-setup.AbCd1234"
+    assert sent == ["romper-0.1.0-py3-none-any.whl"]
+    assert f"sudo bash {stage}/remote/uninstall.sh {stage} --cloudflare" in commands
+
+
+def test_cloudflare_delete_needs_no_settings_file(monkeypatch, tmp_path, capsys):
+    deleted = []
+    monkeypatch.setattr(host, "secret", lambda name, label: "token")
+    monkeypatch.setattr(host, "read_json", lambda path: {"created": {}})
+    monkeypatch.setattr(
+        cloudflare, "delete_created", lambda api, state: deleted.append(state) or []
     )
+    missing = tmp_path / "romper.toml"
+    assert main(["node", "cloudflare", "--delete", "--config", str(missing)]) == 0
+    assert deleted == [{"created": {}}]
+    assert "Deleted from Cloudflare: nothing" in capsys.readouterr().out
 
 
 def test_an_unexpected_staging_path_is_refused():
