@@ -1,6 +1,5 @@
 """romper stop: [host] stop streaming; the desktop session keeps running."""
 
-import os
 import sys
 
 from romper.provision import services
@@ -16,9 +15,8 @@ def register(subparsers) -> None:
 
 
 def run(args) -> int:
-    if os.geteuid() != 0:
-        os.execvp("sudo", ["sudo", "--", sys.argv[0], *sys.argv[1:]])
     try:
+        services.become_root()
         services.Services({}).stop()
     except services.ServiceError as error:
         print(f"romper: {error}", file=sys.stderr)

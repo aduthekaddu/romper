@@ -338,3 +338,14 @@ def test_env_file_values_are_unquoted(tmp_path):
         "ROMPER_HOSTNAME": "romper.example.com",
         "ROMPER_DISPLAY": ":77",
     }
+
+
+@pytest.mark.parametrize("command", ["start", "stop"])
+def test_start_and_stop_explain_when_sudo_cannot_run(monkeypatch, capsys, command):
+    def no_sudo(file, argv):
+        raise FileNotFoundError(2, "No such file or directory", file)
+
+    monkeypatch.setattr(services.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(services.os, "execvp", no_sudo)
+    assert main([command]) == 1
+    assert "needs root, and sudo did not run" in capsys.readouterr().err

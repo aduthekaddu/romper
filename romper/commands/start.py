@@ -1,6 +1,5 @@
 """romper start: [host] start streaming the desktop."""
 
-import os
 import sys
 
 from romper.provision import services
@@ -15,9 +14,8 @@ def register(subparsers) -> None:
 
 
 def run(args) -> int:
-    if os.geteuid() != 0:
-        os.execvp("sudo", ["sudo", "--", sys.argv[0], *sys.argv[1:]])
     try:
+        services.become_root()
         started = services.Services(services.read_env()).start()
     except (OSError, services.ServiceError) as error:
         print(f"romper: {error}", file=sys.stderr)

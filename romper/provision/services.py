@@ -1,7 +1,9 @@
 """Start and stop romper's systemd units on the host."""
 
+import os
 import shlex
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -22,6 +24,18 @@ Runner = Callable[..., subprocess.CompletedProcess]
 
 class ServiceError(RuntimeError):
     pass
+
+
+def become_root() -> None:
+    """Run this command again with sudo unless it already runs as root."""
+    if os.geteuid() == 0:
+        return
+    try:
+        os.execvp("sudo", ["sudo", "--", sys.argv[0], *sys.argv[1:]])
+    except OSError as error:
+        raise ServiceError(
+            f"this command needs root, and sudo did not run: {error}"
+        ) from None
 
 
 def read_env(path: Path = ENV) -> dict[str, str]:
