@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+usage() {
+  cat <<'EOF'
+Usage: host-diff.sh [snapshot]
+       host-diff.sh compare BEFORE AFTER [PACKAGES]
+
+snapshot (run as root on the host) prints one line per listening socket,
+unit file, running service, installed package, account, nftables table and
+the Tailscale serve config. Pipe it to a file before and after setup.
+
+compare (runs anywhere) prints each line that changed between two snapshots,
+marked "ok" when romper owns it and "UNEXPECTED" otherwise, and exits 1 if
+any line is unexpected. PACKAGES is the list of packages romper installed by
+name (/var/lib/romper/packages on the host); a new package passes when it is
+on that list or was installed as a dependency.
+EOF
+}
+
+unit_of_pid() {
+  local line part unit=-
+  [[ -r /proc/$1/cgroup ]] || {
+    echo -
+    return
+  }
+  while IFS= read -r line; do
+    IFS=/ read -ra parts <<<"${line#*::}"
+    for part in "${parts[@]}"; do
+      [[ $part == *.service || $part == *.scope ]] && unit=$part
+    done
+  done </proc/"$1"/cgroup
+  echo "$unit"
+}
+
+sockets() {
+  local low high netid local_addr process port name pid
+  read -r low high </proc/sys/net/ipv4/ip_local_port_range
+  while read -r netid _ _ _ local_addr _ process; do
+    port=${local_addr##*:}
+    if [[ $port =~ ^[0-9]+$ ]] && ((port >= low && port <= high)); then
+      local_addr="${local_addr%:*}:ephemeral"
+    fi
+    name=- pid=
+    if [[ $process =~ \(\"([^\"]+)\",pid=([0-9]+) ]]; then
+      name=${BASH_REMATCH[1]}
+      pid=${BASH_REMATCH[2]}
+    fi
+    echo "socket $netid $local_addr $(unit_of_pid "${pid:-0}") $name"
+  done < <(ss -Htulnp)
+}
+
+units() {
+  systemctl list-unit-files --no-legend --no-pager | awk '{print "unit-file", $1, $2}'
+  systemctl list-units --type=service --state=running --no-legend --no-pager --plain |
+    awk '{print "unit-running", $1}'
+}
+
+packages() {
+  local arch
+  arch=$(dpkg --print-architecture)
+  join -a 1 -e manual -o 1.1,1.2,2.2 \
+    <(dpkg-query -W -f '${db:Status-Abbrev} ${binary:Package} ${Version}\n' |
+      awk -v arch=":$arch" '$1 == "ii" { sub(arch "$", "", $2); print $2, $3 }' | sort) \
+    <(apt-mark showauto | sed "s/:$arch\$//" | awk '{print $1, "auto"}' | sort) |
+    awk '{print "package", $1, $2, $3}'
+}
+
+accounts() {
+  getent passwd | awk -F: '{print "account", $1, $3}'
+}
+
+nft_tables() {
+  local family name
+  while read -r _ family name; do
+    echo "nft-table $family $name $(nft -s list table "$family" "$name" | sha256sum | cut -c1-16)"
+  done < <(nft list tables)
+}
+
+tailscale_serve() {
+  if command -v tailscale >/dev/null; then
+    echo "tailscale-serve $(tailscale serve status --json | jq -cS .)"
+  else
+    echo "tailscale-serve absent"
+  fi
+}
+
+snapshot() {
+  [[ $EUID -eq 0 ]] || {
+    echo 'host-diff.sh snapshot needs root.' >&2
+    exit 1
+  }
+  {
+    sockets
+    units
+    packages
+    accounts
+    nft_tables
+    tailscale_serve
+  } | sort -u
+}
+
+allowed() {
+  local sign=$1 section=$2 name=$3 rest=$4 packages=$5 before=$6
+  case $section in
+    unit-file | unit-running) [[ $name == romper-* ]] ;;
+    socket) [[ $(awk '{print $2}' <<<"$rest") == romper-* ]] ;;
+    account) [[ $name == romper || $name == romper-* ]] ;;
+    nft-table) [[ $(awk '{print $1}' <<<"$rest") == romper ]] ;;
+    package)
+      [[ $sign == + ]] || return 1
+      grep -q "^package $name " "$before" && return 1
+      [[ $rest == *' auto' ]] && return 0
+      [[ -n $packages ]] && grep -qxF "$name" "$packages"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+compare() {
+  local before=$1 after=$2 packages=${3-} line sign section name rest bad=0
+  while IFS= read -r line; do
+    sign=${line:0:1}
+    read -r section name rest <<<"${line:2}"
+    if allowed "$sign" "$section" "$name" "$rest" "$packages" "$before"; then
+      echo "ok          $sign $section $name $rest"
+    else
+      echo "UNEXPECTED  $sign $section $name $rest"
+      bad=1
+    fi
+  done < <(diff <(sort "$before") <(sort "$after") | sed -n 's/^</-/p; s/^>/+/p')
+  if ((bad)); then
+    echo 'Changes outside romper found.' >&2
+    return 1
+  fi
+  echo 'Every change belongs to romper.'
+}
+
+case ${1-snapshot} in
+  snapshot) snapshot ;;
+  compare)
+    (($# == 3 || $# == 4)) || {
+      usage >&2
+      exit 2
+    }
+    compare "$2" "$3" "${4-}"
+    ;;
+  -h | --help) usage ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
