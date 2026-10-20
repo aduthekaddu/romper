@@ -30,6 +30,16 @@ from pathlib import Path
 
 from playwright.async_api import async_playwright
 
+# As romper's setup: a connection that dies quietly fails instead of hanging.
+OPTIONS = (
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ServerAliveInterval=30",
+    "-o",
+    "ServerAliveCountMax=6",
+)
+
 # Copies bytes between stdin/stdout and the stream port, as the romper user.
 RELAY = """
 import os, socket, sys, threading
@@ -67,11 +77,11 @@ class Host:
         self.master: subprocess.Popen | None = None
 
     def base(self) -> list[str]:
-        return ["ssh", "-T", "-o", "BatchMode=yes", "-S", self.control, self.host]
+        return ["ssh", "-T", *OPTIONS, "-S", self.control, self.host]
 
     def open(self) -> None:
         self.master = subprocess.Popen(
-            ["ssh", "-M", "-N", "-T", "-o", "BatchMode=yes", "-o", "ControlPersist=no"]
+            ["ssh", "-M", "-N", "-T", *OPTIONS, "-o", "ControlPersist=no"]
             + ["-S", self.control, self.host]
         )
         for _ in range(100):

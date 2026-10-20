@@ -94,6 +94,7 @@ def test_ssh_destinations_cannot_smuggle_options(bad):
 def test_remote_commands_are_quoted_for_the_remote_shell():
     argv = ssh.Remote("ubuntu@host").argv(["echo", "a b;c"], tty=True)
     assert argv[:2] == ["ssh", "-t"]
+    assert "ServerAliveInterval=30" in argv and "BatchMode=yes" in argv
     assert argv[-2:] == ["ubuntu@host", "echo 'a b;c'"]
 
 
