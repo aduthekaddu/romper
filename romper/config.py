@@ -7,6 +7,7 @@ from pathlib import Path
 
 DNS_NAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
+APP_ID = re.compile(r"[a-z][a-z0-9-]{0,30}")
 
 
 class ConfigError(ValueError):
@@ -23,6 +24,8 @@ class Config:
     max_height: int
     stream_port: int
     tunnel_metrics_port: int
+    # The catalog apps setup installs; None means all of them.
+    apps: tuple[str, ...] | None = None
 
     def env(self) -> dict[str, str]:
         """The settings the host's scripts and units read, as shell variables."""
@@ -33,6 +36,7 @@ class Config:
             "ROMPER_MAX_HEIGHT": str(self.max_height),
             "ROMPER_STREAM_PORT": str(self.stream_port),
             "ROMPER_TUNNEL_METRICS_PORT": str(self.tunnel_metrics_port),
+            "ROMPER_APPS": "all" if self.apps is None else " ".join(self.apps),
         }
 
 
@@ -77,6 +81,15 @@ def parse(data: dict) -> Config:
     metrics_port = _integer(ports, "ports", "tunnel_metrics", 8781, 1024, 65535)
     if stream_port == metrics_port:
         raise ConfigError("ports.stream and ports.tunnel_metrics must differ")
+    install = _section(data, "apps").get("install", "all")
+    if install == "all":
+        apps = None
+    elif isinstance(install, list) and all(
+        isinstance(app, str) and APP_ID.fullmatch(app) for app in install
+    ):
+        apps = tuple(install)
+    else:
+        raise ConfigError('apps.install must be "all" or a list of app ids')
     return Config(
         hostname=hostname,
         zone=zone,
@@ -86,6 +99,7 @@ def parse(data: dict) -> Config:
         max_height=max_height,
         stream_port=stream_port,
         tunnel_metrics_port=metrics_port,
+        apps=apps,
     )
 
 

@@ -19,6 +19,16 @@ STAGE = re.compile(r"/tmp/romper-[a-z]+\.[A-Za-z0-9]{8}")
 SKIP = {"__pycache__", ".DS_Store"}
 
 Runner = Callable[..., subprocess.CompletedProcess]
+# A connection that dies quietly, as when the Mac sleeps or changes network,
+# ends setup after about three minutes instead of leaving it waiting forever.
+OPTIONS = (
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ServerAliveInterval=30",
+    "-o",
+    "ServerAliveCountMax=6",
+)
 
 
 class RemoteError(RuntimeError):
@@ -36,7 +46,7 @@ class Remote:
 
     def argv(self, command: Sequence[str], *, tty: bool = False) -> list[str]:
         mode = "-t" if tty else "-T"
-        return ["ssh", mode, "-o", "BatchMode=yes", self.host, shlex.join(command)]
+        return ["ssh", mode, *OPTIONS, self.host, shlex.join(command)]
 
     def output(self, command: Sequence[str], *, data: bytes | None = None) -> str:
         """Run a command, fail on a non-zero exit, and return its stdout."""
@@ -109,7 +119,11 @@ def install(remote: Remote, repo: Path, settings: Path, *, tty: bool) -> int:
     remote.output(["true"])
     with tempfile.TemporaryDirectory(prefix="romper-wheel-") as out:
         wheel = build_wheel(repo, Path(out))
-        files = {wheel.name: wheel, "romper.toml": settings}
+        files = {
+            wheel.name: wheel,
+            "romper.toml": settings,
+            "catalog": repo / "catalog",
+        }
         data = bundle(repo / "remote", files)
     return run_staged(remote, data, "setup", "install.sh", tty=tty)
 

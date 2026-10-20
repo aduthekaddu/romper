@@ -78,3 +78,78 @@ def test_compare_flags_a_dependency_romper_did_not_pull_in(tmp_path):
     result = compare(tmp_path, BEFORE + "package libunrelated 1.0 auto\n")
     assert result.returncode == 1
     assert "UNEXPECTED  + package libunrelated" in result.stdout
+
+
+def test_compare_accepts_profiles_and_keyrings_an_allow_file_lists(tmp_path):
+    (tmp_path / "expected").write_text(
+        "apparmor-profile chatgpt\nkeyring /usr/share/keyrings/chatgpt.gpg\n"
+    )
+    after = BEFORE + (
+        "apparmor-profile chatgpt unconfined\n"
+        "apparmor-profile romper-hermes-desktop unconfined\n"
+        "keyring /usr/share/keyrings/chatgpt.gpg 1234\n"
+    )
+    (tmp_path / "before").write_text(BEFORE)
+    (tmp_path / "after").write_text(after)
+    result = subprocess.run(
+        ["bash", str(REMOTE / "host-diff.sh"), "compare"]
+        + [str(tmp_path / n) for n in ("before", "after", "expected")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.count("ok  ") == 3
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "apparmor-profile cursor_sandbox unconfined",
+        "apt-source /etc/apt/sources.list.d/chatgpt.sources 1234",
+        "apt-conf /etc/apt/apt.conf.d/50claude-desktop 1234",
+        "keyring /usr/share/keyrings/anysphere.gpg 1234",
+    ],
+)
+def test_compare_flags_apt_and_apparmor_entries_no_allow_file_lists(tmp_path, line):
+    result = compare(tmp_path, BEFORE + line + "\n")
+    assert result.returncode == 1
+    assert f"UNEXPECTED  + {line}" in result.stdout
+
+
+def test_an_allow_file_never_covers_a_change_to_an_existing_entry(tmp_path):
+    before = BEFORE + "keyring /usr/share/keyrings/chatgpt.gpg 1111\n"
+    after = BEFORE + "keyring /usr/share/keyrings/chatgpt.gpg 2222\n"
+    (tmp_path / "before").write_text(before)
+    (tmp_path / "after").write_text(after)
+    (tmp_path / "expected").write_text("keyring /usr/share/keyrings/chatgpt.gpg\n")
+    result = subprocess.run(
+        ["bash", str(REMOTE / "host-diff.sh"), "compare"]
+        + [str(tmp_path / n) for n in ("before", "after", "expected")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "UNEXPECTED  + keyring /usr/share/keyrings/chatgpt.gpg 2222" in result.stdout
+
+
+def test_a_profile_file_is_allowed_only_when_new_and_listed(tmp_path):
+    (tmp_path / "expected").write_text("apparmor-file /etc/apparmor.d/chatgpt\n")
+    after = BEFORE + (
+        "apparmor-file /etc/apparmor.d/chatgpt 1234\n"
+        "apparmor-file /etc/apparmor.d/romper-codex-bwrap 5678\n"
+        "apparmor-file /etc/apparmor.d/unlisted 9999\n"
+    )
+    (tmp_path / "before").write_text(BEFORE)
+    (tmp_path / "after").write_text(after)
+    result = subprocess.run(
+        ["bash", str(REMOTE / "host-diff.sh"), "compare"]
+        + [str(tmp_path / n) for n in ("before", "after", "expected")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert result.stdout.count("ok  ") == 2
+    assert "UNEXPECTED  + apparmor-file /etc/apparmor.d/unlisted" in result.stdout

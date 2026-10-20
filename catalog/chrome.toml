@@ -1,0 +1,31 @@
+# Google Chrome, from Google's apt pool. Pin a new version together with the
+# SHA256 from https://dl.google.com/linux/chrome/deb/dists/stable/main/binary-amd64/Packages.
+name = "Google Chrome"
+kind = "gui"
+version = "155.0.8059.84-1"
+launch = ["google-chrome-stable"]
+window = "Google Chrome"
+icon = "google-chrome"
+
+[source]
+format = "deb"
+package = "google-chrome-stable"
+binary = "/opt/google/chrome/chrome"
+# The package adds Google's apt repository, and a daily job re-adds it,
+# unless this file says no. romper updates Chrome itself.
+defaults = { file = "/etc/default/google-chrome", text = """
+repo_add_once="false"
+repo_reenable_on_distupgrade="false"
+""" }
+
+[source.x86_64]
+url = "https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_155.0.8059.84-1_amd64.deb"
+sha256 = "8fbd2ae69cdf7ee98b7513c3396a7b5e06f974f8625fdd590df3091dd0c3e9de"
+binary_sha256 = "cb19b59995072b86cc7f887b3b1c7ab1f63518a7f2ed9f0d33249e1a040e2c76"
+
+[sandbox]
+# Ubuntu's apparmor package ships this profile for /opt/google/chrome/chrome.
+apparmor = "chrome"
+
+[adds]
+keyrings = ["/usr/share/keyrings/google-chrome.gpg"]

@@ -1,0 +1,26 @@
+# Hermes Agent ships only an install script. romper runs the script from the
+# pinned commit (tag v0.22.2) as the romper user, then checks that the
+# checkout it made is at that commit.
+name = "Hermes Agent"
+kind = "cli"
+version = "0.22.2"
+command = "hermes"
+window = "Hermes Agent"
+icon = "romper-hermes"
+
+[source]
+format = "script"
+commit = "d923a5eb487a17c0a68801bba9ef0f56c81040a8"
+checkout = "~/.hermes/hermes-agent"
+binary = "~/.hermes/hermes-agent/.hermes/bin/hermes"
+# --non-interactive skips the setup questions and the gateway service.
+args = ["--commit", "d923a5eb487a17c0a68801bba9ef0f56c81040a8", "--non-interactive"]
+
+[source.x86_64]
+url = "https://raw.githubusercontent.com/NousResearch/hermes-agent/d923a5eb487a17c0a68801bba9ef0f56c81040a8/scripts/install.sh"
+sha256 = "f4cdb0e20f1aca2c3871a76b962fd4db61510f549cf973759c753ac13349beb5"
+
+[signin]
+# hermes setup and the desktop save every provider key or login here; the
+# .env the installer writes holds only defaults.
+files = ["~/.hermes/auth.json", "~/.hermes/nous_auth.json", "~/.hermes/shared/nous_auth.json"]

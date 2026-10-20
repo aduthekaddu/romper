@@ -1,0 +1,36 @@
+# Cursor, from its versioned download. Cursor publishes no digest: the SHA256
+# below was taken from the download and checked against the S3 multipart ETag
+# of the same object. Find new versions with
+# https://cursor.com/api/download?platform=linux-x64&releaseTrack=stable.
+name = "Cursor"
+kind = "gui"
+version = "3.25.9-1792103067"
+launch = ["/usr/share/cursor/cursor"]
+window = "Cursor"
+icon = "co.anysphere.cursor"
+
+[source]
+format = "deb"
+package = "cursor"
+binary = "/usr/share/cursor/cursor"
+# The package adds Cursor's apt repository unless debconf says no.
+debconf = ["cursor cursor/add-cursor-repo boolean false"]
+
+[source.x86_64]
+url = "https://downloads.cursor.com/production/5d4df965746c5d09740842fc0f1331ba1c15783d/linux/x64/deb/amd64/deb/cursor_3.25.9_amd64.deb"
+sha256 = "d5693eb26a0acd3fbea3b9cbc31d1e5659edc8d8804c98935d7ededba69b5acb"
+binary_sha256 = "0636c96f07de2c74a3eaf8692fc1743d81259c0bf66c8ebde7f7179211a8aff9"
+
+[sandbox]
+# The package ships chrome-sandbox setuid root, which Chromium uses when user
+# namespaces are limited. Its cursor-sandbox profiles confine Cursor's agent
+# sandbox helper.
+setuid_helper = "/usr/share/cursor/chrome-sandbox"
+
+[adds]
+apparmor = ["cursor_sandbox", "cursor_sandbox_remote", "cursor_sandbox_agent_cli"]
+apparmor_files = ["/etc/apparmor.d/cursor-sandbox"]
+
+[signin]
+# Cursor stores its access token in this SQLite file after sign-in.
+sqlite = { file = "~/.config/Cursor/User/globalStorage/state.vscdb", query = "SELECT 1 FROM ItemTable WHERE key = 'cursorAuth/accessToken' AND length(value) > 0" }

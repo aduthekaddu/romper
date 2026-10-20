@@ -4,7 +4,7 @@ A remote desktop where you and your agents work on a whole Linux machine from a 
 
 romper sets up an Ubuntu machine with a full desktop, streams it to your browser behind Cloudflare Access, and installs agent apps such as Claude Desktop, ChatGPT/Codex, Cursor and Hermes, along with their CLIs. Agents on other machines can drive the desktop through a computer-use MCP server over Tailscale. romper also keeps encrypted backups and tracks usage and cost across your agents and machines.
 
-Status: early development. The desktop node (slice 2) installs; agent apps, backups, the MCP server and the usage ledger come in later slices. See [docs/plan.md](docs/plan.md) for the slices and [docs/decisions.md](docs/decisions.md) for the reasons behind them.
+Status: early development. The desktop node (slice 2) and the app catalog (slice 3) install; backups, the MCP server and the usage ledger come in later slices. See [docs/plan.md](docs/plan.md) for the slices and [docs/decisions.md](docs/decisions.md) for the reasons behind them.
 
 ## Install
 
@@ -31,10 +31,35 @@ You need:
 
    setup sends the token to the host, which keeps it in `/etc/romper/secrets/`, readable by root only. setup never writes it on your Mac. On a host without Tailscale, setup also asks for a Tailscale auth key. Run setup again at any time to update the host. It asks only for what the host does not have yet.
 4. Open `https://HOSTNAME` in your browser. Cloudflare Access sends a code to the email in `romper.toml`. After you enter it, the desktop fills the window.
+5. Sign in to each app once, on the desktop. See [Apps](#apps).
 
 ### Root access for agents
 
 With `agent_root = true` in `romper.toml`, the `romper` account gets passwordless sudo and polkit approval, so agents on the desktop can administer the machine. Anyone who passes Access, or controls the `romper` account, then has root on the host. It is off by default.
+
+### Apps
+
+setup installs the apps listed under `[apps]` in `romper.toml`, all of them by default. Each one has a recipe in [catalog/](catalog/) that pins its version and the SHA256 of its download, and setup refuses a download that does not match.
+
+- Desktop apps: Google Chrome, Claude, ChatGPT (with Codex), Cursor and Hermes Desktop.
+- CLIs: Claude Code (`claude`), Codex (`codex`), OpenCode (`opencode`), Grok Build (`grok`) and Hermes Agent (`hermes`).
+
+Each app gets an icon in the dock. A CLI's icon opens it in a terminal. The CLIs are on the `romper` account's PATH only, so other accounts on the host keep their own versions.
+
+The apps do not update themselves: romper turns their updaters off and keeps their vendors' apt sources out. To update, change a recipe's version and SHA256 together, run `./setup HOST`, then:
+
+- `[host]` `romper apps update --all` moves every app to the version its recipe pins. setup itself never changes an installed app's version.
+- `[host]` `romper apps list` shows each app's version, whether it matches its recipe, whether you have signed in, and what keeps its sandbox on. Add `--json` for the details, or `--verify` to hash every binary again.
+- `[host]` `romper apps launch ID` opens an app on the desktop and waits for its window.
+- `[host]` `romper apps remove ID` removes an app and the packages its install added that nothing else needs. Your files in the app's settings folders stay.
+
+#### Sign in
+
+Open each app from the dock and sign in once. A CLI's sign-in opens Chrome on the desktop. `romper apps list` shows `needs sign-in` until you have. Hermes signs in to a model provider: run `hermes setup` in a terminal.
+
+The apps keep their sign-ins in a keyring that opens with the desktop session without a password, and the CLIs keep theirs in files in the `romper` home folder. Anyone who controls the `romper` account can read them.
+
+Hermes Desktop has no published Linux build, so setup builds it from the same pinned Hermes commit as the CLI, as the `romper` user, and installs the result where only root can change it.
 
 ### Day to day
 
@@ -48,6 +73,9 @@ With `agent_root = true` in `romper.toml`, the `romper` account gets passwordles
 - The packages listed in `/var/lib/romper/packages`, installed without recommended extras.
 - `/var/lib/romper`, where setup records each account, unit, firewall table, root-access file, `/etc/romper` folder and Tailscale apt file it creates. Setup refuses to reuse `/etc/romper` or overwrite a Tailscale apt file without its ownership record. With `--cloudflare`, uninstall removes only romper's known files from `/etc/romper` and removes its folders only when empty. It keeps any other files and leaves Tailscale's apt files in place.
 - `/opt/romper`, `/etc/romper`, and the units `romper-desktop`, `romper-stream`, `romper-firewall` and `romper-tunnel`.
+- The apps: their packages and the packages those need, `/opt/romper/apps`, and `/var/lib/romper/apps.json`, which records what each app's install added. For the vendors' packages, `/etc/default/google-chrome`, `/etc/default/claude-desktop` and `/etc/default/chatgpt`, which keep each vendor from adding its apt source, and the AppArmor profiles and apt keyrings those packages install. `romper apps expected` lists those profiles and keyrings.
+- `/etc/profile.d/romper-apps.sh`, which puts the CLIs on the `romper` account's PATH, and two AppArmor profiles that each let one binary use user namespaces for its sandbox: `romper-hermes-desktop` for Hermes Desktop, and `romper-codex-bwrap` for the bubblewrap that Codex runs its commands in, which only root and `romper` may run.
+- In the `romper` home folder: the Hermes checkout in `~/.hermes`, the keyring, and the dock's record of the launchers it added.
 - An nftables table, `inet romper`. It lets only `romper` and `romper-tunnel` connect to romper's loopback ports. It changes no other table.
 - With `agent_root = true`, `/etc/sudoers.d/romper` and `/etc/polkit-1/rules.d/49-romper.rules`.
 
@@ -58,7 +86,8 @@ ssh ubuntu@HOST sudo bash -s < remote/host-diff.sh > before.txt
 ./setup ubuntu@HOST
 ssh ubuntu@HOST sudo bash -s < remote/host-diff.sh > after.txt
 ssh ubuntu@HOST bash -s deps /var/lib/romper/packages < remote/host-diff.sh > deps.txt
-bash remote/host-diff.sh compare before.txt after.txt deps.txt
+ssh ubuntu@HOST romper apps expected > expected.txt
+bash remote/host-diff.sh compare before.txt after.txt deps.txt expected.txt
 ```
 
 ## Develop
@@ -75,6 +104,12 @@ To drive a host's desktop stream in Chrome, check video at three window sizes, a
 
 ```sh
 uv run --group smoke python tests/stream_smoke.py ubuntu@HOST --out smoke/
+```
+
+To open every installed app on the desktop, screenshot each one through the stream, check its sandbox, and compare `romper apps list` with the recipes, run:
+
+```sh
+uv run --group smoke python tests/apps_smoke.py ubuntu@HOST --out smoke/
 ```
 
 ## License

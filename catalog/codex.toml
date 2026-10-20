@@ -1,0 +1,42 @@
+# The Codex CLI, from its GitHub release. Pin a new version together with the
+# asset digest that GitHub lists for codex-x86_64-unknown-linux-musl.tar.gz.
+name = "Codex"
+kind = "cli"
+version = "0.163.0"
+command = "codex"
+window = "Codex"
+icon = "romper-codex"
+# Codex only reports new versions; this turns the startup check off.
+args = ["-c", "check_for_update_on_startup=false"]
+
+[source]
+format = "tar"
+member = "codex-x86_64-unknown-linux-musl"
+
+[source.x86_64]
+url = "https://github.com/openai/codex/releases/download/rust-v0.163.0/codex-x86_64-unknown-linux-musl.tar.gz"
+sha256 = "beb339e8ecd9ba057a6bb2dc81ad8ca474812edfbf0fc5056ca818797648dde4"
+binary_sha256 = "399ff69c431c066e40de318fba45c2b07f45a76b19939d247ee4828fc70c4215"
+
+[signin]
+files = ["~/.codex/auth.json"]
+
+[sandbox]
+apparmor = "romper-codex-bwrap"
+
+# Codex runs agent commands inside bubblewrap. This is the bwrap from the same
+# Codex release. Only root and the romper account may run it, and romper's
+# AppArmor profile lets it, and nothing else, create user namespaces. Its link
+# on romper's PATH serves Codex in the ChatGPT app too.
+[[extra]]
+path = "codex-resources/bwrap"
+member = "bwrap-x86_64-unknown-linux-musl"
+mode = "0750"
+group = "romper"
+link = "bwrap"
+apparmor = "romper-codex-bwrap"
+
+[extra.x86_64]
+url = "https://github.com/openai/codex/releases/download/rust-v0.163.0/bwrap-x86_64-unknown-linux-musl.tar.gz"
+sha256 = "bcc196b1d25dc2c2b912dcedf780b562deb0552f3c50648761ced145c3466a23"
+binary_sha256 = "77360cb751ccedc5971391444ac86a8a33c15b04d6b4a6fe45f5d25496e62c4c"

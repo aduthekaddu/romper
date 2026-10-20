@@ -1,0 +1,31 @@
+# Hermes Desktop publishes no Linux build. Its Linux route is `hermes desktop`,
+# which packages the Electron app from the Hermes checkout. romper runs that
+# build as the romper user from the pinned hermes recipe, copies the packaged
+# app into /opt/romper/apps, where only root can change it, and checks that its
+# executable is the Electron 40.10.2 binary that the pinned commit locks: the
+# SHA256 below is the electron file in electron-v40.10.2-linux-x64.zip, whose
+# own SHA256 matches Electron's SHASUMS256.txt.
+name = "Hermes Desktop"
+kind = "gui"
+version = "0.22.2"
+requires = "hermes"
+window = "^Hermes$"
+icon = "romper-hermes-desktop"
+
+[source]
+format = "build"
+build = ["hermes", "desktop", "--build-only"]
+output = "~/.hermes/hermes-agent/apps/desktop/release/linux-unpacked"
+binary = "Hermes"
+
+[source.x86_64]
+binary_sha256 = "86be74e1f15b848f32112a994a381363a1f295ea50f0b2a761da86017f8b5109"
+
+[sandbox]
+# remote/apparmor/romper-hermes-desktop lets this one binary use user
+# namespaces, so Chromium's sandbox stays on without a setuid helper.
+apparmor = "romper-hermes-desktop"
+
+[signin]
+# The same Hermes sign-in as the hermes recipe.
+files = ["~/.hermes/auth.json", "~/.hermes/nous_auth.json", "~/.hermes/shared/nous_auth.json"]

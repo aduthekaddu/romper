@@ -6,13 +6,14 @@ usage() {
   cat <<'EOF'
 Usage: host-diff.sh [snapshot]
        host-diff.sh deps PACKAGES
-       host-diff.sh compare BEFORE AFTER [DEPS]
+       host-diff.sh compare BEFORE AFTER [ALLOW...]
 
 snapshot (run as root on the host) prints one line per listening socket,
-unit file, running service, installed package, account, nftables table and
-the Tailscale serve config. It folds UDP sockets on ephemeral ports into one
-line and leaves out transient units such as login sessions, because both
-change on their own. Pipe it to a file before and after setup.
+unit file, running service, installed package, account, nftables table,
+loaded AppArmor profile, AppArmor profile file, apt source, apt setting and
+apt keyring, and the Tailscale serve config. It folds UDP sockets on ephemeral
+ports into one line and leaves out transient units such as login sessions,
+because both change on their own. Pipe it to a file before and after setup.
 
 deps (run on the host) prints the packages in PACKAGES, the list romper
 installed by name (/var/lib/romper/packages), and every installed package
@@ -20,8 +21,10 @@ they depend on.
 
 compare (runs anywhere) prints each line that changed between two snapshots,
 marked "ok" when romper owns it and "UNEXPECTED" otherwise, and exits 1 if
-any line is unexpected. A new package passes only when it is in DEPS, the
-output of deps.
+any line is unexpected. Each ALLOW file lists what romper may add: a bare
+name is a package (the output of deps), and a line such as
+"apparmor-profile NAME" or "keyring PATH" (the output of romper apps
+expected) allows that entry. A new package passes only when it is listed.
 EOF
 }
 
@@ -87,6 +90,46 @@ nft_tables() {
   done < <(nft list tables)
 }
 
+# A profile name may hold spaces ("MongoDB Compass"); \040 keeps it one word.
+apparmor_profiles() {
+  local profiles=/sys/kernel/security/apparmor/profiles name mode
+  if [[ ! -r $profiles ]]; then
+    echo 'apparmor-profile absent'
+    return
+  fi
+  while IFS= read -r name; do
+    mode=${name##* (}
+    name=${name% (*}
+    echo "apparmor-profile ${name// /\\040} ${mode%)}"
+  done <"$profiles"
+}
+
+# Profile files, loaded or not, apart from the folders of abstractions.
+apparmor_files() {
+  local path
+  for path in /etc/apparmor.d/*; do
+    if [[ -f $path ]]; then
+      echo "apparmor-file $path $(sha256sum <"$path" | cut -c1-16)"
+    fi
+  done
+}
+
+apt_files() {
+  local section path
+  for section in apt-source apt-conf keyring; do
+    case $section in
+      apt-source) set -- /etc/apt/sources.list /etc/apt/sources.list.d/* ;;
+      apt-conf) set -- /etc/apt/apt.conf.d/* ;;
+      keyring) set -- /etc/apt/trusted.gpg /etc/apt/trusted.gpg.d/* /etc/apt/keyrings/* /usr/share/keyrings/* ;;
+    esac
+    for path; do
+      if [[ -f $path ]]; then
+        echo "$section $path $(sha256sum <"$path" | cut -c1-16)"
+      fi
+    done
+  done
+}
+
 deps() {
   local arch names=()
   arch=$(dpkg --print-architecture)
@@ -116,32 +159,52 @@ snapshot() {
     packages
     accounts
     nft_tables
+    apparmor_profiles
+    apparmor_files
+    apt_files
     tailscale_serve
   } | sort -u
 }
 
+# new SECTION NAME BEFORE succeeds when BEFORE has no entry of that name: an
+# allow file covers what an app adds, never a change to what was there.
+new() { ! grep -qF "$1 $2 " "$3"; }
+
+# listed LINE succeeds when an ALLOW file holds LINE.
+listed() {
+  local file
+  for file in ${allow[@]+"${allow[@]}"}; do
+    grep -qxF "$1" "$file" && return 0
+  done
+  return 1
+}
+
 allowed() {
-  local sign=$1 section=$2 name=$3 rest=$4 packages=$5 before=$6
+  local sign=$1 section=$2 name=$3 rest=$4 before=$5
   case $section in
     unit-file | unit-running) [[ $name == romper-* ]] ;;
     socket) [[ $(awk '{print $2}' <<<"$rest") == romper-* ]] ;;
     account) [[ $name == romper || $name == romper-* ]] ;;
     nft-table) [[ $(awk '{print $1}' <<<"$rest") == romper ]] ;;
+    apparmor-profile) [[ $name == romper-* ]] || { new "$section" "$name" "$before" && listed "$section $name"; } ;;
+    apparmor-file) [[ ${name##*/} == romper-* ]] || { new "$section" "$name" "$before" && listed "$section $name"; } ;;
+    apt-source | apt-conf | keyring) new "$section" "$name" "$before" && listed "$section $name" ;;
     package)
       [[ $sign == + ]] || return 1
       grep -q "^package $name " "$before" && return 1
-      [[ -n $packages ]] && grep -qxF "$name" "$packages"
+      listed "$name"
       ;;
     *) return 1 ;;
   esac
 }
 
 compare() {
-  local before=$1 after=$2 packages=${3-} line sign section name rest bad=0
+  local before=$1 after=$2 line sign section name rest bad=0
+  allow=("${@:3}")
   while IFS= read -r line; do
     sign=${line:0:1}
     read -r section name rest <<<"${line:2}"
-    if allowed "$sign" "$section" "$name" "$rest" "$packages" "$before"; then
+    if allowed "$sign" "$section" "$name" "$rest" "$before"; then
       echo "ok          $sign $section $name $rest"
     else
       echo "UNEXPECTED  $sign $section $name $rest"
@@ -165,11 +228,11 @@ case ${1-snapshot} in
     deps "$2"
     ;;
   compare)
-    (($# == 3 || $# == 4)) || {
+    (($# >= 3)) || {
       usage >&2
       exit 2
     }
-    compare "$2" "$3" "${4-}"
+    compare "${@:2}"
     ;;
   -h | --help) usage ;;
   *)

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=romper dock
+Comment=Adds a dock launcher for each app romper installed
+Exec=/opt/romper/bin/romper apps dock
+NoDisplay=true
+X-XFCE-Autostart-Override=true

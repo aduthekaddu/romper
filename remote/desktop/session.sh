@@ -12,6 +12,9 @@ export XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=XFCE DESKTOP_SESSION=xfce
 # romper's desktop defaults come first; the owner's own changes in
 # ~/.config still win over them.
 export XDG_CONFIG_DIRS=/opt/romper/share/desktop/xdg:/etc/xdg
+# The app catalog's CLIs and their menu entries.
+export PATH=/opt/romper/apps/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export XDG_DATA_DIRS=/opt/romper/share:/usr/local/share:/usr/share
 export LIBGL_ALWAYS_SOFTWARE=1
 
 umask 077
@@ -52,4 +55,12 @@ fi
 xdpyinfo >/dev/null
 xset s off s noblank -dpms
 
-exec dbus-run-session -- startxfce4
+# Apps keep their sign-ins in the Secret Service. The romper account has no
+# password to unlock a keyring with, so keyring.py gives it a default keyring
+# with an empty password and opens it with the session (see that file).
+exec dbus-run-session -- sh -c '
+  if command -v gnome-keyring-daemon >/dev/null; then
+    gnome-keyring-daemon --start --components=secrets >/dev/null 2>&1 || true
+    /usr/bin/python3 -I /opt/romper/libexec/keyring.py || true
+  fi
+  exec startxfce4'

@@ -41,6 +41,7 @@ def run(tmp_path: Path, script: str) -> subprocess.CompletedProcess:
         f"ETC={tmp_path}/etc\n"
         f"UNIT_DIR={tmp_path}/units\nSUDOERS={tmp_path}/sudoers\n"
         f"POLKIT={tmp_path}/polkit\nOWNED={tmp_path}/owned\nLOCK={tmp_path}/lock\n"
+        f"PROFILE_D={tmp_path}/profile.d/romper-apps.sh\nAPPARMOR_DIR={tmp_path}/apparmor.d\n"
         f"{STUBS}\n{script}"
     )
     return subprocess.run(
@@ -165,6 +166,26 @@ def test_preflight_refuses_root_files_romper_did_not_create(tmp_path):
     assert run(tmp_path, "preflight").returncode == 1
 
 
+@pytest.mark.parametrize(
+    "name", ["profile.d/romper-apps.sh", "apparmor.d/romper-hermes-desktop"]
+)
+def test_preflight_refuses_app_files_romper_did_not_create(tmp_path, name):
+    path = tmp_path / name
+    path.parent.mkdir()
+    path.write_text("someone else's\n")
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert str(path) in result.stderr
+    result = run(tmp_path, f'own "{path}" && preflight')
+    assert result.returncode == 0, result.stderr
+
+
+def test_preflight_ignores_other_apparmor_profiles(tmp_path):
+    (tmp_path / "apparmor.d").mkdir()
+    (tmp_path / "apparmor.d" / "chrome").write_text("profile chrome {}\n")
+    assert run(tmp_path, "preflight").returncode == 0
+
+
 def test_preflight_refuses_an_etc_folder_romper_did_not_create(tmp_path):
     etc = tmp_path / "etc"
     etc.mkdir()
@@ -265,7 +286,7 @@ def test_unowned_lists_everything_romper_did_not_record(tmp_path):
 def test_a_second_setup_or_uninstall_waits_for_none(tmp_path):
     script = 'lock_host && { ( lock_host ) 2>&1 || true; }; echo "first still holds it"'
     result = run(tmp_path, script)
-    assert "another romper setup or uninstall is running" in result.stdout
+    assert "another romper setup, uninstall or apps change is running" in result.stdout
     assert "first still holds it" in result.stdout
 
 

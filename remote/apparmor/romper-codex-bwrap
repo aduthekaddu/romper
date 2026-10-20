@@ -1,0 +1,11 @@
+# romper: lets the bubblewrap that romper installed for Codex, and nothing else,
+# create user namespaces, so Codex can sandbox the commands it runs on Ubuntu
+# 24.04. Only root and the romper account can run that binary (mode 0750).
+abi <abi/4.0>,
+include <tunables/global>
+
+profile romper-codex-bwrap /opt/romper/apps/codex/*/codex-resources/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/romper-codex-bwrap>
+}
