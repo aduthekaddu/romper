@@ -13,6 +13,8 @@ romper = "romper.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.9"]
+# tests/stream_smoke.py: uv run --group smoke python tests/stream_smoke.py HOST
+smoke = ["playwright==1.58.0"]
 
 [build-system]
 requires = ["uv_build>=0.12.10,<0.13.0"]

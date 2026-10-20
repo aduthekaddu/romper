@@ -1,0 +1,13 @@
+[Unit]
+Description=romper loopback firewall (nftables table inet romper)
+Before=romper-stream.service romper-tunnel.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/romper/nftables.nft
+ExecReload=/usr/sbin/nft -f /etc/romper/nftables.nft
+ExecStop=-/usr/sbin/nft delete table inet romper
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,80 @@
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REMOTE = Path(__file__).resolve().parent.parent / "remote"
+
+BEFORE = """\
+account ubuntu 1001
+nft-table ip filter 1111
+package curl 8.5.0 manual
+package libfoo 1.0 auto
+socket tcp 0.0.0.0:22 ssh.service sshd
+tailscale-serve {}
+unit-file ssh.service enabled
+unit-running ssh.service
+"""
+
+
+def compare(
+    tmp_path, after: str, packages: str = "xvfb\nlibxfoo\n"
+) -> subprocess.CompletedProcess:
+    (tmp_path / "before").write_text(BEFORE)
+    (tmp_path / "after").write_text(after)
+    (tmp_path / "packages").write_text(packages)
+    return subprocess.run(
+        ["bash", str(REMOTE / "host-diff.sh"), "compare"]
+        + [str(tmp_path / n) for n in ("before", "after", "packages")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_compare_accepts_changes_that_belong_to_romper(tmp_path):
+    after = BEFORE + (
+        "account romper 1002\n"
+        "account romper-tunnel 994\n"
+        "nft-table inet romper 2222\n"
+        "package xvfb 2:21 manual\n"
+        "package libxfoo 1.0 auto\n"
+        "socket tcp 127.0.0.1:8780 romper-stream.service python3\n"
+        "unit-file romper-stream.service enabled\n"
+        "unit-running romper-stream.service\n"
+    )
+    result = compare(tmp_path, after)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.count("ok  ") == 8
+    assert "Every change belongs to romper." in result.stdout
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        ("package curl 8.5.0 manual", "package curl 8.6.0 manual"),
+        ("nft-table ip filter 1111", "nft-table ip filter 9999"),
+        ("tailscale-serve {}", 'tailscale-serve {"TCP":{}}'),
+        ("unit-running ssh.service\n", ""),
+        (
+            "socket tcp 0.0.0.0:22 ssh.service sshd",
+            "socket tcp 0.0.0.0:2222 ssh.service sshd",
+        ),
+    ],
+)
+def test_compare_flags_changes_to_what_romper_does_not_own(tmp_path, change):
+    result = compare(tmp_path, BEFORE.replace(*change))
+    assert result.returncode == 1
+    assert "UNEXPECTED" in result.stdout
+
+
+def test_compare_flags_a_manual_package_romper_did_not_ask_for(tmp_path):
+    result = compare(tmp_path, BEFORE + "package cups 2.4 manual\n")
+    assert result.returncode == 1
+    assert "UNEXPECTED  + package cups" in result.stdout
+
+
+def test_compare_flags_a_dependency_romper_did_not_pull_in(tmp_path):
+    result = compare(tmp_path, BEFORE + "package libunrelated 1.0 auto\n")
+    assert result.returncode == 1
+    assert "UNEXPECTED  + package libunrelated" in result.stdout

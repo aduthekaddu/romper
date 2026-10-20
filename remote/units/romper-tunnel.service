@@ -1,0 +1,24 @@
+[Unit]
+Description=romper Cloudflare Tunnel to the desktop stream
+Requires=romper-stream.service romper-firewall.service
+After=network-online.target romper-stream.service romper-firewall.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=romper-tunnel
+Group=romper-tunnel
+EnvironmentFile=/etc/romper/romper.env
+LoadCredential=tunnel-token:/etc/romper/secrets/tunnel-token
+ExecStart=/opt/romper/bin/cloudflared tunnel --no-autoupdate \
+  --metrics 127.0.0.1:${ROMPER_TUNNEL_METRICS_PORT} \
+  run --token-file %d/tunnel-token
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

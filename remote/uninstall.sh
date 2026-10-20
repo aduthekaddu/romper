@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Usage: uninstall.sh STAGE [--cloudflare]
+# romper uninstall HOST runs this on the host as root. It removes what romper
+# installed and leaves the romper account and its home, the packages romper
+# installed (listed in /var/lib/romper/packages) and Tailscale in place.
+
+stage=${1:?usage: uninstall.sh STAGE [--cloudflare]}
+cloudflare=0
+[[ ${2-} == --cloudflare ]] && cloudflare=1
+# shellcheck source=remote/lib.sh
+source "$stage/remote/lib.sh"
+[[ $EUID -eq 0 ]] || die 'uninstall.sh must run as root.'
+lock_host
+
+# Remove nothing unless romper recorded creating every romper-named unit,
+# root-access file, config folder and table here; a partial uninstall could leave
+# passwordless root behind while looking complete.
+found=$(unowned)
+if [[ -n $found ]]; then
+  die "romper did not record creating these, so uninstall changed nothing. Check and remove them by hand: ${found//$'\n'/, }"
+fi
+
+
+if ((cloudflare)); then
+  if owned "$UNIT_DIR/romper-tunnel.service"; then
+    systemctl stop romper-tunnel.service 2>/dev/null || true
+  fi
+  if [[ -x /opt/romper/bin/romper ]]; then
+    /opt/romper/bin/romper node cloudflare --delete
+  else
+    # A plain uninstall already removed /opt/romper: run the wheel that
+    # romper uninstall sent with this script.
+    wheels=("$stage"/romper-*.whl)
+    [[ -f ${wheels[0]} ]] || die 'romper uninstall sent no romper wheel to delete with.'
+    lib=$(mktemp -d)
+    trap 'rm -rf "$lib"' EXIT
+    python3 -m zipfile -e "${wheels[0]}" "$lib"
+    PYTHONPATH=$lib python3 -c 'import sys; from romper.cli import main; sys.exit(main())' \
+      node cloudflare --delete
+  fi
+fi
+
+# Only what romper recorded creating is removed; anything else of the same
+# name is left alone and named.
+for ((i = ${#UNITS[@]} - 1; i >= 0; i--)); do
+  path=$UNIT_DIR/${UNITS[i]}
+  if ours_unit "${UNITS[i]}"; then
+    log "Removing ${UNITS[i]}"
+    systemctl disable --now --quiet "${UNITS[i]}" 2>/dev/null || true
+    rm -f "$path"
+    forget "$path"
+  elif [[ -e $path ]]; then
+    log "Left $path: romper did not create it"
+  fi
+done
+systemctl daemon-reload
+if owned "$TABLE"; then
+  if table_exists; then nft delete table inet romper; fi
+  forget "$TABLE"
+fi
+for path in "$SUDOERS" "$POLKIT"; do
+  if owned "$path"; then
+    rm -f "$path"
+    forget "$path"
+  fi
+done
+if [[ -e $OPT ]] && owned_marker; then rm -rf "$OPT"; fi
+if [[ -L $LINK && $(readlink "$LINK") == "$OPT/bin/romper" ]]; then rm -f "$LINK"; fi
+
+if ((cloudflare)); then
+  cleanup_etc
+else
+  rm -f "$ETC/romper.env" "$ETC/nftables.nft"
+  log "Kept $ETC: settings, secrets and the Cloudflare record, for a later setup or uninstall --cloudflare."
+fi
+log 'Kept the romper account and its home, the packages romper installed, and Tailscale.'

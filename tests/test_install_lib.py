@@ -1,0 +1,299 @@
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+LIB = Path(__file__).resolve().parent.parent / "remote" / "lib.sh"
+
+# Stand-ins for id, useradd and stat: an account exists when its marker file does.
+STUBS = """
+id() {
+  if [[ $1 == -u ]]; then echo 1500; else [[ -e $T/exists-$1 ]]; fi
+}
+useradd() { touch "$T/exists-${*: -1}"; mkdir -p "$T/home"; }
+table_exists() { [[ -e $T/table ]]; }
+# systemctl show -P LoadState|FragmentPath NAME, from files $T/load-NAME and
+# $T/fragment-NAME; a unit with no load file is not found.
+systemctl() {
+  local key=$3 name=$4
+  [[ ! -e $T/systemd-down ]] || return 1
+  if [[ $key == LoadState ]]; then cat "$T/load-$name" 2>/dev/null || echo not-found
+  else cat "$T/fragment-$name" 2>/dev/null || true; fi
+}
+# GNU stat -c '%U %a' and -c '%u' on any system, macOS included.
+stat() {
+  python3 -c 'import os, pwd, sys
+s = os.stat(sys.argv[2])
+if sys.argv[1] == "%u":
+    print(s.st_uid)
+else:
+    print(pwd.getpwuid(s.st_uid).pw_name, format(s.st_mode & 0o777, "o"))' "$2" "${@: -1}"
+}
+"""
+
+
+def run(tmp_path: Path, script: str) -> subprocess.CompletedProcess:
+    program = (
+        f"set -euo pipefail\nsource {LIB}\nT={tmp_path}\n"
+        f"ACCOUNTS={tmp_path}/accounts\nOPT={tmp_path}/opt\nLINK={tmp_path}/link\n"
+        f"HOMES={tmp_path}/homes\nOPT_MARKER={tmp_path}/opt/marker\n"
+        f"ETC={tmp_path}/etc\n"
+        f"UNIT_DIR={tmp_path}/units\nSUDOERS={tmp_path}/sudoers\n"
+        f"POLKIT={tmp_path}/polkit\nOWNED={tmp_path}/owned\nLOCK={tmp_path}/lock\n"
+        f"{STUBS}\n{script}"
+    )
+    return subprocess.run(
+        ["bash", "-c", program], capture_output=True, text=True, check=False
+    )
+
+
+def test_a_new_account_is_created_and_recorded(tmp_path):
+    result = run(tmp_path, 'account romper "$T/home" --create-home')
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "exists-romper").exists()
+    assert (tmp_path / "accounts").read_text() == "romper 1500\n"
+
+
+def test_an_account_romper_did_not_create_stops_setup(tmp_path):
+    (tmp_path / "exists-romper").touch()
+    result = run(tmp_path, 'account romper "$T/home" --create-home')
+    assert result.returncode == 1
+    assert "romper did not create it" in result.stderr
+    assert not (tmp_path / "accounts").exists()
+
+
+def test_romper_reuses_an_account_it_recorded(tmp_path):
+    (tmp_path / "exists-romper").touch()
+    (tmp_path / "accounts").write_text("romper 1500\n")
+    result = run(tmp_path, 'account romper "$T/home" --create-home && echo reused')
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "reused"
+
+
+def test_a_recorded_name_with_another_uid_is_not_trusted(tmp_path):
+    (tmp_path / "exists-romper").touch()
+    (tmp_path / "accounts").write_text("romper 1499\n")
+    result = run(tmp_path, 'account romper "$T/home" --create-home')
+    assert result.returncode == 1
+
+
+def test_a_home_folder_that_already_exists_is_never_adopted(tmp_path):
+    (tmp_path / "home").mkdir()
+    result = run(tmp_path, 'account romper "$T/home" --create-home')
+    assert result.returncode == 1
+    assert "will not reuse a home folder" in result.stderr
+    assert not (tmp_path / "exists-romper").exists()
+
+
+def test_a_home_others_can_write_to_stops_setup(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o750)
+    owner = home.owner()
+    assert run(tmp_path, f'private_home {owner} "$T/home"').returncode == 0
+    home.chmod(0o770)
+    result = run(tmp_path, f'private_home {owner} "$T/home"')
+    assert result.returncode == 1
+    assert "only" in result.stderr
+
+
+def test_preflight_passes_on_a_host_without_romper(tmp_path):
+    result = run(tmp_path, "preflight && echo clear")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "clear"
+
+
+def test_preflight_refuses_a_home_folder_without_its_account(tmp_path):
+    (tmp_path / "homes" / "romper").mkdir(parents=True)
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "will not reuse it" in result.stderr
+
+
+def test_preflight_refuses_an_opt_folder_romper_did_not_install(tmp_path):
+    (tmp_path / "opt").mkdir()
+    assert run(tmp_path, "preflight").returncode == 1
+    (tmp_path / "opt" / "marker").write_text("romper\n")
+    assert run(tmp_path, "preflight").returncode == 0
+
+
+def test_preflight_refuses_a_marker_that_is_a_link(tmp_path):
+    (tmp_path / "opt").mkdir()
+    (tmp_path / "elsewhere").write_text("romper\n")
+    (tmp_path / "opt" / "marker").symlink_to(tmp_path / "elsewhere")
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+
+
+def test_preflight_refuses_a_command_that_is_not_romper_s_link(tmp_path):
+    (tmp_path / "link").write_text("#!/bin/sh\n")
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "not romper's link" in result.stderr
+
+
+def test_preflight_checks_the_home_of_romper_s_own_account(tmp_path):
+    (tmp_path / "exists-romper").touch()
+    (tmp_path / "accounts").write_text("romper 1500\n")
+    (tmp_path / "homes" / "romper").mkdir(parents=True, mode=0o770)
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "only romper may write" in result.stderr
+
+
+def test_preflight_refuses_a_unit_romper_did_not_create(tmp_path):
+    (tmp_path / "units").mkdir()
+    (tmp_path / "units" / "romper-stream.service").write_text("[Unit]\n")
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "did not create them" in result.stderr
+    assert "unit romper-stream.service" in result.stderr
+    result = run(tmp_path, 'own "$UNIT_DIR/romper-stream.service" && preflight')
+    assert result.returncode == 0, result.stderr
+
+
+def test_preflight_refuses_a_firewall_table_romper_did_not_create(tmp_path):
+    (tmp_path / "table").touch()
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "nftables table inet romper" in result.stderr
+    assert run(tmp_path, 'own "$TABLE" && preflight').returncode == 0
+
+
+def test_preflight_refuses_root_files_romper_did_not_create(tmp_path):
+    (tmp_path / "sudoers").write_text("someone ALL=(ALL) ALL\n")
+    assert run(tmp_path, "preflight").returncode == 1
+
+
+def test_preflight_refuses_an_etc_folder_romper_did_not_create(tmp_path):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    unknown = etc / "other.conf"
+    unknown.write_text("keep\n")
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert str(etc) in result.stderr
+    assert "did not create" in result.stderr
+    assert unknown.read_text() == "keep\n"
+    assert not (tmp_path / "owned").exists()
+    result = run(tmp_path, 'own "$ETC" && preflight')
+    assert result.returncode == 0, result.stderr
+
+
+def test_unowned_lists_an_unrecorded_etc_folder(tmp_path):
+    (tmp_path / "etc").mkdir()
+    result = run(tmp_path, "unowned")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{tmp_path}/etc\n"
+
+
+@pytest.mark.parametrize("unknown", [None, "other.conf", "secrets/other-token"])
+def test_etc_cleanup_removes_only_known_files(tmp_path, unknown):
+    etc = tmp_path / "etc"
+    (etc / "secrets").mkdir(parents=True)
+    known = [
+        "romper.toml",
+        "romper.env",
+        "nftables.nft",
+        "cloudflare.json",
+        "tailscale.json",
+        "secrets/cloudflare-api-token",
+        "secrets/tunnel-token",
+        "secrets/tailscale-auth-key",
+    ]
+    for name in known:
+        (etc / name).write_text("romper\n")
+    if unknown:
+        (etc / unknown).write_text("keep\n")
+    result = run(tmp_path, 'own other && own "$ETC" && cleanup_etc')
+    assert result.returncode == 0, result.stderr
+    assert all(not (etc / name).exists() for name in known)
+    if unknown:
+        assert (etc / unknown).read_text() == "keep\n"
+        assert str(etc / unknown) in result.stdout
+        assert (tmp_path / "owned").read_text() == f"other\n{etc}\n"
+    else:
+        assert not etc.exists()
+        assert (tmp_path / "owned").read_text() == "other\n"
+
+
+def test_own_and_forget_keep_one_line_per_thing(tmp_path):
+    result = run(
+        tmp_path,
+        'own a && own b && own a && forget a && owned b && ! owned a && cat "$OWNED"',
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "b\n"
+
+
+def test_preflight_refuses_a_unit_of_romper_s_name_loaded_from_elsewhere(tmp_path):
+    (tmp_path / "load-romper-desktop.service").write_text("loaded\n")
+    (tmp_path / "fragment-romper-desktop.service").write_text(
+        "/run/systemd/system/romper-desktop.service\n"
+    )
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "unit romper-desktop.service" in result.stderr
+
+
+def test_romper_s_own_recorded_unit_is_not_foreign(tmp_path):
+    units = tmp_path / "units"
+    units.mkdir()
+    (units / "romper-desktop.service").write_text("[Unit]\n")
+    (tmp_path / "load-romper-desktop.service").write_text("loaded\n")
+    (tmp_path / "fragment-romper-desktop.service").write_text(
+        f"{units}/romper-desktop.service\n"
+    )
+    result = run(tmp_path, 'own "$UNIT_DIR/romper-desktop.service" && preflight')
+    assert result.returncode == 0, result.stderr
+
+
+def test_unowned_lists_everything_romper_did_not_record(tmp_path):
+    (tmp_path / "sudoers").write_text("romper ALL=(ALL) NOPASSWD: ALL\n")
+    (tmp_path / "table").touch()
+    (tmp_path / "load-romper-tunnel.service").write_text("masked\n")
+    result = run(tmp_path, "unowned")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "unit romper-tunnel.service",
+        f"{tmp_path}/sudoers",
+        "nftables table inet romper",
+    ]
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="flock is part of Linux")
+def test_a_second_setup_or_uninstall_waits_for_none(tmp_path):
+    script = 'lock_host && { ( lock_host ) 2>&1 || true; }; echo "first still holds it"'
+    result = run(tmp_path, script)
+    assert "another romper setup or uninstall is running" in result.stdout
+    assert "first still holds it" in result.stdout
+
+
+def test_a_systemd_that_does_not_answer_stops_setup(tmp_path):
+    (tmp_path / "systemd-down").touch()
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "unit romper-firewall.service" in result.stderr
+
+
+def test_a_loaded_unit_at_romper_s_path_without_a_record_is_foreign(tmp_path):
+    (tmp_path / "load-romper-stream.service").write_text("loaded\n")
+    (tmp_path / "fragment-romper-stream.service").write_text(
+        f"{tmp_path}/units/romper-stream.service\n"
+    )
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "unit romper-stream.service" in result.stderr
+
+
+def test_a_unit_identical_to_romper_s_own_is_still_not_romper_s(tmp_path):
+    shipped = tmp_path / "remote" / "units"
+    shipped.mkdir(parents=True)
+    (shipped / "romper-stream.service").write_text("[Unit]\nDescription=romper\n")
+    (tmp_path / "units").mkdir()
+    (tmp_path / "units" / "romper-stream.service").write_text(
+        "[Unit]\nDescription=romper\n"
+    )
+    result = run(tmp_path, 'ROMPER_REMOTE="$T/remote"; preflight')
+    assert result.returncode == 1
+    assert "unit romper-stream.service" in result.stderr
