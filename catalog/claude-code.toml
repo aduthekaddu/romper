@@ -1,0 +1,21 @@
+# Claude Code, the native binary. Pin a new version together with the
+# linux-x64 checksum in
+# https://downloads.claude.ai/claude-code-releases/VERSION/manifest.json.
+name = "Claude Code"
+kind = "cli"
+version = "2.1.304"
+command = "claude"
+window = "Claude Code"
+icon = "romper-claude-code"
+# romper updates it; the built-in updater stays off.
+env = { DISABLE_AUTOUPDATER = "1" }
+
+[source]
+format = "binary"
+
+[source.x86_64]
+url = "https://downloads.claude.ai/claude-code-releases/2.1.304/linux-x64/claude"
+sha256 = "ea0f135784631619a7a409d07322ecec964f9cc4fd377508ed1ba3f141f27912"
+
+[signin]
+files = ["~/.claude/.credentials.json"]

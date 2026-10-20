@@ -1,0 +1,12 @@
+# romper: lets the Hermes Desktop binary that romper installed, and nothing
+# else, create user namespaces, which Chromium's sandbox needs on Ubuntu 24.04.
+# It confines nothing; it only names the binary, as Ubuntu's own chrome
+# profile does.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile romper-hermes-desktop /opt/romper/apps/hermes-desktop/*/Hermes flags=(unconfined) {
+  userns,
+
+  include if exists <local/romper-hermes-desktop>
+}

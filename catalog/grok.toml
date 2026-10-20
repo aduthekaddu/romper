@@ -1,0 +1,21 @@
+# Grok Build, the binary its install script would fetch. xAI publishes no
+# digest: the SHA256 below was taken from the download and checked against the
+# MD5 that Google Cloud Storage reports for the same object. The current
+# stable version is at https://x.ai/cli/stable.
+name = "Grok Build"
+kind = "cli"
+version = "1.0.62"
+command = "grok"
+window = "Grok"
+icon = "romper-grok"
+env = { GROK_DISABLE_AUTOUPDATER = "1" }
+
+[source]
+format = "binary"
+
+[source.x86_64]
+url = "https://x.ai/cli/grok-1.0.62-linux-x86_64"
+sha256 = "2a46d9e4d7ebd7a9cff7f95716714b19dad5f21dd2a497822400b1fb128969aa"
+
+[signin]
+files = ["~/.grok/auth.json"]

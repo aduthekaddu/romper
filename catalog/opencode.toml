@@ -1,0 +1,21 @@
+# OpenCode, from its GitHub release. Pin a new version together with the asset
+# digest that GitHub lists for opencode-linux-x64.tar.gz.
+name = "OpenCode"
+kind = "cli"
+version = "1.19.3"
+command = "opencode"
+window = "OpenCode"
+icon = "romper-opencode"
+env = { OPENCODE_DISABLE_AUTOUPDATE = "1" }
+
+[source]
+format = "tar"
+member = "opencode"
+
+[source.x86_64]
+url = "https://github.com/anomalyco/opencode/releases/download/v1.19.3/opencode-linux-x64.tar.gz"
+sha256 = "13a8fb2978302071b86f9d7e00da9c8895f9cd846978379c3bdc6a5333536c9b"
+binary_sha256 = "179ca421d61eefeadfa0c50e084a6e79c1623734732f0f4593f81ccfd3ab7ee9"
+
+[signin]
+files = ["~/.local/share/opencode/auth.json"]

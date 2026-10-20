@@ -1,0 +1,36 @@
+# ChatGPT with Codex (Linux preview), from OpenAI's apt pool. Pin a new version
+# together with the SHA256 from
+# https://persistent.oaistatic.com/codex-app-prod/linux/deb/dists/stable/main/binary-amd64/Packages.
+name = "ChatGPT"
+kind = "gui"
+version = "26.1013.40934"
+launch = ["chatgpt"]
+window = "ChatGPT"
+icon = "chatgpt"
+
+[source]
+format = "deb"
+package = "chatgpt"
+binary = "/usr/lib/chatgpt/ChatGPT"
+# Without this line the package adds OpenAI's apt repository.
+defaults = { file = "/etc/default/chatgpt", text = """
+repo_add_once="false"
+""" }
+
+[source.x86_64]
+url = "https://persistent.oaistatic.com/codex-app-prod/linux/deb/pool/main/c/chatgpt/chatgpt_26.1013.40934_amd64.deb"
+sha256 = "3ca59e7f9a6641b9e2fb9ad680683784b5ab8026ff7418fb212a0ebe5df3a1d7"
+binary_sha256 = "1391ebd71b4eda71684608c47a387aab54f0dcfe59832367fd9283bd8193ebf0"
+
+[sandbox]
+# The package ships /etc/apparmor.d/chatgpt. Codex in the app sandboxes its
+# commands with the bwrap that the codex recipe installs.
+apparmor = "chatgpt"
+
+[adds]
+apparmor = ["chatgpt"]
+keyrings = ["/usr/share/keyrings/chatgpt-archive-keyring.gpg"]
+
+[signin]
+# Codex in the app and the codex CLI share this sign-in.
+files = ["~/.codex/auth.json"]

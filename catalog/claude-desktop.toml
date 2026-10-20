@@ -1,0 +1,36 @@
+# Claude Desktop, from Anthropic's apt pool. Pin a new version together with the
+# SHA256 from https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-amd64/Packages.
+name = "Claude"
+kind = "gui"
+version = "2.42304.2"
+launch = ["claude-desktop"]
+window = "^Claude$"
+icon = "claude-desktop"
+
+[source]
+format = "deb"
+package = "claude-desktop"
+binary = "/usr/lib/claude-desktop/claude-desktop"
+# Without this line the package registers Anthropic's apt repository and an
+# unattended-upgrades rule for it.
+defaults = { file = "/etc/default/claude-desktop", text = """
+CLAUDE_DESKTOP_ADD_REPO="false"
+""" }
+
+[source.x86_64]
+url = "https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop/claude-desktop_2.42304.2_amd64.deb"
+sha256 = "38a7d58b58a976c88ca652eaa2f7ac02c87c4a388ae30f468d72b790e6b57f90"
+binary_sha256 = "22e8df58ef7b215142b8ceb258feb25d5d0056b5062ad58787845ff503aa9af8"
+
+[sandbox]
+# The package's postinst writes and loads this profile.
+apparmor = "claude-desktop"
+setuid_helper = "/usr/lib/claude-desktop/chrome-sandbox"
+
+[adds]
+apparmor = ["claude-desktop"]
+keyrings = ["/usr/share/keyrings/claude-desktop-archive-keyring.asc"]
+
+[signin]
+# The app keeps its encrypted sign-in token under this key.
+json = { file = "~/.config/Claude/config.json", key = "oauth:tokenCache" }
