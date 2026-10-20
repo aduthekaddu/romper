@@ -3,6 +3,11 @@
 
 PACKAGES=/var/lib/romper/packages
 ACCOUNTS=/var/lib/romper/accounts
+OPT=/opt/romper
+LINK=/usr/local/bin/romper
+HOMES=/home
+# install.sh writes this file into /opt/romper; uninstall removes the folder.
+OPT_MARKER=$OPT/.installed-by-romper
 
 log() { printf '==> %s\n' "$*"; }
 
@@ -135,15 +140,16 @@ preflight() {
   for name in romper romper-tunnel; do
     owned_account "$name" || true
   done
-  if ! id romper >/dev/null 2>&1 && [[ -e /home/romper ]]; then
-    die '/home/romper already exists, but the romper account does not. romper will not reuse it.'
+  if id romper >/dev/null 2>&1; then
+    private_home romper "$(getent passwd romper | cut -d: -f6)"
+  elif [[ -e $HOMES/romper ]]; then
+    die "$HOMES/romper already exists, but the romper account does not. romper will not reuse it."
   fi
-  if [[ -e /usr/local/bin/romper || -L /usr/local/bin/romper ]] &&
-    [[ $(readlink /usr/local/bin/romper) != /opt/romper/bin/romper ]]; then
-    die '/usr/local/bin/romper exists and is not romper'"'"'s link. romper will not replace it.'
+  if [[ -e $LINK || -L $LINK ]] && [[ $(readlink "$LINK") != "$OPT/bin/romper" ]]; then
+    die "$LINK exists and is not romper's link. romper will not replace it."
   fi
-  if [[ -e /opt/romper && ! -d ${ACCOUNTS%/*} ]]; then
-    die '/opt/romper exists, but romper has no record of installing it. romper will not replace it.'
+  if [[ -e $OPT && ! -e $OPT_MARKER ]]; then
+    die "$OPT exists, but romper did not install it. romper will not replace it."
   fi
 }
 

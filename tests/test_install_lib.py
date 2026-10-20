@@ -21,7 +21,8 @@ print(pwd.getpwuid(s.st_uid).pw_name, format(s.st_mode & 0o777, "o"))' "${@: -1}
 def run(tmp_path: Path, script: str) -> subprocess.CompletedProcess:
     program = (
         f"set -euo pipefail\nsource {LIB}\nT={tmp_path}\n"
-        f"ACCOUNTS={tmp_path}/accounts\n{STUBS}\n{script}"
+        f"ACCOUNTS={tmp_path}/accounts\nOPT={tmp_path}/opt\nLINK={tmp_path}/link\n"
+        f"HOMES={tmp_path}/homes\nOPT_MARKER={tmp_path}/opt/marker\n{STUBS}\n{script}"
     )
     return subprocess.run(
         ["bash", "-c", program], capture_output=True, text=True, check=False
@@ -75,3 +76,42 @@ def test_a_home_others_can_write_to_stops_setup(tmp_path):
     result = run(tmp_path, f'private_home {owner} "$T/home"')
     assert result.returncode == 1
     assert "only" in result.stderr
+
+
+def test_preflight_passes_on_a_host_without_romper(tmp_path):
+    result = run(tmp_path, "preflight && echo clear")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "clear"
+
+
+def test_preflight_refuses_a_home_folder_without_its_account(tmp_path):
+    (tmp_path / "homes" / "romper").mkdir(parents=True)
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "will not reuse it" in result.stderr
+
+
+def test_preflight_refuses_an_opt_folder_romper_did_not_install(tmp_path):
+    (tmp_path / "opt").mkdir()
+    assert run(tmp_path, "preflight").returncode == 1
+    (tmp_path / "opt" / "marker").write_text("romper\n")
+    assert run(tmp_path, "preflight").returncode == 0
+
+
+def test_preflight_refuses_a_command_that_is_not_romper_s_link(tmp_path):
+    (tmp_path / "link").write_text("#!/bin/sh\n")
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "not romper's link" in result.stderr
+
+
+def test_preflight_checks_the_home_of_romper_s_own_account(tmp_path):
+    (tmp_path / "exists-romper").touch()
+    (tmp_path / "accounts").write_text("romper 1500\n")
+    home = tmp_path / "homes" / "romper"
+    home.mkdir(parents=True, mode=0o770)
+    stub = f'getent() {{ echo "romper:x:1500:1500::{home}:/bin/bash"; }}\n'
+    stub += "id() { if [[ $1 == -u ]]; then echo 1500; else [[ $1 == romper ]]; fi; }\n"
+    result = run(tmp_path, stub + "preflight")
+    assert result.returncode == 1
+    assert "only romper may write" in result.stderr

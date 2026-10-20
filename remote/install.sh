@@ -26,6 +26,7 @@ trap 'rm -rf "$ROMPER_RUN"' EXIT
 umask 022
 
 install -d -m 0755 /opt/romper /opt/romper/bin /opt/romper/libexec /opt/romper/share
+printf 'romper\n' >"$OPT_MARKER"
 install -d -m 0700 /etc/romper /etc/romper/secrets
 
 if [[ $(/opt/romper/bin/uv --version 2>/dev/null) != "uv $UV_VERSION"* ]]; then
