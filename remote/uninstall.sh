@@ -11,6 +11,7 @@ cloudflare=0
 [[ ${2-} == --cloudflare ]] && cloudflare=1
 # shellcheck source=remote/lib.sh
 source "$stage/remote/lib.sh"
+ROMPER_REMOTE=$stage/remote
 [[ $EUID -eq 0 ]] || die 'uninstall.sh must run as root.'
 lock_host
 
@@ -46,7 +47,7 @@ fi
 # name is left alone and named.
 for ((i = ${#UNITS[@]} - 1; i >= 0; i--)); do
   path=$UNIT_DIR/${UNITS[i]}
-  if owned "$path"; then
+  if ours_unit "${UNITS[i]}"; then
     log "Removing ${UNITS[i]}"
     systemctl disable --now --quiet "${UNITS[i]}" 2>/dev/null || true
     rm -f "$path"

@@ -111,17 +111,26 @@ forget() {
 
 table_exists() { nft list table inet romper >/dev/null 2>&1; }
 
-# foreign_unit NAME succeeds when systemd would load a unit of that name from
-# anything other than romper's own recorded file in $UNIT_DIR: a file someone
-# else put there, a runtime or packaged unit, or a mask.
+# ours_unit NAME succeeds when the unit file is romper's: recorded, or left by
+# an interrupted setup and byte-identical to the unit romper ships.
+ours_unit() {
+  local file=$UNIT_DIR/$1 shipped=${ROMPER_REMOTE:-/nonexistent}/units/$1
+  owned "$file" || { [[ -f $file && -f $shipped ]] && cmp -s "$file" "$shipped"; }
+}
+
+# foreign_unit NAME succeeds unless systemd answers that no unit of that name
+# exists, or loads it from romper's own file. A question systemd does not
+# answer counts as foreign, so setup never shadows a unit it cannot see.
 foreign_unit() {
   local name=$1 load fragment
-  if [[ -e $UNIT_DIR/$name ]] && ! owned "$UNIT_DIR/$name"; then
-    return 0
+  load=$(systemctl show -P LoadState "$name") || return 0
+  if [[ $load == not-found ]]; then
+    [[ -e $UNIT_DIR/$name ]] && ! ours_unit "$name"
+    return
   fi
-  load=$(systemctl show -P LoadState "$name" 2>/dev/null || true)
-  fragment=$(systemctl show -P FragmentPath "$name" 2>/dev/null || true)
-  [[ -n $load && $load != not-found && $fragment != "$UNIT_DIR/$name" ]]
+  [[ -n $load ]] || return 0
+  fragment=$(systemctl show -P FragmentPath "$name") || return 0
+  ! { [[ $fragment == "$UNIT_DIR/$name" ]] && ours_unit "$name"; }
 }
 
 # unowned prints every romper-named unit, root-access file or table that
@@ -151,10 +160,10 @@ unit() {
     if foreign_unit "$name"; then
       die "a unit named $name exists, but romper did not create it."
     fi
-    own "$UNIT_DIR/$name"
     if put "$ROMPER_REMOTE/units/$name" "$UNIT_DIR/$name" 0644; then
       updated+=("$name")
     fi
+    own "$UNIT_DIR/$name"
   done
   if ((${#updated[@]})); then
     systemctl daemon-reload
