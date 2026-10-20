@@ -10,10 +10,10 @@ Usage: host-diff.sh [snapshot]
 
 snapshot (run as root on the host) prints one line per listening socket,
 unit file, running service, installed package, account, nftables table,
-loaded AppArmor profile, apt source, apt setting and apt keyring, and the
-Tailscale serve config. It folds UDP sockets on ephemeral ports into one line
-and leaves out transient units such as login sessions, because both change on
-their own. Pipe it to a file before and after setup.
+loaded AppArmor profile, AppArmor profile file, apt source, apt setting and
+apt keyring, and the Tailscale serve config. It folds UDP sockets on ephemeral
+ports into one line and leaves out transient units such as login sessions,
+because both change on their own. Pipe it to a file before and after setup.
 
 deps (run on the host) prints the packages in PACKAGES, the list romper
 installed by name (/var/lib/romper/packages), and every installed package
@@ -104,6 +104,16 @@ apparmor_profiles() {
   done <"$profiles"
 }
 
+# Profile files, loaded or not, apart from the folders of abstractions.
+apparmor_files() {
+  local path
+  for path in /etc/apparmor.d/*; do
+    if [[ -f $path ]]; then
+      echo "apparmor-file $path $(sha256sum <"$path" | cut -c1-16)"
+    fi
+  done
+}
+
 apt_files() {
   local section path
   for section in apt-source apt-conf keyring; do
@@ -150,6 +160,7 @@ snapshot() {
     accounts
     nft_tables
     apparmor_profiles
+    apparmor_files
     apt_files
     tailscale_serve
   } | sort -u
@@ -176,6 +187,7 @@ allowed() {
     account) [[ $name == romper || $name == romper-* ]] ;;
     nft-table) [[ $(awk '{print $1}' <<<"$rest") == romper ]] ;;
     apparmor-profile) [[ $name == romper-* ]] || { new "$section" "$name" "$before" && listed "$section $name"; } ;;
+    apparmor-file) [[ ${name##*/} == romper-* ]] || { new "$section" "$name" "$before" && listed "$section $name"; } ;;
     apt-source | apt-conf | keyring) new "$section" "$name" "$before" && listed "$section $name" ;;
     package)
       [[ $sign == + ]] || return 1

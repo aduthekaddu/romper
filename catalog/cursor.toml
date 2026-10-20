@@ -29,6 +29,7 @@ setuid_helper = "/usr/share/cursor/chrome-sandbox"
 
 [adds]
 apparmor = ["cursor_sandbox", "cursor_sandbox_remote", "cursor_sandbox_agent_cli"]
+apparmor_files = ["/etc/apparmor.d/cursor-sandbox"]
 
 [signin]
 # Cursor stores its access token in this SQLite file after sign-in.

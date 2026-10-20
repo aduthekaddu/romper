@@ -29,6 +29,7 @@ apparmor = "chatgpt"
 
 [adds]
 apparmor = ["chatgpt"]
+apparmor_files = ["/etc/apparmor.d/chatgpt"]
 keyrings = ["/usr/share/keyrings/chatgpt-archive-keyring.gpg"]
 
 [signin]

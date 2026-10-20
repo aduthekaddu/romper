@@ -29,6 +29,7 @@ setuid_helper = "/usr/lib/claude-desktop/chrome-sandbox"
 
 [adds]
 apparmor = ["claude-desktop"]
+apparmor_files = ["/etc/apparmor.d/claude-desktop"]
 keyrings = ["/usr/share/keyrings/claude-desktop-archive-keyring.asc"]
 
 [signin]

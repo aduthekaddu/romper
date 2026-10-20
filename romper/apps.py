@@ -292,14 +292,20 @@ class System:
         status, _, version = result.stdout.partition(" ")
         return version if result.returncode == 0 and status == "installed" else None
 
-    def installed_packages(self) -> set[str]:
+    def installed_packages(self) -> dict[str, str]:
+        """Each installed package, as name:arch, and its version."""
         output = self.run(
-            ["dpkg-query", "-W", "-f", "${db:Status-Status} ${Package}\n"]
+            [
+                "dpkg-query",
+                "-W",
+                "-f",
+                "${db:Status-Status} ${Package}:${Architecture} ${Version}\n",
+            ]
         )
         return {
-            line.split()[1]
-            for line in output.splitlines()
-            if line.startswith("installed ")
+            parts[1]: parts[2]
+            for parts in (line.split() for line in output.splitlines())
+            if len(parts) == 3 and parts[0] == "installed"
         }
 
     def apt(self, *args: str) -> str:
@@ -312,7 +318,10 @@ class System:
         return self.run(["apt-get", *args], env=env)
 
     def simulate(self, *args: str) -> dict[str, set[str]]:
-        """What apt-get would install, upgrade and remove, without doing it."""
+        """What apt-get would install, upgrade and remove, without doing it,
+        each package as name:arch."""
+        installed = self.installed_packages()
+        native = self.run(["dpkg", "--print-architecture"]).strip()
         plan: dict[str, set[str]] = {
             "install": set(),
             "upgrade": set(),
@@ -320,22 +329,29 @@ class System:
         }
         for line in self.apt("-s", *args).splitlines():
             parts = line.split()
-            if len(parts) < 2:
+            if len(parts) < 2 or parts[0] not in ("Inst", "Remv", "Purg"):
                 continue
-            name = parts[1].split(":")[0]
+            name = parts[1]
+            if ":" not in name:
+                arch = (
+                    line.rsplit("[", 1)[-1].rstrip("])") if parts[0] == "Inst" else ""
+                )
+                if arch not in ("", "all") and "/" not in arch:
+                    name = f"{name}:{arch}"
+                elif f"{name}:all" in installed:
+                    name = f"{name}:all"
+                else:
+                    name = f"{name}:{native}"
             if parts[0] == "Inst":
                 upgrade = len(parts) > 2 and parts[2].startswith("[")
                 plan["upgrade" if upgrade else "install"].add(name)
-            elif parts[0] in ("Remv", "Purg"):
+            else:
                 plan["remove"].add(name)
         return plan
 
     def autoremovable(self) -> set[str]:
         """Packages apt would remove as no longer needed (simulated only)."""
-        output = self.run(["apt-get", "-s", "autoremove"])
-        return {
-            line.split()[1] for line in output.splitlines() if line.startswith("Remv ")
-        }
+        return self.simulate("autoremove")["remove"]
 
 
 class Installer:
@@ -376,10 +392,17 @@ class Installer:
         doc["packages"] = sorted(names)
         write_doc(doc, self.state_path)
 
+    def mine(self, installed: dict[str, str], allowed: set[str]) -> set[str]:
+        """Packages, as name:arch, that romper may change: allowed, what app
+        installs added, and what setup installed by name."""
+        names = set(self._packages())
+        node = {key for key in installed if key.split(":")[0] in names}
+        return allowed | self.owned_packages() | node
+
     def check_apt_plan(self, plan: dict[str, set[str]], allowed: set[str], what: str):
         """Refuse an apt transaction that removes, or upgrades, a package that
         romper did not install: the host is shared."""
-        mine = allowed | self.owned_packages() | set(self._packages())
+        mine = self.mine(self.system.installed_packages(), allowed)
         removes = plan["remove"] - allowed
         upgrades = plan["upgrade"] - mine
         if removes or upgrades:
@@ -392,6 +415,24 @@ class Installer:
                 f"{what} would {' and '.join(parts)}, which romper did not "
                 "install. Nothing was changed. Handle those packages yourself, "
                 "then run this again."
+            )
+
+    def check_changes(
+        self,
+        before: dict[str, str],
+        after: dict[str, str],
+        allowed: set[str],
+        what: str,
+    ) -> None:
+        """apt may resolve differently from its simulation if another package
+        manager ran in between, so read what really changed."""
+        removed = set(before) - set(after)
+        changed = {key for key in set(before) & set(after) if before[key] != after[key]}
+        unplanned = (removed | changed) - self.mine(after | before, allowed)
+        if unplanned:
+            raise AppError(
+                f"{what} changed packages romper did not plan to change: "
+                f"{', '.join(sorted(unplanned))}. Check them on the host."
             )
 
     def record_package(self, package: str) -> None:
@@ -470,12 +511,20 @@ class Installer:
             # What the vendor package will add must not be there already, or
             # its removal would take something romper did not bring.
             loaded = loaded_profiles()
+            if loaded is None:
+                raise AppError(
+                    "cannot read the loaded AppArmor profiles; nothing was changed"
+                )
             problems += [
                 f"AppArmor profile {name}"
                 for name in recipe.adds_apparmor
                 if name in loaded
             ]
-            problems += [path for path in recipe.adds_keyrings if Path(path).exists()]
+            problems += [
+                path
+                for path in (*recipe.adds_keyrings, *recipe.adds_apparmor_files)
+                if Path(path).exists() or Path(path).is_symlink()
+            ]
         if problems:
             raise AppError(
                 "these exist, but romper did not install them, so it will not "
@@ -500,10 +549,6 @@ class Installer:
                 continue
             verb = "Updating" if record and not record.get("pending") else "Installing"
             self.log(f"==> {verb} {recipe.name} {recipe.version}")
-            if record is None:
-                # Recorded before the first change, so what an interrupted
-                # install leaves is still romper's to retry or remove.
-                self.save(recipe.id, self.pending(recipe))
             with tempfile.TemporaryDirectory(prefix="romper-app-") as temp:
                 work = Path(temp)
                 os.chmod(work, 0o755)
@@ -523,6 +568,13 @@ class Installer:
             )
             changed.append(recipe.id)
         return changed
+
+    def begin(self, recipe: Recipe, record: dict | None) -> None:
+        """Record the install just before its first change to the host, so
+        what an interrupted install leaves stays romper's to retry or remove,
+        while an install refused before that leaves no record at all."""
+        if record is None:
+            self.save(recipe.id, self.pending(recipe))
 
     def pending(self, recipe: Recipe) -> dict:
         record = {
@@ -568,18 +620,32 @@ class Installer:
         self.system.fetch(source.download.url, source.download.sha256, deb)
         os.chmod(deb, 0o644)
         options = ("--no-install-recommends", "--no-remove")
+        what = f"installing {recipe.name}"
         plan = self.system.simulate("install", *options, str(deb))
-        self.check_apt_plan(plan, {source.package}, f"installing {recipe.name}")
+        app = {
+            key
+            for key in plan["install"] | plan["upgrade"]
+            if key.split(":")[0] == source.package
+        }
+        self.check_apt_plan(plan, app, what)
+        self.begin(recipe, record)
         # The package's scripts read these, so they go in just before it.
         if source.defaults_file:
             self.put(Path(source.defaults_file), source.defaults_text, 0o644)
         for line in source.debconf:
             self.system.run(["debconf-set-selections"], input=line + "\n")
         before = self.system.installed_packages()
-        self.system.apt("install", "-y", "-qq", *options, str(deb))
-        # Recorded before any check that may fail, so a retry still knows them.
-        added = self.system.installed_packages() - before
-        self.set_owned_packages(self.owned_packages() | added)
+        failure = None
+        try:
+            self.system.apt("install", "-y", "-qq", *options, str(deb))
+        except AppError as error:
+            failure = error
+        # Recorded even when apt failed part way, so a retry still knows them.
+        after = self.system.installed_packages()
+        self.set_owned_packages(self.owned_packages() | (set(after) - set(before)))
+        self.check_changes(before, after, app, what)
+        if failure is not None:
+            raise failure
         self.record_package(source.package)
         installed = self.system.dpkg_version(source.package)
         if installed != recipe.version:
@@ -593,6 +659,7 @@ class Installer:
         self.system.fetch(
             recipe.source.download.url, recipe.source.download.sha256, download
         )
+        self.begin(recipe, record)
         return self._place(recipe, download)
 
     def _install_tar(self, recipe: Recipe, work: Path, record: dict | None) -> dict:
@@ -602,6 +669,7 @@ class Installer:
         )
         program = work / recipe.command
         unpack(archive, recipe.source.member, program)
+        self.begin(recipe, record)
         return self._place(recipe, program)
 
     def _place(self, recipe: Recipe, program: Path) -> dict:
@@ -653,6 +721,7 @@ class Installer:
         script = work / "install.sh"
         self.system.fetch(source.download.url, source.download.sha256, script)
         os.chmod(script, 0o644)
+        self.begin(recipe, record)
         self.system.as_user(["bash", str(script), *source.args])
         checkout = expand(source.checkout)
         head = self.system.checkout_head(checkout)
@@ -666,6 +735,7 @@ class Installer:
 
     def _install_build(self, recipe: Recipe, work: Path, record: dict | None) -> dict:
         source = recipe.source
+        self.begin(recipe, record)
         self.system.as_user(list(source.build))
         output = expand(source.output)
         built = output / source.binary
@@ -754,18 +824,17 @@ class Installer:
         fmt = record.get("format", recipe.source.format)
         if fmt == "deb":
             package = record["package"]
-            plan = self.system.simulate("purge", package)
-            self.check_apt_plan(plan, {package}, f"removing {recipe.name}")
-            self.system.apt("purge", "-y", "-qq", package)
+            what = f"removing {recipe.name}"
+            before = self.system.installed_packages()
+            app = {key for key in before if key.split(":")[0] == package}
+            self.purge(app, before, what)
             self.drop_package(package)
-            owned = self.owned_packages() - {package}
+            owned = self.owned_packages() - app
             self.set_owned_packages(owned)
             # Then what any app's install added that nothing needs any more.
             leftovers = owned & self.system.autoremovable()
             if leftovers:
-                plan = self.system.simulate("purge", *sorted(leftovers))
-                self.check_apt_plan(plan, leftovers, f"removing {recipe.name}")
-                self.system.apt("purge", "-y", "-qq", *sorted(leftovers))
+                self.purge(leftovers, self.system.installed_packages(), what)
                 self.set_owned_packages(owned - leftovers)
             if recipe.source.defaults_file:
                 self.unput(Path(recipe.source.defaults_file))
@@ -785,6 +854,15 @@ class Installer:
             self.remove_profile(recipe.apparmor)
         (APPLICATIONS / f"romper-{app_id}.desktop").unlink(missing_ok=True)
         self.save(app_id, None)
+
+    def purge(self, keys: set[str], before: dict[str, str], what: str) -> None:
+        """Purge exactly keys, after apt's plan shows nothing else goes."""
+        if not keys:
+            return
+        plan = self.system.simulate("purge", *sorted(keys))
+        self.check_apt_plan(plan, keys, what)
+        self.system.apt("purge", "-y", "-qq", *sorted(keys))
+        self.check_changes(before, self.system.installed_packages(), keys, what)
 
     def remove_profile(self, name: str) -> None:
         path = APPARMOR / name
@@ -823,18 +901,21 @@ def signin_state(recipe: Recipe, home: Path | None = None) -> str:
     return "signed in" if ok else "needs sign-in"
 
 
-def loaded_profiles(path: Path = Path("/sys/kernel/security/apparmor/profiles")):
+def loaded_profiles(
+    path: Path = Path("/sys/kernel/security/apparmor/profiles"),
+) -> set[str] | None:
+    """The names of the loaded AppArmor profiles, or None when unreadable."""
     try:
         return {line.rsplit(" (", 1)[0] for line in path.read_text().splitlines()}
     except OSError:
-        return set()
+        return None
 
 
 def sandbox_state(recipe: Recipe, system: System) -> str:
     """What keeps the app's Chromium sandbox on, if it has one."""
     parts = []
     if recipe.apparmor:
-        names = loaded_profiles()
+        names = loaded_profiles() or set()
         parts.append(
             f"apparmor {recipe.apparmor}: {'loaded' if recipe.apparmor in names else 'missing'}"
         )
@@ -932,4 +1013,5 @@ def expected_lines(recipes: dict[str, Recipe], state: dict) -> list[str]:
             continue
         lines += [f"apparmor-profile {name}" for name in recipe.adds_apparmor]
         lines += [f"keyring {path}" for path in recipe.adds_keyrings]
+        lines += [f"apparmor-file {path}" for path in recipe.adds_apparmor_files]
     return sorted(set(lines))

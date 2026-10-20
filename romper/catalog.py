@@ -105,6 +105,7 @@ class Recipe:
     setuid_helper: str | None = None
     adds_apparmor: tuple[str, ...] = ()
     adds_keyrings: tuple[str, ...] = ()
+    adds_apparmor_files: tuple[str, ...] = ()
     signin: SignIn = SignIn()
     extras: tuple[Extra, ...] = ()
 
@@ -329,6 +330,7 @@ def parse(app_id: str, data: dict) -> Recipe:
         ),
         adds_apparmor=_strings(adds, "apparmor", f"{where}.adds", PROFILE),
         adds_keyrings=_strings(adds, "keyrings", f"{where}.adds"),
+        adds_apparmor_files=_strings(adds, "apparmor_files", f"{where}.adds"),
         signin=_signin(data, where),
         extras=_extras(data, source.format, where),
     )
@@ -339,6 +341,14 @@ def parse(app_id: str, data: dict) -> Recipe:
     for keyring in recipe.adds_keyrings:
         if not keyring.startswith(("/usr/share/keyrings/", "/etc/apt/")):
             raise CatalogError(f"{where}.adds.keyrings must be apt keyring paths")
+    for path in recipe.adds_apparmor_files:
+        if (
+            not path.startswith("/etc/apparmor.d/")
+            or "/" in path[len("/etc/apparmor.d/") :]
+        ):
+            raise CatalogError(
+                f"{where}.adds.apparmor_files must be files in /etc/apparmor.d"
+            )
     if kind == "cli":
         if recipe.command is None:
             raise CatalogError(f"{where}.command is required for a CLI")

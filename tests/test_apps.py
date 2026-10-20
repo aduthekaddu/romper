@@ -85,7 +85,9 @@ class FakeSystem(apps.System):
         return self.installed.get(package)
 
     def installed_packages(self):
-        return self.base | set(self.installed)
+        """name:arch to version, as dpkg-query reports them."""
+        names = {name: "1" for name in self.base} | self.installed
+        return {f"{name}:amd64": version for name, version in names.items()}
 
     def apt(self, *args):
         self.commands.append(["apt-get", *args])
@@ -94,10 +96,15 @@ class FakeSystem(apps.System):
     def simulate(self, *args):
         self.commands.append(["apt-get", "-s", *args])
         plan = self.plans.get(args[0], {})
-        return {key: set(plan.get(key, ())) for key in ("install", "upgrade", "remove")}
+        if args[0] == "install" and not plan:
+            plan = {"install": ["viewer"]}
+        return {
+            key: {f"{name}:amd64" for name in plan.get(key, ())}
+            for key in ("install", "upgrade", "remove")
+        }
 
     def autoremovable(self):
-        return self.removable
+        return {f"{name}:amd64" for name in self.removable}
 
 
 @pytest.fixture
@@ -106,6 +113,7 @@ def host(tmp_path, monkeypatch):
         monkeypatch.setattr(apps, name, tmp_path / name.lower())
     monkeypatch.setattr(apps, "BIN", tmp_path / "apps" / "bin")
     monkeypatch.setattr(apps, "HOME", tmp_path / "home")
+    monkeypatch.setattr(apps, "loaded_profiles", lambda: set())
     (tmp_path / "home").mkdir()
     return tmp_path
 
@@ -157,8 +165,8 @@ def test_a_download_with_another_hash_installs_nothing(host):
     with pytest.raises(apps.AppError):
         installer.install(["tool"])
     assert not (host / "apps" / "bin" / "tool").exists()
-    record = json.loads((host / "apps.json").read_text())["apps"]["tool"]
-    assert record["pending"] and "binary" not in record
+    # Refused before any change, so romper records nothing.
+    assert not (host / "apps.json").exists()
 
 
 def test_update_moves_to_the_new_pin_and_drops_the_old_version(host):
@@ -270,7 +278,7 @@ def test_a_deb_records_its_package_and_what_apt_added(host):
     installer.install(["viewer"])
     doc = json.loads((host / "apps.json").read_text())
     assert doc["apps"]["viewer"]["package"] == "viewer"
-    assert doc["packages"] == ["libviewer", "viewer"]
+    assert doc["packages"] == ["libviewer:amd64", "viewer:amd64"]
     assert (host / "packages").read_text() == "viewer\n"
     assert defaults.read_text() == "repo=false\n"
     assert str(defaults) in (host / "owned").read_text()
@@ -283,9 +291,9 @@ def test_a_deb_records_its_package_and_what_apt_added(host):
     system.removable = {"libviewer", "libunrelated"}
     installer.remove("viewer")
     purges = [c for c in system.commands if c[:2] == ["apt-get", "purge"]]
-    assert purges[0][-1] == "viewer"
-    assert purges[1][-1] == "libviewer"
-    assert "libunrelated" not in purges[1]
+    assert purges[0][-1] == "viewer:amd64"
+    assert purges[1][-1] == "libviewer:amd64"
+    assert "libunrelated:amd64" not in purges[1]
     assert not defaults.exists()
     assert (host / "packages").read_text() == ""
     doc = json.loads((host / "apps.json").read_text())
@@ -314,6 +322,7 @@ def test_a_removal_that_would_take_another_package_changes_nothing(host):
         {"viewer": {"format": "deb", "package": "viewer", "version": "2.0-1"}},
         host / "apps.json",
     )
+    system.installed = {"viewer": "2.0-1"}
     system.plans["purge"] = {"remove": ["viewer", "someone-elses-tool"]}
     with pytest.raises(apps.AppError, match="remove someone-elses-tool"):
         installer.remove("viewer")
@@ -508,6 +517,7 @@ def test_expected_lines_cover_only_installed_apps():
     recipes = catalog.load(ROOT / "catalog")
     lines = apps.expected_lines(recipes, {"chatgpt": {}, "codex": {}})
     assert lines == [
+        "apparmor-file /etc/apparmor.d/chatgpt",
         "apparmor-profile chatgpt",
         "keyring /usr/share/keyrings/chatgpt-archive-keyring.gpg",
     ]
@@ -678,3 +688,52 @@ def test_app_changes_wait_for_no_one_and_share_setup_s_lock(tmp_path, monkeypatc
     monkeypatch.delenv(apps.LOCK_FD)
     with apps.host_lock(lock):
         pass
+
+
+def test_another_architecture_of_an_owned_package_is_not_romper_s(host):
+    binary = host / "viewer-bin"
+    binary.write_bytes(b"viewer")
+    recipe = deb_recipe(binary, b"viewer", b"deb")
+    installer, _system = make_installer(host, {"viewer": recipe}, {})
+    installer.set_owned_packages({"libshared:amd64"})
+    plan = {"install": set(), "upgrade": {"libshared:i386"}, "remove": set()}
+    with pytest.raises(apps.AppError, match="upgrade libshared:i386"):
+        installer.check_apt_plan(plan, {"viewer:amd64"}, "installing Viewer")
+
+
+def test_a_change_apt_did_not_plan_is_reported(host):
+    installer, _ = make_installer(host, {}, {})
+    before = {"viewer:amd64": "2.0", "libnss3:amd64": "3.98"}
+    after = {"viewer:amd64": "2.1", "libnss3:amd64": "3.99"}
+    with pytest.raises(apps.AppError, match="libnss3:amd64"):
+        installer.check_changes(before, after, {"viewer:amd64"}, "updating Viewer")
+
+
+def test_packages_apt_added_before_failing_stay_romper_s(host):
+    binary = host / "viewer-bin"
+    binary.write_bytes(b"viewer")
+    recipe = deb_recipe(binary, b"viewer", b"deb")
+    source = dataclasses.replace(recipe.source, defaults_file=str(host / "dflt"))
+    recipe = dataclasses.replace(recipe, source=source)
+    installer, system = make_installer(
+        host, {"viewer": recipe}, {"https://example.com/viewer_2.0-1.deb": b"deb"}
+    )
+
+    def apt(*args):
+        system.installed |= {"libviewer": "2.0"}
+        raise apps.AppError("dpkg failed configuring viewer")
+
+    system.apt = apt
+    with pytest.raises(apps.AppError, match="dpkg failed"):
+        installer.install(["viewer"])
+    assert installer.owned_packages() == {"libviewer:amd64"}
+    assert apps.read_state(host / "apps.json")["viewer"]["pending"]
+
+
+def test_an_unreadable_apparmor_inventory_stops_the_install(host, monkeypatch):
+    recipes = catalog.load(ROOT / "catalog")
+    installer, system = make_installer(host, {"chatgpt": recipes["chatgpt"]}, {})
+    monkeypatch.setattr(apps, "loaded_profiles", lambda: None)
+    with pytest.raises(apps.AppError, match="cannot read the loaded AppArmor"):
+        installer.install(["chatgpt"])
+    assert system.commands == []
