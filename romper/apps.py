@@ -17,8 +17,10 @@ import hashlib
 import json
 import os
 import pwd
+import select
 import shlex
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -49,7 +51,12 @@ USER_PATH = f"{BIN}:/usr/bin:/bin"
 # setup and uninstall hold this lock; app changes take it too. setup names
 # its descriptor in ROMPER_LOCK_FD, so its own apps install shares the lock.
 LOCK = Path("/run/romper.lock")
-DPKG_FRONTEND = Path("/var/lib/dpkg/lock-frontend")
+# apt's own locks, in the order apt takes them.
+APT_LOCKS = (
+    Path("/var/lib/dpkg/lock-frontend"),
+    Path("/var/lib/apt/lists/lock"),
+    Path("/var/cache/apt/archives/lock"),
+)
 LOCK_FD = "ROMPER_LOCK_FD"
 # A vendor script or build that runs longer than this is stopped.
 SCRIPT_HOURS = 1
@@ -211,6 +218,23 @@ def unpack(archive: Path, name: str, dest: Path) -> None:
             shutil.copyfileobj(packed, unpacked)
 
 
+def _exited(handles: list[int], seconds: float) -> set[int]:
+    """The pidfds whose process has exited within seconds."""
+    poller = select.poll()
+    for handle in handles:
+        poller.register(handle, select.POLLIN)
+    done: set[int] = set()
+    deadline = time.monotonic() + seconds
+    while len(done) < len(handles):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        for handle, _ in poller.poll(int(left * 1000)):
+            done.add(handle)
+            poller.unregister(handle)
+    return done
+
+
 def _romper_uid() -> int:
     return pwd.getpwnam(USER).pw_uid
 
@@ -267,35 +291,56 @@ class System:
         *,
         proc: Path = Path("/proc"),
         wait: float = 10,
-        kill=os.kill,
-        sleep=None,
+        pidfd_open=None,
+        send=None,
+        exited=None,
     ) -> int:
         """Stop the romper account's processes that run a program from one
-        of roots: TERM, then KILL after wait seconds. Returns how many."""
-        sleep = sleep or time.sleep
+        of roots: TERM, then KILL after wait seconds. Returns how many.
+
+        Each process is pinned with a pidfd before it is checked, and is
+        signalled through that pidfd, so a process that exits meanwhile
+        cannot hand its number to another account's process."""
+        pidfd_open = pidfd_open or os.pidfd_open
+        send = send or signal.pidfd_send_signal
+        exited = exited or _exited
         uid = os.getuid() if os.geteuid() != 0 else _romper_uid()
-        found = []
+        handles = []
         for entry in proc.iterdir():
             if not entry.name.isdigit() or int(entry.name) == os.getpid():
                 continue
             try:
-                if entry.stat().st_uid != uid:
-                    continue
-                exe = os.readlink(entry / "exe").removesuffix(" (deleted)")
+                handle = pidfd_open(int(entry.name))
             except OSError:
                 continue
-            if any(Path(exe).is_relative_to(root) for root in roots):
-                found.append(int(entry.name))
-        for signal_number in (15, 9):
-            alive = [pid for pid in found if (proc / str(pid)).exists()]
-            for pid in alive:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    kill(pid, signal_number)
-            for _ in range(int(wait)):
-                if not any((proc / str(pid)).exists() for pid in alive):
+            try:
+                ours = entry.stat().st_uid == uid and any(
+                    Path(
+                        os.readlink(entry / "exe").removesuffix(" (deleted)")
+                    ).is_relative_to(root)
+                    for root in roots
+                )
+            except OSError:
+                ours = False
+            if ours:
+                handles.append(handle)
+            else:
+                os.close(handle)
+        try:
+            alive = list(handles)
+            for number in (signal.SIGTERM, signal.SIGKILL):
+                for handle in list(alive):
+                    try:
+                        send(handle, number)
+                    except ProcessLookupError:
+                        alive.remove(handle)
+                alive = [h for h in alive if h not in exited(alive, wait)]
+                if not alive:
                     break
-                sleep(1)
-        return len(found)
+        finally:
+            for handle in handles:
+                os.close(handle)
+        return len(handles)
 
     def checkout_head(self, checkout: Path) -> str | None:
         """The commit a checkout is at, read by the romper user, who owns the
@@ -382,28 +427,49 @@ class System:
         return self.run(["apt-get", "-o", "Debug::NoLocking=true", *args], env=env)
 
     @contextlib.contextmanager
-    def package_lock(self, path: Path = DPKG_FRONTEND, wait: float = 300):
-        """Hold dpkg's frontend lock, as apt does, so that apt's simulation
-        and the real run see the same packages: another package manager
-        waits until romper is done."""
+    def package_lock(self, paths: tuple[Path, ...] = APT_LOCKS, wait: float = 300):
+        """Hold apt's own locks, as apt does: dpkg's frontend lock, the
+        package lists' and the download cache's. apt runs inside with its
+        locking turned off, so its simulation and the real run see the same
+        packages and the same indexes, and another package manager, or an
+        apt-get update, waits until romper is done. The locks are taken all
+        together or not at all, so romper never holds one while waiting."""
         self.apt_update()
-        with path.open("w") as handle:
-            deadline = time.monotonic() + wait
-            while True:
-                try:
-                    fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError:
-                    if time.monotonic() > deadline:
-                        raise AppError(
-                            "another package manager holds dpkg's lock; try again later"
-                        ) from None
-                    time.sleep(2)
-            self.frontend = handle
+        deadline = time.monotonic() + wait
+        while True:
+            handles = []
             try:
-                yield
-            finally:
-                self.frontend = None
+                for path in paths:
+                    handle = path.open("a")
+                    handles.append(handle)
+                    fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                for handle in handles:
+                    handle.close()
+                if time.monotonic() > deadline:
+                    raise AppError(
+                        "another package manager holds apt's locks; try again later"
+                    ) from None
+                time.sleep(2)
+        self.frontend = handles[0]
+        try:
+            yield
+        finally:
+            self.frontend = None
+            for handle in handles:
+                handle.close()
+
+    def deb_identity(self, deb: Path) -> str:
+        """The name:arch a .deb file installs as, read from the file."""
+        fields = dict(
+            line.split(": ", 1)
+            for line in self.run(
+                ["dpkg-deb", "--field", str(deb), "Package", "Architecture"]
+            ).splitlines()
+            if ": " in line
+        )
+        return f"{fields.get('Package')}:{fields.get('Architecture')}"
 
     def native_arch(self) -> str:
         if self.arch is None:
@@ -727,19 +793,21 @@ class Installer:
         os.chmod(deb, 0o644)
         options = ("--no-install-recommends", "--no-remove")
         what = f"installing {recipe.name}"
+        key = self.system.deb_identity(deb)
+        if key.split(":")[0] != source.package:
+            raise AppError(f"{deb.name} installs {key}, not {source.package}")
+        app = {key}
         with self.system.package_lock():
             plan = self.system.simulate("install", *options, str(deb))
-            app = {
-                key
-                for key in plan["install"] | plan["upgrade"]
-                if key.split(":")[0] == source.package
-            }
-            if len(app) != 1:
-                raise AppError(
-                    f"apt's plan for {deb.name} does not install {source.package}"
-                )
+            # A retry after an install that got as far as the package itself
+            # plans nothing; the version check below still applies.
+            done = (
+                self.system.package_status(key) == "installed"
+                and self.system.dpkg_version(source.package) == recipe.version
+            )
+            if key not in plan["install"] | plan["upgrade"] and not done:
+                raise AppError(f"apt's plan for {deb.name} does not install {key}")
             self.check_apt_plan(plan, app, what)
-            (key,) = app
             self.begin(recipe, record, package_key=key)
             # The package's scripts read these, so they go in just before it.
             if source.defaults_file:
