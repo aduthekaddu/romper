@@ -1,23 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+shells='^(sh|bash|dash|ash|ksh|mksh|pdksh|yash|zsh|csh|tcsh|fish)$'
+
 shell_interpreter() {
-  local word words
+  local rest=${1#'#!'} word
   [[ $1 == '#!'* ]] || return 1
-  read -r -a words <<<"${1#'#!'}"
-  for word in ${words[@]+"${words[@]}"}; do
+  while [[ $rest =~ ^[[:space:]]*([^[:space:]]+)(.*)$ ]]; do
+    word=${BASH_REMATCH[1]}
+    rest=${BASH_REMATCH[2]}
     case $word in
       env | */env | -* | *=*) continue ;;
     esac
-    [[ ${word##*/} =~ ^[a-z]*sh$ || ${word##*/} == fish ]]
+    [[ ${word##*/} =~ $shells ]]
     return
   done
   return 1
 }
 
+listing=$(git -c core.quotePath=false ls-files --cached --others --exclude-standard)
 files=()
 wrong_shebang=()
-while IFS= read -r -d '' file; do
+while IFS= read -r file; do
+  [[ -n $file ]] || continue
+  if [[ $file == \"* ]]; then
+    echo "Rename this file; git has to quote its name: $file" >&2
+    exit 1
+  fi
   [[ -f $file ]] || continue
   first=
   IFS= read -r first <"$file" || true
@@ -27,7 +36,7 @@ while IFS= read -r -d '' file; do
       wrong_shebang+=("$file")
     fi
   fi
-done < <(git ls-files -z --cached --others --exclude-standard)
+done < <(printf '%s\n' "$listing")
 
 if ((${#wrong_shebang[@]})); then
   echo "Shell scripts must start with #!/usr/bin/env bash:" >&2

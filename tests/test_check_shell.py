@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -37,11 +38,32 @@ def test_shell_files_with_another_shebang_are_rejected(tmp_path):
     not_shell = {
         "script.py": "#!/usr/bin/env python3\n",
         "unbuffered": "#!/usr/bin/env -S python3 -u\n",
+        "tk-tool": "#!/usr/bin/wish\n",
         "notes.txt": "plain text\n",
     }
     result = run_check_shell(tmp_path, {"ok.sh": GOOD, **other_shells, **not_shell})
     assert result.returncode == 1
     assert set(result.stderr.splitlines()[1:]) == set(other_shells)
+
+
+def test_a_git_failure_fails_the_check(tmp_path):
+    (tmp_path / "tool").write_text("#!/usr/bin/env zsh\n")
+    result = subprocess.run(
+        ["bash", str(CHECK_SHELL)],
+        cwd=tmp_path,
+        env={**os.environ, "GIT_CEILING_DIRECTORIES": str(tmp_path.parent)},
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "not a git repository" in result.stderr
+
+
+def test_files_whose_names_git_quotes_are_rejected(tmp_path):
+    result = run_check_shell(tmp_path, {"ok.sh": GOOD, 'odd"name.sh': GOOD})
+    assert result.returncode == 1
+    assert "git has to quote its name" in result.stderr
 
 
 @pytest.mark.skipif(shutil.which("shellcheck") is None, reason="needs ShellCheck")
