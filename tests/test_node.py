@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import shlex
@@ -229,6 +230,24 @@ def test_a_missing_secret_without_a_terminal_fails_with_the_fix(tmp_path):
         host.secret("name", "Label", directory=tmp_path, interactive=lambda: False)
 
 
+def test_ownership_records_use_exact_lines_and_preserve_other_entries(tmp_path):
+    ledger = tmp_path / "state" / "owned"
+    path = tmp_path / "keyring"
+    assert not host.owned(path, ledger=ledger)
+    host.own(Path(f"{path}.other"), ledger=ledger)
+    assert not host.owned(path, ledger=ledger)
+    with ledger.open("a") as handle:
+        handle.write("nft inet romper\n")
+    host.own(path, ledger=ledger)
+    host.own(path, ledger=ledger)
+    assert host.owned(path, ledger=ledger)
+    assert ledger.read_text().splitlines() == [
+        f"{path}.other",
+        "nft inet romper",
+        str(path),
+    ]
+
+
 # Tailscale
 
 
@@ -238,6 +257,8 @@ PINS = tailscale.Pins("1.0.0", "0" * 64)
 def tailscale_runner(status: dict, calls: list):
     def run(argv, **kwargs):
         calls.append(argv)
+        if argv[0] == "curl":
+            Path(argv[2]).write_bytes(b"apt key")
         if argv[:2] == ["tailscale", "status"]:
             return subprocess.CompletedProcess(argv, 0, json.dumps(status), "")
         return subprocess.CompletedProcess(argv, 0, "", "")
@@ -270,6 +291,120 @@ def test_a_logged_out_tailscale_is_left_for_the_owner(tmp_path):
             state_path=tmp_path / "tailscale.json",
         )
     assert all("up" not in argv for argv in calls)
+
+
+@pytest.fixture
+def tailscale_files(tmp_path, monkeypatch):
+    keyring = tmp_path / "keyrings" / "tailscale.gpg"
+    source = tmp_path / "sources" / "tailscale.list"
+    keyring.parent.mkdir()
+    source.parent.mkdir()
+    monkeypatch.setattr(tailscale, "KEYRING", keyring)
+    monkeypatch.setattr(tailscale, "SOURCE", source)
+    monkeypatch.setattr(host, "OWNED", tmp_path / "state" / "owned")
+    monkeypatch.setattr(host, "SECRETS", tmp_path / "secrets")
+    return keyring, source
+
+
+@pytest.mark.parametrize("existing", ["keyring", "source"])
+def test_tailscale_refuses_unrecorded_apt_files_before_download(
+    tailscale_files, existing
+):
+    keyring, source = tailscale_files
+    path = keyring if existing == "keyring" else source
+    path.write_bytes(b"keep")
+    calls = []
+    with pytest.raises(tailscale.TailscaleError, match="did not create"):
+        tailscale.install(
+            tailscale_runner({}, calls),
+            PINS,
+            lambda: pytest.fail("no auth key needed"),
+        )
+    assert calls == []
+    assert path.read_bytes() == b"keep"
+    assert list(keyring.parent.iterdir()) == ([keyring] if path == keyring else [])
+    assert list(source.parent.iterdir()) == ([source] if path == source else [])
+    assert not host.OWNED.exists()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_tailscale_hash_mismatch_removes_only_the_temporary_key(
+    tailscale_files, existing
+):
+    keyring, source = tailscale_files
+    if existing:
+        keyring.write_bytes(b"keep")
+        host.own(keyring)
+    calls = []
+    with pytest.raises(tailscale.TailscaleError, match="pinned sha256"):
+        tailscale.install(
+            tailscale_runner({}, calls),
+            PINS,
+            lambda: pytest.fail("no auth key needed"),
+        )
+    download = next(argv for argv in calls if argv[0] == "curl")
+    assert Path(download[2]) != keyring
+    assert not Path(download[2]).exists()
+    assert list(keyring.parent.iterdir()) == ([keyring] if existing else [])
+    if existing:
+        assert keyring.read_bytes() == b"keep"
+        assert host.OWNED.read_text() == f"{keyring}\n"
+    else:
+        assert not host.OWNED.exists()
+    assert not source.exists()
+    assert list(source.parent.iterdir()) == []
+    assert all(argv[0] == "curl" for argv in calls)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_tailscale_install_writes_and_records_apt_files(tailscale_files, existing):
+    keyring, source = tailscale_files
+    if existing:
+        for path in tailscale_files:
+            path.write_bytes(b"old")
+            path.with_suffix(".old").hardlink_to(path)
+            host.own(path)
+    pins = tailscale.Pins(PINS.version, hashlib.sha256(b"apt key").hexdigest())
+    calls = []
+    asked = []
+    status = {"BackendState": "Running", "Self": {"DNSName": "node.tail.ts.net."}}
+    state = tailscale.ensure(
+        pins,
+        ask_key=lambda: asked.append(True) or "key",
+        runner=tailscale_runner(status, calls),
+        which=lambda name: None,
+        state_path=keyring.parent.parent / "tailscale.json",
+    )
+    assert state == {"installed_by_romper": True, "tailnet_host": "node.tail.ts.net"}
+    assert keyring.read_bytes() == b"apt key"
+    assert source.read_text() == (
+        f"deb [signed-by={keyring}] {tailscale.REPO} noble main\n"
+    )
+    assert host.OWNED.read_text().splitlines() == [str(keyring), str(source)]
+    for path in tailscale_files:
+        assert path.stat().st_mode & 0o777 == 0o644
+        expected = {path}
+        if existing:
+            old = path.with_suffix(".old")
+            assert old.read_bytes() == b"old"
+            expected.add(old)
+        assert set(path.parent.iterdir()) == expected
+    assert asked == [True]
+    assert ["apt-get", "update", "-qq"] in calls
+    assert [
+        "apt-get",
+        "install",
+        "-y",
+        "-qq",
+        "--no-install-recommends",
+        f"tailscale={pins.version}",
+    ] in calls
+    assert ["systemctl", "enable", "--now", "tailscaled.service"] in calls
+    assert [
+        "tailscale",
+        "up",
+        f"--auth-key=file:{host.SECRETS / 'tailscale-auth-key'}",
+    ] in calls
 
 
 # Starting the services

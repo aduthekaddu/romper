@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
+set -euo pipefail
+
 # Helpers for install.sh and the install.d scripts. Source it; do not run it.
 
 PACKAGES=/var/lib/romper/packages
 ACCOUNTS=/var/lib/romper/accounts
 OPT=/opt/romper
+ETC=/etc/romper
 LINK=/usr/local/bin/romper
 HOMES=/home
 UNIT_DIR=/etc/systemd/system
@@ -11,7 +14,7 @@ SUDOERS=/etc/sudoers.d/romper
 POLKIT=/etc/polkit-1/rules.d/49-romper.rules
 UNITS=(romper-firewall.service romper-desktop.service romper-stream.service romper-tunnel.service)
 TABLE='nft inet romper'
-# One line per unit file, root-access file or nftables table romper created.
+# One line per path or nftables table romper created.
 OWNED=/var/lib/romper/owned
 # install.sh writes this file into /opt/romper; uninstall removes the folder.
 OPT_MARKER=$OPT/.installed-by-romper
@@ -109,6 +112,22 @@ forget() {
   rm -f "$temp"
 }
 
+cleanup_etc() {
+  local path
+  owned "$ETC" || return 0
+  rm -f "$ETC/romper.toml" "$ETC/romper.env" "$ETC/nftables.nft" \
+    "$ETC/cloudflare.json" "$ETC/tailscale.json" \
+    "$ETC/secrets/cloudflare-api-token" "$ETC/secrets/tunnel-token" \
+    "$ETC/secrets/tailscale-auth-key"
+  rmdir "$ETC/secrets" "$ETC" 2>/dev/null || true
+  if [[ -e $ETC || -L $ETC ]]; then
+    log "Kept $ETC"
+    while IFS= read -r path; do log "Kept $path"; done < <(find "$ETC" -mindepth 1 -print)
+  else
+    forget "$ETC"
+  fi
+}
+
 table_exists() { nft list table inet romper >/dev/null 2>&1; }
 
 # ours_unit NAME succeeds when romper recorded creating the unit file. Matching
@@ -131,15 +150,15 @@ foreign_unit() {
   ! { [[ $fragment == "$UNIT_DIR/$name" ]] && ours_unit "$name"; }
 }
 
-# unowned prints every romper-named unit, root-access file or table that
+# unowned prints every romper-named unit, root-access file, config folder or table that
 # exists without romper's record of creating it.
 unowned() {
   local name path
   for name in "${UNITS[@]}"; do
     if foreign_unit "$name"; then printf '%s\n' "unit $name"; fi
   done
-  for path in "$SUDOERS" "$POLKIT"; do
-    if [[ -e $path ]] && ! owned "$path"; then printf '%s\n' "$path"; fi
+  for path in "$SUDOERS" "$POLKIT" "$ETC"; do
+    if [[ -e $path || -L $path ]] && ! owned "$path"; then printf '%s\n' "$path"; fi
   done
   if table_exists && ! owned "$TABLE"; then printf '%s\n' "nftables table inet romper"; fi
 }

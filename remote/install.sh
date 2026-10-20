@@ -29,7 +29,8 @@ umask 022
 install -d -m 0755 /opt/romper /opt/romper/bin /opt/romper/libexec /opt/romper/share
 rm -f "$OPT_MARKER"
 printf 'romper\n' >"$OPT_MARKER"
-install -d -m 0700 /etc/romper /etc/romper/secrets
+install -d -m 0700 "$ETC" "$ETC/secrets"
+own "$ETC"
 
 if [[ $(/opt/romper/bin/uv --version 2>/dev/null) != "uv $UV_VERSION"* ]]; then
   log "Installing uv $UV_VERSION"
@@ -50,21 +51,21 @@ ln -sfn /opt/romper/bin/romper /usr/local/bin/romper
 env_file=$ROMPER_RUN/romper.env
 /opt/romper/bin/romper node env --config "$stage/romper.toml" >"$env_file"
 echo 'ROMPER_DISPLAY=:77' >>"$env_file"
-if [[ -f /etc/romper/romper.env ]] && ! cmp -s "$env_file" /etc/romper/romper.env; then
+if [[ -f $ETC/romper.env ]] && ! cmp -s "$env_file" "$ETC/romper.env"; then
   # Stop what listens on romper's ports before the ports or the firewall
   # change; romper start brings them back with the new settings.
   log 'Settings changed; the stream restarts at the end of setup'
   systemctl stop romper-tunnel.service romper-stream.service 2>/dev/null || true
   screen='^ROMPER_(DISPLAY|MAX_WIDTH|MAX_HEIGHT)='
-  if ! diff <(grep -E "$screen" "$env_file") <(grep -E "$screen" /etc/romper/romper.env) >/dev/null; then
+  if ! diff <(grep -E "$screen" "$env_file") <(grep -E "$screen" "$ETC/romper.env") >/dev/null; then
     : >"$ROMPER_RUN/restart-desktop"
   fi
 fi
-put "$stage/romper.toml" /etc/romper/romper.toml 0600 || true
-put "$env_file" /etc/romper/romper.env 0600 || true
+put "$stage/romper.toml" "$ETC/romper.toml" 0600 || true
+put "$env_file" "$ETC/romper.env" 0600 || true
 set -a
 # shellcheck source=/dev/null
-source /etc/romper/romper.env
+source "$ETC/romper.env"
 set +a
 
 for script in "$ROMPER_REMOTE"/install.d/*.sh; do

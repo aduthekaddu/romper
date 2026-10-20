@@ -4,9 +4,11 @@ Runs on the host as root. A running, logged-in tailscaled is used exactly as it
 is: romper never runs `tailscale up` on it and never changes its settings.
 """
 
+import hashlib
 import json
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,12 +60,26 @@ def tailnet_name(data: dict) -> str:
 
 def install(runner: Runner, pins: Pins, ask_key: Callable[[], str]) -> dict:
     """Add Tailscale's apt repository, install the pinned version and join."""
-    _run(runner, "curl", "-fsSLo", str(KEYRING), f"{REPO}/noble.noarmor.gpg")
-    digest = _run(runner, "sha256sum", str(KEYRING)).stdout.split()[0]
-    if digest != pins.keyring_sha256:
-        KEYRING.unlink(missing_ok=True)
-        raise TailscaleError("Tailscale's apt key does not match the pinned sha256")
-    SOURCE.write_text(f"deb [signed-by={KEYRING}] {REPO} noble main\n")
+    for path in KEYRING, SOURCE:
+        if (path.exists() or path.is_symlink()) and not host.owned(path):
+            raise TailscaleError(
+                f"{path} exists, but romper did not create it. "
+                "romper will not replace it."
+            )
+    with tempfile.TemporaryDirectory(dir=KEYRING.parent) as directory:
+        key = Path(directory) / KEYRING.name
+        _run(runner, "curl", "-fsSLo", str(key), f"{REPO}/noble.noarmor.gpg")
+        if hashlib.sha256(key.read_bytes()).hexdigest() != pins.keyring_sha256:
+            raise TailscaleError("Tailscale's apt key does not match the pinned sha256")
+        key.chmod(0o644)
+        key.replace(KEYRING)
+    host.own(KEYRING)
+    with tempfile.TemporaryDirectory(dir=SOURCE.parent) as directory:
+        source = Path(directory) / SOURCE.name
+        source.write_text(f"deb [signed-by={KEYRING}] {REPO} noble main\n")
+        source.chmod(0o644)
+        source.replace(SOURCE)
+    host.own(SOURCE)
     _run(runner, "apt-get", "update", "-qq")
     _run(
         runner,

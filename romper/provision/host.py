@@ -11,10 +11,28 @@ from pathlib import Path
 ETC = Path("/etc/romper")
 SECRETS = ETC / "secrets"
 SETTINGS = ETC / "romper.toml"
+OWNED = Path("/var/lib/romper/owned")
 
 
 class HostError(RuntimeError):
     pass
+
+
+def owned(path: Path, *, ledger: Path | None = None) -> bool:
+    ledger = OWNED if ledger is None else ledger
+    try:
+        return str(path) in ledger.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return False
+
+
+def own(path: Path, *, ledger: Path | None = None) -> None:
+    ledger = OWNED if ledger is None else ledger
+    if owned(path, ledger=ledger):
+        return
+    ledger.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    with ledger.open("a", encoding="utf-8") as handle:
+        handle.write(f"{path}\n")
 
 
 def write_private(path: Path, data: bytes) -> None:

@@ -46,7 +46,7 @@ With `agent_root = true` in `romper.toml`, the `romper` account gets passwordles
 
 - The `romper` account, which runs the desktop, and `romper-tunnel`, which runs cloudflared.
 - The packages listed in `/var/lib/romper/packages`, installed without recommended extras.
-- `/var/lib/romper`, where setup records each account, unit, firewall table and root-access file it creates. Setup stops before it changes anything if one of those names already exists without its record.
+- `/var/lib/romper`, where setup records each account, unit, firewall table, root-access file, `/etc/romper` folder and Tailscale apt file it creates. Setup refuses to reuse `/etc/romper` or overwrite a Tailscale apt file without its ownership record. With `--cloudflare`, uninstall removes only romper's known files from `/etc/romper` and removes its folders only when empty. It keeps any other files and leaves Tailscale's apt files in place.
 - `/opt/romper`, `/etc/romper`, and the units `romper-desktop`, `romper-stream`, `romper-firewall` and `romper-tunnel`.
 - An nftables table, `inet romper`. It lets only `romper` and `romper-tunnel` connect to romper's loopback ports. It changes no other table.
 - With `agent_root = true`, `/etc/sudoers.d/romper` and `/etc/polkit-1/rules.d/49-romper.rules`.

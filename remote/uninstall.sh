@@ -15,7 +15,7 @@ source "$stage/remote/lib.sh"
 lock_host
 
 # Remove nothing unless romper recorded creating every romper-named unit,
-# root-access file and table here; a partial uninstall could leave
+# root-access file, config folder and table here; a partial uninstall could leave
 # passwordless root behind while looking complete.
 found=$(unowned)
 if [[ -n $found ]]; then
@@ -70,9 +70,9 @@ if [[ -e $OPT ]] && owned_marker; then rm -rf "$OPT"; fi
 if [[ -L $LINK && $(readlink "$LINK") == "$OPT/bin/romper" ]]; then rm -f "$LINK"; fi
 
 if ((cloudflare)); then
-  rm -rf /etc/romper
+  cleanup_etc
 else
-  rm -f /etc/romper/romper.env /etc/romper/nftables.nft
-  log 'Kept /etc/romper: settings, secrets and the Cloudflare record, for a later setup or uninstall --cloudflare.'
+  rm -f "$ETC/romper.env" "$ETC/nftables.nft"
+  log "Kept $ETC: settings, secrets and the Cloudflare record, for a later setup or uninstall --cloudflare."
 fi
 log 'Kept the romper account and its home, the packages romper installed, and Tailscale.'

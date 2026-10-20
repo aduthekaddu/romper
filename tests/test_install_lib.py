@@ -38,6 +38,7 @@ def run(tmp_path: Path, script: str) -> subprocess.CompletedProcess:
         f"set -euo pipefail\nsource {LIB}\nT={tmp_path}\n"
         f"ACCOUNTS={tmp_path}/accounts\nOPT={tmp_path}/opt\nLINK={tmp_path}/link\n"
         f"HOMES={tmp_path}/homes\nOPT_MARKER={tmp_path}/opt/marker\n"
+        f"ETC={tmp_path}/etc\n"
         f"UNIT_DIR={tmp_path}/units\nSUDOERS={tmp_path}/sudoers\n"
         f"POLKIT={tmp_path}/polkit\nOWNED={tmp_path}/owned\nLOCK={tmp_path}/lock\n"
         f"{STUBS}\n{script}"
@@ -162,6 +163,58 @@ def test_preflight_refuses_a_firewall_table_romper_did_not_create(tmp_path):
 def test_preflight_refuses_root_files_romper_did_not_create(tmp_path):
     (tmp_path / "sudoers").write_text("someone ALL=(ALL) ALL\n")
     assert run(tmp_path, "preflight").returncode == 1
+
+
+def test_preflight_refuses_an_etc_folder_romper_did_not_create(tmp_path):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    unknown = etc / "other.conf"
+    unknown.write_text("keep\n")
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert str(etc) in result.stderr
+    assert "did not create" in result.stderr
+    assert unknown.read_text() == "keep\n"
+    assert not (tmp_path / "owned").exists()
+    result = run(tmp_path, 'own "$ETC" && preflight')
+    assert result.returncode == 0, result.stderr
+
+
+def test_unowned_lists_an_unrecorded_etc_folder(tmp_path):
+    (tmp_path / "etc").mkdir()
+    result = run(tmp_path, "unowned")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{tmp_path}/etc\n"
+
+
+@pytest.mark.parametrize("unknown", [None, "other.conf", "secrets/other-token"])
+def test_etc_cleanup_removes_only_known_files(tmp_path, unknown):
+    etc = tmp_path / "etc"
+    (etc / "secrets").mkdir(parents=True)
+    known = [
+        "romper.toml",
+        "romper.env",
+        "nftables.nft",
+        "cloudflare.json",
+        "tailscale.json",
+        "secrets/cloudflare-api-token",
+        "secrets/tunnel-token",
+        "secrets/tailscale-auth-key",
+    ]
+    for name in known:
+        (etc / name).write_text("romper\n")
+    if unknown:
+        (etc / unknown).write_text("keep\n")
+    result = run(tmp_path, 'own other && own "$ETC" && cleanup_etc')
+    assert result.returncode == 0, result.stderr
+    assert all(not (etc / name).exists() for name in known)
+    if unknown:
+        assert (etc / unknown).read_text() == "keep\n"
+        assert str(etc / unknown) in result.stdout
+        assert (tmp_path / "owned").read_text() == f"other\n{etc}\n"
+    else:
+        assert not etc.exists()
+        assert (tmp_path / "owned").read_text() == "other\n"
 
 
 def test_own_and_forget_keep_one_line_per_thing(tmp_path):

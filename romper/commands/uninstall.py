@@ -21,7 +21,8 @@ def register(subparsers) -> None:
         "--cloudflare",
         action="store_true",
         help="also delete the Access app, tunnel and DNS record romper created "
-        "(never ones it reused), then /etc/romper. The Zero Trust team and the "
+        "(never ones it reused), then remove romper's files in /etc/romper "
+        "and its folders if empty. Other files stay. The Zero Trust team and the "
         "one-time PIN login stay.",
     )
     parser.set_defaults(run=run)
