@@ -60,10 +60,17 @@ def test_a_git_failure_fails_the_check(tmp_path):
     assert "not a git repository" in result.stderr
 
 
-def test_files_whose_names_git_quotes_are_rejected(tmp_path):
-    result = run_check_shell(tmp_path, {"ok.sh": GOOD, 'odd"name.sh': GOOD})
+def test_unusual_file_names_are_read_as_they_are(tmp_path):
+    result = run_check_shell(
+        tmp_path,
+        {
+            "ok.sh": GOOD,
+            'notes "draft".md': "plain text\n",
+            'odd"tool': "#!/usr/bin/env zsh\n",
+        },
+    )
     assert result.returncode == 1
-    assert "git has to quote its name" in result.stderr
+    assert result.stderr.splitlines()[1:] == ['odd"tool']
 
 
 @pytest.mark.skipif(shutil.which("shellcheck") is None, reason="needs ShellCheck")
