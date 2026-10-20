@@ -115,3 +115,20 @@ def test_compare_flags_apt_and_apparmor_entries_no_allow_file_lists(tmp_path, li
     result = compare(tmp_path, BEFORE + line + "\n")
     assert result.returncode == 1
     assert f"UNEXPECTED  + {line}" in result.stdout
+
+
+def test_an_allow_file_never_covers_a_change_to_an_existing_entry(tmp_path):
+    before = BEFORE + "keyring /usr/share/keyrings/chatgpt.gpg 1111\n"
+    after = BEFORE + "keyring /usr/share/keyrings/chatgpt.gpg 2222\n"
+    (tmp_path / "before").write_text(before)
+    (tmp_path / "after").write_text(after)
+    (tmp_path / "expected").write_text("keyring /usr/share/keyrings/chatgpt.gpg\n")
+    result = subprocess.run(
+        ["bash", str(REMOTE / "host-diff.sh"), "compare"]
+        + [str(tmp_path / n) for n in ("before", "after", "expected")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "UNEXPECTED  + keyring /usr/share/keyrings/chatgpt.gpg 2222" in result.stdout

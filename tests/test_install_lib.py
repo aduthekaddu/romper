@@ -286,7 +286,7 @@ def test_unowned_lists_everything_romper_did_not_record(tmp_path):
 def test_a_second_setup_or_uninstall_waits_for_none(tmp_path):
     script = 'lock_host && { ( lock_host ) 2>&1 || true; }; echo "first still holds it"'
     result = run(tmp_path, script)
-    assert "another romper setup or uninstall is running" in result.stdout
+    assert "another romper setup, uninstall or apps change is running" in result.stdout
     assert "first still holds it" in result.stdout
 
 

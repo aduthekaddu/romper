@@ -155,6 +155,10 @@ snapshot() {
   } | sort -u
 }
 
+# new SECTION NAME BEFORE succeeds when BEFORE has no entry of that name: an
+# allow file covers what an app adds, never a change to what was there.
+new() { ! grep -qF "$1 $2 " "$3"; }
+
 # listed LINE succeeds when an ALLOW file holds LINE.
 listed() {
   local file
@@ -171,8 +175,8 @@ allowed() {
     socket) [[ $(awk '{print $2}' <<<"$rest") == romper-* ]] ;;
     account) [[ $name == romper || $name == romper-* ]] ;;
     nft-table) [[ $(awk '{print $1}' <<<"$rest") == romper ]] ;;
-    apparmor-profile) [[ $name == romper-* ]] || listed "$section $name" ;;
-    apt-source | apt-conf | keyring) listed "$section $name" ;;
+    apparmor-profile) [[ $name == romper-* ]] || { new "$section" "$name" "$before" && listed "$section $name"; } ;;
+    apt-source | apt-conf | keyring) new "$section" "$name" "$before" && listed "$section $name" ;;
     package)
       [[ $sign == + ]] || return 1
       grep -q "^package $name " "$before" && return 1

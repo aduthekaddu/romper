@@ -169,9 +169,11 @@ unowned() {
 }
 
 # lock_host stops setup or uninstall when another one is already running.
+# romper apps commands it runs share the lock through ROMPER_LOCK_FD.
 lock_host() {
   exec 9>"${LOCK:-/run/romper.lock}"
-  flock -n 9 || die 'another romper setup or uninstall is running on this host.'
+  flock -n 9 || die 'another romper setup, uninstall or apps change is running on this host.'
+  export ROMPER_LOCK_FD=9
 }
 
 # unit NAME... installs units from remote/units, records them as romper's,

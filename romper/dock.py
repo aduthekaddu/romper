@@ -7,8 +7,8 @@ the owner removes from the dock stays removed. The changes go through xfconf
 in the running session; the panel then restarts to show them.
 """
 
+import contextlib
 import json
-import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -87,6 +87,10 @@ class Xfconf:
             str(entry),
         )
 
+    def set_items(self, plugin: int, items: list[str]) -> None:
+        values = [arg for item in items for arg in ("-t", "string", "-s", item)]
+        self.query("-p", f"/plugins/plugin-{plugin}/items", "-n", "-a", *values)
+
     def remove_plugin(self, plugin: int) -> None:
         self.query("-p", f"/plugins/plugin-{plugin}", "-r", "-R")
 
@@ -95,20 +99,26 @@ def entry_path(app_id: str) -> Path:
     return APPLICATIONS / f"romper-{app_id}.desktop"
 
 
-def is_ours(xfconf: Xfconf, plugin: int, app_id: str, launchers: Path) -> bool:
-    """A launcher counts as romper's for app_id only when it still points at
-    romper's entry, or holds the panel's copy of it. The panel reuses the
-    numbers of plugins the owner removed."""
-    if str(entry_path(app_id)) in xfconf.items(plugin):
-        return True
+def our_items(xfconf: Xfconf, plugin: int, app_id: str, launchers: Path) -> list[str]:
+    """The launcher's active items that are romper's entry for app_id: the
+    entry itself, or the panel's copy of it in the launcher's folder. Files
+    the launcher no longer uses, and items the owner added, do not count; the
+    panel also reuses the numbers of plugins the owner removed."""
     marker = f"X-Romper-App={app_id}"
-    for path in (launchers / f"launcher-{plugin}").glob("*.desktop"):
+    ours = []
+    for item in xfconf.items(plugin):
+        if item == str(entry_path(app_id)):
+            ours.append(item)
+            continue
+        if "/" in item or not item.endswith(".desktop"):
+            continue
         try:
-            if marker in path.read_text(encoding="utf-8").splitlines():
-                return True
+            text = (launchers / f"launcher-{plugin}" / item).read_text(encoding="utf-8")
         except OSError:
             continue
-    return False
+        if marker in text.splitlines():
+            ours.append(item)
+    return ours
 
 
 def read_offered(path: Path) -> dict[str, int]:
@@ -145,15 +155,27 @@ def sync(
     changed = False
     for app_id in [app for app in offered if app not in installed]:
         plugin = offered.pop(app_id)
-        if plugins.get(plugin) == "launcher" and is_ours(
-            xfconf, plugin, app_id, launchers
-        ):
+        if plugins.get(plugin) != "launcher":
+            continue
+        ours = our_items(xfconf, plugin, app_id, launchers)
+        if not ours:
+            continue
+        folder = launchers / f"launcher-{plugin}"
+        rest = [item for item in xfconf.items(plugin) if item not in ours]
+        if rest:
+            # The owner added items to this launcher: keep it, without ours.
+            xfconf.set_items(plugin, rest)
+        else:
             xfconf.remove_plugin(plugin)
-            shutil.rmtree(launchers / f"launcher-{plugin}", ignore_errors=True)
             if plugin in ids:
                 ids.remove(plugin)
             plugins.pop(plugin, None)
-            changed = True
+        for item in ours:
+            if "/" not in item:
+                (folder / item).unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            folder.rmdir()
+        changed = True
     for app_id in [app for app in installed if app not in offered]:
         plugin = max([*plugins, *ids, *offered.values(), 0]) + 1
         xfconf.add_launcher(plugin, entry_path(app_id))

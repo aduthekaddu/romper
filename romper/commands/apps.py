@@ -144,7 +144,8 @@ def run_install(args: argparse.Namespace) -> int:
         ids = list(installer.recipes) if args.all else args.ids
         if not ids:
             return _fail(ValueError("name the apps to install, or pass --all"))
-        changed = installer.install(ids, update=args.update)
+        with apps.host_lock():
+            changed = installer.install(ids, update=args.update)
     except (catalog.CatalogError, apps.AppError, OSError) as error:
         return _fail(error)
     print(
@@ -159,8 +160,9 @@ def run_remove(args: argparse.Namespace) -> int:
     services.become_root()
     try:
         installer = apps.Installer()
-        for app_id in args.ids:
-            installer.remove(app_id)
+        with apps.host_lock():
+            for app_id in args.ids:
+                installer.remove(app_id)
     except (catalog.CatalogError, apps.AppError, OSError) as error:
         return _fail(error)
     print(f"Removed: {', '.join(args.ids)}")

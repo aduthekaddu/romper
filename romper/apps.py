@@ -10,7 +10,9 @@ remove takes away exactly that, and it records every root file it writes in
 the ownership ledger.
 """
 
+import contextlib
 import datetime
+import fcntl
 import hashlib
 import json
 import os
@@ -42,6 +44,10 @@ ROMPER = "/opt/romper/bin/romper"
 # What a vendor script or build sees: no sudo (no_new_privs) and only this
 # PATH, which leaves out /usr/local, where other software on the host lives.
 USER_PATH = f"{BIN}:/usr/bin:/bin"
+# setup and uninstall hold this lock; app changes take it too. setup names
+# its descriptor in ROMPER_LOCK_FD, so its own apps install shares the lock.
+LOCK = Path("/run/romper.lock")
+LOCK_FD = "ROMPER_LOCK_FD"
 # A vendor script or build that runs longer than this is stopped.
 SCRIPT_HOURS = 1
 
@@ -71,18 +77,49 @@ def now() -> str:
     return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def read_state(path: Path = STATE) -> dict:
+@contextlib.contextmanager
+def host_lock(path: Path | None = None):
+    """One change to the host at a time: setup, uninstall or an app change."""
+    inherited = os.environ.get(LOCK_FD, "")
+    try:
+        if inherited.isdigit():
+            # flock on setup's own open file succeeds: it already holds it.
+            fcntl.flock(int(inherited), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+            return
+        with (path or LOCK).open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+    except BlockingIOError:
+        raise AppError(
+            "another romper setup, uninstall or apps change is running on this host."
+        ) from None
+
+
+def read_doc(path: Path = STATE) -> dict:
+    """The apps romper installed, and every package their installs added."""
     data = host.read_json(path)
     apps = data.get("apps", {})
-    if not isinstance(apps, dict):
-        raise AppError(f"{path} is damaged: apps is not a table")
-    return apps
+    packages = data.get("packages", [])
+    if not isinstance(apps, dict) or not isinstance(packages, list):
+        raise AppError(f"{path} is damaged")
+    return {"apps": apps, "packages": sorted(set(packages))}
+
+
+def read_state(path: Path = STATE) -> dict:
+    return read_doc(path)["apps"]
 
 
 def write_state(apps: dict, path: Path = STATE) -> None:
+    doc = read_doc(path)
+    doc["apps"] = apps
+    write_doc(doc, path)
+
+
+def write_doc(doc: dict, path: Path = STATE) -> None:
     """Readable by the romper user, which reads it to build its dock."""
     path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    data = json.dumps({"apps": apps}, indent=2, sort_keys=True).encode() + b"\n"
+    data = json.dumps(doc, indent=2, sort_keys=True).encode() + b"\n"
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -103,27 +140,6 @@ def write_file(path: Path, text: str, mode: int) -> None:
     temp.write_text(text, encoding="utf-8")
     os.chmod(temp, mode)
     os.replace(temp, path)
-
-
-def git_head(checkout: Path) -> str | None:
-    """The commit a checkout is at, read from its files rather than by
-    running git as root over a tree another account owns."""
-    git = checkout / ".git"
-    try:
-        head = (git / "HEAD").read_text(encoding="utf-8").strip()
-        if not head.startswith("ref: "):
-            return head
-        ref = head[5:]
-        try:
-            return (git / ref).read_text(encoding="utf-8").strip()
-        except FileNotFoundError:
-            for line in (git / "packed-refs").read_text(encoding="utf-8").splitlines():
-                sha, _, name = line.partition(" ")
-                if name == ref:
-                    return sha
-    except OSError:
-        return None
-    return None
 
 
 def binary_path(recipe: Recipe, version: str | None = None) -> Path:
@@ -226,6 +242,22 @@ class System:
             wrapped, quiet=quiet, cwd=HOME, stdin=subprocess.DEVNULL, **extra
         )
 
+    def checkout_head(self, checkout: Path) -> str | None:
+        """The commit a checkout is at, read by the romper user, who owns the
+        tree, so root never follows a link or ref that account controls.
+        Anything but a commit id counts as unknown."""
+        argv = ["git", "-C", str(checkout), "rev-parse", "--verify", "--quiet"]
+        argv.append("HEAD^{commit}")
+        try:
+            if os.geteuid() == 0:
+                output = self.as_user(argv, quiet=True)
+            else:
+                output = self.run(argv)
+        except AppError:
+            return None
+        head = output.strip()
+        return head if catalog.COMMIT.fullmatch(head) else None
+
     def owned(self, path: Path) -> bool:
         return host.owned(path, ledger=self.ledger)
 
@@ -270,14 +302,33 @@ class System:
             if line.startswith("installed ")
         }
 
-    def apt(self, *args: str) -> None:
+    def apt(self, *args: str) -> str:
         env = dict(
             os.environ, DEBIAN_FRONTEND="noninteractive", NEEDRESTART_SUSPEND="1"
         )
         if not self.apt_updated:
             self.run(["apt-get", "update", "-qq"], env=env)
             self.apt_updated = True
-        self.run(["apt-get", *args], env=env)
+        return self.run(["apt-get", *args], env=env)
+
+    def simulate(self, *args: str) -> dict[str, set[str]]:
+        """What apt-get would install, upgrade and remove, without doing it."""
+        plan: dict[str, set[str]] = {
+            "install": set(),
+            "upgrade": set(),
+            "remove": set(),
+        }
+        for line in self.apt("-s", *args).splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            name = parts[1].split(":")[0]
+            if parts[0] == "Inst":
+                upgrade = len(parts) > 2 and parts[2].startswith("[")
+                plan["upgrade" if upgrade else "install"].add(name)
+            elif parts[0] in ("Remv", "Purg"):
+                plan["remove"].add(name)
+        return plan
 
     def autoremovable(self) -> set[str]:
         """Packages apt would remove as no longer needed (simulated only)."""
@@ -309,12 +360,39 @@ class Installer:
         return read_state(self.state_path)
 
     def save(self, app_id: str, record: dict | None) -> None:
-        apps = self.state()
+        doc = read_doc(self.state_path)
         if record is None:
-            apps.pop(app_id, None)
+            doc["apps"].pop(app_id, None)
         else:
-            apps[app_id] = record
-        write_state(apps, self.state_path)
+            doc["apps"][app_id] = record
+        write_doc(doc, self.state_path)
+
+    def owned_packages(self) -> set[str]:
+        """Every package an app install added, whichever app added it."""
+        return set(read_doc(self.state_path)["packages"])
+
+    def set_owned_packages(self, names: set[str]) -> None:
+        doc = read_doc(self.state_path)
+        doc["packages"] = sorted(names)
+        write_doc(doc, self.state_path)
+
+    def check_apt_plan(self, plan: dict[str, set[str]], allowed: set[str], what: str):
+        """Refuse an apt transaction that removes, or upgrades, a package that
+        romper did not install: the host is shared."""
+        mine = allowed | self.owned_packages() | set(self._packages())
+        removes = plan["remove"] - allowed
+        upgrades = plan["upgrade"] - mine
+        if removes or upgrades:
+            parts = []
+            if removes:
+                parts.append("remove " + ", ".join(sorted(removes)))
+            if upgrades:
+                parts.append("upgrade " + ", ".join(sorted(upgrades)))
+            raise AppError(
+                f"{what} would {' and '.join(parts)}, which romper did not "
+                "install. Nothing was changed. Handle those packages yourself, "
+                "then run this again."
+            )
 
     def record_package(self, package: str) -> None:
         names = self._packages()
@@ -389,6 +467,15 @@ class Installer:
                         problems.append(str(path))
             if source.format == "script" and expand(source.checkout).exists():
                 problems.append(str(expand(source.checkout)))
+            # What the vendor package will add must not be there already, or
+            # its removal would take something romper did not bring.
+            loaded = loaded_profiles()
+            problems += [
+                f"AppArmor profile {name}"
+                for name in recipe.adds_apparmor
+                if name in loaded
+            ]
+            problems += [path for path in recipe.adds_keyrings if Path(path).exists()]
         if problems:
             raise AppError(
                 "these exist, but romper did not install them, so it will not "
@@ -477,28 +564,29 @@ class Installer:
 
     def _install_deb(self, recipe: Recipe, work: Path, record: dict | None) -> dict:
         source = recipe.source
+        deb = work / f"{source.package}_{recipe.version}.deb"
+        self.system.fetch(source.download.url, source.download.sha256, deb)
+        os.chmod(deb, 0o644)
+        options = ("--no-install-recommends", "--no-remove")
+        plan = self.system.simulate("install", *options, str(deb))
+        self.check_apt_plan(plan, {source.package}, f"installing {recipe.name}")
+        # The package's scripts read these, so they go in just before it.
         if source.defaults_file:
             self.put(Path(source.defaults_file), source.defaults_text, 0o644)
         for line in source.debconf:
             self.system.run(["debconf-set-selections"], input=line + "\n")
-        deb = work / f"{source.package}_{recipe.version}.deb"
-        self.system.fetch(source.download.url, source.download.sha256, deb)
-        os.chmod(deb, 0o644)
         before = self.system.installed_packages()
-        self.system.apt("install", "-y", "-qq", "--no-install-recommends", str(deb))
+        self.system.apt("install", "-y", "-qq", *options, str(deb))
+        # Recorded before any check that may fail, so a retry still knows them.
         added = self.system.installed_packages() - before
+        self.set_owned_packages(self.owned_packages() | added)
         self.record_package(source.package)
         installed = self.system.dpkg_version(source.package)
         if installed != recipe.version:
             raise AppError(f"{source.package} is at {installed}, not {recipe.version}")
         binary = Path(source.binary)
         self._check_binary(recipe, binary)
-        packages = set((record or {}).get("packages", [])) | added | {source.package}
-        return {
-            "package": source.package,
-            "packages": sorted(packages),
-            **self._stamp(binary),
-        }
+        return {"package": source.package, **self._stamp(binary)}
 
     def _install_binary(self, recipe: Recipe, work: Path, record: dict | None) -> dict:
         download = work / recipe.command
@@ -567,7 +655,7 @@ class Installer:
         os.chmod(script, 0o644)
         self.system.as_user(["bash", str(script), *source.args])
         checkout = expand(source.checkout)
-        head = git_head(checkout)
+        head = self.system.checkout_head(checkout)
         if head != source.commit:
             raise AppError(f"{checkout} is at {head}, not the pinned {source.commit}")
         binary = expand(source.binary)
@@ -666,14 +754,19 @@ class Installer:
         fmt = record.get("format", recipe.source.format)
         if fmt == "deb":
             package = record["package"]
+            plan = self.system.simulate("purge", package)
+            self.check_apt_plan(plan, {package}, f"removing {recipe.name}")
             self.system.apt("purge", "-y", "-qq", package)
-            # Only what this install added and nothing else still needs.
-            leftovers = sorted(
-                set(record.get("packages", [])) & self.system.autoremovable()
-            )
-            if leftovers:
-                self.system.apt("purge", "-y", "-qq", *leftovers)
             self.drop_package(package)
+            owned = self.owned_packages() - {package}
+            self.set_owned_packages(owned)
+            # Then what any app's install added that nothing needs any more.
+            leftovers = owned & self.system.autoremovable()
+            if leftovers:
+                plan = self.system.simulate("purge", *sorted(leftovers))
+                self.check_apt_plan(plan, leftovers, f"removing {recipe.name}")
+                self.system.apt("purge", "-y", "-qq", *sorted(leftovers))
+                self.set_owned_packages(owned - leftovers)
             if recipe.source.defaults_file:
                 self.unput(Path(recipe.source.defaults_file))
         elif fmt == "script":
@@ -730,17 +823,18 @@ def signin_state(recipe: Recipe, home: Path | None = None) -> str:
     return "signed in" if ok else "needs sign-in"
 
 
+def loaded_profiles(path: Path = Path("/sys/kernel/security/apparmor/profiles")):
+    try:
+        return {line.rsplit(" (", 1)[0] for line in path.read_text().splitlines()}
+    except OSError:
+        return set()
+
+
 def sandbox_state(recipe: Recipe, system: System) -> str:
     """What keeps the app's Chromium sandbox on, if it has one."""
     parts = []
     if recipe.apparmor:
-        loaded = Path("/sys/kernel/security/apparmor/profiles")
-        try:
-            names = {
-                line.rsplit(" (", 1)[0] for line in loaded.read_text().splitlines()
-            }
-        except OSError:
-            names = set()
+        names = loaded_profiles()
         parts.append(
             f"apparmor {recipe.apparmor}: {'loaded' if recipe.apparmor in names else 'missing'}"
         )
@@ -787,7 +881,7 @@ def check(recipe: Recipe, record: dict | None, *, verify: bool, system: System) 
         if actual != record.get("version"):
             problems.append(f"dpkg reports {actual}")
     if fmt == "script":
-        head = git_head(Path(record["checkout"]))
+        head = system.checkout_head(Path(record["checkout"]))
         result["commit"] = head
         if head != recipe.source.commit:
             problems.append("checkout is not at the pinned commit")

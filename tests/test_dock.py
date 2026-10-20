@@ -32,6 +32,9 @@ class FakeXfconf(dock.Xfconf):
         self.types[plugin] = "launcher"
         self.plugin_items[plugin] = [str(entry)]
 
+    def set_items(self, plugin, items):
+        self.plugin_items[plugin] = list(items)
+
     def remove_plugin(self, plugin):
         self.types.pop(plugin)
         self.plugin_items.pop(plugin, None)
@@ -152,3 +155,33 @@ def test_an_app_that_hands_the_launch_to_its_running_instance_counts():
 def test_no_window_is_an_error():
     with pytest.raises(desktop.DesktopError, match="no window"):
         run_launch([[], []], wait=3)
+
+
+def test_a_stale_romper_file_does_not_make_the_owner_s_launcher_romper_s(tmp_path):
+    xfconf = slice2_panel()
+    state = tmp_path / "dock.json"
+    dock.sync(["chrome", "codex"], xfconf, state=state, launchers=tmp_path)
+    folder = tmp_path / "launcher-16"
+    folder.mkdir()
+    (folder / "1234.desktop").write_text("[Desktop Entry]\nX-Romper-App=codex\n")
+    (folder / "5678.desktop").write_text("[Desktop Entry]\nName=Mine\n")
+    # The owner pointed the launcher at their own entry; romper's file stays.
+    xfconf.plugin_items[16] = ["5678.desktop"]
+    assert not dock.sync(["chrome"], xfconf, state=state, launchers=tmp_path)
+    assert 16 in xfconf.ids and (folder / "5678.desktop").exists()
+
+
+def test_an_item_the_owner_added_keeps_the_launcher(tmp_path):
+    xfconf = slice2_panel()
+    state = tmp_path / "dock.json"
+    dock.sync(["chrome", "codex"], xfconf, state=state, launchers=tmp_path)
+    folder = tmp_path / "launcher-16"
+    folder.mkdir()
+    (folder / "1234.desktop").write_text("[Desktop Entry]\nX-Romper-App=codex\n")
+    (folder / "5678.desktop").write_text("[Desktop Entry]\nName=Mine\n")
+    xfconf.plugin_items[16] = ["1234.desktop", "5678.desktop"]
+    assert dock.sync(["chrome"], xfconf, state=state, launchers=tmp_path)
+    assert 16 in xfconf.ids
+    assert xfconf.plugin_items[16] == ["5678.desktop"]
+    assert not (folder / "1234.desktop").exists()
+    assert (folder / "5678.desktop").exists()

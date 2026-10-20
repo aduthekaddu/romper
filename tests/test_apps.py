@@ -1,10 +1,12 @@
 import copy
 import dataclasses
+import fcntl
 import hashlib
 import io
 import json
 import shutil
 import sqlite3
+import subprocess
 import tarfile
 import tomllib
 from pathlib import Path
@@ -49,6 +51,7 @@ class FakeSystem(apps.System):
         self.installed: dict[str, str] = {}
         self.base = {"libc6"}
         self.removable: set[str] = set()
+        self.plans: dict[str, dict] = {}
         self.on_user = None
 
     def refuse(self, argv, **kwargs):
@@ -72,6 +75,12 @@ class FakeSystem(apps.System):
             raise apps.AppError("sha mismatch")
         dest.write_bytes(data)
 
+    def checkout_head(self, checkout):
+        try:
+            return (checkout / ".git" / "HEAD").read_text().strip()
+        except OSError:
+            return None
+
     def dpkg_version(self, package):
         return self.installed.get(package)
 
@@ -80,6 +89,12 @@ class FakeSystem(apps.System):
 
     def apt(self, *args):
         self.commands.append(["apt-get", *args])
+        return ""
+
+    def simulate(self, *args):
+        self.commands.append(["apt-get", "-s", *args])
+        plan = self.plans.get(args[0], {})
+        return {key: set(plan.get(key, ())) for key in ("install", "upgrade", "remove")}
 
     def autoremovable(self):
         return self.removable
@@ -246,18 +261,24 @@ def test_a_deb_records_its_package_and_what_apt_added(host):
 
     def apt(*args):
         system.commands.append(["apt-get", *args])
-        system.installed |= {"viewer": "2.0-1", "libviewer": "2.0"}
+        if args[0] == "install":
+            system.installed |= {"viewer": "2.0-1", "libviewer": "2.0"}
+        return ""
 
     system.installed = {}
     system.apt = apt
     installer.install(["viewer"])
-    record = json.loads((host / "apps.json").read_text())["apps"]["viewer"]
-    assert record["packages"] == ["libviewer", "viewer"]
+    doc = json.loads((host / "apps.json").read_text())
+    assert doc["apps"]["viewer"]["package"] == "viewer"
+    assert doc["packages"] == ["libviewer", "viewer"]
     assert (host / "packages").read_text() == "viewer\n"
     assert defaults.read_text() == "repo=false\n"
     assert str(defaults) in (host / "owned").read_text()
     install = next(c for c in system.commands if c[:2] == ["apt-get", "install"])
-    assert "--no-install-recommends" in install
+    assert "--no-install-recommends" in install and "--no-remove" in install
+    assert ["apt-get", "-s", "install"] == next(
+        c for c in system.commands if c[:2] == ["apt-get", "-s"]
+    )[:3]
 
     system.removable = {"libviewer", "libunrelated"}
     installer.remove("viewer")
@@ -267,7 +288,37 @@ def test_a_deb_records_its_package_and_what_apt_added(host):
     assert "libunrelated" not in purges[1]
     assert not defaults.exists()
     assert (host / "packages").read_text() == ""
-    assert json.loads((host / "apps.json").read_text())["apps"] == {}
+    doc = json.loads((host / "apps.json").read_text())
+    assert doc == {"apps": {}, "packages": []}
+
+
+def test_an_install_that_would_upgrade_another_package_changes_nothing(host):
+    binary = host / "viewer-bin"
+    binary.write_bytes(b"viewer")
+    recipe = deb_recipe(binary, b"viewer", b"deb")
+    installer, system = make_installer(
+        host, {"viewer": recipe}, {"https://example.com/viewer_2.0-1.deb": b"deb"}
+    )
+    system.plans["install"] = {"install": ["viewer"], "upgrade": ["libnss3"]}
+    with pytest.raises(apps.AppError, match="upgrade libnss3"):
+        installer.install(["viewer"])
+    assert not [c for c in system.commands if c[:2] == ["apt-get", "install"]]
+
+
+def test_a_removal_that_would_take_another_package_changes_nothing(host):
+    binary = host / "viewer-bin"
+    binary.write_bytes(b"viewer")
+    recipe = deb_recipe(binary, b"viewer", b"deb")
+    installer, system = make_installer(host, {"viewer": recipe}, {})
+    apps.write_state(
+        {"viewer": {"format": "deb", "package": "viewer", "version": "2.0-1"}},
+        host / "apps.json",
+    )
+    system.plans["purge"] = {"remove": ["viewer", "someone-elses-tool"]}
+    with pytest.raises(apps.AppError, match="remove someone-elses-tool"):
+        installer.remove("viewer")
+    assert not [c for c in system.commands if c[:2] == ["apt-get", "purge"]]
+    assert "viewer" in apps.read_state(host / "apps.json")
 
 
 def test_a_package_romper_did_not_install_stops_everything(host):
@@ -437,16 +488,20 @@ def test_sign_in_state_from_a_file_json_and_sqlite(tmp_path):
     assert apps.signin_state(recipes["cursor"], home) == "signed in"
 
 
-def test_git_head_follows_a_branch_ref_and_packed_refs(tmp_path):
-    git = tmp_path / ".git"
-    git.mkdir()
-    (git / "HEAD").write_text("ref: refs/heads/main\n")
-    (git / "packed-refs").write_text(f"# pack\n{'e' * 40} refs/heads/main\n")
-    assert apps.git_head(tmp_path) == "e" * 40
-    (git / "refs" / "heads").mkdir(parents=True)
-    (git / "refs" / "heads" / "main").write_text("f" * 40 + "\n")
-    assert apps.git_head(tmp_path) == "f" * 40
-    assert apps.git_head(tmp_path / "missing") is None
+def test_a_checkout_head_is_shown_only_when_it_is_a_commit(monkeypatch):
+    outputs = iter(["e" * 40 + "\n", "secret-token-from-a-planted-ref\n"])
+    seen = []
+
+    def runner(argv, **kwargs):
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=next(outputs), stderr="")
+
+    monkeypatch.setattr(apps.os, "geteuid", lambda: 0)
+    system = apps.System(runner=runner)
+    assert system.checkout_head(Path("/home/romper/src")) == "e" * 40
+    assert system.checkout_head(Path("/home/romper/src")) is None
+    # Root reads it as the romper user, never itself.
+    assert seen[0][:3] == ["runuser", "-u", "romper"]
 
 
 def test_expected_lines_cover_only_installed_apps():
@@ -594,3 +649,32 @@ def test_an_interrupted_install_stays_romper_s_to_retry(host):
     assert installer.install(["tool"]) == ["tool"]
     record = json.loads((host / "apps.json").read_text())["apps"]["tool"]
     assert "pending" not in record and record["commit"] == commit
+
+
+def test_a_keyring_the_vendor_package_would_add_must_not_exist_yet(host, monkeypatch):
+    binary = host / "viewer-bin"
+    binary.write_bytes(b"viewer")
+    recipe = deb_recipe(binary, b"viewer", b"deb")
+    keyring = host / "viewer.gpg"
+    keyring.write_bytes(b"someone else's key")
+    recipe = dataclasses.replace(recipe, adds_keyrings=(str(keyring),))
+    installer, system = make_installer(host, {"viewer": recipe}, {})
+    with pytest.raises(apps.AppError, match="viewer.gpg"):
+        installer.install(["viewer"])
+    assert system.commands == []
+
+
+def test_app_changes_wait_for_no_one_and_share_setup_s_lock(tmp_path, monkeypatch):
+    lock = tmp_path / "romper.lock"
+    monkeypatch.delenv(apps.LOCK_FD, raising=False)
+    with lock.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(apps.AppError, match="another romper"), apps.host_lock(lock):
+            pass
+        # setup's nested apps install inherits the descriptor it locked.
+        monkeypatch.setenv(apps.LOCK_FD, str(held.fileno()))
+        with apps.host_lock(lock):
+            pass
+    monkeypatch.delenv(apps.LOCK_FD)
+    with apps.host_lock(lock):
+        pass
