@@ -15,6 +15,7 @@ apt_install xvfb xauth x11-xserver-utils x11-utils dbus-x11 xdg-utils \
 
 restart=0
 put "$ROMPER_REMOTE/desktop/session.sh" /opt/romper/libexec/desktop-session 0755 && restart=1
+put "$ROMPER_REMOTE/desktop/keyring.py" /opt/romper/libexec/keyring.py 0644 && restart=1
 
 defaults=/opt/romper/share/desktop/xdg
 rm -rf "$defaults.new"

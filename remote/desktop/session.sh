@@ -56,14 +56,11 @@ xdpyinfo >/dev/null
 xset s off s noblank -dpms
 
 # Apps keep their sign-ins in the Secret Service. The romper account has no
-# password to unlock a keyring with, so its login keyring has an empty one and
-# opens with the session. That stores it unencrypted, like the CLIs' own token
-# files; the romper account already holds root when agent_root is on.
-keyrings=$HOME/.local/share/keyrings
-mkdir -p "$keyrings"
-[[ -e $keyrings/default ]] || printf 'login' >"$keyrings/default"
+# password to unlock a keyring with, so keyring.py gives it a default keyring
+# with an empty password and opens it with the session (see that file).
 exec dbus-run-session -- sh -c '
   if command -v gnome-keyring-daemon >/dev/null; then
-    printf "" | gnome-keyring-daemon --unlock --components=secrets >/dev/null || true
+    gnome-keyring-daemon --start --components=secrets >/dev/null 2>&1 || true
+    /usr/bin/python3 -I /opt/romper/libexec/keyring.py || true
   fi
   exec startxfce4'
