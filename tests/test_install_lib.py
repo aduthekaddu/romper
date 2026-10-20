@@ -9,11 +9,14 @@ id() {
   if [[ $1 == -u ]]; then echo 1500; else [[ -e $T/exists-$1 ]]; fi
 }
 useradd() { touch "$T/exists-${*: -1}"; mkdir -p "$T/home"; }
-# GNU stat -c '%U %a' on any system, macOS included.
+# GNU stat -c '%U %a' and -c '%u' on any system, macOS included.
 stat() {
   python3 -c 'import os, pwd, sys
-s = os.stat(sys.argv[1])
-print(pwd.getpwuid(s.st_uid).pw_name, format(s.st_mode & 0o777, "o"))' "${@: -1}"
+s = os.stat(sys.argv[2])
+if sys.argv[1] == "%u":
+    print(s.st_uid)
+else:
+    print(pwd.getpwuid(s.st_uid).pw_name, format(s.st_mode & 0o777, "o"))' "$2" "${@: -1}"
 }
 """
 
@@ -98,6 +101,14 @@ def test_preflight_refuses_an_opt_folder_romper_did_not_install(tmp_path):
     assert run(tmp_path, "preflight").returncode == 0
 
 
+def test_preflight_refuses_a_marker_that_is_a_link(tmp_path):
+    (tmp_path / "opt").mkdir()
+    (tmp_path / "elsewhere").write_text("romper\n")
+    (tmp_path / "opt" / "marker").symlink_to(tmp_path / "elsewhere")
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+
+
 def test_preflight_refuses_a_command_that_is_not_romper_s_link(tmp_path):
     (tmp_path / "link").write_text("#!/bin/sh\n")
     result = run(tmp_path, "preflight")
@@ -108,10 +119,7 @@ def test_preflight_refuses_a_command_that_is_not_romper_s_link(tmp_path):
 def test_preflight_checks_the_home_of_romper_s_own_account(tmp_path):
     (tmp_path / "exists-romper").touch()
     (tmp_path / "accounts").write_text("romper 1500\n")
-    home = tmp_path / "homes" / "romper"
-    home.mkdir(parents=True, mode=0o770)
-    stub = f'getent() {{ echo "romper:x:1500:1500::{home}:/bin/bash"; }}\n'
-    stub += "id() { if [[ $1 == -u ]]; then echo 1500; else [[ $1 == romper ]]; fi; }\n"
-    result = run(tmp_path, stub + "preflight")
+    (tmp_path / "homes" / "romper").mkdir(parents=True, mode=0o770)
+    result = run(tmp_path, "preflight")
     assert result.returncode == 1
     assert "only romper may write" in result.stderr

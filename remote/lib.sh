@@ -132,6 +132,13 @@ private_home() {
   fi
 }
 
+# owned_marker succeeds when $OPT_MARKER is a regular file, not a link, owned
+# by the account running setup (root): install.sh wrote it.
+owned_marker() {
+  [[ -f $OPT_MARKER && ! -L $OPT_MARKER ]] &&
+    [[ $(stat -c '%u' "$OPT_MARKER") == "$EUID" ]]
+}
+
 # preflight stops setup before it changes anything when the host already has
 # an account, home folder or command with romper's names that romper did not
 # create.
@@ -141,14 +148,14 @@ preflight() {
     owned_account "$name" || true
   done
   if id romper >/dev/null 2>&1; then
-    private_home romper "$(getent passwd romper | cut -d: -f6)"
+    private_home romper "$HOMES/romper"
   elif [[ -e $HOMES/romper ]]; then
     die "$HOMES/romper already exists, but the romper account does not. romper will not reuse it."
   fi
   if [[ -e $LINK || -L $LINK ]] && [[ $(readlink "$LINK") != "$OPT/bin/romper" ]]; then
     die "$LINK exists and is not romper's link. romper will not replace it."
   fi
-  if [[ -e $OPT && ! -e $OPT_MARKER ]]; then
+  if [[ -e $OPT ]] && ! owned_marker; then
     die "$OPT exists, but romper did not install it. romper will not replace it."
   fi
 }
