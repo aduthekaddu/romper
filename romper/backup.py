@@ -106,13 +106,11 @@ class Backup:
         self,
         settings: BackupConfig,
         paths: Paths | None = None,
-        *,
-        repository: str | None = None,
     ):
         self.settings = settings
         paths = paths or Paths()
         self.paths = paths
-        self.repository = repository or settings.repository
+        self.repository = settings.repository
         if self.repository.startswith("/") and Path(
             self.repository
         ).resolve().is_relative_to(paths.home.resolve()):

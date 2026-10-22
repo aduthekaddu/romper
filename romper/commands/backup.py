@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from romper import backup, config
@@ -82,9 +83,10 @@ def run(args: argparse.Namespace) -> int:
             else backup.Paths()
         )
         repository = getattr(args, "repo", None)
-        if repository:
-            config.backup_section({"backup": {"repository": repository}})
-        operation = backup.Backup(settings, paths, repository=repository)
+        if repository is not None:
+            alternate = config.backup_section({"backup": {"repository": repository}})
+            settings = replace(settings, repository=alternate.repository)
+        operation = backup.Backup(settings, paths)
         with operation.lock():
             if args.action == "restore":
                 result = operation.restore(args.snapshot, args.path)
