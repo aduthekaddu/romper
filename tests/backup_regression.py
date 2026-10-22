@@ -187,6 +187,58 @@ def guard(lab: Lab) -> dict:
     }
 
 
+def read_as_desktop_user(lab: Lab, path: Path):
+    return subprocess.run(
+        [
+            os.path.realpath(sys.executable),
+            "-c",
+            "import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())",
+            str(path),
+        ],
+        user=lab.reader_uid,
+        group=lab.reader_gid,
+        extra_groups=[],
+        cwd="/",
+        env={
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/nonexistent",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def restore(lab: Lab) -> dict:
+    expected = hashlib.sha256(lab.marker.read_bytes()).hexdigest()
+    lab.require("now")
+    lab.marker.unlink()
+    observations = {}
+    checks = {}
+    parent = lab.home / "restored"
+    for scenario in ("fresh", "existing_private"):
+        if scenario == "existing_private":
+            parent.chmod(0o700)
+        result = lab.require("restore", "latest", "projects")
+        reader = read_as_desktop_user(lab, Path(result["destination"]) / "marker")
+        info = parent.stat()
+        observations[scenario] = {
+            "reader_exit": reader.returncode,
+            "reader_sha256": reader.stdout.strip() or None,
+            "root_mode": format(info.st_mode & 0o777, "04o"),
+            "root_uid": info.st_uid,
+        }
+        checks[scenario + "_readable"] = (
+            reader.returncode == 0 and reader.stdout.strip() == expected
+        )
+        checks[scenario + "_root_protected"] = (
+            info.st_uid == 0 and info.st_mode & 0o022 == 0
+        )
+    checks["source_not_overwritten"] = not lab.marker.exists()
+    return {"checks": checks, "expected_sha256": expected, "observations": observations}
+
+
 def drive(checkout: Path, out: Path, case: str, restic: str) -> int:
     if sys.platform != "linux" or os.geteuid() != 0:
         raise RuntimeError("this synthetic permission proof requires Linux root")
@@ -195,7 +247,12 @@ def drive(checkout: Path, out: Path, case: str, restic: str) -> int:
         root = Path(directory)
         root.chmod(0o711)
         lab = Lab(root, checkout.resolve(), restic)
-        report = {"guard": guard(lab)}
+        selected = {"guard": guard, "restore": restore}
+        report = {
+            name: operation(lab)
+            for name, operation in selected.items()
+            if case in {name, "all"}
+        }
         passed = all(all(value["checks"].values()) for value in report.values())
         report.update(
             verdict="VERIFIED" if passed else "NOT VERIFIED",
@@ -215,7 +272,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkout", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--case", choices=["guard"], default="guard")
+    parser.add_argument("--case", choices=["guard", "restore", "all"], default="all")
     parser.add_argument("--restic", default=shutil.which("restic"))
     args = parser.parse_args()
     if not args.restic:
