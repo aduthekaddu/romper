@@ -102,13 +102,14 @@ def drive(out: Path) -> None:
         direct("init")
         source.mkdir()
         marker.write_text("retention sample")
+        machine = cli("status")["machine_id"]
         for offset in range(40):
             time = datetime(2026, 1, 1, 12) + timedelta(days=offset)
             direct(
                 "backup",
                 "--quiet",
                 "--host",
-                "romper",
+                machine,
                 "--tag",
                 "romper",
                 "--time",

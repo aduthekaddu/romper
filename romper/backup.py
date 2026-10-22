@@ -155,6 +155,24 @@ class Backup:
         finally:
             os.close(fd)
 
+    @property
+    def machine_id(self) -> str:
+        _private_directory(self.paths.state)
+        path = self.paths.state / "machine-id"
+        if not path.exists() and not path.is_symlink():
+            host.write_private(path, f"romper-{uuid.uuid4().hex}\n".encode())
+        try:
+            value = _read_secret(path)
+        except (BackupError, OSError):
+            raise BackupError(
+                "backup machine identity must be a private regular file owned by the operator"
+            ) from None
+        if not re.fullmatch(r"romper-[a-f0-9]{32}", value):
+            raise BackupError(
+                "backup machine identity is invalid; preserve the state and use sources for recovery"
+            )
+        return value
+
     def _environment(self) -> dict[str, str]:
         _private_directory(self.paths.secrets)
         key = self.paths.secrets / "backup-password"
@@ -224,6 +242,7 @@ class Backup:
         return {
             "configured": True,
             "key_saved": (self.paths.state / "key-saved").exists(),
+            "machine_id": self.machine_id,
         }
 
     def save_key(self) -> dict:
@@ -271,7 +290,7 @@ class Backup:
                 sources.append(str(path))
         if not sources:
             raise BackupError("none of the configured backup includes exist")
-        args = ["backup", "--json", "--host", TAG, "--tag", TAG]
+        args = ["backup", "--json", "--host", self.machine_id, "--tag", TAG]
         for pattern in (*self.settings.excludes, str(self.paths.home / "restored")):
             args.extend(("--exclude", pattern))
         output = self.restic(*args, "--", *sources)
@@ -286,10 +305,11 @@ class Backup:
             raise BackupError("restic did not confirm a complete backup") from None
         return {"created": True, "snapshot": snapshot}
 
-    def snapshots(self) -> list[dict]:
-        rows = self.restic(
-            "snapshots", "--json", "--host", TAG, "--tag", TAG, json_output=True
-        )
+    def _snapshots(self, source_machine: str | None) -> list[dict]:
+        args = ["snapshots", "--json", "--tag", TAG]
+        if source_machine is not None:
+            args.extend(("--host", source_machine))
+        rows = self.restic(*args, json_output=True)
         if not isinstance(rows, list):
             raise BackupError("restic returned invalid snapshot data")
         for row in rows:
@@ -297,15 +317,38 @@ class Backup:
                 not isinstance(row, dict)
                 or not isinstance(row.get("id"), str)
                 or not re.fullmatch(r"[a-f0-9]{64}", row["id"])
+                or not isinstance(row.get("hostname"), str)
             ):
                 raise BackupError("restic returned invalid snapshot data")
             _snapshot_time(row)
         return rows
 
-    def _snapshot(self, selector: str) -> str:
+    def snapshots(self, *, source_machine: str | None = None) -> list[dict]:
+        return self._snapshots(
+            self.machine_id if source_machine is None else source_machine
+        )
+
+    def sources(self) -> list[dict]:
+        groups = {}
+        for row in self._snapshots(None):
+            groups.setdefault(row["hostname"], []).append(row)
+        return [
+            {
+                "machine": machine,
+                "snapshots": len(rows),
+                "latest": max(rows, key=_snapshot_time)["time"],
+            }
+            for machine, rows in sorted(groups.items())
+        ]
+
+    def _snapshot(self, selector: str, *, source_machine: str | None = None) -> str:
         if selector != "latest" and not re.fullmatch(r"[a-f0-9]{8,64}", selector):
             raise BackupError("snapshot must be latest or a hexadecimal snapshot id")
-        rows = self.snapshots()
+        rows = (
+            self.snapshots()
+            if source_machine is None
+            else self.snapshots(source_machine=source_machine)
+        )
         if selector == "latest":
             matches = [max(rows, key=_snapshot_time)] if rows else []
         else:
@@ -323,7 +366,7 @@ class Backup:
             "--prune",
             "--json",
             "--host",
-            TAG,
+            self.machine_id,
             "--tag",
             TAG,
             "--group-by",
@@ -388,8 +431,10 @@ class Backup:
             raise BackupError("the requested path is absent from the snapshot")
         return restored
 
-    def restore(self, selector: str, requested: str) -> dict:
-        snapshot = self._snapshot(selector)
+    def restore(
+        self, selector: str, requested: str, *, source_machine: str | None = None
+    ) -> dict:
+        snapshot = self._snapshot(selector, source_machine=source_machine)
         path = self._restore_path(requested)
         owner = self.paths.home.stat()
         with (
@@ -528,6 +573,7 @@ class Backup:
             repository_error = str(error)
         return {
             "paused": self.paused,
+            "machine_id": self.machine_id,
             "configured_pause": self.settings.paused,
             "schedule": self.settings.schedule,
             "snapshots": len(rows),

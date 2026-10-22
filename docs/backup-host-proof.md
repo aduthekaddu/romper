@@ -24,10 +24,10 @@ Run this only during an owner-authorized testing pass. This procedure deploys th
    sudo romper backup list --json
    sudo -u romper rm /home/romper/proof-backup/marker
    sudo -u romper rmdir /home/romper/proof-backup
-   sudo romper backup restore latest proof-backup
+   sudo bash -c 'umask 077; exec romper backup restore latest proof-backup'
    ```
 
-   `[host]` Run `sha256sum` against the exact restored marker path returned by the CLI. It must equal the first digest. The original folder must remain absent.
+   `[host]` Run `sudo -u romper sha256sum` against the exact restored marker path returned by the CLI. It must equal the first digest. This read must succeed as the desktop account. A root read does not prove access. The original folder must remain absent. An already-existing private restore parent must also become traversable after restore; do not change the live parent's mode just to manufacture this test.
 5. `[host]` Independently invoke restic without printing credentials. This root Python process loads the named credential files into the child's environment. It prints only snapshot metadata:
 
    ```sh

@@ -34,7 +34,7 @@ def lab(tmp_path):
     )
     operation = backup.Backup(settings, paths)
     with operation.lock():
-        assert operation.configure() == {"configured": True, "key_saved": False}
+        assert operation.configure()["configured"] is True
     return operation
 
 
@@ -163,14 +163,17 @@ def test_excludes_are_effective_and_restored_tree_is_not_backed_up(lab):
     assert all("/restored/" not in row.get("path", "") for row in nodes)
 
 
-def test_retention_uses_overlapping_calendar_buckets_and_leaves_other_snapshots(lab):
+def test_retention_uses_overlapping_calendar_buckets_and_leaves_other_snapshots(
+    lab, capsys
+):
     marker = lab.paths.home / "projects" / "marker"
+    machine = invoke(lab, capsys, "status")[1]["machine_id"]
     for date in ("2026-01-01", "2026-01-31", "2026-02-08", "2026-02-09"):
         marker.write_text(date)
         lab.restic(
             "backup",
             "--host",
-            "romper",
+            machine,
             "--tag",
             "romper",
             "--time",

@@ -20,6 +20,26 @@ R2 is the documented default. `repository` accepts other [restic destinations](h
 
 `schedule` is a systemd calendar expression, `hourly` by default. Setup validates it before enabling timers. Retention defaults to 24 hourly, 7 daily, 4 weekly and 6 monthly snapshots. These calendar buckets overlap. They do not imply 41 distinct surviving snapshots. When there are fewer periods than requested, restic also keeps the oldest snapshot. Retention groups romper-tagged snapshots by host and tags, so changed include lists do not start another retention group. Unrelated snapshots are left alone.
 
+## Isolate machines and recover another source
+
+Each machine gets a random source label such as `romper-` followed by 32 hexadecimal characters. It is stored separately from the encryption key in `/var/lib/romper/backup/machine-id`, inside private root-owned backup state. `[host]` `sudo romper backup status` shows the label. Repeated setup keeps it. Normal backup, list, status, restore, prune and sample-check use that machine's label. Retention never selects another machine's snapshots.
+
+The label is independent of the hostname and `/etc/machine-id`. A copied OS identity or default hostname does not select another machine's backup scope. Do not clone the backup state onto a different machine. A replacement host gets a fresh label; share the repository key and backend credentials through the private host setup procedure, then select the former machine only for recovery reads.
+
+Discover repository sources and select one explicitly. All commands below run `[host]`:
+
+```sh
+sudo romper backup sources --json
+sudo romper backup list --source-machine MACHINE --json
+sudo romper backup restore latest projects --source-machine MACHINE
+```
+
+Source selection is available only for list and restore. Backup, prune and scheduled checks always use the current machine. Losing the local identity file creates a fresh scope; it never authorizes deletion from an old scope. Use sources to discover and recover the old data. Preserve the state file when continuing the same machine through setup or reinstall.
+
+Snapshots written before machine scoping have source `romper`. Their origin cannot be established if the repository was shared. They remain untouched by normal retention. An upgraded machine's default list can therefore be empty until it creates a new snapshot. To inspect or recover legacy snapshots, run `[host]` `sudo romper backup list --source-machine romper` or `sudo romper backup restore latest projects --source-machine romper`. This explicit selection changes no snapshot and does not migrate or adopt legacy snapshots for deletion. A replacement host uses the same read-only procedure with the source label returned by sources.
+
+## Pause and resume
+
 `paused = true` prevents snapshot creation, retention and restore checks. `[host]` `sudo romper backup pause` also saves a persistent runtime pause and disables both timers. Repeated setup preserves that pause. To resume, set `paused = false` in the configuration, rerun setup if you changed the Mac copy, then `[host]` run `sudo romper backup resume`. If systemd fails, the command reports failure and keeps the saved pause state. Rerun pause or resume to reconcile the schedules.
 
 Removing `[backup]` and rerunning setup disables owned backup timers. It preserves repository data and keys. A running operation finishes under its existing configuration. Backup operations use an exclusive host lock, and restic also locks its repository. A busy command fails with a retry message.
@@ -41,6 +61,8 @@ sudo romper backup resume
 ```
 
 Quote `~/projects` if your shell expands it to the SSH user's home rather than the romper home. Relative paths such as `projects` always refer to the romper home. Restore accepts `latest` or an unambiguous hexadecimal snapshot ID. It always creates a unique folder under `/home/romper/restored/<time>-<id>/` and reports the exact destination. It never writes to the original path. Restores reject traversal, paths outside the home, symlinks and special files. Inspect the restored data and copy it back yourself after stopping any application that uses it.
+
+Restore explicitly gives its validated root-owned parent safe traverse permissions, including an existing private parent left by an earlier version. The desktop account owns the restored result and can read it even when the command runs under umask 077. The parent remains root-owned and non-writable by other accounts.
 
 Monthly restore-check selects a nonempty regular file up to 1 MiB, restores it privately, verifies restic's checksums and compares SHA256 with the repository's copy. The source file may have changed since backup. The check removes its temporary files and records PASS or FAIL in the journal and in `backup status`. A failed check exits nonzero. No suitable sample is a failure. This sample check does not validate every file in the repository.
 

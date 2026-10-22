@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -18,6 +19,7 @@ def register(subparsers) -> None:
     descriptions = {
         "now": "Create an encrypted snapshot unless paused.",
         "list": "List romper snapshots.",
+        "sources": "Discover source machines, including legacy snapshots, without changing snapshots.",
         "status": "Show backup and monthly check state.",
         "restore": "Restore SNAPSHOT PATH into a unique ~/restored/ folder.",
         "prune": "Apply retention and prune unused repository data.",
@@ -44,6 +46,12 @@ def register(subparsers) -> None:
         if name == "restore":
             action.add_argument("snapshot", metavar="SNAPSHOT")
             action.add_argument("path", metavar="PATH")
+        if name in {"list", "restore"}:
+            action.add_argument(
+                "--source-machine",
+                metavar="MACHINE",
+                help="read snapshots from an explicit source shown by backup sources; never used for retention",
+            )
         if name == "prune":
             action.add_argument(
                 "--repo",
@@ -63,6 +71,13 @@ def run(args: argparse.Namespace) -> int:
                 return 0
             raise backup.BackupError(
                 "backup is not configured; add [backup] to the host configuration"
+            )
+        source_machine = getattr(args, "source_machine", None)
+        if source_machine is not None and not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", source_machine
+        ):
+            raise backup.BackupError(
+                "source machine must be a nonempty label from backup sources"
             )
         if args.action == "calendar":
             print(settings.schedule)
@@ -89,11 +104,13 @@ def run(args: argparse.Namespace) -> int:
         operation = backup.Backup(settings, paths)
         with operation.lock():
             if args.action == "restore":
-                result = operation.restore(args.snapshot, args.path)
+                result = operation.restore(
+                    args.snapshot, args.path, source_machine=source_machine
+                )
             elif args.action in {"pause", "resume"}:
                 result = operation.pause(args.action == "pause")
             elif args.action == "list":
-                result = operation.snapshots()
+                result = operation.snapshots(source_machine=source_machine)
             elif args.action == "schedule":
                 if paths.local:
                     raise backup.BackupError("local mode has no systemd schedules")

@@ -107,7 +107,7 @@ class Lab:
 
     def direct(self, repository: Path, *args: str):
         env = {
-            **self.env,
+            **{k: v for k, v in self.env.items() if not k.startswith("RESTIC_")},
             "RESTIC_REPOSITORY": str(repository),
             "RESTIC_PASSWORD_FILE": str(self.root / "secrets" / "backup-password"),
             "RESTIC_CACHE_DIR": str(self.root / "direct-cache"),
@@ -366,27 +366,33 @@ def drive(checkout: Path, out: Path, case: str, restic: str) -> int:
     if sys.platform != "linux" or os.geteuid() != 0:
         raise RuntimeError("this synthetic permission proof requires Linux root")
     out.mkdir(parents=True, exist_ok=False)
-    with tempfile.TemporaryDirectory(prefix="romper-review-regression-") as directory:
-        root = Path(directory)
-        root.chmod(0o711)
-        lab = Lab(root, checkout.resolve(), restic)
-        selected = {"guard": guard, "restore": restore, "machines": machines}
-        report = {
-            name: operation(lab)
-            for name, operation in selected.items()
-            if case in {name, "all"}
-        }
-        passed = all(all(value["checks"].values()) for value in report.values())
-        report.update(
-            verdict="VERIFIED" if passed else "NOT VERIFIED",
-            case=case,
-            reader_uid=lab.reader_uid,
-            synthetic_only=True,
-        )
-        (out / "result.json").write_text(json.dumps(report, indent=2) + "\n")
-        (out / "commands.json").write_text(json.dumps(lab.commands, indent=2) + "\n")
-        for artifact in out.iterdir():
-            artifact.chmod(0o644)
+    report, commands = {}, []
+    for name, operation in {
+        "guard": guard,
+        "restore": restore,
+        "machines": machines,
+    }.items():
+        if case not in {name, "all"}:
+            continue
+        with tempfile.TemporaryDirectory(
+            prefix="romper-review-regression-"
+        ) as directory:
+            root = Path(directory)
+            root.chmod(0o711)
+            lab = Lab(root, checkout.resolve(), restic)
+            report[name] = operation(lab)
+            commands.extend(lab.commands)
+    passed = all(all(value["checks"].values()) for value in report.values())
+    report.update(
+        verdict="VERIFIED" if passed else "NOT VERIFIED",
+        case=case,
+        reader_uid=lab.reader_uid,
+        synthetic_only=True,
+    )
+    (out / "result.json").write_text(json.dumps(report, indent=2) + "\n")
+    (out / "commands.json").write_text(json.dumps(commands, indent=2) + "\n")
+    for artifact in out.iterdir():
+        artifact.chmod(0o644)
     print(json.dumps(report, indent=2))
     return 0 if passed else 1
 
