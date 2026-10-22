@@ -1,0 +1,20 @@
+[Unit]
+Description=romper monthly sample restore and checksum check
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/opt/romper/bin/romper backup restore-check
+Nice=10
+IOSchedulingClass=idle
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+RuntimeDirectory=romper-backup
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/var/lib/romper/backup /run/romper-backup
+ReadOnlyPaths=/etc/romper /home/romper
+TimeoutStartSec=6h

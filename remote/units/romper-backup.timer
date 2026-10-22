@@ -1,0 +1,11 @@
+[Unit]
+Description=romper hourly encrypted backup
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=5m
+Unit=romper-backup.service
+
+[Install]
+WantedBy=timers.target

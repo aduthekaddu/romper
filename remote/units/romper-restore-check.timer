@@ -1,0 +1,11 @@
+[Unit]
+Description=romper monthly sample restore check
+
+[Timer]
+OnCalendar=monthly
+Persistent=true
+RandomizedDelaySec=1h
+Unit=romper-restore-check.service
+
+[Install]
+WantedBy=timers.target

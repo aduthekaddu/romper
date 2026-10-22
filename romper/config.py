@@ -9,6 +9,178 @@ DNS_NAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
 APP_ID = re.compile(r"[a-z][a-z0-9-]{0,30}")
 
+BACKUP_INCLUDES = (
+    ".claude",
+    ".codex",
+    ".grok",
+    ".hermes",
+    ".cursor",
+    ".local/share/opencode",
+    "projects",
+    ".config",
+    ".local/share/keyrings",
+)
+BACKUP_EXCLUDES = (
+    "**/.cache",
+    "**/Cache",
+    "**/Code Cache",
+    "**/GPUCache",
+    "**/node_modules",
+    "**/build",
+    "**/dist",
+    "**/__pycache__",
+)
+BACKUP_CREDENTIALS = frozenset(
+    {
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "B2_ACCOUNT_ID",
+        "B2_ACCOUNT_KEY",
+        "AZURE_ACCOUNT_NAME",
+        "AZURE_ACCOUNT_KEY",
+        "RESTIC_REST_USERNAME",
+        "RESTIC_REST_PASSWORD",
+        "OS_AUTH_URL",
+        "OS_USERNAME",
+        "OS_PASSWORD",
+        "OS_PROJECT_NAME",
+        "OS_REGION_NAME",
+    }
+)
+
+
+@dataclass(frozen=True)
+class Retention:
+    hourly: int = 24
+    daily: int = 7
+    weekly: int = 4
+    monthly: int = 6
+
+
+@dataclass(frozen=True)
+class BackupConfig:
+    repository: str
+    includes: tuple[str, ...] = BACKUP_INCLUDES
+    excludes: tuple[str, ...] = BACKUP_EXCLUDES
+    schedule: str = "hourly"
+    paused: bool = False
+    retention: Retention = Retention()
+    credentials: tuple[str, ...] = ()
+
+
+def backup_section(data: dict) -> BackupConfig | None:
+    if "backup" not in data:
+        return None
+    section = _section(data, "backup")
+    known = {
+        "repository",
+        "includes",
+        "excludes",
+        "schedule",
+        "paused",
+        "retention",
+        "credentials",
+    }
+    if section.keys() - known:
+        raise ConfigError("backup has unknown settings")
+    repository = section.get("repository")
+    if (
+        not isinstance(repository, str)
+        or not repository.strip()
+        or repository != repository.strip()
+        or repository.startswith("-")
+        or any(ord(c) < 32 for c in repository)
+        or re.search(r"://[^/]*@", repository)
+        or re.match(r"sftp:[^/@]*:[^/@]*@", repository)
+        or "?" in repository
+        or "#" in repository
+    ):
+        raise ConfigError(
+            "backup.repository must be a restic destination without embedded credentials"
+        )
+    if repository.startswith("local:"):
+        repository = repository.removeprefix("local:")
+    if not re.match(r"[a-z][a-z0-9+.-]*:", repository):
+        if not repository.startswith("/"):
+            raise ConfigError("a local backup repository must use an absolute path")
+        repository = str(Path(repository))
+    paths = {}
+    for key, default in (("includes", BACKUP_INCLUDES), ("excludes", BACKUP_EXCLUDES)):
+        value = section.get(key, list(default))
+        if (
+            not isinstance(value, list)
+            or not all(
+                isinstance(p, str)
+                and p
+                and not p.startswith(("/", "-", "~"))
+                and ".." not in p.split("/")
+                and not any(ord(c) < 32 for c in p)
+                for p in value
+            )
+            or (key == "includes" and not value)
+        ):
+            raise ConfigError(
+                f"backup.{key} must be relative paths or patterns inside the romper home"
+            )
+        if key == "includes" and any(any(c in p for c in "*?[") for p in value):
+            raise ConfigError("backup.includes must be literal relative paths")
+        paths[key] = tuple(value)
+    schedule = section.get("schedule", "hourly")
+    if (
+        not isinstance(schedule, str)
+        or not schedule
+        or len(schedule) > 200
+        or any(ord(c) < 32 or c == "%" for c in schedule)
+    ):
+        raise ConfigError(
+            "backup.schedule must be a systemd calendar expression without control characters or specifiers"
+        )
+    paused = section.get("paused", False)
+    if type(paused) is not bool:
+        raise ConfigError("backup.paused must be true or false")
+    retention = _section(section, "retention")
+    if retention.keys() - {"hourly", "daily", "weekly", "monthly"}:
+        raise ConfigError("backup.retention has unknown settings")
+    policy = Retention(
+        **{
+            key: _integer(retention, "backup.retention", key, default, 0, 10000)
+            for key, default in (
+                ("hourly", 24),
+                ("daily", 7),
+                ("weekly", 4),
+                ("monthly", 6),
+            )
+        }
+    )
+    if not any((policy.hourly, policy.daily, policy.weekly, policy.monthly)):
+        raise ConfigError("backup.retention must retain at least one snapshot")
+    credentials = section.get(
+        "credentials",
+        ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
+        if repository.startswith("s3:")
+        else [],
+    )
+    if not isinstance(credentials, list) or not all(
+        isinstance(c, str) and c in BACKUP_CREDENTIALS for c in credentials
+    ):
+        raise ConfigError("backup.credentials contains unsupported environment names")
+    return BackupConfig(
+        repository=repository,
+        schedule=schedule,
+        paused=paused,
+        retention=policy,
+        credentials=tuple(dict.fromkeys(credentials)),
+        **paths,
+    )
+
+
+def load_backup(path: Path) -> BackupConfig | None:
+    try:
+        return backup_section(tomllib.loads(path.read_text(encoding="utf-8")))
+    except (OSError, tomllib.TOMLDecodeError):
+        raise ConfigError("backup settings could not be read as TOML") from None
+
 
 class ConfigError(ValueError):
     pass
@@ -26,6 +198,7 @@ class Config:
     tunnel_metrics_port: int
     # The catalog apps setup installs; None means all of them.
     apps: tuple[str, ...] | None = None
+    backup: BackupConfig | None = None
 
     def env(self) -> dict[str, str]:
         """The settings the host's scripts and units read, as shell variables."""
@@ -37,6 +210,7 @@ class Config:
             "ROMPER_STREAM_PORT": str(self.stream_port),
             "ROMPER_TUNNEL_METRICS_PORT": str(self.tunnel_metrics_port),
             "ROMPER_APPS": "all" if self.apps is None else " ".join(self.apps),
+            "ROMPER_BACKUP_CONFIGURED": "true" if self.backup else "false",
         }
 
 
@@ -100,6 +274,7 @@ def parse(data: dict) -> Config:
         stream_port=stream_port,
         tunnel_metrics_port=metrics_port,
         apps=apps,
+        backup=backup_section(data),
     )
 
 

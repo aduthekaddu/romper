@@ -186,6 +186,34 @@ def test_preflight_ignores_other_apparmor_profiles(tmp_path):
     assert run(tmp_path, "preflight").returncode == 0
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "romper-backup.service",
+        "romper-backup.timer",
+        "romper-restore-check.service",
+        "romper-restore-check.timer",
+    ],
+)
+def test_preflight_refuses_foreign_backup_units(tmp_path, name):
+    (tmp_path / "units").mkdir()
+    (tmp_path / "units" / name).write_text("[Unit]\n")
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert f"unit {name}" in result.stderr
+    assert run(tmp_path, f'own "$UNIT_DIR/{name}" && preflight').returncode == 0
+
+
+def test_backup_dropin_directory_is_not_adopted_through_a_link(tmp_path):
+    (tmp_path / "units").mkdir()
+    (tmp_path / "foreign").mkdir()
+    (tmp_path / "units" / "romper-backup.timer.d").symlink_to(tmp_path / "foreign")
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "romper-backup.timer.d" in result.stderr
+    assert (tmp_path / "foreign").is_dir()
+
+
 def test_preflight_refuses_an_etc_folder_romper_did_not_create(tmp_path):
     etc = tmp_path / "etc"
     etc.mkdir()

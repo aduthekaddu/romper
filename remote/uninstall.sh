@@ -56,6 +56,17 @@ for ((i = ${#UNITS[@]} - 1; i >= 0; i--)); do
   fi
 done
 systemctl daemon-reload
+for path in "$UNIT_DIR/romper-backup.timer.d/schedule.conf" \
+  "$UNIT_DIR/romper-backup.service.d/repository.conf" \
+  "$UNIT_DIR/romper-restore-check.service.d/repository.conf"; do
+  if owned "$path"; then
+    rm -f "$path"
+    if owned "${path%/*}" && rmdir "${path%/*}" 2>/dev/null; then forget "${path%/*}"; fi
+    forget "$path"
+  fi
+done
+systemctl daemon-reload
+log 'Kept backup repositories, encryption keys, backend credentials and backup state.'
 if owned "$TABLE"; then
   if table_exists; then nft delete table inet romper; fi
   forget "$TABLE"
