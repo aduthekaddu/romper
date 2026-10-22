@@ -430,6 +430,7 @@ class Backup:
                     )
 
             check_root()
+            os.fchmod(root_fd, 0o755)
             name = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex
             os.mkdir(name, 0o700, dir_fd=root_fd)
             try:
