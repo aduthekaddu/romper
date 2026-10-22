@@ -68,6 +68,8 @@ Monthly restore-check selects a nonempty regular file up to 1 MiB, restores it p
 
 The timer also runs retention after a successful backup. `[host]` `sudo romper backup prune --repo /mnt/throwaway` applies the configured policy and key to an explicit alternate repository. This removes snapshots and unused data. Use it only for a repository you intend to prune.
 
+Backup has no service runtime limit, so a long initial upload can finish. The monthly sample-check service retains its six-hour timeout. The backup lock prevents overlapping operations.
+
 ## Verify an installation
 
 The reproducible local drive is `uv run python tests/backup_proof.py --out /tmp/romper-backup-proof`. It creates only synthetic data, drives the CLI, compares a restore digest, independently lists snapshots and tests retention with 40 controlled dates. It requires restic on PATH and never prints the ephemeral key.

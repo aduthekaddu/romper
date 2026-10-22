@@ -18,4 +18,4 @@ RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
 ReadWritePaths=/var/lib/romper/backup /run/romper-backup
 ReadOnlyPaths=/etc/romper /home/romper
-TimeoutStartSec=6h
+TimeoutStartSec=infinity
