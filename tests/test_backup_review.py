@@ -12,7 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("case", ["guard", "restore"])
+@pytest.mark.parametrize("case", ["guard", "restore", "machines"])
 def test_real_backup_review_regression(tmp_path, case):
     restic = shutil.which("restic")
     if restic is None or sys.platform != "linux":

@@ -129,8 +129,9 @@ class Lab:
     def rows(self, repository: Path):
         return json.loads(self.direct(repository, "snapshots", "--json"))
 
-    def seed(self, repository: Path, machine: str):
-        self.direct(repository, "init")
+    def seed(self, repository: Path, machine: str, *, initialize: bool = True):
+        if initialize:
+            self.direct(repository, "init")
         for date in ("2026-01-01", "2026-01-02"):
             self.direct(
                 repository,
@@ -239,6 +240,128 @@ def restore(lab: Lab) -> dict:
     return {"checks": checks, "expected_sha256": expected, "observations": observations}
 
 
+def machines(lab: Lab) -> dict:
+    machine_a = lab.require("status").get("machine_id")
+    if not isinstance(machine_a, str) or machine_a == "romper":
+        return {"checks": {"distinct_persisted_machine_identity": False}}
+    lab.require("configure")
+    repeated = lab.require("status")["machine_id"]
+    paths_b = {
+        **lab.paths,
+        "state": str(lab.root / "b-state"),
+        "secrets": str(lab.root / "b-secrets"),
+        "lock": str(lab.root / "b-runtime" / "lock"),
+    }
+    Path(paths_b["secrets"]).mkdir(mode=0o700)
+    shutil.copy2(
+        lab.root / "secrets" / "backup-password",
+        Path(paths_b["secrets"]) / "backup-password",
+    )
+    lab.require("configure", paths=paths_b)
+    machine_b = lab.require("status", paths=paths_b)["machine_id"]
+    checks = {
+        "distinct_persisted_machine_identity": machine_a == repeated
+        and machine_a != machine_b
+        and machine_b != "romper",
+        "empty_current_list": lab.require("list") == [],
+        "empty_restore_fails": lab.cli("restore", "latest", "projects").returncode == 1,
+    }
+    lab.marker.write_text("machine-a-current")
+    created_a = lab.require("now")
+    lab.marker.write_text("machine-b-current")
+    created_b = lab.require("now", paths=paths_b)
+    lab.seed(lab.repository, machine_a, initialize=False)
+    lab.seed(lab.repository, machine_b, initialize=False)
+    lab.marker.write_text("legacy-marker")
+    lab.seed(lab.repository, "romper", initialize=False)
+    before = lab.rows(lab.repository)
+    before_other = sorted(
+        (row for row in before if row["hostname"] != machine_a),
+        key=lambda row: row["id"],
+    )
+    current = lab.require("list")
+    other = lab.require("list", "--source-machine", machine_b)
+    legacy = lab.require("list", "--source-machine", "romper")
+    checks.update(
+        default_list_current_only=len(current) == 3
+        and all(row["hostname"] == machine_a for row in current),
+        recovery_list_other_only=len(other) == 3
+        and all(row["hostname"] == machine_b for row in other),
+        legacy_readable=len(legacy) == 2
+        and all(row["hostname"] == "romper" for row in legacy),
+        source_discovery={row["machine"] for row in lab.require("sources")}
+        == {machine_a, machine_b, "romper"},
+    )
+    for label, source_machine, created, contents in (
+        ("current", None, created_a, "machine-a-current"),
+        ("other", machine_b, created_b, "machine-b-current"),
+        ("legacy", "romper", None, "legacy-marker"),
+    ):
+        extra = ("--source-machine", source_machine) if source_machine else ()
+        restored = lab.require("restore", "latest", "projects", *extra)
+        reader = read_as_desktop_user(lab, Path(restored["destination"]) / "marker")
+        checks[label + "_recovery_readback"] = (
+            reader.returncode == 0
+            and reader.stdout.strip() == hashlib.sha256(contents.encode()).hexdigest()
+        )
+        if created:
+            checks[label + "_snapshot_selection"] = restored["snapshot"].startswith(
+                created["snapshot"]
+            )
+    b_id = next(
+        row["id"] for row in other if row["id"].startswith(created_b["snapshot"])
+    )
+    checks["foreign_id_needs_explicit_recovery"] = (
+        lab.cli("restore", b_id, "projects").returncode == 1
+    )
+    unchanged = repository_digest(lab.repository)
+    checks.update(
+        empty_source_rejected=lab.cli("list", "--source-machine", "").returncode == 1,
+        source_flag_forbidden_on_prune=lab.cli(
+            "prune", "--source-machine", machine_b
+        ).returncode
+        == 2,
+        source_flag_forbidden_on_backup=lab.cli(
+            "now", "--source-machine", machine_b
+        ).returncode
+        == 2,
+        missing_source_list_empty=lab.require("list", "--source-machine", "missing")
+        == [],
+        missing_source_restore_fails=lab.cli(
+            "restore", "latest", "projects", "--source-machine", "missing"
+        ).returncode
+        == 1,
+        help_cancels_restore=lab.cli("restore", "--help").returncode == 0,
+    )
+    checks["read_error_cancel_paths_do_not_mutate_repository"] = (
+        repository_digest(lab.repository) == unchanged
+    )
+    lab.env["RESTIC_HOST"] = machine_b
+    lab.require("prune")
+    after = lab.rows(lab.repository)
+    after_current = [row for row in after if row["hostname"] == machine_a]
+    after_other = sorted(
+        (row for row in after if row["hostname"] != machine_a),
+        key=lambda row: row["id"],
+    )
+    checks.update(
+        current_retention_keeps_only_newest=len(after_current) == 1
+        and after_current[0]["id"].startswith(created_a["snapshot"]),
+        every_other_and_legacy_snapshot_preserved=before_other == after_other,
+        identity_stable_after_recovery_and_prune=lab.require("status")["machine_id"]
+        == machine_a,
+    )
+    return {
+        "checks": checks,
+        "machine_a": machine_a,
+        "machine_b": machine_b,
+        "before": before,
+        "after": after,
+        "protected_ids_before": sorted(row["id"] for row in before_other),
+        "protected_ids_after": sorted(row["id"] for row in after_other),
+    }
+
+
 def drive(checkout: Path, out: Path, case: str, restic: str) -> int:
     if sys.platform != "linux" or os.geteuid() != 0:
         raise RuntimeError("this synthetic permission proof requires Linux root")
@@ -247,7 +370,7 @@ def drive(checkout: Path, out: Path, case: str, restic: str) -> int:
         root = Path(directory)
         root.chmod(0o711)
         lab = Lab(root, checkout.resolve(), restic)
-        selected = {"guard": guard, "restore": restore}
+        selected = {"guard": guard, "restore": restore, "machines": machines}
         report = {
             name: operation(lab)
             for name, operation in selected.items()
@@ -272,7 +395,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkout", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--case", choices=["guard", "restore", "all"], default="all")
+    parser.add_argument(
+        "--case", choices=["guard", "restore", "machines", "all"], default="all"
+    )
     parser.add_argument("--restic", default=shutil.which("restic"))
     args = parser.parse_args()
     if not args.restic:
