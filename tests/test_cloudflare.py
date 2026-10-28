@@ -273,6 +273,8 @@ def test_check_reads_access_and_ingress_back_without_writing(api, paths):
     assert facts["tunnel_access_required"] is True
     assert facts["policy_emails"] == ["you@example.com"]
     assert facts["allowed_idps_only_otp"] is True
+    assert facts["team_domain"] == "team.cloudflareaccess.com"
+    assert facts["access_app_domain"] == CONFIG.hostname
 
 
 def test_check_rejects_bypass_even_when_the_owner_policy_allows_otp(api, paths):
