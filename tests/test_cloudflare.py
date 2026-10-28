@@ -273,3 +273,17 @@ def test_check_reads_access_and_ingress_back_without_writing(api, paths):
     assert facts["tunnel_access_required"] is True
     assert facts["policy_emails"] == ["you@example.com"]
     assert facts["allowed_idps_only_otp"] is True
+
+
+def test_check_rejects_bypass_even_when_the_owner_policy_allows_otp(api, paths):
+    state = provision(api, paths)
+    policies = api.apps[state["access_app_id"]]["policies"]
+    api.apps[state["access_app_id"]]["policies"] = [
+        {"decision": "bypass", "include": [{"everyone": {}}]},
+        *policies,
+    ]
+
+    with pytest.raises(CloudflareError, match="Access policy"):
+        Provisioner(api, CONFIG, **paths).check()
+
+    assert facts["policy_decisions"] == ["bypass", "allow"]
