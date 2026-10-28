@@ -6,6 +6,8 @@ romper turns one Ubuntu machine into a browser desktop for its owner and their a
 
 `make check` passes before every push. CI runs the same target on every pull request. `make fmt` fixes lint and formatting.
 
+For every change, follow [verify-romper](.agents/skills/verify-romper/SKILL.md) to choose the proof level, run the affected feature recipes, and prepare sanitized evidence for the PR comment.
+
 `make public-check` must pass before the repository is made public. On top of `make check`, it fails on any commit, local or recorded by GitHub as a pull request's merge commit, whose author or committer email is not a GitHub noreply address, and on any public IP address or personal email anywhere in the history. A merge commit it cannot read from GitHub also fails it, unless its full SHA is listed in `scripts/purged-commits.txt` after GitHub Support purged it. It needs `gh` signed in.
 
 ## Branches and pull requests

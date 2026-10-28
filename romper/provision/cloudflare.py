@@ -421,6 +421,12 @@ class Provisioner:
         for key in ("account_id", "access_app_id", "tunnel_id", "otp_idp_id"):
             require(self.state.get(key), f"this host has no recorded {key}; run setup")
         account = self.state["account_id"]
+        organization = self.api.get(f"/accounts/{account}/access/organizations") or {}
+        team_domain = organization.get("auth_domain", "")
+        require(
+            team_domain.endswith(".cloudflareaccess.com"),
+            "no Zero Trust team domain",
+        )
         app = self.api.get(
             f"/accounts/{account}/access/apps/{self.state['access_app_id']}"
         )
@@ -433,6 +439,10 @@ class Provisioner:
         policies = self.app_policies(
             account, app or {"id": self.state["access_app_id"]}
         )
+        require(
+            len(policies) == 1 and policies[0].get("decision") == "allow",
+            "the Access policy must be a single allow policy",
+        )
         emails = [
             rule.get("email", {}).get("email")
             for policy in policies
@@ -440,6 +450,8 @@ class Provisioner:
         ]
         return {
             "hostname": self.config.hostname,
+            "team_domain": team_domain,
+            "access_app_domain": (app or {}).get("domain"),
             "access_app_aud": (app or {}).get("aud"),
             "tunnel_access_aud": access.get("audTag"),
             "tunnel_access_required": access.get("required"),
