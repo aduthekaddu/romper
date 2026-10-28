@@ -19,6 +19,15 @@ Preconditions. Start the [host session](../references/host-session.md). Require 
 
 ```sh
 # [mac]
+set -euo pipefail
+screen_size=$(ssh "$HOST" 'sudo -n -u romper env DISPLAY=:77 XAUTHORITY=/run/romper/Xauthority xrandr --current' | sed -nE 's/^Screen 0:.*current ([0-9]+) x ([0-9]+),.*/\1x\2/p')
+[[ "$screen_size" =~ ^[0-9]+x[0-9]+$ ]]
+restore_screen() {
+  ssh "$HOST" "sudo -n -u romper env DISPLAY=:77 XAUTHORITY=/run/romper/Xauthority xrandr --fb $screen_size"
+  restored_size=$(ssh "$HOST" 'sudo -n -u romper env DISPLAY=:77 XAUTHORITY=/run/romper/Xauthority xrandr --current' | sed -nE 's/^Screen 0:.*current ([0-9]+) x ([0-9]+),.*/\1x\2/p')
+  [[ "$restored_size" == "$screen_size" ]]
+}
+trap restore_screen EXIT
 uv run --locked --group smoke python tests/stream_smoke.py "$HOST" --out "$proof/stream" >"$proof/stream.private" 2>&1
 ```
 
@@ -33,7 +42,7 @@ Read the side effect independently.
 ssh "$HOST" "sudo -n -u romper stat -c '%U %a' /home/romper/proof-sudo"
 ```
 
-Require owner `romper` and an actual marker. The script removes an existing marker first. Use this journey only when that synthetic path is reserved for verification. Remove only the newly created marker after readback, close the terminal window created by this run, restore the previous screen size, and finish the host session. Save sanitized screenshots with the PR comment for visible changes.
+Require owner `romper` and an actual marker. The script removes an existing marker first. Use this journey only when that synthetic path is reserved for verification. Remove only the newly created marker after readback, close the terminal window created by this run, and finish the host session. The shell trap restores the screen size captured before the run and verifies it. Save sanitized screenshots with the PR comment for visible changes.
 
 ## Gotchas
 

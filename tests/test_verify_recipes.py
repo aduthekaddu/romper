@@ -17,10 +17,11 @@ def test_stream_recipe_saves_and_restores_the_initial_screen_size():
     block = shell_blocks(FEATURES / "stream.md")[0]
     capture = re.search(r"screen_size=.*xrandr --current", block)
     smoke = block.find("tests/stream_smoke.py")
-    restore = re.search(r"xrandr --fb \$screen_size", block)
+    trap = block.find("trap restore_screen EXIT")
 
-    assert capture and smoke >= 0 and restore
-    assert capture.start() < smoke < restore.start()
+    assert capture and smoke >= 0 and trap >= 0
+    assert capture.start() < trap < smoke
+    assert "xrandr --fb $screen_size" in block
 
 
 def test_backup_recipe_restores_the_snapshot_created_by_this_run():

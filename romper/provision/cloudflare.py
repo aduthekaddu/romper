@@ -433,6 +433,10 @@ class Provisioner:
         policies = self.app_policies(
             account, app or {"id": self.state["access_app_id"]}
         )
+        require(
+            len(policies) == 1 and policies[0].get("decision") == "allow",
+            "the Access policy must be a single allow policy",
+        )
         emails = [
             rule.get("email", {}).get("email")
             for policy in policies

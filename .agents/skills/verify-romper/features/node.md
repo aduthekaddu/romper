@@ -70,6 +70,6 @@ Preconditions. Complete the host-session doctor. For installation proof, use the
 ## Gotchas
 
 - The public request above runs on the host. For the plan's external browser boundary, also run `[mac] curl -sI https://HOSTNAME` privately using the owner's private hostname resolution, inspect its redirect, and report only the assertion. Never paste response headers.
-- `cloudflare --check` exits zero after reading facts. Its caller must assert them. Raw output contains hostname and policy emails.
+- `cloudflare --check` exits nonzero unless exactly one Allow policy exists. Its caller must still assert the reported Access, AUD, and OTP facts. Raw output contains hostname and policy emails.
 - A normal SSH port forward connects to loopback as the SSH account and is refused. Use the existing smoke relay as romper.
 - For uninstall changes, use a disposable owner-authorized node inside its own host-session wrapper. Record unrelated state, run `[mac] uv run --locked romper uninstall "$HOST"`, and check owned units, nftables table, `/opt/romper`, sudoers, and polkit files are removed while unrelated state, the romper home, and Tailscale remain. Test `--cloudflare` only with disposable romper-created resources and verify reused resources survive. Do not run this on the owner's working desktop. Before removal, set `reuse_expected=1` and capture `[mac] ssh "$HOST" sudo -n romper apps expected > "$proof/expected.private"` for the wrapper. Report expected removal separately.

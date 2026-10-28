@@ -29,21 +29,21 @@ Preconditions. Read [the live backup recipe](../../../../docs/backup-host-proof.
    marker_digest=$(sudo -u romper sha256sum /home/romper/proof-backup/marker | cut -d ' ' -f 1)
    created_result=$(sudo romper backup now --json)
    printf '%s' "$created_result" | python3 -c 'import json,sys; assert json.load(sys.stdin)["created"] is True'
+   created_id=$(printf '%s' "$created_result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
    snapshot_list=$(sudo romper backup list --json)
    sudo -u romper rm /home/romper/proof-backup/marker
    sudo -u romper rmdir /home/romper/proof-backup
-   restore_result=$(sudo bash -c 'umask 077; exec romper backup restore latest proof-backup --json')
+   restore_result=$(sudo bash -c "umask 077; exec romper backup restore '$created_id' proof-backup --json")
    restore_destination=$(printf '%s' "$restore_result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["destination"])')
    restored_digest=$(sudo -u romper sha256sum "$restore_destination/marker" | cut -d ' ' -f 1)
    test "$marker_digest" = "$restored_digest"
-   created_id=$(printf '%s' "$created_result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
    restored_id=$(printf '%s' "$restore_result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
    case "$restored_id" in "$created_id"*) ;; *) exit 1 ;; esac
    sudo -u romper test ! -e /home/romper/proof-backup
    echo 'PASS restore digest matches; desktop user can read it; original remains absent'
    ```
 
-   These variables retain the raw JSON without displaying it. Require `created = true`, and match the created and restored snapshot IDs. A paused no-op is a failure to exercise this journey. If a schedule creates a newer snapshot between calls, use the created snapshot ID with the existing restore command and report why. Record only synthetic marker digests and reviewed snapshot IDs outwardly. Do not manufacture a permission test by changing the live restore parent's mode.
+   These variables retain the raw JSON without displaying it. Require `created = true`, and match the created and restored snapshot IDs. The restore uses the ID returned by `backup now`, so a scheduled run cannot change which snapshot it restores. A paused no-op is a failure to exercise this journey. Record only synthetic marker digests and reviewed snapshot IDs outwardly. Do not manufacture a permission test by changing the live restore parent's mode.
 3. `[host]` Read snapshots independently with the same repository and credential files. This process never prints those values or personal metadata. It prints only count and a match assertion. Set the expected snapshot to the ID captured from `backup now` inside this host process, never to a guessed ID.
 
    ```sh

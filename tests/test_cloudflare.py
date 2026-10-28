@@ -285,5 +285,3 @@ def test_check_rejects_bypass_even_when_the_owner_policy_allows_otp(api, paths):
 
     with pytest.raises(CloudflareError, match="Access policy"):
         Provisioner(api, CONFIG, **paths).check()
-
-    assert facts["policy_decisions"] == ["bypass", "allow"]
