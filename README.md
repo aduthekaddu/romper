@@ -4,7 +4,7 @@ A remote desktop where you and your agents work on a whole Linux machine from a 
 
 romper sets up an Ubuntu machine with a full desktop, streams it to your browser behind Cloudflare Access, and installs agent apps such as Claude Desktop, ChatGPT/Codex, Cursor and Hermes, along with their CLIs. Agents on other machines can drive the desktop through a computer-use MCP server over Tailscale. romper also keeps encrypted backups and tracks usage and cost across your agents and machines.
 
-Status: early development. The desktop node (slice 2) and the app catalog (slice 3) install; backups, the MCP server and the usage ledger come in later slices. See [docs/plan.md](docs/plan.md) for the slices and [docs/decisions.md](docs/decisions.md) for the reasons behind them.
+Status: early development. The desktop node, app catalog and encrypted backup are implemented through slice 4. Live backup installation proof is pending. The MCP server and usage ledger come in later slices. See [docs/plan.md](docs/plan.md) for the slices and [docs/decisions.md](docs/decisions.md) for the reasons behind them.
 
 ## Install
 
@@ -65,6 +65,7 @@ Hermes Desktop has no published Linux build, so setup builds it from the same pi
 
 - `[host]` `romper stop` stops streaming and keeps it off across reboots. The desktop session and its apps keep running. From the Mac, run it as `ssh ubuntu@HOST romper stop`.
 - `[host]` `romper start` starts streaming again.
+- `[host]` `romper backup now` creates an encrypted snapshot. See [Backup](docs/backup.md) for setup, retention and restores.
 - `[mac]` `uv run romper uninstall ubuntu@HOST` removes the units, the firewall table, `/opt/romper`, and the sudoers and polkit files that setup created, and nothing else of the same name. Add `--cloudflare` to also delete the Access app, tunnel and DNS record setup created. It leaves the ones setup reused, and it always keeps the account's Zero Trust team and one-time PIN login, which other Access apps may use. The `romper` account, its home folder, the packages romper installed, and Tailscale stay.
 
 ### What setup changes on the host
@@ -73,6 +74,7 @@ Hermes Desktop has no published Linux build, so setup builds it from the same pi
 - The packages listed in `/var/lib/romper/packages`, installed without recommended extras.
 - `/var/lib/romper`, where setup records each account, unit, firewall table, root-access file, `/etc/romper` folder and Tailscale apt file it creates. Setup refuses to reuse `/etc/romper` or overwrite a Tailscale apt file without its ownership record. With `--cloudflare`, uninstall removes only romper's known files from `/etc/romper` and removes its folders only when empty. It keeps any other files and leaves Tailscale's apt files in place.
 - `/opt/romper`, `/etc/romper`, and the units `romper-desktop`, `romper-stream`, `romper-firewall` and `romper-tunnel`.
+- With `[backup]`, the pinned restic binary, `romper-backup` and `romper-restore-check` services and timers, their owned schedule and repository overrides, and private state in `/var/lib/romper/backup`. Backup credentials and the encryption key stay in `/etc/romper/secrets`. Uninstall preserves the repository, credentials, key and backup state.
 - The apps: their packages and the packages those need, `/opt/romper/apps`, and `/var/lib/romper/apps.json`, which records what each app's install added. For the vendors' packages, `/etc/default/google-chrome`, `/etc/default/claude-desktop` and `/etc/default/chatgpt`, which keep each vendor from adding its apt source, and the AppArmor profiles and apt keyrings those packages install. `romper apps expected` lists those profiles and keyrings.
 - `/etc/profile.d/romper-apps.sh`, which puts the CLIs on the `romper` account's PATH, and two AppArmor profiles that each let one binary use user namespaces for its sandbox: `romper-hermes-desktop` for Hermes Desktop, and `romper-codex-bwrap` for the bubblewrap that Codex runs its commands in, which only root and `romper` may run.
 - In the `romper` home folder: the Hermes checkout in `~/.hermes`, the keyring, and the dock's record of the launchers it added.
@@ -92,7 +94,7 @@ bash remote/host-diff.sh compare before.txt after.txt deps.txt expected.txt
 
 ## Develop
 
-You need [uv](https://docs.astral.sh/uv/) 0.12 or later, [ShellCheck](https://www.shellcheck.net/) 0.11, and [gitleaks](https://github.com/gitleaks/gitleaks) 8.19 or later, the first release with `gitleaks git`. CI uses uv 0.12.10, ShellCheck 0.11.0 and gitleaks 8.30.1. Then run:
+You need [uv](https://docs.astral.sh/uv/) 0.12 or later, [ShellCheck](https://www.shellcheck.net/) 0.11, and [gitleaks](https://github.com/gitleaks/gitleaks) 8.19 or later, the first release with `gitleaks git`. Backup integration tests also need restic on PATH. CI uses uv 0.12.10, ShellCheck 0.11.0, gitleaks 8.30.1 and restic 0.19.1. Then run:
 
 ```sh
 make check

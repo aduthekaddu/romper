@@ -1,0 +1,24 @@
+# Append this table to romper.toml on the Mac before the next [mac] ./setup HOST.
+# Without [backup], setup does not ask for backup credentials or enable timers.
+
+[backup]
+# R2 default. Create the bucket and a bucket-scoped read/write API token first.
+# Replace ACCOUNT and BUCKET. Never put a credential in this destination.
+repository = "s3:https://ACCOUNT.r2.cloudflarestorage.com/BUCKET"
+# Any restic backend is supported. For example, an existing local disk:
+# repository = "/mnt/backup/romper"
+# s3 defaults to these prompts. For local or SSH repositories use [].
+credentials = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
+schedule = "hourly"
+paused = false
+# Literal paths relative to the romper home. Missing paths are skipped.
+includes = [".claude", ".codex", ".grok", ".hermes", ".cursor", ".local/share/opencode", "projects", ".config", ".local/share/keyrings"]
+# .config includes app settings and the Chrome profile. A live profile is a
+# best-effort filesystem snapshot. Close Chrome for a consistent profile copy.
+excludes = ["**/.cache", "**/Cache", "**/Code Cache", "**/GPUCache", "**/node_modules", "**/build", "**/dist", "**/__pycache__"]
+
+[backup.retention]
+hourly = 24
+daily = 7
+weekly = 4
+monthly = 6

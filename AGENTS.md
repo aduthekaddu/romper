@@ -24,3 +24,9 @@ romper turns one Ubuntu machine into a browser desktop for its owner and their a
 - The Mac runs nothing on a schedule. Mac-side work runs only when the owner types a command.
 - A new subcommand is a new module in `romper/commands/` that defines `register(subparsers)`. `romper/cli.py` finds it without edits.
 - Shell scripts start with `#!/usr/bin/env bash` and `set -euo pipefail`. `make check` finds every file that ends in `.sh` or starts with a shell shebang, rejects any other shebang, and runs ShellCheck on them.
+
+<!-- agent-workflow:begin -->
+## Agent workflow
+
+- proof-home: pr-comment
+<!-- agent-workflow:end -->

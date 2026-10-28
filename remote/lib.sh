@@ -16,7 +16,8 @@ POLKIT=/etc/polkit-1/rules.d/49-romper.rules
 PROFILE_D=/etc/profile.d/romper-apps.sh
 # romper's own AppArmor profiles are named romper-*.
 APPARMOR_DIR=/etc/apparmor.d
-UNITS=(romper-firewall.service romper-desktop.service romper-stream.service romper-tunnel.service)
+UNITS=(romper-firewall.service romper-desktop.service romper-stream.service romper-tunnel.service
+  romper-backup.service romper-backup.timer romper-restore-check.service romper-restore-check.timer)
 TABLE='nft inet romper'
 # One line per path or nftables table romper created.
 OWNED=/var/lib/romper/owned
@@ -162,7 +163,12 @@ unowned() {
   for name in "${UNITS[@]}"; do
     if foreign_unit "$name"; then printf '%s\n' "unit $name"; fi
   done
-  for path in "$SUDOERS" "$POLKIT" "$ETC" "$PROFILE_D" "$APPARMOR_DIR"/romper-*; do
+  for path in "$SUDOERS" "$POLKIT" "$ETC" "$PROFILE_D" \
+    "$UNIT_DIR/romper-backup.timer.d" "$UNIT_DIR/romper-backup.service.d" \
+    "$UNIT_DIR/romper-restore-check.service.d" \
+    "$UNIT_DIR/romper-backup.timer.d/schedule.conf" \
+    "$UNIT_DIR/romper-backup.service.d/repository.conf" \
+    "$UNIT_DIR/romper-restore-check.service.d/repository.conf" "$APPARMOR_DIR"/romper-*; do
     if [[ -e $path || -L $path ]] && ! owned "$path"; then printf '%s\n' "$path"; fi
   done
   if table_exists && ! owned "$TABLE"; then printf '%s\n' "nftables table inet romper"; fi

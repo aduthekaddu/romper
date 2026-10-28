@@ -31,3 +31,6 @@ tunnel_metrics = 8781
 # ids such as ["chrome", "claude-code"]. Setup installs the ones that are
 # missing and never removes one; on the host, romper apps remove ID does.
 install = "all"
+
+# Optional encrypted backup: append config/backup.example.toml to this file.
+# All prompts, secrets and timers stay on the host.
