@@ -24,28 +24,30 @@ Preconditions. Complete the host-session doctor. For installation proof, use the
    ```sh
    # [mac]
    ssh "$HOST" 'sudo -n /usr/bin/python3 -' <<'PY'
-   import pathlib, subprocess, tomllib, urllib.parse
+   import json, pathlib, subprocess, tomllib, urllib.parse
    data = tomllib.loads(pathlib.Path('/etc/romper/romper.toml').read_text())
+   hostname = data['access']['hostname']
+   check = subprocess.run(['romper', 'node', 'cloudflare', '--check'], capture_output=True)
+   assert check.returncode == 0, 'Cloudflare readback failed'
+   facts = json.loads(check.stdout)
+   assert facts['access_app_domain'] == hostname, 'Access app does not cover this hostname'
+   aud = facts['access_app_aud']
+   assert aud and facts['tunnel_access_required'] is True
+   assert facts['tunnel_access_aud'] == [aud]
+   assert facts['allowed_idps_only_otp'] is True
+   assert facts['policy_emails'] == [data['access']['email'].lower()]
    result = subprocess.run(['curl', '-sS', '-I', '--max-time', '20', 'https://' + data['access']['hostname']], capture_output=True)
    assert result.returncode == 0, 'Public HTTPS request failed'
    lines = result.stdout.decode().splitlines()
    codes = [line.split()[1] for line in lines if line.startswith('HTTP/')]
    locations = [line.split(':', 1)[1].strip() for line in lines if line.lower().startswith('location:')]
    assert codes and codes[-1] in {'302', '303', '307'}, 'Access redirect missing'
-   assert locations and urllib.parse.urlparse(locations[-1]).hostname.endswith('.cloudflareaccess.com'), 'Access login location missing'
-   print('PASS public HTTPS redirects to Access login')
-   PY
-   ssh "$HOST" 'sudo -n /usr/bin/python3 -' <<'PY'
-   import json, pathlib, subprocess, tomllib
-   data = tomllib.loads(pathlib.Path('/etc/romper/romper.toml').read_text())
-   result = subprocess.run(['romper', 'node', 'cloudflare', '--check'], capture_output=True)
-   assert result.returncode == 0, 'Cloudflare readback failed'
-   facts = json.loads(result.stdout)
-   aud = facts['access_app_aud']
-   assert aud and facts['tunnel_access_required'] is True
-   assert facts['tunnel_access_aud'] == [aud]
-   assert facts['allowed_idps_only_otp'] is True
-   assert facts['policy_emails'] == [data['access']['email'].lower()]
+   assert locations, 'Access login location missing'
+   redirect = urllib.parse.urlparse(locations[-1])
+   assert redirect.scheme == 'https', 'Access login must use HTTPS'
+   assert redirect.hostname == facts['team_domain'], 'redirect uses a different Access team'
+   assert redirect.path == f"/cdn-cgi/access/login/{hostname}", 'redirect targets a different Access app'
+   print('PASS public HTTPS redirects to this hostname’s configured Access app')
    print('PASS Access required, AUD matches, OTP only, owner policy matches')
    PY
    ```

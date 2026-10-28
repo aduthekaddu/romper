@@ -45,7 +45,7 @@ def test_node_recipe_checks_https_team_domain_and_requested_app():
 
     assert "redirect.scheme == 'https'" in block
     assert "redirect.hostname == facts['team_domain']" in block
-    assert "redirect.path == f\"/cdn-cgi/access/login/{hostname}\"" in block
+    assert 'redirect.path == f"/cdn-cgi/access/login/{hostname}"' in block
     assert "facts['access_app_domain'] == hostname" in block
 
 
@@ -79,10 +79,19 @@ def test_make_check_recipe_creates_private_evidence(tmp_path):
 
 
 def test_planned_mcp_recipe_sends_text_to_check_audit_redaction():
-    planned = ROOT / ".agents" / "skills" / "verify-romper" / "references" / "planned-slices.md"
-    text = planned.read_text().split("## Slice 5, computer-use MCP", 1)[1].split(
-        "## Slice 6", 1
-    )[0]
+    planned = (
+        ROOT
+        / ".agents"
+        / "skills"
+        / "verify-romper"
+        / "references"
+        / "planned-slices.md"
+    )
+    text = (
+        planned.read_text()
+        .split("## Slice 5, computer-use MCP", 1)[1]
+        .split("## Slice 6", 1)[0]
+    )
 
     assert "call `type`" in text
     assert "romper-audit-redaction-proof" in text

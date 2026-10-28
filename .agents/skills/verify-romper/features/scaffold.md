@@ -17,7 +17,9 @@ Run `make check` from the checkout. Use `[mac] ./setup --help`, `[mac] uv run --
 Preconditions. Tools listed in `README.md` are installed. restic is available for real backup integration tests.
 
 ```sh
+umask 077
 mkdir -p .proof
+chmod 700 .proof
 set -o pipefail
 make check 2>&1 | tee .proof/make-check.log
 # [mac]

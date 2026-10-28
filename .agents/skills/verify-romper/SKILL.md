@@ -55,7 +55,9 @@ For desktop work, run `[host] systemctl is-active --quiet` separately for `rompe
 Level 1, with no host, runs the real repository target and preserves its exit code.
 
 ```sh
+umask 077
 mkdir -p .proof
+chmod 700 .proof
 set -o pipefail
 make check 2>&1 | tee .proof/make-check.log
 ```
