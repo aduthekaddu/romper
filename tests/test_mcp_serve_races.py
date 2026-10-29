@@ -23,6 +23,10 @@ class Tailscale:
         self.version = 0
         self.after_snapshot = None
         self.competing = None
+        self.send_etag = True
+        self.posts = 0
+        self.fail_readback_after_post = False
+        self.fail_next_readback = False
 
     def snapshot(self):
         value, etag = copy.deepcopy(self.value), str(self.version)
@@ -79,20 +83,27 @@ def publication(tmp_path, monkeypatch):
             self.wfile.write(data)
 
         def do_GET(self):
+            if state.fail_next_readback:
+                state.fail_next_readback = False
+                return self.response(500)
             if (
                 self.path != "/localapi/v0/serve-config"
                 or self.headers["Host"] != "local-tailscaled.sock"
             ):
                 return self.response(400)
             value, etag = state.snapshot()
-            self.response(200, value or None, etag)
+            self.response(200, value or None, etag if state.send_etag else None)
 
         def do_POST(self):
+            state.posts += 1
             data = self.rfile.read(int(self.headers["Content-Length"]))
             if self.headers["If-Match"] != str(state.version):
                 return self.response(412)
             state.value = json.loads(data)
             state.version += 1
+            if state.fail_readback_after_post:
+                state.fail_readback_after_post = False
+                state.fail_next_readback = True
             self.response(200)
 
         def log_message(self, *args):
@@ -155,3 +166,43 @@ def test_unpublish_conflict_preserves_foreign_replacement(publication):
     assert state.value == state.competing
     assert publisher.state_path.exists()
     assert refused
+
+
+def test_publish_accepts_empty_localapi_configuration(publication):
+    publisher, state = publication
+    state.value = {}
+
+    assert publisher.ensure(8443) == f"https://{HOST}:8443/mcp"
+    assert state.posts == 1
+    assert publisher.status()["published"] is True
+    publisher.remove()
+    assert state.value == {}
+
+
+def test_publish_refuses_unversioned_localapi_before_mutation(publication):
+    publisher, state = publication
+    state.send_etag = False
+    before = copy.deepcopy(state.value)
+
+    with pytest.raises(serve.host.HostError):
+        publisher.ensure(8443)
+
+    assert state.posts == 0
+    assert state.value == before
+    assert not publisher.state_path.exists()
+
+
+def test_publish_recovers_after_temporary_readback_failure(publication):
+    publisher, state = publication
+    before = copy.deepcopy(state.value)
+    state.fail_readback_after_post = True
+
+    with pytest.raises(serve.host.HostError):
+        publisher.ensure(8443)
+
+    assert publisher.state_path.exists()
+    assert serve.matches(state.value, f"{HOST}:8443", 8443)
+    assert publisher.ensure(8443) == f"https://{HOST}:8443/mcp"
+    publisher.remove()
+    assert state.value == before
+    assert not publisher.state_path.exists()

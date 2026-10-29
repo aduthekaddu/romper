@@ -26,7 +26,8 @@ def register(subparsers) -> None:
             action, help="[host] " + help_text, description="[host] " + help_text
         )
         command.add_argument("--config", type=Path, default=host.SETTINGS)
-        command.add_argument("--json", action="store_true", help="print JSON")
+        if action != "serve":
+            command.add_argument("--json", action="store_true", help="print JSON")
         command.set_defaults(run=run_mcp)
     token = subparsers.add_parser(
         "token", help="[host] Add or revoke a named MCP client."
@@ -79,7 +80,11 @@ def run_mcp(args) -> int:
         publish = McpServe()
         if args.action == "unpublish":
             publish.remove()
-            print("Removed romper's MCP serve entry.")
+            print(
+                json.dumps({"published": False})
+                if args.json
+                else "Removed romper's MCP serve entry."
+            )
         elif args.action == "status":
             settings = config.load(args.config)
             print(
@@ -95,7 +100,12 @@ def run_mcp(args) -> int:
         else:
             settings = config.load(args.config)
             if args.action == "publish":
-                print(publish.ensure(settings.mcp_https_port))
+                endpoint = publish.ensure(settings.mcp_https_port)
+                print(
+                    json.dumps({"published": True, "endpoint": endpoint})
+                    if args.json
+                    else endpoint
+                )
             else:
                 from romper.mcp.server import serve
 

@@ -12,6 +12,8 @@ Tailscale Serve connects to the same application through a root-private Unix soc
 
 Setup records the exact Tailscale Serve entry it creates. It refuses an occupied port, including an entry that looks identical but has no ownership record. Repeated setup and removal preserve other Serve entries. A changed owned entry stops reconciliation so romper cannot remove someone else's route.
 
+Each Serve update carries the version of the configuration that passed the ownership check. Tailscale rejects the update if another writer has changed that version. Romper leaves the competing configuration intact.
+
 ## Tokens
 
 Each client has a unique name and a random token. The host stores hashes under `/etc/romper/secrets/`, readable only by root. A token is shown once in a private terminal. Treat it like an SSH key and give each client its own name.
@@ -23,6 +25,8 @@ Every HTTP request reads the current token state. Revocation takes effect on the
 The service runs as root so it can read token hashes and append to `/var/log/romper/mcp-audit.jsonl`. The file is owned by root with mode 0600, outside the desktop home. Desktop actions run as `romper`. App launches resolve an installed catalog ID rather than a client-supplied executable.
 
 Each tool call records its UTC time, token name, tool, and arguments before the desktop action. Typed text is replaced by its character count and the SHA256 of its UTF-8 bytes. An audit write failure refuses the action. Typed content stays out of process arguments and server error messages.
+
+Audit storage retains the current file and one previous file, `mcp-audit.jsonl.1`, each limited to 10 MiB and mode 0600. Older records expire as the files fill. A record larger than the limit is refused before the action. Both files survive uninstall.
 
 Hashes conceal the full text but do not make short or predictable text secret. Other arguments, such as key combinations and app IDs, remain readable in the audit. Screenshots contain whatever is visible on the desktop. Clients must protect screenshots and their own conversation logs.
 

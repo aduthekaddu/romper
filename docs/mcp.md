@@ -47,10 +47,14 @@ A token controls the whole desktop. With `agent_root = true`, it means root on t
 
 The token hashes and audit log stay on the host. `[mac] romper uninstall HOST` also removes the recorded Serve entry before it removes the service. It preserves unrelated Tailscale settings. To publish again, run `[host] sudo systemctl enable --now romper-mcp.service`, then `[host] sudo romper mcp publish`.
 
+Publishing and removal use the version of the Serve configuration that passed the ownership check. If another writer changes that configuration before the update, romper refuses the update without overwriting it.
+
 ## Settings and audit
 
 `[ports]` in `romper.toml` has `mcp = 8782` for protected loopback HTTP and `mcp_https = 8443` for Tailscale HTTPS. All configured ports must differ. To change the HTTPS port, unpublish the old entry before running setup with the new setting.
 
-`[host] sudo romper mcp status --json` reports the recorded endpoint, whether its Serve entry matches, and client names. It does not prove that the desktop is ready. Tool calls are appended to `/var/log/romper/mcp-audit.jsonl`, owned by root with mode 0600. Typed text is replaced by its character count and UTF-8 SHA256. Inspect the log in a private terminal.
+`[host] sudo romper mcp status --json` reports the recorded endpoint, whether its Serve entry matches, and client names. Status always prints JSON. It does not prove that the desktop is ready. `[host] sudo romper mcp publish --json` reports `published` and `endpoint`. `[host] sudo romper mcp unpublish --json` reports `published` as false. Publish and unpublish print text without the flag. The long-running `[host] sudo romper mcp serve` command does not accept `--json`.
+
+Tool calls are appended to `/var/log/romper/mcp-audit.jsonl`, owned by root with mode 0600. Typed text is replaced by its character count and UTF-8 SHA256. The current file and one previous file, `mcp-audit.jsonl.1`, each retain at most 10 MiB. Older records expire as those files fill. A record larger than 10 MiB is refused, and any audit write failure refuses the desktop action. Both files stay on the host after uninstall. Inspect them in a private terminal.
 
 The MCP service is independent of streaming. `[host] romper stop` keeps the desktop and MCP service running.

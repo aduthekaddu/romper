@@ -49,10 +49,14 @@ class Tokens:
                 )
             except FileExistsError:
                 raise ValueError("a token with that name already exists") from None
-            with os.fdopen(fd, "w") as handle:
-                handle.write(hashlib.sha256(bearer.encode()).hexdigest() + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
+            try:
+                with os.fdopen(fd, "w") as handle:
+                    handle.write(hashlib.sha256(bearer.encode()).hexdigest() + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
             return bearer
 
     def authenticate(self, bearer: str) -> str | None:

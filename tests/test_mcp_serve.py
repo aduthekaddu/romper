@@ -17,33 +17,30 @@ class Tailscale:
             },
         }
         self.calls = []
+        self.version = 0
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv)
-        if argv[1:] == ["status", "--json"]:
-            value = {"BackendState": "Running", "Self": {"DNSName": HOST + "."}}
-        elif argv[1:] == ["serve", "status", "--json"]:
-            value = self.value
-        else:
-            port = next(
-                arg.split("=", 1)[1] for arg in argv if arg.startswith("--https=")
-            )
-            if argv[-1] == "off":
-                self.value["TCP"].pop(port, None)
-                self.value["Web"].pop(f"{HOST}:{port}", None)
-            else:
-                self.value.setdefault("TCP", {})[port] = {"HTTPS": True}
-                self.value.setdefault("Web", {})[f"{HOST}:{port}"] = {
-                    "Handlers": {"/": {"Proxy": argv[-1]}}
-                }
-            value = {}
+        assert argv[1:] == ["status", "--json"]
+        value = {"BackendState": "Running", "Self": {"DNSName": HOST + "."}}
         return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+    def request(self, method, data=None, etag=None):
+        self.calls.append((method, data, etag))
+        if method == "POST":
+            if etag != str(self.version):
+                return 412, None, b""
+            self.value = copy.deepcopy(data)
+            self.version += 1
+        return 200, str(self.version), json.dumps(self.value).encode()
 
 
 def make(tmp_path, fake):
     from romper.mcp.serve import McpServe
 
-    return McpServe(state_path=tmp_path / "serve.json", runner=fake)
+    result = McpServe(state_path=tmp_path / "serve.json", runner=fake)
+    result._request = fake.request
+    return result
 
 
 def test_publish_repeat_and_remove_preserve_all_foreign_entries(tmp_path):
@@ -53,9 +50,9 @@ def test_publish_repeat_and_remove_preserve_all_foreign_entries(tmp_path):
     assert serve.ensure(8443) == f"https://{HOST}:8443/mcp"
     assert fake.value["TCP"]["8443"] == {"HTTPS": True}
     assert fake.value["Web"][f"{HOST}:8443"]["Handlers"] == {"/": {"Proxy": TARGET}}
-    count = len([c for c in fake.calls if "--bg" in c])
+    count = len([c for c in fake.calls if c[0] == "POST"])
     serve.ensure(8443)
-    assert len([c for c in fake.calls if "--bg" in c]) == count
+    assert len([c for c in fake.calls if c[0] == "POST"]) == count
     serve.remove()
     assert fake.value == before
     serve.remove()
@@ -75,7 +72,7 @@ def test_publish_refuses_unowned_port_even_when_target_matches(tmp_path, kind):
     with pytest.raises(ValueError):
         make(tmp_path, fake).ensure(8443)
     assert fake.value == before
-    assert not any("--bg" in c for c in fake.calls)
+    assert not any(c[0] == "POST" for c in fake.calls)
 
 
 def test_remove_refuses_if_someone_added_foreign_handler(tmp_path):
@@ -92,15 +89,15 @@ def test_remove_refuses_if_someone_added_foreign_handler(tmp_path):
 def test_recorded_intent_recovers_after_publish_was_interrupted(tmp_path):
     fake = Tailscale()
     serve = make(tmp_path, fake)
-    original = fake.__class__.__call__
+    original = fake.request
 
-    def fail_after_mutation(argv, **kwargs):
-        result = original(fake, argv, **kwargs)
-        if "--bg" in argv:
-            raise OSError("interrupted after command applied")
+    def fail_after_mutation(method, *args):
+        result = original(method, *args)
+        if method == "POST":
+            raise OSError("interrupted after update applied")
         return result
 
-    serve.runner = fail_after_mutation
+    serve._request = fail_after_mutation
     with pytest.raises(OSError):
         serve.ensure(8443)
     assert (tmp_path / "serve.json").exists()
@@ -153,15 +150,15 @@ def test_publish_timeout_is_a_private_cli_error(tmp_path, monkeypatch, capsys):
 
     fake = Tailscale()
 
-    def timed_out(argv, **kwargs):
-        if "--bg" in argv:
-            raise subprocess.TimeoutExpired(
-                argv, 30, output="private-output-marker", stderr="private-error-marker"
-            )
-        return fake(argv, **kwargs)
+    def timed_out(method, *args):
+        if method == "POST":
+            raise TimeoutError("private-error-marker")
+        return fake.request(method, *args)
 
+    publisher = make(tmp_path, fake)
+    publisher._request = timed_out
     monkeypatch.setattr(mcp.services, "become_root", lambda: None)
-    monkeypatch.setattr(mcp, "McpServe", lambda: make(tmp_path, timed_out))
+    monkeypatch.setattr(mcp, "McpServe", lambda: publisher)
     settings = Path(__file__).resolve().parent.parent / "config/romper.example.toml"
 
     assert main(["mcp", "publish", "--config", str(settings)]) == 1

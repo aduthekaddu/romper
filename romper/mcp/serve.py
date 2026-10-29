@@ -1,7 +1,9 @@
 import copy
 import fcntl
+import http.client
 import json
 import os
+import socket
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
@@ -11,6 +13,11 @@ from romper.provision import host, tailscale
 
 TARGET = "unix:/run/romper-mcp/http.sock"
 STATE = host.ETC / "mcp-serve.json"
+SOCKET = Path("/var/run/tailscale/tailscaled.sock")
+
+
+class _Conflict(ValueError):
+    pass
 
 
 def without_entry(config: dict, name: str, port: int) -> dict:
@@ -88,11 +95,52 @@ class McpServe:
             raise ValueError("MCP serve ownership record is invalid")
         return data
 
-    def config(self) -> dict:
-        data = json.loads(self._run("serve", "status", "--json"))
+    def _request(
+        self, method: str, data: dict | None = None, etag: str | None = None
+    ) -> tuple[int, str | None, bytes]:
+        connection = http.client.HTTPConnection("local-tailscaled.sock", timeout=30)
+        try:
+            connection.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            connection.sock.settimeout(30)
+            connection.sock.connect(str(SOCKET))
+            headers = {"Content-Type": "application/json"}
+            if etag is not None:
+                headers["If-Match"] = etag
+            connection.request(
+                method,
+                "/localapi/v0/serve-config",
+                body=json.dumps(data).encode() if data is not None else None,
+                headers=headers,
+            )
+            response = connection.getresponse()
+            return response.status, response.getheader("Etag"), response.read()
+        except http.client.HTTPException:
+            raise host.HostError(
+                "Tailscale returned an invalid HTTP response"
+            ) from None
+        finally:
+            connection.close()
+
+    def _snapshot(self) -> tuple[dict, str]:
+        status, etag, raw = self._request("GET")
+        if status != 200 or not etag:
+            raise host.HostError("Tailscale serve returned no versioned configuration")
+        data = json.loads(raw)
+        if data is None:
+            data = {}
         if not isinstance(data, dict):
             raise host.HostError("Tailscale serve returned invalid configuration")
-        return data
+        return data, etag
+
+    def _replace(self, config: dict, etag: str) -> None:
+        status, _, _ = self._request("POST", config, etag)
+        if status == 412:
+            raise _Conflict("Tailscale serve changed before the MCP update")
+        if status != 200:
+            raise host.HostError("Tailscale serve update failed")
+
+    def config(self) -> dict:
+        return self._snapshot()[0]
 
     def hostname(self) -> str:
         data = json.loads(self._run("status", "--json"))
@@ -107,7 +155,7 @@ class McpServe:
         with self._lock():
             hostname = self.hostname()
             name = f"{hostname}:{https_port}"
-            before = self.config()
+            before, etag = self._snapshot()
             saved = self._record()
             wanted = {"hostname": hostname, "port": https_port, "target": TARGET}
             if saved and saved != wanted:
@@ -121,7 +169,17 @@ class McpServe:
                     )
             else:
                 host.write_json(self.state_path, wanted)
-                self._run("serve", "--bg", f"--https={https_port}", TARGET)
+                desired = copy.deepcopy(before)
+                desired.setdefault("TCP", {})[str(https_port)] = {"HTTPS": True}
+                desired.setdefault("Web", {})[name] = {
+                    "Handlers": {"/": {"Proxy": TARGET}}
+                }
+                try:
+                    self._replace(desired, etag)
+                except _Conflict:
+                    if not saved:
+                        self.state_path.unlink()
+                    raise
                 after = self.config()
                 if not matches(after, name, https_port) or without_entry(
                     after, name, https_port
@@ -138,13 +196,13 @@ class McpServe:
                 return
             hostname, port = saved["hostname"], saved["port"]
             name = f"{hostname}:{port}"
-            before = self.config()
+            before, etag = self._snapshot()
             if occupied(before, name, port):
                 if saved.get("target") != TARGET or not matches(before, name, port):
                     raise ValueError(
                         "recorded MCP serve entry was changed; left it in place"
                     )
-                self._run("serve", f"--https={port}", "off")
+                self._replace(without_entry(before, name, port), etag)
                 after = self.config()
                 if occupied(after, name, port) or without_entry(
                     before, name, port
