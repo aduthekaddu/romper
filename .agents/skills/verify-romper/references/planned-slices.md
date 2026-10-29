@@ -1,6 +1,6 @@
 # Proof requirements for unimplemented slices
 
-Slices 6 through 8 are specified in [docs/plan.md](../../../../docs/plan.md), but their command modules and drive scripts are absent in this checkout. Do not invent invocations, endpoints, flags, or a replacement CLI. These recipes stop at the implementation gate. After implementation, replace each gate with the new command's real help-derived steps before claiming its Level 3 proof is runnable.
+Slices 7 and 8 are specified in [docs/plan.md](../../../../docs/plan.md), but their command modules and drive scripts are absent in this checkout. These recipes stop at the implementation gate. After implementation, replace each gate with the new command's real help-derived steps before claiming its Level 3 proof is runnable.
 
 For every slice, start the [host session](host-session.md) first. Run its gate on the Mac. A missing file means report **BLOCKED**, finish the host session, and stop that recipe. Files appearing later are a reason to read their implementation and help, not permission to guess their invocation.
 
@@ -10,18 +10,7 @@ Implemented. Use the [MCP recipe](../features/mcp.md) and `tests/mcp_smoke.py`.
 
 ## Slice 6, usage ledger and Mac sync
 
-```sh
-# [mac]
-test -f romper/commands/usage.py && test -f romper/commands/sync.py && test -f romper/web/server.py
-```
-
-After the gate can pass, the required proof sequence is as follows.
-
-1. Run `make check` including parser fixtures. `[host]` Compare one day of Claude and Codex token totals with `npx ccusage daily --json` and `npx @ccusage/codex daily --json`. Capture personal transcripts privately. Require exact token counts. Price both totals through the same pinned price table before comparing cost.
-2. `[mac]` Run `curl -sI https://HOSTNAME/romper/usage` privately. Require an Access login redirect. In the authenticated page exercise hour, day, and month views and agent, model, and machine splits. Unknown quotas must remain `unknown`.
-3. `[mac]` Before sync, privately snapshot `launchctl list`, the contents and names under `~/Library/LaunchAgents`, and `crontab -l`. Distinguish an absent crontab from another error.
-4. `[mac]` Run the implemented `romper sync` with a private usage-sync token. `[host]` Read the Mac's rows back through the actual usage API. Compare returned counts and machine scope with the sync result.
-5. `[mac]` Repeat the schedule snapshots. Require no new or modified Mac job, LaunchAgent, or crontab. Finish the host session. Pass requires parser coverage, exact live totals, priced cost comparison, Access protection, API readback, and both host and Mac comparisons.
+Implemented. Use the [usage recipe](../features/usage.md), `tests/usage_smoke.py`, and `tests/usage_parity.py`. A local smoke pass cannot establish live Access, Tailscale, firewall, or real-record parity.
 
 ## Slice 7, wall and notifications
 
