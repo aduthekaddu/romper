@@ -81,3 +81,59 @@ def test_token_hash_with_public_permissions_is_rejected(tmp_path):
     bearer = tokens.add("proof")
     (tokens.directory / "proof.sha256").chmod(0o644)
     assert tokens.authenticate(bearer) is None
+
+
+@pytest.mark.parametrize("stage", ["write", "flush", "fsync"])
+def test_failed_token_creation_leaves_name_available_for_retry(
+    tmp_path, monkeypatch, stage
+):
+    from romper.mcp import tokens as token_module
+
+    tokens = store(tmp_path)
+    real_fdopen = token_module.os.fdopen
+
+    class FaultingFile:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return self.handle.__exit__(*args)
+
+        def write(self, data):
+            if stage == "write":
+                self.handle.write(data[:7])
+                self.handle.flush()
+                raise OSError("synthetic write failure")
+            return self.handle.write(data)
+
+        def flush(self):
+            if stage == "flush":
+                raise OSError("synthetic flush failure")
+            return self.handle.flush()
+
+        def fileno(self):
+            return self.handle.fileno()
+
+    with monkeypatch.context() as fault:
+        if stage == "fsync":
+
+            def fail_fsync(fd):
+                raise OSError("synthetic sync failure")
+
+            fault.setattr(token_module.os, "fsync", fail_fsync)
+        else:
+            fault.setattr(
+                token_module.os,
+                "fdopen",
+                lambda fd, mode: FaultingFile(real_fdopen(fd, mode)),
+            )
+        with pytest.raises(OSError):
+            tokens.add("retry-client")
+
+    assert tokens.names() == []
+    assert not (tokens.directory / "retry-client.sha256").exists()
+    bearer = tokens.add("retry-client")
+    assert tokens.authenticate(bearer) == "retry-client"
