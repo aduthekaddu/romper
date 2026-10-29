@@ -346,3 +346,13 @@ def test_a_unit_identical_to_romper_s_own_is_still_not_romper_s(tmp_path):
     result = run(tmp_path, 'ROMPER_REMOTE="$T/remote"; preflight')
     assert result.returncode == 1
     assert "unit romper-stream.service" in result.stderr
+
+
+def test_preflight_refuses_unowned_mcp_unit(tmp_path):
+    (tmp_path / "load-romper-mcp.service").write_text("loaded\n")
+    (tmp_path / "fragment-romper-mcp.service").write_text(
+        "/etc/systemd/system/romper-mcp.service\n"
+    )
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "romper-mcp.service" in result.stderr
