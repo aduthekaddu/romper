@@ -143,3 +143,33 @@ def test_publish_refuses_port_owned_by_foreground_serve(tmp_path):
     with pytest.raises(ValueError):
         make(tmp_path, fake).ensure(8443)
     assert fake.value == before
+
+
+def test_publish_timeout_is_a_private_cli_error(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    from romper.cli import main
+    from romper.commands import mcp
+
+    fake = Tailscale()
+
+    def timed_out(argv, **kwargs):
+        if "--bg" in argv:
+            raise subprocess.TimeoutExpired(
+                argv, 30, output="private-output-marker", stderr="private-error-marker"
+            )
+        return fake(argv, **kwargs)
+
+    monkeypatch.setattr(mcp.services, "become_root", lambda: None)
+    monkeypatch.setattr(mcp, "McpServe", lambda: make(tmp_path, timed_out))
+    settings = Path(__file__).resolve().parent.parent / "config/romper.example.toml"
+
+    assert main(["mcp", "publish", "--config", str(settings)]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "private terminal" in output.err
+    assert "HTTPS" in output.err
+    assert "private-output-marker" not in output.err
+    assert "private-error-marker" not in output.err
+    assert "tailscale" not in output.err
+    assert "Traceback" not in output.err

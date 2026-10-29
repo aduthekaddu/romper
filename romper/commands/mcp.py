@@ -1,6 +1,7 @@
 """[host] Control the computer-use MCP service and its named clients."""
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -100,9 +101,15 @@ def run_mcp(args) -> int:
 
                 serve(settings, publish.hostname())
         return 0
-    except (OSError, ValueError, host.HostError, services.ServiceError):
+    except (
+        OSError,
+        ValueError,
+        host.HostError,
+        services.ServiceError,
+        subprocess.SubprocessError,
+    ):
         print(
-            "romper: MCP operation failed; check the host configuration and service journal in a private terminal",
+            "romper: MCP operation failed; check HTTPS readiness, host configuration and the service journal in a private terminal",
             file=sys.stderr,
         )
         return 1
