@@ -7,7 +7,7 @@ from pathlib import Path
 
 from romper import config
 from romper.mcp.serve import McpServe
-from romper.mcp.tokens import Tokens
+from romper.mcp.tokens import SCOPES, Tokens
 from romper.provision import host, services
 
 
@@ -29,14 +29,13 @@ def register(subparsers) -> None:
         if action != "serve":
             command.add_argument("--json", action="store_true", help="print JSON")
         command.set_defaults(run=run_mcp)
-    token = subparsers.add_parser(
-        "token", help="[host] Add or revoke a named MCP client."
-    )
+    token = subparsers.add_parser("token", help="[host] Add or revoke a named client.")
     clients = token.add_subparsers(dest="action", required=True, metavar="ACTION")
     add = clients.add_parser(
         "add", help="[host] Show one new bearer in a private terminal."
     )
     add.add_argument("name", metavar="NAME")
+    add.add_argument("--scope", choices=SCOPES, default="mcp")
     add.set_defaults(run=run_token)
     revoke = clients.add_parser(
         "revoke", help="[host] Revoke access on the next HTTP request."
@@ -57,7 +56,7 @@ def run_token(args) -> int:
         services.become_root()
         tokens = Tokens()
         if args.action == "add":
-            bearer = tokens.add(args.name)
+            bearer = tokens.add(args.name, scope=args.scope)
             print(bearer)
         elif args.all:
             print(f"Revoked {tokens.revoke_all()} clients.")

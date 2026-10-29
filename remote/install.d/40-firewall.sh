@@ -13,6 +13,7 @@ source "$ROMPER_REMOTE/lib.sh"
 port_free "$ROMPER_STREAM_PORT"
 port_free "$ROMPER_TUNNEL_METRICS_PORT"
 port_free "$ROMPER_MCP_PORT"
+port_free "$ROMPER_WEB_PORT"
 romper_uid=$(id -u romper)
 tunnel_uid=$(id -u romper-tunnel)
 rules=$ROMPER_RUN/nftables.nft
@@ -24,7 +25,7 @@ delete table inet romper
 table inet romper {
   set ports {
     type inet_service
-    elements = { $ROMPER_STREAM_PORT, $ROMPER_TUNNEL_METRICS_PORT, $ROMPER_MCP_PORT }
+    elements = { $ROMPER_STREAM_PORT, $ROMPER_TUNNEL_METRICS_PORT, $ROMPER_MCP_PORT, $ROMPER_WEB_PORT }
   }
   chain output {
     type filter hook output priority filter; policy accept;

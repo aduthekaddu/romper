@@ -493,6 +493,8 @@ def test_mcp_defaults_are_exported_for_host_units():
     assert loaded.mcp_https_port == 8443
     assert loaded.env()["ROMPER_MCP_PORT"] == "8782"
     assert loaded.env()["ROMPER_MCP_HTTPS_PORT"] == "8443"
+    assert loaded.web_port == 8783
+    assert loaded.env()["ROMPER_WEB_PORT"] == "8783"
 
 
 @pytest.mark.parametrize(
@@ -503,6 +505,12 @@ def test_mcp_defaults_are_exported_for_host_units():
         {"mcp_https": 8782},
         {"mcp": True},
         {"mcp_https": 443},
+        {"web": 8780},
+        {"web": 8781},
+        {"web": 8782},
+        {"web": 8443},
+        {"web": True},
+        {"web": 443},
     ],
 )
 def test_mcp_ports_reject_collisions_and_invalid_ports(ports):
@@ -510,3 +518,11 @@ def test_mcp_ports_reject_collisions_and_invalid_ports(ports):
     data["ports"] = ports
     with pytest.raises(config.ConfigError):
         config.parse(data)
+
+
+def test_custom_web_port_is_exported_for_host_units():
+    data = settings()
+    data["ports"] = {"web": 9000}
+    loaded = config.parse(data)
+    assert loaded.web_port == 9000
+    assert loaded.env()["ROMPER_WEB_PORT"] == "9000"

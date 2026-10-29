@@ -18,7 +18,7 @@ PROFILE_D=/etc/profile.d/romper-apps.sh
 APPARMOR_DIR=/etc/apparmor.d
 UNITS=(romper-firewall.service romper-desktop.service romper-stream.service romper-tunnel.service
   romper-backup.service romper-backup.timer romper-restore-check.service romper-restore-check.timer
-  romper-mcp.service)
+  romper-mcp.service romper-web.service romper-usage.service romper-usage.timer)
 TABLE='nft inet romper'
 # One line per path or nftables table romper created.
 OWNED=/var/lib/romper/owned

@@ -1,0 +1,26 @@
+[Unit]
+Description=romper usage pages
+Requires=romper-firewall.service
+After=romper-firewall.service
+
+[Service]
+Type=simple
+User=romper
+Group=romper
+EnvironmentFile=/etc/romper/romper.env
+ExecStart=/opt/romper/bin/romper usage serve --database /var/lib/romper/usage/usage.sqlite3
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictSUIDSGID=true
+ReadOnlyPaths=/var/lib/romper/usage
+
+[Install]
+WantedBy=multi-user.target
