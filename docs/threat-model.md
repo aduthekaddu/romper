@@ -8,7 +8,7 @@ With `agent_root = true`, a token means root on the host. The `romper` account h
 
 MCP uses the official Python SDK's Streamable HTTP transport. It listens on a loopback port protected by the `inet romper` nftables table. Only the `romper` and `romper-tunnel` accounts can connect to that port. Other local accounts, including root through an ordinary TCP connection, receive a reset.
 
-Tailscale Serve connects to the same application through a root-private Unix socket. This lets the root-owned Tailscale daemon reach MCP without an exception to the loopback firewall. The socket's parent directory is mode 0700. MCP is available on a dedicated HTTPS port of `TAILNET_HOST`. It is never added to the Cloudflare Tunnel. Tailnet access and a valid bearer token are both required. Host and Origin checks accept only the configured endpoint and local listener.
+Tailscale Serve connects to the same application through a root-private Unix socket. This lets the root-owned Tailscale daemon reach MCP without an exception to the loopback firewall. The socket's parent directory is mode 0700. MCP is available on a dedicated HTTPS port of `TAILNET_HOST`. It is never added to the Cloudflare Tunnel. Tailnet access and a valid bearer token are both required. Host checks accept the configured endpoint, the local listener, and the exact `localhost` host used by the Unix socket proxy. Origin checks accept only the configured endpoint and local listener origins.
 
 Setup records the exact Tailscale Serve entry it creates. It refuses an occupied port, including an entry that looks identical but has no ownership record. Repeated setup and removal preserve other Serve entries. A changed owned entry stops reconciliation so romper cannot remove someone else's route.
 

@@ -2,7 +2,16 @@
 
 Commands marked `[mac]` run on your Mac. Commands marked `[host]` run on the Ubuntu machine.
 
-1. `[mac]` Run `./setup HOST` to install this checkout. Tailscale must already be signed in. If HTTPS is disabled for your tailnet, enable it in Tailscale before setup can publish the endpoint.
+1. `[mac]` Run `./setup HOST` to install this checkout. Tailscale must already be signed in. Publishing also requires tailnet Serve and HTTPS authorization.
+   If setup cannot publish because Serve is disabled, run the following on the host after setup has installed the MCP service and recorded its entry. Use your configured HTTPS port if it differs from 8443.
+
+   ```sh
+   # [host]
+   sudo tailscale serve --bg --https=8443 unix:/run/romper-mcp/http.sock
+   ```
+
+   Open its activation link in a browser on your Mac, signed into Tailscale, and approve Serve and HTTPS for the host. Then rerun `[mac] ./setup HOST`. The link and authorization are for the remote host; the browser can run on the Mac.
+
 2. `[host]` Run `sudo romper mcp status` in a private terminal. The endpoint is `https://TAILNET_HOST:8443/mcp` by default. Your Mac must be on the same tailnet with permission to reach that HTTPS port.
 3. `[host]` Run `sudo romper token add claude-mac` in a private, unrecorded terminal. It shows the new bearer once. Redirected output is refused. Give each client its own name.
 4. `[mac]` Register the endpoint with Claude Code. The single quotes preserve the variable reference in the saved configuration.

@@ -127,6 +127,7 @@ def create_app(
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=[
+            "localhost",
             f"127.0.0.1:{mcp_port}",
             f"localhost:{mcp_port}",
             f"{tailnet_host}:{https_port}",

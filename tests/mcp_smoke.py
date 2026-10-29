@@ -94,6 +94,28 @@ def compare_serve(before: dict, after: dict, https_port: int) -> None:
         raise ProofError("Unrelated Serve configuration changed")
 
 
+def without_serve_sockets(
+    snapshot: str, tailnet_ips: list[str], https_port: int
+) -> str:
+    """Filter exact MCP frontend sockets after checking their Serve entry."""
+    remaining = []
+    for line in snapshot.splitlines(keepends=True):
+        fields = line.split()
+        if (
+            len(fields) == 5
+            and fields[:2] == ["socket", "tcp"]
+            and fields[3:] == ["tailscaled.service", "tailscaled"]
+        ):
+            address, _, port = fields[2].rpartition(":")
+            if (
+                port == str(https_port)
+                and address.split("%", 1)[0].strip("[]") in tailnet_ips
+            ):
+                continue
+        remaining.append(line)
+    return "".join(remaining)
+
+
 async def drive(host: Host, out: Path, report: list[str]) -> None:
     name = "proof-" + uuid.uuid4().hex[:12]
     before = host.windows()
