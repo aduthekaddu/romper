@@ -78,21 +78,9 @@ def test_make_check_recipe_creates_private_evidence(tmp_path):
     assert (proof / "make-check.log").stat().st_mode & 0o777 == 0o600
 
 
-def test_planned_mcp_recipe_sends_text_to_check_audit_redaction():
-    planned = (
-        ROOT
-        / ".agents"
-        / "skills"
-        / "verify-romper"
-        / "references"
-        / "planned-slices.md"
-    )
-    text = (
-        planned.read_text()
-        .split("## Slice 5, computer-use MCP", 1)[1]
-        .split("## Slice 6", 1)[0]
-    )
+def test_mcp_recipe_sends_text_to_check_audit_redaction():
+    text = (FEATURES / "mcp.md").read_text()
 
-    assert "call `type`" in text
+    assert "calls `type`" in text
     assert "romper-audit-redaction-proof" in text
     assert "raw marker is absent" in text

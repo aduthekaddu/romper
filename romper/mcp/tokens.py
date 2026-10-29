@@ -1,0 +1,103 @@
+import fcntl
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import stat
+from contextlib import contextmanager
+from pathlib import Path
+
+from romper.provision import host
+
+NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+
+
+class Tokens:
+    def __init__(self, directory: Path = host.SECRETS / "mcp-tokens"):
+        self.directory = directory
+
+    @contextmanager
+    def _lock(self):
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.directory.is_symlink():
+            raise ValueError("token directory must not be a symbolic link")
+        self.directory.chmod(0o700)
+        fd = os.open(
+            self.directory / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+        )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def _path(self, name: str) -> Path:
+        if not NAME.fullmatch(name):
+            raise ValueError(
+                "token name must contain letters, digits, underscores or hyphens"
+            )
+        return self.directory / f"{name}.sha256"
+
+    def add(self, name: str) -> str:
+        path = self._path(name)
+        with self._lock():
+            bearer = secrets.token_urlsafe(32)
+            try:
+                fd = os.open(
+                    path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600
+                )
+            except FileExistsError:
+                raise ValueError("a token with that name already exists") from None
+            with os.fdopen(fd, "w") as handle:
+                handle.write(hashlib.sha256(bearer.encode()).hexdigest() + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            return bearer
+
+    def authenticate(self, bearer: str) -> str | None:
+        if not bearer or len(bearer) > 256:
+            return None
+        digest = hashlib.sha256(bearer.encode()).hexdigest()
+        for path in self.directory.glob("*.sha256"):
+            if not NAME.fullmatch(path.stem):
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(fd, "r") as handle:
+                    info = os.fstat(handle.fileno())
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != os.geteuid()
+                        or stat.S_IMODE(info.st_mode) != 0o600
+                    ):
+                        continue
+                    saved = handle.read(128).strip()
+            except (OSError, UnicodeError):
+                continue
+            if hmac.compare_digest(saved, digest):
+                return path.stem
+        return None
+
+    def revoke(self, name: str) -> bool:
+        path = self._path(name)
+        with self._lock():
+            try:
+                path.unlink()
+                return True
+            except FileNotFoundError:
+                return False
+
+    def revoke_all(self) -> int:
+        with self._lock():
+            paths = list(self.directory.glob("*.sha256"))
+            for path in paths:
+                path.unlink()
+            return len(paths)
+
+    def names(self) -> list[str]:
+        return sorted(
+            path.stem
+            for path in self.directory.glob("*.sha256")
+            if NAME.fullmatch(path.stem)
+        )

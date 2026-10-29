@@ -4,7 +4,7 @@ A remote desktop where you and your agents work on a whole Linux machine from a 
 
 romper sets up an Ubuntu machine with a full desktop, streams it to your browser behind Cloudflare Access, and installs agent apps such as Claude Desktop, ChatGPT/Codex, Cursor and Hermes, along with their CLIs. Agents on other machines can drive the desktop through a computer-use MCP server over Tailscale. romper also keeps encrypted backups and tracks usage and cost across your agents and machines.
 
-Status: early development. The desktop node, app catalog and encrypted backup are implemented through slice 4. Live backup installation proof is pending. The MCP server and usage ledger come in later slices. See [docs/plan.md](docs/plan.md) for the slices and [docs/decisions.md](docs/decisions.md) for the reasons behind them.
+Status: early development. The desktop node, app catalog, encrypted backup, and computer-use MCP server are implemented through slice 5. Live backup installation proof is pending. The usage ledger comes in a later slice. See [docs/plan.md](docs/plan.md) for the slices and [docs/decisions.md](docs/decisions.md) for the reasons behind them.
 
 ## Install
 
@@ -35,7 +35,7 @@ You need:
 
 ### Root access for agents
 
-With `agent_root = true` in `romper.toml`, the `romper` account gets passwordless sudo and polkit approval, so agents on the desktop can administer the machine. Anyone who passes Access, or controls the `romper` account, then has root on the host. It is off by default.
+With `agent_root = true` in `romper.toml`, the `romper` account gets passwordless sudo and polkit approval, so agents on the desktop can administer the machine. Anyone who passes Access, holds an MCP token, or controls the `romper` account then has root on the host. It is off by default.
 
 ### Apps
 
@@ -61,6 +61,10 @@ The apps keep their sign-ins in a keyring that opens with the desktop session wi
 
 Hermes Desktop has no published Linux build, so setup builds it from the same pinned Hermes commit as the CLI, as the `romper` user, and installs the result where only root can change it.
 
+### Computer-use MCP
+
+Agents on your Mac can drive the desktop over Tailscale with their own revocable bearer tokens. See [Connect an agent to the desktop](docs/mcp.md) for setup and the [threat model](docs/threat-model.md) for the access a token grants.
+
 ### Day to day
 
 - `[host]` `romper stop` stops streaming and keeps it off across reboots. The desktop session and its apps keep running. From the Mac, run it as `ssh ubuntu@HOST romper stop`.
@@ -78,10 +82,11 @@ Hermes Desktop has no published Linux build, so setup builds it from the same pi
 - The apps: their packages and the packages those need, `/opt/romper/apps`, and `/var/lib/romper/apps.json`, which records what each app's install added. For the vendors' packages, `/etc/default/google-chrome`, `/etc/default/claude-desktop` and `/etc/default/chatgpt`, which keep each vendor from adding its apt source, and the AppArmor profiles and apt keyrings those packages install. `romper apps expected` lists those profiles and keyrings.
 - `/etc/profile.d/romper-apps.sh`, which puts the CLIs on the `romper` account's PATH, and two AppArmor profiles that each let one binary use user namespaces for its sandbox: `romper-hermes-desktop` for Hermes Desktop, and `romper-codex-bwrap` for the bubblewrap that Codex runs its commands in, which only root and `romper` may run.
 - In the `romper` home folder: the Hermes checkout in `~/.hermes`, the keyring, and the dock's record of the launchers it added.
+- The `romper-mcp` service, a protected loopback MCP port, a root-private Unix socket, and one owned Tailscale Serve HTTPS entry. Token hashes stay under `/etc/romper/secrets/`; the audit log is `/var/log/romper/mcp-audit.jsonl`. Uninstall preserves hashes and audit records.
 - An nftables table, `inet romper`. It lets only `romper` and `romper-tunnel` connect to romper's loopback ports. It changes no other table.
 - With `agent_root = true`, `/etc/sudoers.d/romper` and `/etc/polkit-1/rules.d/49-romper.rules`.
 
-romper leaves every other service, port, firewall rule and Tailscale setting alone. To check, `[mac]` take a snapshot of the host before and after setup and compare them:
+romper leaves every other service, port, firewall rule, and Tailscale setting alone. The host comparator rejects the MCP Serve addition. Compare that exact entry separately, then compare the other sections as described in the [host verification session](.agents/skills/verify-romper/references/host-session.md). To check, `[mac]` take a snapshot of the host before and after setup and compare them:
 
 ```sh
 ssh ubuntu@HOST sudo bash -s < remote/host-diff.sh > before.txt

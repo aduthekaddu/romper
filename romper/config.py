@@ -199,6 +199,8 @@ class Config:
     # The catalog apps setup installs; None means all of them.
     apps: tuple[str, ...] | None = None
     backup: BackupConfig | None = None
+    mcp_port: int = 8782
+    mcp_https_port: int = 8443
 
     def env(self) -> dict[str, str]:
         """The settings the host's scripts and units read, as shell variables."""
@@ -209,6 +211,8 @@ class Config:
             "ROMPER_MAX_HEIGHT": str(self.max_height),
             "ROMPER_STREAM_PORT": str(self.stream_port),
             "ROMPER_TUNNEL_METRICS_PORT": str(self.tunnel_metrics_port),
+            "ROMPER_MCP_PORT": str(self.mcp_port),
+            "ROMPER_MCP_HTTPS_PORT": str(self.mcp_https_port),
             "ROMPER_APPS": "all" if self.apps is None else " ".join(self.apps),
             "ROMPER_BACKUP_CONFIGURED": "true" if self.backup else "false",
         }
@@ -253,8 +257,10 @@ def parse(data: dict) -> Config:
         raise ConfigError("desktop.max_width and desktop.max_height must be even")
     stream_port = _integer(ports, "ports", "stream", 8780, 1024, 65535)
     metrics_port = _integer(ports, "ports", "tunnel_metrics", 8781, 1024, 65535)
-    if stream_port == metrics_port:
-        raise ConfigError("ports.stream and ports.tunnel_metrics must differ")
+    mcp_port = _integer(ports, "ports", "mcp", 8782, 1024, 65535)
+    mcp_https_port = _integer(ports, "ports", "mcp_https", 8443, 1024, 65535)
+    if len({stream_port, metrics_port, mcp_port, mcp_https_port}) != 4:
+        raise ConfigError("romper TCP ports must differ")
     install = _section(data, "apps").get("install", "all")
     if install == "all":
         apps = None
@@ -273,6 +279,8 @@ def parse(data: dict) -> Config:
         max_height=max_height,
         stream_port=stream_port,
         tunnel_metrics_port=metrics_port,
+        mcp_port=mcp_port,
+        mcp_https_port=mcp_https_port,
         apps=apps,
         backup=backup_section(data),
     )
