@@ -485,3 +485,28 @@ def test_start_and_stop_explain_when_sudo_cannot_run(monkeypatch, capsys, comman
     monkeypatch.setattr(services.os, "execvp", no_sudo)
     assert main([command]) == 1
     assert "needs root, and sudo did not run" in capsys.readouterr().err
+
+
+def test_mcp_defaults_are_exported_for_host_units():
+    loaded = config.parse(settings())
+    assert loaded.mcp_port == 8782
+    assert loaded.mcp_https_port == 8443
+    assert loaded.env()["ROMPER_MCP_PORT"] == "8782"
+    assert loaded.env()["ROMPER_MCP_HTTPS_PORT"] == "8443"
+
+
+@pytest.mark.parametrize(
+    "ports",
+    [
+        {"mcp": 8780},
+        {"mcp": 8781},
+        {"mcp_https": 8782},
+        {"mcp": True},
+        {"mcp_https": 443},
+    ],
+)
+def test_mcp_ports_reject_collisions_and_invalid_ports(ports):
+    data = settings()
+    data["ports"] = ports
+    with pytest.raises(config.ConfigError):
+        config.parse(data)

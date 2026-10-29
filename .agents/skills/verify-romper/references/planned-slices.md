@@ -1,25 +1,12 @@
 # Proof requirements for unimplemented slices
 
-Slices 5 through 8 are specified in [docs/plan.md](../../../../docs/plan.md), but their command modules and drive scripts are absent in this checkout. Do not invent invocations, endpoints, flags, or a replacement CLI. These recipes stop at the implementation gate. After implementation, replace each gate with the new command's real help-derived steps before claiming its Level 3 proof is runnable.
+Slices 6 through 8 are specified in [docs/plan.md](../../../../docs/plan.md), but their command modules and drive scripts are absent in this checkout. Do not invent invocations, endpoints, flags, or a replacement CLI. These recipes stop at the implementation gate. After implementation, replace each gate with the new command's real help-derived steps before claiming its Level 3 proof is runnable.
 
 For every slice, start the [host session](host-session.md) first. Run its gate on the Mac. A missing file means report **BLOCKED**, finish the host session, and stop that recipe. Files appearing later are a reason to read their implementation and help, not permission to guess their invocation.
 
 ## Slice 5, computer-use MCP
 
-```sh
-# [mac]
-test -f romper/commands/mcp.py && test -f romper/mcp/server.py && test -f romper/mcp/tokens.py
-```
-
-After the gate can pass, the required proof sequence is as follows.
-
-1. `[host]` Add a dedicated proof client with the implemented `romper token add` command. Deliver its bearer token through a private channel, never arguments, output capture, or URLs.
-2. `[mac]` Through the real MCP client over Tailscale, call `launch_app` for `chrome`, call `key` with Ctrl+L, call `type` with the synthetic marker `romper-audit-redaction-proof`, then call `screenshot`. Verify the marker reached Chrome's address bar, clear it with Ctrl+A and Backspace, and do not press Enter. Preserve a sanitized Chrome image with the address bar redacted and all action results.
-3. `[host]` Read the window independently with `sudo -u romper env DISPLAY=:77 XAUTHORITY=/run/romper/Xauthority xdotool search --name Chrome`. Inspect `/var/log/romper/mcp-audit.jsonl` privately. Require all calls attributed to the proof token name, the raw marker is absent, and the type call records only its length and SHA256.
-4. `[host]` Revoke only the proof token through the implemented revoke command. `[mac]` Repeat a request and require HTTP 401 on the next request.
-5. `[mac]` Test the configured endpoint on the public host and through `https://HOSTNAME`. Require it unreachable as an MCP endpoint. `[host]` Require a nobody-account loopback request refused while the romper account succeeds.
-6. Capture Tailscale serve before and after privately. Require only the precise romper-owned entry added, with all preexisting entries unchanged. Apply the host session's separate serve comparison because the current comparator rejects serve changes.
-7. Revoke the run-created token, close its client, and finish the host session. Pass requires all readbacks, isolation checks, audit checks, and both host comparisons. No usable client or token path means BLOCKED.
+Implemented. Use the [MCP recipe](../features/mcp.md) and `tests/mcp_smoke.py`.
 
 ## Slice 6, usage ledger and Mac sync
 

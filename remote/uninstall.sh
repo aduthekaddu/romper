@@ -23,6 +23,11 @@ if [[ -n $found ]]; then
 fi
 
 
+if [[ -f $ETC/mcp-serve.json ]]; then
+  [[ -x /opt/romper/bin/romper ]] || die 'cannot remove the recorded MCP entry without the installed CLI.'
+  /opt/romper/bin/romper mcp unpublish
+fi
+
 if ((cloudflare)); then
   if owned "$UNIT_DIR/romper-tunnel.service"; then
     systemctl stop romper-tunnel.service 2>/dev/null || true
@@ -67,6 +72,7 @@ for path in "$UNIT_DIR/romper-backup.timer.d/schedule.conf" \
 done
 systemctl daemon-reload
 log 'Kept backup repositories, encryption keys, backend credentials and backup state.'
+log 'Kept MCP token hashes and the private audit log. Revoke clients with romper token revoke --all before uninstall.'
 if owned "$TABLE"; then
   if table_exists; then nft delete table inet romper; fi
   forget "$TABLE"

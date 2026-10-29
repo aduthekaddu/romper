@@ -6,13 +6,21 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "mcp>=1.26,<2",
+    "mss>=10,<11",
+    "uvicorn>=0.35,<1",
+]
 
 [project.scripts]
 romper = "romper.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.9"]
+dev = [
+    "httpx>=0.28,<1",
+    "pytest>=8",
+    "ruff>=0.9",
+]
 # tests/stream_smoke.py: uv run --group smoke python tests/stream_smoke.py HOST
 smoke = ["playwright==1.58.0"]
 

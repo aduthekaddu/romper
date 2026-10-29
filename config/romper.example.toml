@@ -25,6 +25,10 @@ max_height = 2160
 stream = 8780
 # Loopback port for cloudflared's metrics and readiness check.
 tunnel_metrics = 8781
+# Protected loopback port for the computer-use MCP server.
+mcp = 8782
+# Dedicated Tailscale HTTPS port for MCP. It must be unused by other Serve entries.
+mcp_https = 8443
 
 [apps]
 # The apps setup installs from the catalog in catalog/: "all", or a list of
