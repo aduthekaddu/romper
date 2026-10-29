@@ -172,3 +172,28 @@ def test_host_and_origin_checks_allow_only_configured_names(endpoint):
     del client.headers["origin"]
     client.headers["host"] = "foreign.example.com"
     assert call(client, bearer).status_code == 421
+
+
+def test_tailscale_unix_proxy_accepts_exact_localhost_with_configured_origin(endpoint):
+    client, _, bearer, _, _ = endpoint
+    client.headers["host"] = "localhost"
+    client.headers["origin"] = "https://node.example.com:8443"
+
+    assert call(client, bearer).status_code == 200
+    assert call(client, None).status_code == 401
+
+    client.headers["origin"] = "https://foreign.example.com"
+    assert call(client, bearer).status_code == 403
+    client.headers["origin"] = "http://localhost:9999"
+    assert call(client, bearer).status_code == 403
+
+
+@pytest.mark.parametrize(
+    "host", ["localhost:9999", "foreign.example.com", "node.example.com:9999"]
+)
+def test_unix_proxy_host_support_does_not_allow_other_hosts_or_ports(endpoint, host):
+    client, _, bearer, _, _ = endpoint
+    client.headers["host"] = host
+    client.headers["origin"] = "https://node.example.com:8443"
+
+    assert call(client, bearer).status_code == 421
