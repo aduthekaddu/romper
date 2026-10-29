@@ -88,7 +88,7 @@ Verdict: PASS, FAIL, or BLOCKED for each affected feature
 Unmet requirements: list each unrun step and why; partial proof is INCONCLUSIVE
 ```
 
-Use the repository's PR tool or `gh pr comment --body-file` with a prepared, reviewed file. Do not paste raw JSON, configuration, HTTP headers, Tailscale status, journals, or process command lines. Do not mark the PR ready or merge it as part of verification.
+Use the repository's PR tool or `gh pr comment --body-file` with a prepared, reviewed file. When the PR tool cannot upload images, check `gh pr comment --help` for `--attach`. If supported, use `gh pr comment PR --body-file REPORT --attach 'IMAGE#ALT TEXT'`. Fetch the posted comment and require a remote attachment URL before reporting publication. Do not paste raw JSON, configuration, HTTP headers, Tailscale status, journals, or process command lines. Do not mark the PR ready or merge it as part of verification.
 
 ## Cleanup
 
