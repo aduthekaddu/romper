@@ -1,0 +1,1 @@
+{"turns":[{"turnNumber":1,"endedAt":"2026-10-28T10:00:00Z","primaryModelId":"xai/grok-4","inputTokens":100,"outputTokens":7,"cachedReadTokens":20,"cacheCreationTokens":5,"reasoningTokens":3},{"turnNumber":2,"endedAt":"2026-10-28T11:00:00Z","primaryModelId":"xai/grok-4","inputTokens":40,"outputTokens":4,"cachedReadTokens":10,"cacheCreationTokens":0}]}
