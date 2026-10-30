@@ -255,10 +255,9 @@ def browser_proof(url, out):
                     lambda response: "/romper/api/usage?" in response.url
                 ) as response:
                     page.get_by_role("button", name="Apply", exact=True).click()
-                assert all(
-                    bucket[name.lower()] == value
-                    for bucket in response.value.json()["buckets"]
-                )
+                buckets = response.value.json()["buckets"]
+                assert buckets, "filtered usage must contain seeded records"
+                assert all(bucket[name.lower()] == value for bucket in buckets)
             page.screenshot(path=str(out / "usage-desktop.png"), full_page=True)
             page.set_viewport_size({"width": 390, "height": 844})
             page.screenshot(path=str(out / "usage-mobile.png"), full_page=True)

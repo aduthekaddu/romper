@@ -97,6 +97,10 @@ def run(args) -> int:
                 raise ValueError("status-line input exceeds limit")
             capture_claude(payload, args.home)
         elif args.action == "show":
+            if args.database.resolve() == DATABASE.resolve() and not os.access(
+                args.database, os.R_OK
+            ):
+                services.become_root()
             result = Ledger(args.database, read_only=True).report(
                 **{
                     key: getattr(args, key)

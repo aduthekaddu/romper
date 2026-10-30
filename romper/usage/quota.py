@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from romper.usage.model import AGENTS, Quota, QuotaWindow, iso, parse_time, utc_now
+from romper.usage.parsers.common import jsonl_lines
 
 CLAUDE_CAPTURE = Path(".local/state/romper/claude-quota.json")
 GROK_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
@@ -117,8 +118,8 @@ def _codex(home: Path, now: datetime) -> Quota:
         for path in (home / ".codex" / directory).glob("**/*.jsonl"):
             try:
                 with path.open(encoding="utf-8") as handle:
-                    for line in handle:
-                        if '"rate_limits"' not in line or len(line) > 8 * 1024 * 1024:
+                    for line in jsonl_lines(handle):
+                        if line is None or '"rate_limits"' not in line:
                             continue
                         try:
                             item = json.loads(line)

@@ -38,6 +38,8 @@ Untimed aggregates remain separate. Hermes' pinned source stores cumulative sess
 
 The installed LiteLLM table supplies offline prices. Each report prices retained events against its current pinned table, including observations whose source disappeared. Unknown models or missing nonzero category prices remain unpriced. Reports distinguish a known subtotal from a complete cost. Owner-entered plan prices apply once per agent across machines. An incomplete month does not produce an exact value ratio.
 
+Report queries select the requested interval and untimed counters before pricing. The value view separately prices the current month across machines.
+
 Quotas are independent observations. Claude supplies status-line rate limits, Codex supplies session rate-limit records, and Grok supplies its CLI billing endpoint. Each observation retains its time and expiry. Unsupported or expired values show `unknown`.
 
 The private `/usage-sync` route shares the existing MCP Unix socket and Tailscale proxy. Its token scope grants usage ingestion only. Legacy token hashes remain MCP-only. The public web process exposes reads and opens the ledger read-only. Its loopback port joins the existing firewall rule. Both Cloudflare origin routes require the existing Access application.
@@ -52,6 +54,7 @@ The synthesis uses one transactional database rather than separate machine files
 
 - Retained observations use more storage and require stable native identities. They preserve history after source deletion.
 - Full rescans favor simple recovery over incremental file offsets.
+- Individual JSONL records have an 8,388,608-character limit. Oversized records are skipped without losing later records.
 - A bounded sync request can reject an oversized history. It avoids publishing complete coverage for a partially uploaded scan.
 - Aggregate-only or unsupported formats have unknown period totals. The ledger does not invent timestamps.
 - Every manual sync requires a bearer prompt. No credential file or scheduled job is installed on the Mac.

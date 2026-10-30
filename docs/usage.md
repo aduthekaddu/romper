@@ -11,13 +11,15 @@ romper usage refresh
 romper usage show --period day
 ```
 
+If your account cannot read the default ledger, `show` requests sudo. Reports from a custom `--database` use your current account.
+
 For a particular UTC day, run `[host]`:
 
 ```sh
 romper usage show --start 2026-10-28 --end 2026-10-29 --agent claude --json
 ```
 
-The ledger retains observations after their original session files disappear. Repeated refreshes update existing records. It stores counts and opaque identities, without conversation text or local project paths.
+The ledger retains observations after their original session files disappear. Repeated refreshes update existing records and their observation times, even when counts stay equal. Delayed older observations cannot replace newer usage. It stores counts and opaque identities, without conversation text or local project paths.
 
 ## Sync the Mac
 
@@ -35,13 +37,15 @@ The ledger retains observations after their original session files disappear. Re
 
 3. Paste the bearer at the hidden prompt. The command prints combined totals for the current UTC month. The host records this machine as `sync-mac`, derived from the token name.
 
-The bearer stays in process memory. Sync sends normalized usage records over HTTPS. It creates no credential file, LaunchAgent, or cron job. Run it whenever you want fresh Mac totals. A request larger than 16 MiB is refused before ingestion.
+The bearer stays in process memory. Sync sends normalized usage records over HTTPS. It creates no credential file, LaunchAgent, or cron job. Run it whenever you want fresh Mac totals. A request larger than 16 MiB is refused before ingestion. Local collection and sync accept the same token-count range, from zero through `2^53 - 1` per category.
 
 A usage token cannot drive the desktop. An MCP token cannot ingest usage. To revoke a usage token on the next request, run `[host]`:
 
 ```sh
 romper token revoke mac
 ```
+
+`[host] romper token revoke --all` revokes MCP clients and preserves usage-sync tokens.
 
 ## Capture Claude quotas
 

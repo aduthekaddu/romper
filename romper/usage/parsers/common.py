@@ -8,9 +8,21 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, TextIO
 
 from romper.usage.model import Coverage, Record
+
+MAX_LINE_CHARS = 8 * 1024 * 1024
+
+
+def jsonl_lines(handle: TextIO) -> Iterator[str | None]:
+    while line := handle.readline(MAX_LINE_CHARS + 1):
+        if len(line) > MAX_LINE_CHARS:
+            while line and not line.endswith("\n"):
+                line = handle.readline(MAX_LINE_CHARS + 1)
+            yield None
+        else:
+            yield line
 
 
 class Source:
@@ -24,8 +36,8 @@ class Source:
         self.found += 1
         try:
             with path.open(encoding="utf-8") as handle:
-                for line in handle:
-                    if len(line) > 8 * 1024 * 1024:
+                for line in jsonl_lines(handle):
+                    if line is None:
                         self.invalid += 1
                         continue
                     try:

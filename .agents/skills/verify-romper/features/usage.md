@@ -12,7 +12,7 @@ uv run --locked romper sync --help
 uv run --locked --group smoke python tests/usage_smoke.py --out "$proof/usage-local" --browser
 ```
 
-The script creates synthetic agent records, then drives real CLI refresh and reports. It runs the private ASGI app over local HTTPS, drives manual sync through a fresh CLI process and hidden PTY prompt, repeats sync, and checks scopes and revocation. It independently reads the synced machine through the read-only web API. Browser actions must verify returned data after applying each period and filter. The script compares Mac job labels, LaunchAgent file hashes, and crontab contents before and after.
+The script creates synthetic agent records, then drives real CLI refresh and reports. It runs the private ASGI app over local HTTPS, drives manual sync through a fresh CLI process and hidden PTY prompt, repeats sync, and checks scopes and revocation. It independently reads the synced machine through the read-only web API. Browser actions must verify nonempty returned data after applying each period and filter. The script compares Mac job labels, LaunchAgent file hashes, and crontab contents before and after.
 
 The proof maps `proof.ts.net` to loopback only inside its child process and trusts a temporary certificate. This establishes local HTTPS behavior, not Tailscale routing. All records and credentials are synthetic. Review its desktop and mobile screenshots before publication. Script-created processes and temporary state must be gone after the run.
 

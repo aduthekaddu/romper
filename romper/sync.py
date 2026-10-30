@@ -6,9 +6,11 @@ import urllib.parse
 import urllib.request
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
+from http.client import HTTPException
 
 from romper.usage.model import (
     AGENTS,
+    MAX_COUNT,
     Batch,
     Counts,
     Coverage,
@@ -103,7 +105,7 @@ def decode_batch(payload: bytes) -> Batch:
         if not re.fullmatch(r"[0-9a-f]{64}", event_id):
             raise SyncError("invalid usage identity")
         counts = _object(raw["counts"], COUNT_FIELDS)
-        if any(type(n) is not int or not 0 <= n <= 10**12 for n in counts.values()):
+        if any(type(n) is not int or not 0 <= n <= MAX_COUNT for n in counts.values()):
             raise SyncError("invalid token count")
         observed_at = _time(raw["observed_at"])
         if observed_at > collected_at:
@@ -270,7 +272,7 @@ def synchronize(endpoint: str, bearer: str, batch: Batch) -> dict:
         if error.code == 413:
             raise SyncError("usage report exceeds the server limit") from None
         raise SyncError("usage sync was refused") from None
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, HTTPException) as error:
         if isinstance(error, SyncError):
             raise
         raise SyncError("usage sync failed") from None

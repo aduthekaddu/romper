@@ -38,7 +38,7 @@ A token controls the whole desktop. With `agent_root = true`, it means root on t
 
 ## Revoke a client
 
-`[host]` Run `sudo romper token revoke claude-mac`. Its next HTTP request receives 401. Existing actions can finish. To revoke every MCP client, run `[host] sudo romper token revoke --all`.
+`[host]` Run `sudo romper token revoke claude-mac`. Its next HTTP request receives 401. Existing actions can finish. To revoke every MCP client, run `[host] sudo romper token revoke --all`. Usage-sync tokens stay valid until revoked by name.
 
 ## Remove the endpoint
 

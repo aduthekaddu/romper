@@ -215,6 +215,11 @@ class Ledger:
                         outcome["unchanged"] += 1
                         continue
                     if counts == previous and timestamp == old["timestamp"]:
+                        if record.observed_at > parse_time(old["observed_at"]):
+                            connection.execute(
+                                "UPDATE events SET observed_at=? WHERE machine=? AND agent=? AND event_id=?",
+                                (iso(record.observed_at), *key),
+                            )
                         outcome["unchanged"] += 1
                         continue
                     if record.observed_at < parse_time(old["observed_at"]) or not all(
@@ -340,10 +345,14 @@ class Ledger:
                     filters.append(f"{key}=?")
                     parameters.append(value)
             where = " WHERE " + " AND ".join(filters) if filters else ""
+            selected_where = " WHERE " + " AND ".join(
+                [*filters, "(timestamp IS NULL OR (timestamp>=? AND timestamp<?))"]
+            )
             rows = [
                 _priced(row, self.prices)
                 for row in connection.execute(
-                    "SELECT * FROM events" + where, parameters
+                    "SELECT * FROM events" + selected_where,
+                    (*parameters, iso(lower), iso(upper)),
                 )
             ]
             metadata_filters = []
@@ -364,9 +373,12 @@ class Ledger:
                     metadata_parameters,
                 )
             ]
-            machine_names = {row["machine"] for row in rows} | {
-                row["machine"] for row in coverage
-            }
+            machine_names = {
+                row["machine"]
+                for row in connection.execute(
+                    "SELECT DISTINCT machine FROM events" + where, parameters
+                )
+            } | {row["machine"] for row in coverage}
             if not machine_names:
                 machine_names = {machine or "host"}
             present = {(item["machine"], item["agent"]) for item in coverage}
@@ -435,8 +447,6 @@ class Ledger:
                 _add(unallocated[(row["machine"], row["agent"], row["model"])], row)
                 continue
             at = parse_time(row["timestamp"])
-            if not lower <= at < upper:
-                continue
             if period == "hour":
                 bucket = at.replace(minute=0, second=0, microsecond=0)
             elif period == "day":

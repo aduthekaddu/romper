@@ -23,23 +23,36 @@ def counts(row):
     cached = row.get("cacheReadTokens", row.get("cachedInputTokens", 0))
     written = row.get("cacheCreationTokens", row.get("cacheWriteTokens", 0))
     incoming = row["inputTokens"]
+    if any(
+        type(value) is not int
+        for value in (incoming, row["outputTokens"], cached, written)
+    ):
+        raise Inconclusive("reference token categories are invalid")
     if "cachedInputTokens" in row and "cacheReadTokens" not in row:
         incoming -= cached + written
     result = (incoming, row["outputTokens"], cached, written)
-    if any(type(value) is not int or value < 0 for value in result):
+    if any(value < 0 for value in result):
         raise Inconclusive("reference token categories are invalid")
     return result
 
 
 def reference(payload, agent, day):
+    if not isinstance(payload, dict):
+        raise Inconclusive("reference daily schema is unsupported")
     rows = payload.get("daily", payload.get("data"))
     if not isinstance(rows, list):
         raise Inconclusive("reference daily schema is unsupported")
     result = defaultdict(lambda: [0, 0, 0, 0])
     for row in rows:
+        if not isinstance(row, dict):
+            raise Inconclusive("reference daily row is unsupported")
         if row.get("date", row.get("period")) != day:
             continue
         if "agents" in row:
+            if not isinstance(row["agents"], list) or any(
+                not isinstance(entry, dict) for entry in row["agents"]
+            ):
+                raise Inconclusive("reference agent rows are unsupported")
             selected = [entry for entry in row["agents"] if entry.get("agent") == agent]
             if len(selected) != 1:
                 raise Inconclusive("reference lacks the requested agent")
@@ -48,12 +61,16 @@ def reference(payload, agent, day):
             continue
         breakdowns = row.get("modelBreakdowns")
         if breakdowns is None and isinstance(row.get("models"), dict):
+            if any(not isinstance(usage, dict) for usage in row["models"].values()):
+                raise Inconclusive("reference model rows are unsupported")
             breakdowns = [
                 {"modelName": model, **usage} for model, usage in row["models"].items()
             ]
         if not isinstance(breakdowns, list):
             raise Inconclusive("reference needs per-model token breakdowns")
         for entry in breakdowns:
+            if not isinstance(entry, dict):
+                raise Inconclusive("reference model row is unsupported")
             model = entry.get("modelName", entry.get("model"))
             if not isinstance(model, str) or not model:
                 raise Inconclusive("reference model identity is missing")
