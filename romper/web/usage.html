@@ -65,7 +65,8 @@ main{max-width:740px;margin:0 auto;padding:22px 24px 72px}
   -webkit-mask:conic-gradient(from 135deg at top,#0000,#000 1deg 89deg,#0000 90deg) top/calc(2*var(--z)) 51% repeat-x,conic-gradient(from -45deg at bottom,#0000,#000 1deg 89deg,#0000 90deg) bottom/calc(2*var(--z)) 51% repeat-x;
   mask:conic-gradient(from 135deg at top,#0000,#000 1deg 89deg,#0000 90deg) top/calc(2*var(--z)) 51% repeat-x,conic-gradient(from -45deg at bottom,#0000,#000 1deg 89deg,#0000 90deg) bottom/calc(2*var(--z)) 51% repeat-x;
   font-variant-numeric:tabular-nums}
-main[aria-busy=true] #slip,main[aria-busy=true] .hero,.stale #slip,.stale .hero{opacity:.4;transition:opacity .2s .15s}
+main[aria-busy=true] #slip,main[aria-busy=true] .hero{opacity:.4;transition:opacity .2s .15s}
+.stale #slip,.stale .hero{opacity:.4;transition:none}
 .feed{animation:feed .8s steps(24,end) both}
 @keyframes feed{from{clip-path:inset(0 0 100% 0)}to{clip-path:inset(0 0 0 0)}}
 @media (prefers-reduced-motion:reduce){.feed{animation:none}}

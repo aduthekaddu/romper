@@ -318,6 +318,12 @@ def drive(url, out):
             page.route("**/romper/api/usage?**", lambda route: route.abort())
             page.get_by_role("radio", name="Day", exact=True).check()
             page.get_by_role("alert").wait_for()
+            opacity = page.evaluate(
+                "getComputedStyle(document.getElementById('slip')).opacity"
+            )
+            assert float(opacity) < 0.5, (
+                f"a failed load fades the old receipt {opacity}"
+            )
             page.screenshot(path=str(out / "unavailable.png"))
             assert not [p for p in problems if "ERR_FAILED" not in p], problems
             context.close()
