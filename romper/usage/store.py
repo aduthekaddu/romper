@@ -99,7 +99,10 @@ def _boundary(value: str | None, default: datetime) -> datetime:
         return default
     if len(value) == 10:
         return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC)
-    return parse_time(value)
+    try:
+        return parse_time(value)
+    except OverflowError as error:
+        raise ValueError("report boundary is out of range") from error
 
 
 def _zero() -> dict:

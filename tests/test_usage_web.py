@@ -67,7 +67,14 @@ def test_browser_app_exposes_no_mutation_routes(public):
 
 @pytest.mark.parametrize(
     "query",
-    ["period=year", "start=invalid", "period=hour&period=day", "unexpected=value"],
+    [
+        "period=year",
+        "start=invalid",
+        "start=0001-01-01T00:00:00%2B01:00",
+        "end=9999-12-31T23:59:59-01:00",
+        "period=hour&period=day",
+        "unexpected=value",
+    ],
 )
 def test_public_report_rejects_invalid_or_duplicate_filters(public, query):
     client, _ = public
