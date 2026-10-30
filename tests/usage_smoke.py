@@ -237,24 +237,23 @@ def browser_proof(url, out):
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(url)
             page.get_by_role("heading", name="Usage", exact=True).wait_for()
-            page.locator("#usage-table tbody").get_by_text(
+            page.locator("main[aria-busy='false']").wait_for()
+            page.get_by_role("table", name="Line items").get_by_text(
                 "claude-sonnet-4-6", exact=True
             ).first.wait_for()
             for period in ("hour", "day", "month"):
-                page.get_by_role("combobox", name="Period", exact=True).select_option(
-                    period
-                )
                 with page.expect_response(
                     lambda response: "/romper/api/usage?" in response.url
                 ) as response:
-                    page.get_by_role("button", name="Apply", exact=True).click()
+                    page.get_by_role("radio", name=period.title(), exact=True).check()
                 assert response.value.json()["period"] == period
             for name, value in (("Machine", "sync-proof"), ("Agent", "claude")):
-                page.get_by_role("combobox", name=name, exact=True).select_option(value)
                 with page.expect_response(
                     lambda response: "/romper/api/usage?" in response.url
                 ) as response:
-                    page.get_by_role("button", name="Apply", exact=True).click()
+                    page.get_by_role("combobox", name=name, exact=True).select_option(
+                        value
+                    )
                 buckets = response.value.json()["buckets"]
                 assert buckets, "filtered usage must contain seeded records"
                 assert all(bucket[name.lower()] == value for bucket in buckets)

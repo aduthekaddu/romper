@@ -44,6 +44,7 @@ def test_public_app_serves_usage_page_and_read_only_report(public):
     response = client.get("/romper/usage")
     assert response.status_code == 200
     assert "Usage" in response.text
+    assert " style=" not in response.text
     assert "{{NONCE}}" not in response.text
     assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
     assert client.head("/romper/usage").status_code == 200

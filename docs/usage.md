@@ -1,6 +1,6 @@
 # Track agent usage
 
-Open `https://HOSTNAME/romper/usage` after setup. Cloudflare Access protects this page with the same login as the desktop. Choose **Hour**, **Day**, or **Month**, then filter by agent, model, or machine. Dates use UTC and the end date is exclusive.
+Open `https://HOSTNAME/romper/usage` after setup. Cloudflare Access protects this page with the same login as the desktop. The page prints a receipt for the selected range. Choose **Hour**, **Day**, or **Month**, then filter by machine, agent, or model. Hour opens on yesterday and today, Day on the current month, and Month on the current year. Dates use UTC and the end date is exclusive. A `≥` amount is a lower bound and `?` is unpriced. Footnote marks show partial or missing sources. The theme switch offers Paper, Night, and Carbon.
 
 ## Refresh host records
 
