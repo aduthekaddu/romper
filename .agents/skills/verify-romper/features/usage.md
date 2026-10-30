@@ -10,11 +10,14 @@ Run from the checkout on `[mac]`. Each output directory must be new.
 uv run --locked romper usage --help
 uv run --locked romper sync --help
 uv run --locked --group smoke python tests/usage_smoke.py --out "$proof/usage-local" --browser
+uv run --locked --group smoke python tests/usage_ui_smoke.py --out "$proof/usage-ui"
 ```
 
 The script creates synthetic agent records, then drives real CLI refresh and reports. It runs the private ASGI app over local HTTPS, drives manual sync through a fresh CLI process and hidden PTY prompt, repeats sync, and checks scopes and revocation. It independently reads the synced machine through the read-only web API. Browser actions must verify nonempty returned data after applying each period and filter. The script compares Mac job labels, LaunchAgent file hashes, and crontab contents before and after.
 
-The proof maps `proof.ts.net` to loopback only inside its child process and trusts a temporary certificate. This establishes local HTTPS behavior, not Tailscale routing. All records and credentials are synthetic. Review its desktop and mobile screenshots before publication. Script-created processes and temporary state must be gone after the run.
+The proof maps `proof.ts.net` to loopback only inside its child process and trusts a temporary certificate. This establishes local HTTPS behavior, not Tailscale routing. All records and credentials are synthetic. Review its desktop and mobile screenshots before publication.
+
+`usage_ui_smoke.py` seeds a synthetic two-machine ledger with an untrusted model name, then drives the page in every theme at 1440, 1024, and 390 pixels wide. It requires the total region to show the priced subtotal and never `$0.00` for an unknown cost. It also requires no horizontal page scroll, text contrast of at least 4.5:1, no console or CSP errors, model names rendered as text, and a theme that survives reload. It then switches periods, requires one bar per returned bucket, applies each filter against the API response, reloads the filtered URL, and forces an API failure to show the alert. Review its first-screen and full-page screenshots before publication. Script-created processes and temporary state must be gone after the run.
 
 ## Real host proof
 
