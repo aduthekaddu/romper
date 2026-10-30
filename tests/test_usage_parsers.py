@@ -113,21 +113,21 @@ def test_opencode_prefers_live_wal_database_to_legacy_export(tmp_path):
     before = database.stat().st_mtime_ns
     try:
         records, status = opencode.scan(tmp_path, NOW)
-        assert totals(records) == (95, 12, 30, 6)
+        assert totals(records) == (95, 16, 30, 6)
         assert status.status == "complete"
         assert database.stat().st_mtime_ns == before
     finally:
         connection.close()
 
 
-def test_opencode_legacy_record_reads_exact_tokens(tmp_path):
+def test_opencode_legacy_record_charges_reasoning_as_output(tmp_path):
     put(
         tmp_path,
         ".local/share/opencode/storage/message/session/message.json",
         "opencode.json",
     )
     records, status = opencode.scan(tmp_path, NOW)
-    assert totals(records) == (90, 12, 30, 6)
+    assert totals(records) == (90, 16, 30, 6)
     assert status.status == "complete"
 
 

@@ -25,7 +25,9 @@ def _record(item: dict, now: datetime) -> Record | None:
         parse_time(item["time"]["created"]),
         Counts(
             number(tokens.get("input", 0)),
-            number(tokens.get("output", 0)),
+            number(
+                number(tokens.get("output", 0)) + number(tokens.get("reasoning", 0))
+            ),
             number(cache.get("read", 0)),
             number(cache.get("write", 0)),
         ),
