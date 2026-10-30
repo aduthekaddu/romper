@@ -1,8 +1,12 @@
 import io
 import json
+from decimal import Decimal
+
+import pytest
 
 from romper.cli import main
 from romper.usage.quota import CLAUDE_CAPTURE
+from romper.usage.store import Ledger
 
 
 def test_usage_cli_refresh_show_and_plan_use_real_ledger(tmp_path, capsys):
@@ -66,6 +70,41 @@ def test_usage_cli_refresh_show_and_plan_use_real_ledger(tmp_path, capsys):
     assert report["totals"]["input"] == 100
     assert report["totals"]["output"] == 20
     assert report["value"][0]["monthly_usd"] == "20"
+
+
+@pytest.mark.parametrize(
+    "default,readable", [(True, False), (True, True), (False, True)]
+)
+def test_usage_show_requests_privilege_only_for_unreadable_default(
+    tmp_path, monkeypatch, capsys, default, readable
+):
+    from romper.commands import usage
+
+    database = tmp_path / "usage.sqlite3"
+    Ledger(database).set_plan("claude", Decimal(20))
+    monkeypatch.setattr(
+        usage, "DATABASE", database if default else tmp_path / "default"
+    )
+    monkeypatch.setattr(usage.os, "access", lambda path, mode: readable)
+    elevations = []
+
+    def become_root():
+        elevations.append(True)
+        database.chmod(0o640)
+
+    monkeypatch.setattr(usage.services, "become_root", become_root)
+    if not readable:
+        database.chmod(0)
+    try:
+        arguments = ["usage", "show", "--agent", "claude", "--json"]
+        if not default:
+            arguments += ["--database", str(database)]
+        assert main(arguments) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["value"][0]["monthly_usd"] == "20"
+        assert elevations == ([True] if default and not readable else [])
+    finally:
+        database.chmod(0o640)
 
 
 def test_statusline_stores_only_normalized_quota_fields(tmp_path, monkeypatch, capsys):

@@ -1,4 +1,6 @@
 import hashlib
+import http.client
+import io
 import json
 import threading
 from dataclasses import asdict
@@ -12,7 +14,15 @@ from romper.mcp.audit import Audit
 from romper.mcp.server import create_app
 from romper.mcp.tokens import Tokens
 from romper.sync import MAX_BYTES, SyncError, decode_batch, encode_batch, sync_url
-from romper.usage.model import Batch, Counts, Coverage, Quota, QuotaWindow, Record
+from romper.usage.model import (
+    MAX_COUNT,
+    Batch,
+    Counts,
+    Coverage,
+    Quota,
+    QuotaWindow,
+    Record,
+)
 from romper.usage.store import Ledger
 
 
@@ -169,9 +179,44 @@ def test_wire_round_trip_contains_only_normalized_usage():
     assert b"path" not in encoded
 
 
+@pytest.mark.parametrize("input_tokens", [10**12 + 1, MAX_COUNT])
+def test_wire_accepts_counts_from_local_parser(tmp_path, input_tokens):
+    from romper.usage.parsers import codex
+
+    now = datetime.now(UTC)
+    source = tmp_path / ".codex/sessions/usage.jsonl"
+    source.parent.mkdir(parents=True)
+    counters = {"input_tokens": input_tokens, "output_tokens": 0}
+    rows = [
+        {"type": "session_meta", "payload": {"id": "proof", "model": "gpt-5.4"}},
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {"total_token_usage": counters, "last_token_usage": counters},
+            },
+        },
+    ]
+    source.write_text(
+        "".join(json.dumps(row | {"timestamp": now.isoformat()}) + "\n" for row in rows)
+    )
+    records, coverage = codex.scan(tmp_path, now)
+    assert coverage.status == "complete"
+    original = Batch(tuple(records), (coverage,), (), now)
+    decoded = decode_batch(encode_batch(original))
+    assert decoded == original
+    assert decoded.records[0].counts.input == input_tokens
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("input", True), ("output", -1), ("cache_read", 1.5), ("cache_write", "10")],
+    [
+        ("input", True),
+        ("input", MAX_COUNT + 1),
+        ("output", -1),
+        ("cache_read", 1.5),
+        ("cache_write", "10"),
+    ],
 )
 def test_wire_rejects_invalid_token_counts(field, value):
     payload = json.loads(encode_batch(batch()))
@@ -212,6 +257,37 @@ def test_manual_sync_appends_only_fixed_private_path():
     assert (
         sync_url("https://proof.ts.net:8443/") == "https://proof.ts.net:8443/usage-sync"
     )
+
+
+def test_sync_cli_handles_malformed_http_status(tmp_path, monkeypatch, capsys):
+    from romper.cli import main
+    from romper.commands import sync
+
+    class ResponseSocket:
+        def makefile(self, *args, **kwargs):
+            return io.BytesIO(b"NOT-HTTP\r\n\r\n")
+
+        def sendall(self, data):
+            pass
+
+        def close(self):
+            pass
+
+    def connect(connection):
+        connection.sock = ResponseSocket()
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", connect)
+    monkeypatch.setattr("urllib.request.getproxies", dict)
+    monkeypatch.setattr(sync.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(
+        sync.getpass, "getpass", lambda prompt: Bearer("synthetic-bearer")
+    )
+    monkeypatch.setattr(sync, "collect", lambda home: batch())
+    assert main(["sync", "https://proof.ts.net:8443", "--home", str(tmp_path)]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "romper: sync failed" in output.err
+    assert "Traceback" not in output.err
 
 
 def test_transport_does_not_forward_bearer_through_redirect(monkeypatch):

@@ -1,5 +1,12 @@
+import json
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
 import pytest
+import usage_parity
 from usage_parity import Inconclusive, reference
+from usage_smoke import browser_proof, seed
 
 
 def test_reference_compares_four_disjoint_claude_categories():
@@ -104,3 +111,103 @@ def test_negative_disjoint_reference_is_rejected():
             "codex",
             "2026-10-28",
         )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        None,
+        {"daily": [None]},
+        {"daily": [{"date": "2026-10-29", "agents": [None]}]},
+        {"daily": [{"date": "2026-10-29", "models": {"model": []}}]},
+        {"daily": [{"date": "2026-10-29", "modelBreakdowns": [None]}]},
+        {
+            "daily": [
+                {
+                    "date": "2026-10-29",
+                    "models": {
+                        "model": {
+                            "inputTokens": 100,
+                            "outputTokens": 20,
+                            "cachedInputTokens": "invalid",
+                        }
+                    },
+                }
+            ]
+        },
+    ],
+)
+def test_parity_reports_unsupported_types_as_blocked(
+    tmp_path, monkeypatch, capsys, payload
+):
+    home = tmp_path / "home"
+    seed(home, "2026-10-29T10:05:00Z")
+    claude = tmp_path / "claude.json"
+    claude.write_text(json.dumps(payload))
+    codex = tmp_path / "codex.json"
+    codex.write_text(
+        json.dumps(
+            {
+                "daily": [
+                    {
+                        "date": "2026-10-29",
+                        "models": {
+                            "gpt-5.2-codex": {
+                                "inputTokens": 200,
+                                "outputTokens": 60,
+                                "cachedInputTokens": 50,
+                            }
+                        },
+                    }
+                ]
+            }
+        )
+    )
+    out = tmp_path / "result"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "usage_parity.py",
+            "--day",
+            "2026-10-29",
+            "--home",
+            str(home),
+            "--claude-json",
+            str(claude),
+            "--codex-json",
+            str(codex),
+            "--out",
+            str(out),
+        ],
+    )
+    assert usage_parity.main() == 1
+    report = json.loads((out / "result.json").read_text())
+    assert report["agents"]["claude"]["verdict"] == "BLOCKED"
+    assert report["agents"]["codex"]["verdict"] == "PASS"
+    assert json.loads(capsys.readouterr().out) == report
+
+
+@pytest.mark.parametrize("empty_filter", [0, 1])
+def test_browser_proof_rejects_empty_filtered_results(
+    tmp_path, monkeypatch, empty_filter
+):
+    context = MagicMock()
+    browser = context.__enter__.return_value.chromium.launch.return_value
+    page = browser.new_page.return_value
+    filters = [
+        {"buckets": [{"machine": "sync-proof", "agent": "claude"}]},
+        {"buckets": [{"machine": "sync-proof", "agent": "claude"}]},
+    ]
+    filters[empty_filter] = {"buckets": []}
+    page.expect_response.return_value.__enter__.return_value.value.json.side_effect = [
+        {"period": period} for period in ("hour", "day", "month")
+    ] + filters
+    monkeypatch.setitem(
+        sys.modules,
+        "playwright.sync_api",
+        SimpleNamespace(sync_playwright=lambda: context),
+    )
+    with pytest.raises(AssertionError):
+        browser_proof("http://localhost/romper/usage", tmp_path)

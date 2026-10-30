@@ -62,6 +62,28 @@ def test_repeated_and_older_import_do_not_double_count_or_shrink(tmp_path):
     }
 
 
+@pytest.mark.parametrize("replay_older", [False, True])
+def test_identical_newer_observation_blocks_delayed_higher_counts(
+    tmp_path, replay_older
+):
+    ledger = Ledger(tmp_path / "usage.db")
+    ledger.ingest("host", batch(record(counts=Counts(100))))
+    latest = NOW + timedelta(minutes=20)
+    assert ledger.ingest(
+        "host", batch(record(counts=Counts(100), observed=latest), now=latest)
+    ) == {"inserted": 0, "updated": 0, "unchanged": 1}
+    if replay_older:
+        older = NOW + timedelta(minutes=5)
+        ledger.ingest(
+            "host", batch(record(counts=Counts(100), observed=older), now=older)
+        )
+    delayed = NOW + timedelta(minutes=10)
+    ledger.ingest(
+        "host", batch(record(counts=Counts(200), observed=delayed), now=delayed)
+    )
+    assert report(ledger)["totals"]["input"] == 100
+
+
 def test_source_disappearance_preserves_observed_history(tmp_path):
     ledger = Ledger(tmp_path / "usage.db")
     ledger.ingest("host", batch(record()))
@@ -146,6 +168,82 @@ def test_report_prices_native_requests_before_grouping(tmp_path, monkeypatch):
     assert result["totals"]["input"] == 400000
     assert Decimal(result["totals"]["cost_usd"]) == Decimal("0.4")
     assert Decimal(result["value"][0]["api_equivalent_usd"]) == Decimal("0.4")
+
+
+def test_narrow_report_skips_old_pricing_but_preserves_lifetime_and_monthly_values(
+    tmp_path, monkeypatch
+):
+    ledger = Ledger(tmp_path / "usage.db")
+    ledger.ingest(
+        "host",
+        batch(
+            record("old", model="history-sentinel", at=NOW.replace(month=9)),
+            record("selected", counts=Counts(100)),
+            record("other-hour", at=NOW + timedelta(hours=1), counts=Counts(100)),
+        ),
+    )
+    ledger.ingest(
+        "host",
+        batch(
+            record("untimed", agent="hermes", at=None, counts=Counts(7)),
+            agent="hermes",
+            status="unallocated",
+        ),
+    )
+    ledger.ingest("sync-other", batch(record("other-machine", counts=Counts(300))))
+    ledger.ingest(
+        "sync-other",
+        batch(
+            record("other-untimed", agent="hermes", at=None, counts=Counts(13)),
+            agent="hermes",
+            status="unallocated",
+        ),
+    )
+    ledger.set_plan("claude", Decimal(20))
+    price = ledger.prices.price
+
+    def selected_price(model, counts):
+        assert model != "history-sentinel", "old history must not be priced"
+        return price(model, counts)
+
+    monkeypatch.setattr(ledger.prices, "price", selected_price)
+    selection = {
+        "period": "hour",
+        "start": NOW.isoformat(),
+        "end": (NOW + timedelta(hours=1)).isoformat(),
+        "machine": "host",
+        "now": NOW,
+    }
+    result = ledger.report(**selection)
+    assert len(result["buckets"]) == 1
+    assert result["totals"]["input"] == 100
+    assert [(row["machine"], row["input"]) for row in result["unallocated"]] == [
+        ("host", 7)
+    ]
+    value = next(row for row in result["value"] if row["agent"] == "claude")
+    assert Decimal(value["api_equivalent_usd"]) == Decimal("0.0015")
+    assert Decimal(value["ratio"]) == Decimal("0.000075")
+    filtered = ledger.report(**selection, agent="claude", model="claude-sonnet-4-6")
+    assert filtered["totals"]["input"] == 100
+    assert filtered["unallocated"] == []
+
+
+def test_historical_only_machine_without_coverage_remains_visible(tmp_path):
+    ledger = Ledger(tmp_path / "usage.db")
+    ledger.ingest(
+        "sync-history",
+        Batch((record(at=NOW.replace(month=9)),), (), (), NOW),
+    )
+    result = report(
+        ledger, start=NOW.isoformat(), end=(NOW + timedelta(hours=1)).isoformat()
+    )
+    assert result["buckets"] == []
+    assert [(row["machine"], row["status"]) for row in result["coverage"]] == [
+        ("sync-history", "unavailable")
+    ]
+    assert [(row["machine"], row["status"]) for row in result["quotas"]] == [
+        ("sync-history", "unknown")
+    ]
 
 
 def test_machines_and_models_are_independent_and_utc_buckets_regroup(tmp_path):

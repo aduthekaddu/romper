@@ -54,6 +54,24 @@ def test_parallel_token_additions_and_revoke_all_preserve_clients(tmp_path):
     assert all(tokens.authenticate(b) is None for b in bearers)
 
 
+def test_token_cli_bulk_revoke_preserves_usage_sync(tmp_path, monkeypatch, capsys):
+    from romper.cli import main
+    from romper.commands import mcp
+
+    tokens = store(tmp_path)
+    desktop = tokens.add("desktop")
+    usage = tokens.add("mac", scope="usage-sync")
+    monkeypatch.setattr(mcp.services, "become_root", lambda: None)
+    monkeypatch.setattr(mcp, "Tokens", lambda: tokens)
+
+    assert main(["token", "revoke", "--all"]) == 0
+    assert tokens.authenticate(desktop) is None
+    assert tokens.authenticate(usage, scope="usage-sync") == "mac"
+    assert "Revoked 1 clients." in capsys.readouterr().out
+    assert main(["token", "revoke", "mac"]) == 0
+    assert tokens.authenticate(usage, scope="usage-sync") is None
+
+
 def test_symlink_token_files_are_not_followed(tmp_path):
     tokens = store(tmp_path)
     tokens.add("first")
