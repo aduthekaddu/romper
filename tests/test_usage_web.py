@@ -95,10 +95,9 @@ def test_reading_uninstalled_ledger_creates_nothing(tmp_path):
 
 def test_public_index_redirects_within_access_path(public):
     client, _ = public
-    for path in ("/romper", "/romper/"):
-        response = client.get(path, follow_redirects=False)
-        assert response.status_code == 307
-        assert response.headers["location"] == "/romper/usage"
+    response = client.get("/romper", follow_redirects=False)
+    assert response.status_code == 307
+    assert response.headers["location"] == "/romper/"
 
 
 @pytest.mark.parametrize(

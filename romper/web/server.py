@@ -1,44 +1,31 @@
 import os
-import secrets
 import sqlite3
-from importlib.resources import files
 from pathlib import Path
 
 import anyio
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from romper.provision import host
 from romper.sync import MAX_BYTES, SyncError, decode_batch
 from romper.usage.store import DATABASE, Ledger
+from romper.wall import Wall
+from romper.web import routes_wall
+from romper.web.routes_wall import render
 
 REPORT_FIELDS = {"period", "start", "end", "machine", "agent", "model"}
 
 
-def create_app(database: Path = DATABASE) -> Starlette:
+def create_app(database: Path = DATABASE, *, wall: Wall | None = None) -> Starlette:
     allowed_hosts = ["localhost", "127.0.0.1"]
     if hostname := os.environ.get("ROMPER_HOSTNAME"):
         allowed_hosts.append(hostname)
 
     async def page(request):
-        nonce = secrets.token_urlsafe(18)
-        html = files("romper.web").joinpath("usage.html").read_text(encoding="utf-8")
-        return HTMLResponse(
-            html.replace("{{NONCE}}", nonce),
-            headers={
-                "Cache-Control": "no-store",
-                "Content-Security-Policy": (
-                    "default-src 'none'; connect-src 'self'; "
-                    f"script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
-                    "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-                ),
-                "X-Content-Type-Options": "nosniff",
-                "Referrer-Policy": "no-referrer",
-            },
-        )
+        return render("usage.html")
 
     async def report(request):
         if (
@@ -60,7 +47,7 @@ def create_app(database: Path = DATABASE) -> Starlette:
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     async def index(request):
-        return RedirectResponse("/romper/usage", status_code=307)
+        return RedirectResponse("/romper/", status_code=307)
 
     return Starlette(
         middleware=[
@@ -72,7 +59,7 @@ def create_app(database: Path = DATABASE) -> Starlette:
         ],
         routes=[
             Route("/romper", index),
-            Route("/romper/", index),
+            *routes_wall.routes(wall or Wall.default(database)),
             Route("/romper/usage", page),
             Route("/romper/api/usage", report),
         ],
