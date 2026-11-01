@@ -50,10 +50,10 @@ def test_running_agents_match_binary_or_script_for_the_romper_user(tmp_path):
     _process(proc, 106, ROMPER, ["claude", "--child"], exe=bins / "claude")
     (proc / "self").mkdir()
     apps = {
-        "claude-code": ("Claude Code", bins / "claude"),
-        "codex": ("Codex", bins / "codex"),
-        "hermes": ("Hermes", bins / "hermes"),
-        "chrome": ("Google Chrome", bins / "chrome"),
+        "claude-code": wall.Agent("Claude Code", bins / "claude"),
+        "codex": wall.Agent("Codex", bins / "codex"),
+        "hermes": wall.Agent("Hermes", bins / "hermes"),
+        "chrome": wall.Agent("Google Chrome", bins / "chrome"),
     }
     assert wall.running_agents(proc, ROMPER, apps) == [
         {"id": "claude-code", "name": "Claude Code"},
@@ -61,10 +61,29 @@ def test_running_agents_match_binary_or_script_for_the_romper_user(tmp_path):
     ]
 
 
+def test_running_agents_match_a_script_app_by_its_checkout(tmp_path):
+    checkout = tmp_path / "home" / ".hermes" / "hermes-agent"
+    python = tmp_path / "tools" / "python3"
+    python.parent.mkdir()
+    python.write_text("")
+    proc = tmp_path / "proc"
+    code = f"import sys\nsys.path.insert(0, '{checkout}')\nmain()"
+    _process(proc, 301, ROMPER, [str(python), "-I", "-c", code], exe=python)
+    _process(proc, 302, ROMPER + 1, [str(python), "-I", "-c", code], exe=python)
+    _process(proc, 303, ROMPER, [str(python), "-c", "print(1)"], exe=python)
+    apps = {
+        "hermes": wall.Agent("Hermes Agent", checkout / ".hermes/bin/hermes", checkout)
+    }
+    assert wall.running_agents(proc, ROMPER, apps) == [
+        {"id": "hermes", "name": "Hermes Agent"}
+    ]
+
+
 def test_running_agents_skip_processes_that_vanish(tmp_path):
     proc = tmp_path / "proc"
     (proc / "200").mkdir(parents=True)
-    assert wall.running_agents(proc, ROMPER, {"codex": ("Codex", tmp_path)}) == []
+    agents = {"codex": wall.Agent("Codex", tmp_path)}
+    assert wall.running_agents(proc, ROMPER, agents) == []
 
 
 def _record(day: str, seed: str, input_tokens: int) -> Record:

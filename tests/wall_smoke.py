@@ -394,6 +394,9 @@ def romper_pids(host: Host) -> set[int]:
 
 
 def check_agents(host: Host, url: str, scratch: str) -> tuple[dict, list[str]]:
+    from romper import catalog
+
+    commands = {r.id: r.command for r in catalog.load().values() if r.command}
     apps = json.loads(host.as_romper("romper apps list --json"))
     agents = [a for a in apps if a["installed"] and a["id"] != "chrome"]
     listed = {a["id"] for a in fetch(url + "/romper/api/wall")["machines"][0]["agents"]}
@@ -406,10 +409,11 @@ def check_agents(host: Host, url: str, scratch: str) -> tuple[dict, list[str]]:
             host.run(f"sudo -n romper apps launch --wait 20 {shlex.quote(app['id'])}")
             started_gui.append(app)
         else:
-            tmux = f"sudo -n -H -u romper tmux -L {TMUX}"
+            command = shlex.quote(f"bash -lc {shlex.quote(commands[app['id']])}")
             host.run(
-                f"{tmux} new-session -d -s {shlex.quote(app['id'])} -x 160 -y 48 "
-                f"-c {shlex.quote(scratch)} {shlex.quote(app['binary'])}"
+                f"sudo -n -H -u romper tmux -L {TMUX} new-session -d "
+                f"-s {shlex.quote(app['id'])} -x 160 -y 48 "
+                f"-c {shlex.quote(scratch)} {command}"
             )
     deadline = time.monotonic() + 20
     while True:

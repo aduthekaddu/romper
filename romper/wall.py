@@ -84,52 +84,73 @@ def _real_uid(entry: Path) -> int:
     raise ValueError("process status has no Uid line")
 
 
-def _paths(entry: Path) -> set[str]:
-    found = set()
+@dataclass(frozen=True)
+class Agent:
+    name: str
+    binary: Path
+    checkout: Path | None = None
+
+
+def _process(entry: Path) -> tuple[set[str], list[str]]:
+    paths = set()
     try:
-        found.add(os.readlink(entry / "exe"))
+        paths.add(os.readlink(entry / "exe"))
     except OSError:
         pass
-    argv = (entry / "cmdline").read_bytes().split(b"\0")[:2]
-    for arg in argv:
-        if arg.startswith(b"/"):
-            found.add(os.path.realpath(os.fsdecode(arg)))
-    return found
+    argv = [
+        os.fsdecode(arg) for arg in (entry / "cmdline").read_bytes().split(b"\0") if arg
+    ]
+    for arg in argv[:2]:
+        if arg.startswith("/"):
+            paths.add(os.path.realpath(arg))
+    return paths, argv
 
 
-def running_agents(
-    proc: Path, uid: int, installed: Mapping[str, tuple[str, Path]]
-) -> list[dict]:
-    wanted = {
-        os.path.realpath(binary): (app_id, name)
-        for app_id, (name, binary) in installed.items()
-        if app_id not in NOT_AGENTS
+def running_agents(proc: Path, uid: int, installed: Mapping[str, Agent]) -> list[dict]:
+    agents = {
+        app_id: agent for app_id, agent in installed.items() if app_id not in NOT_AGENTS
     }
-    running = {}
+    binaries = {
+        os.path.realpath(agent.binary): app_id for app_id, agent in agents.items()
+    }
+    # A script-installed app runs as its own interpreter, which names the
+    # checkout in its command line rather than as the program.
+    checkouts = {
+        str(agent.checkout): app_id
+        for app_id, agent in agents.items()
+        if agent.checkout is not None
+    }
+    running = set()
     for entry in proc.iterdir():
         if not entry.name.isdigit():
             continue
         try:
             if _real_uid(entry) != uid:
                 continue
-            paths = _paths(entry)
+            paths, argv = _process(entry)
         except (OSError, ValueError, IndexError):
             continue
-        for path in paths:
-            if path in wanted:
-                app_id, name = wanted[path]
-                running[app_id] = name
-    return [
-        {"id": app_id, "name": name}
-        for app_id, name in sorted(running.items(), key=lambda item: item[1])
-    ]
+        running.update(binaries[path] for path in paths if path in binaries)
+        running.update(
+            app_id
+            for checkout, app_id in checkouts.items()
+            if any(checkout in arg for arg in argv)
+        )
+    return sorted(
+        ({"id": app_id, "name": agents[app_id].name} for app_id in running),
+        key=lambda row: row["name"],
+    )
 
 
-def installed_agents() -> dict[str, tuple[str, Path]]:
+def installed_agents() -> dict[str, Agent]:
     recipes = catalog.load()
     state = apps.read_state()
     return {
-        app_id: (recipe.name, apps.binary_path(recipe, state[app_id].get("version")))
+        app_id: Agent(
+            recipe.name,
+            apps.binary_path(recipe, state[app_id].get("version")),
+            apps.expand(recipe.source.checkout) if recipe.source.checkout else None,
+        )
         for app_id, recipe in recipes.items()
         if app_id in state
     }

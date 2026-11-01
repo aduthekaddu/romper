@@ -80,7 +80,7 @@ The notification side has one event type. `Event` holds an `agent` (`claude` or 
 The readers use sources that the `romper` user can already read:
 
 - Health reads `/proc/stat` twice, 250 ms apart, and `/proc/meminfo`.
-- Agents scan `/proc` for processes owned by `romper` whose executable or first arguments match a catalog app's installed binary. Chrome is a browser, not an agent, so the scan skips it.
+- Agents scan `/proc` for processes owned by `romper` whose executable or first arguments match a catalog app's installed binary. A script-installed app with a checkout, such as Hermes, runs as its own Python, so its process matches when its command line names the checkout. Chrome is a browser, not an agent, so the scan skips it.
 - Usage opens the ledger with `Ledger(database, read_only=True)` and calls `report()` for today in UTC with `machine="host"`.
 - Backup runs `systemctl show` for the backup service and timer. Unprivileged users can read unit properties over the system bus. The backup module and its root-only state directory stay untouched.
 
@@ -92,7 +92,7 @@ The thumbnail route runs `python -I -m romper.web.thumbnail --max-width 640` in 
 
 A small cache in the route shares one capture among requests that arrive within 2 seconds of each other, so two open tabs do not double the work. The route sets `X-Romper-Captured-At` to the capture time. The page shows that time, and the smoke test reads it.
 
-`romper-web.service` has `PrivateTmp=true`, which hides the X socket in `/tmp/.X11-unix`. The fix to test first is `BindReadOnlyPaths=/tmp/.X11-unix`. The X cookie is in `/run/romper/Xauthority`, owned by `romper`, which the service can already read. The build brief has a step that reproduces the failure on the host before the unit changes.
+`romper-web.service` has `PrivateTmp=true`, which hides the X socket file in `/tmp/.X11-unix`. The host repro showed that a capture still works under the same sandbox without extra mounts, so the unit needs no `BindReadOnlyPaths`. The X cookie is in `/run/romper/Xauthority`, owned by `romper`, which the service can already read.
 
 ### Pushes go through a root relay on a Unix socket
 
