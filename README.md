@@ -4,7 +4,7 @@ A remote desktop where you and your agents work on a whole Linux machine from a 
 
 romper sets up an Ubuntu machine with a full desktop, streams it to your browser behind Cloudflare Access, and installs agent apps such as Claude Desktop, ChatGPT/Codex, Cursor and Hermes, along with their CLIs. Agents on other machines can drive the desktop through a computer-use MCP server over Tailscale. romper also keeps encrypted backups and tracks usage and cost across your agents and machines.
 
-Status: early development. The desktop node, app catalog, encrypted backup, computer-use MCP server, and usage ledger are implemented through slice 6. Live backup installation and usage proof are pending. See [docs/plan.md](docs/plan.md) for the slices and [docs/decisions.md](docs/decisions.md) for the reasons behind them.
+Status: early development. The desktop node, app catalog, encrypted backup, computer-use MCP server, and usage ledger are implemented through slice 6. Slice 7, the machine wall and phone pushes, is in progress. Live backup installation and usage proof are pending. See [docs/plan.md](docs/plan.md) for the slices and [docs/decisions.md](docs/decisions.md) for the reasons behind them.
 
 ## Install
 
@@ -71,6 +71,10 @@ Open `https://HOSTNAME/romper/usage` for token counts and API-equivalent cost by
 
 Cursor's local transcripts have no verified token counts, so its usage and quota remain `unknown`. Hermes exposes cumulative totals without per-call timestamps, so its historical hourly allocation remains `unknown`.
 
+### Wall and notifications
+
+Open `https://HOSTNAME/romper/` to see the desktop thumbnail, CPU and memory, the running agents, today's usage and the backup state. One click opens the desktop. To get a phone push when Claude Code or Codex waits for you, see [Get a phone push when an agent waits](docs/notify.md).
+
 ### Day to day
 
 - `[host]` `romper stop` stops streaming and keeps it off across reboots. The desktop session and its apps keep running. From the Mac, run it as `ssh ubuntu@HOST romper stop`.
@@ -90,6 +94,7 @@ Cursor's local transcripts have no verified token counts, so its usage and quota
 - In the `romper` home folder: the Hermes checkout in `~/.hermes`, the keyring, and the dock's record of the launchers it added.
 - The `romper-mcp` service, a protected loopback MCP port, a root-private Unix socket, and one owned Tailscale Serve HTTPS entry. Token hashes stay under `/etc/romper/secrets/`; the audit log is `/var/log/romper/mcp-audit.jsonl`. Uninstall preserves hashes and audit records.
 - The `romper-web` service, its protected loopback port, the host-only `romper-usage` service and timer, and the private usage ledger under `/var/lib/romper/usage`. The existing Tailscale entry also carries scoped usage sync. Uninstall preserves the ledger.
+- With `[notify]`, the root `romper-notify` service and its Unix socket in `/run/romper-notify`. The ntfy topic and token stay in `/etc/romper/secrets`. Uninstall removes the service and keeps the secrets.
 - An nftables table, `inet romper`. It lets only `romper` and `romper-tunnel` connect to romper's loopback ports. It changes no other table.
 - With `agent_root = true`, `/etc/sudoers.d/romper` and `/etc/polkit-1/rules.d/49-romper.rules`.
 

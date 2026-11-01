@@ -15,7 +15,8 @@ Read `AGENTS.md`, the affected slice in [docs/plan.md](../../../docs/plan.md), a
 | Node, installer, ownership, firewall, Access, stream, desktop, catalog, or backup behavior | Level 1 and Level 3 for every affected feature. |
 | MCP | Level 1 and the [MCP Level 3 recipe](features/mcp.md). |
 | Usage | Level 1 and the [usage Level 3 recipe](features/usage.md). Local proof supplements live checks. |
-| Wall or fast lane | Level 1 and the [planned-slice recipes](references/planned-slices.md). Slices 7 and 8 have no code yet, so each recipe stops at its implementation gate and reports BLOCKED. |
+| Wall and pushes | Level 1 and the [wall Level 3 recipe](features/wall.md). Local proof supplements live checks. |
+| Fast lane | Level 1 and the [planned-slice recipe](references/planned-slices.md). Slice 8 has no code yet, so its recipe stops at its implementation gate and reports BLOCKED. |
 
 Level 1 proves local checks. It cannot establish live Access, installed apps, timers, an external backup, or isolation on the shared host. A local restic proof adds useful coverage but never replaces Level 3. When a change crosses slices, cover each affected row in the [feature map](features/README.md).
 
