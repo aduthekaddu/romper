@@ -16,14 +16,14 @@ Implemented. Use the [usage recipe](../features/usage.md), `tests/usage_smoke.py
 
 ```sh
 # [mac]
-test -f tests/wall_smoke.py && test -f romper/web/routes_wall.py && test -f remote/hooks/claude-notify.py && test -f remote/hooks/codex-notify.py
+test -f tests/wall_smoke.py && test -f romper/web/routes_wall.py && test -f romper/notify.py && test -f romper/commands/notify.py
 ```
 
 After the gate can pass, the required proof sequence is as follows.
 
 1. `[mac]` Run `curl -sI https://HOSTNAME/romper/` privately and require an Access redirect.
 2. `[mac]` Read `tests/wall_smoke.py --help` through uv and invoke its actual interface through an account-aware SSH relay. Require the thumbnail timestamp to advance between two reads and the desktop link to open the same desktop. Capture sanitized wall screenshots and both timestamps.
-3. `[host]` Invoke the Claude hook through its implemented interface with a synthetic waiting event. `[mac]` Read the message back from the configured ntfy topic's JSON endpoint privately. Require the correct event and desktop link. Treat topic names and access tokens as private. If the Codex hook changes, exercise that entry point too.
+3. `[host]` Invoke the Claude hook through its implemented interface with a synthetic waiting event. `[host]` Read the message back from the configured ntfy topic's JSON endpoint as root through `romper notify recent`, so the topic never leaves the host. Require the correct event and desktop link. Treat topic names and access tokens as private. If the Codex hook changes, exercise that entry point too.
 4. Remove only run-created hook fixtures and proof client state. Finish the host session. Pass requires Access protection, live thumbnail changes, navigation, notification readback, and host comparison. Do not use a public topic as a stand-in.
 
 ## Slice 8, WebRTC fast lane
