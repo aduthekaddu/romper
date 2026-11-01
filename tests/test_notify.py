@@ -79,16 +79,26 @@ def test_push_text_comes_from_the_message_table(event, title):
     )
 
 
+def _strings(value) -> list[str]:
+    if isinstance(value, dict):
+        return [s for item in value.values() for s in _strings(item)]
+    if isinstance(value, list):
+        return [s for item in value for s in _strings(item)]
+    return [value] if isinstance(value, str) else []
+
+
 @pytest.mark.parametrize(
     "name", ["claude-permission.json", "claude-idle.json", "codex-turn-complete.json"]
 )
 def test_pushes_never_carry_payload_text(name):
     raw = fixture(name)
+    payload = json.loads(raw)
     event = notify.claude_event(raw) or notify.codex_event(raw.decode())
     push = notify.push_for(event, HOSTNAME)
-    for value in (push.title, push.message, push.click):
-        assert "secret" not in value
-        assert "/home/romper" not in value
+    for field in (push.title, push.message, push.click):
+        for value in _strings(payload):
+            if len(value) > 4:
+                assert value not in field, f"{value!r} reached a push"
 
 
 def test_limiter_allows_one_push_per_agent_every_30_seconds():
@@ -326,6 +336,27 @@ def test_hook_sends_nothing_for_other_payloads(monkeypatch, relay):
     _stdin(monkeypatch, b"garbage")
     assert main(["notify", "hook", "claude"]) == 0
     assert not relay.delivered.wait(0.3)
+
+
+def test_status_reads_the_romper_home_by_default(monkeypatch, capsys, tmp_path):
+    from romper import desktop
+    from romper.commands import notify as command
+
+    monkeypatch.setattr(
+        desktop,
+        "HOME",
+        _home(tmp_path, _claude("romper notify hook claude"), None),
+    )
+    monkeypatch.setattr(command, "_relay_state", lambda: "active")
+    rerun = []
+    monkeypatch.setattr(command.services, "become_root", lambda: rerun.append(True))
+    monkeypatch.setattr(command.os, "geteuid", lambda: 4321)
+    assert main(["notify", "status", "--json"]) == 0
+    assert rerun == [True]
+    assert json.loads(capsys.readouterr().out) == {
+        "relay": "active",
+        "hooks": {"claude": True, "codex": False},
+    }
 
 
 def _home(tmp_path, settings=None, codex=None) -> Path:

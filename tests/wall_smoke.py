@@ -104,8 +104,13 @@ def check_page(page, label: str, problems: list[str]) -> None:
 class Fake:
     def __init__(self):
         self.calls = 0
+        self.broken = False
+        self.slow = False
+        self.usage = {"tokens": 1534200, "cost_usd": "4.12", "cost_complete": False}
 
     def capture(self) -> bytes:
+        if self.broken:
+            raise OSError("synthetic capture failure")
         self.calls += 1
         shade = (self.calls * 37) % 200
         row = bytes((shade, 120, 200 - shade)) * 320 + bytes((20, 20, 20)) * 320
@@ -117,22 +122,25 @@ class Fake:
         def broken():
             raise OSError("synthetic missing source")
 
+        def health():
+            if self.slow:
+                time.sleep(2)
+            return {
+                "cpu_percent": 12.5,
+                "memory_used_bytes": 6 * 2**30,
+                "memory_total_bytes": 16 * 2**30,
+            }
+
         return Wall(
             readers={
-                "health": lambda: {
-                    "cpu_percent": 12.5,
-                    "memory_used_bytes": 6 * 2**30,
-                    "memory_total_bytes": 16 * 2**30,
-                },
+                "health": health,
                 "agents": lambda: [
                     {"id": "claude-code", "name": "Claude Code"},
                     {"id": "proof", "name": UNTRUSTED},
                 ],
                 "usage": lambda: {
                     "day": datetime.now(UTC).strftime("%Y-%m-%d"),
-                    "tokens": 1534200,
-                    "cost_usd": "4.12",
-                    "cost_complete": False,
+                    **self.usage,
                 },
                 "backup": broken,
             },
@@ -193,6 +201,50 @@ def hidden_tab_stops_thumbnails(browser, url: str) -> dict:
     return {"hidden_requests": hidden, "resumed_requests": resumed, "emulated": True}
 
 
+def hiding_during_first_load_captures_nothing(browser, url: str, fake: Fake) -> int:
+    fake.slow = True
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    context.add_init_script(
+        VISIBILITY + "setTimeout(() => setVisibility('hidden'), 400);"
+    )
+    page = context.new_page()
+    requests = []
+    page.on("request", lambda r: THUMBNAIL in r.url and requests.append(r.url))
+    with page.expect_response(lambda r: r.url.endswith("/romper/api/wall")):
+        page.goto(url + "/romper/")
+    time.sleep(6)
+    context.close()
+    fake.slow = False
+    assert not requests, (
+        f"no capture when hidden before the first load ends ({requests})"
+    )
+    return len(requests)
+
+
+def failed_thumbnail_shows_the_alert(browser, url: str, fake: Fake) -> dict:
+    context, page, _ = open_wall(browser, url, SIZES["desktop"], "paper")
+    alert = page.locator("#error")
+    fake.broken = True
+    alert.wait_for(state="visible", timeout=15000)
+    text = alert.inner_text()
+    kept = page.locator(".thumb img").is_visible()
+    fake.broken = False
+    alert.wait_for(state="hidden", timeout=15000)
+    context.close()
+    assert kept, "the last good thumbnail stays on screen"
+    return {"alert": text, "image_kept": kept, "alert_cleared": True}
+
+
+def sub_cent_cost_is_not_zero(browser, url: str, fake: Fake) -> str:
+    fake.usage = {"tokens": 1200, "cost_usd": "0.004", "cost_complete": True}
+    context, page, _ = open_wall(browser, url, SIZES["desktop"], "paper")
+    today = page.locator(".tile", has_text="Today").inner_text()
+    context.close()
+    fake.usage = {"tokens": 1534200, "cost_usd": "4.12", "cost_complete": False}
+    assert "<$0.01" in today and "$0.00" not in today, f"sub-cent cost ({today!r})"
+    return "<$0.01"
+
+
 def run_local(args) -> dict:
     out = Path(args.out)
     fake = Fake()
@@ -215,6 +267,13 @@ def run_local(args) -> dict:
                     results["cases"][label] = {"first": first, "second": second}
                     context.close()
             results["hidden_tab"] = hidden_tab_stops_thumbnails(browser, url)
+            results["hidden_before_first_load"] = (
+                hiding_during_first_load_captures_nothing(browser, url, fake)
+            )
+            results["failed_thumbnail"] = failed_thumbnail_shows_the_alert(
+                browser, url, fake
+            )
+            results["sub_cent_cost"] = sub_cent_cost_is_not_zero(browser, url, fake)
             browser.close()
     finally:
         server.should_exit = True
@@ -280,48 +339,31 @@ class Tunnel:
                 process.wait(timeout=10)
 
 
-def properties(text: str) -> dict[str, str]:
-    return dict(line.partition("=")[::2] for line in text.splitlines() if "=" in line)
+def read_systemd(host: Host) -> tuple[bool, dict, dict]:
+    from romper.wall import SERVICE_PROPERTIES, TIMER_PROPERTIES, properties
 
-
-def utc(value: str) -> str | None:
-    parts = value.split()
-    return f"{parts[1]}T{parts[2]}Z" if len(parts) == 4 and parts[3] == "UTC" else None
-
-
-def check_backup(host: Host, backup: dict) -> dict:
     show = "systemctl show {} --timestamp=utc --property={}"
+    configured = host.run(
+        "sudo -n grep -cx ROMPER_BACKUP_CONFIGURED=true /etc/romper/romper.env || true"
+    ).strip()
     service = properties(
-        host.run(
-            show.format(
-                "romper-backup.service", "ActiveState,Result,ExecMainExitTimestamp"
-            )
-        )
+        host.run(show.format("romper-backup.service", SERVICE_PROPERTIES))
     )
-    timer = properties(
-        host.run(
-            show.format(
-                "romper-backup.timer", "LoadState,ActiveState,NextElapseUSecRealtime"
-            )
-        )
-    )
-    state = backup["state"]
-    finished = utc(service.get("ExecMainExitTimestamp", ""))
-    expected = {
-        "ok": service.get("Result") == "success" and finished is not None,
-        "failed": service.get("Result") != "success" and finished is not None,
-        "paused": timer.get("ActiveState") != "active",
-        "running": service.get("ActiveState") in ("activating", "active"),
-        "no-run-since-boot": finished is None,
-        "not-configured": True,
-    }
-    assert expected.get(state, False), f"backup state {state} matches systemd"
-    if state in ("ok", "failed"):
-        assert backup["last_finished"] == finished, "last backup time matches systemd"
-        assert backup["next_run"] == utc(timer.get("NextElapseUSecRealtime", "")), (
-            "next backup time matches systemd"
-        )
-    return {"state": state, "matches_systemd": True}
+    timer = properties(host.run(show.format("romper-backup.timer", TIMER_PROPERTIES)))
+    return configured == "1", service, timer
+
+
+def check_backup(host: Host, url: str) -> dict:
+    from romper.wall import backup_state
+
+    for _ in range(3):
+        before = read_systemd(host)
+        backup = fetch(url + "/romper/api/wall")["machines"][0]["backup"]
+        if read_systemd(host) == before:
+            expected = backup_state(*before)
+            assert backup == expected, f"backup {backup} matches systemd {expected}"
+            return {"state": backup["state"], "matches_systemd": True}
+    raise AssertionError("backup state stayed stable long enough to compare")
 
 
 def check_usage(host: Host, url: str) -> dict:
@@ -413,7 +455,7 @@ def run_host(args) -> dict:
             )
             assert 0 <= health["cpu_percent"] <= 100, "cpu percent is from 0 to 100"
             results["health"] = {"memory_total_matches": True, "cpu_in_range": True}
-            results["backup"] = check_backup(host, machine["backup"])
+            results["backup"] = check_backup(host, url)
             results["usage"] = check_usage(host, url)
             scratch = host.run("sudo -n -u romper mktemp -d").strip()
             results["agents"], created = check_agents(host, url, scratch)

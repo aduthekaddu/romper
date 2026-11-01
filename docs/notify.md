@@ -70,7 +70,7 @@ Claude Code sends a push when it needs permission, when it has waited for your i
 romper notify status
 ```
 
-`status` shows whether the relay runs and whether each hook line is in place. To see the pushes the topic received in the last 10 minutes, run this as root:
+`status` shows whether the relay runs and whether each hook line is in place. It reads the `romper` home, and re-runs itself with sudo when you are neither root nor `romper`. To see the pushes the topic received in the last 10 minutes, run this as root:
 
 ```sh
 # [host]

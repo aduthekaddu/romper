@@ -1,4 +1,5 @@
 import json
+import os
 import pwd
 import subprocess
 import sys
@@ -25,7 +26,7 @@ def register(subparsers) -> None:
     hook.add_argument("agent", choices=sorted(PARSERS))
     hook.add_argument("payload", nargs="?", default="")
     status = actions.add_parser("status", help="[host] Show the relay and hook wiring.")
-    status.add_argument("--home", type=Path, default=Path.home())
+    status.add_argument("--home", type=Path)
     recent = actions.add_parser(
         "recent", help="[host] List recent pushes on the topic."
     )
@@ -103,7 +104,14 @@ def _relay_state() -> str:
 
 
 def _status(args) -> None:
-    result = {"relay": _relay_state(), "hooks": dict(notify.wiring(args.home))}
+    try:
+        romper = pwd.getpwnam(desktop.USER).pw_uid
+    except KeyError:
+        romper = None
+    if os.geteuid() not in (0, romper):
+        services.become_root()
+    home = args.home or desktop.HOME
+    result = {"relay": _relay_state(), "hooks": dict(notify.wiring(home))}
     if args.json:
         print(json.dumps(result))
         return

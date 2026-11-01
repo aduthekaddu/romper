@@ -38,12 +38,11 @@ class Thumbnails:
 
     async def get(self) -> tuple[bytes, object]:
         async with self.lock:
-            now = self.wall.clock()
-            if self.last is None or now - self.last[1] >= MAX_AGE:
+            if self.last is None or self.wall.clock() - self.last[1] >= MAX_AGE:
                 png = await anyio.to_thread.run_sync(self.wall.capture)
                 if not png.startswith(b"\x89PNG"):
                     raise ValueError("capture returned no PNG")
-                self.last = (png, now)
+                self.last = (png, self.wall.clock())
             return self.last
 
 

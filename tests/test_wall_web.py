@@ -15,10 +15,12 @@ class Fake:
         self.now = START
         self.captures = 0
         self.broken = False
+        self.duration = timedelta(0)
 
     def capture(self) -> bytes:
         if self.broken:
             raise DesktopError("the desktop is not running")
+        self.now += self.duration
         self.captures += 1
         return b"\x89PNG" + bytes([self.captures])
 
@@ -109,6 +111,15 @@ def test_thumbnail_requests_within_two_seconds_share_one_capture(client, fake):
     third = client.get("/romper/api/wall/machines/host/thumbnail")
     assert fake.captures == 2
     assert third.headers["x-romper-captured-at"] == "2026-11-15T12:00:02Z"
+
+
+def test_a_slow_capture_is_still_shared_by_the_next_request(client, fake):
+    fake.duration = timedelta(seconds=3)
+    first = client.get("/romper/api/wall/machines/host/thumbnail")
+    second = client.get("/romper/api/wall/machines/host/thumbnail")
+    assert fake.captures == 1
+    assert second.headers["x-romper-captured-at"] == "2026-11-15T12:00:03Z"
+    assert second.content == first.content
 
 
 def test_nothing_is_captured_without_a_request(client, fake):

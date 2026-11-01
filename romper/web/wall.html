@@ -90,7 +90,7 @@ function h(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=
 function clock(iso){return new Date(iso).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})}
 function shortClock(iso){return new Date(iso).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false})}
 function gib(n){return (n/1073741824).toFixed(1)}
-function money(v){return '$'+Number(v).toFixed(2)}
+function money(v){const n=Number(v);if(n>0&&n<0.01)return '<$0.01';return '$'+n.toFixed(2)}
 function tokens(n){
   if(n>=1e9)return (n/1e9).toFixed(1)+'B tokens';
   if(n>=1e6)return (n/1e6).toFixed(1)+'M tokens';
@@ -160,7 +160,13 @@ function show(m){
   }else set(c.backup,'unknown');
 }
 
-function problem(text){alertBox.textContent=text;alertBox.hidden=false}
+const failing={state:false,thumbnail:false};
+function problem(part,failed){
+  failing[part]=failed;
+  if(failing.state)alertBox.textContent='Could not refresh the wall.';
+  else if(failing.thumbnail)alertBox.textContent='Could not refresh the desktop picture.';
+  alertBox.hidden=!failing.state&&!failing.thumbnail;
+}
 
 async function loadState(){
   try{
@@ -171,12 +177,13 @@ async function loadState(){
     machines=body.machines;
     for(const m of machines)show(m);
     wall.setAttribute('aria-busy','false');
-    alertBox.hidden=true;
+    problem('state',false);
     if(first)loadThumbnails();
-  }catch(e){problem('Could not refresh the wall.')}
+  }catch(e){problem('state',true)}
 }
 
 async function loadThumbnail(m){
+  if(document.visibilityState!=='visible')return;
   const c=card(m);
   try{
     const response=await fetch(m.thumbnail_url,{cache:'no-store'});
@@ -190,7 +197,8 @@ async function loadThumbnail(m){
       c.time.dateTime=captured;c.time.dataset.capturedAt=captured;
       c.time.textContent=clock(captured);c.time.hidden=false;
     }
-  }catch(e){c.none.hidden=false}
+    problem('thumbnail',false);
+  }catch(e){c.none.hidden=!c.img.hidden;problem('thumbnail',true)}
 }
 function loadThumbnails(){for(const m of machines)loadThumbnail(m)}
 
