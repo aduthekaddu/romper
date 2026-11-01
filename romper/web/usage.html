@@ -284,6 +284,7 @@ function groupBy(rows,key){const m=new Map();for(const r of rows){if(!m.has(r[ke
 function byPriced(m){return [...m.entries()].map(([k,rows])=>[k,rows,agg(rows)]).sort((x,y)=>y[2].priced-x[2].priced||y[2].tokens-x[2].tokens||String(x[0]).localeCompare(String(y[0])))}
 function slots(start,end,period){
   const out=[];let t=Date.parse(start);const e=Date.parse(end);
+  if(period==='month'){const d=new Date(t);t=Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),1)}
   while(t<e&&out.length<20000){
     out.push(t);
     const d=new Date(t);
@@ -464,7 +465,7 @@ function render(r){
   const marks=new Map();
   for(const c of r.coverage)if(c.status==='partial')marks.set(c.agent,'*');
 
-  const total=agg(r.buckets);
+  const total=agg([r.totals]);
   const agents=byPriced(groupBy(r.buckets,'agent'));
   const agentOrder=agents.map(([agent,,a])=>({agent,priced:a.priced}));
 
@@ -488,7 +489,7 @@ function render(r){
   ts.append(line('PRICED',money(total.priced)));
   if(partial.length)ts.append(line('INCOMPLETE *',plural(partial.length)));
   if(unpriced.length)ts.append(line('UNPRICED ?',plural(unpriced.length)));
-  const totalText=r.buckets.length?amount(total).text:'$0.00';
+  const totalText=amount(total).text;
   const g=h('div','tl grand');g.append(h('span','k','TOTAL'),h('span','v',totalText));
   ts.append(g,h('p','sub','API equivalent'));
   const tk=h('dl','tok');

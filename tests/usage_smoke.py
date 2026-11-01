@@ -279,7 +279,7 @@ def main():
         scratch = Path(temporary)
         home, database = scratch / "home", scratch / "usage.sqlite3"
         now = datetime.now(UTC)
-        seed(home, now.replace(hour=10, minute=5).isoformat())
+        seed(home, now.isoformat())
         env = os.environ | {
             "PYTHONPATH": str(ROOT) + os.pathsep + str(ROOT / "scripts")
         }

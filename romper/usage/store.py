@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS events (
     model TEXT NOT NULL, timestamp TEXT,
     input INTEGER NOT NULL, output INTEGER NOT NULL,
     cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL,
-    observed_at TEXT NOT NULL,
+    observed_at TEXT NOT NULL, conflict_at TEXT,
     PRIMARY KEY(machine, agent, event_id)
 );
 CREATE INDEX IF NOT EXISTS events_time ON events(timestamp, machine, agent, model);
@@ -177,6 +177,18 @@ class Ledger:
             if write:
                 connection.executescript(SCHEMA)
                 connection.execute("BEGIN IMMEDIATE")
+                columns = {
+                    row["name"]
+                    for row in connection.execute("PRAGMA table_info(events)")
+                }
+                if "conflict_at" not in columns:
+                    connection.execute("ALTER TABLE events ADD COLUMN conflict_at TEXT")
+                    connection.execute(
+                        """UPDATE events SET conflict_at=(
+                        SELECT observed_at FROM coverage
+                        WHERE coverage.machine=events.machine AND coverage.agent=events.agent
+                        AND reason='conflicting-accounting-records')"""
+                    )
             else:
                 connection.execute("BEGIN")
             yield connection
@@ -191,7 +203,6 @@ class Ledger:
         if not MACHINE.fullmatch(machine):
             raise ValueError("invalid machine identity")
         outcome = {"inserted": 0, "updated": 0, "unchanged": 0}
-        conflicts = set()
         with self._connection(write=True) as connection:
             for record in batch.records:
                 key = (machine, record.agent, record.event_id)
@@ -204,6 +215,9 @@ class Ledger:
                 )
                 counts = record.counts.values()
                 if old is not None:
+                    if record.observed_at < parse_time(old["observed_at"]):
+                        outcome["unchanged"] += 1
+                        continue
                     previous = tuple(old[field] for field in COUNT_FIELDS)
                     same_time = old["timestamp"] == timestamp
                     if (
@@ -214,18 +228,27 @@ class Ledger:
                         timestamp = min(old["timestamp"], timestamp)
                         same_time = True
                     if old["model"] != record.model or not same_time:
-                        conflicts.add(record.agent)
+                        connection.execute(
+                            "UPDATE events SET conflict_at=max(coalesce(conflict_at,?),?) WHERE machine=? AND agent=? AND event_id=?",
+                            (iso(record.observed_at), iso(record.observed_at), *key),
+                        )
                         outcome["unchanged"] += 1
                         continue
                     if counts == previous and timestamp == old["timestamp"]:
                         if record.observed_at > parse_time(old["observed_at"]):
                             connection.execute(
-                                "UPDATE events SET observed_at=? WHERE machine=? AND agent=? AND event_id=?",
-                                (iso(record.observed_at), *key),
+                                """UPDATE events SET observed_at=?,
+                                conflict_at=CASE WHEN conflict_at<? THEN NULL ELSE conflict_at END
+                                WHERE machine=? AND agent=? AND event_id=?""",
+                                (
+                                    iso(record.observed_at),
+                                    iso(record.observed_at),
+                                    *key,
+                                ),
                             )
                         outcome["unchanged"] += 1
                         continue
-                    if record.observed_at < parse_time(old["observed_at"]) or not all(
+                    if not all(
                         new >= prior
                         for prior, new in zip(previous, counts, strict=True)
                     ):
@@ -233,7 +256,14 @@ class Ledger:
                             prior >= new
                             for prior, new in zip(previous, counts, strict=True)
                         ):
-                            conflicts.add(record.agent)
+                            connection.execute(
+                                "UPDATE events SET conflict_at=max(coalesce(conflict_at,?),?) WHERE machine=? AND agent=? AND event_id=?",
+                                (
+                                    iso(record.observed_at),
+                                    iso(record.observed_at),
+                                    *key,
+                                ),
+                            )
                         outcome["unchanged"] += 1
                         continue
                     outcome["updated"] += 1
@@ -246,7 +276,9 @@ class Ledger:
                     ON CONFLICT(machine,agent,event_id) DO UPDATE SET
                     timestamp=excluded.timestamp,input=excluded.input,output=excluded.output,
                     cache_read=excluded.cache_read,cache_write=excluded.cache_write,
-                    observed_at=excluded.observed_at""",
+                    observed_at=excluded.observed_at,
+                    conflict_at=CASE WHEN events.conflict_at<excluded.observed_at
+                    THEN NULL ELSE events.conflict_at END""",
                     (
                         *key,
                         record.model,
@@ -255,6 +287,13 @@ class Ledger:
                         iso(record.observed_at),
                     ),
                 )
+            conflicts = {
+                row["agent"]
+                for row in connection.execute(
+                    "SELECT DISTINCT agent FROM events WHERE machine=? AND conflict_at IS NOT NULL",
+                    (machine,),
+                )
+            }
             for status in batch.coverage:
                 old = connection.execute(
                     "SELECT observed_at FROM coverage WHERE machine=? AND agent=?",
@@ -276,8 +315,8 @@ class Ledger:
                     )
             for agent in conflicts:
                 connection.execute(
-                    "UPDATE coverage SET status='partial',reason='conflicting-accounting-records' WHERE machine=? AND agent=? AND observed_at<=?",
-                    (machine, agent, iso(batch.collected_at)),
+                    "UPDATE coverage SET status='partial',reason='conflicting-accounting-records' WHERE machine=? AND agent=?",
+                    (machine, agent),
                 )
             for value in batch.quotas:
                 old = connection.execute(
@@ -479,15 +518,18 @@ class Ledger:
         value = []
         for provider in (agent,) if agent else AGENTS:
             aggregate = _zero()
+            statuses = {
+                row["machine"]: row["status"]
+                for row in value_coverage
+                if row["agent"] == provider
+            }
             for row in value_rows:
                 if row["agent"] == provider:
                     _add(aggregate, row)
-            statuses = [
-                row["status"] for row in value_coverage if row["agent"] == provider
-            ]
+                    statuses.setdefault(row["machine"], "unavailable")
             exact = (
                 bool(statuses)
-                and all(status == "complete" for status in statuses)
+                and all(status == "complete" for status in statuses.values())
                 and not aggregate["unpriced"]
             )
             monthly = plans.get(provider)
