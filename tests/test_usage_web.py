@@ -11,7 +11,8 @@ from romper.web.server import create_app
 
 
 @pytest.fixture
-def public(tmp_path):
+def public(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROMPER_HOSTNAME", "romper.example.com")
     database = tmp_path / "usage.sqlite3"
     now = datetime.now(UTC)
     ledger = Ledger(database)
@@ -33,7 +34,7 @@ def public(tmp_path):
             now,
         ),
     )
-    with TestClient(create_app(database)) as client:
+    with TestClient(create_app(database), base_url="http://localhost") as client:
         yield client, database
 
 
@@ -86,7 +87,7 @@ def test_public_report_rejects_invalid_or_duplicate_filters(public, query):
 
 def test_reading_uninstalled_ledger_creates_nothing(tmp_path):
     database = tmp_path / "missing/usage.sqlite3"
-    with TestClient(create_app(database)) as client:
+    with TestClient(create_app(database), base_url="http://localhost") as client:
         response = client.get("/romper/api/usage")
     assert response.status_code == 503
     assert not database.parent.exists()
@@ -98,6 +99,29 @@ def test_public_index_redirects_within_access_path(public):
         response = client.get(path, follow_redirects=False)
         assert response.status_code == 307
         assert response.headers["location"] == "/romper/usage"
+
+
+@pytest.mark.parametrize(
+    "path", ["/romper", "/romper/", "/romper/usage", "/romper/api/usage"]
+)
+@pytest.mark.parametrize("hostname", ["attacker.example.com", "localhost.example.com"])
+def test_public_routes_reject_rebinding_hosts(public, path, hostname):
+    client, _ = public
+    response = client.get(path, headers={"Host": hostname}, follow_redirects=False)
+    assert response.status_code == 400
+    assert "buckets" not in response.text
+    assert "Usage" not in response.text
+
+
+@pytest.mark.parametrize(
+    "hostname", ["localhost:8783", "127.0.0.1:18783", "romper.example.com"]
+)
+def test_public_routes_accept_configured_and_loopback_hosts(public, hostname):
+    client, _ = public
+    assert client.get("/romper/usage", headers={"Host": hostname}).status_code == 200
+    response = client.get("/romper/api/usage", headers={"Host": hostname})
+    assert response.status_code == 200
+    assert response.json()["totals"]["input"] == 100
 
 
 def test_report_models_remain_json_data(public):

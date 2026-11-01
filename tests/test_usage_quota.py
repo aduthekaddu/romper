@@ -1,5 +1,8 @@
 import json
 from datetime import UTC, datetime, timedelta
+from http.client import HTTPResponse
+from io import BytesIO
+from pathlib import Path
 
 from romper.usage import quota
 from romper.usage.model import Quota, QuotaWindow, iso
@@ -196,3 +199,92 @@ def test_expired_grok_login_never_calls_api_or_refreshes(tmp_path, monkeypatch):
     assert result.status == "unknown"
     assert result.reason == "login-expired"
     assert path.read_bytes() == original
+
+
+def test_truncated_grok_http_response_keeps_other_usage_and_marks_quota_unknown(
+    tmp_path, monkeypatch
+):
+    from romper.usage.parsers import collect
+
+    login = tmp_path / ".grok/auth.json"
+    login.parent.mkdir()
+    login.write_text(json.dumps({"account": {"key": "fixture-login"}}))
+    session = tmp_path / ".codex/sessions/usage.jsonl"
+    session.parent.mkdir(parents=True)
+    fixture = Path(__file__).parent / "fixtures/usage/codex.jsonl"
+    session.write_text(fixture.read_text())
+    capture = {
+        "rate_limits": {
+            "five_hour": {
+                "used_percentage": 25,
+                "resets_at": (NOW + timedelta(hours=2)).timestamp(),
+            }
+        }
+    }
+    quota.capture_claude(json.dumps(capture).encode(), tmp_path, now=NOW)
+
+    class Socket:
+        def makefile(self, *args):
+            return BytesIO(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{}"
+            )
+
+    class Opener:
+        def open(self, request, timeout):
+            response = HTTPResponse(Socket())
+            response.begin()
+            return response
+
+    monkeypatch.setattr(quota.urllib.request, "build_opener", lambda *args: Opener())
+    batch = collect(tmp_path, now=NOW)
+    quotas = {item.agent: item for item in batch.quotas}
+    assert len(quotas) == 6
+    assert quotas["grok"].status == "unknown"
+    assert quotas["claude"].status == "known"
+    assert quotas["claude"].windows[0].used_percent == 25
+    assert len(batch.records) == 2
+
+
+def test_collection_reads_codex_session_once_for_usage_and_latest_quota(
+    tmp_path, monkeypatch
+):
+    from romper.usage.parsers import collect
+
+    path = tmp_path / ".codex/sessions/usage.jsonl"
+    path.parent.mkdir(parents=True)
+    fixture = Path(__file__).parent / "fixtures/usage/codex.jsonl"
+    items = [
+        {
+            "timestamp": iso(at),
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {
+                    "primary": {
+                        "used_percent": percent,
+                        "resets_at": (NOW + timedelta(hours=2)).timestamp(),
+                    }
+                },
+            },
+        }
+        for at, percent in ((NOW, 35), (NOW - timedelta(minutes=2), 10))
+    ]
+    path.write_text(fixture.read_text() + json.dumps(items[0]) + "\n")
+    archive = tmp_path / ".codex/archived_sessions/older-quota.jsonl"
+    archive.parent.mkdir(parents=True)
+    archive.write_text(json.dumps(items[1]) + "\n")
+    original_open = Path.open
+    opens = []
+
+    def track_open(source, *args, **kwargs):
+        if source in (path, archive):
+            opens.append(source)
+        return original_open(source, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track_open)
+    batch = collect(tmp_path, now=NOW)
+    result = next(item for item in batch.quotas if item.agent == "codex")
+    assert result.observed_at == NOW
+    assert result.windows[0].used_percent == 35
+    assert len(batch.records) == 2
+    assert sorted(opens) == sorted((path, archive))
