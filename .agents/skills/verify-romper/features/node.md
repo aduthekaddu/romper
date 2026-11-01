@@ -8,7 +8,7 @@ The owner installs one desktop, opens it behind Cloudflare Access, and can stop 
 - `node.access` protects the public desktop and requires the Access AUD at tunnel ingress.
 - `node.loopback` allows romper and refuses other local accounts.
 - `node.lifecycle` stops and restarts the stream without replacing the desktop.
-- `node.uninstall` removes only resources whose ownership romper recorded.
+- `node.uninstall` removes resources romper recorded, plus its own CLI symlink and generated files under `/etc/romper`. It never removes reused Cloudflare resources.
 
 ## How to get to it (user POV)
 
@@ -16,9 +16,9 @@ Use `[mac] ./setup HOST`. Open `https://HOSTNAME` in a normal browser. Use `[hos
 
 ## Driving it with romper and host-diff
 
-Preconditions. Complete the host-session doctor. For installation proof, use the owner's existing private config and a private interactive terminal for missing credentials. Do not print `romper node env` or config files. Acquire the desktop before lifecycle or input tests.
+Preconditions. Complete the host-session doctor. For installation proof, use the owner's existing private config and a private interactive terminal for missing credentials. Do not print `romper node env` or config files. Acquire the desktop before lifecycle or input tests. Stream and tunnel may be stopped by the owner; record both units' enabled and active states, run `[host] sudo romper start` before Access or stream checks, and restore the original states at the end.
 
-1. `[mac]` Start the [host session](../references/host-session.md). For installer changes, run `./setup "$HOST"` from this PR's checkout privately. Record its exit and deployed head. For documentation verification against an existing deployment, skip setup and label that limit.
+1. `[mac]` Start the [host session](../references/host-session.md). For installer changes, run `./setup "$HOST"` from this PR's checkout privately. Record its exit, the Mac checkout SHA and the installed wheel version; the host records no commit. For documentation verification against an existing deployment, skip setup and label that limit.
 2. `[mac]` Read the public response and the Cloudflare API through host-side filters. These commands emit assertions only.
 
    ```sh
@@ -72,6 +72,6 @@ Preconditions. Complete the host-session doctor. For installation proof, use the
 ## Gotchas
 
 - The public request above runs on the host. For the plan's external browser boundary, also run `[mac] curl -sI https://HOSTNAME` privately using the owner's private hostname resolution, inspect its redirect, and report only the assertion. Never paste response headers.
-- `cloudflare --check` exits nonzero unless exactly one Allow policy exists. Its caller must still assert the reported Access, AUD, and OTP facts. Raw output contains hostname and policy emails.
+- `cloudflare --check` exits nonzero unless exactly one Allow policy exists, the team domain is present, and both tunnel ingress rules exist (the desktop rule and the `^/romper(?:/.*)?$` rule). A host deployed before slice 6 fails even with correct Access. Its caller must still assert the reported Access, AUD, and OTP facts. Raw output contains hostname and policy emails.
 - A normal SSH port forward connects to loopback as the SSH account and is refused. Use the existing smoke relay as romper.
 - For uninstall changes, use a disposable owner-authorized node inside its own host-session wrapper. Record unrelated state, run `[mac] uv run --locked romper uninstall "$HOST"`, and check owned units, nftables table, `/opt/romper`, sudoers, and polkit files are removed while unrelated state, the romper home, and Tailscale remain. Test `--cloudflare` only with disposable romper-created resources and verify reused resources survive. Do not run this on the owner's working desktop. Before removal, set `reuse_expected=1` and capture `[mac] ssh "$HOST" sudo -n romper apps expected > "$proof/expected.private"` for the wrapper. Report expected removal separately.

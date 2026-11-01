@@ -1,6 +1,6 @@
 # Computer-use MCP, slice 5
 
-Use the [host session](../references/host-session.md) before setup or desktop input. Require the doctor and the three desktop service checks. Acquire exclusive use of the desktop. Run this recipe serially with every other desktop recipe.
+Use the [host session](../references/host-session.md) before setup or desktop input. Require the doctor, the desktop and firewall service checks, and an active desktop session. The stream service is not needed for the MCP tools, but start it if the drive also uses the stream recipe. Acquire exclusive use of the desktop. Run this recipe serially with every other desktop recipe.
 
 ## Deploy and drive
 
@@ -13,13 +13,13 @@ Use the [host session](../references/host-session.md) before setup or desktop in
    uv run --locked python tests/mcp_smoke.py HOST --out "$proof/mcp"
    ```
 
-The script creates a dedicated named proof token through `romper token add`, initializes the official SDK client over Tailscale HTTPS, and lists exactly six tools. It calls `launch_app` for `chrome` and finds Chrome independently with `xdotool` over SSH. It opens a proof window before desktop input, calls `click` and reads back the pointer coordinates, calls `scroll`, uses `key` to focus the address bar, and calls `type` with `romper-audit-redaction-proof`. It then calls `screenshot` and requires a full-size PNG. It clears the marker without pressing Enter and saves another image.
+The script creates a dedicated named proof token through `romper token add`, initializes the official SDK client over Tailscale HTTPS, and lists exactly six tools. It calls `launch_app` for `chrome` and finds Chrome independently with `xdotool` over SSH. It opens a proof window before desktop input, calls `click` and reads back the pointer coordinates, calls `scroll`, uses `key` to focus the address bar, and calls `type` with `romper-audit-redaction-proof`. It then calls `screenshot` and requires a PNG of at least 1024x768. It clears the marker without pressing Enter and saves another image.
 
 Inspect `marker.private.png` locally. Require the synthetic marker in Chrome's address bar. Inspect `chrome.private.png` for Chrome and for private account names, URLs, and sign-in state before publication. Publish only a reviewed sanitized copy. Keep the raw images private.
 
-The script reads the audit independently over SSH. Require all six tools under its proof token name, the raw marker is absent, and the `type` entry contains only its length and SHA256. It checks root ownership and mode 0600. It revokes its token through the CLI and requires HTTP 401 on the next request through the same HTTP client. Cleanup revokes only that token and closes only proof-created Chrome windows.
+The script reads the audit independently over SSH. Require all six tools under its proof token name, the raw marker is absent, and the `type` entry contains only its length and SHA256. It checks root ownership and mode 0600. It revokes its token through the CLI and requires HTTP 401 on the next request through the same HTTP client. Cleanup revokes only that token and closes only proof-created Chrome windows. A closed Chrome window can leave Chrome running, so stop only a process this drive started, by recorded PID.
 
-Require the script's isolation checks. A loopback request as `romper` receives 401 without a token. Requests as nobody and ordinary root fail to connect. Neither the MCP loopback port nor the HTTPS port accepts a connection on the public host address. A request through `https://HOSTNAME/mcp` does not expose MCP. The script derives private connection values internally and prints assertions only. If the SSH alias does not resolve to a public IP, that public-address check is BLOCKED and needs a separately reviewed equivalent.
+Require the script's isolation checks. A loopback request as `romper` receives 401 without a token. Requests as nobody and ordinary root must make curl fail; the script treats any nonzero exit as refusal, so confirm `runuser` exists. The script posts plain HTTP to both ports on the public host address and requires the connection to fail; a TLS-only listener on the HTTPS port would not be detected by that probe. A request through `https://HOSTNAME/mcp` must return 401, 403, 404, or a redirect; that proves unauthenticated rejection, not that no route exists. The script derives private connection values internally and prints assertions only. If the SSH alias does not resolve to a public IP, that public-address check is BLOCKED and needs a separately reviewed equivalent.
 
 ## Compare host changes
 
