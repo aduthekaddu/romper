@@ -13,7 +13,7 @@ The owner creates encrypted snapshots, restores into a separate folder, and sees
 
 ## How to get to it (user POV)
 
-Setup enables backup only when configured. Use `[host] sudo romper backup now`, `list`, `sources`, `status`, `restore latest proof-backup`, `pause`, and `resume`. Restores appear under `/home/romper/restored/`. The owner saves the encryption key once through `[host] sudo romper backup save-key` in a private, unrecorded terminal.
+Setup enables backup only when configured. Use `[host] sudo romper backup now`, `list`, `sources`, `status`, `restore latest proof-backup`, `pause`, and `resume`. Restores appear under `/home/romper/restored/<UTC time>-<uuid>/`. The owner saves the encryption key once through `[host] sudo romper backup save-key` in a private, unrecorded terminal.
 
 ## Driving it with romper, restic, and backup_proof.py
 
@@ -44,17 +44,19 @@ Preconditions. Read [the live backup recipe](../../../../docs/backup-host-proof.
    ```
 
    These variables retain the raw JSON without displaying it. Require `created = true`, and match the created and restored snapshot IDs. The restore uses the ID returned by `backup now`, so a scheduled run cannot change which snapshot it restores. A paused no-op is a failure to exercise this journey. Record only synthetic marker digests and reviewed snapshot IDs outwardly. Do not manufacture a permission test by changing the live restore parent's mode.
-3. `[host]` Read snapshots independently with the same repository and credential files. This process never prints those values or personal metadata. It prints only count and a match assertion. Set the expected snapshot to the ID captured from `backup now` inside this host process, never to a guessed ID.
+3. `[host]` Run this in the same host shell as step 2, so `created_id` is still set. Read snapshots independently with the same repository and credential files. This process never prints those values or personal metadata. It prints only count and a match assertion. It receives the ID captured from `backup now`, never a guessed ID.
 
    ```sh
    # [host]
-   sudo /usr/bin/python3 - <<'PY'
-   import json, os, pathlib, subprocess, tomllib
+   sudo /usr/bin/python3 - "$created_id" <<'PY'
+   import json, os, pathlib, subprocess, sys, tomllib
+   created_id = sys.argv[1]
    data = tomllib.loads(pathlib.Path('/etc/romper/romper.toml').read_text())['backup']
    created = subprocess.run(['romper', 'backup', 'list', '--json'], capture_output=True)
    assert created.returncode == 0, 'CLI snapshot readback failed'
    cli_ids = {row['id'] for row in json.loads(created.stdout)}
    assert cli_ids, 'No current-machine snapshots'
+   assert any(str(found).startswith(created_id) for found in cli_ids), 'created snapshot missing from CLI list'
    env = {k: v for k, v in os.environ.items() if not k.startswith(('RESTIC_', 'AWS_', 'B2_', 'AZURE_', 'OS_'))}
    env['RESTIC_REPOSITORY'] = data['repository']
    env['RESTIC_PASSWORD_FILE'] = '/etc/romper/secrets/backup-password'
@@ -64,14 +66,16 @@ Preconditions. Read [the live backup recipe](../../../../docs/backup-host-proof.
    result = subprocess.run(['/opt/romper/bin/restic', 'snapshots', '--json'], env=env, capture_output=True)
    assert result.returncode == 0, 'Independent restic snapshot read failed'
    rows = json.loads(result.stdout)
-   assert cli_ids <= {row['id'] for row in rows}, 'Independent snapshots differ'
+   independent_ids = {row['id'] for row in rows}
+   assert cli_ids <= independent_ids, 'Independent snapshots differ'
+   assert any(str(found).startswith(created_id) for found in independent_ids), 'created snapshot missing from independent readback'
    print('PASS independent repository readback agrees with all CLI snapshot IDs')
    print('Independent snapshot count:', len(rows))
    PY
    ```
 
-   Also verify that the specific ID recorded at creation belongs to the matched CLI IDs. This prevents an older valid snapshot from substituting for this action.
-4. `[host]` Inspect installed schedules and run the monthly check. Capture journal and status privately, not in tool output.
+   The created-ID assertion prevents an older valid snapshot from substituting for this action.
+4. `[mac]` Inspect installed schedules and run the monthly check. Capture journal and status privately, not in tool output.
 
    ```sh
    # [mac]
@@ -81,7 +85,7 @@ Preconditions. Read [the live backup recipe](../../../../docs/backup-host-proof.
    ssh "$HOST" sudo -n romper backup status --json >"$proof/backup-status.private" 2>&1
    ```
 
-   Both timers need a future next-run time. The new journal entry must say `PASS: restored sample checksum matches the repository`. Require `restore_check.ok = true`, a fresh `time`, the same PASS `message`, and a nonempty `sha256` in status. The separate marker roundtrip above compares the original and restored digests. A preexisting PASS or a successful unit-file inspection does not prove this invocation.
+   Both timers need a future next-run time. The new journal entry must contain `PASS: restored sample checksum matches the repository`. The text sits inside the command's JSON output, so match the substring, not a whole line. Require `restore_check.ok = true`, a fresh `time`, the same PASS `message`, and a nonempty `sha256` in status. The separate marker roundtrip above compares the original and restored digests. A preexisting PASS or a successful unit-file inspection does not prove this invocation.
 5. `[host]` When pause behavior is affected, record the initial state, run `sudo romper backup pause`, require both timers disabled, and require `now` and `prune` to report paused without mutation. Run `sudo romper backup resume` only if the initial state was active. Require both next-run times again. `[mac]` Rerun `./setup "$HOST"` privately when installer persistence is affected and recheck schedule and pause state. Restore the initial state before ending the wrapper. Do not prune the live repository for a test.
 6. Run the existing isolated retention proof, with restic on PATH and a new output directory. This command is local development work and needs no host.
 
@@ -89,7 +93,7 @@ Preconditions. Read [the live backup recipe](../../../../docs/backup-host-proof.
    uv run --locked python tests/backup_proof.py --out "$proof/backup-local" >"$proof/backup-local.log" 2>&1
    ```
 
-   Require exit zero. `result.json` must report a matching restored SHA256 and independent snapshot readback. `retention.json` must have 40 seeded snapshots and exactly equal expected and observed ID sets. The script drives `backup prune --repo` against its own throwaway repository, with a synthetic key. The fixture uses the default 24 hourly, 7 daily, 4 weekly, and 6 monthly policy. If this change alters the policy, update the existing proof to cover it before claiming that policy passed.
+   Require exit zero. `result.json` must have equal `expected_sha256` and `restored_sha256`, `independent_snapshot_readback = true`, and `retention_seeded = 40`. `retention.json` must have `seeded = 40` and equal `expected_ids` and `observed_ids`. The script drives `backup prune --repo` against its own throwaway repository, with a synthetic key. The fixture uses the default 24 hourly, 7 daily, 4 weekly, and 6 monthly policy. If this change alters the policy, update the existing proof to cover it before claiming that policy passed.
 7. `[host]` For source-selection changes, run `sudo romper backup sources --json` privately. Use an actual returned label for `backup list --source-machine` and `backup restore latest proof-backup --source-machine` only when that source has the synthetic path. Confirm a separate restore and unchanged source snapshots. Do not select a source for retention. An absent legacy or second source makes that recovery path BLOCKED.
 8. Remove only this run's remaining synthetic marker if creation succeeded. Keep the verified restore until owner inspection. The local script removes its temporary data, repositories, and key on exit. Confirm `result.json`, `retention.json`, and the transcript survive. Finish the host session after cleanup and require its comparison PASS.
 

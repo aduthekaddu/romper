@@ -15,13 +15,13 @@ Read `AGENTS.md`, the affected slice in [docs/plan.md](../../../docs/plan.md), a
 | Node, installer, ownership, firewall, Access, stream, desktop, catalog, or backup behavior | Level 1 and Level 3 for every affected feature. |
 | MCP | Level 1 and the [MCP Level 3 recipe](features/mcp.md). |
 | Usage | Level 1 and the [usage Level 3 recipe](features/usage.md). Local proof supplements live checks. |
-| Wall or fast lane | Level 1 and the corresponding Level 3 recipe. These slices are currently blocked by missing implementations. |
+| Wall or fast lane | Level 1 and the [planned-slice recipes](references/planned-slices.md). Slices 7 and 8 have no code yet, so each recipe stops at its implementation gate and reports BLOCKED. |
 
 Level 1 proves local checks. It cannot establish live Access, installed apps, timers, an external backup, or isolation on the shared host. A local restic proof adds useful coverage but never replaces Level 3. When a change crosses slices, cover each affected row in the [feature map](features/README.md).
 
 ## Privacy and host ownership
 
-Use only `HOST`, `HOSTNAME`, and `example.com` for private connection values in instructions and reports. For this checkout, resolve `HOST` through the existing SSH alias `romper`. Do not print SSH configuration or its resolved address.
+Use only `HOST`, `HOSTNAME`, `TAILNET_HOST`, `TOPIC`, and `example.com` for private connection values in instructions and reports. For this checkout, resolve `HOST` through the existing SSH alias `romper`. Do not print SSH configuration or its resolved address.
 
 Never paste real IP addresses, emails, tokens, personal paths, or values from `romper.toml` or `/etc/romper/secrets/` into tool output, logs for publication, screenshots, or PR comments. Keep secret entry in an owner's private, unrecorded terminal. Keep credentials on the host. Do not run `set -x`, print environment variables, or record setup prompts. Parse private values inside the host process and emit only explicit assertions. Do not capture the key shown by `backup save-key`.
 
@@ -37,7 +37,7 @@ Level 1 needs uv, ShellCheck, gitleaks, and restic on PATH, at the versions docu
 
 For Level 3, use one owner-authorized Ubuntu 24.04 x86_64 host. Acquire exclusive use of its desktop before input or resize tests. Separate worktrees do not isolate the one desktop, pointer, app state, system services, or backup schedules. Run smoke scripts serially.
 
-For a fresh or runtime-changed deployment, start the [host session](references/host-session.md) before `[mac] ./setup HOST`. Setup reads the existing gitignored config, builds and copies this checkout, then installs it. The owner supplies missing credentials privately. Do not deploy for a docs-only proof. A static `--version` is not proof that the host contains this PR's code. Record which checkout was actually deployed.
+For a fresh or runtime-changed deployment, start the [host session](references/host-session.md) before `[mac] ./setup HOST`. Setup reads the existing gitignored config, builds and copies this checkout, then installs it. The owner supplies missing credentials privately. Do not deploy for a docs-only proof. A static `--version` is not proof that the host contains this PR's code. The host records no commit, so record the Mac checkout SHA and the installed wheel version, and compare installed files when the change is runtime-relevant.
 
 Ready means the doctor passes and the affected feature's preconditions hold. Missing host, SSH access, credentials, consent to drive the desktop, or implementation means **BLOCKED**. State the missing prerequisite and stop that Level 3 path. Do not substitute a mock or claim the slice passed.
 
@@ -50,7 +50,7 @@ Run this read-only check first, and again whenever readiness is uncertain. Captu
 ssh -o BatchMode=yes -o ConnectTimeout=10 romper 'sudo -n true && test -x /opt/romper/bin/romper && . /etc/os-release && test "$VERSION_ID" = 24.04 && test "$(uname -m)" = x86_64 && /opt/romper/bin/romper --version'
 ```
 
-For desktop work, run `[host] systemctl is-active --quiet` separately for `romper-desktop.service`, `romper-stream.service`, and `romper-firewall.service`. Require all three to succeed. A single invocation with several names succeeds when any one is active. For backup, use the prerequisites in [backup](features/backup.md). Do not repair a shared instance by restarting unrelated services.
+For desktop work, run `[host] systemctl is-active --quiet` separately for `romper-desktop.service`, `romper-stream.service`, and `romper-firewall.service`. Require desktop and firewall to succeed. Stream must be active before a stream, apps, or MCP drive. If the owner left it stopped, record both units' enabled and active states, run `[host] sudo romper start`, and stop them again after the drive. A single invocation with several names succeeds when any one is active. For backup, use the prerequisites in [backup](features/backup.md). Do not repair a shared instance by restarting unrelated services.
 
 ## Drive
 

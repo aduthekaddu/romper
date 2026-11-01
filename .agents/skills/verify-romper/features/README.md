@@ -10,7 +10,8 @@ Read the relevant feature file before driving it. Every Level 3 path uses the [h
 | [Apps, slice 3](apps.md) | `[host] romper apps list --json --verify`, `[host] romper apps launch chrome`, `[mac] uv run --locked --group smoke python tests/apps_smoke.py HOST --out "$proof/apps"` | 3 |
 | [Backup, slice 4](backup.md) | `[host] romper backup now`, `restore`, `sources`, `status`, `pause`, `resume`; `uv run --locked python tests/backup_proof.py --out "$proof/backup-local"` | 3, with supplemental local proof |
 | [Computer-use MCP, slice 5](mcp.md) | `[host] romper token add NAME`, `token revoke NAME`, `mcp status`, `mcp publish`, `mcp unpublish`; `[mac] uv run --locked python tests/mcp_smoke.py HOST --out "$proof/mcp"` | 3 |
-| [Usage ledger, slice 6](usage.md) | `[host] romper usage refresh`, `show`, `plan`, `statusline`; `[mac] romper sync`; `tests/usage_smoke.py`, `tests/usage_parity.py` | 3, with supplemental local proof |
-| [Planned slices 7 and 8](../references/planned-slices.md) | Wall and hooks, WebRTC probe | 3, currently BLOCKED |
+| [Usage ledger, slice 6](usage.md) | `[host] romper usage refresh`, `show`, `plan`, `statusline`; `[mac] uv run --locked romper sync`; `tests/usage_smoke.py`, `tests/usage_parity.py` | 3, with supplemental local proof |
+| [Wall and notifications, slice 7](../references/planned-slices.md#slice-7-wall-and-notifications) | Gate files, local wall smoke, wall readbacks, push readback; the build must replace the stub with `features/wall.md` | 3, BLOCKED until the gate passes |
+| [WebRTC fast lane, slice 8](../references/planned-slices.md#slice-8-webrtc-fast-lane) | Gate files, predeclared CPU budget, both-lane probe, Serve comparison | 3, BLOCKED until the gate passes |
 
 Check the command modules and each script's `--help` when they change. A feature pass covers all its required entry points. Record unexercised paths separately. The local backup script reports an INCONCLUSIVE full slice by design. The app script's zero exit code does not establish that every catalog app was installed.

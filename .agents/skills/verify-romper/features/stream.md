@@ -4,8 +4,8 @@ The browser receives real video frames at normal and oversized viewports. Termin
 
 ## Sub-features
 
-- `stream.frames` receives frames at 1280x800 and 2830x1606.
-- `stream.clamp` caps a 2x display request at the configured maximum.
+- `stream.frames` receives frames at 1280x800, 2830x1606, and 2830x1606 at 2x device scale.
+- `stream.clamp` caps a 2x display request at the configured maximum. The smoke proves the client-side cap; `tests/test_stream.py` proves the server resize clamp.
 - `stream.desktop` shows the top bar and dock.
 - `stream.input` opens the dock terminal and creates a sudo proof marker through typed input.
 
@@ -33,7 +33,7 @@ uv run --locked --group smoke python tests/stream_smoke.py "$HOST" --out "$proof
 
 Default port and maximum size are 8780 and 3840x2160. If the configured values differ, pass the script's existing `--port`, `--max-width`, and `--max-height` flags with the observed numeric values. Do not dump config to discover them.
 
-Require exit zero and inspect `stream-smoke.json`. Each viewport must have positive fps, no waiting state, and an X screen size matching the expected clamped size within the script's tolerance. Inspect all three viewport screenshots for the top bar and dock. Inspect `terminal-open.png` and `terminal-typed.png` for the input action and result.
+Require exit zero and inspect `stream-smoke.json`. Each viewport must have positive fps, no waiting state, and an X screen size matching the expected clamped size within the script's ±16 px tolerance. Inspect all three viewport screenshots for the top bar and dock. Inspect `terminal-open.png` and `terminal-typed.png` for the input action and result.
 
 Read the side effect independently.
 
