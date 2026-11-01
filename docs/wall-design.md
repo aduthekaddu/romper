@@ -134,11 +134,11 @@ The relay is a separate unit instead of a route on the root MCP service. The MCP
 
 ## Risks and how the build checks them
 
-The hook payloads are the main unknown. The field names below are known from public documentation, but nobody has checked them against the pinned versions, Claude Code 2.1.304 and Codex 0.163.0. The build brief makes capturing real payloads the first step of the notification work. The parsers are written against those captured fixtures, not against this page.
+The hook payloads are the main unknown. The field names below are known from public documentation, but nobody has checked them against the pinned versions, Claude Code 2.1.304 and Codex 0.163.0. The first fixtures come from the Codex source at the pinned tag and from the Claude hooks reference, so fixture tests alone cannot prove that a real waiting event sends a push. The host proof closes that gap. With the owner's approval, it runs each pinned agent once with a run-created hook override that saves the real payload, then feeds that payload through the real hook to the relay. romper never edits the agents' settings files for this. If an agent is not signed in, or the owner declines, the push check for that agent is BLOCKED, not passed.
 
 - Claude Code's `Notification` hook is expected to send JSON on stdin with `hook_event_name` and a `notification_type`, such as `permission_prompt` or `idle_prompt`.
 - Codex's `notify` setting is expected to run a program with one JSON argument whose `type` is `agent-turn-complete`.
 
-Process matching for agents is the second unknown. Native binaries, Electron apps, and script-installed CLIs show up differently in `/proc`. The build brief requires one real process per installed agent on the host before the matcher is called done.
+Process matching for agents is the second unknown. Native binaries, Electron apps, and script-installed CLIs show up differently in `/proc`. With the owner's approval, the host proof starts every installed catalog agent that is not already running and requires the wall to list each one. An agent the wall misses fails the check by name.
 
 Local tests cover the readers, the backup states, scaling, the routes, the page, the parsers, the message table, the rate limit, the relay's peer check, and the hook's silent exit. Live proof also needs Access, a real desktop capture, a real push read back from the configured topic, socket permissions, and a host diff. Local fixtures cannot prove those.
