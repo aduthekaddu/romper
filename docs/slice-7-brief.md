@@ -202,7 +202,7 @@ Run every step inside one host session from `references/host-session.md`. Check 
    - As `romper`, `curl` the loopback web port at `/romper/`. Require a 307 to `/romper/usage`.
    - Run the existing `romper.mcp.capture` module as `romper` through `systemd-run --wait --pipe --collect` with the same sandbox properties as `romper-web.service`, and with `DISPLAY` and `XAUTHORITY` taken from the desktop session. Record whether it fails. Run it again with `-p BindReadOnlyPaths=/tmp/.X11-unix` and require a PNG. If the first run already succeeds, remove `BindReadOnlyPaths` from the unit and say so in the report.
    - Search the pinned Claude Code binary for the field names that the Claude fixtures use, such as `notification_type` and `permission_prompt`, without running it. Fix the fixtures and parsers if a name is missing.
-2. **Deploy.** Run `./setup HOST` from this checkout. It must not prompt for the topic. Record the deployed commit.
+2. **Deploy.** `[mac]` Run `./setup HOST` from this checkout. It must not prompt for the topic. Record the deployed commit.
 3. **Access.** `curl -sI https://HOSTNAME/romper/`, `/romper/api/wall`, and the thumbnail URL must each return a redirect to the Access login. As `nobody` on the host, `curl -m 3` to the web port must be refused.
 4. **Wall.** Run `tests/wall_smoke.py HOST --out DIR`. It reuses the relay from `tests/stream_smoke.py`. It must show the following, each checked against an independent readback over SSH:
    - The capture time advances between two reads 6 seconds apart, and the image is at most 640 pixels wide with more than one color.
