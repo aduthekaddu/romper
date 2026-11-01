@@ -23,6 +23,8 @@ from romper.config import Config
 from romper.mcp.audit import Audit
 from romper.mcp.tokens import Tokens
 from romper.mcp.tools import TOOLS, DesktopTools
+from romper.usage.store import Ledger
+from romper.web.server import private_sync_endpoint
 
 PRINCIPAL: ContextVar[str] = ContextVar("mcp_token_name")
 SOCKET = Path("/run/romper-mcp/http.sock")
@@ -40,14 +42,16 @@ class BearerGate:
             value for key, value in scope["headers"] if key.lower() == b"authorization"
         ]
         name = None
+        required_scope = "usage-sync" if scope["path"] == "/usage-sync" else "mcp"
         if len(headers) == 1:
             scheme, _, bearer = headers[0].decode("latin1").partition(" ")
             if scheme.lower() == "bearer" and bearer and " " not in bearer:
-                name = self.tokens.authenticate(bearer)
+                name = self.tokens.authenticate(bearer, scope=required_scope)
         if name is None:
             response = Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
             return await response(scope, receive, send)
         reset = PRINCIPAL.set(name)
+        scope["state"] = {**scope.get("state", {}), "token_name": name}
         try:
             return await self.app(scope, receive, send)
         finally:
@@ -62,6 +66,7 @@ def create_app(
     tailnet_host: str = "TAILNET_HOST",
     mcp_port: int = 8782,
     https_port: int = 8443,
+    ledger: Ledger | None = None,
 ):
     server = Server("romper")
     lock = anyio.Lock()
@@ -152,7 +157,18 @@ def create_app(
             await manager.handle_request(scope, receive, send)
 
     app = Starlette(
-        routes=[Route("/mcp", Endpoint(), methods=["GET", "POST", "DELETE"])],
+        routes=[
+            Route("/mcp", Endpoint(), methods=["GET", "POST", "DELETE"]),
+            Route(
+                "/usage-sync",
+                private_sync_endpoint(
+                    ledger,
+                    allowed_hosts=security.allowed_hosts,
+                    allowed_origins=security.allowed_origins,
+                ),
+                methods=["POST"],
+            ),
+        ],
         lifespan=lifespan,
     )
     logging.getLogger("mcp").setLevel(logging.WARNING)

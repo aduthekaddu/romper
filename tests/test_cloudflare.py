@@ -137,13 +137,18 @@ def test_access_is_verified_before_any_dns_record_exists(api, paths):
 
 def test_tunnel_requires_the_access_token_of_this_app(api, paths):
     state = provision(api, paths)
-    [rule, fallback] = api.ingress[state["tunnel_id"]]
-    assert rule["service"] == "http://127.0.0.1:8780"
-    assert rule["originRequest"]["access"] == {
+    [usage, desktop, fallback] = api.ingress[state["tunnel_id"]]
+    assert usage["path"] == r"^/romper(?:/.*)?$"
+    assert usage["service"] == "http://127.0.0.1:8783"
+    assert desktop["service"] == "http://127.0.0.1:8780"
+    assert "path" not in desktop
+    access = {
         "required": True,
         "teamName": "team",
         "audTag": ["aud-tag"],
     }
+    assert usage["originRequest"]["access"] == access
+    assert desktop["originRequest"]["access"] == access
     assert fallback == {"service": "http_status:404"}
 
 
@@ -271,6 +276,10 @@ def test_check_reads_access_and_ingress_back_without_writing(api, paths):
     assert facts["access_app_aud"] == "aud-tag"
     assert facts["tunnel_access_aud"] == ["aud-tag"]
     assert facts["tunnel_access_required"] is True
+    assert facts["tunnel_service"] == "http://127.0.0.1:8780"
+    assert facts["usage_service"] == "http://127.0.0.1:8783"
+    assert facts["usage_access_required"] is True
+    assert facts["usage_access_aud"] == ["aud-tag"]
     assert facts["policy_emails"] == ["you@example.com"]
     assert facts["allowed_idps_only_otp"] is True
     assert facts["team_domain"] == "team.cloudflareaccess.com"
@@ -287,3 +296,60 @@ def test_check_rejects_bypass_even_when_the_owner_policy_allows_otp(api, paths):
 
     with pytest.raises(CloudflareError, match="Access policy"):
         Provisioner(api, CONFIG, **paths).check()
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_ingress_readback_rejects_access_drift_on_either_origin(api, paths, index):
+    state = provision(api, paths)
+    api.ingress[state["tunnel_id"]][index]["originRequest"]["access"]["required"] = (
+        False
+    )
+    with pytest.raises(CloudflareError, match="ingress read back differs"):
+        Provisioner(api, CONFIG, **paths).verify_ingress(
+            "acct", state["tunnel_id"], "team", "aud-tag"
+        )
+
+
+def test_check_rejects_a_missing_usage_route(api, paths):
+    state = provision(api, paths)
+    api.ingress[state["tunnel_id"]].pop(0)
+    with pytest.raises(CloudflareError, match="both the desktop"):
+        Provisioner(api, CONFIG, **paths).check()
+
+
+def test_check_rejects_a_shadow_route_before_usage(api, paths):
+    state = provision(api, paths)
+    api.ingress[state["tunnel_id"]].insert(
+        0,
+        {
+            "hostname": CONFIG.hostname,
+            "path": "/romper/usage",
+            "service": "http://127.0.0.1:9999",
+        },
+    )
+    with pytest.raises(CloudflareError, match="ingress read back differs"):
+        Provisioner(api, CONFIG, **paths).check()
+
+
+def test_romper_adds_usage_to_its_existing_desktop_tunnel(api, paths):
+    state = provision(api, paths)
+    api.ingress[state["tunnel_id"]].pop(0)
+    provision(api, paths)
+    assert api.ingress[state["tunnel_id"]] == cloudflare.desired_ingress(
+        CONFIG, "team", "aud-tag"
+    )
+
+
+def test_unrecorded_desktop_tunnel_cannot_be_extended(api, paths):
+    api.tunnels["theirs"] = {
+        "id": "theirs",
+        "name": cloudflare.tunnel_name(CONFIG),
+        "config_src": "cloudflare",
+    }
+    api.ingress["theirs"] = cloudflare.desired_ingress(CONFIG, "team", "aud-tag")[1:]
+    with pytest.raises(CloudflareError, match="routes traffic elsewhere"):
+        provision(api, paths)
+    assert not any(
+        method == "PUT" and path.endswith("/configurations")
+        for method, path in api.calls
+    )

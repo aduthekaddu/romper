@@ -1,0 +1,19 @@
+[Unit]
+Description=romper usage ledger refresh
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=romper
+UMask=0027
+ExecStart=/opt/romper/bin/romper usage refresh --home /home/romper --database /var/lib/romper/usage/usage.sqlite3
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/var/lib/romper/usage
+TimeoutStartSec=5m

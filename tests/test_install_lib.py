@@ -204,6 +204,18 @@ def test_preflight_refuses_foreign_backup_units(tmp_path, name):
     assert run(tmp_path, f'own "$UNIT_DIR/{name}" && preflight').returncode == 0
 
 
+@pytest.mark.parametrize(
+    "name", ["romper-web.service", "romper-usage.service", "romper-usage.timer"]
+)
+def test_preflight_refuses_foreign_usage_units(tmp_path, name):
+    (tmp_path / "units").mkdir()
+    (tmp_path / "units" / name).write_text("[Unit]\n")
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert f"unit {name}" in result.stderr
+    assert run(tmp_path, f'own "$UNIT_DIR/{name}" && preflight').returncode == 0
+
+
 def test_backup_dropin_directory_is_not_adopted_through_a_link(tmp_path):
     (tmp_path / "units").mkdir()
     (tmp_path / "foreign").mkdir()

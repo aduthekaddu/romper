@@ -1,0 +1,10 @@
+[Unit]
+Description=romper usage refresh schedule
+
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=5m
+Unit=romper-usage.service
+
+[Install]
+WantedBy=timers.target

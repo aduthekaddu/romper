@@ -143,6 +143,14 @@ def desired_ingress(config: Config, team: str, aud: str) -> list[dict]:
     return [
         {
             "hostname": config.hostname,
+            "path": r"^/romper(?:/.*)?$",
+            "service": f"http://127.0.0.1:{config.web_port}",
+            "originRequest": {
+                "access": {"required": True, "teamName": team, "audTag": [aud]}
+            },
+        },
+        {
+            "hostname": config.hostname,
             "service": f"http://127.0.0.1:{config.stream_port}",
             "originRequest": {
                 "access": {"required": True, "teamName": team, "audTag": [aud]}
@@ -366,18 +374,12 @@ class Provisioner:
         host.write_private(self.token_path, token.encode() + b"\n")
         return tunnel_id
 
-    def verify_ingress(self, account: str, tunnel_id: str, team: str, aud: str) -> dict:
+    def verify_ingress(self, account: str, tunnel_id: str, team: str, aud: str) -> None:
         """Read the tunnel's ingress back: Access is required with this app's AUD."""
         path = f"/accounts/{account}/cfd_tunnel/{tunnel_id}/configurations"
         rules = _ingress(self.api.get(path))
         wanted = desired_ingress(self.config, team, aud)
         require(_same_rules(rules, wanted), "the tunnel ingress read back differs")
-        access = rules[0]["originRequest"]["access"]
-        require(
-            access.get("required") is True and access.get("audTag") == [aud],
-            "the tunnel does not require the Access app's token",
-        )
-        return access
 
     def dns(self, zone: str, tunnel_id: str) -> str:
         path = f"/zones/{zone}/dns_records"
@@ -434,8 +436,34 @@ class Provisioner:
             f"/accounts/{account}/cfd_tunnel/{self.state['tunnel_id']}/configurations"
         )
         rules = _ingress(self.api.get(path))
-        access = ((rules[0] if rules else {}).get("originRequest") or {}).get("access")
-        access = access or {}
+        desktop = [
+            rule
+            for rule in rules
+            if rule.get("hostname") == self.config.hostname and not rule.get("path")
+        ]
+        usage = [
+            rule
+            for rule in rules
+            if rule.get("hostname") == self.config.hostname
+            and rule.get("path") == r"^/romper(?:/.*)?$"
+        ]
+        require(
+            len(desktop) == len(usage) == 1,
+            "the tunnel must route both the desktop and /romper/ pages",
+        )
+        require(
+            _same_rules(
+                rules,
+                desired_ingress(
+                    self.config,
+                    team_domain.removesuffix(".cloudflareaccess.com"),
+                    (app or {}).get("aud"),
+                ),
+            ),
+            "the tunnel ingress read back differs",
+        )
+        access = (desktop[0].get("originRequest") or {}).get("access") or {}
+        usage_access = (usage[0].get("originRequest") or {}).get("access") or {}
         policies = self.app_policies(
             account, app or {"id": self.state["access_app_id"]}
         )
@@ -455,7 +483,11 @@ class Provisioner:
             "access_app_aud": (app or {}).get("aud"),
             "tunnel_access_aud": access.get("audTag"),
             "tunnel_access_required": access.get("required"),
-            "tunnel_service": (rules[0] if rules else {}).get("service"),
+            "tunnel_service": desktop[0].get("service"),
+            "usage_service": usage[0].get("service"),
+            "usage_path": usage[0].get("path"),
+            "usage_access_aud": usage_access.get("audTag"),
+            "usage_access_required": usage_access.get("required"),
             "policy_emails": emails,
             "allowed_idps_only_otp": (app or {}).get("allowed_idps")
             == [self.state["otp_idp_id"]],

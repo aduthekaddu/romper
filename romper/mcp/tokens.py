@@ -1,6 +1,7 @@
 import fcntl
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -11,6 +12,8 @@ from pathlib import Path
 from romper.provision import host
 
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+SCOPES = ("mcp", "usage-sync")
+DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 class Tokens:
@@ -39,7 +42,9 @@ class Tokens:
             )
         return self.directory / f"{name}.sha256"
 
-    def add(self, name: str) -> str:
+    def add(self, name: str, scope: str = "mcp") -> str:
+        if scope not in SCOPES:
+            raise ValueError("unsupported token scope")
         path = self._path(name)
         with self._lock():
             bearer = secrets.token_urlsafe(32)
@@ -51,7 +56,13 @@ class Tokens:
                 raise ValueError("a token with that name already exists") from None
             try:
                 with os.fdopen(fd, "w") as handle:
-                    handle.write(hashlib.sha256(bearer.encode()).hexdigest() + "\n")
+                    digest = hashlib.sha256(bearer.encode()).hexdigest()
+                    saved = (
+                        digest
+                        if scope == "mcp"
+                        else json.dumps({"sha256": digest, "scope": scope})
+                    )
+                    handle.write(saved + "\n")
                     handle.flush()
                     os.fsync(handle.fileno())
             except BaseException:
@@ -59,27 +70,49 @@ class Tokens:
                 raise
             return bearer
 
-    def authenticate(self, bearer: str) -> str | None:
-        if not bearer or len(bearer) > 256:
+    def _read(self, path: Path) -> tuple[str, str] | None:
+        if not NAME.fullmatch(path.stem):
+            return None
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "r") as handle:
+                info = os.fstat(handle.fileno())
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600
+                ):
+                    return None
+                saved = handle.read(257).strip()
+        except (OSError, UnicodeError):
+            return None
+        saved_scope = "mcp"
+        if saved.startswith("{"):
+            try:
+                record = json.loads(saved)
+            except ValueError:
+                return None
+            if not isinstance(record, dict) or record.keys() != {"sha256", "scope"}:
+                return None
+            saved, saved_scope = record["sha256"], record["scope"]
+        if (
+            saved_scope not in SCOPES
+            or not isinstance(saved, str)
+            or not DIGEST.fullmatch(saved)
+        ):
+            return None
+        return saved, saved_scope
+
+    def authenticate(self, bearer: str, scope: str = "mcp") -> str | None:
+        if scope not in SCOPES or not bearer or len(bearer) > 256:
             return None
         digest = hashlib.sha256(bearer.encode()).hexdigest()
         for path in self.directory.glob("*.sha256"):
-            if not NAME.fullmatch(path.stem):
+            record = self._read(path)
+            if record is None:
                 continue
-            try:
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-                with os.fdopen(fd, "r") as handle:
-                    info = os.fstat(handle.fileno())
-                    if (
-                        not stat.S_ISREG(info.st_mode)
-                        or info.st_uid != os.geteuid()
-                        or stat.S_IMODE(info.st_mode) != 0o600
-                    ):
-                        continue
-                    saved = handle.read(128).strip()
-            except (OSError, UnicodeError):
-                continue
-            if hmac.compare_digest(saved, digest):
+            saved, saved_scope = record
+            if saved_scope == scope and hmac.compare_digest(saved, digest):
                 return path.stem
         return None
 
@@ -94,7 +127,11 @@ class Tokens:
 
     def revoke_all(self) -> int:
         with self._lock():
-            paths = list(self.directory.glob("*.sha256"))
+            paths = [
+                path
+                for path in self.directory.glob("*.sha256")
+                if (record := self._read(path)) is not None and record[1] == "mcp"
+            ]
             for path in paths:
                 path.unlink()
             return len(paths)

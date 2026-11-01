@@ -4,7 +4,7 @@ A remote desktop where you and your agents work on a whole Linux machine from a 
 
 romper sets up an Ubuntu machine with a full desktop, streams it to your browser behind Cloudflare Access, and installs agent apps such as Claude Desktop, ChatGPT/Codex, Cursor and Hermes, along with their CLIs. Agents on other machines can drive the desktop through a computer-use MCP server over Tailscale. romper also keeps encrypted backups and tracks usage and cost across your agents and machines.
 
-Status: early development. The desktop node, app catalog, encrypted backup, and computer-use MCP server are implemented through slice 5. Live backup installation proof is pending. The usage ledger comes in a later slice. See [docs/plan.md](docs/plan.md) for the slices and [docs/decisions.md](docs/decisions.md) for the reasons behind them.
+Status: early development. The desktop node, app catalog, encrypted backup, computer-use MCP server, and usage ledger are implemented through slice 6. Live backup installation and usage proof are pending. See [docs/plan.md](docs/plan.md) for the slices and [docs/decisions.md](docs/decisions.md) for the reasons behind them.
 
 ## Install
 
@@ -65,6 +65,12 @@ Hermes Desktop has no published Linux build, so setup builds it from the same pi
 
 Agents on your Mac can drive the desktop over Tailscale with their own revocable bearer tokens. See [Connect an agent to the desktop](docs/mcp.md) for setup and the [threat model](docs/threat-model.md) for the access a token grants.
 
+### Usage
+
+Open `https://HOSTNAME/romper/usage` for token counts and API-equivalent cost by hour, day, or month. The host refreshes on a timer. `[mac]` Run `romper sync https://TAILNET_HOST:8443` when you want to add the Mac's local records. Sync prompts for a dedicated usage token and installs no Mac schedule. See [Track agent usage](docs/usage.md) for quotas, monthly plan values, and source limits.
+
+Cursor's local transcripts have no verified token counts, so its usage and quota remain `unknown`. Hermes exposes cumulative totals without per-call timestamps, so its historical hourly allocation remains `unknown`.
+
 ### Day to day
 
 - `[host]` `romper stop` stops streaming and keeps it off across reboots. The desktop session and its apps keep running. From the Mac, run it as `ssh ubuntu@HOST romper stop`.
@@ -83,6 +89,7 @@ Agents on your Mac can drive the desktop over Tailscale with their own revocable
 - `/etc/profile.d/romper-apps.sh`, which puts the CLIs on the `romper` account's PATH, and two AppArmor profiles that each let one binary use user namespaces for its sandbox: `romper-hermes-desktop` for Hermes Desktop, and `romper-codex-bwrap` for the bubblewrap that Codex runs its commands in, which only root and `romper` may run.
 - In the `romper` home folder: the Hermes checkout in `~/.hermes`, the keyring, and the dock's record of the launchers it added.
 - The `romper-mcp` service, a protected loopback MCP port, a root-private Unix socket, and one owned Tailscale Serve HTTPS entry. Token hashes stay under `/etc/romper/secrets/`; the audit log is `/var/log/romper/mcp-audit.jsonl`. Uninstall preserves hashes and audit records.
+- The `romper-web` service, its protected loopback port, the host-only `romper-usage` service and timer, and the private usage ledger under `/var/lib/romper/usage`. The existing Tailscale entry also carries scoped usage sync. Uninstall preserves the ledger.
 - An nftables table, `inet romper`. It lets only `romper` and `romper-tunnel` connect to romper's loopback ports. It changes no other table.
 - With `agent_root = true`, `/etc/sudoers.d/romper` and `/etc/polkit-1/rules.d/49-romper.rules`.
 

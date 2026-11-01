@@ -29,6 +29,8 @@ tunnel_metrics = 8781
 mcp = 8782
 # Dedicated Tailscale HTTPS port for MCP. It must be unused by other Serve entries.
 mcp_https = 8443
+# Protected loopback port for /romper/ browser pages.
+web = 8783
 
 [apps]
 # The apps setup installs from the catalog in catalog/: "all", or a list of
