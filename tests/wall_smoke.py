@@ -1,0 +1,483 @@
+"""[mac] Drive the machine wall in Chrome and check it against its sources.
+
+    uv run --locked --group smoke python tests/wall_smoke.py --local --out DIR
+    uv run --locked --group smoke python tests/wall_smoke.py HOST --out DIR
+
+--local serves the real app on loopback with a fake wall whose capture returns
+a new PNG on every call. It checks every theme at 1440, 1024 and 390 pixels
+wide, then requires a hidden tab to stop asking for thumbnails.
+
+HOST relays each browser connection through `ssh HOST sudo -u romper` to the
+web port, as tests/stream_smoke.py does. It checks the capture time, the
+image, health, backup, usage and every installed agent against independent
+readbacks over SSH. It starts any installed agent that is not running, then
+stops only the processes and tmux server it started. It needs sudo for your
+SSH user on the host.
+"""
+
+import argparse
+import json
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import mss.tools
+from playwright.sync_api import sync_playwright
+from stream_smoke import RELAY, Host
+from usage_ui_smoke import check_contrast, check_layout, watch
+
+SIZES = {"desktop": (1440, 900), "tablet": (1024, 768), "phone": (390, 844)}
+THEMES = ("paper", "night", "carbon")
+UNTRUSTED = '<img src=x onerror="window.__xss=1">'
+THUMBNAIL = "/romper/api/wall/machines/host/thumbnail"
+TMUX = "romper-wall-proof"
+
+
+def fetch(url: str) -> dict:
+    with urllib.request.urlopen(url, timeout=30) as response:
+        return json.loads(response.read())
+
+
+def open_wall(browser, url: str, size: tuple[int, int], theme: str):
+    context = browser.new_context(viewport={"width": size[0], "height": size[1]})
+    context.add_init_script(
+        f"try{{localStorage.setItem('romper-usage-theme','{theme}')}}catch(e){{}}"
+    )
+    page = context.new_page()
+    problems = watch(page)
+    page.goto(url + "/romper/")
+    page.locator("#wall[aria-busy='false']").wait_for(timeout=30000)
+    page.locator("time[data-captured-at]").wait_for(timeout=30000)
+    return context, page, problems
+
+
+def captured(page) -> str:
+    return page.locator("time[data-captured-at]").first.get_attribute(
+        "data-captured-at"
+    )
+
+
+def capture_advances(page, label: str) -> tuple[str, str]:
+    first = captured(page)
+    time.sleep(6)
+    deadline = time.monotonic() + 15
+    while (second := captured(page)) == first and time.monotonic() < deadline:
+        time.sleep(0.5)
+    assert second > first, f"{label}: capture time advances ({first} then {second})"
+    return first, second
+
+
+def image(page) -> dict:
+    return page.evaluate(
+        """() => {
+          const img = document.querySelector('.thumb img');
+          const canvas = document.createElement('canvas');
+          canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
+          const g = canvas.getContext('2d'); g.drawImage(img, 0, 0);
+          const data = g.getImageData(0, 0, canvas.width, canvas.height).data;
+          const colors = new Set();
+          for (let i = 0; i < data.length && colors.size < 50; i += 4 * 97)
+            colors.add(data[i] + ',' + data[i + 1] + ',' + data[i + 2]);
+          return {width: img.naturalWidth, height: img.naturalHeight, colors: colors.size};
+        }"""
+    )
+
+
+def check_page(page, label: str, problems: list[str]) -> None:
+    check_layout(page, label)
+    check_contrast(page, label)
+    assert page.evaluate("window.__xss") is None, f"{label}: no markup ran"
+    hrefs = page.eval_on_selector_all(
+        "a.open, a.thumb", "els => els.map(e => e.getAttribute('href'))"
+    )
+    assert hrefs == ["/", "/"], f"{label}: desktop links point at / ({hrefs})"
+    assert not problems, f"{label}: no console or CSP errors {problems}"
+
+
+class Fake:
+    def __init__(self):
+        self.calls = 0
+
+    def capture(self) -> bytes:
+        self.calls += 1
+        shade = (self.calls * 37) % 200
+        row = bytes((shade, 120, 200 - shade)) * 320 + bytes((20, 20, 20)) * 320
+        return mss.tools.to_png(row * 360, (640, 360))
+
+    def wall(self):
+        from romper.wall import Wall
+
+        def broken():
+            raise OSError("synthetic missing source")
+
+        return Wall(
+            readers={
+                "health": lambda: {
+                    "cpu_percent": 12.5,
+                    "memory_used_bytes": 6 * 2**30,
+                    "memory_total_bytes": 16 * 2**30,
+                },
+                "agents": lambda: [
+                    {"id": "claude-code", "name": "Claude Code"},
+                    {"id": "proof", "name": UNTRUSTED},
+                ],
+                "usage": lambda: {
+                    "day": datetime.now(UTC).strftime("%Y-%m-%d"),
+                    "tokens": 1534200,
+                    "cost_usd": "4.12",
+                    "cost_complete": False,
+                },
+                "backup": broken,
+            },
+            capture=self.capture,
+        )
+
+
+def serve_local(fake: Fake):
+    import uvicorn
+
+    from romper.web.server import create_app
+
+    with tempfile.TemporaryDirectory(prefix="romper-wall-") as scratch:
+        app = create_app(Path(scratch) / "usage.sqlite3", wall=fake.wall())
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 20
+    while not server.started:
+        assert time.monotonic() < deadline, "local wall server started"
+        time.sleep(0.05)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    return server, thread, f"http://127.0.0.1:{port}"
+
+
+VISIBILITY = """
+let visibility = 'visible';
+Object.defineProperty(document, 'visibilityState', {get: () => visibility});
+Object.defineProperty(document, 'hidden', {get: () => visibility !== 'visible'});
+window.setVisibility = value => {
+  visibility = value;
+  document.dispatchEvent(new Event('visibilitychange'));
+};
+"""
+
+
+def hidden_tab_stops_thumbnails(browser, url: str) -> dict:
+    # Playwright reports every tab as visible, so the page's own visibility
+    # state is replaced and the real visibilitychange event is sent.
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    context.add_init_script(VISIBILITY)
+    page = context.new_page()
+    page.goto(url + "/romper/")
+    page.locator("time[data-captured-at]").wait_for(timeout=30000)
+    requests = []
+    page.on("request", lambda r: THUMBNAIL in r.url and requests.append(r.url))
+    page.evaluate("setVisibility('hidden')")
+    time.sleep(12)
+    hidden = len(requests)
+    page.evaluate("setVisibility('visible')")
+    time.sleep(3)
+    resumed = len(requests) - hidden
+    context.close()
+    assert hidden == 0, f"no thumbnail requests while hidden ({hidden})"
+    assert resumed > 0, "thumbnail requests resume when visible again"
+    return {"hidden_requests": hidden, "resumed_requests": resumed, "emulated": True}
+
+
+def run_local(args) -> dict:
+    out = Path(args.out)
+    fake = Fake()
+    server, thread, url = serve_local(fake)
+    results = {"mode": "local", "cases": {}}
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel="chrome")
+            for name, size in SIZES.items():
+                for theme in THEMES:
+                    label = f"{name}-{theme}"
+                    context, page, problems = open_wall(browser, url, size, theme)
+                    first, second = capture_advances(page, label)
+                    backup = page.locator(".tile", has_text="Backup").inner_text()
+                    assert "unknown" in backup, f"{label}: a null section shows unknown"
+                    agents = page.locator(".tile", has_text="Agents").inner_text()
+                    assert UNTRUSTED in agents, f"{label}: agent names render as text"
+                    check_page(page, label, problems)
+                    page.screenshot(path=out / f"wall-{label}.png", full_page=True)
+                    results["cases"][label] = {"first": first, "second": second}
+                    context.close()
+            results["hidden_tab"] = hidden_tab_stops_thumbnails(browser, url)
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(10)
+    results["captures"] = fake.calls
+    return results
+
+
+class Tunnel:
+    """A local port whose connections reach a host loopback port as romper."""
+
+    def __init__(self, host: Host, port: int):
+        self.host = host
+        self.command = f"sudo -n -u romper python3 -c {shlex.quote(RELAY)} {port}"
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.processes: list[subprocess.Popen] = []
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self) -> None:
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            process = subprocess.Popen(
+                [*self.host.base(), self.command],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+            )
+            self.processes.append(process)
+            threading.Thread(target=self.up, args=(conn, process), daemon=True).start()
+            threading.Thread(
+                target=self.down, args=(conn, process), daemon=True
+            ).start()
+
+    @staticmethod
+    def up(conn, process) -> None:
+        try:
+            while data := conn.recv(65536):
+                process.stdin.write(data)
+                process.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            process.stdin.close()
+
+    @staticmethod
+    def down(conn, process) -> None:
+        try:
+            while data := process.stdout.read1(65536):
+                conn.sendall(data)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def close(self) -> None:
+        self.listener.close()
+        for process in self.processes:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
+
+
+def properties(text: str) -> dict[str, str]:
+    return dict(line.partition("=")[::2] for line in text.splitlines() if "=" in line)
+
+
+def utc(value: str) -> str | None:
+    parts = value.split()
+    return f"{parts[1]}T{parts[2]}Z" if len(parts) == 4 and parts[3] == "UTC" else None
+
+
+def check_backup(host: Host, backup: dict) -> dict:
+    show = "systemctl show {} --timestamp=utc --property={}"
+    service = properties(
+        host.run(
+            show.format(
+                "romper-backup.service", "ActiveState,Result,ExecMainExitTimestamp"
+            )
+        )
+    )
+    timer = properties(
+        host.run(
+            show.format(
+                "romper-backup.timer", "LoadState,ActiveState,NextElapseUSecRealtime"
+            )
+        )
+    )
+    state = backup["state"]
+    finished = utc(service.get("ExecMainExitTimestamp", ""))
+    expected = {
+        "ok": service.get("Result") == "success" and finished is not None,
+        "failed": service.get("Result") != "success" and finished is not None,
+        "paused": timer.get("ActiveState") != "active",
+        "running": service.get("ActiveState") in ("activating", "active"),
+        "no-run-since-boot": finished is None,
+        "not-configured": True,
+    }
+    assert expected.get(state, False), f"backup state {state} matches systemd"
+    if state in ("ok", "failed"):
+        assert backup["last_finished"] == finished, "last backup time matches systemd"
+        assert backup["next_run"] == utc(timer.get("NextElapseUSecRealtime", "")), (
+            "next backup time matches systemd"
+        )
+    return {"state": state, "matches_systemd": True}
+
+
+def check_usage(host: Host, url: str) -> dict:
+    for _ in range(3):
+        before = fetch(url + "/romper/api/wall")["machines"][0]["usage"]
+        assert before is not None, "usage is readable"
+        day = datetime.fromisoformat(before["day"]).replace(tzinfo=UTC)
+        start = day.strftime("%Y-%m-%dT00:00:00Z")
+        end = (day + timedelta(days=1)).strftime("%Y-%m-%dT00:00:00Z")
+        report = json.loads(
+            host.as_romper(
+                f"romper usage show --start {start} --end {end} --machine host --json"
+            )
+        )
+        totals = report["totals"]
+        tokens = sum(
+            totals[k] for k in ("input", "output", "cache_read", "cache_write")
+        )
+        after = fetch(url + "/romper/api/wall")["machines"][0]["usage"]
+        if after == before:
+            assert before["tokens"] == tokens, "today's tokens match romper usage show"
+            return {"day": before["day"], "tokens_match": True}
+    raise AssertionError("usage stayed stable long enough to compare")
+
+
+def romper_pids(host: Host) -> set[int]:
+    return {int(p) for p in host.run("pgrep -u romper || true").split()}
+
+
+def check_agents(host: Host, url: str, scratch: str) -> tuple[dict, list[str]]:
+    apps = json.loads(host.as_romper("romper apps list --json"))
+    agents = [a for a in apps if a["installed"] and a["id"] != "chrome"]
+    listed = {a["id"] for a in fetch(url + "/romper/api/wall")["machines"][0]["agents"]}
+    started_gui = []
+    before = romper_pids(host)
+    for app in agents:
+        if app["id"] in listed:
+            continue
+        if app["kind"] == "gui":
+            host.run(f"sudo -n romper apps launch --wait 20 {shlex.quote(app['id'])}")
+            started_gui.append(app)
+        else:
+            tmux = f"sudo -n -H -u romper tmux -L {TMUX}"
+            host.run(
+                f"{tmux} new-session -d -s {shlex.quote(app['id'])} -x 160 -y 48 "
+                f"-c {shlex.quote(scratch)} {shlex.quote(app['binary'])}"
+            )
+    deadline = time.monotonic() + 20
+    while True:
+        seen = {
+            a["id"] for a in fetch(url + "/romper/api/wall")["machines"][0]["agents"]
+        }
+        if all(a["id"] in seen for a in agents) or time.monotonic() > deadline:
+            break
+        time.sleep(1)
+    results = {
+        a["id"]: {"listed": a["id"] in seen, "started_by_run": a["id"] not in listed}
+        for a in agents
+    }
+    new = romper_pids(host) - before
+    binaries = {
+        host.run(f"readlink -f {shlex.quote(a['binary'])}").strip() for a in started_gui
+    }
+    created = []
+    for pid in sorted(new):
+        exe = host.run(f"sudo -n readlink /proc/{pid}/exe 2>/dev/null || true").strip()
+        if exe in binaries:
+            created.append(str(pid))
+    return results, created
+
+
+def run_host(args) -> dict:
+    out = Path(args.out)
+    results = {"mode": "host"}
+    with tempfile.TemporaryDirectory(prefix="romper-wall-") as temp:
+        host = Host(args.host, Path(temp) / "ssh")
+        host.open()
+        tunnel = None
+        scratch = None
+        created: list[str] = []
+        try:
+            tunnel = Tunnel(host, args.port)
+            url = f"http://127.0.0.1:{tunnel.port}"
+            machine = fetch(url + "/romper/api/wall")["machines"][0]
+            health = machine["health"]
+            mem_kib = host.run("awk '/^MemTotal:/ {print $2}' /proc/meminfo")
+            assert health["memory_total_bytes"] == int(mem_kib) * 1024, (
+                "memory total matches /proc/meminfo"
+            )
+            assert 0 <= health["cpu_percent"] <= 100, "cpu percent is from 0 to 100"
+            results["health"] = {"memory_total_matches": True, "cpu_in_range": True}
+            results["backup"] = check_backup(host, machine["backup"])
+            results["usage"] = check_usage(host, url)
+            scratch = host.run("sudo -n -u romper mktemp -d").strip()
+            results["agents"], created = check_agents(host, url, scratch)
+            client = host.as_romper(
+                f"curl -fsS --max-time 10 http://127.0.0.1:{args.stream_port}/"
+            )
+            results["stream_serves_client"] = "<html" in client.lower()
+            assert results["stream_serves_client"], "the stream port serves the client"
+            results["cases"] = {}
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(channel="chrome")
+                for name, size in SIZES.items():
+                    context, page, problems = open_wall(browser, url, size, "paper")
+                    first, second = capture_advances(page, name)
+                    picture = image(page)
+                    assert 0 < picture["width"] <= 640, "thumbnail is at most 640 wide"
+                    assert picture["colors"] > 1, "thumbnail has more than one color"
+                    check_page(page, name, problems)
+                    page.screenshot(path=out / f"wall-host-{name}.png", full_page=True)
+                    results["cases"][name] = {
+                        "first": first,
+                        "second": second,
+                        "image": picture,
+                    }
+                    context.close()
+                browser.close()
+        finally:
+            host.run(
+                f"sudo -n -H -u romper tmux -L {TMUX} kill-server 2>/dev/null || true"
+            )
+            if created:
+                host.run(f"sudo -n kill -TERM {' '.join(created)} 2>/dev/null || true")
+            if scratch:
+                host.run(f"sudo -n -u romper rm -rf {shlex.quote(scratch)}")
+            if tunnel:
+                tunnel.close()
+            host.close()
+    results["stopped_pids"] = len(created)
+    missing = [k for k, v in results["agents"].items() if not v["listed"]]
+    assert not missing, f"the wall lists every installed agent (missing {missing})"
+    return results
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("host", nargs="?", help="SSH destination of the host")
+    parser.add_argument("--local", action="store_true", help="use a fake wall")
+    parser.add_argument("--out", required=True, help="new folder for results")
+    parser.add_argument("--port", type=int, default=8783, help="host web port")
+    parser.add_argument("--stream-port", type=int, default=8780)
+    args = parser.parse_args()
+    if args.local == bool(args.host):
+        parser.error("give either --local or HOST")
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=False)
+    try:
+        results = run_local(args) if args.local else run_host(args)
+    except AssertionError as error:
+        print(f"FAIL: {error}")
+        return 1
+    (out / "wall-smoke.json").write_text(json.dumps(results, indent=2) + "\n")
+    print(f"PASS: {results['mode']} wall smoke; results in wall-smoke.json")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
