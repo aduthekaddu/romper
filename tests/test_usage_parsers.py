@@ -55,7 +55,7 @@ def test_codex_repeated_totals_model_change_copy_fork_and_archive(tmp_path):
     put(tmp_path, ".codex/sessions/parent.jsonl", "codex.jsonl")
     put(tmp_path, ".codex/archived_sessions/parent-copy.jsonl", "codex.jsonl")
     put(tmp_path, ".codex/sessions/child.jsonl", "codex-fork.jsonl")
-    records, status = codex.scan(tmp_path, NOW)
+    records, status, _ = codex.scan(tmp_path, NOW)
     assert status.status == "complete"
     assert len(records) == 3
     assert totals(records) == (190, 40, 60, 0)
@@ -64,7 +64,7 @@ def test_codex_repeated_totals_model_change_copy_fork_and_archive(tmp_path):
 
 def test_codex_unresolved_fork_and_unsupported_records_are_partial(tmp_path):
     put(tmp_path, ".codex/sessions/child.jsonl", "codex-fork.jsonl")
-    records, status = codex.scan(tmp_path, NOW)
+    records, status, _ = codex.scan(tmp_path, NOW)
     assert totals(records) == (0, 0, 0, 0)
     assert status.status == "partial"
     path = tmp_path / ".codex/sessions/unsupported.jsonl.zst"
@@ -154,7 +154,7 @@ def test_hermes_retains_per_model_counters_without_fake_hour(tmp_path):
 
 @pytest.mark.parametrize("parser", [claude, codex, grok, opencode, hermes])
 def test_missing_native_records_are_unavailable(tmp_path, parser):
-    records, status = parser.scan(tmp_path, NOW)
+    records, status, *_ = parser.scan(tmp_path, NOW)
     assert records == ()
     assert status.status == "unavailable"
 
@@ -173,12 +173,12 @@ def test_codex_cumulative_baseline_and_missing_events_are_not_exact(tmp_path):
     items = [json.loads(line) for line in path.read_text().splitlines()]
     items[2]["payload"]["info"]["total_token_usage"]["input_tokens"] = 240
     path.write_text("\n".join(json.dumps(item) for item in items[:3]) + "\n")
-    records, status = codex.scan(tmp_path, NOW)
+    records, status, _ = codex.scan(tmp_path, NOW)
     assert totals(records) == (100, 10, 40, 0)
     assert status.status == "partial"
     del items[2]["payload"]["info"]["last_token_usage"]
     path.write_text("\n".join(json.dumps(item) for item in items[:3]) + "\n")
-    records, status = codex.scan(tmp_path, NOW)
+    records, status, _ = codex.scan(tmp_path, NOW)
     assert records == ()
     assert status.status == "partial"
 
@@ -193,7 +193,7 @@ def test_codex_replayed_prefix_with_rewritten_timestamps_is_not_new_usage(tmp_pa
     for i, item in enumerate(inherited):
         item["timestamp"] = f"2026-10-28T11:00:00.00{i + 1}Z"
     path.write_text("\n".join(json.dumps(item) for item in items) + "\n")
-    records, status = codex.scan(tmp_path, NOW)
+    records, status, _ = codex.scan(tmp_path, NOW)
     assert totals(records) == (190, 40, 60, 0)
     assert status.status == "complete"
 
@@ -209,7 +209,7 @@ def test_codex_fork_keeps_own_request_with_same_counts_as_later_parent_request(
     child_items[-1]["payload"]["info"] = parent_items[-1]["payload"]["info"]
     child.write_text("\n".join(json.dumps(item) for item in child_items) + "\n")
 
-    records, status = codex.scan(tmp_path, NOW)
+    records, status, _ = codex.scan(tmp_path, NOW)
 
     assert len(records) == 3
     assert totals(records) == (200, 50, 60, 0)
@@ -223,7 +223,7 @@ def test_codex_fork_does_not_match_inherited_counts_under_another_model(tmp_path
     items[1]["payload"]["model"] = "gpt-5.4"
     child.write_text("\n".join(json.dumps(item) for item in items) + "\n")
 
-    records, status = codex.scan(tmp_path, NOW)
+    records, status, _ = codex.scan(tmp_path, NOW)
 
     assert totals(records) == (190, 40, 60, 0)
     assert status.status == "partial"
@@ -239,7 +239,7 @@ def test_codex_fork_without_a_replayed_prefix_keeps_its_own_first_request(tmp_pa
     own_items[-1]["payload"]["info"] = parent_items[2]["payload"]["info"]
     child.write_text("\n".join(json.dumps(item) for item in own_items) + "\n")
 
-    records, status = codex.scan(tmp_path, NOW)
+    records, status, _ = codex.scan(tmp_path, NOW)
 
     assert len(records) == 3
     assert totals(records) == (250, 40, 90, 0)
@@ -261,7 +261,7 @@ def test_codex_fork_uses_preserved_turn_ids_when_context_times_are_rewritten(
                 item["timestamp"] = "2026-10-28T11:00:00.001Z"
         path.write_text("\n".join(json.dumps(item) for item in items) + "\n")
 
-    records, status = codex.scan(tmp_path, NOW)
+    records, status, _ = codex.scan(tmp_path, NOW)
 
     assert len(records) == 3
     assert totals(records) == (190, 40, 60, 0)
@@ -276,7 +276,7 @@ def test_codex_fork_with_fully_rewritten_contexts_is_explicitly_partial(tmp_path
         item["timestamp"] = items[0]["timestamp"]
     child.write_text("\n".join(json.dumps(item) for item in items) + "\n")
 
-    records, status = codex.scan(tmp_path, NOW)
+    records, status, _ = codex.scan(tmp_path, NOW)
 
     assert totals(records) == (190, 40, 60, 0)
     assert status.status == "partial"
@@ -290,7 +290,7 @@ def test_codex_invalid_turn_identity_is_partial_without_stale_model_usage(tmp_pa
             item["payload"]["turn_id"] = ["invalid-turn"]
     path.write_text("\n".join(json.dumps(item) for item in items) + "\n")
 
-    records, status = codex.scan(tmp_path, NOW)
+    records, status, _ = codex.scan(tmp_path, NOW)
 
     assert records == ()
     assert status.status == "partial"
@@ -304,6 +304,6 @@ def test_codex_unknown_subagent_lineage_excludes_ambiguous_source(tmp_path):
         "subagent": {"thread_spawn": {"parent_thread_id": "parent-session"}}
     }
     path.write_text("\n".join(json.dumps(item) for item in items) + "\n")
-    records, status = codex.scan(tmp_path, NOW)
+    records, status, _ = codex.scan(tmp_path, NOW)
     assert records == ()
     assert status.status == "partial"

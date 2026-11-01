@@ -1,3 +1,4 @@
+import http.client
 import json
 import math
 import os
@@ -112,6 +113,29 @@ def _claude(home: Path, now: datetime) -> Quota:
         return _unknown("claude", now)
 
 
+def codex_record(item: dict) -> Quota | None:
+    try:
+        payload = item.get("payload")
+        limits = payload.get("rate_limits") if isinstance(payload, dict) else None
+        if not isinstance(limits, dict):
+            return None
+        observed = parse_time(item["timestamp"])
+        windows = tuple(
+            QuotaWindow(
+                key,
+                _percentage(limits[key]["used_percent"]),
+                parse_time(limits[key]["resets_at"]),
+            )
+            for key in ("primary", "secondary")
+            if isinstance(limits.get(key), dict)
+        )
+        if windows:
+            return Quota("codex", "known", "codex-session", observed, windows)
+    except (ValueError, TypeError, KeyError, OverflowError):
+        pass
+    return None
+
+
 def _codex(home: Path, now: datetime) -> Quota:
     best = None
     for directory in ("sessions", "archived_sessions"):
@@ -125,30 +149,11 @@ def _codex(home: Path, now: datetime) -> Quota:
                             item = json.loads(line)
                             if not isinstance(item, dict):
                                 continue
-                            payload = item.get("payload")
-                            limits = (
-                                payload.get("rate_limits")
-                                if isinstance(payload, dict)
-                                else None
-                            )
-                            if not isinstance(limits, dict):
-                                continue
-                            observed = parse_time(item["timestamp"])
-                            windows = tuple(
-                                QuotaWindow(
-                                    key,
-                                    _percentage(limits[key]["used_percent"]),
-                                    parse_time(limits[key]["resets_at"]),
-                                )
-                                for key in ("primary", "secondary")
-                                if isinstance(limits.get(key), dict)
-                            )
-                            if windows and (
-                                best is None or observed > best.observed_at
+                            value = codex_record(item)
+                            if value is not None and (
+                                best is None or value.observed_at > best.observed_at
                             ):
-                                best = Quota(
-                                    "codex", "known", "codex-session", observed, windows
-                                )
+                                best = value
                         except (ValueError, TypeError, KeyError, OverflowError):
                             continue
             except (OSError, UnicodeError):
@@ -217,6 +222,7 @@ def _grok(home: Path, now: datetime) -> Quota:
         TypeError,
         OverflowError,
         urllib.error.URLError,
+        http.client.HTTPException,
     ):
         return _unknown("grok", now)
 
@@ -238,11 +244,16 @@ def current(quota: Quota, now: datetime) -> Quota:
     return Quota(quota.agent, "known", quota.source, quota.observed_at, windows)
 
 
-def collect(home: Path, *, now: datetime | None = None) -> tuple[Quota, ...]:
+def collect(
+    home: Path,
+    *,
+    now: datetime | None = None,
+    codex_quota: Quota | None = None,
+) -> tuple[Quota, ...]:
     now = now or utc_now()
     known = {
         "claude": _claude(home, now),
-        "codex": _codex(home, now),
+        "codex": codex_quota if codex_quota is not None else _codex(home, now),
         "grok": _grok(home, now),
     }
     return tuple(

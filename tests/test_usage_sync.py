@@ -200,7 +200,7 @@ def test_wire_accepts_counts_from_local_parser(tmp_path, input_tokens):
     source.write_text(
         "".join(json.dumps(row | {"timestamp": now.isoformat()}) + "\n" for row in rows)
     )
-    records, coverage = codex.scan(tmp_path, now)
+    records, coverage, _ = codex.scan(tmp_path, now)
     assert coverage.status == "complete"
     original = Batch(tuple(records), (coverage,), (), now)
     decoded = decode_batch(encode_batch(original))

@@ -1,3 +1,4 @@
+import os
 import secrets
 import sqlite3
 from importlib.resources import files
@@ -5,6 +6,8 @@ from pathlib import Path
 
 import anyio
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
@@ -16,6 +19,10 @@ REPORT_FIELDS = {"period", "start", "end", "machine", "agent", "model"}
 
 
 def create_app(database: Path = DATABASE) -> Starlette:
+    allowed_hosts = ["localhost", "127.0.0.1"]
+    if hostname := os.environ.get("ROMPER_HOSTNAME"):
+        allowed_hosts.append(hostname)
+
     async def page(request):
         nonce = secrets.token_urlsafe(18)
         html = files("romper.web").joinpath("usage.html").read_text(encoding="utf-8")
@@ -56,12 +63,19 @@ def create_app(database: Path = DATABASE) -> Starlette:
         return RedirectResponse("/romper/usage", status_code=307)
 
     return Starlette(
+        middleware=[
+            Middleware(
+                TrustedHostMiddleware,
+                allowed_hosts=allowed_hosts,
+                www_redirect=False,
+            )
+        ],
         routes=[
             Route("/romper", index),
             Route("/romper/", index),
             Route("/romper/usage", page),
             Route("/romper/api/usage", report),
-        ]
+        ],
     )
 
 

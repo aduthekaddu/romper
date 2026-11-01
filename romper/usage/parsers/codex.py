@@ -2,7 +2,16 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from romper.usage.model import Counts, Record, identity, number, parse_time
+from romper.usage import quota
+from romper.usage.model import (
+    Counts,
+    Coverage,
+    Quota,
+    Record,
+    identity,
+    number,
+    parse_time,
+)
 from romper.usage.parsers.common import Source, model_name
 
 
@@ -26,8 +35,9 @@ def _counts(value: dict) -> Counts:
     )
 
 
-def scan(home: Path, now: datetime):
+def scan(home: Path, now: datetime) -> tuple[tuple[Record, ...], Coverage, Quota]:
     source = Source("codex", now)
+    latest_quota = None
     sessions: dict[str, tuple[str | None, datetime | None, list[Event]]] = {}
     paths = set((home / ".codex/sessions").glob("**/*.jsonl"))
     paths.update((home / ".codex/archived_sessions").glob("**/*.jsonl"))
@@ -47,6 +57,11 @@ def scan(home: Path, now: datetime):
         events: list[Event] = []
         seen: set[str] = set()
         for item in source.jsonl(path):
+            value = quota.codex_record(item)
+            if value is not None and (
+                latest_quota is None or value.observed_at > latest_quota.observed_at
+            ):
+                latest_quota = value
             payload = item.get("payload")
             if not isinstance(payload, dict):
                 continue
@@ -234,4 +249,8 @@ def scan(home: Path, now: datetime):
     for session in sessions:
         for event in lineage(session, set()).values():
             records[event.record.event_id] = event.record
-    return tuple(records.values()), source.coverage(records)
+    return (
+        tuple(records.values()),
+        source.coverage(records),
+        latest_quota or quota._unknown("codex", now),
+    )
