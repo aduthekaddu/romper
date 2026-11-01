@@ -1,0 +1,407 @@
+import io
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import urllib.error
+from pathlib import Path
+
+import pytest
+
+from romper import config, notify
+from romper.cli import main
+
+FIXTURES = Path(__file__).parent / "fixtures" / "notify"
+HOSTNAME = "romper.example.com"
+TARGET = notify.Target("https://ntfy.example.com", "TOPIC-proof-1", None)
+ROMPER = 4242
+ACCESS = {
+    "access": {"hostname": HOSTNAME, "zone": "example.com", "email": "you@example.com"}
+}
+
+
+def fixture(name: str) -> bytes:
+    return (FIXTURES / name).read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [("claude-permission.json", "permission"), ("claude-idle.json", "idle")],
+)
+def test_claude_waiting_notifications_become_events(name, kind):
+    assert notify.claude_event(fixture(name)) == notify.Event("claude", kind)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        fixture("claude-other.json"),
+        b"not json",
+        b"[]",
+        json.dumps({"hook_event_name": "Stop", "notification_type": "idle_prompt"}),
+    ],
+)
+def test_claude_payloads_that_do_not_wait_send_nothing(payload):
+    assert notify.claude_event(payload) is None
+
+
+def test_codex_turn_complete_becomes_an_event():
+    payload = fixture("codex-turn-complete.json").decode()
+    assert notify.codex_event(payload) == notify.Event("codex", "turn-done")
+
+
+@pytest.mark.parametrize(
+    "payload", [fixture("codex-other.json").decode(), "not json", "[]", ""]
+)
+def test_codex_payloads_that_do_not_wait_send_nothing(payload):
+    assert notify.codex_event(payload) is None
+
+
+def test_events_outside_the_message_table_are_rejected():
+    with pytest.raises(ValueError):
+        notify.Event("codex", "permission")
+
+
+@pytest.mark.parametrize(
+    ("event", "title"),
+    [
+        (notify.Event("claude", "permission"), "Claude Code needs permission"),
+        (notify.Event("claude", "idle"), "Claude Code is waiting for you"),
+        (notify.Event("codex", "turn-done"), "Codex is waiting for you"),
+    ],
+)
+def test_push_text_comes_from_the_message_table(event, title):
+    assert notify.push_for(event, HOSTNAME) == notify.Push(
+        title, "host", f"https://{HOSTNAME}/"
+    )
+
+
+@pytest.mark.parametrize(
+    "name", ["claude-permission.json", "claude-idle.json", "codex-turn-complete.json"]
+)
+def test_pushes_never_carry_payload_text(name):
+    raw = fixture(name)
+    event = notify.claude_event(raw) or notify.codex_event(raw.decode())
+    push = notify.push_for(event, HOSTNAME)
+    for value in (push.title, push.message, push.click):
+        assert "secret" not in value
+        assert "/home/romper" not in value
+
+
+def test_limiter_allows_one_push_per_agent_every_30_seconds():
+    now = [100.0]
+    limiter = notify.Limiter(clock=lambda: now[0])
+    claude = notify.Event("claude", "permission")
+    assert limiter.allow(claude)
+    now[0] = 129.9
+    assert not limiter.allow(notify.Event("claude", "idle"))
+    assert limiter.allow(notify.Event("codex", "turn-done"))
+    now[0] = 130.0
+    assert limiter.allow(claude)
+
+
+class Response(io.BytesIO):
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class Opener:
+    def __init__(self, body: bytes = b"{}", error: Exception | None = None):
+        self.requests = []
+        self.body = body
+        self.error = error
+
+    def __call__(self, request, timeout):
+        self.requests.append(request)
+        if self.error is not None:
+            raise self.error
+        return Response(self.body)
+
+
+def test_publish_posts_fixed_headers_to_the_topic():
+    opener = Opener()
+    push = notify.push_for(notify.Event("claude", "permission"), HOSTNAME)
+    notify.publish(push, TARGET, urlopen=opener)
+    [request] = opener.requests
+    assert request.full_url == "https://ntfy.example.com/TOPIC-proof-1"
+    assert request.get_method() == "POST"
+    assert request.data == b"host"
+    assert request.get_header("Title") == "Claude Code needs permission"
+    assert request.get_header("Click") == f"https://{HOSTNAME}/"
+    assert request.get_header("Authorization") is None
+
+
+def test_publish_sends_the_token_only_when_set():
+    opener = Opener()
+    target = notify.Target(TARGET.server, TARGET.topic, "tk_proof")
+    notify.publish(
+        notify.push_for(notify.Event("codex", "turn-done"), HOSTNAME),
+        target,
+        urlopen=opener,
+    )
+    assert opener.requests[0].get_header("Authorization") == "Bearer tk_proof"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        urllib.error.HTTPError(
+            "https://ntfy.example.com/TOPIC-proof-1", 403, "Forbidden", {}, None
+        ),
+        urllib.error.URLError("no route to ntfy.example.com/TOPIC-proof-1"),
+    ],
+)
+def test_publish_failures_hide_the_topic_and_token(error):
+    target = notify.Target(TARGET.server, TARGET.topic, "tk_proof")
+    push = notify.push_for(notify.Event("codex", "turn-done"), HOSTNAME)
+    with pytest.raises(notify.NotifyError) as raised:
+        notify.publish(push, target, urlopen=Opener(error=error))
+    assert "TOPIC-proof-1" not in str(raised.value)
+    assert "tk_proof" not in str(raised.value)
+
+
+def test_recent_lists_messages_from_the_poll_stream():
+    opener = Opener(fixture("ntfy-poll.jsonl"))
+    assert notify.recent(TARGET, "10m", urlopen=opener) == [
+        {
+            "time": "2026-11-01T21:53:30Z",
+            "title": "Claude Code needs permission",
+            "click": f"https://{HOSTNAME}/",
+        },
+        {
+            "time": "2026-11-01T21:53:50Z",
+            "title": "Codex is waiting for you",
+            "click": f"https://{HOSTNAME}/",
+        },
+    ]
+    url = opener.requests[0].full_url
+    assert url == "https://ntfy.example.com/TOPIC-proof-1/json?poll=1&since=10m"
+
+
+@pytest.mark.parametrize("since", ["10 m", "1;x", "", "99999m"])
+def test_recent_rejects_a_bad_duration(since):
+    with pytest.raises(ValueError):
+        notify.recent(TARGET, since, urlopen=Opener())
+
+
+@pytest.mark.parametrize("topic", ["", "has space", "a/b", "x" * 65, "TOPIC\n"])
+def test_bad_topics_are_rejected(topic):
+    with pytest.raises(ValueError):
+        notify.check_topic(topic)
+
+
+class Relay:
+    def __init__(self, path: Path, peer_uid: int = ROMPER):
+        self.path = path
+        self.peer_uid = peer_uid
+        self.pushes = []
+        self.delivered = threading.Event()
+        self.stop = threading.Event()
+        self.relay = notify.Relay(
+            path,
+            allowed={ROMPER},
+            limiter=notify.Limiter(),
+            deliver=self.deliver,
+            hostname=HOSTNAME,
+            peer=lambda conn: self.peer_uid,
+        )
+        self.relay.bind()
+        self.thread = threading.Thread(target=self.relay.serve, args=(self.stop,))
+        self.thread.start()
+
+    def deliver(self, push):
+        self.pushes.append(push)
+        self.delivered.set()
+
+    def raw(self, data: bytes) -> dict:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(str(self.path))
+            client.sendall(data)
+            return json.loads(client.makefile("rb").readline())
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(5)
+
+
+@pytest.fixture
+def relay():
+    directory = Path(tempfile.mkdtemp(prefix="rn", dir="/tmp"))
+    server = Relay(directory / "notify.sock")
+    yield server
+    server.close()
+    shutil.rmtree(directory)
+
+
+def test_relay_socket_is_group_writable_only(relay):
+    assert relay.path.stat().st_mode & 0o777 == 0o660
+
+
+def test_relay_accepts_an_event_and_delivers_its_push(relay):
+    reply = notify.send(notify.Event("claude", "permission"), relay.path)
+    assert reply == {"accepted": True}
+    assert relay.delivered.wait(2)
+    assert relay.pushes == [
+        notify.Push("Claude Code needs permission", "host", f"https://{HOSTNAME}/")
+    ]
+
+
+def test_relay_rate_limits_each_agent(relay):
+    notify.send(notify.Event("claude", "permission"), relay.path)
+    second = notify.send(notify.Event("claude", "idle"), relay.path)
+    assert second == {"accepted": False, "reason": "rate-limited"}
+    assert relay.delivered.wait(2)
+    assert len(relay.pushes) == 1
+
+
+def test_relay_refuses_other_users(relay):
+    relay.peer_uid = ROMPER + 1
+    reply = notify.send(notify.Event("claude", "permission"), relay.path)
+    assert reply == {"accepted": False, "reason": "forbidden"}
+    assert not relay.delivered.wait(0.3)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        b'{"agent": "claude", "kind": "permission", "text": "x"}\n',
+        b'{"agent": "claude", "kind": "turn-done"}\n',
+        b"[]\n",
+        b"not json\n",
+        b'{"agent": "claude", "kind": "' + b"p" * 600 + b'"}\n',
+    ],
+)
+def test_relay_rejects_anything_but_an_event(relay, line):
+    assert relay.raw(line) == {"accepted": False, "reason": "invalid"}
+    assert not relay.delivered.wait(0.2)
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="SO_PEERCRED is Linux")
+def test_peer_uid_reads_the_connected_user():
+    left, right = socket.socketpair(socket.AF_UNIX)
+    with left, right:
+        assert notify.peer_uid(left) == os.getuid()
+
+
+def _stdin(monkeypatch, data: bytes):
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+
+
+def test_hook_exits_zero_and_silent_without_a_relay(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(notify, "SOCKET", tmp_path / "missing.sock")
+    _stdin(monkeypatch, fixture("claude-permission.json"))
+    assert main(["notify", "hook", "claude"]) == 0
+    assert capsys.readouterr() == ("", "")
+
+
+def test_hook_sends_claude_events_to_the_relay(monkeypatch, capsys, relay):
+    monkeypatch.setattr(notify, "SOCKET", relay.path)
+    _stdin(monkeypatch, fixture("claude-idle.json"))
+    assert main(["notify", "hook", "claude"]) == 0
+    assert relay.delivered.wait(2)
+    assert relay.pushes[0].title == "Claude Code is waiting for you"
+    assert capsys.readouterr().out == ""
+
+
+def test_hook_sends_codex_events_from_the_last_argument(monkeypatch, capsys, relay):
+    monkeypatch.setattr(notify, "SOCKET", relay.path)
+    payload = fixture("codex-turn-complete.json").decode()
+    assert main(["notify", "hook", "codex", payload]) == 0
+    assert relay.delivered.wait(2)
+    assert relay.pushes[0].title == "Codex is waiting for you"
+    assert capsys.readouterr().out == ""
+
+
+def test_hook_sends_nothing_for_other_payloads(monkeypatch, relay):
+    monkeypatch.setattr(notify, "SOCKET", relay.path)
+    assert main(["notify", "hook", "codex", fixture("codex-other.json").decode()]) == 0
+    _stdin(monkeypatch, b"garbage")
+    assert main(["notify", "hook", "claude"]) == 0
+    assert not relay.delivered.wait(0.3)
+
+
+def _home(tmp_path, settings=None, codex=None) -> Path:
+    if settings is not None:
+        (tmp_path / ".claude").mkdir()
+        (tmp_path / ".claude" / "settings.json").write_text(settings)
+    if codex is not None:
+        (tmp_path / ".codex").mkdir()
+        (tmp_path / ".codex" / "config.toml").write_text(codex)
+    return tmp_path
+
+
+def _claude(command: str) -> str:
+    hook = {"type": "command", "command": command, "timeout": 5}
+    return json.dumps({"hooks": {"Notification": [{"hooks": [hook]}]}})
+
+
+def test_wiring_finds_the_documented_hook_lines(tmp_path):
+    home = _home(
+        tmp_path,
+        _claude("/opt/romper/bin/romper notify hook claude"),
+        'model = "x"\nnotify = ["romper", "notify", "hook", "codex"]\n',
+    )
+    assert notify.wiring(home) == {"claude": True, "codex": True}
+
+
+@pytest.mark.parametrize(
+    ("settings", "codex"),
+    [
+        (None, None),
+        ("{not json", "notify = ["),
+        (_claude("romper notify hook codex"), 'notify = ["romper", "notify"]\n'),
+        (json.dumps({"hooks": {"Notification": "x"}}), "[notify]\nx = 1\n"),
+    ],
+)
+def test_wiring_is_false_for_missing_wrong_or_malformed_settings(
+    tmp_path, settings, codex
+):
+    assert notify.wiring(_home(tmp_path, settings, codex)) == {
+        "claude": False,
+        "codex": False,
+    }
+
+
+def test_notify_settings_default_to_ntfy_sh():
+    parsed = config.parse(ACCESS | {"notify": {}})
+    assert parsed.notify == config.NotifyConfig("https://ntfy.sh", False)
+    assert parsed.env()["ROMPER_NOTIFY_CONFIGURED"] == "true"
+
+
+def test_notify_is_off_without_its_section():
+    parsed = config.parse(ACCESS)
+    assert parsed.notify is None
+    assert parsed.env()["ROMPER_NOTIFY_CONFIGURED"] == "false"
+
+
+def test_notify_server_drops_a_trailing_slash_and_keeps_the_token_flag():
+    parsed = config.parse(
+        ACCESS | {"notify": {"server": "https://ntfy.example.com/", "token": True}}
+    )
+    assert parsed.notify == config.NotifyConfig("https://ntfy.example.com", True)
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        {"server": "http://ntfy.sh"},
+        {"server": "https://you@example.com"},
+        {"server": "https://ntfy.sh/topic"},
+        {"server": "https://ntfy.sh?x=1"},
+        {"server": "ntfy.sh"},
+        {"server": 5},
+        {"token": "yes"},
+        {"topic": "x"},
+    ],
+)
+def test_bad_notify_settings_are_rejected(section):
+    with pytest.raises(config.ConfigError):
+        config.parse(ACCESS | {"notify": section})
