@@ -1,10 +1,12 @@
 import json
 import sys
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import usage_parity
+import usage_smoke
 from usage_parity import Inconclusive, reference
 from usage_smoke import browser_proof, seed
 
@@ -211,3 +213,35 @@ def test_browser_proof_rejects_empty_filtered_results(
     )
     with pytest.raises(AssertionError):
         browser_proof("http://localhost/romper/usage", tmp_path)
+
+
+@pytest.mark.parametrize("hour", [0, 9, 12])
+def test_smoke_seeds_syncable_usage_at_any_utc_hour(tmp_path, monkeypatch, hour):
+    from romper.sync import decode_batch, encode_batch
+    from romper.usage.parsers import collect
+
+    now = datetime(2026, 10, 29, hour, tzinfo=UTC)
+
+    class Clock:
+        @staticmethod
+        def now(timezone):
+            return now
+
+    class SeedChecked(Exception):
+        pass
+
+    original_seed = usage_smoke.seed
+
+    def check_seed(home, stamp):
+        original_seed(home, stamp)
+        received = decode_batch(encode_batch(collect(home, now=now)))
+        assert sum(item.counts.input for item in received.records) == 250
+        assert len(received.records) == 2
+        raise SeedChecked
+
+    monkeypatch.setattr(usage_smoke, "datetime", Clock)
+    monkeypatch.setattr(usage_smoke, "schedule", lambda: None)
+    monkeypatch.setattr(usage_smoke, "seed", check_seed)
+    monkeypatch.setattr(sys, "argv", ["usage_smoke.py", "--out", str(tmp_path / "out")])
+    with pytest.raises(SeedChecked):
+        usage_smoke.main()

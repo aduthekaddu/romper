@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -225,6 +226,104 @@ def check_contrast(page, label):
     assert not poor, f"{label}: text contrast at least 4.5:1 {poor}"
 
 
+def check_report_regressions(browser, url, out):
+    now = datetime(2026, 10, 28, 12, tzinfo=UTC)
+    with tempfile.TemporaryDirectory(prefix="romper-ui-reports-") as scratch:
+        ledger = Ledger(Path(scratch) / "usage.sqlite3")
+        ledger.ingest(
+            "host",
+            Batch(
+                (
+                    Record(
+                        "claude",
+                        identity("coverage-proof"),
+                        "claude-sonnet-4-6",
+                        now,
+                        Counts(100_000),
+                        now,
+                    ),
+                ),
+                (
+                    Coverage("claude", "complete", "", now),
+                    Coverage("codex", "partial", "source-unreadable", now),
+                ),
+                (),
+                now,
+            ),
+        )
+        cases = (
+            ("incomplete-total", ledger.report(now=now), "≥$0.30"),
+            ("empty-unknown", ledger.report(agent="codex", now=now), "?"),
+            ("complete-total", ledger.report(agent="claude", now=now), "$0.30"),
+            (
+                "partial-month",
+                ledger.report(
+                    period="month",
+                    start="2026-10-15",
+                    end="2026-11-01",
+                    agent="claude",
+                    now=now,
+                ),
+                "$0.30",
+            ),
+        )
+    failures = []
+    for label, report, expected in cases:
+        context = browser.new_context(
+            viewport={"width": 1440, "height": 900}, reduced_motion="reduce"
+        )
+        try:
+            page = context.new_page()
+            problems = watch(page)
+            page.route(
+                "**/romper/api/usage?**",
+                lambda route, _request, report=report: route.fulfill(json=report),
+            )
+            selection = {
+                "period": report["period"],
+                "start": report["start"][:10],
+                "end": report["end"][:10],
+            }
+            agents = {item["agent"] for item in report["coverage"]}
+            if len(agents) == 1:
+                selection["agent"] = next(iter(agents))
+            page.goto(url + "/romper/usage?" + urllib.parse.urlencode(selection))
+            settle(page)
+            hero = page.locator("#hero").inner_text()
+            total = (
+                page.get_by_role("region", name="Total")
+                .locator(".grand .v")
+                .inner_text()
+            )
+            passed = hero == total == expected
+            if label == "partial-month":
+                page.wait_for_function(
+                    "document.querySelector('.strip svg').children.length > 0"
+                )
+                buckets = page.locator("[data-bucket]").count()
+                readout = page.locator(".readout").inner_text()
+                passed = passed and buckets == 1 and "$0.30" in readout
+            else:
+                buckets, readout = None, None
+            page.screenshot(path=str(out / f"{label}.png"), full_page=True)
+            assert not problems, f"{label}: {problems}"
+            result = {
+                "case": label,
+                "hero": hero,
+                "total": total,
+                "expected": expected,
+                "buckets": buckets,
+                "readout": readout,
+                "pass": passed,
+            }
+            print(json.dumps(result), flush=True)
+            if not passed:
+                failures.append(label)
+        finally:
+            context.close()
+    assert not failures, f"report regressions: {failures}"
+
+
 def drive(url, out):
     from playwright.sync_api import sync_playwright
 
@@ -233,6 +332,7 @@ def drive(url, out):
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome", headless=True)
         try:
+            check_report_regressions(browser, url, out)
             for theme in THEMES:
                 for size, (width, height) in SIZES.items():
                     label = f"{theme}-{size}"

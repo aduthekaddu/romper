@@ -332,6 +332,169 @@ def test_incomparable_count_revisions_are_partial_without_mixed_maxima(tmp_path)
     assert result["coverage"][0]["status"] == "partial"
 
 
+def test_retained_conflict_survives_unrelated_scan_and_stale_replays(tmp_path):
+    path = tmp_path / "usage.db"
+    ledger = Ledger(path)
+    ledger.ingest("host", batch(record()))
+    ledger.ingest("sync-other", batch(record("other-machine")))
+    ledger.ingest(
+        "host",
+        batch(
+            record("other-agent", agent="codex", model="gpt-5.4", counts=Counts(100)),
+            agent="codex",
+        ),
+    )
+    ledger.set_plan("claude", Decimal(20))
+    disputed = NOW + timedelta(minutes=1)
+    ledger.ingest(
+        "host",
+        batch(record(counts=Counts(90, 15, 20, 5), observed=disputed), now=disputed),
+    )
+    for observed in (None, NOW, disputed):
+        ledger = Ledger(path)
+        later = NOW + timedelta(minutes=2)
+        records = [record("unrelated", counts=Counts(1), observed=later)]
+        if observed is not None:
+            records.append(record(observed=observed))
+        ledger.ingest("host", batch(*records, now=later))
+        result = report(Ledger(path, read_only=True), machine="host")
+        assert result["totals"]["input"] == 101
+        assert result["coverage"][0]["status"] == "partial"
+        assert result["coverage"][0]["reason"] == "conflicting-accounting-records"
+        assert result["totals"]["cost_usd"] is None
+        assert result["value"][0]["ratio"] is None
+        assert report(ledger, machine="sync-other")["totals"]["cost_usd"] is not None
+        assert ledger.report(now=NOW, agent="codex")["totals"]["cost_usd"] is not None
+
+    corrected = NOW + timedelta(minutes=3)
+    ledger.ingest(
+        "host",
+        batch(record(counts=Counts(110, 20, 20, 5), observed=corrected), now=corrected),
+    )
+    result = report(Ledger(path, read_only=True), machine="host")
+    assert result["totals"]["input"] == 111
+    assert result["coverage"][0]["status"] == "complete"
+    assert result["totals"]["cost_usd"] is not None
+    assert result["value"][0]["ratio"] is not None
+
+
+def test_legacy_conflict_warning_survives_schema_upgrade_and_unrelated_scan(tmp_path):
+    path = tmp_path / "usage.db"
+    ledger = Ledger(path)
+    ledger.ingest("host", batch(record(), record("second")))
+    with sqlite3.connect(path) as connection:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(events)")}
+        if "conflict_at" in columns:
+            connection.execute("ALTER TABLE events DROP COLUMN conflict_at")
+        connection.execute(
+            "UPDATE coverage SET status='partial',reason='conflicting-accounting-records'"
+        )
+    later = NOW + timedelta(minutes=1)
+    Ledger(path).ingest(
+        "host", batch(record("unrelated", counts=Counts(1), observed=later), now=later)
+    )
+    result = report(Ledger(path, read_only=True))
+    assert result["totals"]["input"] == 201
+    assert result["coverage"][0]["status"] == "partial"
+    assert result["totals"]["cost_usd"] is None
+    corrected = NOW + timedelta(minutes=2)
+    Ledger(path).ingest("host", batch(record(observed=corrected), now=corrected))
+    assert report(Ledger(path))["coverage"][0]["status"] == "partial"
+    Ledger(path).ingest(
+        "host", batch(record("second", observed=corrected), now=corrected)
+    )
+    assert report(Ledger(path))["coverage"][0]["status"] == "complete"
+
+
+@pytest.mark.parametrize("conflict", ["model", "timestamp"])
+def test_retained_identity_conflict_survives_unrelated_scan(tmp_path, conflict):
+    ledger = Ledger(tmp_path / "usage.db")
+    ledger.ingest("host", batch(record(agent="codex", model="gpt-5.4"), agent="codex"))
+    later = NOW + timedelta(minutes=1)
+    disputed = record(
+        agent="codex",
+        model="gpt-5.2" if conflict == "model" else "gpt-5.4",
+        at=NOW + timedelta(seconds=1) if conflict == "timestamp" else NOW,
+        observed=later,
+    )
+    ledger.ingest("host", batch(disputed, now=later, agent="codex"))
+    later += timedelta(minutes=1)
+    ledger.ingest(
+        "host",
+        batch(
+            record("unrelated", agent="codex", model="gpt-5.4", observed=later),
+            now=later,
+            agent="codex",
+        ),
+    )
+    result = ledger.report(now=NOW, agent="codex")
+    assert result["totals"]["input"] == 200
+    assert result["coverage"][0]["status"] == "partial"
+    assert result["totals"]["cost_usd"] is None
+
+
+@pytest.mark.parametrize("conflict", ["counts", "model", "timestamp"])
+def test_older_dispute_cannot_reopen_resolved_event(tmp_path, conflict):
+    ledger = Ledger(tmp_path / "usage.db")
+    ledger.ingest(
+        "host",
+        batch(
+            record(agent="codex", model="gpt-5.4", counts=Counts(100, 10)),
+            agent="codex",
+        ),
+    )
+    disputed_at = NOW + timedelta(minutes=1)
+    disputed = batch(
+        record(
+            agent="codex",
+            model="gpt-5.2" if conflict == "model" else "gpt-5.4",
+            at=NOW + timedelta(seconds=1) if conflict == "timestamp" else NOW,
+            counts=Counts(90, 15) if conflict == "counts" else Counts(100, 10),
+            observed=disputed_at,
+        ),
+        now=disputed_at,
+        agent="codex",
+    )
+    ledger.ingest("host", disputed)
+    corrected_at = NOW + timedelta(minutes=3)
+    ledger.ingest(
+        "host",
+        batch(
+            record(
+                agent="codex",
+                model="gpt-5.4",
+                counts=Counts(110, 12),
+                observed=corrected_at,
+            ),
+            now=corrected_at,
+            agent="codex",
+        ),
+    )
+    before = ledger.report(now=NOW, agent="codex")
+    assert before["coverage"][0]["status"] == "complete"
+    assert before["totals"]["cost_usd"] is not None
+    ledger.ingest("host", disputed)
+    assert ledger.report(now=NOW, agent="codex") == before
+
+
+def test_monthly_value_requires_coverage_for_every_contributing_machine(tmp_path):
+    ledger = Ledger(tmp_path / "usage.db")
+    ledger.ingest("host", batch(record()))
+    ledger.ingest("sync-mac", Batch((record(),), (), (), NOW))
+    ledger.set_plan("claude", Decimal(20))
+    result = report(ledger)
+    assert result["totals"]["input"] == 200
+    assert result["totals"]["cost_usd"] is None
+    assert result["value"][0]["api_equivalent_usd"] is None
+    assert result["value"][0]["ratio"] is None
+    ledger.ingest("sync-mac", batch())
+    value = report(ledger)["value"][0]
+    assert Decimal(value["api_equivalent_usd"]) == Decimal("0.00094950")
+    assert Decimal(value["ratio"]) == Decimal("0.000047475")
+    ledger.ingest("sync-empty", batch(status="partial"))
+    assert report(ledger)["value"][0]["ratio"] is None
+
+
 def test_unknown_models_and_unallocated_counters_stay_explicit(tmp_path):
     ledger = Ledger(tmp_path / "usage.db")
     ledger.ingest("host", batch(record(model="unpriced-model")))

@@ -4,6 +4,8 @@ from http.client import HTTPResponse
 from io import BytesIO
 from pathlib import Path
 
+import pytest
+
 from romper.usage import quota
 from romper.usage.model import Quota, QuotaWindow, iso
 
@@ -288,3 +290,86 @@ def test_collection_reads_codex_session_once_for_usage_and_latest_quota(
     assert result.windows[0].used_percent == 35
     assert len(batch.records) == 2
     assert sorted(opens) == sorted((path, archive))
+
+
+@pytest.mark.parametrize("source_seconds", [1, 3])
+def test_collection_completion_bounds_quota_updates_during_scan(
+    tmp_path, monkeypatch, source_seconds
+):
+    from romper.sync import SyncError, decode_batch, encode_batch
+    from romper.usage import parsers
+    from romper.usage.parsers import codex
+
+    session = tmp_path / ".codex/sessions/usage.jsonl"
+    session.parent.mkdir(parents=True)
+    fixture = Path(__file__).parent / "fixtures/usage/codex.jsonl"
+    session.write_text(fixture.read_text())
+    source_time = NOW + timedelta(seconds=source_seconds)
+    completed = NOW + timedelta(seconds=2)
+    clock = iter((NOW, completed))
+    monkeypatch.setattr(parsers, "utc_now", lambda: next(clock))
+    original_scan = codex.scan
+
+    def updated_source(home, now):
+        quota.capture_claude(
+            json.dumps(
+                {
+                    "rate_limits": {
+                        "five_hour": {
+                            "used_percentage": 25,
+                            "resets_at": iso(NOW + timedelta(hours=2)),
+                        }
+                    }
+                }
+            ).encode(),
+            home,
+            now=source_time,
+        )
+        with session.open("a") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "timestamp": iso(source_time),
+                        "payload": {
+                            "rate_limits": {
+                                "primary": {
+                                    "used_percent": 35,
+                                    "resets_at": iso(NOW + timedelta(hours=2)),
+                                }
+                            }
+                        },
+                    }
+                )
+                + "\n"
+            )
+        return original_scan(home, now)
+
+    monkeypatch.setattr(codex, "scan", updated_source)
+    batch = parsers.collect(tmp_path)
+    if source_time > completed:
+        with pytest.raises(SyncError, match="quota observation"):
+            decode_batch(encode_batch(batch))
+        return
+    received = decode_batch(encode_batch(batch))
+    assert received.collected_at == completed
+    assert len(received.records) == 2
+    assert sum(item.counts.input for item in received.records) == 150
+    quotas = {item.agent: item for item in received.quotas}
+    assert quotas["claude"].observed_at == source_time
+    assert quotas["codex"].observed_at == source_time
+    assert quotas["claude"].windows[0].used_percent == 25
+    assert quotas["codex"].windows[0].used_percent == 35
+
+
+def test_collection_explicit_time_remains_a_fixed_clock(tmp_path, monkeypatch):
+    from romper.sync import decode_batch, encode_batch
+    from romper.usage import parsers
+
+    def unexpected_clock():
+        raise AssertionError("explicit collection time must remain deterministic")
+
+    monkeypatch.setattr(parsers, "utc_now", unexpected_clock)
+    assert (
+        decode_batch(encode_batch(parsers.collect(tmp_path, now=NOW))).collected_at
+        == NOW
+    )
