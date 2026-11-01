@@ -38,5 +38,12 @@ web = 8783
 # missing and never removes one; on the host, romper apps remove ID does.
 install = "all"
 
+# Optional phone pushes when Claude Code or Codex waits for you. Uncomment the
+# section to turn them on. Setup asks for the ntfy topic, and for an access
+# token when token = true, and keeps both on the host.
+# [notify]
+# server = "https://ntfy.sh"
+# token = false
+
 # Optional encrypted backup: append config/backup.example.toml to this file.
 # All prompts, secrets and timers stay on the host.

@@ -21,6 +21,7 @@ PrivateTmp=true
 PrivateDevices=true
 RestrictSUIDSGID=true
 ReadOnlyPaths=/var/lib/romper/usage
+BindReadOnlyPaths=/tmp/.X11-unix
 
 [Install]
 WantedBy=multi-user.target
