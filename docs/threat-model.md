@@ -30,7 +30,12 @@ Audit storage retains the current file and one previous file, `mcp-audit.jsonl.1
 
 Hashes conceal the full text but do not make short or predictable text secret. Other arguments, such as key combinations and app IDs, remain readable in the audit. Screenshots contain whatever is visible on the desktop. Clients must protect screenshots and their own conversation logs.
 
-## Limits
+## Wall and push relay
+
+The wall at `https://HOSTNAME/romper/` shows a live thumbnail of the desktop. `romper-web` captures it as `romper`, in a child process, only when the open page asks for it. Anyone who passes Access already sees the full desktop through the stream, so the wall opens no new door. A bug in `romper-web` can now expose the screen as well as usage totals.
+
+`romper-notify` runs as root and listens only on `/run/romper-notify/notify.sock`, owned by `root:romper` with mode 0660. It reads the connecting process's user with `SO_PEERCRED` and accepts only `romper` and root. It accepts one line of at most 2048 bytes that names an agent and an event kind from a fixed table, plus optional details that each match a strict pattern. The ntfy topic and token stay in `/etc/romper/secrets/`, readable only by root, so an agent can cause a push but cannot read the topic, choose the title, or change the link. With `details = true`, the push body carries the project folder name and up to 120 characters of agent output, such as a pending shell command. The ntfy server stores that text, and on a public server anyone with the topic can read it. Each agent gets at most one push every 30 seconds. The relay opens no TCP port and has no network path in.
+
 
 Clients share one display, pointer, keyboard, and app session. The server serializes individual actions. A sequence of calls can still interleave with another client or the owner. Use one driver at a time for tasks that depend on focus.
 

@@ -1,0 +1,1 @@
+{"session_id": "00000000-0000-4000-8000-000000000001", "transcript_path": "/home/romper/.claude/projects/-home-romper-project/00000000-0000-4000-8000-000000000001.jsonl", "cwd": "/home/romper/project-secret-name", "hook_event_name": "Notification", "message": "Claude needs your permission to use Bash", "notification_type": "permission_prompt"}

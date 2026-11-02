@@ -1,0 +1,26 @@
+[Unit]
+Description=romper notification relay
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=romper
+UMask=0007
+EnvironmentFile=/etc/romper/romper.env
+RuntimeDirectory=romper-notify
+RuntimeDirectoryMode=0750
+ExecStart=/opt/romper/bin/romper notify serve
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+
+[Install]
+WantedBy=multi-user.target

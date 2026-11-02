@@ -1,0 +1,4 @@
+{"id":"a1","time":1793570000,"event":"open","topic":"TOPIC"}
+{"id":"b2","time":1793570010,"expires":1793613210,"event":"message","topic":"TOPIC","title":"Claude Code needs permission","message":"host","click":"https://romper.example.com/"}
+{"id":"c3","time":1793570020,"event":"keepalive","topic":"TOPIC"}
+{"id":"d4","time":1793570030,"expires":1793613230,"event":"message","topic":"TOPIC","title":"Codex is waiting for you","message":"host","click":"https://romper.example.com/"}

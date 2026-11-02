@@ -205,7 +205,13 @@ def test_preflight_refuses_foreign_backup_units(tmp_path, name):
 
 
 @pytest.mark.parametrize(
-    "name", ["romper-web.service", "romper-usage.service", "romper-usage.timer"]
+    "name",
+    [
+        "romper-web.service",
+        "romper-usage.service",
+        "romper-usage.timer",
+        "romper-notify.service",
+    ],
 )
 def test_preflight_refuses_foreign_usage_units(tmp_path, name):
     (tmp_path / "units").mkdir()

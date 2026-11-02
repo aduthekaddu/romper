@@ -4,6 +4,7 @@ import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 DNS_NAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
@@ -175,6 +176,40 @@ def backup_section(data: dict) -> BackupConfig | None:
     )
 
 
+@dataclass(frozen=True)
+class NotifyConfig:
+    server: str = "https://ntfy.sh"
+    token: bool = False
+    details: bool = False
+
+
+def notify_section(data: dict) -> NotifyConfig | None:
+    if "notify" not in data:
+        return None
+    section = _section(data, "notify")
+    if section.keys() - {"server", "token", "details"}:
+        raise ConfigError("notify has unknown settings")
+    server = section.get("server", NotifyConfig.server)
+    parts = urlsplit(server) if isinstance(server, str) else None
+    if (
+        parts is None
+        or parts.scheme != "https"
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+        or not DNS_NAME.fullmatch(parts.hostname)
+    ):
+        raise ConfigError("notify.server must be an https:// address with no path")
+    token = section.get("token", False)
+    details = section.get("details", False)
+    if type(token) is not bool or type(details) is not bool:
+        raise ConfigError("notify.token and notify.details must be true or false")
+    return NotifyConfig(server=server.rstrip("/"), token=token, details=details)
+
+
 def load_backup(path: Path) -> BackupConfig | None:
     try:
         return backup_section(tomllib.loads(path.read_text(encoding="utf-8")))
@@ -202,6 +237,7 @@ class Config:
     mcp_port: int = 8782
     mcp_https_port: int = 8443
     web_port: int = 8783
+    notify: NotifyConfig | None = None
 
     def env(self) -> dict[str, str]:
         """The settings the host's scripts and units read, as shell variables."""
@@ -217,6 +253,7 @@ class Config:
             "ROMPER_WEB_PORT": str(self.web_port),
             "ROMPER_APPS": "all" if self.apps is None else " ".join(self.apps),
             "ROMPER_BACKUP_CONFIGURED": "true" if self.backup else "false",
+            "ROMPER_NOTIFY_CONFIGURED": "true" if self.notify else "false",
         }
 
 
@@ -287,6 +324,7 @@ def parse(data: dict) -> Config:
         web_port=web_port,
         apps=apps,
         backup=backup_section(data),
+        notify=notify_section(data),
     )
 
 

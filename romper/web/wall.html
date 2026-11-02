@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>romper</title>
+<style nonce="{{NONCE}}">
+:root{
+  --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  --sans:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  --desk:#e4e1da;--desk-2:#d6d2c9;--desk-ink:#3d3a34;--paper:#fffdf7;--ink:#1d1c1a;--muted:#5f5b53;--rule:#c9c4b8;--stamp:#c22f25;
+  --focus:#2f6fe0;--shadow:rgba(40,32,20,.28);
+  color-scheme:light;
+}
+[data-theme=night]{
+  --desk:#101113;--desk-2:#18191c;--desk-ink:#c9c6bf;--paper:#1f1e1b;--ink:#efe9dc;--muted:#aaa496;--rule:#4a4740;--stamp:#ff7a6b;
+  --focus:#8ab4ff;--shadow:rgba(0,0,0,.6);
+  color-scheme:dark;
+}
+[data-theme=carbon]{
+  --desk:#2a2860;--desk-2:#232152;--desk-ink:#ece2f4;--paper:#f8d7e0;--ink:#252a8a;--muted:#43478c;--rule:#d9a9bb;--stamp:#9e0f3b;
+  --focus:#ff5c8d;--shadow:rgba(10,8,40,.5);
+  color-scheme:light;
+}
+*{box-sizing:border-box}
+html{background:var(--desk)}
+body{margin:0;min-height:100vh;font-family:var(--sans);color:var(--desk-ink);background:radial-gradient(120% 80% at 50% 0%,var(--desk) 40%,var(--desk-2) 100%);font-synthesis:none;-webkit-font-smoothing:antialiased}
+a{color:inherit}
+:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+[hidden]{display:none!important}
+fieldset{border:0;margin:0;padding:0;min-width:0}
+.top{display:flex;justify-content:space-between;align-items:center;gap:16px;max-width:1080px;margin:0 auto;padding:18px 24px 0;font-size:14px}
+.top>a{text-decoration:none;font-weight:700;letter-spacing:-.4px;font-size:17px}
+.top .end{display:flex;align-items:center;gap:18px}
+.top .end>a{text-decoration:underline;text-underline-offset:4px}
+.themes{display:flex;gap:4px;font-family:var(--mono);font-size:11px;font-weight:650;letter-spacing:.08em;text-transform:uppercase}
+.themes span{display:block;padding:5px 9px;border-radius:999px;border:1px solid color-mix(in srgb,var(--desk-ink) 35%,transparent);cursor:pointer}
+.themes input:checked+span{background:var(--desk-ink);color:var(--desk);border-color:var(--desk-ink)}
+.choice{position:relative}
+.choice input{position:absolute;opacity:0;width:1px;height:1px}
+.choice input:focus-visible+span{outline:3px solid var(--focus);outline-offset:2px}
+main{max-width:1080px;margin:0 auto;padding:22px 24px 48px}
+.err{margin:0 0 14px;padding:10px 14px;border-radius:10px;background:var(--paper);color:var(--stamp);font-weight:650}
+.machine{background:var(--paper);color:var(--ink);border-radius:16px;box-shadow:0 18px 40px -24px var(--shadow);padding:18px;display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:18px;margin-bottom:22px}
+.machine h2{grid-column:1/-1;margin:0;font-size:15px;font-family:var(--mono);letter-spacing:.06em}
+.thumb{display:block;position:relative;border-radius:10px;overflow:hidden;background:var(--desk-2);aspect-ratio:16/9;text-decoration:none}
+.thumb img{display:block;width:100%;height:100%;object-fit:contain}
+.thumb time,.thumb .none{position:absolute;right:8px;bottom:8px;padding:3px 8px;border-radius:999px;background:var(--paper);color:var(--ink);font:600 12px var(--mono)}
+.thumb .none{left:8px;right:auto}
+.side{display:flex;flex-direction:column;gap:10px;min-width:0}
+.tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.tile{display:block;border:1px solid var(--rule);border-radius:10px;padding:10px 12px;min-width:0;text-decoration:none}
+.tile.wide{grid-column:1/-1}
+.tile h3{margin:0 0 4px;font:650 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.tile p{margin:0;font-size:18px;font-weight:650;overflow-wrap:anywhere}
+.tile p.small{font-size:13px;font-weight:500;color:var(--muted);margin-top:2px}
+a.tile:hover{border-color:var(--ink)}
+.open{display:block;text-align:center;padding:11px;border-radius:10px;background:var(--ink);color:var(--paper);font-weight:700;text-decoration:none}
+@media (max-width:760px){
+  .machine{grid-template-columns:minmax(0,1fr);padding:14px}
+  .top{padding:14px 14px 0;flex-wrap:wrap}
+  main{padding:16px 14px 40px}
+}
+</style>
+</head>
+<body>
+<nav class="top" aria-label="Main">
+  <a href="/romper/">romper</a>
+  <div class="end">
+    <fieldset class="themes" aria-label="Theme">
+      <label class="choice"><input type="radio" name="theme" value="paper"><span>Paper</span></label>
+      <label class="choice"><input type="radio" name="theme" value="night"><span>Night</span></label>
+      <label class="choice"><input type="radio" name="theme" value="carbon"><span>Carbon</span></label>
+    </fieldset>
+    <a href="/romper/usage">Usage</a>
+  </div>
+</nav>
+<main>
+  <p class="err" id="error" role="alert" hidden></p>
+  <section id="wall" aria-live="polite" aria-busy="true"></section>
+</main>
+<script nonce="{{NONCE}}">
+const wall=document.getElementById('wall');
+const alertBox=document.getElementById('error');
+const cards=new Map();
+let machines=[];
+let timers=[];
+
+function h(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e}
+function clock(iso){return new Date(iso).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})}
+function shortClock(iso){return new Date(iso).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false})}
+function gib(n){return (n/1073741824).toFixed(1)}
+function money(v){const n=Number(v);if(n>0&&n<0.01)return '<$0.01';return '$'+n.toFixed(2)}
+function tokens(n){
+  if(n>=1e9)return (n/1e9).toFixed(1)+'B tokens';
+  if(n>=1e6)return (n/1e6).toFixed(1)+'M tokens';
+  if(n>=1e3)return (n/1e3).toFixed(1)+'K tokens';
+  return n+' tokens';
+}
+const BACKUP={'ok':'OK','failed':'Failed','running':'Running','paused':'Paused','no-run-since-boot':'No run since boot','not-configured':'Off'};
+
+function tile(label,wide,link){
+  const t=h(link?'a':'div','tile'+(wide?' wide':''));
+  if(link)t.href=link;
+  t.append(h('h3',null,label));
+  const value=h('p');const small=h('p','small');small.hidden=true;
+  t.append(value,small);
+  return {root:t,value,small};
+}
+function set(part,text,detail){
+  part.value.textContent=text;
+  part.small.textContent=detail||'';
+  part.small.hidden=!detail;
+}
+
+function card(m){
+  if(cards.has(m.id))return cards.get(m.id);
+  const root=h('article','machine');
+  root.dataset.machine=m.id;
+  root.append(h('h2',null,m.id));
+  const thumb=h('a','thumb');
+  const img=h('img');img.alt='Desktop of '+m.id;img.hidden=true;
+  const time=h('time');time.hidden=true;
+  const none=h('span','none','unknown');none.hidden=true;
+  thumb.append(img,time,none);
+  const side=h('div','side');
+  const tiles=h('div','tiles');
+  const c={root,thumb,img,time,none,url:null,
+    cpu:tile('CPU'),memory:tile('Memory'),agents:tile('Agents',true),
+    today:tile('Today',false,'/romper/usage'),backup:tile('Backup')};
+  tiles.append(c.cpu.root,c.memory.root,c.agents.root,c.today.root,c.backup.root);
+  const open=h('a','open','Open desktop');
+  c.open=open;
+  side.append(tiles,open);
+  root.append(thumb,side);
+  wall.append(root);
+  cards.set(m.id,c);
+  return c;
+}
+
+function show(m){
+  const c=card(m);
+  c.thumb.href=m.desktop_url;c.open.href=m.desktop_url;
+  if(m.health){
+    set(c.cpu,m.health.cpu_percent.toFixed(1)+'%');
+    set(c.memory,gib(m.health.memory_used_bytes)+' / '+gib(m.health.memory_total_bytes)+' GiB');
+  }else{set(c.cpu,'unknown');set(c.memory,'unknown')}
+  if(m.agents)set(c.agents,m.agents.length?m.agents.map(a=>a.name).join(', '):'None');
+  else set(c.agents,'unknown');
+  if(m.usage){
+    const u=m.usage;
+    const cost=u.cost_usd===null?'unknown':(u.cost_complete?'':'≥')+money(u.cost_usd);
+    set(c.today,cost,tokens(u.tokens));
+  }else set(c.today,'unknown');
+  if(m.backup){
+    const b=m.backup;const parts=[];
+    if(b.last_finished)parts.push('Last '+shortClock(b.last_finished));
+    if(b.next_run)parts.push('Next '+shortClock(b.next_run));
+    set(c.backup,BACKUP[b.state]||b.state,parts.join(' · '));
+  }else set(c.backup,'unknown');
+}
+
+const failing={state:false,thumbnail:false};
+function problem(part,failed){
+  failing[part]=failed;
+  if(failing.state)alertBox.textContent='Could not refresh the wall.';
+  else if(failing.thumbnail)alertBox.textContent='Could not refresh the desktop picture.';
+  alertBox.hidden=!failing.state&&!failing.thumbnail;
+}
+
+async function loadState(){
+  try{
+    const response=await fetch('/romper/api/wall',{cache:'no-store'});
+    if(!response.ok)throw new Error(String(response.status));
+    const body=await response.json();
+    const first=!machines.length;
+    machines=body.machines;
+    for(const m of machines)show(m);
+    wall.setAttribute('aria-busy','false');
+    problem('state',false);
+    if(first)loadThumbnails();
+  }catch(e){problem('state',true)}
+}
+
+async function loadThumbnail(m){
+  if(document.visibilityState!=='visible')return;
+  const c=card(m);
+  try{
+    const response=await fetch(m.thumbnail_url,{cache:'no-store'});
+    if(!response.ok)throw new Error(String(response.status));
+    const captured=response.headers.get('X-Romper-Captured-At');
+    const url=URL.createObjectURL(await response.blob());
+    c.img.src=url;c.img.hidden=false;c.none.hidden=true;
+    if(c.url)URL.revokeObjectURL(c.url);
+    c.url=url;
+    if(captured){
+      c.time.dateTime=captured;c.time.dataset.capturedAt=captured;
+      c.time.textContent=clock(captured);c.time.hidden=false;
+    }
+    problem('thumbnail',false);
+  }catch(e){c.none.hidden=!c.img.hidden;problem('thumbnail',true)}
+}
+function loadThumbnails(){for(const m of machines)loadThumbnail(m)}
+
+function stop(){for(const t of timers)clearInterval(t);timers=[]}
+function start(){
+  stop();
+  loadState();
+  loadThumbnails();
+  timers=[setInterval(loadState,10000),setInterval(loadThumbnails,5000)];
+}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')start();else stop()});
+
+const media=matchMedia('(prefers-color-scheme: dark)');
+let saved=null;
+try{saved=localStorage.getItem('romper-usage-theme')}catch(e){}
+function applyTheme(theme){
+  if(!['paper','night','carbon'].includes(theme))theme=media.matches?'night':'paper';
+  document.documentElement.dataset.theme=theme;
+  for(const input of document.querySelectorAll('input[name=theme]'))input.checked=input.value===theme;
+}
+applyTheme(saved);
+media.addEventListener('change',()=>{if(!saved)applyTheme(null)});
+for(const input of document.querySelectorAll('input[name=theme]'))input.addEventListener('change',()=>{
+  saved=input.value;
+  try{localStorage.setItem('romper-usage-theme',saved)}catch(e){}
+  applyTheme(saved);
+});
+if(document.visibilityState==='visible')start();
+</script>
+</body>
+</html>
