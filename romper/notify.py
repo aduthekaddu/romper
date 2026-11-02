@@ -87,7 +87,7 @@ class Event:
 
     def line(self) -> bytes:
         fields = {k: v for k, v in vars(self).items() if v is not None}
-        return json.dumps(fields).encode() + b"\n"
+        return json.dumps(fields, ensure_ascii=False).encode() + b"\n"
 
 
 @dataclass(frozen=True)

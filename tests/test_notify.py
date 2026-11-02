@@ -176,6 +176,20 @@ def test_events_reject_details_outside_their_patterns(changes):
         notify.Event("claude", "permission", **changes)
 
 
+def test_the_largest_event_fits_the_relay_line_limit():
+    event = notify.Event(
+        "claude",
+        "permission",
+        tool="Bash",
+        project="😀" * 64,
+        session="abcd",
+        said="😀" * notify.SAID_MAX,
+    )
+    line = event.line()
+    assert len(line) <= notify.MAX_LINE
+    assert notify.decode(line) == event
+
+
 def test_detailed_push_names_the_tool_project_session_and_text():
     event = notify.Event(
         "claude",

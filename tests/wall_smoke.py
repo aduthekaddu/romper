@@ -17,6 +17,7 @@ SSH user on the host.
 
 import argparse
 import json
+import os
 import shlex
 import socket
 import subprocess
@@ -26,6 +27,7 @@ import threading
 import time
 import urllib.request
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import mss.tools
@@ -37,7 +39,7 @@ SIZES = {"desktop": (1440, 900), "tablet": (1024, 768), "phone": (390, 844)}
 THEMES = ("paper", "night", "carbon")
 UNTRUSTED = '<img src=x onerror="window.__xss=1">'
 THUMBNAIL = "/romper/api/wall/machines/host/thumbnail"
-TMUX = "romper-wall-proof"
+TMUX = f"romper-wall-proof-{os.getpid()}"
 
 
 def fetch(url: str) -> dict:
@@ -382,10 +384,27 @@ def check_usage(host: Host, url: str) -> dict:
         tokens = sum(
             totals[k] for k in ("input", "output", "cache_read", "cache_write")
         )
+        priced = Decimal(totals["priced_usd"])
+        complete = totals["cost_usd"] is not None
+        expected_cost = str(priced) if complete or priced > 0 else None
         after = fetch(url + "/romper/api/wall")["machines"][0]["usage"]
         if after == before:
             assert before["tokens"] == tokens, "today's tokens match romper usage show"
-            return {"day": before["day"], "tokens_match": True}
+            assert before["cost_complete"] is complete, (
+                "today's cost completeness matches romper usage show"
+            )
+            assert (before["cost_usd"] is None) == (expected_cost is None), (
+                "today's cost matches romper usage show"
+            )
+            assert (
+                before["cost_usd"] is None or Decimal(before["cost_usd"]) == priced
+            ), "today's priced subtotal matches romper usage show"
+            return {
+                "day": before["day"],
+                "tokens_match": True,
+                "cost_match": True,
+                "cost_complete_match": True,
+            }
     raise AssertionError("usage stayed stable long enough to compare")
 
 
@@ -393,50 +412,72 @@ def romper_pids(host: Host) -> set[int]:
     return {int(p) for p in host.run("pgrep -u romper || true").split()}
 
 
-def check_agents(host: Host, url: str, scratch: str) -> tuple[dict, list[str]]:
+def stop_run(host: Host, created: list[str], sessions: list[str]) -> None:
+    for session in sessions:
+        host.run(
+            f"sudo -n -H -u romper tmux -L {TMUX} kill-session -t "
+            f"{shlex.quote(session)} 2>/dev/null || true"
+        )
+    if created:
+        host.run(f"sudo -n kill -TERM {' '.join(created)} 2>/dev/null || true")
+
+
+def gui_pids(host: Host, before: set[int], binary: str) -> list[str]:
+    target = host.run(f"readlink -f {shlex.quote(binary)}").strip()
+    found = []
+    for pid in sorted(romper_pids(host) - before):
+        exe = host.run(f"sudo -n readlink /proc/{pid}/exe 2>/dev/null || true").strip()
+        if exe == target:
+            found.append(str(pid))
+    return found
+
+
+def check_agents(
+    host: Host, url: str, scratch: str
+) -> tuple[dict, list[str], list[str]]:
     from romper import catalog
 
     commands = {r.id: r.command for r in catalog.load().values() if r.command}
     apps = json.loads(host.as_romper("romper apps list --json"))
     agents = [a for a in apps if a["installed"] and a["id"] != "chrome"]
     listed = {a["id"] for a in fetch(url + "/romper/api/wall")["machines"][0]["agents"]}
-    started_gui = []
-    before = romper_pids(host)
-    for app in agents:
-        if app["id"] in listed:
-            continue
-        if app["kind"] == "gui":
-            host.run(f"sudo -n romper apps launch --wait 20 {shlex.quote(app['id'])}")
-            started_gui.append(app)
-        else:
-            command = shlex.quote(f"bash -lc {shlex.quote(commands[app['id']])}")
-            host.run(
-                f"sudo -n -H -u romper tmux -L {TMUX} new-session -d "
-                f"-s {shlex.quote(app['id'])} -x 160 -y 48 "
-                f"-c {shlex.quote(scratch)} {command}"
-            )
-    deadline = time.monotonic() + 20
-    while True:
-        seen = {
-            a["id"] for a in fetch(url + "/romper/api/wall")["machines"][0]["agents"]
-        }
-        if all(a["id"] in seen for a in agents) or time.monotonic() > deadline:
-            break
-        time.sleep(1)
+    created: list[str] = []
+    sessions: list[str] = []
+    try:
+        for app in agents:
+            if app["id"] in listed:
+                continue
+            if app["kind"] == "gui":
+                before = romper_pids(host)
+                host.run(
+                    f"sudo -n romper apps launch --wait 20 {shlex.quote(app['id'])}"
+                )
+                created.extend(gui_pids(host, before, app["binary"]))
+            else:
+                command = shlex.quote(f"bash -lc {shlex.quote(commands[app['id']])}")
+                host.run(
+                    f"sudo -n -H -u romper tmux -L {TMUX} new-session -d "
+                    f"-s {shlex.quote(app['id'])} -x 160 -y 48 "
+                    f"-c {shlex.quote(scratch)} {command}"
+                )
+                sessions.append(app["id"])
+        deadline = time.monotonic() + 20
+        while True:
+            seen = {
+                a["id"]
+                for a in fetch(url + "/romper/api/wall")["machines"][0]["agents"]
+            }
+            if all(a["id"] in seen for a in agents) or time.monotonic() > deadline:
+                break
+            time.sleep(1)
+    except BaseException:
+        stop_run(host, created, sessions)
+        raise
     results = {
         a["id"]: {"listed": a["id"] in seen, "started_by_run": a["id"] not in listed}
         for a in agents
     }
-    new = romper_pids(host) - before
-    binaries = {
-        host.run(f"readlink -f {shlex.quote(a['binary'])}").strip() for a in started_gui
-    }
-    created = []
-    for pid in sorted(new):
-        exe = host.run(f"sudo -n readlink /proc/{pid}/exe 2>/dev/null || true").strip()
-        if exe in binaries:
-            created.append(str(pid))
-    return results, created
+    return results, created, sessions
 
 
 def run_host(args) -> dict:
@@ -448,6 +489,7 @@ def run_host(args) -> dict:
         tunnel = None
         scratch = None
         created: list[str] = []
+        sessions: list[str] = []
         try:
             tunnel = Tunnel(host, args.port)
             url = f"http://127.0.0.1:{tunnel.port}"
@@ -462,7 +504,7 @@ def run_host(args) -> dict:
             results["backup"] = check_backup(host, url)
             results["usage"] = check_usage(host, url)
             scratch = host.run("sudo -n -u romper mktemp -d").strip()
-            results["agents"], created = check_agents(host, url, scratch)
+            results["agents"], created, sessions = check_agents(host, url, scratch)
             client = host.as_romper(
                 f"curl -fsS --max-time 10 http://127.0.0.1:{args.stream_port}/"
             )
@@ -487,11 +529,7 @@ def run_host(args) -> dict:
                     context.close()
                 browser.close()
         finally:
-            host.run(
-                f"sudo -n -H -u romper tmux -L {TMUX} kill-server 2>/dev/null || true"
-            )
-            if created:
-                host.run(f"sudo -n kill -TERM {' '.join(created)} 2>/dev/null || true")
+            stop_run(host, created, sessions)
             if scratch:
                 host.run(f"sudo -n -u romper rm -rf {shlex.quote(scratch)}")
             if tunnel:

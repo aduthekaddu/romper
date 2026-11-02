@@ -14,6 +14,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from romper import apps, catalog, desktop
+from romper.provision import host
 from romper.usage.model import utc_now
 from romper.usage.store import Ledger
 
@@ -24,8 +25,10 @@ EXPECTED = (
     ValueError,
     sqlite3.Error,
     subprocess.SubprocessError,
+    apps.AppError,
     catalog.CatalogError,
     desktop.DesktopError,
+    host.HostError,
 )
 BACKUP_UNITS = ("romper-backup.service", "romper-backup.timer")
 SERVICE_PROPERTIES = "LoadState,ActiveState,Result,ExecMainExitTimestamp"
@@ -106,6 +109,12 @@ def _process(entry: Path) -> tuple[set[str], list[str]]:
     return paths, argv
 
 
+def _launches_checkout(argv: list[str], checkout: str) -> bool:
+    # The Hermes source launcher execs its bundled Python as `python -I -c`
+    # with the checkout on sys.path. Only that program argument counts.
+    return argv[1:3] == ["-I", "-c"] and len(argv) > 3 and checkout in argv[3]
+
+
 def running_agents(proc: Path, uid: int, installed: Mapping[str, Agent]) -> list[dict]:
     agents = {
         app_id: agent for app_id, agent in installed.items() if app_id not in NOT_AGENTS
@@ -134,7 +143,7 @@ def running_agents(proc: Path, uid: int, installed: Mapping[str, Agent]) -> list
         running.update(
             app_id
             for checkout, app_id in checkouts.items()
-            if any(checkout in arg for arg in argv)
+            if _launches_checkout(argv, checkout)
         )
     return sorted(
         ({"id": app_id, "name": agents[app_id].name} for app_id in running),

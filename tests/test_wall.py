@@ -79,6 +79,19 @@ def test_running_agents_match_a_script_app_by_its_checkout(tmp_path):
     ]
 
 
+def test_running_agents_ignore_another_program_naming_the_checkout(tmp_path):
+    checkout = tmp_path / "home" / ".hermes" / "hermes-agent"
+    editor = tmp_path / "bin" / "editor"
+    editor.parent.mkdir()
+    editor.write_text("")
+    proc = tmp_path / "proc"
+    _process(proc, 401, ROMPER, [str(editor), str(checkout / "README.md")], exe=editor)
+    apps = {
+        "hermes": wall.Agent("Hermes Agent", checkout / ".hermes/bin/hermes", checkout)
+    }
+    assert wall.running_agents(proc, ROMPER, apps) == []
+
+
 def test_running_agents_skip_processes_that_vanish(tmp_path):
     proc = tmp_path / "proc"
     (proc / "200").mkdir(parents=True)
@@ -231,6 +244,20 @@ def test_snapshot_keys_every_section_by_machine():
             }
         ],
     }
+
+
+@pytest.mark.parametrize("document", ['{"apps": []}\n', "[]\n"])
+def test_snapshot_hides_an_unreadable_app_state(tmp_path, monkeypatch, document):
+    state = tmp_path / "apps.json"
+    state.write_text(document)
+    read_state = wall.apps.read_state
+    monkeypatch.setattr(wall.apps, "read_state", lambda: read_state(state))
+    result = wall.snapshot(
+        _wall(health=lambda: {"cpu_percent": 1.0}, agents=wall.installed_agents)
+    )
+    machine = result["machines"][0]
+    assert machine["agents"] is None
+    assert machine["health"] == {"cpu_percent": 1.0}
 
 
 def test_snapshot_does_not_hide_unexpected_errors():
