@@ -180,13 +180,14 @@ def backup_section(data: dict) -> BackupConfig | None:
 class NotifyConfig:
     server: str = "https://ntfy.sh"
     token: bool = False
+    details: bool = False
 
 
 def notify_section(data: dict) -> NotifyConfig | None:
     if "notify" not in data:
         return None
     section = _section(data, "notify")
-    if section.keys() - {"server", "token"}:
+    if section.keys() - {"server", "token", "details"}:
         raise ConfigError("notify has unknown settings")
     server = section.get("server", NotifyConfig.server)
     parts = urlsplit(server) if isinstance(server, str) else None
@@ -203,9 +204,10 @@ def notify_section(data: dict) -> NotifyConfig | None:
     ):
         raise ConfigError("notify.server must be an https:// address with no path")
     token = section.get("token", False)
-    if type(token) is not bool:
-        raise ConfigError("notify.token must be true or false")
-    return NotifyConfig(server=server.rstrip("/"), token=token)
+    details = section.get("details", False)
+    if type(token) is not bool or type(details) is not bool:
+        raise ConfigError("notify.token and notify.details must be true or false")
+    return NotifyConfig(server=server.rstrip("/"), token=token, details=details)
 
 
 def load_backup(path: Path) -> BackupConfig | None:

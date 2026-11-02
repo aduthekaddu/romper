@@ -19,11 +19,17 @@ from pathlib import Path
 
 SOCKET = Path("/run/romper-notify/notify.sock")
 MACHINE = "host"
-MAX_LINE = 512
+MAX_LINE = 2048
+SAID_MAX = 120
+TRANSCRIPT_TAIL = 256 * 1024
 MAX_PAYLOAD = 1 << 20
 INTERVAL = 30.0
 TOPIC = re.compile(r"[A-Za-z0-9_-]{1,64}")
 SINCE = re.compile(r"[1-9][0-9]{0,3}[smhd]")
+TOOL = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+SESSION = re.compile(r"[0-9a-f]{4}")
+PERMISSION = re.compile(r"needs your permission to use (\S+)$")
+INPUT_KEYS = ("command", "file_path", "path", "url", "pattern", "query", "description")
 TITLES = {
     ("claude", "permission"): "Claude Code needs permission",
     ("claude", "idle"): "Claude Code is waiting for you",
@@ -47,17 +53,41 @@ class NotifyError(RuntimeError):
     pass
 
 
+def clean(text: str, limit: int = SAID_MAX) -> str:
+    flat = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
+    return flat if len(flat) <= limit else flat[: limit - 1].rstrip() + "…"
+
+
+def _valid_text(value: str, limit: int) -> bool:
+    return 0 < len(value) <= limit and all(ch.isprintable() for ch in value)
+
+
 @dataclass(frozen=True)
 class Event:
     agent: str
     kind: str
+    tool: str | None = None
+    project: str | None = None
+    session: str | None = None
+    said: str | None = None
 
     def __post_init__(self):
         if (self.agent, self.kind) not in TITLES:
             raise ValueError("event is not in the message table")
+        if (
+            (self.tool is not None and not TOOL.fullmatch(self.tool))
+            or (
+                self.project is not None
+                and (not _valid_text(self.project, 64) or "/" in self.project)
+            )
+            or (self.session is not None and not SESSION.fullmatch(self.session))
+            or (self.said is not None and not _valid_text(self.said, SAID_MAX))
+        ):
+            raise ValueError("event detail is outside its pattern")
 
     def line(self) -> bytes:
-        return json.dumps({"agent": self.agent, "kind": self.kind}).encode() + b"\n"
+        fields = {k: v for k, v in vars(self).items() if v is not None}
+        return json.dumps(fields).encode() + b"\n"
 
 
 @dataclass(frozen=True)
@@ -82,23 +112,116 @@ def _json(raw: bytes | str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def _project(cwd: object) -> str | None:
+    if not isinstance(cwd, str) or not cwd.strip("/"):
+        return None
+    name = clean(os.path.basename(cwd.rstrip("/")), 64)
+    return name or None
+
+
+def _session(value: object) -> str | None:
+    digits = re.sub(r"[^0-9a-f]", "", value.lower()) if isinstance(value, str) else ""
+    return digits[:4] if len(digits) >= 4 else None
+
+
+def _said(text: object) -> str | None:
+    return (clean(text) or None) if isinstance(text, str) else None
+
+
+def _transcript_tail(path: object) -> list[dict]:
+    if not isinstance(path, str):
+        return []
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(max(0, os.fstat(handle.fileno()).st_size - TRANSCRIPT_TAIL))
+            lines = handle.read().splitlines()
+    except OSError:
+        return []
+    return [row for line in lines if (row := _json(line))]
+
+
+def _blocks(row: dict) -> list[dict]:
+    message = row.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return (
+        [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+    )
+
+
+def _pending_input(rows: list[dict], tool: str | None) -> str | None:
+    for row in reversed(rows):
+        if row.get("type") != "assistant":
+            continue
+        for block in reversed(_blocks(row)):
+            if block.get("type") != "tool_use" or block.get("name") != tool:
+                continue
+            given = block.get("input") if isinstance(block.get("input"), dict) else {}
+            for key in INPUT_KEYS:
+                if isinstance(given.get(key), str):
+                    return _said(given[key])
+            return None
+    return None
+
+
+def _last_reply(rows: list[dict]) -> str | None:
+    for row in reversed(rows):
+        if row.get("type") != "assistant":
+            continue
+        texts = [b.get("text") for b in _blocks(row) if b.get("type") == "text"]
+        texts = [text for text in texts if isinstance(text, str) and text.strip()]
+        if texts:
+            return _said(texts[-1])
+    return None
+
+
 def claude_event(raw: bytes | str) -> Event | None:
     payload = _json(raw)
     if not payload or payload.get("hook_event_name") != "Notification":
         return None
     kind = CLAUDE_KINDS.get(payload.get("notification_type"))
-    return Event("claude", kind) if kind else None
+    if not kind:
+        return None
+    message = payload.get("message")
+    match = PERMISSION.search(message) if isinstance(message, str) else None
+    tool = match[1] if match and TOOL.fullmatch(match[1]) else None
+    rows = _transcript_tail(payload.get("transcript_path"))
+    said = _pending_input(rows, tool) if kind == "permission" else _last_reply(rows)
+    return Event(
+        "claude",
+        kind,
+        tool=tool if kind == "permission" else None,
+        project=_project(payload.get("cwd")),
+        session=_session(payload.get("session_id")),
+        said=said,
+    )
 
 
 def codex_event(raw: bytes | str) -> Event | None:
     payload = _json(raw)
     if not payload or payload.get("type") != "agent-turn-complete":
         return None
-    return Event("codex", "turn-done")
+    return Event(
+        "codex",
+        "turn-done",
+        project=_project(payload.get("cwd")),
+        session=_session(payload.get("thread-id")),
+        said=_said(payload.get("last-assistant-message")),
+    )
 
 
-def push_for(event: Event, hostname: str) -> Push:
-    return Push(TITLES[event.agent, event.kind], MACHINE, f"https://{hostname}/")
+def push_for(event: Event, hostname: str, details: bool = False) -> Push:
+    title = TITLES[event.agent, event.kind]
+    if not details:
+        return Push(title, MACHINE, f"https://{hostname}/")
+    if event.tool:
+        title = f"{title} to use {event.tool}"
+    where = " ".join(
+        part for part in (event.project, event.session and f"#{event.session}") if part
+    )
+    lines = [f"{where} on {MACHINE}" if where else MACHINE]
+    if event.said:
+        lines.append(event.said)
+    return Push(title, "\n".join(lines), f"https://{hostname}/")
 
 
 class Limiter:
@@ -142,12 +265,18 @@ def _open(urlopen, request) -> bytes:
 
 
 def publish(push: Push, target: Target, urlopen=urllib.request.urlopen) -> None:
+    body = {
+        "topic": target.topic,
+        "title": push.title,
+        "message": push.message,
+        "click": push.click,
+    }
     request = _request(
         target,
-        f"{target.server}/{target.topic}",
-        data=push.message.encode(),
+        f"{target.server}/",
+        data=json.dumps(body).encode(),
         method="POST",
-        headers={"Title": push.title, "Click": push.click},
+        headers={"Content-Type": "application/json"},
     )
     _open(urlopen, request)
 
@@ -182,11 +311,11 @@ def decode(line: bytes) -> Event:
     payload = _json(line)
     if (
         payload is None
-        or set(payload) != {"agent", "kind"}
+        or not {"agent", "kind"} <= set(payload) <= set(Event.__dataclass_fields__)
         or not all(isinstance(value, str) for value in payload.values())
     ):
         raise ValueError("relay input is not an event")
-    return Event(payload["agent"], payload["kind"])
+    return Event(**payload)
 
 
 class Relay:
@@ -198,6 +327,7 @@ class Relay:
         limiter: Limiter,
         deliver: Callable[[Push], None],
         hostname: str,
+        details: bool = False,
         peer: Callable[[socket.socket], int] = peer_uid,
     ):
         self.path = path
@@ -205,6 +335,7 @@ class Relay:
         self.limiter = limiter
         self.deliver = deliver
         self.hostname = hostname
+        self.details = details
         self.peer = peer
         self.server: socket.socket | None = None
 
@@ -236,7 +367,7 @@ class Relay:
             return {"accepted": False, "reason": "invalid"}
         if not self.limiter.allow(event):
             return {"accepted": False, "reason": "rate-limited"}
-        push = push_for(event, self.hostname)
+        push = push_for(event, self.hostname, self.details)
         threading.Thread(target=self.deliver, args=(push,), daemon=True).start()
         return {"accepted": True}
 

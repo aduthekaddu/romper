@@ -76,6 +76,7 @@ def _serve() -> None:
         limiter=notify.Limiter(),
         deliver=notify.deliverer(_target(settings)),
         hostname=settings.hostname,
+        details=settings.notify.details,
     )
     relay.bind()
     print("romper notify relay is listening", file=sys.stderr, flush=True)

@@ -5,3 +5,4 @@ Hook payload fixtures for `tests/test_notify.py`.
 - `ntfy-poll.jsonl` follows ntfy's JSON poll stream: `open`, `message` and `keepalive` events, one per line.
 
 The `secret-*` strings must never appear in a push.
+- `claude-transcript*.jsonl` follow the line shapes of a real Claude Code 2.1.304 transcript: `assistant` lines whose `message.content` holds `text` and `tool_use` blocks, with `name` and `input`. The text is synthetic.

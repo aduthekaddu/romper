@@ -32,7 +32,8 @@ def fixture(name: str) -> bytes:
     [("claude-permission.json", "permission"), ("claude-idle.json", "idle")],
 )
 def test_claude_waiting_notifications_become_events(name, kind):
-    assert notify.claude_event(fixture(name)) == notify.Event("claude", kind)
+    event = notify.claude_event(fixture(name))
+    assert (event.agent, event.kind) == ("claude", kind)
 
 
 @pytest.mark.parametrize(
@@ -49,8 +50,8 @@ def test_claude_payloads_that_do_not_wait_send_nothing(payload):
 
 
 def test_codex_turn_complete_becomes_an_event():
-    payload = fixture("codex-turn-complete.json").decode()
-    assert notify.codex_event(payload) == notify.Event("codex", "turn-done")
+    event = notify.codex_event(fixture("codex-turn-complete.json").decode())
+    assert (event.agent, event.kind) == ("codex", "turn-done")
 
 
 @pytest.mark.parametrize(
@@ -101,6 +102,110 @@ def test_pushes_never_carry_payload_text(name):
                 assert value not in field, f"{value!r} reached a push"
 
 
+def _claude_payload(name: str, **changes) -> bytes:
+    payload = json.loads(fixture(name)) | changes
+    return json.dumps(payload).encode()
+
+
+def test_claude_permission_carries_tool_project_session_and_command():
+    raw = _claude_payload(
+        "claude-permission.json",
+        session_id="3f2a9c1e-0000-4000-8000-000000000001",
+        transcript_path=str(FIXTURES / "claude-transcript-pending.jsonl"),
+    )
+    assert notify.claude_event(raw) == notify.Event(
+        "claude",
+        "permission",
+        tool="Bash",
+        project="project-secret-name",
+        session="3f2a",
+        said="rm -rf build && make all",
+    )
+
+
+def test_claude_idle_says_the_last_reply():
+    raw = _claude_payload(
+        "claude-idle.json", transcript_path=str(FIXTURES / "claude-transcript.jsonl")
+    )
+    said = notify.claude_event(raw).said
+    assert said == "All 12 tests pass. Should I open a pull request for this change?"
+
+
+def test_claude_events_still_send_without_a_transcript(tmp_path):
+    raw = _claude_payload(
+        "claude-idle.json", transcript_path=str(tmp_path / "gone.jsonl")
+    )
+    event = notify.claude_event(raw)
+    assert (event.kind, event.said, event.project) == (
+        "idle",
+        None,
+        "project-secret-name",
+    )
+
+
+def test_codex_turn_carries_project_session_and_last_reply():
+    event = notify.codex_event(fixture("codex-turn-complete.json").decode())
+    assert (event.project, event.session, event.said) == (
+        "project-secret-name",
+        "b5f6",
+        "Rename complete with secret-reply-text.",
+    )
+
+
+def test_said_is_flattened_cleaned_and_capped():
+    said = notify.clean("line one\n\tline\x07 two " + "x" * 300)
+    assert said.startswith("line one line two x")
+    assert len(said) == notify.SAID_MAX
+    assert said.endswith("…")
+    assert all(ch.isprintable() for ch in said)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"tool": "Bash; rm"},
+        {"project": "a/b"},
+        {"project": "x" * 65},
+        {"session": "zzzz"},
+        {"said": "two\nlines"},
+        {"said": "x" * 200},
+    ],
+)
+def test_events_reject_details_outside_their_patterns(changes):
+    with pytest.raises(ValueError):
+        notify.Event("claude", "permission", **changes)
+
+
+def test_detailed_push_names_the_tool_project_session_and_text():
+    event = notify.Event(
+        "claude",
+        "permission",
+        tool="Bash",
+        project="romper",
+        session="3f2a",
+        said="npm test",
+    )
+    assert notify.push_for(event, HOSTNAME, details=True) == notify.Push(
+        "Claude Code needs permission to use Bash",
+        "romper #3f2a on host\nnpm test",
+        f"https://{HOSTNAME}/",
+    )
+
+
+def test_details_stay_out_of_the_push_when_turned_off():
+    event = notify.Event(
+        "claude",
+        "permission",
+        tool="Bash",
+        project="romper",
+        session="3f2a",
+        said="npm test",
+    )
+    assert notify.push_for(event, HOSTNAME) == notify.Push(
+        "Claude Code needs permission", "host", f"https://{HOSTNAME}/"
+    )
+
+
 def test_limiter_allows_one_push_per_agent_every_30_seconds():
     now = [100.0]
     limiter = notify.Limiter(clock=lambda: now[0])
@@ -136,16 +241,22 @@ class Opener:
         return Response(self.body)
 
 
-def test_publish_posts_fixed_headers_to_the_topic():
+def test_publish_posts_the_push_as_json_to_the_server():
     opener = Opener()
-    push = notify.push_for(notify.Event("claude", "permission"), HOSTNAME)
+    push = notify.Push(
+        "Codex is waiting for you", "romper #b5f6 on host\nDone ✓", "https://x/"
+    )
     notify.publish(push, TARGET, urlopen=opener)
     [request] = opener.requests
-    assert request.full_url == "https://ntfy.example.com/TOPIC-proof-1"
+    assert request.full_url == "https://ntfy.example.com/"
     assert request.get_method() == "POST"
-    assert request.data == b"host"
-    assert request.get_header("Title") == "Claude Code needs permission"
-    assert request.get_header("Click") == f"https://{HOSTNAME}/"
+    assert request.get_header("Content-type") == "application/json"
+    assert json.loads(request.data) == {
+        "topic": "TOPIC-proof-1",
+        "title": "Codex is waiting for you",
+        "message": "romper #b5f6 on host\nDone ✓",
+        "click": "https://x/",
+    }
     assert request.get_header("Authorization") is None
 
 
@@ -209,7 +320,7 @@ def test_bad_topics_are_rejected(topic):
 
 
 class Relay:
-    def __init__(self, path: Path, peer_uid: int = ROMPER):
+    def __init__(self, path: Path, peer_uid: int = ROMPER, details: bool = False):
         self.path = path
         self.peer_uid = peer_uid
         self.pushes = []
@@ -221,6 +332,7 @@ class Relay:
             limiter=notify.Limiter(),
             deliver=self.deliver,
             hostname=HOSTNAME,
+            details=details,
             peer=lambda conn: self.peer_uid,
         )
         self.relay.bind()
@@ -249,6 +361,30 @@ def relay():
     yield server
     server.close()
     shutil.rmtree(directory)
+
+
+@pytest.fixture
+def detailed_relay():
+    directory = Path(tempfile.mkdtemp(prefix="rn", dir="/tmp"))
+    server = Relay(directory / "notify.sock", details=True)
+    yield server
+    server.close()
+    shutil.rmtree(directory)
+
+
+def test_relay_delivers_details_when_turned_on(detailed_relay):
+    event = notify.Event(
+        "codex", "turn-done", project="romper", session="b5f6", said="All done."
+    )
+    assert notify.send(event, detailed_relay.path) == {"accepted": True}
+    assert detailed_relay.delivered.wait(2)
+    assert detailed_relay.pushes == [
+        notify.Push(
+            "Codex is waiting for you",
+            "romper #b5f6 on host\nAll done.",
+            f"https://{HOSTNAME}/",
+        )
+    ]
 
 
 def test_relay_socket_is_group_writable_only(relay):
@@ -283,10 +419,12 @@ def test_relay_refuses_other_users(relay):
     "line",
     [
         b'{"agent": "claude", "kind": "permission", "text": "x"}\n',
+        b'{"agent": "claude", "kind": "permission", "tool": "Bash\\nX"}\n',
+        b'{"agent": "claude", "kind": "permission", "project": 5}\n',
         b'{"agent": "claude", "kind": "turn-done"}\n',
         b"[]\n",
         b"not json\n",
-        b'{"agent": "claude", "kind": "' + b"p" * 600 + b'"}\n',
+        b'{"agent": "claude", "kind": "permission", "said": "' + b"p" * 3000 + b'"}\n',
     ],
 )
 def test_relay_rejects_anything_but_an_event(relay, line):
@@ -318,6 +456,23 @@ def test_hook_sends_claude_events_to_the_relay(monkeypatch, capsys, relay):
     assert main(["notify", "hook", "claude"]) == 0
     assert relay.delivered.wait(2)
     assert relay.pushes[0].title == "Claude Code is waiting for you"
+    assert capsys.readouterr().out == ""
+
+
+def test_hook_sends_claude_details_to_a_detailed_relay(
+    monkeypatch, capsys, detailed_relay
+):
+    monkeypatch.setattr(notify, "SOCKET", detailed_relay.path)
+    payload = _claude_payload(
+        "claude-permission.json",
+        transcript_path=str(FIXTURES / "claude-transcript-pending.jsonl"),
+    )
+    _stdin(monkeypatch, payload)
+    assert main(["notify", "hook", "claude"]) == 0
+    assert detailed_relay.delivered.wait(2)
+    push = detailed_relay.pushes[0]
+    assert push.title == "Claude Code needs permission to use Bash"
+    assert push.message == "project-secret-name #0000 on host\nrm -rf build && make all"
     assert capsys.readouterr().out == ""
 
 
@@ -403,7 +558,7 @@ def test_wiring_is_false_for_missing_wrong_or_malformed_settings(
 
 def test_notify_settings_default_to_ntfy_sh():
     parsed = config.parse(ACCESS | {"notify": {}})
-    assert parsed.notify == config.NotifyConfig("https://ntfy.sh", False)
+    assert parsed.notify == config.NotifyConfig("https://ntfy.sh", False, False)
     assert parsed.env()["ROMPER_NOTIFY_CONFIGURED"] == "true"
 
 
@@ -415,9 +570,16 @@ def test_notify_is_off_without_its_section():
 
 def test_notify_server_drops_a_trailing_slash_and_keeps_the_token_flag():
     parsed = config.parse(
-        ACCESS | {"notify": {"server": "https://ntfy.example.com/", "token": True}}
+        ACCESS
+        | {
+            "notify": {
+                "server": "https://ntfy.example.com/",
+                "token": True,
+                "details": True,
+            }
+        }
     )
-    assert parsed.notify == config.NotifyConfig("https://ntfy.example.com", True)
+    assert parsed.notify == config.NotifyConfig("https://ntfy.example.com", True, True)
 
 
 @pytest.mark.parametrize(
@@ -430,6 +592,7 @@ def test_notify_server_drops_a_trailing_slash_and_keeps_the_token_flag():
         {"server": "ntfy.sh"},
         {"server": 5},
         {"token": "yes"},
+        {"details": "yes"},
         {"topic": "x"},
     ],
 )

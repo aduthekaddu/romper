@@ -1,8 +1,8 @@
 # Get a phone push when an agent waits
 
-romper can send a push to your phone when Claude Code or Codex on the host waits for you. The push says which agent waits, and a tap opens the desktop at `https://HOSTNAME/`. It never contains your prompts, file names, or folder names.
+romper can send a push to your phone when Claude Code or Codex on the host waits for you. The push says which agent waits, and a tap opens the desktop at `https://HOSTNAME/`. By default it says nothing else. With `details = true` it also says what the agent waits for.
 
-Pushes go through [ntfy](https://ntfy.sh). A root service on the host, `romper-notify`, holds the topic and sends every push. Agents run as the `romper` user and only pass it a two-word event, so they cannot read the topic or change the text or the link.
+Pushes go through [ntfy](https://ntfy.sh). A root service on the host, `romper-notify`, holds the topic and sends every push. Agents run as the `romper` user and only pass it a short event, so they cannot read the topic, choose the title, or change the link.
 
 ## Pick a topic
 
@@ -17,12 +17,13 @@ Install the ntfy app on your phone and subscribe to that topic. If you run your 
 
 ## Turn pushes on
 
-1. Add this section to `romper.toml` on the Mac. Set `server` only for your own ntfy server. Set `token = true` only if that server needs an access token.
+1. Add this section to `romper.toml` on the Mac. Set `server` only for your own ntfy server. Set `token = true` only if that server needs an access token. Set `details = true` for the details described below.
 
    ```toml
    [notify]
    server = "https://ntfy.sh"
    token = false
+   details = false
    ```
 
 2. Run setup. It asks for the topic, and for the token when `token = true`, with hidden input. It stores them in `/etc/romper/secrets/`, owned by root with mode 0600.
@@ -38,6 +39,27 @@ Install the ntfy app on your phone and subscribe to that topic. If you run your 
    # [mac]
    ssh -t HOST 'read -rsp "ntfy topic: " t && printf "%s\n" "$t" | sudo -n install -m 0600 -o root -g root /dev/stdin /etc/romper/secrets/ntfy-topic'
    ```
+
+## Choose the details
+
+With `details = false`, every push reads like this, and the body is only the machine:
+
+```text
+Claude Code needs permission
+host
+```
+
+With `details = true`, the push names the tool, the project folder, a 4-character session tag, and what the agent said, cut to 120 characters:
+
+```text
+Claude Code needs permission to use Bash
+website #3f2a on host
+npm test -- --watch=false
+```
+
+For a permission prompt, the last line is the command or file the tool waits on. Otherwise it is the agent's last reply. Claude Code's comes from its session transcript, and Codex's from its notify message.
+
+The ntfy server receives this text in plain form. On ntfy.sh that is a third party, and anyone who knows the topic can read it. A command can hold a password or a token, so turn details on only if that risk is acceptable, or run your own ntfy server.
 
 ## Wire the hooks
 

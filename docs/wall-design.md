@@ -20,7 +20,7 @@ The wall shows one card per machine. In v0.1 there is one machine, `host`. The c
 
 The page asks for a new thumbnail every 5 seconds and new numbers every 10 seconds, and only while the tab is visible. A hidden or closed tab causes no screen captures.
 
-A push says which agent waits and why, in fixed words such as "Claude Code needs permission". A tap on the push opens `https://HOSTNAME/`. The push never carries prompt text, file names, or folder names, because the default ntfy server is a public third-party service.
+A push says which agent waits and why, in fixed words such as "Claude Code needs permission". A tap on the push opens `https://HOSTNAME/`. By default the push carries nothing else, because the default ntfy server is a public third-party service. With `[notify] details = true`, it also names the tool, the project folder, a 4-character session tag, and up to 120 characters of what the agent said.
 
 ## Owner decisions
 
@@ -30,6 +30,7 @@ The owner settled these choices on 2026-11-02, before any slice 7 code.
 2. **Only root can read the topic.** Agents run as the `romper` user, so a hook cannot hold the topic. Hooks send a short event to a root relay. The relay owns the topic, the message text, the link, and a rate limit. An agent can cause a push, but it cannot learn the topic or change the words or the link.
 3. **romper never edits agent settings.** Slice 6 set this rule for the Claude status line. romper installs the hook command and documents the settings lines in `docs/notify.md`. `romper notify status` reports whether each hook is wired in.
 4. **The plan lands first in a docs pull request.** The slice code then branches from `main`.
+5. **Details are opt-in.** On 2026-11-02, after seeing the first pushes, the owner asked for the tool name, the project folder, a session tag, and what the agent said. They accepted that this text reaches the ntfy server. `details` defaults to `false`, and the owner's own config turns it on.
 
 ## Data shape
 
@@ -67,7 +68,7 @@ The backup section is a small state machine. `backup_state(configured, service, 
 | `ok` | The last run's `Result` is `success`. |
 | `failed` | Any other `Result`. |
 
-The notification side has one event type. `Event` holds an `agent` (`claude` or `codex`) and a `kind` (`permission`, `idle`, or `turn-done`). Each hook turns its agent's native payload into an `Event`, or into nothing when the payload is not a waiting event. The relay accepts only that two-field shape. One table maps each `(agent, kind)` pair to its title and body, so the words live in one place.
+The notification side has one event type. `Event` holds an `agent` (`claude` or `codex`) and a `kind` (`permission`, `idle`, or `turn-done`), plus four optional details: `tool`, `project`, `session`, and `said`. Each detail has a strict pattern: a tool name, a folder name without `/`, four hex digits, and at most 120 printable characters. Each hook turns its agent's native payload into an `Event`, or into nothing when the payload is not a waiting event. The relay rebuilds the `Event` from the line, so an unknown field or a detail outside its pattern is refused. One table maps each `(agent, kind)` pair to its title, so the words live in one place.
 
 ## Architecture
 
@@ -104,9 +105,9 @@ Claude Code or Codex (romper user)
   -> HTTPS POST {server}/{topic}          ntfy, with Title, Click and Tags headers
 ```
 
-The hook command is `romper notify hook claude` or `romper notify hook codex`. It sends `{"agent": "claude", "kind": "permission"}` and nothing else, waits at most 3 seconds, prints nothing, and always exits 0. A broken relay must never block or fail an agent.
+The hook command is `romper notify hook claude` or `romper notify hook codex`. It sends one `Event` line, waits at most 3 seconds, prints nothing, and always exits 0. A broken relay must never block or fail an agent. For Claude Code, the hook reads the tool name from the notification message and the last 256 KiB of the session transcript for the pending command or the last reply.
 
-`romper-notify.service` runs `romper notify serve` as root with group `romper`. It binds the socket in its runtime directory and sets the socket to `root:romper` with mode 0660. It reads the peer's user id with `SO_PEERCRED` and accepts only `romper` and root. It reads one line of at most 512 bytes, parses the exact two-field shape, and replies at once with `{"accepted": true}` or `{"accepted": false, "reason": "..."}`. It then publishes in a background thread, so a slow ntfy server never holds a hook. It sends at most one push per agent every 30 seconds. It logs failures to the journal without the topic or the token.
+`romper-notify.service` runs `romper notify serve` as root with group `romper`. It binds the socket in its runtime directory and sets the socket to `root:romper` with mode 0660. It reads the peer's user id with `SO_PEERCRED` and accepts only `romper` and root. It reads one line of at most 2048 bytes, rebuilds the `Event`, and replies at once with `{"accepted": true}` or `{"accepted": false, "reason": "..."}`. It adds the details to the push only when `details = true`. It then publishes, as ntfy's JSON message format, in a background thread, so a slow ntfy server never holds a hook. It sends at most one push per agent every 30 seconds. It logs failures to the journal without the topic or the token.
 
 The relay is a separate unit instead of a route on the root MCP service. The MCP app also answers on the socket that Tailscale proxies, so a route there would be reachable from the tailnet unless the app told its listeners apart. A Unix socket with a peer check has no network path at all. It also opens no TCP port, so the nftables rule and the host diff's socket list stay the same.
 
