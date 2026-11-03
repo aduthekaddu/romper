@@ -238,6 +238,11 @@ class Config:
     mcp_https_port: int = 8443
     web_port: int = 8783
     notify: NotifyConfig | None = None
+    fast_enabled: bool = False
+    fast_clipboard: bool = True
+    fast_stream_port: int = 8784
+    fast_https_port: int = 8444
+    fast_media_port: int = 8785
 
     def env(self) -> dict[str, str]:
         """The settings the host's scripts and units read, as shell variables."""
@@ -251,6 +256,11 @@ class Config:
             "ROMPER_MCP_PORT": str(self.mcp_port),
             "ROMPER_MCP_HTTPS_PORT": str(self.mcp_https_port),
             "ROMPER_WEB_PORT": str(self.web_port),
+            "ROMPER_FAST_ENABLED": "true" if self.fast_enabled else "false",
+            "ROMPER_FAST_CLIPBOARD": "true" if self.fast_clipboard else "false",
+            "ROMPER_FAST_STREAM_PORT": str(self.fast_stream_port),
+            "ROMPER_FAST_HTTPS_PORT": str(self.fast_https_port),
+            "ROMPER_FAST_MEDIA_PORT": str(self.fast_media_port),
             "ROMPER_APPS": "all" if self.apps is None else " ".join(self.apps),
             "ROMPER_BACKUP_CONFIGURED": "true" if self.backup else "false",
             "ROMPER_NOTIFY_CONFIGURED": "true" if self.notify else "false",
@@ -299,8 +309,23 @@ def parse(data: dict) -> Config:
     mcp_port = _integer(ports, "ports", "mcp", 8782, 1024, 65535)
     mcp_https_port = _integer(ports, "ports", "mcp_https", 8443, 1024, 65535)
     web_port = _integer(ports, "ports", "web", 8783, 1024, 65535)
-    if len({stream_port, metrics_port, mcp_port, mcp_https_port, web_port}) != 5:
+    tcp_ports = {stream_port, metrics_port, mcp_port, mcp_https_port, web_port}
+    if len(tcp_ports) != 5:
         raise ConfigError("romper TCP ports must differ")
+    fast_lane = _section(data, "fast_lane")
+    if fast_lane.keys() - {"enabled", "clipboard"}:
+        raise ConfigError("fast_lane has unknown settings")
+    fast_enabled = fast_lane.get("enabled", False)
+    if type(fast_enabled) is not bool:
+        raise ConfigError("fast_lane.enabled must be true or false")
+    fast_clipboard = fast_lane.get("clipboard", True)
+    if type(fast_clipboard) is not bool:
+        raise ConfigError("fast_lane.clipboard must be true or false")
+    fast_stream_port = _integer(ports, "ports", "fast_stream", 8784, 1024, 65535)
+    fast_https_port = _integer(ports, "ports", "fast_https", 8444, 1024, 65535)
+    fast_media_port = _integer(ports, "ports", "fast_media", 8785, 1024, 65535)
+    if fast_enabled and len(tcp_ports | {fast_stream_port, fast_https_port}) != 7:
+        raise ConfigError("romper TCP ports must differ when the fast lane is enabled")
     install = _section(data, "apps").get("install", "all")
     if install == "all":
         apps = None
@@ -322,6 +347,11 @@ def parse(data: dict) -> Config:
         mcp_port=mcp_port,
         mcp_https_port=mcp_https_port,
         web_port=web_port,
+        fast_enabled=fast_enabled,
+        fast_clipboard=fast_clipboard,
+        fast_stream_port=fast_stream_port,
+        fast_https_port=fast_https_port,
+        fast_media_port=fast_media_port,
         apps=apps,
         backup=backup_section(data),
         notify=notify_section(data),

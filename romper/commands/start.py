@@ -6,10 +6,8 @@ from romper.provision import services
 
 
 def register(subparsers) -> None:
-    parser = subparsers.add_parser(
-        "start",
-        help="[host] Start streaming the desktop, and keep it on across reboots.",
-    )
+    help_text = "[host] Start the main stream and keep it on across reboots."
+    parser = subparsers.add_parser("start", help=help_text, description=help_text)
     parser.set_defaults(run=run)
 
 

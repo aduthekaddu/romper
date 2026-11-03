@@ -1,6 +1,6 @@
 # Build the WebRTC fast lane
 
-This is the only unbuilt slice in [the plan](../plan.md). Another agent should be able to finish it in three turns. A turn that stops on a blocked prerequisite is a finished turn. Do not invent a Selkies flag, a probe flag, or a passing measurement.
+This brief records the build order for the fast lane trial in [the plan](../plan.md). A turn that stops on a blocked prerequisite is a finished turn. Do not invent a Selkies flag, a probe flag, or a passing measurement.
 
 The product rule and the keep-or-reject rule stay in the plan. The proof gate stays in [planned slices](../../.agents/skills/verify-romper/references/planned-slices.md). This page is only the order of work.
 
@@ -8,7 +8,16 @@ Read [AGENTS.md](../../AGENTS.md), [ARCHITECTURE.md](../../ARCHITECTURE.md), and
 
 ## Turn 1. Reproduce the gap and add a failing test
 
-1. From the repository root, run the implementation gate in the planned-slices page. The five paths are missing, so the gate fails. Paste that output into the pull request comment.
+1. Run this gate from the repository root before you add any slice 8 files. The five paths are missing on the baseline. Record the failures in the pull request comment.
+
+   ```sh
+   # [mac]
+   test -f remote/install.d/85-fast-lane.sh
+   test -f remote/units/romper-stream-fast.service
+   test -f romper/commands/fast_lane.py
+   test -f romper/bench/stream_probe.py
+   test -f docs/fast-lane.md
+   ```
 2. Add `tests/test_fast_lane.py`. It fails while `remote/units/romper-stream-fast.service` is absent. When the files exist, the test requires all of the following.
    - The process is Selkies, through `selkies_launch.py`.
    - The mode is the WebRTC mode confirmed from the pinned Selkies help, not `websockets`.

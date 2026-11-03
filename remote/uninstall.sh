@@ -22,6 +22,10 @@ if [[ -n $found ]]; then
   die "romper did not record creating these, so uninstall changed nothing. Check and remove them by hand: ${found//$'\n'/, }"
 fi
 
+if [[ -f $ETC/fast-lane-serve.json ]] || ours_unit romper-stream-fast.service; then
+  [[ -x /opt/romper/bin/romper ]] || die 'cannot remove the fast lane without the installed CLI.'
+  /opt/romper/bin/romper fast-lane stop
+fi
 
 if [[ -f $ETC/mcp-serve.json ]]; then
   [[ -x /opt/romper/bin/romper ]] || die 'cannot remove the recorded MCP entry without the installed CLI.'

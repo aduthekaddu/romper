@@ -5,7 +5,7 @@ description: Verify romper changes through its CLI and existing smoke and proof 
 
 # Verify romper
 
-Read `AGENTS.md`, [ARCHITECTURE.md](../../../ARCHITECTURE.md), the affected slice in [docs/plan.md](../../../docs/plan.md), and [docs/decisions.md](../../../docs/decisions.md). For the unbuilt fast lane, also read [docs/slices/08-fast-lane.md](../../../docs/slices/08-fast-lane.md). Use romper's CLI, `remote/host-diff.sh`, and the existing scripts in `tests/`. Do not build another CLI.
+Read `AGENTS.md`, [ARCHITECTURE.md](../../../ARCHITECTURE.md), the affected slice in [docs/plan.md](../../../docs/plan.md), and [docs/decisions.md](../../../docs/decisions.md). For the fast lane, also read [docs/slices/08-fast-lane.md](../../../docs/slices/08-fast-lane.md). Use romper's CLI, `remote/host-diff.sh`, and the existing scripts in `tests/`. Do not build another CLI.
 
 ## Choose the proof level
 
@@ -16,7 +16,7 @@ Read `AGENTS.md`, [ARCHITECTURE.md](../../../ARCHITECTURE.md), the affected slic
 | MCP | Level 1 and the [MCP Level 3 recipe](features/mcp.md). |
 | Usage | Level 1 and the [usage Level 3 recipe](features/usage.md). Local proof supplements live checks. |
 | Wall and pushes | Level 1 and the [wall Level 3 recipe](features/wall.md). Local proof supplements live checks. |
-| Fast lane | Level 1 and the [planned-slice recipe](references/planned-slices.md). Slice 8 has no code yet, so its recipe stops at its implementation gate and reports BLOCKED. |
+| Fast lane | Level 1 and the [fast lane Level 3 recipe](references/planned-slices.md#slice-8-webrtc-fast-lane). |
 
 Level 1 proves local checks. It cannot establish live Access, installed apps, timers, an external backup, or isolation on the shared host. A local restic proof adds useful coverage but never replaces Level 3. When a change crosses slices, cover each affected row in the [feature map](features/README.md).
 

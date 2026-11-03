@@ -26,5 +26,3 @@ Agreed by the owner before any code was written. Each line gives the decision an
     - Restores go to a separate folder, and a monthly check restores a sample.
 14. **Deferred to later versions.** One display per agent and a screen recorder for agent sessions come in v0.2. Filesystem rewind is dropped, because the target host's root filesystem is ext4, not btrfs.
 15. **A bash installer and one Python package.** The bash installer sets up the host. One Python package (`uv`, the MCP SDK) provides the `romper` CLI on both the Mac and the host, plus the web pages and the MCP server. `./setup HOST` runs from the Mac, deploys the package to the host, and is safe to re-run.
-
-The fast lane in [the plan](plan.md), and the later items in decision 14, are not in this tree.
