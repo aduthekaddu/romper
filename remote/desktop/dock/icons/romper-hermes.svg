@@ -1,5 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="#b8860b"/>
-  <path d="M12 46 l8 -6 l-8 -6" fill="none" stroke="#ffffff" stroke-opacity="0.55" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-  <text x="38" y="30" font-family="Cantarell, DejaVu Sans, sans-serif" font-size="20" font-weight="700" fill="#ffffff" text-anchor="middle">He</text>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="60" height="60" x="2" y="2" fill="#b8860b" rx="14"/><path fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-opacity=".55" stroke-width="3" d="M12 46 l8 -6 l-8 -6"/><text x="38" y="30" fill="#fff" font-family="Cantarell, DejaVu Sans, sans-serif" font-size="20" font-weight="700" text-anchor="middle">He</text></svg>
