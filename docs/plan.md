@@ -13,7 +13,7 @@ The product decisions are in [decisions.md](decisions.md). Current behavior is i
 | 5. Computer-use MCP | Implemented | 7 | [MCP](mcp.md), [Threat model](threat-model.md) |
 | 6. Usage ledger | Implemented | 12 | [Usage](usage.md) |
 | 7. Machine wall and pushes | Implemented | 15 | [Notify](notify.md), [Wall design](wall-design.md) |
-| 8. WebRTC fast lane | Trial |  | [Fast lane](fast-lane.md) |
+| 8. WebRTC fast lane | Trial rejected |  | [Fast lane](fast-lane.md) |
 
 Slices 3, 4, and 5 can be read apart. They added their own command modules, install scripts, and units. Three files are shared when two of those slices change together. They are `pyproject.toml`, `uv.lock`, and `remote/versions.env`. Slice 8 reuses slice 5's checks for Tailscale Serve ownership.
 

@@ -24,4 +24,15 @@ The default HTTPS port on `TAILNET_HOST` is 8444. The browser also needs UDP por
 
 Follow the [host proof recipe](../.agents/skills/verify-romper/references/planned-slices.md#slice-8-webrtc-fast-lane). Set a CPU budget before the run. The test scene changes at 60 Hz. The probe counts frame changes visible in Chrome up to that rate. Compare the same scene on both lanes, and keep the fast lane only if it shows more frames and less input delay within that budget.
 
-The trial is off by default. Record the measured result here after the host proof.
+## Ubuntu trial result
+
+The fast lane failed the keep rule. The trial stopped and removed its Serve entry.
+
+Chrome ran five alternating 60-second trials per lane at 1280×800. Each run delivered ten clicks to the test window. The WebSocket browser used the SSH relay. WebRTC used Tailscale HTTPS and direct Tailscale UDP. This compares those routes on this host.
+
+| Lane | Median observed frames per second | Median click-to-display delay | Highest run-average host CPU |
+| --- | ---: | ---: | ---: |
+| WebSocket | 30.48 | 96.68 ms | 2.45% |
+| WebRTC | 30.65 | 106.30 ms | 2.64% |
+
+WebSocket runs ranged from 29.43 to 30.77 frames per second and 90.51 to 110.80 ms median delay. WebRTC runs ranged from 30.30 to 30.83 frames per second and 94.90 to 119.06 ms median delay. The host CPU budget was 25% per run.
