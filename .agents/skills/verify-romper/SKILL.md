@@ -5,7 +5,7 @@ description: Verify romper changes through its CLI and existing smoke and proof 
 
 # Verify romper
 
-Read `AGENTS.md`, the affected slice in [docs/plan.md](../../../docs/plan.md), and [docs/decisions.md](../../../docs/decisions.md). Use romper's CLI, `remote/host-diff.sh`, and the existing scripts in `tests/`. Do not build another CLI.
+Read `AGENTS.md`, [ARCHITECTURE.md](../../../ARCHITECTURE.md), the affected slice in [docs/plan.md](../../../docs/plan.md), and [docs/decisions.md](../../../docs/decisions.md). For the unbuilt fast lane, also read [docs/slices/08-fast-lane.md](../../../docs/slices/08-fast-lane.md). Use romper's CLI, `remote/host-diff.sh`, and the existing scripts in `tests/`. Do not build another CLI.
 
 ## Choose the proof level
 
@@ -34,7 +34,7 @@ On the host, touch only what romper created. Preserve unrelated packages, servic
 
 Run all snippets from the repository root unless marked `[host]`. The CLI is short-lived. There is no Mac server to start.
 
-Level 1 needs uv, ShellCheck, gitleaks, and restic on PATH, at the versions documented in `README.md`. Run `uv sync --locked` once, then `uv run --locked romper --help` and `[mac] ./setup --help`. Every drive starts a new CLI process.
+Level 1 needs uv, ShellCheck, gitleaks, and restic on PATH, at the versions documented in `CONTRIBUTING.md`. If that file moves, change this pointer in the same edit. Run `uv sync --locked` once, then `uv run --locked romper --help` and `[mac] ./setup --help`. Every drive starts a new CLI process.
 
 For Level 3, use one owner-authorized Ubuntu 24.04 x86_64 host. Acquire exclusive use of its desktop before input or resize tests. Separate worktrees do not isolate the one desktop, pointer, app state, system services, or backup schedules. Run smoke scripts serially.
 

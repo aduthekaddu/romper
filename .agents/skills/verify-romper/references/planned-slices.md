@@ -18,6 +18,8 @@ Implemented. Use the [wall recipe](../features/wall.md), `tests/wall_smoke.py`, 
 
 ## Slice 8, WebRTC fast lane
 
+The build order is [docs/slices/08-fast-lane.md](../../../../docs/slices/08-fast-lane.md). The gate below still decides whether a proof may run.
+
 ### Implementation gate
 
 ```sh

@@ -1,6 +1,8 @@
 # Build slice 7: machine wall and notifications
 
-This brief is for the model that builds slice 7. Read it in full before you change anything. The design and its reasons are in [wall-design.md](wall-design.md). Where this brief and the design disagree, stop and ask the owner.
+Historical build brief. Slice 7 landed in pull request 15. Do not follow these steps. Current behavior is in [the architecture](../../ARCHITECTURE.md), [notify](../notify.md), and [the wall design](../wall-design.md).
+
+This brief is for the model that built slice 7. The design and its reasons are in [the wall design](../wall-design.md).
 
 ## Goal
 

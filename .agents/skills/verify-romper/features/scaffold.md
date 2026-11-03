@@ -14,7 +14,7 @@ Run `make check` from the checkout. Use `[mac] ./setup --help`, `[mac] uv run --
 
 ## Driving it with make and romper
 
-Preconditions. Tools listed in `README.md` are installed. restic is available for real backup integration tests.
+Preconditions. Tools listed in `CONTRIBUTING.md` are installed. restic is available for real backup integration tests.
 
 ```sh
 umask 077

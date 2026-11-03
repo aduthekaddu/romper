@@ -4,27 +4,9 @@
 
 The owner needs comparable token counts and API-equivalent costs across the host and Mac. Local records repeat, grow, and disappear. Sync must retain observed usage without uploading conversations or granting desktop control.
 
-## Usage
+## Where to operate it
 
-The browser reads `https://HOSTNAME/romper/usage` behind Cloudflare Access. The owner chooses an hour, day, or month and filters by agent, model, or machine.
-
-`[host] romper usage refresh` reads the host's agent records. `[mac] romper sync https://TAILNET_HOST:8443` reads local records and prompts for a dedicated usage token. The bearer stays in process memory. The server derives the machine from its token name.
-
-The store exposes ingestion, refresh, reporting, and monthly plan settings. Callers supply normalized records and selection criteria. The store owns SQL, transactions, retained identities, and pricing.
-
-```python
-ledger = Ledger(Path("/var/lib/romper/usage/usage.sqlite3"))
-ledger.refresh(Path("/home/romper"))
-report = ledger.report(period="day", agent="claude")
-```
-
-The private route authenticates the scope before passing a normalized batch to the same store.
-
-```python
-name = tokens.authenticate(bearer, scope="usage-sync")
-if name is not None:
-    ledger.ingest("sync-" + name, batch)
-```
+The tasks are in [Track agent usage](usage.md). The store owns SQL, transactions, retained identities, and pricing. Callers pass normalized records. The private route authenticates a `usage-sync` token before it ingests a batch, and that token cannot call the desktop tools.
 
 ## Shape
 
