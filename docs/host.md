@@ -1,0 +1,42 @@
+# The host
+
+`[mac]` marks a command on the Mac. `[host]` marks a command on the Ubuntu machine. `HOST` is the SSH target.
+
+## Day to day
+
+- `[host] romper stop` stops streaming and keeps it off across reboots. The desktop session and its apps keep running. From the Mac, run `ssh HOST romper stop`.
+- `[host] romper start` starts streaming again.
+- `[host] romper backup now` creates an encrypted snapshot when backup is configured, unless backup is paused. See [Encrypted backup](backup.md).
+- `[mac] uv run romper uninstall HOST` removes the units, the firewall table, `/opt/romper`, and the sudoers and polkit files that setup created, and nothing else of the same name. Add `--cloudflare` to also delete the Access app, tunnel, and DNS record setup created. It leaves the ones setup reused. It always keeps the account's Zero Trust team and one-time PIN login, which other Access apps may use. The `romper` account, its home directory, the packages romper installed, and Tailscale stay.
+
+## What setup changes
+
+- The `romper` account, which runs the desktop, and `romper-tunnel`, which runs cloudflared.
+- The packages listed in `/var/lib/romper/packages`, installed without recommended extras.
+- `/var/lib/romper`, where setup records each account, unit, firewall table, root-access file, `/etc/romper` directory, and Tailscale apt file it creates. Setup refuses to reuse `/etc/romper` or overwrite a Tailscale apt file without its ownership record. With `--cloudflare`, uninstall removes only romper's known files from `/etc/romper` and removes its directories only when they are empty. It keeps any other files and leaves Tailscale's apt files in place.
+- `/opt/romper`, `/etc/romper`, and the units `romper-desktop`, `romper-stream`, `romper-firewall`, and `romper-tunnel`.
+- With `[backup]`, the pinned restic binary, the `romper-backup` and `romper-restore-check` services and timers, their owned schedule and repository overrides, and private state in `/var/lib/romper/backup`. Backup credentials and the encryption key stay in `/etc/romper/secrets`. Uninstall preserves the repository, credentials, key, and backup state.
+- The apps, their packages, `/opt/romper/apps`, and `/var/lib/romper/apps.json`, which records what each install added. For the vendors' packages, `/etc/default/google-chrome`, `/etc/default/claude-desktop`, and `/etc/default/chatgpt` keep each vendor from adding its apt source. The AppArmor profiles and apt keyrings those packages install stay. `[host] romper apps expected` lists those profiles and keyrings.
+- `/etc/profile.d/romper-apps.sh`, which puts the CLIs on the `romper` account's `PATH`, and two AppArmor profiles. `romper-hermes-desktop` lets Hermes Desktop use user namespaces. `romper-codex-bwrap` lets the bubblewrap that Codex runs its commands in use them, and only root and `romper` may run that binary.
+- In the `romper` home directory, the Hermes checkout in `~/.hermes`, the keyring, and the dock's record of the launchers it added.
+- The `romper-mcp` service, a protected loopback MCP port, a root-private Unix socket, and one owned Tailscale Serve HTTPS entry. Token hashes stay under `/etc/romper/secrets/`. The audit log is `/var/log/romper/mcp-audit.jsonl`. Uninstall preserves hashes and audit records.
+- The `romper-web` service, its protected loopback port, the host-only `romper-usage` service and timer, and the usage ledger under `/var/lib/romper/usage`. The existing Tailscale entry also carries usage sync. Uninstall preserves the ledger.
+- With `[notify]`, the root `romper-notify` service and its Unix socket in `/run/romper-notify`. The ntfy topic and token stay in `/etc/romper/secrets`. Uninstall removes the service and keeps the secrets.
+- An nftables table, `inet romper`. It lets only `romper` and `romper-tunnel` connect to romper's loopback ports. It changes no other table.
+- With `agent_root = true`, `/etc/sudoers.d/romper` and `/etc/polkit-1/rules.d/49-romper.rules`.
+
+romper leaves every other service, port, firewall rule, and Tailscale setting alone. The host comparator rejects the MCP Serve addition. Compare that entry on its own, then compare the other sections as the [host verification session](../.agents/skills/verify-romper/references/host-session.md) describes.
+
+`[mac]` To check a setup run, take a snapshot before and after, from the checkout. `umask 077` keeps the snapshots private. They can contain tailnet names and local account names. Do not commit them, and do not paste them.
+
+```sh
+umask 077
+ssh HOST sudo bash -s < remote/host-diff.sh > before.txt
+./setup HOST
+ssh HOST sudo bash -s < remote/host-diff.sh > after.txt
+ssh HOST bash -s deps /var/lib/romper/packages < remote/host-diff.sh > deps.txt
+ssh HOST romper apps expected > expected.txt
+bash remote/host-diff.sh compare before.txt after.txt deps.txt expected.txt
+```
+
+`compare` exits 1 when Tailscale Serve changed. The owned MCP entry shows up as an unexpected `tailscale-serve` line. Read that line and confirm it is the entry romper recorded. Every other added or removed line must be a unit, package, firewall table, or socket romper owns. A second unexpected Serve line is a failure.

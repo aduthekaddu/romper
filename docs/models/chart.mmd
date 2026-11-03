@@ -1,0 +1,49 @@
+---
+title: "One desktop request"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: Closed
+    lg1: In flight
+    lg2: Stopped
+    lg3: Finished
+  }
+  class lg0 blue
+  class lg1 orange
+  class lg2 tan
+  class lg3 teal
+  s0: Waiting for a request
+  s1: Admitted. The audit write is next
+  s2: Refused. The desktop does not move
+  s3: Stopped. The audit write failed
+  s4: Audit recorded
+  s5: Token revoked, before the audit write
+  s6: Stopped. The arguments were rejected
+  s7: Desktop action finished
+  s8: Desktop action failed
+  s9: Token revoked, after the audit write
+  [*] --> s0
+  s0 --> s1: you send a request with an MCP token
+  s0 --> s2: you send a request without an MCP token
+  s1 --> s3: the audit write fails
+  s1 --> s4: the audit write succeeds
+  s1 --> s5: the token is revoked
+  s4 --> s6: the arguments are rejected
+  s4 --> s7: the desktop action finishes
+  s4 --> s8: the desktop action fails
+  s4 --> s9: the token is revoked
+  s5 --> s3: the audit write fails
+  s5 --> s9: the audit write succeeds
+  s9 --> s6: the arguments are rejected
+  s9 --> s7: the desktop action finishes
+  s9 --> s8: the desktop action fails
+  class s0 blue
+  class s1 orange
+  class s2 blue
+  class s3 tan
+  class s4 orange
+  class s5 orange
+  class s6 tan
+  class s7 teal
+  class s8 teal
+  class s9 orange

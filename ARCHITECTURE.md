@@ -1,0 +1,138 @@
+# Architecture
+
+romper is one Python package and a bash installer. `[mac] ./setup HOST` reads `romper.toml`, builds a wheel, copies it to the host over SSH, and runs `remote/install.sh` as root. That script installs the wheel under `/opt/romper` and runs `remote/install.d/*.sh` in order. Later features add a numbered script, a systemd unit, and a command module. They do not register themselves in `romper/cli.py`. The loader imports every module in `romper/commands/`.
+
+The host is Ubuntu 24.04 x86_64. The desktop user is `romper`. The tunnel user is `romper-tunnel`. Root runs install, the firewall, MCP, the notify relay, usage refresh, backup, and the monthly restore check. `agent_root` defaults to false. When it is true, setup writes passwordless sudo and a polkit rule for `romper`.
+
+## How a browser reaches the desktop
+
+A request for `https://HOSTNAME` hits Cloudflare Access, then the tunnel. `cloudflared` runs as `romper-tunnel`. The path `/romper` goes to the web service. Every other path on that hostname goes to Selkies. Both rules require an Access token. Anything else is HTTP 404. The Python processes do not check Access themselves.
+
+On the host, the desktop unit starts Xvfb and Xfce on the display in `ROMPER_DISPLAY`. Selkies, as `romper`, serves that display on `127.0.0.1` in websocket mode, with resize on. The default stream port is 8780. The nftables table `inet romper` resets TCP to romper's loopback ports unless the connecting user is `romper` or `romper-tunnel`.
+
+`[host] romper stop` disables the tunnel and the stream. The desktop session keeps running. `[host] romper start` brings the firewall, the desktop, and the stream back, and starts the tunnel only when the tunnel token file exists.
+
+## How an agent drives the desktop
+
+MCP is not on the Cloudflare tunnel. `romper-mcp` runs as root, listens on `127.0.0.1` port 8782, and on a root-only Unix socket. Tailscale Serve publishes `https://TAILNET_HOST:8443` and proxies to that socket, so the tailnet can reach MCP without an exception in the loopback firewall. A request needs one `Authorization: Bearer` header. `/mcp` requires the `mcp` scope. A missing token, an unknown token, or a `usage-sync` token gets HTTP 401, and no tool runs.
+
+The tools are `screenshot`, `click`, `type`, `key`, `scroll`, and `launch_app`. The root process runs them as `romper`. There is no shell tool. Typing into a terminal is still a way to run commands. The audit log is written before the desktop action. If that write fails, the action does not run. Revoking a token takes effect on the next HTTP request. It does not cancel a request that already passed the gate.
+
+The same Tailscale port accepts usage sync on `/usage-sync` with a `usage-sync` token. That route does not call the desktop tools.
+
+## What is stored
+
+The usage ledger is SQLite at `/var/lib/romper/usage/usage.sqlite3`. Rows are events keyed by machine, agent, and event identity. Reports group those events into hours, days, or months. `romper-web`, running as `romper`, serves the wall at `/romper/` and the usage page at `/romper/usage`. A timer refreshes the ledger on the host. `[mac] romper sync` runs only when the owner types it.
+
+When backup is configured, restic 0.19.1 sends the configured paths under `/home/romper` to the repository. The password and cloud credentials stay in `/etc/romper/secrets/`. A restore is written under `/home/romper/restored/` and does not replace the original path.
+
+`romper-notify` runs as root and listens on `/run/romper-notify/notify.sock`. It accepts only root and `romper`. It reads the ntfy topic from the secrets directory and posts to the configured server, `https://ntfy.sh` unless `[notify]` says otherwise.
+
+## Request map
+
+This map is a picture of the paths above. It is not a checked model. The fast lane is absent because it is not built.
+
+```mermaid
+flowchart LR
+  browser[Browser] --> access[Cloudflare Access]
+  access --> tunnel[cloudflared]
+  tunnel --> selkies[Selkies]
+  selkies --> desktop[Xfce on Xvfb]
+  tunnel --> web[Web pages]
+  agent[Mac agent] --> tailscale[Tailscale]
+  tailscale --> mcp[MCP]
+  mcp --> desktop
+```
+
+## One desktop request
+
+The chart below is the drawing saved for [docs/models/McpRequest.tla](docs/models/McpRequest.tla). TLC found 15 distinct states and 25 steps. The chart draws 10 states and 14 arrows. The rules that hold are `TypeOK`, `NoActionWithoutMcp`, `UsageTokenNeverActs`, `MissingTokenNeverActs`, `AuditFailureNeverActs`, `BadArgumentsNeverActs`, `RevokeDoesNotCancel`, and `NoDeadlock`.
+
+The model is one request after it reaches the process. It leaves out Cloudflare, Tailscale, the firewall, and the pixels. A pass means those rules hold in the model. It does not prove the running host.
+
+The chart hides the `Settled` steps that keep a finished request in place. Every other step is drawn. Audit success is its own arrow, so a refusal cannot be read as a desktop action.
+
+```mermaid
+---
+title: "One desktop request"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: Closed
+    lg1: In flight
+    lg2: Stopped
+    lg3: Finished
+  }
+  class lg0 blue
+  class lg1 orange
+  class lg2 tan
+  class lg3 teal
+  s0: Waiting for a request
+  s1: Admitted. The audit write is next
+  s2: Refused. The desktop does not move
+  s3: Stopped. The audit write failed
+  s4: Audit recorded
+  s5: Token revoked, before the audit write
+  s6: Stopped. The arguments were rejected
+  s7: Desktop action finished
+  s8: Desktop action failed
+  s9: Token revoked, after the audit write
+  [*] --> s0
+  s0 --> s1: you send a request with an MCP token
+  s0 --> s2: you send a request without an MCP token
+  s1 --> s3: the audit write fails
+  s1 --> s4: the audit write succeeds
+  s1 --> s5: the token is revoked
+  s4 --> s6: the arguments are rejected
+  s4 --> s7: the desktop action finishes
+  s4 --> s8: the desktop action fails
+  s4 --> s9: the token is revoked
+  s5 --> s3: the audit write fails
+  s5 --> s9: the audit write succeeds
+  s9 --> s6: the arguments are rejected
+  s9 --> s7: the desktop action finishes
+  s9 --> s8: the desktop action fails
+  class s0 blue
+  class s1 orange
+  class s2 blue
+  class s3 tan
+  class s4 orange
+  class s5 orange
+  class s6 tan
+  class s7 teal
+  class s8 teal
+  class s9 orange
+```
+
+| Arrow | Code |
+| --- | --- |
+| you send a request with an MCP token | `BearerGate` accepts one bearer with the `mcp` scope. |
+| you send a request without an MCP token | The same gate returns 401 for a missing token or a `usage-sync` token. |
+| the audit write fails | `audit.record` raises before the tool runs. |
+| the audit write succeeds | The record is written, then arguments are checked. |
+| the arguments are rejected | An unknown tool or invalid arguments return an error and do not touch the desktop. |
+| the desktop action finishes, or fails | `DesktopTools` runs as `romper`. |
+| the token is revoked | The next request reads the token files. This request still finishes. |
+
+The rules are checked with TLC 2.19 from the TLA+ tools release [v1.7.4](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4). Download [tla2tools.jar](https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar). Its SHA256 is `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`.
+
+TLC needs Java 11 or later. The check for this page used Eclipse Temurin 25.0.5. From `docs/models`, run:
+
+```sh
+curl -fsSL -o /tmp/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers 1 -fp 0 -lncheck final McpRequest
+```
+
+A passing run says `No error has been found` and `15 distinct states found`.
+
+TLC checks the rules. It does not draw the chart. `docs/models/view.mjs` names the states and the arrows. `docs/models/chart.mmd` is the drawing saved with this page. `tests/test_architecture_chart.py` fails if the page and that file differ.
+
+## Stack
+
+![romper stack](docs/images/stack.png)
+
+The dark rendering is [docs/images/stack-dark.png](docs/images/stack-dark.png). The HTML source is [docs/diagrams/stack.html](docs/diagrams/stack.html). Selkies uses a generic cast mark because the diagram has no square Selkies logo. The Cloudflare mark on the tiles is the wide cloud logo, scaled down.
+
+MCP on the picture is the root service. The desktop tools still run as `romper`. The relay is `romper-notify` on the host. The push leaves the host for the ntfy server, then the phone. The nftables arrow is drawn to the web page. The same table also covers the stream port and the MCP port.
+
+systemd starts the units. The services and the pages are Python 3.12. uv installs the package on the host and runs the CLI on the Mac. The picture leaves out exact versions, CLI flags, and the catalog pins. Those live in `remote/versions.env`, `catalog/`, and `romper --help`.

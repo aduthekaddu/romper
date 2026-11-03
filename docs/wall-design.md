@@ -1,6 +1,6 @@
 # Machine wall and notifications design
 
-This page explains slice 7 of [plan.md](plan.md). The build steps for it are in [slice-7-brief.md](slice-7-brief.md).
+This page explains the machine wall and the waiting pushes. The slice is implemented. The old build brief is archived at [archive/slice-7-brief.md](archive/slice-7-brief.md). Do not follow it.
 
 ## Problem
 
@@ -116,7 +116,7 @@ The relay is a separate unit instead of a route on the root MCP service. The MCP
 ## Tradeoffs accepted
 
 - The backup state comes from systemd, which forgets the last result after a reboot. Until the next scheduled run, which is at most an hour away by default, the wall shows `no-run-since-boot`. Reading restic or the root-only backup state would need a root reader or changes to slice 4.
-- The web process can now read the screen. Anyone who passes Access already sees the full desktop through Selkies, so the wall gives no new access. A bug in the web process now also exposes the screen, and `docs/threat-model.md` must say so.
+- The web process can read the screen. Anyone who passes Access already sees the full desktop through Selkies, so the wall gives no new access. A bug in the web process can also expose the screen. [The threat model](threat-model.md) says so.
 - Nearest-pixel scaling makes small text in the thumbnail jagged. The thumbnail is for "is anything happening", and a click opens the real desktop.
 - The wall copies the theme rules from `usage.html` instead of sharing a stylesheet. A shared file would mean reworking the slice 6 page and its CSP. Both pages read the same `romper-usage-theme` key in `localStorage`, so a theme choice carries over.
 - The hook starts the full `romper` CLI, which costs a Python start-up on each event. Waiting events are rare, and the hook does not block the agent beyond its 3-second limit.
@@ -133,13 +133,13 @@ The relay is a separate unit instead of a route on the root MCP service. The MCP
 | `romper notify hook` subcommand | Standalone scripts in `remote/hooks/` | The scripts would copy the socket client and could not import the tested parsers from the package. |
 | Documented hook lines | romper merges its hook into `settings.json` and `config.toml` | The owner chose that romper never edits agent settings. |
 
-## Risks and how the build checks them
+## Limits
 
-The hook payloads are the main unknown. The field names below are known from public documentation, but nobody has checked them against the pinned versions, Claude Code 2.1.304 and Codex 0.163.0. The first fixtures come from the Codex source at the pinned tag and from the Claude hooks reference, so fixture tests alone cannot prove that a real waiting event sends a push. The host proof closes that gap. With the owner's approval, it runs each pinned agent once with a run-created hook override that saves the real payload, then feeds that payload through the real hook to the relay. romper never edits the agents' settings files for this. If an agent is not signed in, or the owner declines, the push check for that agent is BLOCKED, not passed.
+The pinned Claude Code 2.1.304 binary contains `hook_event_name`, `notification_type`, `permission_prompt`, `idle_prompt`, `elicitation_dialog`, and `auth_success`. The Codex fixtures follow `UserNotification` at tag `rust-v0.163.0`. Those checks are recorded in [the fixture notes](../tests/fixtures/notify/README.md). Fixture tests still do not prove that a signed-in agent on the host sends a push. The wall verification recipe does that on a host. If an agent is not signed in, or the owner declines, that check is BLOCKED, not passed. This page does not claim the live push was observed.
 
 - Claude Code's `Notification` hook is expected to send JSON on stdin with `hook_event_name` and a `notification_type`, such as `permission_prompt` or `idle_prompt`.
 - Codex's `notify` setting is expected to run a program with one JSON argument whose `type` is `agent-turn-complete`.
 
-Process matching for agents is the second unknown. Native binaries, Electron apps, and script-installed CLIs show up differently in `/proc`. With the owner's approval, the host proof starts every installed catalog agent that is not already running and requires the wall to list each one. An agent the wall misses fails the check by name.
+Process matching reads `/proc`. Native binaries, Electron apps, and script-installed CLIs show up differently. The wall proof starts every installed catalog agent that is not already running and requires the wall to list each one. An agent the wall misses fails the check by name. This page does not claim that live check has been run.
 
 Local tests cover the readers, the backup states, scaling, the routes, the page, the parsers, the message table, the rate limit, the relay's peer check, and the hook's silent exit. Live proof also needs Access, a real desktop capture, a real push read back from the configured topic, socket permissions, and a host diff. Local fixtures cannot prove those.
