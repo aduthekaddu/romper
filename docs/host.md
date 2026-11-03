@@ -27,7 +27,7 @@
 
 romper leaves every other service, port, firewall rule, and Tailscale setting alone. The host comparator rejects the MCP Serve addition. Compare that entry on its own, then compare the other sections as the [host verification session](../.agents/skills/verify-romper/references/host-session.md) describes.
 
-To check a setup run, take a snapshot before and after. Run this on the Mac, from the checkout. `umask 077` keeps the snapshots private. They can contain tailnet names and local account names. Do not commit them, and do not paste them.
+`[mac]` To check a setup run, take a snapshot before and after, from the checkout. `umask 077` keeps the snapshots private. They can contain tailnet names and local account names. Do not commit them, and do not paste them.
 
 ```sh
 umask 077

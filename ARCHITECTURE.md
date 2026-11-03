@@ -46,7 +46,7 @@ flowchart LR
 
 ## One desktop request
 
-The chart below is the Mermaid written by TLC for [docs/models/McpRequest.tla](docs/models/McpRequest.tla). TLC found 15 states and 25 steps. The chart draws 10 states and 14 arrows. The rules that hold are `TypeOK`, `NoActionWithoutMcp`, `UsageTokenNeverActs`, `MissingTokenNeverActs`, `AuditFailureNeverActs`, `BadArgumentsNeverActs`, `RevokeDoesNotCancel`, and `NoDeadlock`.
+The chart below is the drawing saved for [docs/models/McpRequest.tla](docs/models/McpRequest.tla). TLC found 15 distinct states and 25 steps. The chart draws 10 states and 14 arrows. The rules that hold are `TypeOK`, `NoActionWithoutMcp`, `UsageTokenNeverActs`, `MissingTokenNeverActs`, `AuditFailureNeverActs`, `BadArgumentsNeverActs`, `RevokeDoesNotCancel`, and `NoDeadlock`.
 
 The model is one request after it reaches the process. It leaves out Cloudflare, Tailscale, the firewall, and the pixels. A pass means those rules hold in the model. It does not prove the running host.
 
@@ -114,16 +114,18 @@ stateDiagram-v2
 | the desktop action finishes, or fails | `DesktopTools` runs as `romper`. |
 | the token is revoked | The next request reads the token files. This request still finishes. |
 
-Regenerate the chart with the statechart checker, Java, and TLC, from the repository root.
+The rules are checked with TLC 2.19 from the TLA+ tools release [v1.7.4](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4). Download [tla2tools.jar](https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar). Its SHA256 is `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`.
+
+TLC needs Java 11 or later. The check for this page used Eclipse Temurin 25.0.5. From `docs/models`, run:
 
 ```sh
-node --experimental-strip-types /path/to/statechart.ts docs/models/McpRequest.tla \
-  --config docs/models/McpRequest.cfg \
-  --view docs/models/view.mjs \
-  --out /tmp/mcp-request-chart
+curl -fsSL -o /tmp/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers 1 -fp 0 -lncheck final McpRequest
 ```
 
-Copy `chart.mmd` from that output over `docs/models/chart.mmd`, and paste the same text into the block above. `tests/test_architecture_chart.py` fails if the two copies differ.
+A passing run says `No error has been found` and `15 distinct states found`.
+
+TLC checks the rules. It does not draw the chart. `docs/models/view.mjs` names the states and the arrows. `docs/models/chart.mmd` is the drawing saved with this page. `tests/test_architecture_chart.py` fails if the page and that file differ.
 
 ## Stack
 
