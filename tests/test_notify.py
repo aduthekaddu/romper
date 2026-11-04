@@ -661,6 +661,17 @@ def test_wiring_finds_supported_global_commands_without_edits(
     assert path.read_text() == settings
 
 
+def test_wiring_ignores_claude_hooks_on_events_that_send_no_push(tmp_path):
+    stop = {
+        "hooks": {
+            "Stop": [
+                {"hooks": [{"type": "command", "command": "romper notify hook claude"}]}
+            ]
+        }
+    }
+    assert notify.wiring(_home(tmp_path, json.dumps(stop), None))["claude"] is False
+
+
 def test_opaque_plugin_wiring_is_unknown(tmp_path):
     assert notify.wiring(tmp_path)["opencode"] is None
 

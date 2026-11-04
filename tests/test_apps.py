@@ -296,6 +296,42 @@ def test_a_bundle_keeps_companion_files_and_rejects_paths_outside_it(host, unsaf
     assert str(binary) in (apps.BIN / "tool").read_text()
 
 
+def test_a_broken_bundle_fails_the_check_and_is_reinstalled(host):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        for name, contents in {
+            "release/tool": b"program",
+            "release/runtime": b"runtime",
+        }.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(contents)
+            member.mode = 0o755
+            tar.addfile(member, io.BytesIO(contents))
+    archive = buffer.getvalue()
+    url = "https://example.com/tool-1.2.3.tar.gz"
+    source = {
+        "format": "tar",
+        "member": "release/tool",
+        "bundle": True,
+        "x86_64": {
+            "url": url,
+            "sha256": hashlib.sha256(archive).hexdigest(),
+            "binary_sha256": hashlib.sha256(b"program").hexdigest(),
+        },
+    }
+    recipe = catalog.parse("tool", recipe_data(source=source))
+    installer, system = make_installer(host, {"tool": recipe}, {url: archive})
+    assert installer.install(["tool"]) == ["tool"]
+    companion = apps.binary_path(recipe).with_name("runtime")
+    companion.unlink()
+
+    record = installer.state()["tool"]
+    assert installer.present(recipe, record) is False
+    assert apps.check(recipe, record, verify=True, system=system)["status"] != "ok"
+    assert installer.install(["tool"]) == ["tool"]
+    assert companion.read_bytes() == b"runtime"
+
+
 def deb_recipe(binary: Path, data: bytes, deb: bytes) -> catalog.Recipe:
     return catalog.parse(
         "viewer",
@@ -624,6 +660,36 @@ def test_signin_checks_saved_token_expiry(
     row = _signin_row(agent, tmp_path, monkeypatch, reply)
     assert row["signin"] == ("needs sign-in" if expired else "signed in")
     assert credential not in json.dumps(row)
+
+
+@pytest.mark.parametrize(
+    "filename", [".hermes/nous_auth.json", ".hermes/shared/nous_auth.json"]
+)
+def test_signin_checks_read_every_hermes_login_file(tmp_path, monkeypatch, filename):
+    _write_credentials(
+        tmp_path,
+        filename,
+        {
+            "providers": {
+                "nous": {
+                    "access_token": "synthetic-login-token",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                }
+            }
+        },
+    )
+    reply = _probe_reply(0, "", "")
+    assert _signin_row("hermes", tmp_path, monkeypatch, reply)["signin"] == "signed in"
+
+
+def test_signin_checks_report_an_unrecognized_hermes_login_as_unknown(
+    tmp_path, monkeypatch
+):
+    _write_credentials(
+        tmp_path, ".hermes/nous_auth.json", {"token": "synthetic-login-token"}
+    )
+    reply = _probe_reply(0, "", "")
+    assert _signin_row("hermes", tmp_path, monkeypatch, reply)["signin"] == "unknown"
 
 
 @pytest.mark.parametrize(
