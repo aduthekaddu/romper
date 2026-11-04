@@ -4,7 +4,7 @@ Use the [host session](../references/host-session.md) before setup or desktop in
 
 ## Deploy and drive
 
-1. Capture the before snapshot, including Tailscale Serve. `[mac]` Run `./setup HOST` from the final checkout. Record the head SHA and compare hashes of the installed MCP Python files with this checkout. A version string cannot establish the deployed revision.
+1. Capture the before snapshot, including Tailscale Serve. For runtime changes, run `[mac] ./setup HOST` from the final checkout. Record the head SHA and compare hashes of the installed MCP Python files with this checkout. For a docs-only check, use the existing deployment and record that limit.
 2. `[host]` Run `sudo romper mcp status --json` privately. Require a published endpoint. Check `systemctl is-active --quiet romper-mcp.service`. Do not print its private hostname or client names.
 3. `[mac]` Run the real SDK client through the script below inside the host session. Its token passes through a private host PTY and an SSH pipe into client memory. It is not written to a Mac file or command argument.
 

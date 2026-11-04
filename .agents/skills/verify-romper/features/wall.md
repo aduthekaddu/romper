@@ -20,7 +20,7 @@ Run this before the host pass. It supplements Level 3 and cannot replace it.
 uv run --locked --group smoke python tests/wall_smoke.py --local --out "$proof/wall-local"
 ```
 
-Require exit zero and `PASS` from `wall-smoke.json`. The script serves the real app with a fake wall whose capture returns a new PNG on each call. In every theme at 1440, 1024, and 390 pixels wide, require:
+Require exit zero and `PASS` in the command output. Read the results in `wall-smoke.json`. The script serves the real app with a fake wall whose capture returns a new PNG on each call. In every theme at 1440, 1024, and 390 pixels wide, require:
 
 - `data-captured-at` advances between two reads 6 seconds apart.
 - No horizontal page scroll, text contrast of at least 4.5:1, no console or CSP errors.
@@ -31,7 +31,7 @@ Review every saved screenshot. Local proof cannot establish Access, a real deskt
 
 ## Host proof
 
-1. `[mac]` Start the host session. Record whether `romper-stream.service` and `romper-tunnel.service` are enabled and active. If the owner left them stopped, run `[host] sudo romper start` and stop them again at cleanup. Deploy this checkout with `./setup HOST`. Record the deployed checkout SHA and the installed wheel version. Setup must not prompt for the ntfy topic.
+1. `[mac]` Start the host session. If the stream or tunnel is stopped, follow the [node lifecycle precautions](node.md). For runtime changes, deploy with `[mac] ./setup HOST` and record the checkout SHA and installed wheel version. Setup must not prompt for the ntfy topic. For a docs-only check, use the existing deployment and record that limit.
 2. `[mac]` Require an Access redirect for each of `https://HOSTNAME/romper/`, `https://HOSTNAME/romper/api/wall`, and `https://HOSTNAME/romper/api/wall/machines/host/thumbnail`. Keep raw headers private. On the host, require `nobody` to be refused on the configured web port while `romper` can read `/romper/api/wall`.
 3. `[mac]` Run `uv run --locked --group smoke python tests/wall_smoke.py HOST --out "$proof/wall"`. The script reuses the stream smoke's account-aware relay. Require:
    - The capture time advances between two reads 6 seconds apart. The image is at most 640 pixels wide and has more than one color.

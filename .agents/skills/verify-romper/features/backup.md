@@ -58,7 +58,7 @@ Preconditions. Read [the live backup recipe](../../../../docs/backup-host-proof.
    assert cli_ids, 'No current-machine snapshots'
    assert any(str(found).startswith(created_id) for found in cli_ids), 'created snapshot missing from CLI list'
    env = {k: v for k, v in os.environ.items() if not k.startswith(('RESTIC_', 'AWS_', 'B2_', 'AZURE_', 'OS_'))}
-   env['RESTIC_REPOSITORY'] = data['repository']
+   env['RESTIC_REPOSITORY'] = data['repository'].removeprefix('local:')
    env['RESTIC_PASSWORD_FILE'] = '/etc/romper/secrets/backup-password'
    names = data.get('credentials', ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'] if data['repository'].startswith('s3:') else [])
    for name in names:
