@@ -264,7 +264,7 @@ def _agy(check: _Check) -> str:
     )
     if result.returncode != 0:
         for line in result.stderr.splitlines():
-            if line.lower().strip() in (
+            if line.strip().casefold().partition(".")[0] in (
                 "authentication required",
                 "error: authentication required",
             ):

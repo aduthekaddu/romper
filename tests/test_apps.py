@@ -630,6 +630,12 @@ def test_signin_checks_saved_token_expiry(
     ("agent", "status", "stdout", "stderr"),
     [
         ("agy", 1, "", "authentication required"),
+        (
+            "agy",
+            124,
+            '{"status":"ERROR"}',
+            "Authentication required. Run agy to sign in.",
+        ),
         ("claude-code", 1, '{"loggedIn":false}', ""),
         ("codex", 1, "", "Not logged in"),
         ("cursor-agent", 0, '{"status":"unauthenticated"}', ""),
