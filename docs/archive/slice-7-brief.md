@@ -6,11 +6,11 @@ This brief is for the model that built slice 7. The design and its reasons are i
 
 ## Goal
 
-The owner opens `https://HOSTNAME/romper/` and sees, in one card, a live thumbnail of the desktop, CPU and memory, the running agents, today's usage, and the backup state. One click opens the desktop. The owner's phone gets a push when Claude Code or Codex waits for them. The slice is done when that works on the real host and the draft PR carries the proof.
+You open `https://HOSTNAME/romper/` and see, in one card, a live thumbnail of the desktop, CPU and memory, the running agents, today's usage, and the backup state. One click opens the desktop. Your phone gets a push when Claude Code or Codex waits for you. The slice is done when that works on the real host and the draft PR carries the proof.
 
 ## Read first
 
-1. `AGENTS.md`, and slice 7 in `docs/plan.md`.
+1. `AGENTS.md`, and slice 7 in `docs/archive/v1-plan.md`.
 2. `docs/wall-design.md`. It holds the data shape, the backup state table, and the relay protocol. This brief does not repeat them.
 3. `.agents/skills/verify-romper/SKILL.md`, its `references/host-session.md`, and the slice 7 section of `references/planned-slices.md`.
 4. The code you extend: `romper/web/server.py`, `romper/web/usage.html` (theme rules and the `romper-usage-theme` key), `romper/desktop.py` (`current_env`, `as_desktop_user`), `romper/mcp/capture.py`, `romper/usage/store.py` (`Ledger.report`), `romper/provision/host.py` (`secret`, `write_private`), `romper/config.py` (`backup_section` is the pattern for `[notify]`), `remote/install.d/70-backup.sh` and `90-usage.sh` (the patterns for `95-wall.sh`), `remote/units/romper-web.service`, and `tests/stream_smoke.py` (its `Host` class and `relay_server`).
@@ -23,7 +23,7 @@ The owner opens `https://HOSTNAME/romper/` and sees, in one card, a live thumbna
 - Add no new dependency. `pyproject.toml` and `uv.lock` stay unchanged.
 - Keep comments only for a reason the code cannot show.
 - Use the placeholders `HOST`, `HOSTNAME`, `TAILNET_HOST`, `example.com`, and `TOPIC` in every tracked file and every PR comment. Never print a topic, a token, or a value from `romper.toml`.
-- Never write to `/home/romper/.claude` or `/home/romper/.codex`. The owner wires the hooks.
+- Never write to `/home/romper/.claude` or `/home/romper/.codex`. You wire the hooks manually.
 - Run `make check` before each push.
 - If a fact in this brief is wrong when you test it, such as a payload field or a systemd property, trust what you observed. Fix the code and correct `docs/wall-design.md` in the same PR, and list the correction in your report.
 
@@ -41,7 +41,7 @@ The owner opens `https://HOSTNAME/romper/` and sees, in one card, a live thumbna
 | `romper/commands/notify.py` | The `romper notify` subcommands listed below. |
 | `remote/units/romper-notify.service` | The root relay unit, as given below. |
 | `remote/install.d/95-wall.sh` | Installs or disables the relay and checks that the wall answers. |
-| `docs/notify.md` | How the owner creates a topic, stores it, subscribes on the phone, wires each hook, and checks with `status` and `recent`. |
+| `docs/notify.md` | How you create a topic, store it, subscribe on the phone, wire each hook, and check with `status` and `recent`. |
 | `tests/test_wall.py` | Reader, backup-state, and snapshot tests. |
 | `tests/test_wall_web.py` | Route, header, cache, and CSP tests through the ASGI app. |
 | `tests/test_notify.py` | Parser, message, limiter, publisher, relay, hook, wiring, and config tests. |
@@ -49,7 +49,7 @@ The owner opens `https://HOSTNAME/romper/` and sees, in one card, a live thumbna
 | `tests/wall_smoke.py` | The `[mac]` Playwright script with a `--local` mode and a `HOST` mode. |
 | `.agents/skills/verify-romper/features/wall.md` | The Level 3 recipe for the wall and pushes, from the real `--help` output. |
 
-Do not create `romper/web/assets/` or `remote/hooks/`. The design replaced both, and `docs/plan.md` already says so.
+Do not create `romper/web/assets/` or `remote/hooks/`. The design replaced both, and `docs/archive/v1-plan.md` already says so.
 
 ### Change
 
@@ -66,7 +66,7 @@ Do not create `romper/web/assets/` or `remote/hooks/`. The design replaced both,
 | `README.md` | Add a short "Wall and notifications" section that links `docs/notify.md`, and update the status line to slice 7. |
 | `.agents/skills/verify-romper/SKILL.md` and `features/README.md` | Point the wall row at `features/wall.md` and drop "currently BLOCKED" for slice 7. |
 | `.agents/skills/verify-romper/references/planned-slices.md` | Mark slice 7 implemented and link the recipe, as slices 5 and 6 are. |
-| `docs/plan.md` | Edit slice 7 only where the build differs from it. |
+| `docs/archive/v1-plan.md` | Edit slice 7 only where the build differs from it. |
 
 ### Do not change
 
@@ -190,11 +190,11 @@ Make no change to the host in this turn.
 10. **Docs.** Write `docs/notify.md` and the other doc changes in the table. Write `features/wall.md` from the real `--help` output of `romper notify` and `tests/wall_smoke.py`.
 11. Run `make check` and the local smoke. Commit in this order, each commit green: wall core, routes and page, notifications, install, docs. Push, and open a draft PR titled `feat(wall): add the machine wall and waiting pushes`. Its body opens with `## Why`, which states the goal above.
 12. Post a PR comment with the Level 1 proof in the verify skill's format, plus the local screenshots after you review them. Say that Level 3 has not run.
-13. Ask the owner to do the following before turn 2, then stop:
+13. Ask for the following steps before turn 2, then stop:
     - Add a `[notify]` section to `romper.toml`.
     - Store the topic from a private terminal with hidden input: `ssh -t HOST 'read -rsp "ntfy topic: " t && printf "%s\n" "$t" | sudo -n install -m 0600 -o root -g root /dev/stdin /etc/romper/secrets/ntfy-topic'`. Store `ntfy-token` the same way when `token = true`. `docs/notify.md` explains how to pick a long random topic.
     - Subscribe to the topic in the ntfy phone app.
-    - Confirm that you may drive the host desktop, start every installed catalog agent for the agent check, and run Claude Code and Codex once each to capture a real waiting event. Those two runs use the owner's signed-in accounts and a small amount of their plan usage.
+    - Confirm that you may drive the host desktop, start every installed catalog agent for the agent check, and run Claude Code and Codex once each to capture a real waiting event. Those two runs use the signed-in accounts and a small amount of plan usage.
 
 ## Turn 2: prove on the host
 
@@ -222,23 +222,23 @@ Run every step inside one host session from `references/host-session.md`. Check 
    - Require the socket to be `root romper 660` and the topic file to be `root 600`. A connection as `nobody` must fail with a permission error. `journalctl -u romper-notify` must not contain the topic. Count the matches inside the host process.
    - Capture one real event per agent. As `romper`, in a run-created `tmux` session and a run-created scratch folder, start Claude Code with `--settings FILE`. `FILE` is a run-created settings file whose `Notification` hook saves stdin to the scratch folder. Ask Claude Code to run a shell command, so it stops at a permission prompt. Start Codex with a `-c notify=[...]` override that saves its argument the same way, and give it a one-line task so it finishes a turn. Read each pinned version's `--help` first to confirm the flag names. Compare the saved payloads with the fixtures. If a field differs, fix the fixture and the parser test first, see the test fail, then fix the parser. Pipe each saved payload into the real `romper notify hook` and require its push in `romper notify recent`. Delete the saved payloads after the check, because they can hold prompt text. If an agent is not signed in, report its real-event check as BLOCKED.
    - Record `romper notify status --json` as `romper`, whatever it reports. Do not wire the hooks yourself.
-6. **Owner checks.** Ask the owner to confirm two things. The push arrived on the phone and a tap opened the desktop. The wall at `https://HOSTNAME/romper/` opened the desktop with one click after the Access sign-in. If the owner wired the hooks, ask them to trigger one real Claude Code permission prompt and confirm its push. Report each check as confirmed, or as not run with the reason.
+6. **Manual checks.** Confirm two things. The push arrived on the phone and a tap opened the desktop. The wall at `https://HOSTNAME/romper/` opened the desktop with one click after the Access sign-in. If the hooks are wired, trigger one real Claude Code permission prompt and confirm its push. Report each check as confirmed, or as not run with the reason.
 7. **Cleanup.** Remove the fixtures you copied to the host, and close only the windows your run opened. Finish the host session. The host diff may show only `romper-notify.service` and its enable link, the changed `romper-web.service`, and no new TCP or UDP socket, package, nftables change, or Tailscale serve change.
 8. Post the Level 3 PR comment in the verify skill's format, with the sanitized screenshots attached. Fetch the comment and confirm that each attachment has a remote URL. Update docs where the build differs from the plan. Push, keep the PR a draft, and stop.
 
 ## Turn 3: reserve
 
-Use this turn only to fix a failed check from turn 2, or to finish an owner check that was still pending. Rerun the failed step and every step after it, then post a new proof comment at the new head.
+Use this turn only to fix a failed check from turn 2, or to finish a manual check that was still pending. Rerun the failed step and every step after it, then post a new proof comment at the new head.
 
 ## Done means
 
 - `make check` passes locally and in CI at the final head.
 - Every unit above has a test that failed first for the stated reason and passes now.
 - The Level 3 comment shows the Access redirects, the refused loopback request, an advancing capture time, the independent readbacks for health, backup, usage, and every installed agent, a push read back from the configured topic for a real payload from each of Claude Code and Codex, the rate limit, the socket and secret permissions, the clean journal, and a host diff that passes.
-- The two owner checks are confirmed, or listed as not run with the reason.
+- The two manual checks are confirmed, or listed as not run with the reason.
 - `docs/notify.md`, `docs/threat-model.md`, `README.md`, the verify skill files, and any corrected design facts are in the PR.
 - The PR is a draft. You did not merge it or mark it ready.
 
 ## Report
 
-End each turn with a short report to the owner in plain English. Give the PR link, what passed, what failed, what is blocked and why, any fact in this brief that turned out wrong, and what the owner must do next. Then stop.
+End each turn with a short report in plain English. Give the PR link, what passed, what failed, what is blocked and why, any fact in this brief that turned out wrong, and what needs to happen next. Then stop.

@@ -74,4 +74,4 @@ Backup has no service runtime limit, so a long initial upload can finish. The mo
 
 The reproducible local drive is `uv run python tests/backup_proof.py --out /tmp/romper-backup-proof`. It creates only synthetic data, drives the CLI, compares a restore digest, independently lists snapshots and tests retention with 40 controlled dates. It requires restic on PATH and never prints the ephemeral key.
 
-The live-host proof requires an owner-controlled deployment and credentials. The owner-only secret handling stays in [the host proof recipe](backup-host-proof.md). Contributor steps and the host diff are in [verify-romper](../.agents/skills/verify-romper/SKILL.md). Unit-file inspection and local restic results do not prove that installed timers fired or that R2 is reachable.
+The live-host proof requires a live deployment and credentials. Private secret handling stays in [the host proof recipe](backup-host-proof.md). Contributor steps and the host diff are in [verify-romper](../.agents/skills/verify-romper/SKILL.md). Unit-file inspection and local restic results do not prove that installed timers fired or that R2 is reachable.

@@ -1,6 +1,6 @@
 # romper
 
-romper turns one Ubuntu machine into a browser desktop for its owner and their agents.
+romper turns one Ubuntu machine into a browser desktop for you and your agents.
 
 - Stream an Xfce desktop to a browser behind Cloudflare Access.
 - Install pinned agent apps and CLIs, and leave their own updaters off.
@@ -9,7 +9,7 @@ romper turns one Ubuntu machine into a browser desktop for its owner and their a
 - Show token use and API-equivalent cost, plus a one-machine wall.
 - Send a phone push when Claude Code or Codex on the host is waiting, when you configure ntfy.
 
-The [WebRTC fast lane](docs/fast-lane.md) is an opt-in trial. Separate displays per agent and a screen recorder are left for a later version.
+See the [WebRTC trial result](docs/fast-lane.md#ubuntu-trial-result) and the [v2 plan](docs/plan.md).
 
 ## Requirements
 

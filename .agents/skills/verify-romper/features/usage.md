@@ -1,6 +1,6 @@
 # Usage ledger and manual sync
 
-Read [Track agent usage](../../../../docs/usage.md), [slice 6](../../../../docs/plan.md), and the [host session](../references/host-session.md). Runtime changes also affect MCP scope isolation and the desktop node's Cloudflare and firewall routes. Use their recipes for those boundaries.
+Read [Track agent usage](../../../../docs/usage.md), [slice 6](../../../../docs/archive/v1-plan.md), and the [host session](../references/host-session.md). Runtime changes also affect MCP scope isolation and the desktop node's Cloudflare and firewall routes. Use their recipes for those boundaries.
 
 ## Supplemental local proof
 

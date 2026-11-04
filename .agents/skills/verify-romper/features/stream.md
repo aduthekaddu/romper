@@ -15,7 +15,7 @@ Open `https://HOSTNAME` after Cloudflare Access. The proof script reaches the sa
 
 ## Driving it with stream_smoke.py
 
-Preconditions. Start the [host session](../references/host-session.md). Require Google Chrome on the Mac, an active desktop, stream, and firewall, and exclusive desktop use. The sudo input journey needs the owner's existing `agent_root = true` opt-in. Confirm that privately. If it is false, report the sudo journey BLOCKED. Do not grant root to make a test pass.
+Preconditions. Start the [host session](../references/host-session.md). Require Google Chrome on the Mac, an active desktop, stream, and firewall, and exclusive desktop use. The sudo input journey needs your existing `agent_root = true` opt-in. Confirm that privately. If it is false, report the sudo journey BLOCKED. Do not grant root to make a test pass.
 
 ```sh
 # [mac]

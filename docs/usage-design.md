@@ -2,7 +2,7 @@
 
 ## Problem
 
-The owner needs comparable token counts and API-equivalent costs across the host and Mac. Local records repeat, grow, and disappear. Sync must retain observed usage without uploading conversations or granting desktop control.
+You need comparable token counts and API-equivalent costs across the host and Mac. Local records repeat, grow, and disappear. Sync must retain observed usage without uploading conversations or granting desktop control.
 
 ## Where to operate it
 
@@ -18,7 +18,7 @@ One SQLite database keys records by machine, agent, and native identity. Short t
 
 Untimed aggregates remain separate. Hermes' pinned source stores cumulative session and model counters, so those counters cannot establish historical hourly allocations. Cursor has no verified token source in the supported local transcript format. Unknown coverage stays visible.
 
-The installed LiteLLM table supplies offline prices. Each report prices retained events against its current pinned table, including observations whose source disappeared. Unknown models or missing nonzero category prices remain unpriced. Reports distinguish a known subtotal from a complete cost. Owner-entered plan prices apply once per agent across machines. An incomplete month does not produce an exact value ratio.
+The installed LiteLLM table supplies offline prices. Each report prices retained events against its current pinned table, including observations whose source disappeared. Unknown models or missing nonzero category prices remain unpriced. Reports distinguish a known subtotal from a complete cost. Configured plan prices apply once per agent across machines. An incomplete month does not produce an exact value ratio.
 
 Report queries select the requested interval and untimed counters before pricing. The value view separately prices the current month across machines.
 

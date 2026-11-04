@@ -1,6 +1,6 @@
-# Owner's live backup proof
+# Live backup proof
 
-Run this only during an owner-authorized testing pass. This procedure deploys the current checkout and creates a real encrypted backup. Keep the existing desktop, app sign-ins and unrelated host services intact. Use placeholders below with your own gitignored configuration. Never paste a key into a command, transcript or proof report.
+Run this only during an authorized testing pass. This procedure deploys the current checkout and creates a real encrypted backup. Keep the existing desktop, app sign-ins and unrelated host services intact. Use placeholders below with your own gitignored configuration. Never paste a key into a command, transcript or proof report.
 
 1. `[mac]` Confirm that the reviewed backup branch is checked out. Add the `[backup]` example to `romper.toml`, supply the R2 destination, and add `proof-backup` to `includes`. Create the bucket and a bucket-scoped Object Read and Write token in R2. Do not enter credentials on the Mac.
 2. `[mac]` Record the before state, run setup in an interactive terminal, then record the after state:
@@ -15,7 +15,7 @@ Run this only during an owner-authorized testing pass. This procedure deploys th
    ```
 
    Attribute transient packagekit or fwupd activity if it appears. Do not change unrelated services to make the comparison pass. Stop if any unexplained change remains.
-3. `[host]` Run `sudo romper backup save-key` in a private, unrecorded terminal. Follow SHOW and SAVED prompts. Record only that the owner saved the key, never its value.
+3. `[host]` Run `sudo romper backup save-key` in a private, unrecorded terminal. Follow SHOW and SAVED prompts. Record only that the key was saved, never its value.
 4. `[host]` Create a marker as the desktop account, then record its digest. The command refuses an existing proof folder:
 
    ```sh
@@ -61,4 +61,4 @@ Run this only during an owner-authorized testing pass. This procedure deploys th
 7. `[host]` Run `sudo romper backup pause`, check that both timers are disabled, then run `sudo romper backup resume` and read their next-run times again. Rerun setup once from `[mac]` and confirm that schedule and pause state are predictable. Do not perform app remove or reinstall proof.
 8. For the isolated retention proof, run `uv run python tests/backup_proof.py --out /tmp/romper-backup-proof` in a development checkout with restic on PATH. It seeds 40 dated snapshots and compares the exact surviving IDs with independently derived overlapping calendar buckets.
 
-Record the reviewed head SHA, make-check result, marker digests, sanitized snapshot IDs, timer results, restore-check journal result and host comparison. Until every applicable live check above is observed, the slice verdict remains INCONCLUSIVE. Pause the timers if the owner wants the implementation installed without scheduling backups after the test.
+Record the reviewed head SHA, make-check result, marker digests, sanitized snapshot IDs, timer results, restore-check journal result and host comparison. Until every applicable live check above is observed, the slice verdict remains INCONCLUSIVE. Pause the timers if you want the implementation installed without scheduling backups after the test.

@@ -53,7 +53,7 @@ trap finish EXIT
 
 Only after the before snapshot, run the feature steps. Check every exit code. On failure, clean up run-created state, then `exit 1`. On success, clean up and `exit 0`. Either invokes `finish`. Do not leave this shell open with the after snapshot pending.
 
-A fresh host has no installed CLI, so the installed-node doctor intentionally blocks. For the owner-authorized slice 2 bootstrap only, first use the same doctor without `test -x` and `romper --version`, confirm the supported OS and sudo, then snapshot, register the trap, and run `[mac] ./setup HOST` interactively. After setup, require the full doctor. Do not bypass a failed installed-node doctor for unrelated proofs.
+A fresh host has no installed CLI, so the installed-node doctor intentionally blocks. For the authorized slice 2 bootstrap only, first use the same doctor without `test -x` and `romper --version`, confirm the supported OS and sudo, then snapshot, register the trap, and run `[mac] ./setup HOST` interactively. After setup, require the full doctor. Do not bypass a failed installed-node doctor for unrelated proofs.
 
 `deps` reads `/var/lib/romper/packages` and expands installed dependencies. `apps expected` supplies the app profiles, apt settings, and keyrings that may be added. These allow files permit additions. They do not permit upgrades of preexisting packages or edits to preexisting apt files. Read every changed line and its ownership, even when the script prints `ok`. Snapshot success requires populated sections, not just a nonempty file.
 

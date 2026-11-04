@@ -16,7 +16,7 @@ On the host, the desktop unit starts Xvfb and Xfce on the display in `ROMPER_DIS
 
 `[host] sudo romper fast-lane start` starts a second Selkies process in WebRTC mode on the same X display. The fast lane follows the display size set by the main lane. Tailscale Serve sends HTTPS to a root-private Unix socket. A systemd proxy connects from that socket to Selkies on loopback as `romper`. The `inet romper` table protects the loopback port and admits the WebRTC media port only through `tailscale0`.
 
-The fast lane has its own Serve ownership record. `[host] sudo romper fast-lane stop` stops the lane and removes that entry. Setup leaves the trial off until the owner starts it.
+The fast lane has its own Serve ownership record. `[host] sudo romper fast-lane stop` stops the lane and removes that entry. Setup leaves the trial off until you start it.
 
 ## How an agent drives the desktop
 
@@ -28,7 +28,7 @@ The same Tailscale port accepts usage sync on `/usage-sync` with a `usage-sync` 
 
 ## What is stored
 
-The usage ledger is SQLite at `/var/lib/romper/usage/usage.sqlite3`. Rows are events keyed by machine, agent, and event identity. Reports group those events into hours, days, or months. `romper-web`, running as `romper`, serves the wall at `/romper/` and the usage page at `/romper/usage`. A timer refreshes the ledger on the host. `[mac] romper sync` runs only when the owner types it.
+The usage ledger is SQLite at `/var/lib/romper/usage/usage.sqlite3`. Rows are events keyed by machine, agent, and event identity. Reports group those events into hours, days, or months. `romper-web`, running as `romper`, serves the wall at `/romper/` and the usage page at `/romper/usage`. A timer refreshes the ledger on the host. `[mac] romper sync` runs only when you type it.
 
 When backup is configured, restic 0.19.1 sends the configured paths under `/home/romper` to the repository. The password and cloud credentials stay in `/etc/romper/secrets/`. A restore is written under `/home/romper/restored/` and does not replace the original path.
 
