@@ -44,39 +44,39 @@ The previous trial was rejected. On an existing deployment, run `[host] sudo rom
 
 Read the [slice 1 brief](../../../../docs/slices/v2-01-agents.md). When implemented, promote its Level 3 steps into [apps.md](../features/apps.md), [wall.md](../features/wall.md), and [usage.md](../features/usage.md).
 
-- `[host] sudo romper apps list --json --verify` verifies pinned `agy` and `cursor-agent` installations and reports `"signed_in": false` (`"expired"` or `"empty"`) for expired or unauthenticated tokens.
-- `[host] romper notify hook` accepts waiting and turn-complete payloads for `claude`, `codex`, `agy`, `cursor`, `grok`, `opencode`, and `hermes`, and `[host] sudo romper notify recent --since 2m --json` reads back the expected push titles.
+- `[host] sudo romper apps list --json --verify` verifies pinned `agy` and `cursor-agent` installations, and `[host] romper apps list --json` reports `signed in`, `needs sign-in`, or `unknown` across `claude`, `codex`, `grok`, `opencode`, `hermes`, `cursor-agent`, and `agy`.
+- `[host] romper notify hook AGENT` accepts `permission`, `idle`, `turn-done`, and `failed` payloads for `claude`, `codex`, `grok`, `opencode`, `hermes`, `cursor-agent`, `agy`, and `custom`, and `[host] sudo romper notify recent --since 10m --json` reads back the expected push titles.
 - `[host] romper usage refresh` and `[mac] uv run --locked romper sync` collect and attribute records across all catalog CLI agents.
 
 ## v2 slice 2, human desktop MCP, per-agent displays, and session recording
 
 Read the [slice 2 brief](../../../../docs/slices/v2-02-desktop.md). When implemented, promote its Level 3 steps into [mcp.md](../features/mcp.md).
 
-- `[mac] uv run --locked python tests/mcp_smoke.py HOST --out "$proof/mcp"` exercises `snapshot_ui`, `find_control`, `act_control`, `wait_for_control`, `move`, `double_click`, `triple_click`, `drag`, `windows`, `clipboard`, `display_create`, `display_list`, `display_close`, `record_start`, `record_stop`, and `record_list`.
-- Two concurrent agent sessions on separate displays (`:77` and `:78`) act simultaneously without cross-display window or pointer interference.
-- `exec` is refused with `403` unless the token carries `mcp:exec`, and `command_sha256` is written to `/var/log/romper/mcp-audit.jsonl` before execution.
-- Recorded `.mp4` files under `/var/lib/romper/recordings/` have `width > 0` and `duration > 0` via `ffprobe`.
+- `[mac] uv run --locked python tests/mcp_smoke.py HOST --out "$proof/mcp"` exercises `a11y_tree`, `a11y_action`, `move`, `double_click`, `triple_click`, `drag`, `windows`, `clipboard`, `display_create`, `display_list`, `display_stop`, `record_start`, `record_stop`, and `record_list`, alongside `[host] sudo romper display start|stop|list|status` and `[host] sudo romper record start|stop|list`.
+- Two concurrent agent sessions on separate displays (`:77` and `:78`) act simultaneously without cross-display window, pointer, or clipboard interference.
+- `exec` is refused with HTTP 403 or a tool refusal unless the token carries `mcp:exec`, and the command length, UTF-8 SHA256, working directory, and token name are written to `/var/log/romper/mcp-audit.jsonl` before execution.
+- Recorded `.mp4` files under `/var/lib/romper/recordings/` validate via `ffprobe` and play back through `romper-web`.
 
 ## v2 slice 3, cloud-agent run manager and live steering
 
 Read the [slice 3 brief](../../../../docs/slices/v2-03-runs.md). When implemented, add a dedicated `features/runs.md` recipe.
 
-- `[host] sudo romper run start`, `list`, `show`, `steer`, `interrupt`, `stop`, `resume`, `events`, and `diff` work end-to-end across the built-in catalog adapters (`claude-code`, `codex`, `agy`, `cursor-agent`, `grok`, `opencode`, `hermes`) and a generic adapter.
-- Both MCP run tools (`run_create`, `run_steer`, `run_events`, `run_diff`, etc.) and REST endpoints (`/v1/runs`, SSE `/events`, and HMAC-signed outgoing webhooks) drive the same daemon.
+- `[host] sudo romper run create`, `list`, `show`, `message`, `steer`, `interrupt`, `stop`, `resume`, `events`, `diff`, `artifacts`, and `agents` work end-to-end across the built-in worker adapters (`codex`, `claude`, `grok`, `agy`, `cursor-agent`, `opencode`, `hermes`) and the generic ACP and CLI adapters.
+- Both MCP run tools (`run_create`, `run_list`, `run_get`, `run_message`, `run_steer`, `run_interrupt`, `run_stop`, `run_resume`, `run_events`, `run_diff`, `run_artifacts`, `agents_list`) and REST endpoints (`POST /v1/runs`, `GET /v1/runs`, `GET /v1/runs/{id}`, `POST /v1/runs/{id}/messages`, `POST /v1/runs/{id}/interrupt`, `POST /v1/runs/{id}/stop`, `POST /v1/runs/{id}/resume`, `GET /v1/runs/{id}/events`, `GET /v1/runs/{id}/diff`, `GET /v1/runs/{id}/artifacts`, `GET /v1/agents`, and HMAC-SHA256 signed outgoing webhooks) drive the same `romper-runs.service` daemon.
 - Concurrent runs in the same repository execute in isolated worktrees and `romper-run` sandboxes without reading `/etc/romper/secrets/` or `/home/romper` outside their worktree and read-only auth bind mounts.
 
 ## v2 slice 4, draft pull request publisher and bot triggers
 
 Read the [slice 4 brief](../../../../docs/slices/v2-04-publish.md). When implemented, extend `features/runs.md` with the publish and trigger steps.
 
-- `[host] sudo romper run publish <id> --draft-pr --json` pushes `romper/<run-id>` and opens or updates one draft pull request from the recorded run revision SHA (`revision_sha`).
-- Retrying after a simulated mid-publish failure reconciles idempotently without creating duplicate branches or pull requests.
-- Inbound `/romper/webhooks/trigger` verifies `X-Hub-Signature-256` and author allowlists before starting a run.
+- `[host] sudo romper run publish RUN_ID`, the `run_publish` MCP tool, and `POST /v1/runs/{id}/pr` push `romper/<run-id>` and open or reconcile one draft pull request bound to the reviewed run revision SHA.
+- Retrying after a simulated interruption after branch push or pull request creation reconciles idempotently without creating duplicate branches or pull requests, and refuses to overwrite a remote branch modified outside the publisher.
+- `[host] sudo romper triggers serve` verifies inbound webhook HMAC signatures before starting a run with a dedicated `runs:create` token.
 
 ## v2 slice 5, operational alerts, persistent backup status, and web wall
 
 Read the [slice 5 brief](../../../../docs/slices/v2-05-alerts.md). When implemented, promote its Level 3 steps into [backup.md](../features/backup.md) and [wall.md](../features/wall.md).
 
-- `/var/lib/romper/status/backup.json` and `restore-check.json` persist across `systemctl clean --what=state` and reboot while `/var/lib/romper/backup/` remains `root:root` `0700`.
-- `OnFailure=romper-notify-failure@%n.service` and quota thresholds (`[notify] quota_thresholds`) deliver rate-limited ntfy pushes without leaking secrets or journal text.
-- `tests/wall_smoke.py` verifies `romper/web/theme.css` parity across `/romper/` and `/romper/usage`, plus live runs, displays, and playable `.mp4` recordings on `/romper/`.
+- `/var/lib/romper/status/backup.json` and `/var/lib/romper/status/restore-check.json` persist across `systemctl clean --what=state` and reboot while `/var/lib/romper/backup/` remains `root:root` `0700`.
+- `OnFailure=romper-notify-failure@%n.service` (`[host] romper notify failure UNIT`) and quota thresholds (`[notify] quota_thresholds = [80, 95]` checked after `[host] romper usage refresh`) deliver rate-limited ntfy pushes without leaking secrets, repository URLs, or journal text.
+- `tests/usage_ui_smoke.py` and `tests/wall_smoke.py` verify `romper/web/theme.css` across `/romper/`, `/romper/usage`, and `/romper/runs`, plus active runs, per-agent displays, and playable `.mp4` recordings on `/romper/`.
