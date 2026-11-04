@@ -12,6 +12,6 @@ Read the relevant feature file before driving it. Every Level 3 path uses the [h
 | [Computer-use MCP, slice 5](mcp.md) | `[host] romper token add NAME`, `token revoke NAME`, `mcp status`, `mcp publish`, `mcp unpublish`; `[mac] uv run --locked python tests/mcp_smoke.py HOST --out "$proof/mcp"` | 3 |
 | [Usage ledger, slice 6](usage.md) | `[host] romper usage refresh`, `show`, `plan`, `statusline`; `[mac] uv run --locked romper sync`; `tests/usage_smoke.py`, `tests/usage_parity.py` | 3, with supplemental local proof |
 | [Wall and notifications, slice 7](wall.md) | `[host] romper notify configure`, `serve`, `hook`, `status`, `recent`; `[mac] uv run --locked --group smoke python tests/wall_smoke.py --local --out "$proof/wall-local"` and `tests/wall_smoke.py HOST --out "$proof/wall"` | 3, with supplemental local proof |
-| [WebRTC fast lane, slice 8](../references/planned-slices.md#slice-8-webrtc-fast-lane) | `[host] romper fast-lane start`, `status`, `stop`; `[mac] uv run --locked --group smoke python -m romper.bench.stream_probe --help` | 3 |
+| [WebRTC fast lane trial, slice 8](../references/planned-slices.md#slice-8-webrtc-fast-lane) | `[host] romper fast-lane status`; `start`, `stop`, and the stream probe for an opt-in trial | 3 |
 
 Check the command modules and each script's `--help` when they change. A feature pass covers all its required entry points. Record unexercised paths separately. The local backup script reports an INCONCLUSIVE full slice by design. The app script's zero exit code does not establish that every catalog app was installed.

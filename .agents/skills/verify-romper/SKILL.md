@@ -48,10 +48,10 @@ Run this read-only check first, and again whenever readiness is uncertain. Captu
 
 ```sh
 # [mac]
-ssh -o BatchMode=yes -o ConnectTimeout=10 romper 'sudo -n true && test -x /opt/romper/bin/romper && . /etc/os-release && test "$VERSION_ID" = 24.04 && test "$(uname -m)" = x86_64 && /opt/romper/bin/romper --version'
+ssh -o BatchMode=yes -o ConnectTimeout=10 romper 'sudo -n true && test -x /opt/romper/bin/romper && . /etc/os-release && test "$ID" = ubuntu && test "$VERSION_ID" = 24.04 && test "$(uname -m)" = x86_64 && /opt/romper/bin/romper --version'
 ```
 
-For desktop work, run `[host] systemctl is-active --quiet` separately for `romper-desktop.service`, `romper-stream.service`, and `romper-firewall.service`. Require desktop and firewall to succeed. Stream must be active before a stream, apps, or MCP drive. If the owner left it stopped, record both units' enabled and active states, run `[host] sudo romper start`, and stop them again after the drive. A single invocation with several names succeeds when any one is active. For backup, use the prerequisites in [backup](features/backup.md). Do not repair a shared instance by restarting unrelated services.
+For desktop work, run `[host] systemctl is-active --quiet` separately for `romper-desktop.service`, `romper-stream.service`, and `romper-firewall.service`. Require desktop and firewall to succeed. Stream must be active before a stream or apps drive. If the owner left it stopped, follow the [node lifecycle precautions](features/node.md). A single invocation with several names succeeds when any one is active. For backup, use the prerequisites in [backup](features/backup.md). Do not repair a shared instance by restarting unrelated services.
 
 ## Drive
 

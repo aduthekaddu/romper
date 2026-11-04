@@ -35,7 +35,7 @@ Clean up only windows, processes, and scratch files created by the drive. Closin
 
 ## Gotchas
 
-- The script iterates installed apps. Missing apps do not fail it. `--only` skips window proof, sandbox state, per-app screenshots, and `chrome-sandbox.png`, so it cannot establish full catalog coverage. Bare `--only` with no IDs is falsy and drives every app.
+- The script iterates installed apps. Missing apps do not fail it. Use `--only ID` to limit desktop launches. The script still checks selected windows and sandboxes, captures their screenshots, and reads every installed CLI's version. Bare `--only` drives all installed apps.
 - The script compares local recipes against the installed host. Deploy runtime recipe changes before claiming they were tested.
 - For a script-installed app the smoke compares the recorded commit; for a built app such as Hermes Desktop it relies on the binary hash. `apps list --verify` rehashes binaries instead of trusting unchanged files.
 - App removal is destructive. Test it on a disposable owner-authorized node. `host-diff.sh compare` rejects package removals, so preserve its raw verdict and audit exact recorded removals separately. Do not add a blanket package exception.

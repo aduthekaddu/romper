@@ -13,7 +13,7 @@ proof=$(mktemp -d "$PWD/.proof/verify-romper.XXXXXX")
 export proof
 HOST=romper
 export HOST
-if ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" 'sudo -n true && test -x /opt/romper/bin/romper && . /etc/os-release && test "$VERSION_ID" = 24.04 && test "$(uname -m)" = x86_64 && /opt/romper/bin/romper --version' >"$proof/doctor.private" 2>&1; then
+if ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" 'sudo -n true && test -x /opt/romper/bin/romper && . /etc/os-release && test "$ID" = ubuntu && test "$VERSION_ID" = 24.04 && test "$(uname -m)" = x86_64 && /opt/romper/bin/romper --version' >"$proof/doctor.private" 2>&1; then
   doctor_rc=0
 else
   doctor_rc=$?
