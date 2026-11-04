@@ -52,6 +52,7 @@ class Source:
     defaults_text: str | None = None
     debconf: tuple[str, ...] = ()
     member: str | None = None
+    bundle: bool = False
     output: str | None = None
     commit: str | None = None
     checkout: str | None = None
@@ -214,7 +215,10 @@ def _source(data: dict, where: str) -> Source:
         member = _text(source, "member", where)
         if member.startswith("/") or ".." in member.split("/"):
             raise CatalogError(f"{where}.member must be a relative path in the archive")
-        return Source(format=fmt, download=download, member=member)
+        bundle = source.get("bundle", False)
+        if not isinstance(bundle, bool):
+            raise CatalogError(f"{where}.bundle must be true or false")
+        return Source(format=fmt, download=download, member=member, bundle=bundle)
     if fmt == "script":
         return Source(
             format=fmt,
@@ -368,6 +372,8 @@ def parse(app_id: str, data: dict) -> Recipe:
             raise CatalogError(f"{where}: command and args are for CLIs")
     if recipe.setuid_helper is not None and not recipe.setuid_helper.startswith("/"):
         raise CatalogError(f"{where}.sandbox.setuid_helper must be an absolute path")
+    if source.bundle and recipe.extras:
+        raise CatalogError(f"{where}: a tar bundle cannot add extra files")
     if source.format == "build" and recipe.requires is None:
         raise CatalogError(f"{where}.requires must name the app a build comes from")
     if source.format == "build" and recipe.apparmor is None:

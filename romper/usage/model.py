@@ -4,7 +4,16 @@ import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-AGENTS = ("claude", "codex", "opencode", "grok", "hermes", "cursor")
+AGENTS = (
+    "claude",
+    "codex",
+    "opencode",
+    "grok",
+    "hermes",
+    "cursor",
+    "agy",
+    "cursor-agent",
+)
 COUNT_FIELDS = ("input", "output", "cache_read", "cache_write")
 MAX_COUNT = 2**53 - 1
 

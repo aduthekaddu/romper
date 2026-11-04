@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import socket
+import stat
 import struct
 import sys
 import threading
@@ -12,7 +13,8 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,22 +32,39 @@ TOOL = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 SESSION = re.compile(r"[0-9a-f]{4}")
 PERMISSION = re.compile(r"needs your permission to use (\S+)$")
 INPUT_KEYS = ("command", "file_path", "path", "url", "pattern", "query", "description")
-TITLES = {
-    ("claude", "permission"): "Claude Code needs permission",
-    ("claude", "idle"): "Claude Code is waiting for you",
-    ("codex", "turn-done"): "Codex is waiting for you",
+AGENT_NAMES = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "grok": "Grok Build",
+    "opencode": "OpenCode",
+    "hermes": "Hermes Agent",
+    "cursor-agent": "Cursor Agent",
+    "agy": "Antigravity",
+    "custom": "Custom agent",
 }
+EVENT_ACTIONS = {
+    "permission": "needs permission",
+    "idle": "is waiting for you",
+    "turn-done": "finished a turn",
+    "failed": "failed",
+}
+TITLES = {
+    (agent, kind): f"{name} {action}"
+    for agent, name in AGENT_NAMES.items()
+    for kind, action in EVENT_ACTIONS.items()
+}
+TITLES["codex", "turn-done"] = "Codex is waiting for you"
 CLAUDE_KINDS = {
     "permission_prompt": "permission",
     "idle_prompt": "idle",
     "elicitation_dialog": "idle",
 }
-HOOK_COMMANDS = {
-    agent: [
-        ["romper", "notify", "hook", agent],
-        ["/opt/romper/bin/romper", "notify", "hook", agent],
-    ]
-    for agent in ("claude", "codex")
+HOOK_CONFIGS = {
+    "claude": Path(".claude/settings.json"),
+    "codex": Path(".codex/config.toml"),
+    "grok": Path(".grok/config.toml"),
+    "cursor-agent": Path(".cursor/hooks.json"),
+    "agy": Path(".gemini/config/hooks.json"),
 }
 
 
@@ -107,7 +126,7 @@ class Target:
 def _json(raw: bytes | str) -> dict | None:
     try:
         value = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 
@@ -178,7 +197,8 @@ def claude_event(raw: bytes | str) -> Event | None:
     payload = _json(raw)
     if not payload or payload.get("hook_event_name") != "Notification":
         return None
-    kind = CLAUDE_KINDS.get(payload.get("notification_type"))
+    notification = payload.get("notification_type")
+    kind = CLAUDE_KINDS.get(notification) if isinstance(notification, str) else None
     if not kind:
         return None
     message = payload.get("message")
@@ -207,6 +227,21 @@ def codex_event(raw: bytes | str) -> Event | None:
         session=_session(payload.get("thread-id")),
         said=_said(payload.get("last-assistant-message")),
     )
+
+
+def hook_event(agent: str, raw: bytes | str) -> Event | None:
+    if len(raw) > MAX_PAYLOAD:
+        return None
+    payload = _json(raw)
+    if payload is None:
+        return None
+    if agent == "claude" and payload.get("hook_event_name") == "Notification":
+        return claude_event(raw)
+    if agent == "codex" and payload.get("type") == "agent-turn-complete":
+        return codex_event(raw)
+    if "agent" in payload or "kind" not in payload:
+        return None
+    return _event({"agent": agent, **payload})
 
 
 def push_for(event: Event, hostname: str, details: bool = False) -> Push:
@@ -308,7 +343,10 @@ def peer_uid(conn: socket.socket) -> int:
 
 
 def decode(line: bytes) -> Event:
-    payload = _json(line)
+    return _event(_json(line))
+
+
+def _event(payload: dict | None) -> Event:
     if (
         payload is None
         or not {"agent", "kind"} <= set(payload) <= set(Event.__dataclass_fields__)
@@ -409,26 +447,88 @@ def deliverer(target: Target) -> Callable[[Push], None]:
     return deliver
 
 
-def _claude_wired(path: Path) -> bool:
+def _hook_settings(home: Path, path: Path) -> dict | None:
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        parent = os.open(home, directory)
+        stack.callback(os.close, parent)
+        for component in path.parts[:-1]:
+            parent = os.open(component, directory, dir_fd=parent)
+            stack.callback(os.close, parent)
+        fd = os.open(
+            path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
+        )
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+            raw = handle.read(MAX_PAYLOAD + 1)
+    if len(raw) > MAX_PAYLOAD:
+        return None
+    return tomllib.loads(raw.decode()) if path.suffix == ".toml" else _json(raw) or {}
+
+
+def _hook_commands(events: object) -> Iterator[list[str]]:
+    if not isinstance(events, dict) or events.get("enabled") is False:
+        return
+    for groups in events.values():
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            hooks = group.get("hooks", [group])
+            if not isinstance(hooks, list):
+                continue
+            for hook in hooks:
+                if (
+                    isinstance(hook, dict)
+                    and hook.get("type", "command") == "command"
+                    and hook.get("enabled") is not False
+                    and hook.get("disabled") is not True
+                    and isinstance(command := hook.get("command"), str)
+                ):
+                    try:
+                        yield shlex.split(command)
+                    except ValueError:
+                        continue
+
+
+def _configured_hook(home: Path, agent: str, path: Path) -> bool | None:
     try:
-        settings = json.loads(path.read_text(encoding="utf-8"))
-        groups = settings["hooks"]["Notification"]
-        commands = [hook["command"] for group in groups for hook in group["hooks"]]
-        return any(shlex.split(c) in HOOK_COMMANDS["claude"] for c in commands)
-    except (OSError, ValueError, KeyError, TypeError):
+        settings = _hook_settings(home, path)
+    except (FileNotFoundError, ValueError, RecursionError):
         return False
+    except OSError:
+        return None
+    if settings is None:
+        return None
+    expected = [
+        [program, "notify", "hook", agent]
+        for program in ("romper", "/opt/romper/bin/romper")
+    ]
+    if agent == "codex":
+        return settings.get("notify") in expected
+    hooks = settings.get("hooks")
+    if agent == "agy":
+        event_tables = settings.values()
+    elif agent == "claude":
+        # romper's Claude reader accepts only Notification payloads.
+        notification = hooks.get("Notification") if isinstance(hooks, dict) else None
+        event_tables = [{"Notification": notification}]
+    else:
+        event_tables = [hooks]
+    return any(
+        command in expected
+        for events in event_tables
+        for command in _hook_commands(events)
+    )
 
 
-def _codex_wired(path: Path) -> bool:
-    try:
-        settings = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return settings.get("notify") in HOOK_COMMANDS["codex"]
-
-
-def wiring(home: Path) -> Mapping[str, bool]:
+def wiring(home: Path) -> Mapping[str, bool | None]:
     return {
-        "claude": _claude_wired(home / ".claude" / "settings.json"),
-        "codex": _codex_wired(home / ".codex" / "config.toml"),
+        agent: _configured_hook(home, agent, HOOK_CONFIGS[agent])
+        if agent in HOOK_CONFIGS
+        else None
+        for agent in AGENT_NAMES
+        if agent != "custom"
     }

@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from romper.usage.model import (
+    AGENTS,
     Batch,
     Counts,
     Coverage,
@@ -506,7 +507,7 @@ def test_unknown_models_and_unallocated_counters_stay_explicit(tmp_path):
     assert result["totals"]["cost_usd"] is None
     assert result["unallocated"][0]["input"] == 100
     assert result["unallocated"][0]["cost_usd"] is None
-    assert len(result["coverage"]) == 6
+    assert sorted(item["agent"] for item in result["coverage"]) == sorted(AGENTS)
     assert all(item["ratio"] is None for item in result["value"])
 
 

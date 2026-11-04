@@ -31,6 +31,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from romper import catalog
+from romper import signin as agent_signin
 from romper.catalog import Recipe
 from romper.provision import host
 
@@ -80,6 +81,22 @@ def sha256_file(path: Path) -> str:
     with path.open("rb") as handle:
         while chunk := handle.read(1 << 20):
             digest.update(chunk)
+    return digest.hexdigest()
+
+
+def bundle_sha256(folder: Path) -> str:
+    """Digest of every entry in an installed bundle, so a damaged companion
+    file fails the check instead of hiding behind the launcher's hash."""
+    digest = hashlib.sha256()
+    for path in sorted(folder.rglob("*")):
+        name = path.relative_to(folder).as_posix()
+        if path.is_symlink():
+            digest.update(f"link\0{name}\0{os.readlink(path)}\0".encode())
+        elif path.is_dir():
+            digest.update(f"dir\0{name}\0".encode())
+        else:
+            mode = path.stat().st_mode & 0o777
+            digest.update(f"file\0{name}\0{mode:o}\0{sha256_file(path)}\0".encode())
     return digest.hexdigest()
 
 
@@ -170,6 +187,8 @@ def binary_path(recipe: Recipe, version: str | None = None) -> Path:
     if source.format == "script":
         return expand(source.binary)
     name = source.binary if source.format == "build" else recipe.command
+    if source.bundle:
+        name = source.member
     return APPS / recipe.id / (version or recipe.version) / name
 
 
@@ -777,7 +796,14 @@ class Installer:
         if recipe.command and not (BIN / recipe.command).exists():
             return False
         extras = [binary.parent / extra.path for extra in recipe.extras]
-        return binary.is_file() and all(path.is_file() for path in extras)
+        if not (binary.is_file() and all(path.is_file() for path in extras)):
+            return False
+        if not recipe.source.bundle:
+            return True
+        bundle = record.get("bundle")
+        return bundle is not None and (
+            bundle_sha256(Path(bundle)) == record.get("bundle_sha256")
+        )
 
     def current(self, recipe: Recipe, record: dict) -> bool:
         if record.get("version") != recipe.version:
@@ -847,10 +873,42 @@ class Installer:
         self.system.fetch(
             recipe.source.download.url, recipe.source.download.sha256, archive
         )
+        if recipe.source.bundle:
+            return self._install_bundle(recipe, archive, record)
         program = work / recipe.command
         unpack(archive, recipe.source.member, program)
         self.begin(recipe, record)
         return self._place(recipe, program)
+
+    def _install_bundle(
+        self, recipe: Recipe, archive: Path, record: dict | None
+    ) -> dict:
+        target = APPS / recipe.id / recipe.version
+        binary = binary_path(recipe)
+        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".bundle-", dir=target.parent) as temp:
+            staged = Path(temp) / recipe.version
+            staged.mkdir(mode=0o755)
+            try:
+                with tarfile.open(archive) as tar:
+                    tar.extractall(staged, filter="data")
+            except (tarfile.TarError, OSError) as error:
+                raise AppError(
+                    f"{recipe.name}: could not unpack bundle: {error}"
+                ) from None
+            program = staged / recipe.source.member
+            if not program.is_file() or program.is_symlink():
+                raise AppError(f"{recipe.name}: bundle has no regular launcher")
+            self._check_binary(recipe, program)
+            program.chmod(0o755)
+            self.begin(recipe, record)
+            if target.exists():
+                shutil.rmtree(target)
+            staged.rename(target)
+            bundle = bundle_sha256(target)
+        write_file(BIN / recipe.command, wrapper_text(recipe, binary), 0o755)
+        self._drop_other_versions(recipe)
+        return {**self._stamp(binary), "bundle": str(target), "bundle_sha256": bundle}
 
     def _place(self, recipe: Recipe, program: Path) -> dict:
         """Move a checked program into /opt/romper/apps and point its wrapper at it."""
@@ -1071,7 +1129,15 @@ class Installer:
 # -- checks ---------------------------------------------------------------
 
 
-def signin_state(recipe: Recipe, home: Path | None = None) -> str:
+def signin_state(
+    recipe: Recipe, home: Path | None = None, *, system: System | None = None
+) -> str:
+    if recipe.command:
+        state = agent_signin.cli_state(
+            recipe.id, home or HOME, BIN / recipe.command, (system or System()).runner
+        )
+        if state is not None:
+            return state
     signin = recipe.signin
     if not signin.needed:
         return "not needed"
@@ -1183,8 +1249,18 @@ def check(recipe: Recipe, record: dict | None, *, verify: bool, system: System) 
             result.setdefault("extras", {})[extra.path] = extra_sha
             if extra_sha != (extra.download.binary_sha256 or extra.download.sha256):
                 problems.append(f"{extra.path} does not match the recipe")
+        if recipe.source.bundle:
+            bundle = record.get("bundle")
+            actual_bundle = (
+                bundle_sha256(Path(bundle))
+                if verify and bundle
+                else record.get("bundle_sha256")
+            )
+            result["bundle_sha256"] = actual_bundle
+            if actual_bundle != record.get("bundle_sha256"):
+                problems.append("bundle does not match the install")
     result["status"] = "ok" if not problems else "; ".join(problems)
-    result["signin"] = signin_state(recipe)
+    result["signin"] = signin_state(recipe, system=system)
     result["sandbox"] = sandbox_state(recipe, system)
     return result
 

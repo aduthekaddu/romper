@@ -85,6 +85,15 @@ notify = ["/opt/romper/bin/romper", "notify", "hook", "codex"]
 
 Claude Code sends a push when it needs permission, when it has waited for your input, and when a tool asks you a question. Codex sends one when it finishes a turn.
 
+For other hooks, have the agent or a script send one JSON object on standard input. Use the key `claude`, `codex`, `grok`, `opencode`, `hermes`, `cursor-agent`, `agy`, or `custom`. Set `kind` to `permission`, `idle`, `turn-done`, or `failed`.
+
+```sh
+# [host]
+printf '%s\n' '{"kind":"turn-done"}' | romper notify hook cursor-agent
+```
+
+If the agent sends its own event format, have your hook script translate it to this object.
+
 ## Check it
 
 ```sh
@@ -92,7 +101,7 @@ Claude Code sends a push when it needs permission, when it has waited for your i
 romper notify status
 ```
 
-`status` shows whether the relay runs and whether each hook line is in place. It reads the `romper` home, and re-runs itself with sudo when you are neither root nor `romper`. To see the pushes the topic received in the last 10 minutes, run this as root:
+`status` shows whether the relay runs and whether it found a direct hook command in each agent's user settings. If romper cannot inspect the wiring, it reports `unknown`. To confirm that a hook sent a push, read back the last 10 minutes as root.
 
 ```sh
 # [host]
