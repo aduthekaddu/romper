@@ -31,6 +31,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from romper import catalog
+from romper import signin as agent_signin
 from romper.catalog import Recipe
 from romper.provision import host
 
@@ -170,6 +171,8 @@ def binary_path(recipe: Recipe, version: str | None = None) -> Path:
     if source.format == "script":
         return expand(source.binary)
     name = source.binary if source.format == "build" else recipe.command
+    if source.bundle:
+        name = source.member
     return APPS / recipe.id / (version or recipe.version) / name
 
 
@@ -847,10 +850,41 @@ class Installer:
         self.system.fetch(
             recipe.source.download.url, recipe.source.download.sha256, archive
         )
+        if recipe.source.bundle:
+            return self._install_bundle(recipe, archive, record)
         program = work / recipe.command
         unpack(archive, recipe.source.member, program)
         self.begin(recipe, record)
         return self._place(recipe, program)
+
+    def _install_bundle(
+        self, recipe: Recipe, archive: Path, record: dict | None
+    ) -> dict:
+        target = APPS / recipe.id / recipe.version
+        binary = binary_path(recipe)
+        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".bundle-", dir=target.parent) as temp:
+            staged = Path(temp) / recipe.version
+            staged.mkdir(mode=0o755)
+            try:
+                with tarfile.open(archive) as tar:
+                    tar.extractall(staged, filter="data")
+            except (tarfile.TarError, OSError) as error:
+                raise AppError(
+                    f"{recipe.name}: could not unpack bundle: {error}"
+                ) from None
+            program = staged / recipe.source.member
+            if not program.is_file() or program.is_symlink():
+                raise AppError(f"{recipe.name}: bundle has no regular launcher")
+            self._check_binary(recipe, program)
+            program.chmod(0o755)
+            self.begin(recipe, record)
+            if target.exists():
+                shutil.rmtree(target)
+            staged.rename(target)
+        write_file(BIN / recipe.command, wrapper_text(recipe, binary), 0o755)
+        self._drop_other_versions(recipe)
+        return self._stamp(binary)
 
     def _place(self, recipe: Recipe, program: Path) -> dict:
         """Move a checked program into /opt/romper/apps and point its wrapper at it."""
@@ -1071,7 +1105,15 @@ class Installer:
 # -- checks ---------------------------------------------------------------
 
 
-def signin_state(recipe: Recipe, home: Path | None = None) -> str:
+def signin_state(
+    recipe: Recipe, home: Path | None = None, *, system: System | None = None
+) -> str:
+    if recipe.command:
+        state = agent_signin.cli_state(
+            recipe.id, home or HOME, BIN / recipe.command, (system or System()).runner
+        )
+        if state is not None:
+            return state
     signin = recipe.signin
     if not signin.needed:
         return "not needed"
@@ -1184,7 +1226,7 @@ def check(recipe: Recipe, record: dict | None, *, verify: bool, system: System) 
             if extra_sha != (extra.download.binary_sha256 or extra.download.sha256):
                 problems.append(f"{extra.path} does not match the recipe")
     result["status"] = "ok" if not problems else "; ".join(problems)
-    result["signin"] = signin_state(recipe)
+    result["signin"] = signin_state(recipe, system=system)
     result["sandbox"] = sandbox_state(recipe, system)
     return result
 

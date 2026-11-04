@@ -93,7 +93,11 @@ def decode_batch(payload: bytes) -> Batch:
     if type(data["schema"]) is not int or data["schema"] != 1:
         raise SyncError("unsupported sync schema")
     collected_at = _time(data["collected_at"])
-    for field, maximum in (("records", MAX_RECORDS), ("coverage", 6), ("quotas", 6)):
+    for field, maximum in (
+        ("records", MAX_RECORDS),
+        ("coverage", len(AGENTS)),
+        ("quotas", len(AGENTS)),
+    ):
         if not isinstance(data[field], list) or len(data[field]) > maximum:
             raise SyncError("invalid sync collection")
     records = []

@@ -179,6 +179,27 @@ def test_wire_round_trip_contains_only_normalized_usage():
     assert b"path" not in encoded
 
 
+def test_wire_round_trip_accepts_coverage_and_quota_for_all_agents():
+    agents = (
+        "claude",
+        "codex",
+        "opencode",
+        "grok",
+        "hermes",
+        "cursor",
+        "agy",
+        "cursor-agent",
+    )
+    now = datetime.now(UTC)
+    original = Batch(
+        (),
+        tuple(Coverage(agent, "unknown", "", now) for agent in agents),
+        tuple(Quota(agent, "unknown", "unknown", now) for agent in agents),
+        now,
+    )
+    assert decode_batch(encode_batch(original)) == original
+
+
 @pytest.mark.parametrize("input_tokens", [10**12 + 1, MAX_COUNT])
 def test_wire_accepts_counts_from_local_parser(tmp_path, input_tokens):
     from romper.usage.parsers import codex

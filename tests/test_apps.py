@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import copy
 import dataclasses
@@ -254,6 +255,47 @@ def test_a_tar_installs_only_its_named_member(host):
     assert (host / "apps" / "tool" / "1.2.3" / "tool").read_bytes() == b"program"
 
 
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_a_bundle_keeps_companion_files_and_rejects_paths_outside_it(host, unsafe):
+    buffer = io.BytesIO()
+    launcher = b"program"
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        files = {"release/tool": launcher, "release/runtime": b"runtime"}
+        if unsafe:
+            files["../escape"] = b"unsafe"
+        for name, contents in files.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(contents)
+            member.mode = 0o755
+            tar.addfile(member, io.BytesIO(contents))
+    archive = buffer.getvalue()
+    url = "https://example.com/tool-1.2.3.tar.gz"
+    digest = hashlib.sha256(launcher).hexdigest()
+    source = {
+        "format": "tar",
+        "member": "release/tool",
+        "bundle": True,
+        "x86_64": {
+            "url": url,
+            "sha256": hashlib.sha256(archive).hexdigest(),
+            "binary_sha256": digest,
+        },
+    }
+    recipe = catalog.parse("tool", recipe_data(source=source))
+    installer, system = make_installer(host, {"tool": recipe}, {url: archive})
+    if unsafe:
+        with pytest.raises(apps.AppError):
+            installer.install(["tool"])
+        assert installer.state() == {}
+        return
+    assert installer.install(["tool"]) == ["tool"]
+    binary = apps.binary_path(recipe)
+    assert binary.with_name("runtime").read_bytes() == b"runtime"
+    row = apps.check(recipe, installer.state()["tool"], verify=True, system=system)
+    assert (row["status"], row["binary_sha256"]) == ("ok", digest)
+    assert str(binary) in (apps.BIN / "tool").read_text()
+
+
 def deb_recipe(binary: Path, data: bytes, deb: bytes) -> catalog.Recipe:
     return catalog.parse(
         "viewer",
@@ -492,21 +534,10 @@ def test_an_extra_file_gets_its_mode_group_link_and_profile(host):
 # -- checks -------------------------------------------------------------------
 
 
-def test_sign_in_state_from_a_file_json_and_sqlite(tmp_path):
+def test_desktop_sign_in_state_from_json_and_sqlite(tmp_path):
     home = tmp_path
     recipes = catalog.load(ROOT / "catalog")
     assert apps.signin_state(recipes["chrome"], home) == "not needed"
-    assert apps.signin_state(recipes["codex"], home) == "needs sign-in"
-    (home / ".codex").mkdir()
-    (home / ".codex" / "auth.json").write_text("{}")
-    assert apps.signin_state(recipes["codex"], home) == "signed in"
-
-    (home / ".hermes").mkdir()
-    (home / ".hermes" / ".env").write_text("TERMINAL_TIMEOUT=60\n")
-    assert apps.signin_state(recipes["hermes"], home) == "needs sign-in"
-    (home / ".hermes" / "nous_auth.json").write_text('{"provider": "nous"}')
-    assert apps.signin_state(recipes["hermes"], home) == "signed in"
-
     config_dir = home / ".config" / "Claude"
     config_dir.mkdir(parents=True)
     (config_dir / "config.json").write_text('{"locale": "en"}')
@@ -522,6 +553,167 @@ def test_sign_in_state_from_a_file_json_and_sqlite(tmp_path):
     with sqlite3.connect(state / "state.vscdb") as db:
         db.execute("INSERT INTO ItemTable VALUES ('cursorAuth/accessToken', 'x')")
     assert apps.signin_state(recipes["cursor"], home) == "signed in"
+
+
+def _signin_row(agent, home, monkeypatch, runner):
+    monkeypatch.setattr(apps, "HOME", home)
+    recipes = catalog.load(ROOT / "catalog")
+    recipe = recipes.get(agent)
+    if recipe is None:
+        recipe = catalog.parse(agent, recipe_data(command=agent))
+    system = apps.System(runner=runner)
+    return apps.check(recipe, {"version": recipe.version}, verify=False, system=system)
+
+
+def _write_credentials(home, filename, content):
+    path = home / filename
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(content))
+
+
+def _probe_reply(status, output, error):
+    def runner(argv, *, stdout, stderr, **_):
+        stdout.write(output.encode())
+        stderr.write(error.encode())
+        return subprocess.CompletedProcess(argv, status)
+
+    return runner
+
+
+@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize(
+    ("agent", "filename"),
+    [
+        ("claude-code", ".claude/.credentials.json"),
+        ("codex", ".codex/auth.json"),
+        ("grok", ".grok/auth.json"),
+        ("hermes", ".hermes/auth.json"),
+        ("opencode", ".local/share/opencode/auth.json"),
+    ],
+)
+def test_signin_checks_saved_token_expiry(
+    tmp_path, monkeypatch, agent, filename, expired
+):
+    seconds = 946684800 if expired else 4070908800
+    timestamp = "2000-01-01T00:00:00Z" if expired else "2099-01-01T00:00:00Z"
+    claims = base64.urlsafe_b64encode(json.dumps({"exp": seconds}).encode()).decode()
+    credential = "synthetic-login-token"
+    credentials = {
+        "claude-code": {
+            "claudeAiOauth": {"accessToken": credential, "expiresAt": seconds * 1000}
+        },
+        "codex": {
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": f"e30.{claims}.signature"},
+        },
+        "grok": {"account": {"key": credential, "expires_at": timestamp}},
+        "hermes": {
+            "providers": {"nous": {"access_token": credential, "expires_at": timestamp}}
+        },
+        "opencode": {
+            "provider": {
+                "type": "oauth",
+                "access": credential,
+                "expires": seconds * 1000,
+            }
+        },
+    }
+    _write_credentials(tmp_path, filename, credentials[agent])
+
+    reply = _probe_reply(0, '{"loggedIn":true}', "Logged in using ChatGPT")
+    row = _signin_row(agent, tmp_path, monkeypatch, reply)
+    assert row["signin"] == ("needs sign-in" if expired else "signed in")
+    assert credential not in json.dumps(row)
+
+
+@pytest.mark.parametrize(
+    ("agent", "status", "stdout", "stderr"),
+    [
+        ("agy", 1, "", "authentication required"),
+        ("claude-code", 1, '{"loggedIn":false}', ""),
+        ("codex", 1, "", "Not logged in"),
+        ("cursor-agent", 0, '{"status":"unauthenticated"}', ""),
+        ("grok", 0, "", ""),
+        ("hermes", 0, "", ""),
+        ("opencode", 0, "", ""),
+    ],
+)
+def test_signin_checks_report_logged_out(
+    tmp_path, monkeypatch, agent, status, stdout, stderr
+):
+    reply = _probe_reply(status, stdout, stderr)
+    assert _signin_row(agent, tmp_path, monkeypatch, reply)["signin"] == "needs sign-in"
+
+
+@pytest.mark.parametrize("agent", ["agy", "claude-code", "codex", "cursor-agent"])
+def test_signin_checks_report_an_unavailable_probe(tmp_path, monkeypatch, agent):
+    def runner(argv, **kwargs):
+        raise subprocess.TimeoutExpired(
+            argv, kwargs["timeout"], output="synthetic-login-token"
+        )
+
+    row = _signin_row(agent, tmp_path, monkeypatch, runner)
+    assert row["signin"] == "unknown"
+    assert "synthetic-login-token" not in json.dumps(row)
+
+
+@pytest.mark.parametrize(
+    ("agent", "response", "expected"),
+    [
+        (
+            "agy",
+            {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {"groups": [{"buckets": [{"remaining_fraction": 0.5}]}]},
+                },
+            },
+            "signed in",
+        ),
+        (
+            "cursor-agent",
+            {"status": "authenticated", "userInfo": {"email": "you@example.com"}},
+            "signed in",
+        ),
+        (
+            "cursor-agent",
+            {
+                "status": "authenticated",
+                "message": "Logged in (unable to fetch user details)",
+            },
+            "unknown",
+        ),
+    ],
+)
+def test_signin_checks_classify_status_without_exposing_account_info(
+    tmp_path, monkeypatch, agent, response, expected
+):
+    reply = _probe_reply(0, json.dumps(response), "")
+    row = _signin_row(agent, tmp_path, monkeypatch, reply)
+    assert row["signin"] == expected
+    assert "you@example.com" not in json.dumps(row)
+
+
+def test_signin_checks_do_not_follow_credential_directory_symlinks(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "desktop-home"
+    home.mkdir()
+    _write_credentials(
+        tmp_path,
+        "private-dir/auth.json",
+        {"account": {"key": "synthetic-key", "expires_at": "2099-01-01T00:00:00Z"}},
+    )
+    (home / ".grok").symlink_to(tmp_path / "private-dir")
+    assert _signin_row("grok", home, monkeypatch, None)["signin"] == "unknown"
+
+
+def test_signin_checks_bound_the_probe_output(tmp_path, monkeypatch):
+    reply = _probe_reply(0, " " * 65536 + '{"loggedIn":true}', "")
+    assert (
+        _signin_row("claude-code", tmp_path, monkeypatch, reply)["signin"] == "unknown"
+    )
 
 
 def test_a_checkout_head_is_shown_only_when_it_is_a_commit(monkeypatch):
