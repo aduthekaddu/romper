@@ -22,7 +22,7 @@ The default HTTPS port on `TAILNET_HOST` is 8444. The browser also needs UDP por
 
 ## Decide whether to keep the lane
 
-Follow the [host proof recipe](../.agents/skills/verify-romper/references/planned-slices.md#slice-8-webrtc-fast-lane). Set a CPU budget before the run. The test scene changes at 60 Hz. The probe counts frame changes visible in Chrome up to that rate. Compare the same scene on both lanes, and keep the fast lane only if it shows more frames and less input delay within that budget.
+Follow the [host proof recipe](../.agents/skills/verify-romper/references/planned-slices.md#v1-slice-8-webrtc-fast-lane). Set a CPU budget before the run. The test scene changes at 60 Hz. The probe counts frame changes visible in Chrome up to that rate. Compare the same scene on both lanes, and keep the fast lane only if it shows more frames and less input delay within that budget.
 
 ## Ubuntu trial result
 

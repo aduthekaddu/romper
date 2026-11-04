@@ -1,12 +1,12 @@
 # romper
 
-romper turns one Ubuntu machine into a browser desktop for its owner and their agents.
+romper turns one Ubuntu machine into a browser desktop for you and your agents.
 
 ## Read before you edit
 
 - Current behavior and boundaries. [ARCHITECTURE.md](ARCHITECTURE.md)
 - Why a choice was made. [docs/decisions.md](docs/decisions.md)
-- What is implemented, and the only unbuilt slice. [docs/plan.md](docs/plan.md)
+- v2 scope and slice briefs. [docs/plan.md](docs/plan.md)
 - How to change the repository. [CONTRIBUTING.md](CONTRIBUTING.md)
 - How to prove the change. [verify-romper](.agents/skills/verify-romper/SKILL.md)
 

@@ -4,11 +4,11 @@ This page explains the machine wall and the waiting pushes. The slice is impleme
 
 ## Problem
 
-The owner wants to know, from one glance on a phone or laptop, whether the machine is healthy and whether an agent needs them. Today they must open the full desktop to find out. They also learn that an agent is waiting only when they look.
+You want to know, from one glance on a phone or laptop, whether the machine is healthy and whether an agent needs you. Without the wall, you must open the full desktop to find out. You also learn that an agent is waiting only when you look.
 
-The answer has two parts. The wall is a read-only page at `https://HOSTNAME/romper/`. A push to the owner's phone fires when Claude Code or Codex waits for the owner.
+The answer has two parts. The wall is a read-only page at `https://HOSTNAME/romper/`. A push to your phone fires when Claude Code or Codex waits for you.
 
-## What the owner sees
+## What you see
 
 The wall shows one card per machine. In v0.1 there is one machine, `host`. The card holds the following parts:
 
@@ -22,15 +22,15 @@ The page asks for a new thumbnail every 5 seconds and new numbers every 10 secon
 
 A push says which agent waits and why, in fixed words such as "Claude Code needs permission". A tap on the push opens `https://HOSTNAME/`. By default the push carries nothing else, because the default ntfy server is a public third-party service. With `[notify] details = true`, it also names the tool, the project folder, a 4-character session tag, and up to 120 characters of what the agent said.
 
-## Owner decisions
+## Design decisions
 
-The owner settled these choices on 2026-11-02, before any slice 7 code.
+These choices were settled on 2026-11-02, before any slice 7 code.
 
 1. **The ntfy server is a setting.** `[notify] server` defaults to `https://ntfy.sh`. The topic, and an access token when `[notify] token = true`, are typed at a setup prompt and stored in `/etc/romper/secrets/`, owned by root with mode 0600.
 2. **Only root can read the topic.** Agents run as the `romper` user, so a hook cannot hold the topic. Hooks send a short event to a root relay. The relay owns the topic, the message text, the link, and a rate limit. An agent can cause a push, but it cannot learn the topic or change the words or the link.
 3. **romper never edits agent settings.** Slice 6 set this rule for the Claude status line. romper installs the hook command and documents the settings lines in `docs/notify.md`. `romper notify status` reports whether each hook is wired in.
 4. **The plan lands first in a docs pull request.** The slice code then branches from `main`.
-5. **Details are opt-in.** On 2026-11-02, after seeing the first pushes, the owner asked for the tool name, the project folder, a session tag, and what the agent said. They accepted that this text reaches the ntfy server. `details` defaults to `false`, and the owner's own config turns it on.
+5. **Details are opt-in.** With `details = true`, the push carries the tool name, the project folder, a session tag, and what the agent said, and that text reaches the ntfy server. `details` defaults to `false`, and you turn it on in `romper.toml`.
 
 ## Data shape
 
@@ -111,7 +111,7 @@ The hook command is `romper notify hook claude` or `romper notify hook codex`. I
 
 The relay is a separate unit instead of a route on the root MCP service. The MCP app also answers on the socket that Tailscale proxies, so a route there would be reachable from the tailnet unless the app told its listeners apart. A Unix socket with a peer check has no network path at all. It also opens no TCP port, so the nftables rule and the host diff's socket list stay the same.
 
-`romper notify recent --since 10m --json` reads the topic's JSON endpoint as root and prints each message's time, title, and click link, never the topic. The owner uses it to check that pushes arrive, and the proof uses it to read pushes back.
+`romper notify recent --since 10m --json` reads the topic's JSON endpoint as root and prints each message's time, title, and click link, never the topic. You use it to check that pushes arrive, and the proof uses it to read pushes back.
 
 ## Tradeoffs accepted
 
@@ -129,13 +129,13 @@ The relay is a separate unit instead of a route on the root MCP service. The MCP
 | Capture on request | A timer that writes a thumbnail file | It captures while nobody looks, and the plan asks for captures only while the page is open. |
 | Child process with `memoryview` scaling | Pillow in the web process | Pillow is a new dependency, and an in-process capture dies with the X server. |
 | Separate root relay unit | A `/notify` route on the MCP service | That app also serves the Tailscale socket. |
-| Root relay | A topic file readable by `romper` | The owner chose root-only secrets. Any `romper` process could copy the topic or send any text and link. |
+| Root relay | A topic file readable by `romper` | Secrets stay root-only. Any `romper` process could copy the topic or send any text and link. |
 | `romper notify hook` subcommand | Standalone scripts in `remote/hooks/` | The scripts would copy the socket client and could not import the tested parsers from the package. |
-| Documented hook lines | romper merges its hook into `settings.json` and `config.toml` | The owner chose that romper never edits agent settings. |
+| Documented hook lines | romper merges its hook into `settings.json` and `config.toml` | romper never edits agent settings. |
 
 ## Limits
 
-The pinned Claude Code 2.1.304 binary contains `hook_event_name`, `notification_type`, `permission_prompt`, `idle_prompt`, `elicitation_dialog`, and `auth_success`. The Codex fixtures follow `UserNotification` at tag `rust-v0.163.0`. Those checks are recorded in [the fixture notes](../tests/fixtures/notify/README.md). Fixture tests still do not prove that a signed-in agent on the host sends a push. The wall verification recipe does that on a host. If an agent is not signed in, or the owner declines, that check is BLOCKED, not passed. This page does not claim the live push was observed.
+The pinned Claude Code 2.1.304 binary contains `hook_event_name`, `notification_type`, `permission_prompt`, `idle_prompt`, `elicitation_dialog`, and `auth_success`. The Codex fixtures follow `UserNotification` at tag `rust-v0.163.0`. Those checks are recorded in [the fixture notes](../tests/fixtures/notify/README.md). Fixture tests still do not prove that a signed-in agent on the host sends a push. The wall verification recipe does that on a host. If an agent is not signed in, or you decline the live run, that check is BLOCKED, not passed. This page does not claim the live push was observed.
 
 - Claude Code's `Notification` hook is expected to send JSON on stdin with `hook_event_name` and a `notification_type`, such as `permission_prompt` or `idle_prompt`.
 - Codex's `notify` setting is expected to run a program with one JSON argument whose `type` is `agent-turn-complete`.

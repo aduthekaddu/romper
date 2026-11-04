@@ -1,6 +1,6 @@
-# Build the WebRTC fast lane
+# WebRTC fast lane build brief
 
-This brief records the build order for the fast lane trial in [the plan](../plan.md). A turn that stops on a blocked prerequisite is a finished turn. Do not invent a Selkies flag, a probe flag, or a passing measurement.
+This archived brief records the build order for the [v1 fast lane trial](v1-plan.md#slice-8-webrtc-fast-lane). See the [trial result](../fast-lane.md#ubuntu-trial-result). A turn that stops on a blocked prerequisite is a finished turn. Do not invent a Selkies flag, a probe flag, or a passing measurement.
 
 The product rule and the keep-or-reject rule stay in the plan. The proof gate stays in [planned slices](../../.agents/skills/verify-romper/references/planned-slices.md). This page is only the order of work.
 

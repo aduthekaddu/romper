@@ -1,6 +1,6 @@
 # Encrypted backup and restore
 
-The owner creates encrypted snapshots, restores into a separate folder, and sees scheduled backup and restore checks on the host.
+You create encrypted snapshots, restore into a separate folder, and see scheduled backup and restore checks on the host.
 
 ## Sub-features
 
@@ -13,11 +13,11 @@ The owner creates encrypted snapshots, restores into a separate folder, and sees
 
 ## How to get to it (user POV)
 
-Setup enables backup only when configured. Use `[host] sudo romper backup now`, `list`, `sources`, `status`, `restore latest proof-backup`, `pause`, and `resume`. Restores appear under `/home/romper/restored/<UTC time>-<uuid>/`. The owner saves the encryption key once through `[host] sudo romper backup save-key` in a private, unrecorded terminal.
+Setup enables backup only when configured. Use `[host] sudo romper backup now`, `list`, `sources`, `status`, `restore latest proof-backup`, `pause`, and `resume`. Restores appear under `/home/romper/restored/<UTC time>-<uuid>/`. You save the encryption key once through `[host] sudo romper backup save-key` in a private, unrecorded terminal.
 
 ## Driving it with romper, restic, and backup_proof.py
 
-Preconditions. Read [the live backup recipe](../../../../docs/backup-host-proof.md) and [backup behavior](../../../../docs/backup.md). Start the [host session](../references/host-session.md). Require an owner-configured repository, credentials already on the host, saved encryption key, and `proof-backup` in the configured includes. Confirm these privately without outputting config or credential values. If backup is paused, require owner intent before resuming it. Missing setup means BLOCKED, not a synthetic replacement for live proof.
+Preconditions. Read [the live backup recipe](../../../../docs/backup-host-proof.md) and [backup behavior](../../../../docs/backup.md). Start the [host session](../references/host-session.md). Require a configured repository, credentials already on the host, saved encryption key, and `proof-backup` in the configured includes. Confirm these privately without outputting config or credential values. If backup is paused, require explicit confirmation before resuming it. Missing setup means BLOCKED, not a synthetic replacement for live proof.
 
 1. `[mac]` If this change needs deployment, run `./setup "$HOST"` privately inside the host wrapper. Confirm the full installed-node doctor. `[host] sudo romper backup status --json` must be captured privately. Require backup unpaused and the key-saving step recorded. Do not run key display through an agent tool.
 2. `[host]` In one Bash session, create synthetic content and record its digest. Refuse an existing folder.
@@ -95,11 +95,11 @@ Preconditions. Read [the live backup recipe](../../../../docs/backup-host-proof.
 
    Require exit zero. `result.json` must have equal `expected_sha256` and `restored_sha256`, `independent_snapshot_readback = true`, and `retention_seeded = 40`. `retention.json` must have `seeded = 40` and equal `expected_ids` and `observed_ids`. The script drives `backup prune --repo` against its own throwaway repository, with a synthetic key. The fixture uses the default 24 hourly, 7 daily, 4 weekly, and 6 monthly policy. If this change alters the policy, update the existing proof to cover it before claiming that policy passed.
 7. `[host]` For source-selection changes, run `sudo romper backup sources --json` privately. Use an actual returned label for `backup list --source-machine` and `backup restore latest proof-backup --source-machine` only when that source has the synthetic path. Confirm a separate restore and unchanged source snapshots. Do not select a source for retention. An absent legacy or second source makes that recovery path BLOCKED.
-8. Remove only this run's remaining synthetic marker if creation succeeded. Keep the verified restore until owner inspection. The local script removes its temporary data, repositories, and key on exit. Confirm `result.json`, `retention.json`, and the transcript survive. Finish the host session after cleanup and require its comparison PASS.
+8. Remove only this run's remaining synthetic marker if creation succeeded. Keep the verified restore until you inspect it. The local script removes its temporary data, repositories, and key on exit. Confirm `result.json`, `retention.json`, and the transcript survive. Finish the host session after cleanup and require its comparison PASS.
 
 ## Gotchas
 
-- The local proof explicitly prints `INCONCLUSIVE full slice`. It does not verify R2, installed timers, host journal, host diff, or owner key saving. A full slice 4 pass requires every applicable live step too.
+- The local proof explicitly prints `INCONCLUSIVE full slice`. It does not verify R2, installed timers, host journal, host diff, or interactive key saving. A full slice 4 pass requires every applicable live step too.
 - Retention buckets overlap. Do not add the four counts and demand 41 distinct survivors. Compare exact independently computed IDs.
 - Shell expansion of `~/` may name the SSH user's home. Use the relative path `proof-backup` with the CLI.
 - Raw snapshot JSON and journals can contain personal paths. The older live recipe's raw metadata output must stay private under this skill's stricter output rule.

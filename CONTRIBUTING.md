@@ -1,6 +1,6 @@
 # Contributing
 
-Work on a `type/slug` branch. The type is `feat`, `fix`, `chore`, `docs`, `refactor`, `perf`, or `test`. `main` changes only through pull requests, and the owner merges them.
+Work on a `type/slug` branch. The type is `feat`, `fix`, `chore`, `docs`, `refactor`, `perf`, or `test`. `main` changes only through pull requests.
 
 ## Set up
 
@@ -17,7 +17,7 @@ make check
 ## While you change the tree
 
 - Commits use a GitHub noreply address.
-- The Mac runs nothing on a schedule. Mac-side work runs only when the owner types a command.
+- The Mac runs nothing on a schedule. Mac-side work runs only when you type a command.
 - A new subcommand is a new module in `romper/commands/` that defines `register(subparsers)`. `romper/cli.py` loads each module. Do not edit `cli.py` to register one command.
 - Shell scripts start with `#!/usr/bin/env bash` and `set -euo pipefail`. `scripts/check-shell.sh` finds every file that ends in `.sh` or starts with a shell shebang, rejects any other shebang, and runs ShellCheck.
 - On the host, prove a setup change with a before-and-after diff. The commands are in [What setup changes on the host](docs/host.md).

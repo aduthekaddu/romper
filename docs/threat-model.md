@@ -12,7 +12,7 @@ Tailscale Serve connects to the same application through a root-private Unix soc
 
 Setup records the exact Tailscale Serve entry it creates. It refuses an occupied port, including an entry that looks identical but has no ownership record. Repeated setup and removal preserve other Serve entries. A changed owned entry stops reconciliation so romper cannot remove someone else's route.
 
-Each Serve update carries the version of the configuration that passed the ownership check. Tailscale rejects the update if another writer has changed that version. Romper leaves the competing configuration intact.
+Each Serve update carries the version of the configuration that passed the ownership check. Tailscale rejects the update if another writer has changed that version. romper leaves the competing configuration intact.
 
 ## WebRTC fast lane
 
@@ -43,6 +43,6 @@ The wall at `https://HOSTNAME/romper/` shows a live thumbnail of the desktop. `r
 `romper-notify` runs as root and listens only on `/run/romper-notify/notify.sock`, owned by `root:romper` with mode 0660. It reads the connecting process's user with `SO_PEERCRED` and accepts only `romper` and root. It accepts one line of at most 2048 bytes that names an agent and an event kind from a fixed table, plus optional details that each match a strict pattern. The ntfy topic and token stay in `/etc/romper/secrets/`, readable only by root, so an agent can cause a push but cannot read the topic, choose the title, or change the link. With `details = true`, the push body carries the project folder name and up to 120 characters of agent output, such as a pending shell command. The ntfy server stores that text, and on a public server anyone with the topic can read it. Each agent gets at most one push every 30 seconds. The relay opens no TCP port and has no network path in.
 
 
-Clients share one display, pointer, keyboard, and app session. The server serializes individual actions. A sequence of calls can still interleave with another client or the owner. Use one driver at a time for tasks that depend on focus.
+Clients share one display, pointer, keyboard, and app session. The server serializes individual actions. A sequence of calls can still interleave with another client or your browser session. Use one driver at a time for tasks that depend on focus.
 
-This protects the endpoint from clients without a token and keeps desktop operations under the desktop account. It does not protect the machine from its owner, root, or a client that has root through `agent_root = true`. Root can change token hashes, audit records, service code, and firewall rules. Back up data independently of a root-enabled agent's session.
+This protects the endpoint from clients without a token and keeps desktop operations under the desktop account. It does not protect the machine from root or a client that has root through `agent_root = true`. Root can change token hashes, audit records, service code, and firewall rules. Back up data independently of a root-enabled agent's session.
