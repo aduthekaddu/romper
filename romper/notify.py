@@ -508,7 +508,15 @@ def _configured_hook(home: Path, agent: str, path: Path) -> bool | None:
     ]
     if agent == "codex":
         return settings.get("notify") in expected
-    event_tables = settings.values() if agent == "agy" else [settings.get("hooks")]
+    hooks = settings.get("hooks")
+    if agent == "agy":
+        event_tables = settings.values()
+    elif agent == "claude":
+        # romper's Claude reader accepts only Notification payloads.
+        notification = hooks.get("Notification") if isinstance(hooks, dict) else None
+        event_tables = [{"Notification": notification}]
+    else:
+        event_tables = [hooks]
     return any(
         command in expected
         for events in event_tables
