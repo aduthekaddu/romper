@@ -692,6 +692,38 @@ def test_signin_checks_report_an_unrecognized_hermes_login_as_unknown(
     assert _signin_row("hermes", tmp_path, monkeypatch, reply)["signin"] == "unknown"
 
 
+def test_signin_checks_keep_reading_hermes_files_after_a_refused_one(
+    tmp_path, monkeypatch
+):
+    _write_credentials(
+        tmp_path,
+        ".hermes/shared/nous_auth.json",
+        {
+            "providers": {
+                "nous": {
+                    "access_token": "synthetic-login-token",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                }
+            }
+        },
+    )
+    (tmp_path / ".hermes" / "auth.json").symlink_to(
+        tmp_path / ".hermes" / "shared" / "nous_auth.json"
+    )
+    reply = _probe_reply(0, "", "")
+    assert _signin_row("hermes", tmp_path, monkeypatch, reply)["signin"] == "signed in"
+
+
+def test_signin_checks_report_a_hermes_skeleton_file_as_needs_sign_in(
+    tmp_path, monkeypatch
+):
+    _write_credentials(tmp_path, ".hermes/auth.json", {"providers": {}})
+    reply = _probe_reply(0, "", "")
+    assert (
+        _signin_row("hermes", tmp_path, monkeypatch, reply)["signin"] == "needs sign-in"
+    )
+
+
 @pytest.mark.parametrize(
     ("agent", "status", "stdout", "stderr"),
     [
