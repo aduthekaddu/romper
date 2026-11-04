@@ -10,7 +10,13 @@ A request for `https://HOSTNAME` hits Cloudflare Access, then the tunnel. `cloud
 
 On the host, the desktop unit starts Xvfb and Xfce on the display in `ROMPER_DISPLAY`. Selkies, as `romper`, serves that display on `127.0.0.1` in websocket mode, with resize on. The default stream port is 8780. The nftables table `inet romper` resets TCP to romper's loopback ports unless the connecting user is `romper` or `romper-tunnel`.
 
-`[host] romper stop` disables the tunnel and the stream. The desktop session keeps running. `[host] romper start` brings the firewall, the desktop, and the stream back, and starts the tunnel only when the tunnel token file exists.
+`[host] romper stop` disables the tunnel and both streams. The desktop session keeps running. `[host] romper start` starts the firewall, the desktop, and the main stream. It starts the tunnel when the tunnel token file exists.
+
+## How the fast lane reaches the desktop
+
+`[host] sudo romper fast-lane start` starts a second Selkies process in WebRTC mode on the same X display. The fast lane follows the display size set by the main lane. Tailscale Serve sends HTTPS to a root-private Unix socket. A systemd proxy connects from that socket to Selkies on loopback as `romper`. The `inet romper` table protects the loopback port and admits the WebRTC media port only through `tailscale0`.
+
+The fast lane has its own Serve ownership record. `[host] sudo romper fast-lane stop` stops the lane and removes that entry. Setup leaves the trial off until the owner starts it.
 
 ## How an agent drives the desktop
 
@@ -30,7 +36,7 @@ When backup is configured, restic 0.19.1 sends the configured paths under `/home
 
 ## Request map
 
-This map is a picture of the paths above. It is not a checked model. The fast lane is absent because it is not built.
+This map shows the request paths above.
 
 ```mermaid
 flowchart LR
@@ -41,6 +47,8 @@ flowchart LR
   tunnel --> web[Web pages]
   agent[Mac agent] --> tailscale[Tailscale]
   tailscale --> mcp[MCP]
+  tailscale --> fast[Selkies WebRTC]
+  fast --> desktop
   mcp --> desktop
 ```
 

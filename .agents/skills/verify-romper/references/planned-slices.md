@@ -1,8 +1,6 @@
-# Proof requirements for unimplemented slices
+# Proof for the last four slices
 
-Slice 8 is specified in [docs/plan.md](../../../../docs/plan.md), but its command module and drive script are absent in this checkout. Its recipe stops at an implementation gate. A missing file means report **BLOCKED**, finish the host session, and stop that recipe. Files appearing later are a reason to read their implementation and help, not permission to guess their invocation.
-
-For every slice, start the [host session](host-session.md) first. Run its gate on the Mac. After implementation, replace the gate with the new command's real help-derived steps before claiming its Level 3 proof is runnable. Keep the approved placeholders `HOST`, `HOSTNAME`, `TAILNET_HOST`, `example.com` and `TOPIC` in every tracked file and comment.
+Start the [host session](host-session.md) before setup or any host change. Keep private values in local evidence. Use `HOST`, `HOSTNAME`, `TAILNET_HOST`, `example.com`, and `TOPIC` in the pull request comment.
 
 ## Slice 5, computer-use MCP
 
@@ -18,27 +16,24 @@ Implemented. Use the [wall recipe](../features/wall.md), `tests/wall_smoke.py`, 
 
 ## Slice 8, WebRTC fast lane
 
-The build order is [docs/slices/08-fast-lane.md](../../../../docs/slices/08-fast-lane.md). The gate below still decides whether a proof may run.
+Read the [fast lane guide](../../../../docs/fast-lane.md). The [build brief](../../../../docs/slices/08-fast-lane.md) records the original test and implementation gate.
 
-### Implementation gate
+1. Acquire exclusive use of the desktop. Confirm the Mac and host are on the tailnet and that the Mac has Chrome. Save the initial screen size and Serve JSON privately. Record the CPU budget before you run the probe.
+2. Set `fast_lane.enabled` in the trial configuration. Run `[mac] ./setup HOST` inside the host session. Compare the installed command and unit with this checkout. Run `[host] sudo romper fast-lane start` and `[host] sudo romper fast-lane status --json`. Keep the endpoint private.
+3. Run the probe from the Mac.
 
-```sh
-# [mac]
-test -f remote/install.d/85-fast-lane.sh
-test -f remote/units/romper-stream-fast.service
-test -f romper/commands/fast_lane.py
-test -f romper/bench/stream_probe.py
-test -f docs/fast-lane.md
-```
+   ```sh
+   # [mac]
+   uv run --locked --group smoke python -m romper.bench.stream_probe --help
+   probe_rc=0
+   uv run --locked --group smoke python -m romper.bench.stream_probe HOST \
+     --websocket-url https://HOSTNAME/ --webrtc-url https://TAILNET_HOST:8444/ \
+     --cpu-budget PERCENT --out "$proof/fast-lane" || probe_rc=$?
+   printf 'Probe exit %s\n' "$probe_rc"
+   ```
 
-Any failed line means **BLOCKED**. The fast lane is published only on `TAILNET_HOST`, with no TURN server and no Cloudflare route. It shares the one desktop, keyboard, and pointer with the main lane.
-
-### Host proof
-
-1. `[mac]` Read the existing `stream_probe.py --help` and the project's performance measurement instructions. Set the host CPU budget before the run and record it. Do not choose a budget after seeing results.
-2. `[mac]` Drive both lanes through the probe for the same scripted 60-second scene, with the same machine, viewport, input, and observation method. Record frame rate, input-to-display delay, and host CPU for each lane. Confirm that actual frames and input occurred, and explain what limits each measurement.
-3. `[host]` Require both lanes on the same desktop and only the main lane capable of resizing it. Exercise simultaneous input and clipboard behavior. If a conflict exists, verify the specified view-and-input-only fallback with clipboard sync off.
-4. Keep the fast lane only when it improves both frame rate and delay within the predeclared CPU budget. Put the measured table in `docs/fast-lane.md`, with private values replaced by the approved placeholders.
-5. Compare Tailscale Serve precisely as for slice 5. Require exactly one added HTTPS port on `TAILNET_HOST` and no change to any preexisting entry. Retain the raw comparator failure for the changed Serve line. Remove only the run-created Serve entry or unit if the trial is rejected. Finish the host session and inspect the ownership diff.
-
-Pass requires measured improvement in both frame rate and delay, CPU budget compliance, shared-display behavior with the resize and clipboard rules observed, and both host comparisons. No numbers, API routes, probe flags, or payload shapes are claimed verified here. They must come from the implementation when the slice exists.
+   Use the CPU budget you recorded. For the Cloudflare URL, pass an existing private Playwright login state with `--storage-state FILE`. If you use the SSH relay from `tests/stream_smoke.py`, pass its loopback URL and record the route. The probe requires direct UDP video from the host's Tailscale address on its configured media port. It runs five alternating 60-second trials per lane by default. Check observed frames, delivered input, resolution, delay, and CPU. Exit 1 records a measured rejection. Exit 2 records an inconclusive run. Finish cleanup for either result. Inspect both synthetic screenshots before posting them.
+4. With both lanes open, verify that the main lane can resize the shared display and the fast lane cannot. Send input to the same synthetic window from each lane. Check clipboard behavior with synthetic content. If clipboard conflicts, disable fast-lane clipboard sync and repeat the check.
+5. Capture the running host snapshot and Serve JSON. Require one added HTTPS port with the exact root-private Unix target from the ownership record. Use the [host session's separate Serve comparison](host-session.md) to check the frontend sockets and the rest of the host. Retain the raw comparator failure on the changed Serve line.
+6. Keep the lane only if the repeated runs show more frames and less input delay within the CPU budget. Record the results in the fast lane guide. If the lane fails, run `[host] sudo romper fast-lane stop`. Check that the socket and stream are inactive and that Serve JSON matches the before state.
+7. Restore the original screen size. Close the test windows and connections. Finish the host session even when the trial fails. Report missing prerequisites as **BLOCKED** and partial proof as **INCONCLUSIVE**.

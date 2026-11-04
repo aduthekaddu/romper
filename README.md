@@ -9,7 +9,7 @@ romper turns one Ubuntu machine into a browser desktop for its owner and their a
 - Show token use and API-equivalent cost, plus a one-machine wall.
 - Send a phone push when Claude Code or Codex on the host is waiting, when you configure ntfy.
 
-The WebRTC fast lane is not built. Separate displays per agent, and a screen recorder, are left for a later version.
+The [WebRTC fast lane](docs/fast-lane.md) is an opt-in trial. Separate displays per agent and a screen recorder are left for a later version.
 
 ## Requirements
 

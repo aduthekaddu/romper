@@ -1,8 +1,8 @@
-# MCP access to the desktop
+# Access to the desktop
 
 An MCP bearer token gives a client control of the `romper` desktop. The six tools are `screenshot`, `click`, `type`, `key`, `scroll`, and `launch_app`. There is no shell tool, but a client can open a terminal and type commands into it.
 
-With `agent_root = true`, a token means root on the host. The `romper` account has passwordless sudo and polkit approval. Cloudflare Access, an MCP token, and control of the `romper` account are three separate ways to obtain that power. With `agent_root = false`, desktop actions run as `romper` and have that account's permissions. A token can still read its files, app sign-ins, and browser sessions.
+With `agent_root = true`, a token means root on the host. The `romper` account has passwordless sudo and polkit approval. Cloudflare Access, an MCP token, fast-lane access, and control of the `romper` account can each grant that power. With `agent_root = false`, desktop actions run as `romper` and have that account's permissions. A token can still read its files, app sign-ins, and browser sessions.
 
 ## Network access
 
@@ -13,6 +13,12 @@ Tailscale Serve connects to the same application through a root-private Unix soc
 Setup records the exact Tailscale Serve entry it creates. It refuses an occupied port, including an entry that looks identical but has no ownership record. Repeated setup and removal preserve other Serve entries. A changed owned entry stops reconciliation so romper cannot remove someone else's route.
 
 Each Serve update carries the version of the configuration that passed the ownership check. Tailscale rejects the update if another writer has changed that version. Romper leaves the competing configuration intact.
+
+## WebRTC fast lane
+
+Anyone who can reach the fast lane over the tailnet can view and drive the desktop. The fast lane has no bearer token or browser login. Limit both its HTTPS port and its UDP media port to trusted clients in the tailnet rules. With `agent_root = true`, those clients can run commands as root through the desktop.
+
+Tailscale Serve reaches the fast lane through a separate root-private Unix socket. The proxy runs as `romper` and connects to Selkies on loopback. The `inet romper` table restricts the UDP media port to the Tailscale interface. The fast lane has no Cloudflare route or TURN relay. Its Serve entry has a separate ownership record, so stopping the trial leaves MCP available.
 
 ## Tokens
 

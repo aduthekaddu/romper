@@ -14,6 +14,20 @@ port_free "$ROMPER_STREAM_PORT"
 port_free "$ROMPER_TUNNEL_METRICS_PORT"
 port_free "$ROMPER_MCP_PORT"
 port_free "$ROMPER_WEB_PORT"
+fast_port=
+fast_rule=
+if [[ ${ROMPER_FAST_ENABLED:-false} == true ]]; then
+  port_free "$ROMPER_FAST_STREAM_PORT" tcp romper-stream-fast.service
+  port_free "$ROMPER_FAST_MEDIA_PORT" udp romper-stream-fast.service
+  fast_port=", $ROMPER_FAST_STREAM_PORT"
+  fast_rule=$(cat <<RULES
+  chain fast_media {
+    type filter hook input priority filter; policy accept;
+    iifname != "tailscale0" udp dport $ROMPER_FAST_MEDIA_PORT counter drop
+  }
+RULES
+  )
+fi
 romper_uid=$(id -u romper)
 tunnel_uid=$(id -u romper-tunnel)
 rules=$ROMPER_RUN/nftables.nft
@@ -25,8 +39,9 @@ delete table inet romper
 table inet romper {
   set ports {
     type inet_service
-    elements = { $ROMPER_STREAM_PORT, $ROMPER_TUNNEL_METRICS_PORT, $ROMPER_MCP_PORT, $ROMPER_WEB_PORT }
+    elements = { $ROMPER_STREAM_PORT, $ROMPER_TUNNEL_METRICS_PORT, $ROMPER_MCP_PORT, $ROMPER_WEB_PORT$fast_port }
   }
+$fast_rule
   chain output {
     type filter hook output priority filter; policy accept;
     tcp dport @ports ip daddr 127.0.0.0/8 meta skuid != { $romper_uid, $tunnel_uid } counter reject with tcp reset
