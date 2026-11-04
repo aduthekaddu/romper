@@ -229,7 +229,10 @@ _HERMES_LOGINS = (
 )
 
 
-def _hermes_logins(store: dict, now: datetime) -> list[str]:
+def _hermes_logins(store: dict, now: datetime) -> list[str] | None:
+    """Login states in one store, or None when the store holds no known shape."""
+    if not any(key in store for key in ("providers", "credential_pool")):
+        return None
     states = []
     for value in _object(store.get("providers")).values():
         entry = _object(value)
@@ -247,11 +250,19 @@ def _hermes_logins(store: dict, now: datetime) -> list[str]:
 
 def _hermes(check: _Check) -> str:
     states = []
+    refused = False
     for name in _HERMES_LOGINS:
-        store = check.read(name)
+        try:
+            store = check.read(name)
+        except OSError:
+            # A refused file says nothing about the others.
+            refused = True
+            continue
         if store:
-            # A login file romper cannot read still means the user may be signed in.
-            states += _hermes_logins(store, check.now) or [UNKNOWN]
+            known = _hermes_logins(store, check.now)
+            states += [UNKNOWN] if known is None else known
+    if refused:
+        states.append(UNKNOWN)
     return _any_login(states)
 
 
