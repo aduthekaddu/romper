@@ -222,23 +222,36 @@ def _opencode(check: _Check) -> str:
     return _any_login(states)
 
 
-def _hermes(check: _Check) -> str:
-    store = check.read(".hermes/auth.json")
+_HERMES_LOGINS = (
+    ".hermes/auth.json",
+    ".hermes/nous_auth.json",
+    ".hermes/shared/nous_auth.json",
+)
+
+
+def _hermes_logins(store: dict, now: datetime) -> list[str]:
     states = []
-    providers = _object(store.get("providers"))
-    for value in providers.values():
+    for value in _object(store.get("providers")).values():
         entry = _object(value)
-        states.append(
-            _expiry(entry.get("access_token"), entry.get("expires_at"), check.now)
-        )
+        states.append(_expiry(entry.get("access_token"), entry.get("expires_at"), now))
     for entries in _object(store.get("credential_pool")).values():
         if not isinstance(entries, list):
             continue
         for value in entries:
             entry = _object(value)
             states.append(
-                _expiry(entry.get("access_token"), entry.get("expires_at"), check.now)
+                _expiry(entry.get("access_token"), entry.get("expires_at"), now)
             )
+    return states
+
+
+def _hermes(check: _Check) -> str:
+    states = []
+    for name in _HERMES_LOGINS:
+        store = check.read(name)
+        if store:
+            # A login file romper cannot read still means the user may be signed in.
+            states += _hermes_logins(store, check.now) or [UNKNOWN]
     return _any_login(states)
 
 
