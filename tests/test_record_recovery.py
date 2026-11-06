@@ -9,7 +9,9 @@ from romper import record
 
 
 @pytest.mark.parametrize("unit_state", ["inactive", "failed", "active"])
-def test_recording_start_reconciles_disk_reservations(tmp_path, monkeypatch, unit_state):
+def test_recording_start_reconciles_disk_reservations(
+    tmp_path, monkeypatch, unit_state
+):
     class RootOS:
         def __getattr__(self, name):
             return getattr(os, name)

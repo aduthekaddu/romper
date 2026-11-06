@@ -139,6 +139,7 @@ class Recorder:
         return path
 
     def _prune(self, reserve=0):
+        self._list()
         records = [self.get(path.stem) for path in self.directory.glob("*.json")]
         sizes = {}
         for record in records:
