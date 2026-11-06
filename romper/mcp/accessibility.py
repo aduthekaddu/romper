@@ -56,9 +56,7 @@ class Accessibility:
         window, fingerprint, data = self._snapshot(display)
         if self.generation(display) != generation:
             raise ValueError("accessibility display changed during inspection")
-        self.references = {
-            key: value for key, value in self.references.items() if value[0] != display
-        }
+        references = {}
         controls = []
         snapshot = data.get("snapshot_id")
         for path, node in _nodes(data["tree"]):
@@ -68,7 +66,7 @@ class Accessibility:
             ref = node.get("ref_id") or node["ref"]
             if snapshot and not ref.startswith("@s"):
                 ref = f"@{snapshot}:{ref.lstrip('@')}"
-            self.references[ident] = (
+            references[ident] = (
                 display,
                 window,
                 fingerprint,
@@ -76,6 +74,7 @@ class Accessibility:
                 generation,
             )
             controls.append({**node, "control_id": ident, "ref": ref})
+        self.references[display] = references
         return {
             "display": display,
             "window": window,
@@ -84,7 +83,7 @@ class Accessibility:
         }
 
     def action(self, display, control_id, action, value=None):
-        record = self.references.get(control_id)
+        record = self.references.get(display, {}).get(control_id)
         if record is None or record[0] != display:
             raise ValueError("unknown or stale accessibility control")
         if self.generation(display) != record[4]:
