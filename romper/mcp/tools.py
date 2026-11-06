@@ -372,12 +372,26 @@ class DesktopTools:
     def clipboard(self, action="read", text=None, display=":77"):
         args = Clipboard(action=action, text=text, display=display)
         if action == "read":
-            result = self._run(
-                ["xclip", "-selection", "clipboard", "-out"], display=display
+            command = desktop.as_desktop_user(
+                ["xclip", "-selection", "clipboard", "-out"], self._env(display)
             )
-            if len(result) > 100000:
+            result = self.runner(command, input=None, capture_output=True, timeout=30)
+            output = result.stdout or b""
+            if result.returncode:
+                if (
+                    result.returncode == 1
+                    and not output
+                    and (result.stderr or b"").strip()
+                    in {
+                        b"Error: target STRING not available",
+                        b"Error: target UTF8_STRING not available",
+                    }
+                ):
+                    return ""
+                raise ValueError("desktop action failed")
+            if len(output) > 100000:
                 raise ValueError("clipboard exceeds the read limit")
-            return result.decode(errors="replace")
+            return output.decode(errors="replace")
         self._run(
             ["xclip", "-selection", "clipboard", "-in", "-loops", "0", "-silent"],
             data=args.text.encode(),
