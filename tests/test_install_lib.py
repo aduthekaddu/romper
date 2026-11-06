@@ -104,6 +104,36 @@ def test_preflight_passes_on_a_host_without_romper(tmp_path):
     assert result.stdout.strip() == "clear"
 
 
+@pytest.mark.parametrize("state", ["absent", "owned", "foreign"])
+def test_template_ownership_queries_a_valid_instance(tmp_path, state):
+    result = run(
+        tmp_path,
+        f"""
+systemctl() {{
+  local key=$3 name=$4
+  [[ $name != *@.service ]] || return 1
+  if [[ {state} == absent ]]; then
+    echo not-found
+  elif [[ $key == LoadState ]]; then
+    echo loaded
+  elif [[ {state} == owned ]]; then
+    echo "$UNIT_DIR/romper-display@.service"
+  else
+    echo /usr/lib/systemd/system/romper-display@.service
+  fi
+}}
+if [[ {state} == owned ]]; then
+  mkdir -p "$UNIT_DIR"
+  touch "$UNIT_DIR/romper-display@.service"
+  own "$UNIT_DIR/romper-display@.service"
+fi
+if foreign_unit romper-display@.service; then echo foreign; else echo clear; fi
+""",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == ("foreign" if state == "foreign" else "clear")
+
+
 def test_preflight_refuses_a_home_folder_without_its_account(tmp_path):
     (tmp_path / "homes" / "romper").mkdir(parents=True)
     result = run(tmp_path, "preflight")

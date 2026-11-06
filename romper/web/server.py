@@ -10,16 +10,22 @@ from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from romper.provision import host
+from romper.record import Recorder
 from romper.sync import MAX_BYTES, SyncError, decode_batch
 from romper.usage.store import DATABASE, Ledger
 from romper.wall import Wall
-from romper.web import routes_wall
+from romper.web import routes_recordings, routes_wall
 from romper.web.routes_wall import render
 
 REPORT_FIELDS = {"period", "start", "end", "machine", "agent", "model"}
 
 
-def create_app(database: Path = DATABASE, *, wall: Wall | None = None) -> Starlette:
+def create_app(
+    database: Path = DATABASE,
+    *,
+    wall: Wall | None = None,
+    recordings: Recorder | None = None,
+) -> Starlette:
     allowed_hosts = ["localhost", "127.0.0.1"]
     if hostname := os.environ.get("ROMPER_HOSTNAME"):
         allowed_hosts.append(hostname)
@@ -60,6 +66,7 @@ def create_app(database: Path = DATABASE, *, wall: Wall | None = None) -> Starle
         routes=[
             Route("/romper", index),
             *routes_wall.routes(wall or Wall.default(database)),
+            *routes_recordings.routes(recordings or Recorder()),
             Route("/romper/usage", page),
             Route("/romper/api/usage", report),
         ],

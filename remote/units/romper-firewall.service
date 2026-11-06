@@ -5,6 +5,7 @@ Before=romper-stream.service romper-tunnel.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+ExecStartPre=/opt/romper/tools/romper/bin/python -I -m romper.display firewall
 ExecStart=/usr/sbin/nft -f /etc/romper/nftables.nft
 ExecReload=/usr/sbin/nft -f /etc/romper/nftables.nft
 ExecStop=-/usr/sbin/nft delete table inet romper

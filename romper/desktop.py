@@ -19,6 +19,9 @@ SESSION_VARS = (
     "XAUTHORITY",
     "DBUS_SESSION_BUS_ADDRESS",
     "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
     "XDG_CONFIG_DIRS",
     "XDG_DATA_DIRS",
     "XDG_CURRENT_DESKTOP",
@@ -31,6 +34,12 @@ SESSION_VARS = (
     "HOME",
     "USER",
     "LOGNAME",
+    "AT_SPI_BUS_ADDRESS",
+    "GTK_MODULES",
+    "QT_ACCESSIBILITY",
+    "ACCESSIBILITY_ENABLED",
+    "AGENT_DESKTOP_HOME",
+    "ROMPER_DISPLAY_GENERATION",
 )
 
 Runner = Callable[..., subprocess.CompletedProcess]
@@ -66,11 +75,27 @@ def session_env(pid: int, proc: Path = Path("/proc")) -> dict[str, str]:
     return env
 
 
-def current_env(runner: Runner = subprocess.run) -> dict[str, str]:
-    pid = session_pid(runner)
-    if pid is None:
-        raise DesktopError("the desktop is not running. Start it with romper start.")
-    return session_env(pid)
+def current_env(
+    runner: Runner = subprocess.run, *, display: str = ":77", proc: Path = Path("/proc")
+) -> dict[str, str]:
+    from romper.display import display_number
+
+    display_number(display)
+    result = runner(
+        ["pgrep", "-u", USER, "-x", "xfce4-session"], capture_output=True, text=True
+    )
+    matches = []
+    if result.returncode == 0:
+        for value in result.stdout.split():
+            try:
+                env = session_env(int(value), proc)
+            except (ValueError, DesktopError):
+                continue
+            if env.get("DISPLAY") == display:
+                matches.append(env)
+    if len(matches) != 1:
+        raise DesktopError("the selected desktop has no unique running session")
+    return matches[0]
 
 
 def as_desktop_user(argv: list[str], env: dict[str, str]) -> list[str]:
@@ -146,6 +171,9 @@ def launch(
     if os.geteuid() == 0:
         # From SSH the app would join the SSH session; a scope bound to the
         # desktop's unit makes it part of the desktop, stopped with it.
+        from romper.display import display_unit
+
+        owner = display_unit(env["DISPLAY"])
         unit = f"romper-app-{recipe.id}-{secrets.token_hex(4)}"
         argv = [
             "systemd-run",
@@ -153,8 +181,8 @@ def launch(
             "--quiet",
             "--collect",
             f"--unit={unit}",
-            "--property=BindsTo=romper-desktop.service",
-            "--property=After=romper-desktop.service",
+            f"--property=BindsTo={owner}",
+            f"--property=After={owner}",
             "--",
             *argv,
         ]

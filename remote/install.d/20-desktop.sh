@@ -11,7 +11,32 @@ apt_install xvfb xauth x11-xserver-utils x11-utils dbus-x11 xdg-utils \
   xfce4-session xfwm4 xfce4-panel xfdesktop4 xfce4-settings xfconf \
   xfce4-terminal thunar xfce4-appfinder xfce4-whiskermenu-plugin \
   materia-gtk-theme papirus-icon-theme adwaita-icon-theme librsvg2-common \
-  fonts-cantarell fonts-dejavu-core gnome-keyring python3-gi
+  fonts-cantarell fonts-dejavu-core gnome-keyring python3-gi gir1.2-gtk-3.0 at-spi2-core libatk-adaptor xclip ffmpeg
+
+# shellcheck source=/dev/null
+source "$ROMPER_REMOTE/versions.env"
+archive=$ROMPER_RUN/agent-desktop.tar.gz
+fetch "https://github.com/vercel-labs/agent-desktop/releases/download/v$AGENT_DESKTOP_VERSION/agent-desktop-v$AGENT_DESKTOP_VERSION-x86_64-unknown-linux-gnu.tar.gz" \
+  "$AGENT_DESKTOP_SHA256" "$archive"
+install -d -m 0755 /opt/romper/libexec/agent-desktop
+extract=$ROMPER_RUN/agent-desktop
+mkdir -p "$extract"
+tar -xzf "$archive" -C "$extract"
+for binary in agent-desktop agent-desktop-linux-clipboard-owner; do
+  source_binary=$(find "$extract" -type f -name "$binary" -print -quit)
+  [[ -n $source_binary ]] || die "agent-desktop release has no $binary"
+  put "$source_binary" "/opt/romper/libexec/agent-desktop/$binary" 0755 || true
+done
+ln -sfn /opt/romper/libexec/agent-desktop/agent-desktop /opt/romper/bin/agent-desktop
+for directory in /run/romper-displays /var/lib/romper/recordings; do
+  if [[ -e $directory || -L $directory ]] && ! owned "$directory"; then
+    die "romper did not create $directory"
+  fi
+  install -d -o root -g romper -m 0750 "$directory"
+  own "$directory"
+done
+/opt/romper/tools/romper/bin/python -I -m romper.display firewall
+unit romper-display@.service romper-display-stream@.service >/dev/null
 
 restart=0
 put "$ROMPER_REMOTE/desktop/session.sh" /opt/romper/libexec/desktop-session 0755 && restart=1

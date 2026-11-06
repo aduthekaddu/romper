@@ -83,6 +83,21 @@ def test_http_requires_bearer_and_revocation_applies_on_next_request(endpoint):
         "key",
         "scroll",
         "launch_app",
+        "move",
+        "double_click",
+        "triple_click",
+        "drag",
+        "windows",
+        "clipboard",
+        "a11y_tree",
+        "a11y_action",
+        "exec",
+        "display_create",
+        "display_list",
+        "display_stop",
+        "record_start",
+        "record_stop",
+        "record_list",
     }
     tokens.revoke("proof-client")
     assert call(client, bearer).status_code == 401

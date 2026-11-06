@@ -1,0 +1,25 @@
+[Unit]
+Description=romper isolated display :%i stream
+BindsTo=romper-display@%i.service
+Requires=romper-firewall.service
+After=romper-display@%i.service romper-firewall.service
+
+[Service]
+Type=exec
+User=romper
+Group=romper
+WorkingDirectory=~
+EnvironmentFile=/etc/romper/romper.env
+EnvironmentFile=/run/romper-displays/%i.env
+Environment=XDG_RUNTIME_DIR=/run/romper/display-%i XAUTHORITY=/run/romper/display-%i/Xauthority
+ExecStart=/usr/bin/env DISPLAY=${ROMPER_DISPLAY} /opt/selkies/bin/python3 \
+  /opt/romper/libexec/selkies_launch.py \
+  --mode=websockets --enable-dual-mode=false \
+  --addr=127.0.0.1 --port=${ROMPER_STREAM_PORT} \
+  --enable-https=false --enable-basic-auth=false \
+  --enable-resize=false --second-screen=false \
+  --framerate=30,8-60 --use-cpu=true \
+  --audio-enabled=false --microphone-enabled=false \
+  --gamepad-enabled=false --uinput-gamepad=false \
+  --js-socket-path=/run/romper/display-%i --web-root=/opt/romper/share/selkies-web
+NoNewPrivileges=yes

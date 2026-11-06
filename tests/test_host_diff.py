@@ -1,9 +1,110 @@
+import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 REMOTE = Path(__file__).resolve().parent.parent / "remote"
+
+
+def dependency_readback(
+    tmp_path,
+    *,
+    metadata_available=True,
+    roots="desktop:amd64\n",
+    dependency="virtual-cairo",
+):
+    directory = tmp_path / "bin"
+    directory.mkdir()
+    metadata = (
+        f"desktop:amd64\tii \tpre-required\t{dependency} (>= 1), direct-dep | absent-alternative\t\n"
+        "direct-dep:amd64\tii \t\t\t\n"
+        "pre-required:amd64\tii \t\t\t\n"
+        "provider:amd64\tii \t\tprovider-leaf:amd64\tvirtual-cairo (= 1)\n"
+        "provider-leaf:amd64\tii \t\tsecond-virtual\t\n"
+        "second-provider:amd64\tii \t\t\tsecond-virtual\n"
+        "unrelated:amd64\tii \t\t\tunused-virtual\n"
+        "uninstalled-provider:amd64\tun \t\t\tvirtual-cairo\n"
+        "foreign-provider:i386\tii \t\t\tvirtual-cairo\n"
+    )
+    commands = {
+        "dpkg": "print('amd64')\n",
+        "dpkg-query": (
+            f"print({metadata!r}, end='')\n"
+            if metadata_available
+            else "raise SystemExit(1)\n"
+        ),
+        "apt-cache": """
+import sys
+closures = {
+    'desktop': ['desktop:amd64', 'direct-dep:amd64', 'pre-required:amd64'],
+    'provider': ['provider:amd64', 'provider-leaf:amd64'],
+    'second-provider': ['second-provider:amd64'],
+    'foreign-provider:i386': ['foreign-provider:i386'],
+}
+for name in sys.argv[1:]:
+    for dependency in closures.get(name.removesuffix(':amd64'), []):
+        print(dependency)
+""",
+    }
+    for name, body in commands.items():
+        path = directory / name
+        path.write_text(f"#!{sys.executable}\n" + body)
+        path.chmod(0o755)
+    requested = tmp_path / "packages"
+    requested.write_text(roots)
+    homebrew_bash = Path("/opt/homebrew/bin/bash")
+    shell = str(homebrew_bash) if homebrew_bash.exists() else shutil.which("bash")
+    return subprocess.run(
+        [shell, str(REMOTE / "host-diff.sh"), "deps", str(requested)],
+        env=os.environ | {"PATH": f"{directory}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_deps_includes_only_required_installed_virtual_providers(tmp_path):
+    result = dependency_readback(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "desktop",
+        "direct-dep",
+        "pre-required",
+        "provider",
+        "provider-leaf",
+        "second-provider",
+    ]
+
+
+def test_deps_refuses_an_unavailable_installed_metadata_readback(tmp_path):
+    result = dependency_readback(tmp_path, metadata_available=False)
+
+    assert result.returncode != 0
+    assert result.stdout == ""
+
+
+def test_deps_preserves_an_explicit_foreign_architecture(tmp_path):
+    result = dependency_readback(tmp_path, dependency="virtual-cairo:i386")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "desktop",
+        "direct-dep",
+        "foreign-provider:i386",
+        "pre-required",
+    ]
+
+
+def test_deps_with_no_owned_packages_stays_empty(tmp_path):
+    result = dependency_readback(tmp_path, roots="")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+
 
 BEFORE = """\
 account ubuntu 1001

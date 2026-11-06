@@ -45,16 +45,27 @@ def _digest(value) -> dict:
         else json.dumps(value, sort_keys=True).encode()
     )
     return {
-        "length": len(value) if isinstance(value, str) else len(raw),
+        "length": len(raw),
         "sha256": hashlib.sha256(raw).hexdigest(),
     }
 
 
 def redacted(tool: str, arguments: dict) -> dict:
-    if tool == "type":
-        result = {"text": _digest(arguments.get("text"))}
-        if len(arguments) > 1:
-            result["extra_arguments"] = len(arguments) - 1
+    sensitive = {
+        "type": "text",
+        "clipboard": "text",
+        "a11y_action": "value",
+        "exec": "command",
+    }
+    if tool in sensitive:
+        field = sensitive[tool]
+        result = {field: _digest(arguments.get(field))}
+        spec = TOOLS.get(tool)
+        try:
+            values = spec.arguments.model_validate(arguments).model_dump()
+            result.update({key: value for key, value in values.items() if key != field})
+        except (AttributeError, ValidationError):
+            result["redacted"] = _digest(arguments)
         return result
     try:
         return TOOLS[tool].arguments.model_validate(arguments).model_dump()

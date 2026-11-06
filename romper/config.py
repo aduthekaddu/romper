@@ -243,6 +243,9 @@ class Config:
     fast_stream_port: int = 8784
     fast_https_port: int = 8444
     fast_media_port: int = 8785
+    record_max_duration: int = 3600
+    record_max_bytes: int = 5 * 1024**3
+    record_max_age: int = 7 * 86400
 
     def env(self) -> dict[str, str]:
         """The settings the host's scripts and units read, as shell variables."""
@@ -261,6 +264,9 @@ class Config:
             "ROMPER_FAST_STREAM_PORT": str(self.fast_stream_port),
             "ROMPER_FAST_HTTPS_PORT": str(self.fast_https_port),
             "ROMPER_FAST_MEDIA_PORT": str(self.fast_media_port),
+            "ROMPER_RECORD_MAX_DURATION": str(self.record_max_duration),
+            "ROMPER_RECORD_MAX_BYTES": str(self.record_max_bytes),
+            "ROMPER_RECORD_MAX_AGE": str(self.record_max_age),
             "ROMPER_APPS": "all" if self.apps is None else " ".join(self.apps),
             "ROMPER_BACKUP_CONFIGURED": "true" if self.backup else "false",
             "ROMPER_NOTIFY_CONFIGURED": "true" if self.notify else "false",
@@ -335,7 +341,19 @@ def parse(data: dict) -> Config:
         apps = tuple(install)
     else:
         raise ConfigError('apps.install must be "all" or a list of app ids')
+    recording = _section(data, "recording")
+    if recording.keys() - {"max_duration", "max_bytes", "max_age"}:
+        raise ConfigError("recording has unknown settings")
     return Config(
+        record_max_duration=_integer(
+            recording, "recording", "max_duration", 3600, 1, 86400
+        ),
+        record_max_bytes=_integer(
+            recording, "recording", "max_bytes", 5 * 1024**3, 4 * 1024**2, 1024**4
+        ),
+        record_max_age=_integer(
+            recording, "recording", "max_age", 7 * 86400, 1, 365 * 86400
+        ),
         hostname=hostname,
         zone=zone,
         email=email,

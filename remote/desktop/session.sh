@@ -6,16 +6,28 @@ set -euo pipefail
 
 : "${ROMPER_DISPLAY:?}" "${ROMPER_MAX_WIDTH:?}" "${ROMPER_MAX_HEIGHT:?}"
 export DISPLAY=$ROMPER_DISPLAY
-export XDG_RUNTIME_DIR=/run/romper
+export XDG_RUNTIME_DIR=${ROMPER_RUNTIME:-/run/romper}
 export XAUTHORITY=$XDG_RUNTIME_DIR/Xauthority
 export XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=XFCE DESKTOP_SESSION=xfce
 # romper's desktop defaults come first; the owner's own changes in
 # ~/.config still win over them.
 export XDG_CONFIG_DIRS=/opt/romper/share/desktop/xdg:/etc/xdg
 # The app catalog's CLIs and their menu entries.
-export PATH=/opt/romper/apps/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/opt/romper/bin:/opt/romper/apps/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export XDG_DATA_DIRS=/opt/romper/share:/usr/local/share:/usr/share
 export LIBGL_ALWAYS_SOFTWARE=1
+export ROMPER_DISPLAY_GENERATION
+ROMPER_DISPLAY_GENERATION=$(mcookie)
+export GTK_MODULES=atk-bridge QT_ACCESSIBILITY=1 ACCESSIBILITY_ENABLED=1
+export AGENT_DESKTOP_HOME=$XDG_RUNTIME_DIR/agent-desktop
+mkdir -p "$AGENT_DESKTOP_HOME"
+chmod 700 "$AGENT_DESKTOP_HOME"
+if [[ ${ROMPER_ISOLATED:-false} == true ]]; then
+  export XDG_CONFIG_HOME=$XDG_RUNTIME_DIR/config
+  export XDG_CACHE_HOME=$XDG_RUNTIME_DIR/cache
+  export XDG_DATA_HOME=$XDG_RUNTIME_DIR/data
+  mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
+fi
 
 umask 077
 : >"$XAUTHORITY"

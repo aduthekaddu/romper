@@ -8,7 +8,12 @@ def desktop_tools(monkeypatch):
     from romper.mcp.tools import DesktopTools
 
     monkeypatch.setattr(
-        desktop, "current_env", lambda: {"DISPLAY": ":77", "HOME": "/home/romper"}
+        desktop,
+        "current_env",
+        lambda **kwargs: {
+            "DISPLAY": kwargs.get("display", ":77"),
+            "HOME": "/home/romper",
+        },
     )
     monkeypatch.setattr(desktop.os, "geteuid", lambda: 0)
     calls = []
@@ -62,3 +67,57 @@ def test_type_refuses_nul_instead_of_silently_truncating_input(monkeypatch):
     with pytest.raises(ValueError):
         tools.type("before\0after")
     assert calls == []
+
+
+def test_clipboard_write_returns_while_its_selection_owner_stays_available(
+    tmp_path, monkeypatch
+):
+    import os
+    import signal
+    import sys
+
+    from romper import desktop
+    from romper.mcp.tools import DesktopTools
+
+    program = tmp_path / "clipboard_owner.py"
+    program.write_text(
+        """
+import os,sys,time
+from pathlib import Path
+root=Path(sys.argv[1])
+if '-out' in sys.argv[2:]:
+ sys.stdout.buffer.write((root/'selection').read_bytes())
+ raise SystemExit(0)
+(root/'selection').write_bytes(sys.stdin.buffer.read())
+owner=os.fork()
+if owner:
+ (root/'owner.pid').write_text(str(owner))
+ raise SystemExit(0)
+time.sleep(10)
+os._exit(0)
+"""
+    )
+    monkeypatch.setattr(desktop, "current_env", lambda **kwargs: {"DISPLAY": ":78"})
+    monkeypatch.setattr(desktop, "as_desktop_user", lambda argv, env: argv)
+
+    def run(argv, **kwargs):
+        return subprocess.run(
+            [sys.executable, str(program), str(tmp_path), *argv[1:]],
+            check=False,
+            **(kwargs | {"timeout": 2}),
+        )
+
+    tools = DesktopTools(runner=run)
+    text = "literal clipboard $(not-a-command)"
+    try:
+        tools.clipboard(action="write", text=text, display=":78")
+        owner = int((tmp_path / "owner.pid").read_text())
+        os.kill(owner, 0)
+        assert tools.clipboard(action="read", display=":78") == text
+    finally:
+        pid = tmp_path / "owner.pid"
+        if pid.exists():
+            try:
+                os.kill(int(pid.read_text()), signal.SIGTERM)
+            except ProcessLookupError:
+                pass

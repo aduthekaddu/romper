@@ -22,9 +22,21 @@ The fast lane has its own Serve ownership record. `[host] sudo romper fast-lane 
 
 MCP is not on the Cloudflare tunnel. `romper-mcp` runs as root, listens on `127.0.0.1` port 8782, and on a root-only Unix socket. Tailscale Serve publishes `https://TAILNET_HOST:8443` and proxies to that socket, so the tailnet can reach MCP without an exception in the loopback firewall. A request needs one `Authorization: Bearer` header. `/mcp` requires the `mcp` scope. A missing token, an unknown token, or a `usage-sync` token gets HTTP 401, and no tool runs.
 
-The tools are `screenshot`, `click`, `type`, `key`, `scroll`, and `launch_app`. The root process runs them as `romper`. There is no shell tool. Typing into a terminal is still a way to run commands. The audit log is written before the desktop action. If that write fails, the action does not run. Revoking a token takes effect on the next HTTP request. It does not cancel a request that already passed the gate.
+The tools capture the screen, move and click the pointer, drag, type, press keys, scroll, manage windows, read and write the clipboard, and launch installed apps. `a11y_tree` reads named controls through AT-SPI2 and the pinned agent-desktop binary. `a11y_action` acts on a control from that tree. A changed active window or tree invalidates the reference.
+
+Desktop and accessibility calls accept a `display` argument that defaults to `:77`. Each display has its own X server, Xauthority cookie, session bus, accessibility state, and input lock. The root MCP process selects the exact Xfce session and runs the action as `romper`. Different displays can accept actions concurrently. Calls on one display share its pointer and focus.
+
+`exec` runs non-interactive commands as `romper`. It requires both `mcp` and `mcp:exec` token scopes. An ordinary `mcp` token cannot use it. The audit log records the command's UTF-8 length, SHA256, working directory, and token name before execution. Text supplied to desktop tools is hashed instead of logged in full. If the audit write fails, the action does not run. Revoking a token takes effect on the next HTTP request. It does not cancel a request that already passed the gate.
 
 The same Tailscale port accepts usage sync on `/usage-sync` with a `usage-sync` token. That route does not call the desktop tools.
+
+## Isolated displays and recordings
+
+`romper/display.py` manages additional Xvfb and Xfce sessions through systemd. `[host] sudo romper display start` creates a session. The `list`, `status`, and `stop` commands inspect and stop those sessions. MCP exposes the same lifecycle through `display_create`, `display_list`, and `display_stop`. The primary browser desktop stays on `:77`. Stopping an extra display must preserve the primary session. An optional Selkies port streams the extra display without publishing a new Cloudflare or Tailscale route.
+
+These displays separate input and window state. They run under the same `romper` account and share its files and app credentials. They are not a boundary between untrusted clients.
+
+`romper/record.py` captures an active display with ffmpeg's X11 input. `[host] sudo romper record start`, `stop`, and `list` use the same recorder as MCP's `record_start`, `record_stop`, and `record_list`. Recordings live at `/var/lib/romper/recordings/<id>.mp4`, owned by `root:romper` with mode `0640`. Duration and disk limits bound capture and retention. Retention preserves active captures. `romper-web` lists completed recordings and serves video with browser playback controls.
 
 ## What is stored
 
@@ -56,7 +68,7 @@ flowchart LR
 
 The chart below is the drawing saved for [docs/models/McpRequest.tla](docs/models/McpRequest.tla). TLC found 15 distinct states and 25 steps. The chart draws 10 states and 14 arrows. The rules that hold are `TypeOK`, `NoActionWithoutMcp`, `UsageTokenNeverActs`, `MissingTokenNeverActs`, `AuditFailureNeverActs`, `BadArgumentsNeverActs`, `RevokeDoesNotCancel`, and `NoDeadlock`.
 
-The model is one request after it reaches the process. It leaves out Cloudflare, Tailscale, the firewall, and the pixels. A pass means those rules hold in the model. It does not prove the running host.
+The model is one request after it reaches the process. It leaves out Cloudflare, Tailscale, the firewall, the pixels, display and recording lifecycles, and the additional `mcp:exec` scope check. A pass means those rules hold in the model. It does not prove the running host.
 
 The chart hides the `Settled` steps that keep a finished request in place. Every other step is drawn. Audit success is its own arrow, so a refusal cannot be read as a desktop action.
 

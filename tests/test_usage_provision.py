@@ -175,6 +175,12 @@ nft() { [[ $1 == -c && $2 == -f && -s $3 ]]; }
     ]
     rules = (tmp_path / "saved.nft").read_text()
     assert "elements = { 8780, 8781, 8782, 9073 }" in rules
-    assert rules.count("meta skuid != { 1500, 1501 }") == 2
-    assert "tcp dport @ports ip daddr 127.0.0.0/8" in rules
-    assert "tcp dport @ports ip6 daddr ::1" in rules
+    assert rules.count("meta skuid != { 1500, 1501 }") == 4
+    for ports in ("ports", "display_ports"):
+        assert (
+            f"tcp dport @{ports} ip daddr 127.0.0.0/8 meta skuid != {{ 1500, 1501 }}"
+            in rules
+        )
+        assert (
+            f"tcp dport @{ports} ip6 daddr ::1 meta skuid != {{ 1500, 1501 }}" in rules
+        )

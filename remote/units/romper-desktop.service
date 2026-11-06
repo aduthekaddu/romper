@@ -10,6 +10,7 @@ WorkingDirectory=~
 EnvironmentFile=/etc/romper/romper.env
 RuntimeDirectory=romper
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 ExecStart=/opt/romper/libexec/desktop-session
 Restart=always
 RestartSec=5

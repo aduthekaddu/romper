@@ -131,13 +131,67 @@ apt_files() {
 }
 
 deps() {
-  local arch names=()
-  arch=$(dpkg --print-architecture)
-  mapfile -t names <"$1"
-  ((${#names[@]})) || return 0
-  apt-cache depends --recurse --installed --no-recommends --no-suggests \
-    --no-conflicts --no-breaks --no-replaces --no-enhances "${names[@]}" |
-    grep -v '^[[:space:]<]' | sed "s/:$arch\$//" | sort -u
+  python3 - "$1" <<'PY'
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+roots = Path(sys.argv[1]).read_text().split()
+if not roots:
+    raise SystemExit(0)
+arch = subprocess.check_output(["dpkg", "--print-architecture"], text=True).strip()
+relation = re.compile(r"(?:^|[,|])\s*([a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?)")
+
+def canonical(name):
+    return name.removesuffix(":" + arch).removesuffix(":native")
+
+metadata = subprocess.check_output([
+    "dpkg-query", "-W", "-f",
+    "${binary:Package}\t${db:Status-Abbrev}\t${Pre-Depends}\t${Depends}\t${Provides}\n",
+], text=True)
+dependencies = {}
+providers = {}
+for row in metadata.splitlines():
+    name, status, predepends, depends, provides = row.split("\t")
+    if status != "ii ":
+        continue
+    name = canonical(name)
+    dependencies[name] = relation.findall(predepends + "," + depends)
+    for alias in relation.findall(provides):
+        alias = canonical(alias)
+        if ":" in name and ":" not in alias:
+            alias += ":" + name.rsplit(":", 1)[1]
+        providers.setdefault(alias, set()).add(name)
+
+def installed_closure(names):
+    output = subprocess.check_output([
+        "apt-cache", "depends", "--recurse", "--installed", "--no-recommends",
+        "--no-suggests", "--no-conflicts", "--no-breaks", "--no-replaces",
+        "--no-enhances", *sorted(names),
+    ], text=True)
+    return {
+        canonical(line) for line in output.splitlines()
+        if line and not line[0].isspace() and not line.startswith("<")
+        and canonical(line) in dependencies
+    }
+
+found = installed_closure(roots)
+while True:
+    required = {
+        provider for name in found for dependency in dependencies[name]
+        for provider in providers.get(canonical(dependency), ())
+    }
+    missing = required - found
+    if not missing:
+        break
+    added = installed_closure(missing)
+    if not missing <= added:
+        raise SystemExit("cannot read an installed dependency provider")
+    found.update(added)
+for name in sorted(found):
+    print(name)
+PY
 }
 
 tailscale_serve() {
