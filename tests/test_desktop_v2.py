@@ -530,7 +530,10 @@ def test_failed_stream_firewall_add_does_not_remove_an_existing_rule(
     )
     with pytest.raises(ValueError):
         manager.start(":78", stream_port=18880)
-    assert not any(argv[:3] == ["nft", "delete", "element"] for argv in calls)
+    assert not any(
+        argv[0] == "nft" and argv[1] in ("delete", "destroy") and argv[2] == "element"
+        for argv in calls
+    )
 
 
 @pytest.mark.parametrize("cleanup_failure", ["stop", "firewall"])
@@ -549,12 +552,28 @@ def test_failed_display_start_retains_ownership_until_cleanup_finishes(
             f"romper-display-stream@{78}.service",
         ]
         failed |= cleanup_failure == "stop" and argv[:2] == ["systemctl", "stop"]
-        failed |= cleanup_failure == "firewall" and argv[:3] == [
-            "nft",
-            "delete",
-            "element",
-        ]
-        return subprocess.CompletedProcess(argv, int(failed), "")
+        failed |= (
+            cleanup_failure == "firewall"
+            and argv[0] == "nft"
+            and argv[1] in ("delete", "destroy")
+            and argv[2] == "element"
+        )
+        output = ""
+        if argv == ["nft", "-j", "list", "sets", "inet"]:
+            output = json.dumps(
+                {
+                    "nftables": [
+                        {
+                            "set": {
+                                "family": "inet",
+                                "table": "romper",
+                                "name": "display_ports",
+                            }
+                        }
+                    ]
+                }
+            )
+        return subprocess.CompletedProcess(argv, int(failed), output)
 
     class PortProbe:
         def __enter__(self):
@@ -577,7 +596,12 @@ def test_failed_display_start_retains_ownership_until_cleanup_finishes(
     assert (state / "78.env").exists()
     assert "18880" in (state / "ports.nft").read_text()
     if cleanup_failure == "stop":
-        assert not any(argv[:3] == ["nft", "delete", "element"] for argv in calls)
+        assert not any(
+            argv[0] == "nft"
+            and argv[1] in ("delete", "destroy")
+            and argv[2] == "element"
+            for argv in calls
+        )
 
 
 def test_display_start_retry_requires_its_optional_stream_to_start(

@@ -94,6 +94,30 @@ class DisplayManager:
             raise ValueError("display lifecycle command failed")
         return result
 
+    def _remove_stream_port(self, port: int) -> None:
+        try:
+            self._run(
+                "nft",
+                "destroy",
+                "element",
+                "inet",
+                "romper",
+                "display_ports",
+                "{",
+                str(port),
+                "}",
+            )
+        except ValueError:
+            result = self._run("nft", "-j", "list", "sets", "inet")
+            sets = json.loads(result.stdout)["nftables"]
+            if any(
+                item.get("set", {}).get("family") == "inet"
+                and item["set"].get("table") == "romper"
+                and item["set"].get("name") == "display_ports"
+                for item in sets
+            ):
+                raise
+
     def _path(self, display: str) -> Path:
         return self.directory / f"{display_number(display)}.json"
 
@@ -229,17 +253,7 @@ class DisplayManager:
                         record.unit,
                     )
                     if firewall_added:
-                        self._run(
-                            "nft",
-                            "delete",
-                            "element",
-                            "inet",
-                            "romper",
-                            "display_ports",
-                            "{",
-                            str(stream_port),
-                            "}",
-                        )
+                        self._remove_stream_port(stream_port)
                 except (OSError, ValueError, subprocess.SubprocessError):
                     pass
                 else:
@@ -295,17 +309,7 @@ class DisplayManager:
                 record.unit,
             )
             if record.stream_port is not None:
-                self._run(
-                    "nft",
-                    "delete",
-                    "element",
-                    "inet",
-                    "romper",
-                    "display_ports",
-                    "{",
-                    str(record.stream_port),
-                    "}",
-                )
+                self._remove_stream_port(record.stream_port)
             path.unlink()
             (self.directory / f"{number}.env").unlink(missing_ok=True)
             self.write_firewall()
