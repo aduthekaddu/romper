@@ -22,4 +22,6 @@ ExecStart=/usr/bin/env DISPLAY=${ROMPER_DISPLAY} /opt/selkies/bin/python3 \
   --audio-enabled=false --microphone-enabled=false \
   --gamepad-enabled=false --uinput-gamepad=false \
   --js-socket-path=/run/romper/display-%i --web-root=/opt/romper/share/selkies-web
+Restart=on-failure
+RestartSec=3
 NoNewPrivileges=yes
