@@ -75,17 +75,19 @@ def test_clipboard_write_returns_while_its_selection_owner_stays_available(
     import os
     import signal
     import sys
+    from pathlib import Path
 
     from romper import desktop
     from romper.mcp.tools import DesktopTools
 
-    program = tmp_path / "clipboard_owner.py"
+    program = tmp_path / "xclip"
     program.write_text(
-        """
+        f"#!{sys.executable}\n"
+        + """
 import os,sys,time
 from pathlib import Path
-root=Path(sys.argv[1])
-if '-out' in sys.argv[2:]:
+root=Path(__file__).parent
+if '-out' in sys.argv[1:]:
  sys.stdout.buffer.write((root/'selection').read_bytes())
  raise SystemExit(0)
 (root/'selection').write_bytes(sys.stdin.buffer.read())
@@ -97,17 +99,22 @@ time.sleep(10)
 os._exit(0)
 """
     )
-    monkeypatch.setattr(desktop, "current_env", lambda **kwargs: {"DISPLAY": ":78"})
-    monkeypatch.setattr(desktop, "as_desktop_user", lambda argv, env: argv)
+    program.chmod(0o755)
+    monkeypatch.setattr(
+        desktop,
+        "current_env",
+        lambda **kwargs: {
+            "DISPLAY": ":78",
+            "PATH": f"{tmp_path}{os.pathsep}{Path(sys.executable).parent}",
+        },
+    )
+    monkeypatch.setattr(
+        desktop,
+        "as_desktop_user",
+        lambda argv, env: ["env", "-i", *[f"{k}={v}" for k, v in env.items()], *argv],
+    )
 
-    def run(argv, **kwargs):
-        return subprocess.run(
-            [sys.executable, str(program), str(tmp_path), *argv[1:]],
-            check=False,
-            **(kwargs | {"timeout": 2}),
-        )
-
-    tools = DesktopTools(runner=run)
+    tools = DesktopTools()
     text = "literal clipboard $(not-a-command)"
     try:
         tools.clipboard(action="write", text=text, display=":78")

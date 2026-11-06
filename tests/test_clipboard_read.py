@@ -1,4 +1,7 @@
-import subprocess
+import os
+import sys
+import time
+from pathlib import Path
 
 import pytest
 
@@ -7,20 +10,44 @@ from romper.mcp.tools import DesktopTools
 
 
 @pytest.fixture
-def clipboard_reader(monkeypatch):
+def clipboard_reader(monkeypatch, tmp_path):
     monkeypatch.setattr(
-        desktop, "current_env", lambda **kwargs: {"DISPLAY": kwargs["display"]}
+        desktop,
+        "current_env",
+        lambda **kwargs: {
+            "DISPLAY": kwargs["display"],
+            "PATH": f"{tmp_path}{os.pathsep}{Path(sys.executable).parent}",
+        },
     )
-    monkeypatch.setattr(desktop, "as_desktop_user", lambda argv, env: argv)
+    monkeypatch.setattr(
+        desktop,
+        "as_desktop_user",
+        lambda argv, env: ["env", "-i", *[f"{k}={v}" for k, v in env.items()], *argv],
+    )
 
-    def reader(returncode=0, stdout=b"", stderr=b""):
-        calls = []
-
-        def run(argv, **kwargs):
-            calls.append((argv, kwargs))
-            return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
-
-        return DesktopTools(runner=run), calls
+    def reader(returncode=0, stdout=b"", stderr=b"", stream=None):
+        (tmp_path / "stdout").write_bytes(stdout)
+        (tmp_path / "stderr").write_bytes(stderr)
+        program = tmp_path / "xclip"
+        program.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            f"root = Path({str(tmp_path)!r})\n"
+            "(root / 'started').write_text(str(os.getpid()))\n"
+            f"stream = {stream!r}\n"
+            "if stream is not None:\n"
+            "    output = getattr(sys, stream).buffer\n"
+            "    for _ in range(2048):\n"
+            "        output.write(b'x' * 8192)\n"
+            "        output.flush()\n"
+            "    (root / 'finished').touch()\n"
+            "sys.stdout.buffer.write((root / 'stdout').read_bytes())\n"
+            "sys.stderr.buffer.write((root / 'stderr').read_bytes())\n"
+            f"raise SystemExit({returncode})\n"
+        )
+        program.chmod(0o755)
+        return DesktopTools(), tmp_path / "started"
 
     return reader
 
@@ -74,9 +101,36 @@ def test_clipboard_read_rejects_partial_text_on_a_failed_read(clipboard_reader):
 def test_clipboard_read_rejects_invalid_display_before_running(
     clipboard_reader, display
 ):
-    tools, calls = clipboard_reader()
+    tools, started = clipboard_reader()
 
     with pytest.raises(ValueError):
         tools.clipboard(action="read", display=display)
 
-    assert calls == []
+    assert not started.exists()
+
+
+def test_clipboard_read_accepts_text_at_the_byte_limit(clipboard_reader):
+    text = "é" * 50000
+    tools, _ = clipboard_reader(stdout=text.encode())
+
+    assert tools.clipboard(action="read", display=":78") == text
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_clipboard_read_stops_an_oversized_producer(clipboard_reader, stream):
+    tools, started = clipboard_reader(stream=stream)
+
+    with pytest.raises(ValueError, match="read limit"):
+        tools.clipboard(action="read", display=":78")
+
+    assert not (started.parent / "finished").exists()
+    producer = int(started.read_text())
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        try:
+            os.kill(producer, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.01)
+    else:
+        pytest.fail("clipboard producer still runs after the read-limit error")
