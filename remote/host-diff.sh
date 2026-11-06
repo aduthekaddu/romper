@@ -141,7 +141,10 @@ roots = Path(sys.argv[1]).read_text().split()
 if not roots:
     raise SystemExit(0)
 arch = subprocess.check_output(["dpkg", "--print-architecture"], text=True).strip()
-relation = re.compile(r"(?:^|[,|])\s*([a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?)")
+relation = re.compile(
+    r"(?:^|[,|])\s*([a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?)"
+    r"(?:\s*\(\s*(<<|<=|=|>=|>>)\s*([^()\s]+)\s*\))?"
+)
 
 def canonical(name):
     return name.removesuffix(":" + arch).removesuffix(":native")
@@ -158,13 +161,27 @@ for row in metadata.splitlines():
         continue
     name = canonical(name)
     dependencies[name] = relation.findall(predepends + "," + depends)
-    for alias in relation.findall(provides):
+    for alias, _, provided_version in relation.findall(provides):
         alias = canonical(alias)
+        provider = (name, provided_version)
         if multi_arch == "allowed" and ":" not in alias:
-            providers.setdefault(alias + ":any", set()).add(name)
+            providers.setdefault(alias + ":any", set()).add(provider)
         if ":" in name and ":" not in alias:
             alias += ":" + name.rsplit(":", 1)[1]
-        providers.setdefault(alias, set()).add(name)
+        providers.setdefault(alias, set()).add(provider)
+
+def version_matches(provided, operator, required):
+    if not operator:
+        return True
+    if not provided:
+        return False
+    result = subprocess.run(
+        ["dpkg", "--compare-versions", provided, operator, required],
+        capture_output=True,
+    )
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    return result.returncode == 0
 
 def installed_closure(names):
     output = subprocess.check_output([
@@ -181,8 +198,10 @@ def installed_closure(names):
 found = installed_closure(roots)
 while True:
     required = {
-        provider for name in found for dependency in dependencies[name]
-        for provider in providers.get(canonical(dependency), ())
+        provider for name in found
+        for dependency, operator, required_version in dependencies[name]
+        for provider, provided_version in providers.get(canonical(dependency), ())
+        if version_matches(provided_version, operator, required_version)
     }
     missing = required - found
     if not missing:
