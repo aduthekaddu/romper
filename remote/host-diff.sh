@@ -148,18 +148,20 @@ def canonical(name):
 
 metadata = subprocess.check_output([
     "dpkg-query", "-W", "-f",
-    "${binary:Package}\t${db:Status-Abbrev}\t${Pre-Depends}\t${Depends}\t${Provides}\n",
+    "${binary:Package}\t${db:Status-Abbrev}\t${Pre-Depends}\t${Depends}\t${Provides}\t${Multi-Arch}\n",
 ], text=True)
 dependencies = {}
 providers = {}
 for row in metadata.splitlines():
-    name, status, predepends, depends, provides = row.split("\t")
+    name, status, predepends, depends, provides, multi_arch = row.split("\t")
     if status[1:] != "i ":
         continue
     name = canonical(name)
     dependencies[name] = relation.findall(predepends + "," + depends)
     for alias in relation.findall(provides):
         alias = canonical(alias)
+        if multi_arch == "allowed" and ":" not in alias:
+            providers.setdefault(alias + ":any", set()).add(name)
         if ":" in name and ":" not in alias:
             alias += ":" + name.rsplit(":", 1)[1]
         providers.setdefault(alias, set()).add(name)
