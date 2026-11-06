@@ -117,8 +117,10 @@ class Recorder:
                         text=True,
                     ).stdout.strip()
                     if state in {"inactive", "failed"}:
-                        record = replace(record, state="failed")
-                        self.save(record)
+                        record = self.get(path.stem)
+                        if record.state == "running":
+                            record = replace(record, state="failed")
+                            self.save(record)
                 records.append(record)
             except (OSError, ValueError, TypeError):
                 continue
