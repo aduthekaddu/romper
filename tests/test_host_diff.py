@@ -15,26 +15,45 @@ def dependency_readback(
     metadata_available=True,
     roots="desktop:amd64\n",
     dependency="virtual-cairo",
+    required_relation=">= 1",
+    provider_provides="virtual-cairo (= 1)",
     statuses=None,
     multi_arch=None,
 ):
     directory = tmp_path / "bin"
     directory.mkdir()
+    requirement = f" ({required_relation})" if required_relation else ""
     metadata = (
-        f"desktop:amd64\tii \tpre-required\t{dependency} (>= 1), direct-dep | absent-alternative\t\n"
+        f"desktop:amd64\tii \tpre-required\t{dependency}{requirement}, direct-dep | absent-alternative\t\n"
         "direct-dep:amd64\tii \t\t\t\n"
         "pre-required:amd64\tii \t\t\t\n"
-        "provider:amd64\tii \t\tprovider-leaf:amd64\tvirtual-cairo (= 1)\n"
+        f"provider:amd64\tii \t\tprovider-leaf:amd64\t{provider_provides}\n"
         "provider-leaf:amd64\tii \t\tsecond-virtual\t\n"
         "second-provider:amd64\tii \t\t\tsecond-virtual\n"
         "unrelated:amd64\tii \t\t\tunused-virtual\n"
         "uninstalled-provider:amd64\tun \t\t\tvirtual-cairo\n"
-        "foreign-provider:i386\tii \t\t\tvirtual-cairo\n"
+        "foreign-provider:i386\tii \t\t\tvirtual-cairo (= 1)\n"
     )
     for package, status in (statuses or {}).items():
         metadata = metadata.replace(f"{package}\tii \t", f"{package}\t{status}\t")
     commands = {
-        "dpkg": "print('amd64')\n",
+        "dpkg": """
+import sys
+arguments = tuple(sys.argv[1:])
+if arguments == ('--print-architecture',):
+    print('amd64')
+else:
+    results = {
+        ('--compare-versions', '1', '>=', '1'): True,
+        ('--compare-versions', '1', '>=', '2'): False,
+        ('--compare-versions', '1', 'ge', '1'): True,
+        ('--compare-versions', '1', 'ge', '2'): False,
+    }
+    if arguments not in results:
+        print(f'unexpected dpkg arguments: {arguments!r}', file=sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(0 if results[arguments] else 1)
+""",
         "dpkg-query": (
             "import sys\n"
             f"metadata = {metadata!r}\n"
@@ -88,6 +107,32 @@ def test_deps_includes_only_required_installed_virtual_providers(tmp_path):
         "provider-leaf",
         "second-provider",
     ]
+
+
+@pytest.mark.parametrize(
+    ("required_relation", "provider_provides", "included"),
+    [
+        (">= 2", "virtual-cairo (= 1)", False),
+        (">= 1", "virtual-cairo", False),
+        (">= 1", "virtual-cairo (= 1)", True),
+        ("", "virtual-cairo", True),
+    ],
+)
+def test_deps_matches_virtual_provider_versions(
+    tmp_path, required_relation, provider_provides, included
+):
+    result = dependency_readback(
+        tmp_path,
+        required_relation=required_relation,
+        provider_provides=provider_provides,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "desktop",
+        "direct-dep",
+        "pre-required",
+    ] + (["provider", "provider-leaf", "second-provider"] if included else [])
 
 
 @pytest.mark.parametrize(
