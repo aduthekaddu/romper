@@ -284,11 +284,12 @@ def valid_video(path: Path, *, runner=subprocess.run) -> bool:
 def capture(ident: str):
     recorder = Recorder.configured()
     record = recorder.get(ident)
-    env = desktop.current_env(display=record.display)
     path = recorder.directory / f"{record.id}.mp4"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
+    fd = None
     process = None
     try:
+        env = desktop.current_env(display=record.display)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
         os.fchown(fd, 0, grp.getgrnam("romper").gr_gid)
         os.fchmod(fd, 0o640)
         geometry = subprocess.run(
@@ -362,7 +363,8 @@ def capture(ident: str):
         recorder.save(replace(record, state="failed"))
         raise
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 if __name__ == "__main__":
