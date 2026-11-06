@@ -375,13 +375,61 @@ class DesktopTools:
             command = desktop.as_desktop_user(
                 ["xclip", "-selection", "clipboard", "-out"], self._env(display)
             )
-            result = self.runner(command, input=None, capture_output=True, timeout=30)
-            output = result.stdout or b""
-            if result.returncode:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            output = bytearray()
+            errors = bytearray()
+            deadline = time.monotonic() + 30
+            try:
+                with selectors.DefaultSelector() as selector:
+                    for pipe, buffer in (
+                        (process.stdout, output),
+                        (process.stderr, errors),
+                    ):
+                        os.set_blocking(pipe.fileno(), False)
+                        selector.register(pipe, selectors.EVENT_READ, buffer)
+                    while selector.get_map():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(command, 30)
+                        for key, _ in selector.select(remaining):
+                            if time.monotonic() >= deadline:
+                                raise subprocess.TimeoutExpired(command, 30)
+                            buffer = key.data
+                            chunk = os.read(
+                                key.fileobj.fileno(), min(65536, 100001 - len(buffer))
+                            )
+                            if not chunk:
+                                selector.unregister(key.fileobj)
+                                continue
+                            if len(buffer) + len(chunk) > 100000:
+                                raise ValueError("clipboard exceeds the read limit")
+                            buffer.extend(chunk)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, 30)
+                    try:
+                        process.wait(timeout=remaining)
+                    except subprocess.TimeoutExpired:
+                        raise subprocess.TimeoutExpired(command, 30) from None
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+                process.stdout.close()
+                process.stderr.close()
+            if process.returncode:
                 if (
-                    result.returncode == 1
+                    process.returncode == 1
                     and not output
-                    and (result.stderr or b"").strip()
+                    and bytes(errors).strip()
                     in {
                         b"Error: target STRING not available",
                         b"Error: target UTF8_STRING not available",
@@ -389,8 +437,6 @@ class DesktopTools:
                 ):
                     return ""
                 raise ValueError("desktop action failed")
-            if len(output) > 100000:
-                raise ValueError("clipboard exceeds the read limit")
             return output.decode(errors="replace")
         self._run(
             ["xclip", "-selection", "clipboard", "-in", "-loops", "0", "-silent"],
