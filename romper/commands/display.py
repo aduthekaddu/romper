@@ -20,7 +20,9 @@ def register(subparsers):
         if action == "start":
             command.add_argument("display", nargs="?")
             command.add_argument("--stream-port", type=int)
-        elif action in {"stop", "status"}:
+        elif action == "stop":
+            command.add_argument("display")
+        elif action == "status":
             command.add_argument("display", nargs="?", default=":77")
         command.add_argument("--json", action="store_true")
         command.set_defaults(run=run)
