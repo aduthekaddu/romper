@@ -74,7 +74,7 @@ packages() {
   arch=$(dpkg --print-architecture)
   join -a 1 -e manual -o 1.1,1.2,2.2 \
     <(dpkg-query -W -f '${db:Status-Abbrev} ${binary:Package} ${Version}\n' |
-      awk -v arch=":$arch" '$1 == "ii" { sub(arch "$", "", $2); print $2, $3 }' | sort) \
+      awk -v arch=":$arch" 'substr($1, 2) == "i" { sub(arch "$", "", $2); print $2, $3 }' | sort) \
     <(apt-mark showauto | sed "s/:$arch\$//" | awk '{print $1, "auto"}' | sort) |
     awk '{print "package", $1, $2, $3}'
 }
@@ -154,7 +154,7 @@ dependencies = {}
 providers = {}
 for row in metadata.splitlines():
     name, status, predepends, depends, provides = row.split("\t")
-    if status != "ii ":
+    if status[1:] != "i ":
         continue
     name = canonical(name)
     dependencies[name] = relation.findall(predepends + "," + depends)
