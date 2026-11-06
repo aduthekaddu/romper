@@ -16,6 +16,7 @@ def dependency_readback(
     roots="desktop:amd64\n",
     dependency="virtual-cairo",
     statuses=None,
+    multi_arch=None,
 ):
     directory = tmp_path / "bin"
     directory.mkdir()
@@ -35,7 +36,13 @@ def dependency_readback(
     commands = {
         "dpkg": "print('amd64')\n",
         "dpkg-query": (
-            f"print({metadata!r}, end='')\n"
+            "import sys\n"
+            f"metadata = {metadata!r}\n"
+            f"multi_arch = {multi_arch or {}!r}\n"
+            "for row in metadata.splitlines():\n"
+            "    if any('${Multi-Arch}' in argument for argument in sys.argv[1:]):\n"
+            "        row += '\\t' + multi_arch.get(row.split('\\t')[0], 'no')\n"
+            "    print(row)\n"
             if metadata_available
             else "raise SystemExit(1)\n"
         ),
@@ -117,6 +124,45 @@ def test_deps_preserves_an_explicit_foreign_architecture(tmp_path):
         "foreign-provider:i386",
         "pre-required",
     ]
+
+
+@pytest.mark.parametrize(
+    ("allowed_provider", "expected"),
+    [
+        (
+            "provider:amd64",
+            [
+                "desktop",
+                "direct-dep",
+                "pre-required",
+                "provider",
+                "provider-leaf",
+                "second-provider",
+            ],
+        ),
+        (
+            "foreign-provider:i386",
+            ["desktop", "direct-dep", "foreign-provider:i386", "pre-required"],
+        ),
+    ],
+)
+@pytest.mark.parametrize("ineligible_multi_arch", ["no", "same", "foreign"])
+def test_deps_any_includes_only_allowed_virtual_providers(
+    tmp_path, allowed_provider, expected, ineligible_multi_arch
+):
+    multi_arch = {
+        "provider:amd64": ineligible_multi_arch,
+        "foreign-provider:i386": ineligible_multi_arch,
+        "uninstalled-provider:amd64": "allowed",
+        "unrelated:amd64": "allowed",
+        allowed_provider: "allowed",
+    }
+    result = dependency_readback(
+        tmp_path, dependency="virtual-cairo:any", multi_arch=multi_arch
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == expected
 
 
 def test_deps_with_no_owned_packages_stays_empty(tmp_path):
