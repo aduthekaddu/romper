@@ -15,6 +15,7 @@ def dependency_readback(
     metadata_available=True,
     roots="desktop:amd64\n",
     dependency="virtual-cairo",
+    statuses=None,
 ):
     directory = tmp_path / "bin"
     directory.mkdir()
@@ -29,6 +30,8 @@ def dependency_readback(
         "uninstalled-provider:amd64\tun \t\t\tvirtual-cairo\n"
         "foreign-provider:i386\tii \t\t\tvirtual-cairo\n"
     )
+    for package, status in (statuses or {}).items():
+        metadata = metadata.replace(f"{package}\tii \t", f"{package}\t{status}\t")
     commands = {
         "dpkg": "print('amd64')\n",
         "dpkg-query": (
@@ -80,6 +83,23 @@ def test_deps_includes_only_required_installed_virtual_providers(tmp_path):
     ]
 
 
+@pytest.mark.parametrize(
+    "held_package", ["desktop:amd64", "direct-dep:amd64", "provider:amd64"]
+)
+def test_deps_includes_held_installed_packages(tmp_path, held_package):
+    result = dependency_readback(tmp_path, statuses={held_package: "hi "})
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "desktop",
+        "direct-dep",
+        "pre-required",
+        "provider",
+        "provider-leaf",
+        "second-provider",
+    ]
+
+
 def test_deps_refuses_an_unavailable_installed_metadata_readback(tmp_path):
     result = dependency_readback(tmp_path, metadata_available=False)
 
@@ -104,6 +124,50 @@ def test_deps_with_no_owned_packages_stays_empty(tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
+
+
+@pytest.mark.parametrize(
+    ("status", "included"),
+    [
+        ("ii ", True),
+        ("hi ", True),
+        ("ri ", True),
+        ("rc ", False),
+        ("iU ", False),
+        ("iiR", False),
+    ],
+)
+def test_package_snapshot_uses_installed_state(tmp_path, status, included):
+    directory = tmp_path / "bin"
+    directory.mkdir()
+    commands = {
+        "dpkg": "print('amd64')\n",
+        "dpkg-query": f"print({(status + ' proof-package:amd64 1.0')!r})\n",
+        "apt-mark": "pass\n",
+    }
+    for name, body in commands.items():
+        path = directory / name
+        path.write_text(f"#!{sys.executable}\n" + body)
+        path.chmod(0o755)
+    homebrew_bash = Path("/opt/homebrew/bin/bash")
+    shell = str(homebrew_bash) if homebrew_bash.exists() else shutil.which("bash")
+    result = subprocess.run(
+        [
+            shell,
+            "-c",
+            'source "$1" --help >/dev/null; packages',
+            "proof",
+            str(REMOTE / "host-diff.sh"),
+        ],
+        env=os.environ | {"PATH": f"{directory}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == (
+        ["package proof-package 1.0 manual"] if included else []
+    )
 
 
 BEFORE = """\
