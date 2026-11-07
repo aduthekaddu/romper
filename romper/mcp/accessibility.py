@@ -89,6 +89,8 @@ class Accessibility:
         if self.generation(display) != record[4]:
             raise ValueError("accessibility display was recreated")
         window, fingerprint, data = self._snapshot(display)
+        if self.generation(display) != record[4]:
+            raise ValueError("accessibility display was recreated")
         if (window, fingerprint) != record[1:3]:
             raise ValueError("accessibility control is stale")
         node = data["tree"]
