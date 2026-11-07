@@ -569,7 +569,7 @@ print(json.dumps({'calls':len(rows),'redacted':True,'root_0600':True}))
 
 
 GUI_SOURCE = """
-import json,signal,subprocess,sys
+import json,signal,sys
 from pathlib import Path
 import gi
 gi.require_version('Gtk','3.0')
@@ -579,7 +579,6 @@ provider=Gtk.CssProvider()
 provider.load_from_data(b"* { font-size: 48px; }")
 Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(),provider,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 root=Path(sys.argv[1])
-previous_clipboard=subprocess.run(['xclip','-selection','clipboard','-out'],capture_output=True,timeout=5)
 window=Gtk.Window(title='romper desktop proof '+sys.argv[2])
 window.set_default_size(1024,768)
 box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=24)
@@ -616,8 +615,6 @@ window.fullscreen()
 entry.grab_focus()
 save()
 Gtk.main()
-if previous_clipboard.returncode==0:
- subprocess.run(['xclip','-selection','clipboard','-in'],input=previous_clipboard.stdout,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True,timeout=5)
 """
 
 
@@ -634,16 +631,22 @@ def run(args):
 pointer=dict(line.split('=',1) for line in run(['xdotool','getmouselocation','--shell']).stdout.decode().splitlines())
 previous_focus=run(['xdotool','getactivewindow']).stdout.decode().strip()
 root=Path(tempfile.mkdtemp(prefix='romper-proof-',dir='/run'))
-user=pwd.getpwnam('romper')
-os.chown(root,user.pw_uid,user.pw_gid)
-script=root/'window.py'
-script.write_text(sys.argv[2])
-script.chmod(0o644)
-errors=(root/'stderr.private').open('wb')
-os.fchmod(errors.fileno(),0o600)
-p=subprocess.Popen(desktop.as_desktop_user(['/usr/bin/python3',str(script),str(root),sys.argv[1]],env),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=errors,start_new_session=True)
-errors.close()
+p=None
 try:
+ if sys.argv[1]==':77':
+  snapshot=subprocess.run(desktop.as_desktop_user(['xclip','-selection','clipboard','-out'],env),capture_output=True,check=True,timeout=5).stdout
+  with (root/'clipboard.private').open('wb') as saved:
+   os.fchmod(saved.fileno(),0o600)
+   os.fchown(saved.fileno(),0,0)
+   saved.write(snapshot)
+ user=pwd.getpwnam('romper')
+ os.chown(root,user.pw_uid,user.pw_gid)
+ script=root/'window.py'
+ script.write_text(sys.argv[2])
+ script.chmod(0o644)
+ with (root/'stderr.private').open('wb') as errors:
+  os.fchmod(errors.fileno(),0o600)
+  p=subprocess.Popen(desktop.as_desktop_user(['/usr/bin/python3',str(script),str(root),sys.argv[1]],env),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=errors,start_new_session=True)
  for attempt in range(100):
   if (root/'state.json').exists(): break
   if p.poll() is not None: raise SystemExit(1)
@@ -653,10 +656,11 @@ try:
  assert len(window)==1
  subprocess.run(desktop.as_desktop_user(['xdotool','windowactivate','--sync',window[0]],env),capture_output=True,check=True,timeout=10)
 except BaseException:
- if p.poll() is None:
+ if p is not None and p.poll() is None:
   os.killpg(p.pid,signal.SIGTERM)
   p.wait(timeout=10)
- sys.stderr.buffer.write((root/'stderr.private').read_bytes())
+ if (root/'stderr.private').exists():
+  sys.stderr.buffer.write((root/'stderr.private').read_bytes())
  shutil.rmtree(root)
  raise
 print(json.dumps({'directory':str(root),'pid':p.pid,'display':sys.argv[1],'window':int(window[0]),'previous_pointer':[int(pointer['X']),int(pointer['Y'])],'previous_focus':previous_focus}))
@@ -665,6 +669,73 @@ print(json.dumps({'directory':str(root),'pid':p.pid,'display':sys.argv[1],'windo
             GUI_SOURCE,
         )
     )
+
+
+def cleanup_window(host: Host, fixture: dict) -> None:
+    errors = []
+    if fixture["display"] == ":77":
+        try:
+            host.desktop(":77", ["xdotool", "windowclose", str(fixture["window"])])
+        except ProofError:
+            pass
+    try:
+        host.python(
+            """
+import os,shutil,signal,subprocess,sys,time
+from pathlib import Path
+from romper import desktop
+pid=int(sys.argv[1])
+root=Path(sys.argv[2])
+def alive():
+ try: os.kill(pid,0)
+ except ProcessLookupError: return False
+ return True
+for attempt in range(30):
+ if not alive(): break
+ time.sleep(.1)
+else:
+ try: os.killpg(pid,signal.SIGTERM)
+ except ProcessLookupError: pass
+ for attempt in range(100):
+  if not alive(): break
+  time.sleep(.1)
+ else: raise SystemExit('Proof GUI did not stop')
+if sys.argv[3]==':77':
+ env=desktop.current_env(display=sys.argv[3])
+ snapshot=(root/'clipboard.private').read_bytes()
+ subprocess.run(desktop.as_desktop_user(['xclip','-selection','clipboard','-in'],env),input=snapshot,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True,check=True,timeout=5)
+ restored=subprocess.run(desktop.as_desktop_user(['xclip','-selection','clipboard','-out'],env),capture_output=True,check=True,timeout=5).stdout
+ if restored!=snapshot: raise SystemExit('Clipboard restore readback differs')
+shutil.rmtree(root)
+""",
+            str(fixture["pid"]),
+            fixture["directory"],
+            fixture["display"],
+        )
+    except ProofError:
+        errors.append("window")
+    if fixture["display"] == ":77":
+        try:
+            host.desktop(
+                ":77", ["xdotool", "mousemove", *map(str, fixture["previous_pointer"])]
+            )
+        except ProofError:
+            errors.append("pointer")
+        try:
+            host.python(
+                """
+import subprocess,sys
+from romper import desktop
+env=desktop.current_env(display=':77')
+if sys.argv[1]:
+ subprocess.run(desktop.as_desktop_user(['xdotool','windowactivate',sys.argv[1]],env),capture_output=True,timeout=10)
+""",
+                fixture["previous_focus"],
+            )
+        except ProofError:
+            errors.append("focus")
+    if errors:
+        raise ProofError("Proof window cleanup incomplete")
 
 
 def read_display(host: Host, fixture: dict) -> dict:
@@ -1098,50 +1169,13 @@ assert b'206 Partial Content' in r.stdout
                 cleanup_errors.append("display")
         for fixture in fixtures:
             try:
-                if fixture["display"] == ":77":
-                    host.desktop(
-                        ":77", ["xdotool", "windowclose", str(fixture["window"])]
-                    )
-                host.python(
-                    """
-import os,shutil,signal,sys,time
-for attempt in range(30):
- try: os.kill(int(sys.argv[1]),0)
- except ProcessLookupError: break
- time.sleep(.1)
-else:
- try: os.killpg(int(sys.argv[1]),signal.SIGTERM)
- except ProcessLookupError: pass
-shutil.rmtree(sys.argv[2])
-""",
-                    str(fixture["pid"]),
-                    fixture["directory"],
-                )
-                if fixture["display"] == ":77":
-                    host.desktop(
-                        ":77",
-                        [
-                            "xdotool",
-                            "mousemove",
-                            *map(str, fixture["previous_pointer"]),
-                        ],
-                    )
-                    host.python(
-                        """
-import subprocess,sys
-from romper import desktop
-env=desktop.current_env(display=':77')
-if sys.argv[1]:
- subprocess.run(desktop.as_desktop_user(['xdotool','windowactivate',sys.argv[1]],env),capture_output=True,timeout=10)
-""",
-                        fixture["previous_focus"],
-                    )
+                cleanup_window(host, fixture)
             except ProofError:
                 cleanup_errors.append("window")
         if cleanup_errors:
             raise ProofError("Proof cleanup incomplete")
         report.append(
-            "PASS cleanup revoked proof tokens, stopped the created display, restored primary pointer and focus, and removed synthetic GUI state; recordings retained for playback review"
+            "PASS cleanup revoked proof tokens, stopped the created display, restored primary pointer, focus, and clipboard text bytes with exact readback, and removed synthetic GUI state; recordings retained for playback review"
         )
 
 

@@ -23,7 +23,9 @@ Require the script's isolation checks. A loopback request as `romper` receives 4
 
 ## v2 desktop, displays, and recordings
 
-For v2 slice 2, run the desktop proof inside the same host session after deploying the checkout. Reserve `:77` and require `:78` to be unused. The proof creates plain GTK test windows and restores the original primary pointer, focus, and clipboard when it closes them.
+For v2 slice 2, run the desktop proof inside the same host session after deploying the checkout. Reserve `:77` and require `:78` to be unused. The proof creates plain GTK test windows and restores the original primary pointer, focus, and clipboard text bytes when it closes them. Before starting the primary window, it requires a successful clipboard read and saves the raw bytes in a root-owned mode-0600 host file. A successful empty read is valid. A failed read aborts before the GUI starts. The proof-created secondary display needs no snapshot.
+
+Require the parent cleanup to stop the GUI, restore the saved bytes, and read back the exact bytes before deleting the private file or reporting cleanup PASS. A failed restore, failed readback, mismatch, or GUI that will not stop must fail cleanup and retain the private snapshot. The parent must restore even if the GUI has already died. This checks clipboard text bytes, not image data or every X selection format.
 
 ```sh
 # [mac]
