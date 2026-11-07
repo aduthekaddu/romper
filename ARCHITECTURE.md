@@ -36,7 +36,7 @@ The same Tailscale port accepts usage sync on `/usage-sync` with a `usage-sync` 
 
 These displays separate input and window state. They run under the same `romper` account and share its files and app credentials. They are not a boundary between untrusted clients.
 
-`romper/record.py` captures an active display with ffmpeg's X11 input. `[host] sudo romper record start`, `stop`, and `list` use the same recorder as MCP's `record_start`, `record_stop`, and `record_list`. Recordings live at `/var/lib/romper/recordings/<id>.mp4`, owned by `root:romper` with mode `0640`. Duration and disk limits bound capture and retention. Retention preserves active captures. `romper-web` lists completed recordings and serves video with browser playback controls.
+`romper/record.py` captures an active display with ffmpeg's X11 input. `[host] sudo romper record start`, `stop`, and `list` use the same recorder as MCP's `record_start`, `record_stop`, and `record_list`. Recordings live at `/var/lib/romper/recordings/<id>.mp4`, owned by `root:romper` with mode `0640`. Duration and disk limits bound capture and retention. Retention preserves active captures. `romper-web` lists recordings and serves completed videos with browser playback controls.
 
 ## What is stored
 
