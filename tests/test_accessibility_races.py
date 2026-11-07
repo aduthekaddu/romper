@@ -2,6 +2,8 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event, local
 
+import pytest
+
 from romper.mcp.accessibility import Accessibility
 
 
@@ -54,3 +56,44 @@ def test_concurrent_trees_preserve_each_displays_control_ids():
         (":78", ["agent-desktop", "click", "e1"]),
         (":79", ["agent-desktop", "click", "e1"]),
     ]
+
+
+@pytest.mark.parametrize(
+    "recreate_during", ["window_before", "snapshot", "window_after", None]
+)
+def test_action_rejects_display_recreated_during_inspection(recreate_during):
+    generation = 1
+    inspecting_action = False
+    snapshot_returned = False
+    actions = []
+
+    def run(argv, display):
+        nonlocal generation, snapshot_returned
+        if "getactivewindow" in argv:
+            stage = "window_after" if snapshot_returned else "window_before"
+            if inspecting_action and recreate_during == stage:
+                generation += 1
+            return b"123"
+        if "snapshot" in argv:
+            if inspecting_action:
+                snapshot_returned = True
+                if recreate_during == "snapshot":
+                    generation += 1
+            return json.dumps(
+                {"data": {"tree": [{"ref": "e1", "name": "Save", "role": "button"}]}}
+            ).encode()
+        actions.append((display, argv))
+        return b'{"ok":true}'
+
+    backend = Accessibility(run, generation=lambda display: generation)
+    tree = backend.tree(":78")
+    control_id = tree["controls"][0]["control_id"]
+    inspecting_action = True
+
+    if recreate_during is None:
+        assert backend.action(":78", control_id, "click") == {"ok": True}
+        assert actions == [(":78", ["agent-desktop", "click", "e1"])]
+    else:
+        with pytest.raises(ValueError):
+            backend.action(":78", control_id, "click")
+        assert actions == []
