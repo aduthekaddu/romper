@@ -219,7 +219,7 @@ class DisplayManager:
                 stream_port,
                 secrets.token_hex(16),
             )
-            env = f"ROMPER_DISPLAY={display}\nROMPER_RUNTIME={runtime}\nROMPER_STREAM_PORT={stream_port or 0}\nROMPER_ISOLATED=true\n"
+            env = f"ROMPER_DISPLAY={display}\nROMPER_RUNTIME={runtime}\nROMPER_STREAM_PORT={stream_port or 0}\n"
             env_path = self.directory / f"{number}.env"
             host.write_private(env_path, env.encode())
             host.write_json(path, asdict(record))
