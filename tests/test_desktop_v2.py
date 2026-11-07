@@ -434,14 +434,17 @@ def test_recording_web_serves_byte_ranges_and_rejects_symlinks(tmp_path):
         )
         assert response.status_code == 206
         assert response.content == b"2345"
+        foreign = tmp_path / "foreign"
+        foreign.write_bytes(b"foreign content")
         video.unlink()
-        video.symlink_to(tmp_path / "foreign")
+        video.symlink_to(foreign)
         assert (
             client.get(
                 f"/romper/recordings/{ident}.mp4", headers={"host": "localhost"}
             ).status_code
             == 404
         )
+        assert foreign.read_bytes() == b"foreign content"
 
 
 def test_a11y_reference_rejects_a_recreated_display_with_identical_tree():
