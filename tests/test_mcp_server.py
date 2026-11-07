@@ -1,6 +1,8 @@
 import base64
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -40,6 +42,43 @@ class Desktop:
         return "1234"
 
 
+class ConcurrentDesktop(Desktop):
+    def __init__(self):
+        super().__init__()
+        self.entered = Event()
+        self.release = Event()
+
+    def hold(self):
+        self.entered.set()
+        if not self.release.wait(timeout=10):
+            raise ValueError("test did not release the operation")
+
+    def display_create(self, display=None):
+        self.hold()
+        return {"display": display or ":78"}
+
+    def record_stop(self, recording_id):
+        self.hold()
+        return {"id": recording_id, "state": "complete"}
+
+    def display_list(self):
+        self.hold()
+        return []
+
+    def record_list(self):
+        self.hold()
+        return []
+
+    def screenshot(self, display=":77"):
+        self.calls.append(("screenshot", {"display": display}))
+        return PNG
+
+    def click(self, x, y, display=":77"):
+        self.calls.append(("click", {"x": x, "y": y, "display": display}))
+        if x == 1:
+            self.hold()
+
+
 @pytest.fixture
 def endpoint(tmp_path):
     from starlette.testclient import TestClient
@@ -59,6 +98,24 @@ def endpoint(tmp_path):
             {"host": "127.0.0.1:8782", "accept": "application/json, text/event-stream"}
         )
         yield client, tokens, bearer, audit.path, desktop
+
+
+@pytest.fixture
+def concurrent_endpoint(tmp_path):
+    from starlette.testclient import TestClient
+
+    from romper.mcp.audit import Audit
+    from romper.mcp.server import create_app
+    from romper.mcp.tokens import Tokens
+
+    tokens = Tokens(tmp_path / "tokens")
+    bearer = Bearer(tokens.add("concurrent-client"))
+    desktop = ConcurrentDesktop()
+    with TestClient(create_app(tokens, Audit(tmp_path / "audit.jsonl"), desktop)) as client:
+        client.headers.update(
+            {"host": "127.0.0.1:8782", "accept": "application/json, text/event-stream"}
+        )
+        yield client, bearer, desktop
 
 
 def call(client, bearer, method="tools/list", params=None):
@@ -132,6 +189,87 @@ def test_screenshot_returns_png_image_content(endpoint):
     assert content["mimeType"] == "image/png"
     assert base64.b64decode(content["data"]) == PNG
     assert desktop.calls == [("screenshot", {})]
+
+
+@pytest.mark.parametrize(
+    "name,arguments",
+    [
+        ("display_create", {}),
+        ("display_create", {"display": None}),
+        ("display_create", {"display": ":78"}),
+        ("record_stop", {"recording_id": "a" * 32}),
+        ("display_list", {}),
+        ("record_list", {}),
+    ],
+)
+def test_lifecycle_does_not_block_primary_desktop(concurrent_endpoint, name, arguments):
+    client, bearer, desktop = concurrent_endpoint
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        lifecycle = workers.submit(
+            call, client, bearer, "tools/call", {"name": name, "arguments": arguments}
+        )
+        try:
+            assert desktop.entered.wait(timeout=3), "lifecycle operation never started"
+            for tool, values in [("screenshot", {}), ("click", {"x": 10, "y": 20})]:
+                request = workers.submit(
+                    call,
+                    client,
+                    bearer,
+                    "tools/call",
+                    {"name": tool, "arguments": values},
+                )
+                response = request.result(timeout=3)
+                assert response.status_code == 200
+                assert not response.json()["result"].get("isError", False)
+                if tool == "screenshot":
+                    image = response.json()["result"]["content"][0]
+                    assert base64.b64decode(image["data"]) == PNG
+            assert not lifecycle.done(), "lifecycle operation escaped the barrier"
+        finally:
+            desktop.release.set()
+        response = lifecycle.result(timeout=3)
+        assert response.status_code == 200
+        assert not response.json()["result"].get("isError", False)
+
+
+def test_desktop_inputs_serialize_only_on_their_display(concurrent_endpoint):
+    client, bearer, desktop = concurrent_endpoint
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        first = workers.submit(
+            call,
+            client,
+            bearer,
+            "tools/call",
+            {"name": "click", "arguments": {"x": 1, "y": 2}},
+        )
+        try:
+            assert desktop.entered.wait(timeout=3), "first input never started"
+            same_display = workers.submit(
+                call,
+                client,
+                bearer,
+                "tools/call",
+                {"name": "click", "arguments": {"x": 3, "y": 4, "display": ":77"}},
+            )
+            other_display = workers.submit(
+                call,
+                client,
+                bearer,
+                "tools/call",
+                {"name": "screenshot", "arguments": {"display": ":78"}},
+            )
+            response = other_display.result(timeout=3)
+            assert not response.json()["result"].get("isError", False)
+            assert not same_display.done()
+            assert desktop.calls == [
+                ("click", {"x": 1, "y": 2, "display": ":77"}),
+                ("screenshot", {"display": ":78"}),
+            ]
+        finally:
+            desktop.release.set()
+        for request in (first, same_display):
+            assert not request.result(timeout=3).json()["result"].get("isError", False)
+        assert desktop.calls[-1] == ("click", {"x": 3, "y": 4, "display": ":77"})
 
 
 @pytest.mark.parametrize(
