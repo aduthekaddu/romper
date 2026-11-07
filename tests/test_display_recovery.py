@@ -61,8 +61,8 @@ class StatefulDisplayRunner:
     def __init__(self, state="active"):
         self.units = {
             "romper-desktop.service": "inactive",
-            "romper-display@78.service": state,
-            "romper-display-stream@78.service": state,
+            f"romper-display@{78}.service": state,
+            f"romper-display-stream@{78}.service": state,
         }
         self.commands = []
         self.ports = {18880}
@@ -179,7 +179,7 @@ def test_start_recovers_owned_display_without_manual_stop(
     assert session.stream_port == 18880
     assert manager.status(":78") == session
     assert runner.units[session.unit] == "active"
-    assert runner.units["romper-display-stream@78.service"] == "active"
+    assert runner.units[f"romper-display-stream@{78}.service"] == "active"
     assert json.loads(record.read_text())["display"] == ":78"
     assert env.exists()
     assert runner.ports == {18880}
@@ -219,7 +219,7 @@ def test_start_does_not_recover_owned_slot_occupied_by_foreign_x11(
         manager.start(":78")
 
     assert foreign_socket.read_text() == "foreign"
-    assert runner.units["romper-display@78.service"] == "inactive"
+    assert runner.units[f"romper-display@{78}.service"] == "inactive"
     assert record.read_bytes() == original_record
     assert env.read_bytes() == original_env
 
@@ -267,7 +267,7 @@ def test_start_is_idempotent_for_active_owned_display(owned_display, tmp_path):
 
     assert first == second == manager.status(":78")
     assert {path: path.read_bytes() for path in originals} == originals
-    assert ["systemctl", "start", "romper-display@78.service"] not in runner.commands
+    assert ["systemctl", "start", f"romper-display@{78}.service"] not in runner.commands
     assert not any(command[:2] == ["systemctl", "stop"] for command in runner.commands)
 
 
@@ -306,7 +306,7 @@ def test_start_restores_missing_firewall_element_before_stream_start(
     manager.start(":78")
 
     assert runner.ports == {18880}
-    assert runner.units["romper-display-stream@78.service"] == "active"
+    assert runner.units[f"romper-display-stream@{78}.service"] == "active"
     assert {path: path.read_bytes() for path in originals} == originals
 
 
@@ -323,11 +323,12 @@ def test_failed_recovery_keeps_owned_files_and_port_reservation(
             (failure == "firewall" and argv[:3] == ["nft", "add", "element"])
             or (
                 failure == "desktop"
-                and argv == ["systemctl", "start", "romper-display@78.service"]
+                and argv == ["systemctl", "start", f"romper-display@{78}.service"]
             )
             or (
                 failure == "stream"
-                and argv == ["systemctl", "start", "romper-display-stream@78.service"]
+                and argv
+                == ["systemctl", "start", f"romper-display-stream@{78}.service"]
             )
         )
         if failed:
@@ -384,7 +385,7 @@ def test_recovery_preserves_foreign_x11_and_skips_it_when_allocating(
 
     assert foreign.read_text() == "foreign"
     assert {path: path.read_bytes() for path in originals} == originals
-    assert runner.units["romper-display@78.service"] == "inactive"
+    assert runner.units[f"romper-display@{78}.service"] == "inactive"
     assert not any(command[:2] == ["systemctl", "stop"] for command in runner.commands)
 
 
@@ -400,5 +401,5 @@ def test_dead_display_keeps_stream_port_reserved_for_other_displays(
 
     manager.initialize_firewall()
     assert "18880" in (directory / "ports.nft").read_text()
-    assert runner.units["romper-display@78.service"] == "inactive"
+    assert runner.units[f"romper-display@{78}.service"] == "inactive"
     assert not (directory / "79.json").exists()
