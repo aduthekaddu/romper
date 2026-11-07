@@ -22,6 +22,13 @@ if [[ -n $found ]]; then
   die "romper did not record creating these, so uninstall changed nothing. Check and remove them by hand: ${found//$'\n'/, }"
 fi
 
+if ours_unit romper-mcp.service; then
+  mcp_load=$(systemctl show -P LoadState romper-mcp.service) || die 'cannot check the MCP service before uninstall.'
+  if [[ $mcp_load != not-found ]]; then
+    systemctl stop romper-mcp.service || die 'cannot stop the MCP service before uninstall.'
+  fi
+fi
+
 if ours_unit romper-display@.service && [[ -x /opt/romper/tools/romper/bin/python ]]; then
   /opt/romper/tools/romper/bin/python -I - <<'PYTHON'
 from romper.display import DisplayManager

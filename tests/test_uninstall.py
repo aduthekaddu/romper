@@ -56,6 +56,12 @@ def snapshot(kind):
 def systemctl(args):
     state = read()
     state["events"].append("systemctl:" + " ".join(args))
+    if args == ["show", "-P", "LoadState", "romper-mcp.service"]:
+        write(state)
+        if state["fail_query"]:
+            return 1
+        print("loaded" if state["mcp_present"] else "not-found")
+        return 0
     if args != ["stop", "romper-mcp.service"]:
         write(state)
         return 2
@@ -64,7 +70,7 @@ def systemctl(args):
         return 1
     create(state, "in-flight")
     state["mcp_running"] = False
-    state["events"].append("mcp:drained")
+    state["events"].append("mcp:stopped")
     write(state)
     return 0
 
@@ -126,7 +132,7 @@ class DisplayManager:
     script = tmp_path / "uninstall-cleanup.sh"
     script.write_text(
         "set -euo pipefail\n"
-        "ours_unit() { [[ $1 == romper-display@.service || "
+        f"ours_unit() {{ [[ $1 == romper-display{'@'}.service || "
         "($1 == romper-mcp.service && $MCP_OWNED == 1) ]]; }\n"
         'die() { printf "%s\\n" "$*" >&2; exit 1; }\n'
         "systemctl() { "
@@ -137,12 +143,14 @@ class DisplayManager:
         + cleanup
     )
 
-    def run(*, owned=True, fail_stop=False):
+    def run(*, owned=True, fail_stop=False, present=True, fail_query=False):
         state_path.write_text(
             json.dumps(
                 {
-                    "mcp_running": True,
+                    "mcp_running": present,
+                    "mcp_present": present,
                     "fail_stop": fail_stop,
+                    "fail_query": fail_query,
                     "recordings": {"initial": "running"},
                     "displays": [":77", ":78"],
                     "events": [],
@@ -162,7 +170,7 @@ class DisplayManager:
     return run
 
 
-def test_uninstall_drains_mcp_before_recording_and_display_snapshots(desktop_uninstall):
+def test_uninstall_stops_mcp_before_recording_and_display_snapshots(desktop_uninstall):
     result, state = desktop_uninstall()
 
     assert result.returncode == 0, result.stderr
@@ -170,8 +178,8 @@ def test_uninstall_drains_mcp_before_recording_and_display_snapshots(desktop_uni
     assert state["recordings"] == {"initial": "stopped", "in-flight": "stopped"}
     assert state["displays"] == [":77"]
     events = state["events"]
-    assert events.index("mcp:drained") < events.index("snapshot:recordings")
-    assert events.index("mcp:drained") < events.index("snapshot:displays")
+    assert events.index("mcp:stopped") < events.index("snapshot:recordings")
+    assert events.index("mcp:stopped") < events.index("snapshot:displays")
 
 
 def test_uninstall_aborts_before_snapshots_when_mcp_stop_fails(desktop_uninstall):
@@ -190,3 +198,23 @@ def test_uninstall_does_not_stop_a_foreign_mcp_unit(desktop_uninstall):
     assert result.returncode == 0, result.stderr
     assert state["mcp_running"]
     assert not any("romper-mcp.service" in event for event in state["events"])
+
+
+def test_uninstall_cleans_up_when_owned_mcp_unit_is_already_absent(desktop_uninstall):
+    result, state = desktop_uninstall(present=False)
+
+    assert result.returncode == 0, result.stderr
+    assert state["recordings"] == {"initial": "stopped"}
+    assert state["displays"] == [":77"]
+    assert "systemctl:stop romper-mcp.service" not in state["events"]
+
+
+def test_uninstall_aborts_before_snapshots_when_mcp_query_fails(desktop_uninstall):
+    result, state = desktop_uninstall(fail_query=True)
+
+    assert result.returncode != 0, state
+    assert state["mcp_running"]
+    assert state["recordings"] == {"initial": "running"}
+    assert state["displays"] == [":77", ":78"]
+    assert not any(event.startswith("snapshot:") for event in state["events"])
+    assert "systemctl:stop romper-mcp.service" not in state["events"]
