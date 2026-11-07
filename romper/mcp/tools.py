@@ -4,6 +4,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -17,7 +18,56 @@ from romper.display import DisplayManager
 Runner = Callable[..., subprocess.CompletedProcess]
 KEYS = r"[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*"
 DISPLAY_PATTERN = r"^:(?:77|7[89]|[89][0-9]|1[0-9]{2})$"
+EXEC_CLEANUP_TIMEOUT = 3
 Modifier = Literal["ctrl", "alt", "shift", "super"]
+
+
+def _stop_exec_scope(unit: str):
+    try:
+        stopped = subprocess.run(
+            ["systemctl", "stop", unit],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=EXEC_CLEANUP_TIMEOUT,
+            check=False,
+        )
+        state = subprocess.run(
+            ["systemctl", "show", "--property=LoadState,ControlGroup", unit],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=EXEC_CLEANUP_TIMEOUT,
+            check=False,
+        )
+        lines = state.stdout.splitlines()
+        properties = dict(line.split("=", 1) for line in lines if "=" in line)
+        group = f"/system.slice/{unit}"
+        if (
+            state.returncode
+            or len(lines) != 2
+            or set(properties) != {"LoadState", "ControlGroup"}
+            or properties["LoadState"] not in {"loaded", "not-found"}
+            or properties["ControlGroup"] not in {"", group}
+            or (stopped.returncode and properties["LoadState"] != "not-found")
+        ):
+            raise ValueError("command scope cleanup could not be confirmed")
+        directory = Path("/sys/fs/cgroup") / group.removeprefix("/")
+        try:
+            events = (directory / "cgroup.events").read_text()
+        except FileNotFoundError:
+            try:
+                directory.stat()
+            except FileNotFoundError:
+                return
+            raise ValueError("command scope cleanup could not be confirmed") from None
+        entries = [line.split() for line in events.splitlines()]
+        if any(len(entry) != 2 for entry in entries):
+            raise ValueError("command scope cleanup could not be confirmed")
+        values = dict(entries)
+        if values.get("populated") != "0":
+            raise ValueError("command scope still has running processes")
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError("command scope cleanup could not be confirmed") from error
 
 
 class Arguments(BaseModel):
@@ -479,7 +529,27 @@ class DesktopTools:
             "PATH": "/opt/romper/apps/bin:/usr/local/bin:/usr/bin:/bin",
             "LANG": "C.UTF-8",
         }
-        argv = desktop.as_desktop_user(["sh", "-c", args.command], env)
+        unit = f"romper-exec-{uuid.uuid4().hex}.scope"
+        argv = [
+            "systemd-run",
+            "--system",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--no-ask-password",
+            "--expand-environment=no",
+            "--description=romper exec",
+            "--slice=system.slice",
+            f"--unit={unit}",
+            "--property=KillMode=control-group",
+            "--property=KillSignal=SIGKILL",
+            "--property=TimeoutStopSec=2",
+            f"--property=RuntimeMaxSec={args.timeout + 10}",
+            "--property=BindsTo=romper-mcp.service",
+            "--property=After=romper-mcp.service",
+            "--",
+            *desktop.as_desktop_user(["sh", "-c", args.command], env),
+        ]
         process = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
@@ -515,12 +585,20 @@ class DesktopTools:
                 process.wait(timeout=max(0.01, deadline - time.monotonic()))
         finally:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
-            process.stdout.close()
-            process.stderr.close()
+                try:
+                    if process.poll() is None:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    process.wait(timeout=EXEC_CLEANUP_TIMEOUT)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    raise ValueError("command launcher cleanup failed") from error
+                finally:
+                    _stop_exec_scope(unit)
+            finally:
+                process.stdout.close()
+                process.stderr.close()
         return {
             "returncode": process.returncode,
             "stdout": output["stdout"].decode(errors="replace"),
