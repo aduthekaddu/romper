@@ -104,6 +104,15 @@ def create_app(
                 lock_key = "invalid"
             if name == "exec":
                 lock_key = "exec"
+            elif name in {
+                "display_create",
+                "display_list",
+                "display_stop",
+                "record_start",
+                "record_stop",
+                "record_list",
+            }:
+                lock_key = "lifecycle"
             lock = locks.setdefault(lock_key, anyio.Lock())
             async with lock:
                 await anyio.to_thread.run_sync(

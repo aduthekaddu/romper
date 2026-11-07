@@ -111,7 +111,8 @@ def concurrent_endpoint(tmp_path):
     tokens = Tokens(tmp_path / "tokens")
     bearer = Bearer(tokens.add("concurrent-client"))
     desktop = ConcurrentDesktop()
-    with TestClient(create_app(tokens, Audit(tmp_path / "audit.jsonl"), desktop)) as client:
+    app = create_app(tokens, Audit(tmp_path / "audit.jsonl"), desktop)
+    with TestClient(app) as client:
         client.headers.update(
             {"host": "127.0.0.1:8782", "accept": "application/json, text/event-stream"}
         )
