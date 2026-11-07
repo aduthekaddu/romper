@@ -398,3 +398,95 @@ def test_recording_probe_requires_real_video_frames_and_a_positive_duration():
     ]:
         with pytest.raises(ProofError, match="video"):
             validate_video_probe(invalid)
+
+
+@pytest.mark.parametrize("failure", ["ssh failed", "ssh control socket timeout"])
+def test_main_records_relay_open_failure_and_cleans_up(
+    tmp_path, monkeypatch, capsys, failure
+):
+    import json
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import mcp_smoke
+
+    relays = []
+    private_message = f"{failure}: synthetic-private-value"
+
+    class RelayHost:
+        def __init__(self, target, control):
+            self.control = control
+            self.closed = False
+            relays.append(self)
+
+        def open(self):
+            self.control.touch()
+            raise SystemExit(private_message)
+
+        def close(self):
+            self.closed = True
+
+    playwright = ModuleType("playwright.async_api")
+    playwright.Error = RuntimeError
+    playwright.async_playwright = lambda: pytest.fail(
+        "browser launched after relay failure"
+    )
+    monkeypatch.setitem(sys.modules, "playwright.async_api", playwright)
+    stream = ModuleType("stream_smoke")
+    stream.Host = RelayHost
+    stream.relay_server = lambda *args: pytest.fail("relay started after open failed")
+    stream.wait_for_frames = lambda *args: pytest.fail(
+        "frames requested after relay failure"
+    )
+    monkeypatch.setitem(sys.modules, "stream_smoke", stream)
+    monkeypatch.setattr(
+        mcp_smoke,
+        "Host",
+        lambda target, **options: SimpleNamespace(remote=SimpleNamespace(host=target)),
+    )
+
+    async def desktop_drive(host, out, report):
+        await mcp_smoke.browser_playback(
+            host, 8783, "recording", out, stream_port=18880
+        )
+
+    monkeypatch.setattr(mcp_smoke, "desktop_drive", desktop_drive)
+    monkeypatch.setattr(
+        sys, "argv", ["mcp_smoke.py", "HOST", "--desktop", "--out", str(tmp_path)]
+    )
+
+    assert mcp_smoke.main() == 1
+    result = (tmp_path / "result.txt").read_text()
+    details = json.loads((tmp_path / "failure-details.json").read_text())
+    assert (
+        result
+        == "BLOCKED or FAIL Browser relay SSH connection failed; live MCP proof incomplete\n"
+    )
+    assert details == [{"type": "ProofError"}, {"type": "SystemExit"}]
+    assert capsys.readouterr().out == result
+    assert private_message not in result + json.dumps(details)
+    assert len(relays) == 1
+    assert relays[0].closed
+    assert not relays[0].control.parent.exists()
+
+
+def test_main_preserves_unrelated_system_exit(tmp_path, monkeypatch):
+    import sys
+
+    import mcp_smoke
+
+    error = SystemExit("synthetic unrelated exit")
+
+    async def desktop_drive(host, out, report):
+        raise error
+
+    monkeypatch.setattr(mcp_smoke, "Host", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mcp_smoke, "desktop_drive", desktop_drive)
+    monkeypatch.setattr(
+        sys, "argv", ["mcp_smoke.py", "HOST", "--desktop", "--out", str(tmp_path)]
+    )
+    with pytest.raises(SystemExit) as caught:
+        mcp_smoke.main()
+    assert caught.value is error
+    assert not (tmp_path / "result.txt").exists()
+    assert not (tmp_path / "failure-details.json").exists()
