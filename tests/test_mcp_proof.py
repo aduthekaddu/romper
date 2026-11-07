@@ -490,3 +490,255 @@ def test_main_preserves_unrelated_system_exit(tmp_path, monkeypatch):
     assert caught.value is error
     assert not (tmp_path / "result.txt").exists()
     assert not (tmp_path / "failure-details.json").exists()
+
+
+@pytest.fixture
+def clipboard_host(tmp_path):
+    import io
+    import json
+    import os
+    import pwd
+    import runpy
+    import subprocess
+    import sys
+    import tempfile
+    import time
+    from contextlib import redirect_stdout
+    from types import SimpleNamespace
+
+    from mcp_smoke import ProofError
+
+    from romper import desktop
+
+    class Host:
+        clipboard = b"original clipboard\n\x00\xff"
+        snapshot_failure = False
+        snapshot_timeout = False
+        restore_failure = False
+        readback_failure = False
+        mismatch = False
+        startup_failure = False
+        startup_hang = False
+        close_failure = False
+        stuck = False
+        alive = False
+        spawned = 0
+        reads = 0
+
+        def __init__(self):
+            self.writes = []
+            self.owners = []
+            self.directories = []
+            self.desktop_actions = []
+
+        def run(self, argv, **options):
+            output = b""
+            failed = False
+            if argv[0] == "xclip":
+                if "-out" in argv:
+                    self.reads += 1
+                    if self.snapshot_timeout:
+                        raise subprocess.TimeoutExpired(argv, 5)
+                    failed = self.snapshot_failure or (
+                        self.readback_failure and self.reads > 1
+                    )
+                    output = self.clipboard
+                else:
+                    assert options["stdout"] == subprocess.DEVNULL
+                    assert options["stderr"] == subprocess.DEVNULL
+                    assert options["start_new_session"]
+                    self.writes.append(options["input"])
+                    failed = self.restore_failure
+                    if not failed:
+                        self.clipboard = (
+                            b"different bytes" if self.mismatch else options["input"]
+                        )
+            elif argv[1] == "getmouselocation":
+                output = b"X=12\nY=34\n"
+            elif argv[1] == "getactivewindow":
+                output = b"5678\n"
+            elif argv[1] == "search":
+                output = b"1234\n"
+            result = subprocess.CompletedProcess(argv, int(failed), output, b"")
+            if options.get("check"):
+                result.check_returncode()
+            return result
+
+        def popen(self, argv, **options):
+            self.spawned += 1
+            self.alive = not self.startup_failure
+            directory = self.directories[-1]
+            if not self.startup_failure and not self.startup_hang:
+                (directory / "state.json").write_text(json.dumps({"text": ""}))
+            return SimpleNamespace(
+                pid=246810,
+                poll=lambda: None if self.alive else 0,
+                wait=lambda **kw: self.wait(),
+            )
+
+        def wait(self):
+            if self.alive:
+                raise subprocess.TimeoutExpired("proof GUI", 10)
+            return 0
+
+        def kill(self, pid, sig):
+            if not self.alive:
+                raise ProcessLookupError
+            if sig and not self.stuck:
+                self.alive = False
+
+        def desktop(self, display, argv):
+            self.desktop_actions.append(argv[1])
+            if argv[1] == "windowclose":
+                if not self.alive or self.close_failure:
+                    raise ProofError("Synthetic window close failed")
+                if not self.stuck:
+                    self.alive = False
+
+        def python(self, source, *args):
+            def create_directory(**options):
+                directory = tmp_path / str(len(self.directories))
+                directory.mkdir()
+                self.directories.append(directory)
+                return str(directory)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(sys, "argv", ["proof-host.py", *args])
+                patch.setattr(tempfile, "mkdtemp", create_directory)
+                patch.setattr(
+                    pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=123, pw_gid=456)
+                )
+                patch.setattr(
+                    os,
+                    "chown",
+                    lambda path, uid, gid: self.owners.append((path, uid, gid)),
+                )
+                patch.setattr(
+                    os,
+                    "fchown",
+                    lambda fd, uid, gid: self.owners.append(
+                        (self.directories[-1] / "clipboard.private", uid, gid)
+                    ),
+                )
+                patch.setattr(os, "kill", self.kill)
+                patch.setattr(os, "killpg", self.kill)
+                patch.setattr(time, "sleep", lambda _: None)
+                patch.setattr(desktop, "current_env", lambda **kw: {})
+                patch.setattr(desktop, "as_desktop_user", lambda argv, env: argv)
+                patch.setattr(subprocess, "run", self.run)
+                patch.setattr(subprocess, "Popen", self.popen)
+                script = tmp_path / "host.py"
+                script.write_text(source)
+                output = io.StringIO()
+                try:
+                    with redirect_stdout(output):
+                        runpy.run_path(str(script))
+                except BaseException as error:
+                    raise ProofError("Synthetic host command failed") from error
+                return output.getvalue().encode()
+
+    return Host()
+
+
+@pytest.mark.parametrize("failure", ["snapshot_failure", "snapshot_timeout"])
+def test_primary_clipboard_snapshot_failure_aborts_before_gui(clipboard_host, failure):
+    from mcp_smoke import ProofError, proof_window
+
+    setattr(clipboard_host, failure, True)
+    with pytest.raises(ProofError):
+        proof_window(clipboard_host, ":77")
+    assert clipboard_host.spawned == 0
+    assert not clipboard_host.writes
+    assert not list(clipboard_host.directories[0].glob("state.json"))
+
+
+@pytest.mark.parametrize("original", [b"", b"original clipboard\n\x00\xff"])
+@pytest.mark.parametrize("gui_exit", ["close", "died", "sigterm"])
+def test_parent_restores_exact_clipboard_after_gui_exit(
+    clipboard_host, original, gui_exit, capsys
+):
+    from pathlib import Path
+
+    from mcp_smoke import cleanup_window, proof_window
+
+    clipboard_host.clipboard = original
+    fixture = proof_window(clipboard_host, ":77")
+    saved = Path(fixture["directory"]) / "clipboard.private"
+    assert saved.read_bytes() == original
+    assert saved.stat().st_mode & 0o777 == 0o600
+    assert (saved, 0, 0) in clipboard_host.owners
+    assert original not in fixture.values()
+    clipboard_host.clipboard = b"proof clipboard"
+    if gui_exit == "died":
+        clipboard_host.alive = False
+    clipboard_host.close_failure = gui_exit == "sigterm"
+    cleanup_window(clipboard_host, fixture)
+    assert clipboard_host.clipboard == original
+    assert clipboard_host.writes == [original]
+    assert not saved.parent.exists()
+    assert "mousemove" in clipboard_host.desktop_actions
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(
+    "failure", ["restore_failure", "readback_failure", "mismatch", "stuck"]
+)
+def test_clipboard_cleanup_failure_retains_private_snapshot(clipboard_host, failure):
+    from pathlib import Path
+
+    from mcp_smoke import ProofError, cleanup_window, proof_window
+
+    original = clipboard_host.clipboard
+    fixture = proof_window(clipboard_host, ":77")
+    clipboard_host.clipboard = b"proof clipboard"
+    setattr(clipboard_host, failure, True)
+    with pytest.raises(ProofError) as caught:
+        cleanup_window(clipboard_host, fixture)
+    saved = Path(fixture["directory"]) / "clipboard.private"
+    assert saved.read_bytes() == original
+    assert saved.stat().st_mode & 0o777 == 0o600
+    assert "mousemove" in clipboard_host.desktop_actions
+    assert original.decode(errors="replace") not in str(caught.value)
+    if failure == "stuck":
+        assert not clipboard_host.writes
+
+
+def test_secondary_fixture_never_reads_or_restores_clipboard(clipboard_host):
+    from pathlib import Path
+
+    from mcp_smoke import cleanup_window, proof_window
+
+    clipboard_host.snapshot_failure = True
+    fixture = proof_window(clipboard_host, ":78")
+    assert clipboard_host.reads == 0
+    assert not (Path(fixture["directory"]) / "clipboard.private").exists()
+    cleanup_window(clipboard_host, fixture)
+    assert not clipboard_host.writes
+    assert not Path(fixture["directory"]).exists()
+
+
+def test_gui_startup_failure_removes_state_only_after_exit(clipboard_host):
+    from mcp_smoke import ProofError, proof_window
+
+    clipboard_host.startup_failure = True
+    with pytest.raises(ProofError):
+        proof_window(clipboard_host, ":77")
+    assert clipboard_host.spawned == 1
+    assert not clipboard_host.alive
+    assert not clipboard_host.writes
+    assert not clipboard_host.directories[0].exists()
+
+
+def test_gui_startup_timeout_retains_snapshot_if_gui_will_not_stop(clipboard_host):
+    from mcp_smoke import ProofError, proof_window
+
+    original = clipboard_host.clipboard
+    clipboard_host.startup_hang = True
+    clipboard_host.stuck = True
+    with pytest.raises(ProofError):
+        proof_window(clipboard_host, ":77")
+    assert clipboard_host.alive
+    assert not clipboard_host.writes
+    saved = clipboard_host.directories[0] / "clipboard.private"
+    assert saved.read_bytes() == original
+    assert saved.stat().st_mode & 0o777 == 0o600
