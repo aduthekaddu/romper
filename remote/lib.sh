@@ -143,11 +143,42 @@ table_exists() { nft list table inet romper >/dev/null 2>&1; }
 # run, which names it, until the owner removes it.
 ours_unit() { owned "$UNIT_DIR/$1"; }
 
+foreign_template_dropins() {
+  local manager compiled root directories directory snippets snippet prefix=${1%@*}
+  local patterns=(-name "${1/@./@*.}.d")
+  while [[ $prefix == *-* ]]; do
+    prefix=${prefix%-*}
+    patterns+=(-o -name "$prefix-.service.d")
+  done
+  manager=$(systemctl show -P UnitPath) || return 0
+  compiled=$(systemd-analyze --system unit-paths) || return 0
+  [[ -n $manager && -n $compiled ]] || return 0
+  while IFS= read -r root; do
+    [[ $root == /* && $root != *[[:space:]]* ]] || return 0
+    [[ -e $root || -L $root ]] || continue
+    [[ -d $root ]] || return 0
+    directories=$(find -H "$root" -mindepth 1 -maxdepth 1 \( "${patterns[@]}" \) -print) || return 0
+    [[ -n $directories ]] || continue
+    while IFS= read -r directory; do
+      [[ ! -L $directory && -d $directory ]] && owned "$directory" || return 0
+      snippets=$(find "$directory" -mindepth 1 -maxdepth 1 -name '*.conf' -print) || return 0
+      [[ -n $snippets ]] || continue
+      while IFS= read -r snippet; do
+        [[ ! -L $snippet && -f $snippet ]] && owned "$snippet" || return 0
+      done <<<"$snippets"
+    done <<<"$directories"
+  done <<<"${manager// /$'\n'}"$'\n'"$compiled"$'\n'"$UNIT_DIR"
+  return 1
+}
+
 # foreign_unit NAME succeeds unless systemd answers that no unit of that name
 # exists, or loads it from romper's own file. A question systemd does not
 # answer counts as foreign, so setup never shadows a unit it cannot see.
 foreign_unit() {
   local name=$1 query load fragment
+  if [[ $name == romper-display@.service || $name == romper-display-stream@.service ]]; then
+    foreign_template_dropins "$name" && return 0
+  fi
   query=${name/@./@romper-ownership-check.}
   load=$(systemctl show -P LoadState "$query") || return 0
   if [[ $load == not-found ]]; then
