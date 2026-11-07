@@ -158,7 +158,7 @@ if foreign_unit romper-display@.service; then echo foreign; else echo clear; fi
         (
             "romper-display@.service",
             "runtime",
-            "romper-display@78.service.d",
+            f"romper-display@{78}.service.d",
             "snippet",
             False,
             False,
@@ -166,7 +166,7 @@ if foreign_unit romper-display@.service; then echo foreign; else echo clear; fi
         (
             "romper-display-stream@.service",
             "vendor",
-            "romper-display-stream@199.service.d",
+            f"romper-display-stream@{199}.service.d",
             "snippet",
             False,
             False,
@@ -182,7 +182,7 @@ if foreign_unit romper-display@.service; then echo foreign; else echo clear; fi
         (
             "romper-display@.service",
             "runtime",
-            "romper-display@199.service.d",
+            f"romper-display@{199}.service.d",
             "snippet",
             True,
             False,
@@ -190,7 +190,7 @@ if foreign_unit romper-display@.service; then echo foreign; else echo clear; fi
         (
             "romper-display@.service",
             "admin",
-            "romper-display@78.service.d",
+            f"romper-display@{78}.service.d",
             "snippet",
             False,
             True,
@@ -198,7 +198,7 @@ if foreign_unit romper-display@.service; then echo foreign; else echo clear; fi
         (
             "romper-display-stream@.service",
             "admin",
-            "romper-display-stream@78.service.d",
+            f"romper-display-stream@{78}.service.d",
             "directory-link",
             False,
             True,
@@ -206,7 +206,7 @@ if foreign_unit romper-display@.service; then echo foreign; else echo clear; fi
         (
             "romper-display@.service",
             "vendor",
-            "romper-display@199.service.d",
+            f"romper-display@{199}.service.d",
             "dangling-directory-link",
             False,
             False,
@@ -214,7 +214,7 @@ if foreign_unit romper-display@.service; then echo foreign; else echo clear; fi
         (
             "romper-display@.service",
             "admin",
-            "romper-display@78.service.d",
+            f"romper-display@{78}.service.d",
             "snippet-link",
             False,
             True,
@@ -309,7 +309,7 @@ def test_template_install_accepts_clean_and_fully_owned_dropins(
     source.parent.mkdir(parents=True)
     source.write_text("[Unit]\nDescription=installed template\n")
     if owned_dropins:
-        directory = tmp_path / "vendor" / "romper-display-stream@199.service.d"
+        directory = tmp_path / "vendor" / f"romper-display-stream@{199}.service.d"
         directory.mkdir(parents=True)
         snippet = directory / "override.conf"
         snippet.write_text("[Service]\nEnvironment=OWNED=yes\n")
@@ -335,8 +335,8 @@ unit {name}
 def test_unrelated_and_global_dropins_do_not_block_setup(tmp_path):
     for name in (
         "service.d",
-        "other-display@78.service.d",
-        "romper-display-other@78.service.d",
+        f"other-display@{78}.service.d",
+        f"romper-display-other@{78}.service.d",
     ):
         directory = tmp_path / "admin" / name
         directory.mkdir(parents=True)
@@ -358,7 +358,7 @@ def test_template_path_discovery_failure_stops_setup(tmp_path, discovery):
 
 @pytest.mark.parametrize("listing", ["root", "snippets"])
 def test_template_path_listing_failure_stops_setup(tmp_path, listing):
-    directory = tmp_path / "admin" / "romper-display@78.service.d"
+    directory = tmp_path / "admin" / f"romper-display@{78}.service.d"
     directory.mkdir(parents=True)
     (tmp_path / "owned").write_text(f"{directory}\n")
     find = (
