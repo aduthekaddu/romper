@@ -127,23 +127,30 @@ class DisplayManager:
             for path in sorted(self.directory.glob("*.json"))
         ]
 
+    def _state(self, unit: str) -> str:
+        state = self._run(
+            "systemctl", "show", "--property=ActiveState", "--value", unit
+        ).stdout.strip()
+        if state not in {"active", "inactive", "failed"}:
+            raise ValueError("display unit state is unknown or changing")
+        return state
+
     def status(self, display: str = ":77") -> DisplaySession:
         if display == ":77":
-            self._run("systemctl", "is-active", "--quiet", display_unit(display))
-            return DisplaySession(
+            record = DisplaySession(
                 display, display_unit(display), "/run/romper", "/run/romper/Xauthority"
             )
-        return DisplaySession(**read_record(self._path(display)))
+        else:
+            record = DisplaySession(**read_record(self._path(display)))
+        if self._state(record.unit) != "active":
+            raise ValueError("display is not active")
+        return record
 
     def list(self) -> list[DisplaySession]:
-        result = self._records()
-        if (
-            self.runner(
-                ["systemctl", "is-active", "--quiet", "romper-desktop.service"],
-                capture_output=True,
-            ).returncode
-            == 0
-        ):
+        result = [
+            record for record in self._records() if self._state(record.unit) == "active"
+        ]
+        if self._state("romper-desktop.service") == "active":
             result.insert(
                 0,
                 DisplaySession(
@@ -162,27 +169,54 @@ class DisplayManager:
             raise ValueError("the primary desktop is managed by romper start")
         with state_lock(self.directory):
             if display is None:
-                display = next(
-                    (
-                        f":{n}"
-                        for n in range(78, 200)
-                        if not self._path(f":{n}").exists()
-                        and not (self.x11 / f"X{n}").exists()
-                        and not Path(f"/tmp/.X{n}-lock").exists()
-                    ),
-                    None,
-                )
+                for number in range(78, 200):
+                    candidate = f":{number}"
+                    path = self._path(candidate)
+                    if path.exists():
+                        record = DisplaySession(**read_record(path))
+                        if self._state(record.unit) == "active":
+                            continue
+                        if (
+                            stream_port is not None
+                            and stream_port != record.stream_port
+                        ):
+                            continue
+                    if (
+                        not (self.x11 / f"X{number}").exists()
+                        and not Path(f"/tmp/.X{number}-lock").exists()
+                    ):
+                        display = candidate
+                        break
                 if display is None:
                     raise ValueError("no display is free")
             path = self._path(display)
             number = display_number(display)
             if path.exists():
-                record = self.status(display)
+                record = DisplaySession(**read_record(path))
                 if stream_port is not None and stream_port != record.stream_port:
                     raise ValueError(
                         "display already exists with different stream settings"
                     )
-                self._run("systemctl", "is-active", "--quiet", record.unit)
+                state = self._state(record.unit)
+                if state != "active" and (
+                    (self.x11 / f"X{number}").exists()
+                    or Path(f"/tmp/.X{number}-lock").exists()
+                ):
+                    raise ValueError("display is already occupied")
+                if record.stream_port is not None:
+                    self._run(
+                        "nft",
+                        "add",
+                        "element",
+                        "inet",
+                        "romper",
+                        "display_ports",
+                        "{",
+                        str(record.stream_port),
+                        "}",
+                    )
+                if state != "active":
+                    self._run("systemctl", "start", record.unit)
                 if record.stream_port is not None:
                     self._run(
                         "systemctl", "start", f"romper-display-stream@{number}.service"
@@ -300,7 +334,7 @@ class DisplayManager:
             path = self._path(display)
             if not path.exists():
                 raise ValueError("display is not managed by romper")
-            record = self.status(display)
+            record = DisplaySession(**read_record(path))
             number = display_number(display)
             self._run(
                 "systemctl",

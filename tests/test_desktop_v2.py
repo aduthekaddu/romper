@@ -383,6 +383,9 @@ def test_display_start_is_idempotent_and_stop_removes_only_owned_state(tmp_path)
 
     def run(argv, **kwargs):
         calls.append(argv)
+        if argv[:2] == ["systemctl", "show"]:
+            state = "inactive" if argv[-1] == "romper-desktop.service" else "active"
+            return subprocess.CompletedProcess(argv, 0, state + "\n")
         return subprocess.CompletedProcess(argv, 0, "")
 
     manager = DisplayManager(
@@ -595,7 +598,7 @@ def test_failed_display_start_retains_ownership_until_cleanup_finishes(
     with pytest.raises(ValueError):
         manager.start(":78", stream_port=18880)
 
-    assert manager.status(":78").stream_port == 18880
+    assert json.loads((state / "78.json").read_text())["stream_port"] == 18880
     assert (state / "78.env").exists()
     assert "18880" in (state / "ports.nft").read_text()
     if cleanup_failure == "stop":
@@ -615,6 +618,8 @@ def test_display_start_retry_requires_its_optional_stream_to_start(
     stream_healthy = [True]
 
     def run(argv, **kwargs):
+        if argv[:2] == ["systemctl", "show"]:
+            return subprocess.CompletedProcess(argv, 0, "active\n")
         failed = (
             argv[:3] == ["systemctl", "start", f"romper-display-stream@{78}.service"]
             and not stream_healthy[0]
