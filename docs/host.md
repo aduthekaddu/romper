@@ -7,8 +7,8 @@
 - `[host] romper stop` stops both streams and keeps them off across reboots. The desktop session and its apps keep running. From the Mac, run `ssh HOST romper stop`.
 - `[host] romper start` starts streaming again.
 - `[host] romper backup now` creates an encrypted snapshot when backup is configured, unless backup is paused. See [Encrypted backup](backup.md).
-- `[host] sudo romper display start` starts an extra desktop. Use `[host] sudo romper display list` and `[host] sudo romper display status :78` to inspect it. `[host] sudo romper display stop :78` stops that extra desktop and its apps.
-- `[host] sudo romper record start --display :78` records an active desktop. `[host] sudo romper record list` shows recording IDs. `[host] sudo romper record stop ID` finishes one recording. See [Desktop control](mcp.md) for playback and limits.
+- `[host] sudo romper display start` starts an extra desktop and returns its display number. Replace `DISPLAY` below with that number. Use `[host] sudo romper display list` and `[host] sudo romper display status DISPLAY` to inspect it. `[host] sudo romper display stop DISPLAY` stops that extra desktop and its apps.
+- `[host] sudo romper record start --display DISPLAY` records that desktop. `[host] sudo romper record list` shows recording IDs. `[host] sudo romper record stop ID` finishes one recording. See [Desktop control](mcp.md) for playback and limits.
 - `[mac] uv run romper uninstall HOST` removes the units, the firewall table, `/opt/romper`, and the sudoers and polkit files that setup created, and nothing else of the same name. Add `--cloudflare` to also delete the Access app, tunnel, and DNS record setup created. It leaves the ones setup reused. It always keeps the account's Zero Trust team and one-time PIN login, which other Access apps may use. The `romper` account, its home directory, the packages romper installed, and Tailscale stay.
 
 ## What setup changes
