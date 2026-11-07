@@ -94,7 +94,10 @@ async def browser_playback(host, port, recording_id, out, *, stream_port=None):
         relay_host = RelayHost(host.remote.host, Path(temporary) / "ssh")
         servers = []
         try:
-            relay_host.open()
+            try:
+                relay_host.open()
+            except SystemExit as error:
+                raise ProofError("Browser relay SSH connection failed") from error
             relay = await relay_server(relay_host, port)
             servers.append(relay)
             stream = None
