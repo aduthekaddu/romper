@@ -13,13 +13,22 @@ id() {
 }
 useradd() { touch "$T/exists-${*: -1}"; mkdir -p "$T/home"; }
 table_exists() { [[ -e $T/table ]]; }
-# systemctl show -P LoadState|FragmentPath NAME, from files $T/load-NAME and
-# $T/fragment-NAME; a unit with no load file is not found.
 systemctl() {
-  local key=$3 name=$4
   [[ ! -e $T/systemd-down ]] || return 1
-  if [[ $key == LoadState ]]; then cat "$T/load-$name" 2>/dev/null || echo not-found
+  if [[ $1 == daemon-reload ]]; then touch "$T/reloaded"; return; fi
+  local key=$3 name=${4:-}
+  if [[ $key == UnitPath ]]; then
+    [[ ! -e $T/manager-paths-fail ]] || return 1
+    if [[ -e $T/manager-paths ]]; then cat "$T/manager-paths"
+    else printf '%s\\n' "$T/admin $T/runtime"; fi
+  elif [[ $key == LoadState ]]; then cat "$T/load-$name" 2>/dev/null || echo not-found
   else cat "$T/fragment-$name" 2>/dev/null || true; fi
+}
+systemd-analyze() {
+  [[ $* == '--system unit-paths' ]] || return 1
+  [[ ! -e $T/compiled-paths-fail ]] || return 1
+  if [[ -e $T/compiled-paths ]]; then cat "$T/compiled-paths"
+  else printf '%s\\n' "$T/vendor"; fi
 }
 # GNU stat -c '%U %a' and -c '%u' on any system, macOS included.
 stat() {
@@ -110,7 +119,8 @@ def test_template_ownership_queries_a_valid_instance(tmp_path, state):
         tmp_path,
         f"""
 systemctl() {{
-  local key=$3 name=$4
+  local key=$3 name=${{4:-}}
+  if [[ $key == UnitPath ]]; then echo "$T/admin $T/runtime"; return; fi
   [[ $name != *@.service ]] || return 1
   if [[ {state} == absent ]]; then
     echo not-found
@@ -132,6 +142,233 @@ if foreign_unit romper-display@.service; then echo foreign; else echo clear; fi
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == ("foreign" if state == "foreign" else "clear")
+
+
+@pytest.mark.parametrize(
+    "name,root,dropin,kind,owned_base,owned_directory",
+    [
+        (
+            "romper-display@.service",
+            "admin",
+            "romper-display@.service.d",
+            "empty",
+            False,
+            False,
+        ),
+        (
+            "romper-display@.service",
+            "runtime",
+            "romper-display@78.service.d",
+            "snippet",
+            False,
+            False,
+        ),
+        (
+            "romper-display-stream@.service",
+            "vendor",
+            "romper-display-stream@199.service.d",
+            "snippet",
+            False,
+            False,
+        ),
+        (
+            "romper-display-stream@.service",
+            "units",
+            "romper-display-stream@.service.d",
+            "snippet",
+            False,
+            False,
+        ),
+        (
+            "romper-display@.service",
+            "runtime",
+            "romper-display@199.service.d",
+            "snippet",
+            True,
+            False,
+        ),
+        (
+            "romper-display@.service",
+            "admin",
+            "romper-display@78.service.d",
+            "snippet",
+            False,
+            True,
+        ),
+        (
+            "romper-display-stream@.service",
+            "admin",
+            "romper-display-stream@78.service.d",
+            "directory-link",
+            False,
+            True,
+        ),
+        (
+            "romper-display@.service",
+            "vendor",
+            "romper-display@199.service.d",
+            "dangling-directory-link",
+            False,
+            False,
+        ),
+        (
+            "romper-display@.service",
+            "admin",
+            "romper-display@78.service.d",
+            "snippet-link",
+            False,
+            True,
+        ),
+        (
+            "romper-display-stream@.service",
+            "runtime",
+            "romper-display-.service.d",
+            "snippet",
+            False,
+            False,
+        ),
+        (
+            "romper-display@.service",
+            "vendor",
+            "romper-.service.d",
+            "snippet",
+            False,
+            False,
+        ),
+    ],
+)
+def test_template_dropins_stop_setup_before_any_write(
+    tmp_path, name, root, dropin, kind, owned_base, owned_directory
+):
+    directory = tmp_path / root / dropin
+    directory.parent.mkdir(parents=True)
+    ledger = ["unrelated-owned-path"]
+    if kind.endswith("directory-link"):
+        target = tmp_path / "foreign-target"
+        if kind == "directory-link":
+            target.mkdir()
+            (target / "override.conf").write_text("[Service]\nUser=root\n")
+        directory.symlink_to(target, target_is_directory=True)
+    else:
+        directory.mkdir()
+        if kind == "snippet-link":
+            snippet = directory / "override.conf"
+            snippet.symlink_to(tmp_path / "absent.conf")
+            ledger.append(str(snippet))
+        elif kind == "snippet":
+            (directory / "override.conf").write_text("[Service]\nUser=root\n")
+    if owned_directory:
+        ledger.append(str(directory))
+    destination = tmp_path / "units" / name
+    if owned_base:
+        destination.parent.mkdir(exist_ok=True)
+        destination.write_text("[Unit]\nDescription=existing owned template\n")
+        ledger.append(str(destination))
+        query = name.replace("@.", "@romper-ownership-check.")
+        (tmp_path / f"load-{query}").write_text("loaded\n")
+        (tmp_path / f"fragment-{query}").write_text(f"{destination}\n")
+    source = tmp_path / "remote" / "units" / name
+    source.parent.mkdir(parents=True)
+    source.write_text("[Unit]\nDescription=replacement\n")
+    owned = tmp_path / "owned"
+    owned.write_text("\n".join(ledger) + "\n")
+    before = {
+        path: (path.readlink() if path.is_symlink() else path.read_bytes())
+        for path in tmp_path.rglob("*")
+        if path.is_symlink() or path.is_file()
+    }
+    results = [
+        run(
+            tmp_path,
+            f"""
+ROMPER_REMOTE="$T/remote"
+put() {{ touch "$T/put-called"; mkdir -p "${{2%/*}}"; cp "$1" "$2"; }}
+{action}
+""",
+        )
+        for action in ("preflight", f"unit {name}")
+    ]
+    for result in results:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert name in result.stderr
+        assert not (tmp_path / "put-called").exists()
+        assert not (tmp_path / "reloaded").exists()
+        assert {
+            path: (path.readlink() if path.is_symlink() else path.read_bytes())
+            for path in tmp_path.rglob("*")
+            if path.is_symlink() or path.is_file()
+        } == before
+
+
+@pytest.mark.parametrize("owned_dropins", [False, True])
+def test_template_install_accepts_clean_and_fully_owned_dropins(
+    tmp_path, owned_dropins
+):
+    name = "romper-display-stream@.service"
+    source = tmp_path / "remote" / "units" / name
+    source.parent.mkdir(parents=True)
+    source.write_text("[Unit]\nDescription=installed template\n")
+    if owned_dropins:
+        directory = tmp_path / "vendor" / "romper-display-stream@199.service.d"
+        directory.mkdir(parents=True)
+        snippet = directory / "override.conf"
+        snippet.write_text("[Service]\nEnvironment=OWNED=yes\n")
+        (tmp_path / "owned").write_text(f"{directory}\n{snippet}\n")
+    result = run(
+        tmp_path,
+        f"""
+ROMPER_REMOTE="$T/remote"
+put() {{ touch "$T/put-called"; mkdir -p "${{2%/*}}"; cp "$1" "$2"; }}
+preflight
+unit {name}
+""",
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "units" / name).read_bytes() == source.read_bytes()
+    assert (tmp_path / "put-called").exists()
+    assert (tmp_path / "reloaded").exists()
+    assert (
+        str(tmp_path / "units" / name) in (tmp_path / "owned").read_text().splitlines()
+    )
+
+
+def test_unrelated_and_global_dropins_do_not_block_setup(tmp_path):
+    for name in (
+        "service.d",
+        "other-display@78.service.d",
+        "romper-display-other@78.service.d",
+    ):
+        directory = tmp_path / "admin" / name
+        directory.mkdir(parents=True)
+        (directory / "override.conf").write_text("[Service]\nEnvironment=POLICY=yes\n")
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "discovery",
+    ["manager-paths-fail", "compiled-paths-fail", "manager-paths", "compiled-paths"],
+)
+def test_template_path_discovery_failure_stops_setup(tmp_path, discovery):
+    (tmp_path / discovery).touch()
+    result = run(tmp_path, "preflight")
+    assert result.returncode == 1
+    assert "romper-display@.service" in result.stderr
+
+
+@pytest.mark.parametrize("listing", ["root", "snippets"])
+def test_template_path_listing_failure_stops_setup(tmp_path, listing):
+    directory = tmp_path / "admin" / "romper-display@78.service.d"
+    directory.mkdir(parents=True)
+    (tmp_path / "owned").write_text(f"{directory}\n")
+    find = (
+        "find() { return 1; }"
+        if listing == "root"
+        else 'find() { [[ $1 == -H ]] || return 1; command find "$@"; }'
+    )
+    result = run(tmp_path, f"{find}; preflight")
+    assert result.returncode == 1
+    assert "romper-display@.service" in result.stderr
 
 
 def test_preflight_refuses_a_home_folder_without_its_account(tmp_path):
