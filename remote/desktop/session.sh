@@ -7,7 +7,6 @@ set -euo pipefail
 : "${ROMPER_DISPLAY:?}" "${ROMPER_MAX_WIDTH:?}" "${ROMPER_MAX_HEIGHT:?}"
 export DISPLAY=$ROMPER_DISPLAY
 export XDG_RUNTIME_DIR=${ROMPER_RUNTIME:-/run/romper}
-export XAUTHORITY=$XDG_RUNTIME_DIR/Xauthority
 export XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=XFCE DESKTOP_SESSION=xfce
 # romper's desktop defaults come first; the owner's own changes in
 # ~/.config still win over them.
@@ -18,14 +17,20 @@ export XDG_DATA_DIRS=/opt/romper/share:/usr/local/share:/usr/share
 export LIBGL_ALWAYS_SOFTWARE=1
 export ROMPER_DISPLAY_GENERATION
 ROMPER_DISPLAY_GENERATION=$(mcookie)
+if [[ $DISPLAY != :77 ]]; then
+  export CHROME_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}/romper/displays/${DISPLAY#:}
+fi
 export GTK_MODULES=atk-bridge QT_ACCESSIBILITY=1 ACCESSIBILITY_ENABLED=1
 export AGENT_DESKTOP_HOME=$XDG_RUNTIME_DIR/agent-desktop
 mkdir -p "$AGENT_DESKTOP_HOME"
 chmod 700 "$AGENT_DESKTOP_HOME"
 
 umask 077
+rm -f -- "$XDG_RUNTIME_DIR"/Xauthority.*
+export XAUTHORITY=$XDG_RUNTIME_DIR/Xauthority.$ROMPER_DISPLAY_GENERATION
 : >"$XAUTHORITY"
 xauth -q -f "$XAUTHORITY" add "$DISPLAY" . "$(mcookie)"
+ln -sfn -- "${XAUTHORITY##*/}" "$XDG_RUNTIME_DIR/Xauthority"
 
 # Xvfb cannot grow past the size it starts with, so it starts at the largest
 # size the browser may ask for. Selkies then shrinks it to fit the window.

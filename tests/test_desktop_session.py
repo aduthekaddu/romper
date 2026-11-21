@@ -39,6 +39,7 @@ print(json.dumps({
     "session": {name: os.environ[name] for name in (
         "DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY", "AGENT_DESKTOP_HOME",
     )},
+    "chrome_config": os.environ.get("CHROME_CONFIG_HOME"),
 }))
 for directory, path, kind in zip(directories, state, ("config", "data")):
     directory.mkdir(parents=True, exist_ok=True)
@@ -46,17 +47,18 @@ for directory, path, kind in zip(directories, state, ("config", "data")):
 """
     )
     session = Path(__file__).resolve().parents[1] / "remote/desktop/session.sh"
-    setup, separator, _ = session.read_text().partition("\nxauth ")
+    setup, separator, _ = session.read_text().partition("\nXvfb ")
     assert separator, "The app must inherit the setup before X server startup."
 
-    def launch(display, value):
+    def launch(display, value, generation):
         runtime = tmp_path / f"display-{display}"
         runtime.mkdir(exist_ok=True)
         result = subprocess.run(
             [
                 "/bin/bash",
                 "-c",
-                'mcookie() { printf "%032d\\n" 1; }\n' + setup + '\nexec "$@"',
+                'mcookie() { printf "%032d\\n" "$TEST_GENERATION"; }\n'
+                "xauth() { :; }\n" + setup + '\nexec "$@"',
                 "session-test",
                 sys.executable,
                 "-I",
@@ -70,6 +72,7 @@ for directory, path, kind in zip(directories, state, ("config", "data")):
                 "ROMPER_MAX_WIDTH": "1280",
                 "ROMPER_MAX_HEIGHT": "720",
                 "ROMPER_ISOLATED": "true",
+                "TEST_GENERATION": str(generation),
                 **overrides,
             },
             check=True,
@@ -77,22 +80,30 @@ for directory, path, kind in zip(directories, state, ("config", "data")):
             text=True,
         )
         observed = json.loads(result.stdout)
-        assert observed["session"] == {
-            "DISPLAY": f":{display}",
-            "XDG_RUNTIME_DIR": str(runtime),
-            "XAUTHORITY": str(runtime / "Xauthority"),
-            "AGENT_DESKTOP_HOME": str(runtime / "agent-desktop"),
-        }
-        assert (runtime / "Xauthority").is_file()
+        session = observed["session"]
+        assert session["DISPLAY"] == f":{display}"
+        assert session["XDG_RUNTIME_DIR"] == str(runtime)
+        authority = Path(session["XAUTHORITY"])
+        assert authority.is_file()
+        assert (runtime / "Xauthority").resolve() == authority
+        assert session["AGENT_DESKTOP_HOME"] == str(runtime / "agent-desktop")
         assert (runtime / "agent-desktop").stat().st_mode & 0o777 == 0o700
-        return observed["saved"]
+        return observed["saved"], authority, observed["chrome_config"]
 
-    first = launch(78, "updated")
-    other = launch(79, "other")
+    _, primary_authority, primary_chrome = launch(77, "primary", 1)
+    _, restarted_primary, _ = launch(77, "primary", 2)
+    first, first_authority, first_chrome = launch(78, "updated", 3)
+    other, _, other_chrome = launch(79, "other", 4)
     shutil.rmtree(tmp_path / "display-78")
-    restarted = launch(78, "restarted")
+    restarted, restarted_authority, restarted_chrome = launch(78, "restarted", 5)
 
-    assert first == ["owner-config", "owner-data"]
+    assert primary_chrome is None
+    assert first_chrome and other_chrome and first_chrome != other_chrome
+    assert restarted_chrome == first_chrome
+    assert primary_authority != restarted_primary
+    assert not primary_authority.exists()
+    assert first_authority != restarted_authority
+    assert first == ["primary-config", "primary-data"]
     assert other == ["updated-config", "updated-data"]
     assert restarted == ["other-config", "other-data"]
     assert (config / "app-state").read_text() == "restarted-config"

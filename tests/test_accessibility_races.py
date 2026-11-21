@@ -22,7 +22,7 @@ def test_concurrent_trees_preserve_each_displays_control_ids():
                 assert first_finished.wait(timeout=5)
             return entries
 
-    def run(argv, display):
+    def run(argv, env):
         if "getactivewindow" in argv:
             return b"123"
         if "snapshot" in argv:
@@ -31,10 +31,12 @@ def test_concurrent_trees_preserve_each_displays_control_ids():
             return json.dumps(
                 {"data": {"tree": [{"ref": "e1", "name": "Save", "role": "button"}]}}
             ).encode()
-        actions.append((display, argv))
+        actions.append((env["DISPLAY"], argv))
         return b'{"ok":true}'
 
-    backend = Accessibility(run)
+    backend = Accessibility(
+        run, lambda display: {"DISPLAY": display, "ROMPER_DISPLAY_GENERATION": display}
+    )
     backend.references = InterleavedReferences()
 
     def inspect(display):
@@ -67,7 +69,7 @@ def test_action_rejects_display_recreated_during_inspection(recreate_during):
     snapshot_returned = False
     actions = []
 
-    def run(argv, display):
+    def run(argv, env):
         nonlocal generation, snapshot_returned
         if "getactivewindow" in argv:
             stage = "window_after" if snapshot_returned else "window_before"
@@ -82,10 +84,13 @@ def test_action_rejects_display_recreated_during_inspection(recreate_during):
             return json.dumps(
                 {"data": {"tree": [{"ref": "e1", "name": "Save", "role": "button"}]}}
             ).encode()
-        actions.append((display, argv))
+        actions.append((env["DISPLAY"], argv))
         return b'{"ok":true}'
 
-    backend = Accessibility(run, generation=lambda display: generation)
+    backend = Accessibility(
+        run,
+        lambda display: {"DISPLAY": display, "ROMPER_DISPLAY_GENERATION": generation},
+    )
     tree = backend.tree(":78")
     control_id = tree["controls"][0]["control_id"]
     inspecting_action = True

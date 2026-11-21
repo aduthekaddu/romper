@@ -50,6 +50,30 @@ def test_click_checks_display_bounds_and_scroll_uses_bounded_x_buttons(monkeypat
     assert calls[-1][0][-6:] == ["click", "--repeat", "3", "--delay", "20", "5"]
 
 
+def test_click_uses_one_session_for_its_geometry_and_input(monkeypatch):
+    from romper import desktop
+    from romper.mcp.tools import DesktopTools
+
+    authority = "/runtime/first"
+    used = []
+
+    def run(argv, **kwargs):
+        nonlocal authority
+        used.append(next(arg for arg in argv if arg.startswith("XAUTHORITY=")))
+        if "getdisplaygeometry" in argv:
+            authority = "/runtime/replacement"
+            return subprocess.CompletedProcess(argv, 0, b"1920 1080\n")
+        return subprocess.CompletedProcess(argv, 0, b"")
+
+    monkeypatch.setattr(
+        desktop,
+        "current_env",
+        lambda **kwargs: {"DISPLAY": ":78", "XAUTHORITY": authority},
+    )
+    DesktopTools(runner=run).click(40, 50, display=":78")
+    assert used == ["XAUTHORITY=/runtime/first"] * 2
+
+
 def test_launch_app_rejects_unlisted_or_uninstalled_catalog_ids(monkeypatch):
     from romper import apps
 

@@ -228,10 +228,7 @@ class DesktopTools:
         from romper.mcp.accessibility import Accessibility
 
         self.runner = runner
-        self.accessibility = Accessibility(
-            lambda argv, display: self._run(argv, display=display),
-            generation=lambda display: self._env(display)["ROMPER_DISPLAY_GENERATION"],
-        )
+        self.accessibility = Accessibility(self._run, self._env)
 
     def _env(self, display: str):
         return desktop.current_env(display=display)
@@ -239,12 +236,12 @@ class DesktopTools:
     def _run(
         self,
         argv: list[str],
+        env: dict[str, str],
         *,
         data: bytes | None = None,
-        display: str = ":77",
         capture_output: bool = True,
     ) -> bytes:
-        command = desktop.as_desktop_user(argv, self._env(display))
+        command = desktop.as_desktop_user(argv, env)
         output = (
             {"capture_output": True}
             if capture_output
@@ -258,20 +255,21 @@ class DesktopTools:
     def screenshot(self, display: str = ":77") -> bytes:
         Screenshot(display=display)
         return self._run(
-            [sys.executable, "-I", "-m", "romper.mcp.capture"], display=display
+            [sys.executable, "-I", "-m", "romper.mcp.capture"], self._env(display)
         )
 
-    def _bounds(self, x, y, display):
+    def _bounds(self, x, y, env):
         width, height = map(
-            int, self._run(["xdotool", "getdisplaygeometry"], display=display).split()
+            int, self._run(["xdotool", "getdisplaygeometry"], env).split()
         )
         if x >= width or y >= height:
             raise ValueError("position is outside the desktop")
 
     def _gesture(self, args: Click, count: int = 1, end: tuple[int, int] | None = None):
-        self._bounds(args.x, args.y, args.display)
+        env = self._env(args.display)
+        self._bounds(args.x, args.y, env)
         if end:
-            self._bounds(*end, args.display)
+            self._bounds(*end, env)
         number = {"left": "1", "middle": "2", "right": "3"}[args.button]
         down = [item for modifier in args.modifiers for item in ("keydown", modifier)]
         up = [
@@ -309,12 +307,12 @@ class DesktopTools:
                     *action,
                     *up,
                 ],
-                display=args.display,
+                env,
             )
         finally:
             if down or end:
                 release = ["mouseup", number] if end else []
-                self._run(["xdotool", *release, *up], display=args.display)
+                self._run(["xdotool", *release, *up], env)
 
     def click(
         self, x: int, y: int, button: str = "left", modifiers=None, display=":77"
@@ -337,8 +335,9 @@ class DesktopTools:
 
     def move(self, x, y, display=":77"):
         args = Move(x=x, y=y, display=display)
-        self._bounds(args.x, args.y, display)
-        self._run(["xdotool", "mousemove", "--sync", str(x), str(y)], display=display)
+        env = self._env(args.display)
+        self._bounds(args.x, args.y, env)
+        self._run(["xdotool", "mousemove", "--sync", str(x), str(y)], env)
 
     def drag(self, x, y, to_x, to_y, button="left", modifiers=None, display=":77"):
         args = Drag(
@@ -356,20 +355,20 @@ class DesktopTools:
         args = Type(text=text, display=display)
         self._run(
             ["xdotool", "type", "--clearmodifiers", "--delay", "1", "--file", "-"],
+            self._env(display),
             data=args.text.encode(),
-            display=display,
         )
 
     def key(self, keys: str, display=":77"):
         args = Key(keys=keys, display=display)
-        self._run(["xdotool", "key", "--clearmodifiers", args.keys], display=display)
+        self._run(["xdotool", "key", "--clearmodifiers", args.keys], self._env(display))
 
     def scroll(self, direction: str, amount: int = 1, display=":77"):
         args = Scroll(direction=direction, amount=amount, display=display)
         button = {"up": "4", "down": "5", "left": "6", "right": "7"}[args.direction]
         self._run(
             ["xdotool", "click", "--repeat", str(args.amount), "--delay", "20", button],
-            display=display,
+            self._env(display),
         )
 
     def windows(
@@ -391,9 +390,8 @@ class DesktopTools:
             height=height,
             display=display,
         )
-        available = self._run(
-            ["xprop", "-root", "_NET_CLIENT_LIST"], display=display
-        ).decode()
+        env = self._env(display)
+        available = self._run(["xprop", "-root", "_NET_CLIENT_LIST"], env).decode()
         import re
 
         ids = [int(value, 16) for value in re.findall(r"0x[0-9a-fA-F]+", available)]
@@ -401,9 +399,7 @@ class DesktopTools:
             return [
                 {
                     "id": ident,
-                    "name": self._run(
-                        ["xdotool", "getwindowname", str(ident)], display=display
-                    )
+                    "name": self._run(["xdotool", "getwindowname", str(ident)], env)
                     .decode(errors="replace")
                     .strip(),
                 }
@@ -417,7 +413,7 @@ class DesktopTools:
             "resize": ["windowsize", str(window), str(width), str(height)],
             "close": ["windowclose", str(window)],
         }[action]
-        self._run(["xdotool", *command], display=display)
+        self._run(["xdotool", *command], env)
 
     def clipboard(self, action="read", text=None, display=":77"):
         args = Clipboard(action=action, text=text, display=display)
@@ -490,8 +486,8 @@ class DesktopTools:
             return output.decode(errors="replace")
         self._run(
             ["xclip", "-selection", "clipboard", "-in", "-loops", "0", "-silent"],
+            self._env(display),
             data=args.text.encode(),
-            display=display,
             capture_output=False,
         )
 

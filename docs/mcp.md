@@ -57,7 +57,9 @@ Use `a11y_tree` before an accessibility action. If the active window or tree cha
 
 `display_create` starts an isolated Xvfb and Xfce session. `display_list` shows the available displays. Pass the returned display to desktop tools, then call `display_stop` when finished. The primary browser display stays on `:77`.
 
-The host CLI exposes the same lifecycle through `[host] sudo romper display start`, `list`, `status`, and `stop`. Extra displays have separate session buses, Xauthority cookies, pointers, focused windows, and clipboards. All displays share the `romper` account's files and app credentials. They separate input between agents, but do not isolate untrusted clients.
+The host CLI exposes the same lifecycle through `[host] sudo romper display start`, `list`, `status`, and `stop`. Extra displays have separate session buses, Xauthority cookies, pointers, focused windows, and clipboards. An input action stays on the session that it selected. If the session ends during the action, the action can fail, and a replacement session will receive no input from it.
+
+All displays share the `romper` account's files and most app credentials. Chrome keeps a persistent profile for each extra display number and uses the account's usual profile on the primary display. The displays separate input between agents and share the same account permissions.
 
 An extra display can have an optional Selkies stream port on loopback. Creating it does not publish a new Cloudflare or Tailscale route. Check `[host] sudo romper display start --help` for the stream option.
 

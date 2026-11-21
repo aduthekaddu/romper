@@ -257,7 +257,7 @@ def test_a11y_reference_rejects_tree_and_window_changes():
         actions.append(argv)
         return b'{"data":{"ok":true}}'
 
-    backend = Accessibility(run)
+    backend = Accessibility(run, lambda display: {"ROMPER_DISPLAY_GENERATION": display})
     ref = backend.tree(":78")["controls"][0]["control_id"]
     backend.action(":78", ref, "click")
     assert len(actions) == 1
@@ -342,8 +342,16 @@ def test_selected_display_keeps_its_own_bus_cookie_and_runtime(tmp_path):
     for pid, display in ((101, ":77"), (102, ":78")):
         directory = tmp_path / str(pid)
         directory.mkdir()
+        variables = {
+            "DISPLAY": display,
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/bus/{pid}",
+            "XAUTHORITY": f"/run/romper/{pid}/Xauthority",
+            "XDG_RUNTIME_DIR": f"/run/romper/{pid}",
+        }
+        if display == ":78":
+            variables["CHROME_CONFIG_HOME"] = "/home/romper/.config/romper/displays/78"
         (directory / "environ").write_bytes(
-            f"DISPLAY={display}\0DBUS_SESSION_BUS_ADDRESS=unix:path=/bus/{pid}\0XAUTHORITY=/run/romper/{pid}/Xauthority\0XDG_RUNTIME_DIR=/run/romper/{pid}\0".encode()
+            "".join(f"{key}={value}\0" for key, value in variables.items()).encode()
         )
 
     def run(argv, **kwargs):
@@ -353,6 +361,7 @@ def test_selected_display_keeps_its_own_bus_cookie_and_runtime(tmp_path):
     assert env["DISPLAY"] == ":78"
     assert env["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/bus/102"
     assert env["XAUTHORITY"] == "/run/romper/102/Xauthority"
+    assert env["CHROME_CONFIG_HOME"] == "/home/romper/.config/romper/displays/78"
     with pytest.raises(desktop.DesktopError):
         desktop.current_env(run, display=":79", proc=tmp_path)
 
@@ -464,7 +473,9 @@ def test_a11y_reference_rejects_a_recreated_display_with_identical_tree():
         actions.append(argv)
         return b'{"ok":true}'
 
-    backend = Accessibility(run, generation=lambda display: generation[0])
+    backend = Accessibility(
+        run, lambda display: {"ROMPER_DISPLAY_GENERATION": generation[0]}
+    )
     ref = backend.tree(":78")["controls"][0]["control_id"]
     generation[0] = "second"
     with pytest.raises(ValueError):
