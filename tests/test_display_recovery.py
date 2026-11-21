@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from romper.display import DisplayManager, DisplaySession
+from romper.provision import host
 
 
 class FirewallRunner:
@@ -105,9 +106,9 @@ def owned_display(tmp_path):
         stream_port=18880,
     )
     record = directory / "78.json"
-    record.write_text(json.dumps(asdict(session)))
+    host.write_json(record, asdict(session))
     env = directory / "78.env"
-    env.write_text("ROMPER_DISPLAY=:78\nROMPER_STREAM_PORT=18880\n")
+    host.write_private(env, b"ROMPER_DISPLAY=:78\nROMPER_STREAM_PORT=18880\n")
     return directory, record, env
 
 

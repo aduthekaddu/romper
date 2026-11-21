@@ -436,6 +436,7 @@ def test_recording_web_serves_byte_ranges_and_rejects_symlinks(tmp_path):
     ident = "a" * 32
     video = tmp_path / f"{ident}.mp4"
     video.write_bytes(b"0123456789")
+    video.chmod(0o640)
     recorder.save(
         Recording(id=ident, display=":78", state="complete", started=1, duration=30)
     )
