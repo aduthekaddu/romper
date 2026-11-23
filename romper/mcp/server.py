@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 import logging
 import os
 import socket
@@ -20,6 +21,7 @@ from starlette.routing import Route
 
 from romper import apps, catalog, desktop
 from romper.config import Config
+from romper.display import display_number
 from romper.mcp.audit import Audit
 from romper.mcp.tokens import Tokens
 from romper.mcp.tools import TOOLS, DesktopTools
@@ -27,6 +29,7 @@ from romper.usage.store import Ledger
 from romper.web.server import private_sync_endpoint
 
 PRINCIPAL: ContextVar[str] = ContextVar("mcp_token_name")
+EXEC_ALLOWED: ContextVar[bool] = ContextVar("mcp_exec_allowed", default=False)
 SOCKET = Path("/run/romper-mcp/http.sock")
 
 
@@ -42,20 +45,28 @@ class BearerGate:
             value for key, value in scope["headers"] if key.lower() == b"authorization"
         ]
         name = None
+        can_exec = False
         required_scope = "usage-sync" if scope["path"] == "/usage-sync" else "mcp"
         if len(headers) == 1:
             scheme, _, bearer = headers[0].decode("latin1").partition(" ")
             if scheme.lower() == "bearer" and bearer and " " not in bearer:
                 name = self.tokens.authenticate(bearer, scope=required_scope)
+                can_exec = (
+                    self.tokens.authenticate(bearer, scope="mcp:exec") == name
+                    if name
+                    else False
+                )
         if name is None:
             response = Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
             return await response(scope, receive, send)
         reset = PRINCIPAL.set(name)
+        exec_reset = EXEC_ALLOWED.set(can_exec)
         scope["state"] = {**scope.get("state", {}), "token_name": name}
         try:
             return await self.app(scope, receive, send)
         finally:
             PRINCIPAL.reset(reset)
+            EXEC_ALLOWED.reset(exec_reset)
 
 
 def create_app(
@@ -69,7 +80,7 @@ def create_app(
     ledger: Ledger | None = None,
 ):
     server = Server("romper")
-    lock = anyio.Lock()
+    locks: dict[str, anyio.Lock] = {}
 
     @server.list_tools()
     async def list_tools():
@@ -85,6 +96,24 @@ def create_app(
     @server.call_tool(validate_input=False)
     async def call_tool(name: str, arguments: dict):
         try:
+            target = arguments.get("display", ":77")
+            try:
+                display_number(target)
+                lock_key = target
+            except ValueError:
+                lock_key = "invalid"
+            if name == "exec":
+                lock_key = "exec"
+            elif name in {
+                "display_create",
+                "display_list",
+                "display_stop",
+                "record_start",
+                "record_stop",
+                "record_list",
+            }:
+                lock_key = "lifecycle"
+            lock = locks.setdefault(lock_key, anyio.Lock())
             async with lock:
                 await anyio.to_thread.run_sync(
                     audit.record, PRINCIPAL.get(), name, arguments
@@ -92,7 +121,11 @@ def create_app(
                 spec = TOOLS.get(name)
                 if spec is None:
                     raise ValueError("unknown tool")
-                values = spec.arguments.model_validate(arguments).model_dump()
+                if name == "exec" and not EXEC_ALLOWED.get():
+                    raise ValueError("mcp:exec scope is required")
+                values = spec.arguments.model_validate(arguments).model_dump(
+                    exclude_unset=True
+                )
                 result = await anyio.to_thread.run_sync(
                     lambda: getattr(tools, name)(**values)
                 )
@@ -106,7 +139,14 @@ def create_app(
                 ]
             return [
                 types.TextContent(
-                    type="text", text="OK" if result is None else str(result)
+                    type="text",
+                    text="OK"
+                    if result is None
+                    else (
+                        json.dumps(result)
+                        if isinstance(result, (dict, list))
+                        else str(result)
+                    ),
                 )
             ]
         except (

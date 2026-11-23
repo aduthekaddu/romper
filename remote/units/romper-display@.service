@@ -1,0 +1,18 @@
+[Unit]
+Description=romper isolated desktop :%i
+Requires=romper-firewall.service
+After=romper-firewall.service
+
+[Service]
+Type=exec
+User=romper
+Group=romper
+WorkingDirectory=~
+EnvironmentFile=/etc/romper/romper.env
+EnvironmentFile=/run/romper-displays/%i.env
+RuntimeDirectory=romper/display-%i
+RuntimeDirectoryMode=0700
+ExecStart=/opt/romper/libexec/desktop-session
+ExecStartPost=+/opt/romper/tools/romper/bin/python -I -m romper.display :%i
+KillMode=control-group
+TimeoutStartSec=120

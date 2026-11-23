@@ -37,6 +37,7 @@ cat >"$rules" <<RULES
 table inet romper
 delete table inet romper
 table inet romper {
+  include "/run/romper-displays/ports.nft"
   set ports {
     type inet_service
     elements = { $ROMPER_STREAM_PORT, $ROMPER_TUNNEL_METRICS_PORT, $ROMPER_MCP_PORT, $ROMPER_WEB_PORT$fast_port }
@@ -46,6 +47,8 @@ $fast_rule
     type filter hook output priority filter; policy accept;
     tcp dport @ports ip daddr 127.0.0.0/8 meta skuid != { $romper_uid, $tunnel_uid } counter reject with tcp reset
     tcp dport @ports ip6 daddr ::1 meta skuid != { $romper_uid, $tunnel_uid } counter reject with tcp reset
+    tcp dport @display_ports ip daddr 127.0.0.0/8 meta skuid != { $romper_uid, $tunnel_uid } counter reject with tcp reset
+    tcp dport @display_ports ip6 daddr ::1 meta skuid != { $romper_uid, $tunnel_uid } counter reject with tcp reset
   }
 }
 RULES

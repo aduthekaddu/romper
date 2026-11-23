@@ -50,9 +50,9 @@ Read the [slice 1 brief](../../../../docs/slices/v2-01-agents.md). When implemen
 
 ## v2 slice 2, human desktop MCP, per-agent displays, and session recording
 
-Read the [slice 2 brief](../../../../docs/slices/v2-02-desktop.md). When implemented, promote its Level 3 steps into [mcp.md](../features/mcp.md).
+Read the [slice 2 brief](../../../../docs/slices/v2-02-desktop.md) and the [desktop proof recipe](../features/mcp.md#v2-desktop-displays-and-recordings).
 
-- `[mac] uv run --locked python tests/mcp_smoke.py HOST --out "$proof/mcp"` exercises `a11y_tree`, `a11y_action`, `move`, `double_click`, `triple_click`, `drag`, `windows`, `clipboard`, `display_create`, `display_list`, `display_stop`, `record_start`, `record_stop`, and `record_list`, alongside `[host] sudo romper display start|stop|list|status` and `[host] sudo romper record start|stop|list`.
+- `[mac] uv run --locked --group smoke python tests/mcp_smoke.py HOST --desktop --out "$proof/mcp"` exercises `a11y_tree`, `a11y_action`, `move`, `double_click`, `triple_click`, `drag`, `windows`, `clipboard`, `display_create`, `display_list`, `display_stop`, `record_start`, `record_stop`, and `record_list`, alongside `[host] sudo romper display start|stop|list|status` and `[host] sudo romper record start|stop|list`.
 - Two concurrent agent sessions on separate displays (`:77` and `:78`) act simultaneously without cross-display window, pointer, or clipboard interference.
 - `exec` is refused with HTTP 403 or a tool refusal unless the token carries `mcp:exec`, and the command length, UTF-8 SHA256, working directory, and token name are written to `/var/log/romper/mcp-audit.jsonl` before execution.
 - Recorded `.mp4` files under `/var/lib/romper/recordings/` validate via `ffprobe` and play back through `romper-web`.

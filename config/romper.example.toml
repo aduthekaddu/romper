@@ -36,6 +36,11 @@ web = 8783
 # fast_https = 8444   # Tailscale Serve HTTPS
 # fast_media = 8785   # WebRTC media UDP on the tailnet
 
+[recording]
+max_duration = 3600
+max_bytes = 5368709120
+max_age = 604800
+
 [fast_lane]
 # Anyone allowed to connect on the tailnet can drive the desktop.
 # If agent_root is true, that also means root on the host.
