@@ -89,8 +89,43 @@ class Recorder:
             ):
                 raise ValueError("unsafe recording metadata")
             record = Recording(**json.load(handle))
-        if record.id != ident or record.state not in {"running", "complete", "failed"}:
+        if (
+            record.id != ident
+            or record.state not in ("running", "complete", "failed")
+            or type(record.started) not in (int, float)
+            or not 0 <= record.started < float("inf")
+            or type(record.limit_bytes) is not int
+            or record.limit_bytes < 0
+        ):
             raise ValueError("invalid recording metadata")
+        return record
+
+    def _mark_interrupted(self, ident):
+        record = self.get(ident)
+        if record.state == "running":
+            record = replace(record, state="failed")
+            self.save(record)
+        return record
+
+    def _reconcile(self, record):
+        if record.state == "running":
+            result = self.runner(
+                [
+                    "systemctl",
+                    "show",
+                    "--property=ActiveState",
+                    "--value",
+                    f"romper-record-{record.id}.service",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if result.returncode == 0 and result.stdout.strip() in {
+                "inactive",
+                "failed",
+            }:
+                return self._mark_interrupted(record.id)
         return record
 
     def list(self):
@@ -104,26 +139,11 @@ class Recorder:
         for path in self.directory.glob("*.json"):
             try:
                 record = self.get(path.stem)
-                if record.state == "running" and os.geteuid() == 0:
-                    state = self.runner(
-                        [
-                            "systemctl",
-                            "show",
-                            "--property=ActiveState",
-                            "--value",
-                            f"romper-record-{record.id}.service",
-                        ],
-                        capture_output=True,
-                        text=True,
-                    ).stdout.strip()
-                    if state in {"inactive", "failed"}:
-                        record = self.get(path.stem)
-                        if record.state == "running":
-                            record = replace(record, state="failed")
-                            self.save(record)
-                records.append(record)
             except (OSError, ValueError, TypeError):
                 continue
+            if os.geteuid() == 0:
+                record = self._reconcile(record)
+            records.append(record)
         return sorted(records, key=lambda record: record.started, reverse=True)
 
     def video(self, ident):
@@ -141,29 +161,30 @@ class Recorder:
         return path
 
     def _prune(self, reserve=0):
-        self._list()
-        records = [self.get(path.stem) for path in self.directory.glob("*.json")]
+        records = self._list()
         sizes = {}
-        for record in records:
-            path = self.directory / f"{record.id}.mp4"
-            if path.is_symlink():
-                raise ValueError("unsafe recording file")
-            size = path.stat().st_size if path.exists() else 0
-            sizes[record.id] = (
-                max(size, record.limit_bytes) if record.state == "running" else size
-            )
+        unsafe = set()
+        for path in self.directory.glob("*.mp4"):
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode):
+                sizes[path.stem] = info.st_size
+            else:
+                unsafe.add(path.stem)
         total = sum(sizes.values())
-        for record in sorted(records, key=lambda item: item.started):
+        for record in records:
             if record.state == "running":
+                total += max(0, record.limit_bytes - sizes.get(record.id, 0))
+        for record in sorted(records, key=lambda item: item.started):
+            if record.state == "running" or record.id in unsafe:
                 continue
             if (
                 total + reserve <= self.policy.max_bytes
-                and time.time() - record.started <= self.policy.max_age
+                and record.started >= time.time() - self.policy.max_age
             ):
                 continue
             (self.directory / f"{record.id}.mp4").unlink(missing_ok=True)
             self._path(record.id).unlink()
-            total -= sizes[record.id]
+            total -= sizes.get(record.id, 0)
         return total
 
     def prune(self):
@@ -224,9 +245,8 @@ class Recorder:
                 except (OSError, subprocess.SubprocessError):
                     pass
                 else:
-                    current = self.get(record.id)
-                    if stopped.returncode == 0 and current.state == "running":
-                        self.save(replace(current, state="failed"))
+                    if stopped.returncode == 0:
+                        self._mark_interrupted(record.id)
                 raise
             if result.returncode:
                 self.save(replace(record, state="failed"))
@@ -243,9 +263,12 @@ class Recorder:
                 capture_output=True,
                 timeout=45,
             )
-            if result.returncode:
+            if result.returncode == 0:
+                return self._mark_interrupted(ident)
+            record = self._reconcile(self.get(ident))
+            if record.state == "running":
                 raise ValueError("recorder failed to stop")
-            return self.get(ident)
+            return record
 
 
 def valid_video(path: Path, *, runner=subprocess.run) -> bool:

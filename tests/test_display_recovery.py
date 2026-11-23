@@ -195,12 +195,31 @@ def test_start_reuses_inactive_owned_display_before_new_slot(owned_display, tmp_
     runner = StatefulDisplayRunner("inactive")
     manager = DisplayManager(directory=directory, runner=runner, x11=x11)
 
-    session = manager.start()
+    session = manager.start(stream_port=18880)
 
     assert session.display == ":78"
     assert runner.units[session.unit] == "active"
     assert foreign_socket.read_text() == "foreign"
     assert not (directory / "79.json").exists()
+
+
+def test_allocate_unstreamed_display_skips_inactive_streamed_slot(
+    owned_display, tmp_path
+):
+    directory, record, env = owned_display
+    originals = {path: path.read_bytes() for path in (record, env)}
+    runner = StatefulDisplayRunner("inactive")
+    runner.ports.clear()
+    manager = DisplayManager(directory=directory, runner=runner, x11=tmp_path / "x11")
+
+    session = manager.start()
+
+    assert session.display == ":79"
+    assert session.stream_port is None
+    assert manager.status(":79") == session
+    assert runner.units[f"romper-display-stream@{78}.service"] == "inactive"
+    assert runner.ports == set()
+    assert {path: path.read_bytes() for path in originals} == originals
 
 
 def test_start_does_not_recover_owned_slot_occupied_by_foreign_x11(

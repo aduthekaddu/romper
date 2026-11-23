@@ -176,10 +176,7 @@ class DisplayManager:
                         record = DisplaySession(**read_record(path))
                         if self._state(record.unit) == "active":
                             continue
-                        if (
-                            stream_port is not None
-                            and stream_port != record.stream_port
-                        ):
+                        if stream_port != record.stream_port:
                             continue
                     if (
                         not (self.x11 / f"X{number}").exists()
