@@ -424,7 +424,11 @@ def test_relay_rate_limits_each_agent(relay):
 
 def test_relay_refuses_other_users(relay):
     relay.peer_uid = ROMPER + 1
-    reply = notify.send(notify.Event("claude", "permission"), relay.path)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(3)
+        client.connect(str(relay.path))
+        with client.makefile("rb") as response:
+            reply = json.loads(response.readline())
     assert reply == {"accepted": False, "reason": "forbidden"}
     assert not relay.delivered.wait(0.3)
 
