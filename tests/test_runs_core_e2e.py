@@ -2,11 +2,13 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1536,3 +1538,461 @@ def test_capture_refuses_fixture_fifo_after_worker(
     assert record.get("prompt") == _prompt_digest(prompt)
     audit_time = _parse_utc(record.get("time"))
     assert audit_time <= event_times[0]
+
+
+SHOW_OBSERVER_SCRIPT = Path(__file__).resolve().with_name("_runs_cli_show_observer.py")
+COHERENT_SHOW_READ_TRACE = {
+    "events_queried": True,
+    "events_queried_in_transaction": True,
+    "explicit_begin_before_reads": True,
+    "file_uri": True,
+    "mode_ro": True,
+    "no_immutable_param": True,
+    "query_only_enabled": True,
+    "runs_and_events_same_transaction": True,
+    "runs_queried": True,
+    "runs_queried_in_transaction": True,
+    "single_connection": True,
+    "used_uri": True,
+}
+
+
+def _read_pipe_line(fd: int, *, timeout: float, max_bytes: int = 256) -> str:
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    selector = selectors.DefaultSelector()
+    selector.register(fd, selectors.EVENT_READ)
+    try:
+        while b"\n" not in buf and len(buf) < max_bytes:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, "timed out waiting for pre-settlement ready pipe"
+            assert selector.select(timeout=remaining), (
+                "timed out waiting for pre-settlement ready pipe"
+            )
+            chunk = os.read(fd, max_bytes - len(buf))
+            if not chunk:
+                break
+            buf.extend(chunk)
+    finally:
+        selector.unregister(fd)
+        selector.close()
+    return buf.decode("utf-8")
+
+
+def _write_pipe_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        count = os.write(fd, view[written:])
+        assert count > 0, "short write on pre-settlement release pipe"
+        written += count
+
+
+def _show_run_observed(
+    runs_env: LocalRunsEnv,
+    *,
+    run_id: str,
+    observer_path: Path,
+    timeout: float = CLI_TIMEOUT_SECONDS,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, bool]]:
+    assert SHOW_OBSERVER_SCRIPT.is_file() and not SHOW_OBSERVER_SCRIPT.is_symlink()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-P",
+            str(SHOW_OBSERVER_SCRIPT),
+            "--mode",
+            "observe-show",
+            "--observer",
+            str(observer_path),
+            "--romper-bin",
+            str(_romper_executable()),
+            "--",
+            "run",
+            "show",
+            run_id,
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=timeout,
+    )
+    assert observer_path.is_file() and not observer_path.is_symlink(), (
+        f"show SQLite observer did not write trace output:\n{_cli_output(result)}"
+    )
+    raw_trace = json.loads(observer_path.read_text(encoding="utf-8"))
+    assert isinstance(raw_trace, dict)
+    assert all(
+        isinstance(key, str) and isinstance(value, bool)
+        for key, value in raw_trace.items()
+    ), raw_trace
+    return result, raw_trace
+
+
+def test_show_uses_coherent_read_snapshot(
+    runs_env: LocalRunsEnv,
+    tmp_path: Path,
+) -> None:
+    assert SHOW_OBSERVER_SCRIPT.is_file() and not SHOW_OBSERVER_SCRIPT.is_symlink()
+    prompt = "SYNTHETIC-COHERENT-SHOW-PROOF"
+    running_observer_path = tmp_path.resolve() / "show-running-trace.json"
+    completed_observer_path = tmp_path.resolve() / "show-completed-trace.json"
+
+    ready_r, ready_w = os.pipe()
+    release_r, release_w = os.pipe()
+    creator: subprocess.Popen[str] | None = None
+    try:
+        creator = subprocess.Popen(
+            [
+                sys.executable,
+                "-P",
+                str(SHOW_OBSERVER_SCRIPT),
+                "--mode",
+                "pause-before-settlement",
+                "--ready-fd",
+                str(ready_w),
+                "--release-fd",
+                str(release_r),
+                "--timeout",
+                str(CLI_TIMEOUT_SECONDS),
+                "--romper-bin",
+                str(_romper_executable()),
+                "--",
+                "run",
+                "create",
+                "--repo",
+                "scratch",
+                "--agent",
+                "codex",
+                "--prompt",
+                prompt,
+                "--wait",
+                "--config",
+                str(runs_env.config_path),
+                "--local-root",
+                str(runs_env.local_root),
+                "--json",
+            ],
+            cwd=runs_env.local_root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            pass_fds=(ready_w, release_r),
+        )
+        os.close(ready_w)
+        ready_w = -1
+        os.close(release_r)
+        release_r = -1
+
+        ready_line = _read_pipe_line(ready_r, timeout=CLI_TIMEOUT_SECONDS)
+        os.close(ready_r)
+        ready_r = -1
+
+        if not ready_line.endswith("\n"):
+            stdout, stderr = creator.communicate(timeout=CLI_TIMEOUT_SECONDS)
+            early = subprocess.CompletedProcess(
+                creator.args, creator.returncode, stdout, stderr
+            )
+            raise AssertionError(
+                f"creator exited before pre-settlement boundary:\n{_cli_output(early)}"
+            )
+
+        run_id = ready_line.strip()
+        assert RUN_ID_RE.fullmatch(run_id), f"unexpected paused run_id: {run_id!r}"
+
+        running_show, running_trace = _show_run_observed(
+            runs_env,
+            run_id=run_id,
+            observer_path=running_observer_path,
+        )
+
+        _write_pipe_all(release_w, b"go\n")
+        os.close(release_w)
+        release_w = -1
+
+        create_stdout, create_stderr = creator.communicate(timeout=CLI_TIMEOUT_SECONDS)
+        create_result = subprocess.CompletedProcess(
+            creator.args,
+            creator.returncode,
+            create_stdout,
+            create_stderr,
+        )
+    finally:
+        for fd in (ready_r, ready_w, release_r, release_w):
+            if fd >= 0:
+                os.close(fd)
+        if creator is not None and creator.poll() is None:
+            creator.kill()
+            creator.wait(timeout=5.0)
+
+    assert create_result.returncode == 0, _cli_output(create_result)
+    assert prompt not in create_result.stdout
+    assert prompt not in create_result.stderr
+    create_payload = json.loads(create_result.stdout)
+    assert isinstance(create_payload, dict)
+    assert create_payload.get("run_id") == run_id
+    assert create_payload.get("repo") == "scratch"
+    assert create_payload.get("agent") == "codex"
+    assert create_payload.get("state") == "completed"
+    assert create_payload.get("snapshot_status") == "verified"
+    assert create_payload.get("resumable") is True
+    assert create_payload.get("base_sha") == runs_env.base_sha
+    revision_sha = create_payload.get("revision_sha")
+    tree_sha = create_payload.get("tree_sha")
+    assert isinstance(revision_sha, str) and SHA40_RE.fullmatch(revision_sha)
+    assert isinstance(tree_sha, str) and SHA40_RE.fullmatch(tree_sha)
+    assert revision_sha != runs_env.base_sha
+
+    run_dir = runs_env.state_dir / "runs" / run_id
+    expected_worktree = run_dir / "worktree"
+    assert create_payload.get("worktree") == str(expected_worktree)
+
+    completed_show, completed_trace = _show_run_observed(
+        runs_env,
+        run_id=run_id,
+        observer_path=completed_observer_path,
+    )
+
+    assert running_show.returncode == 0, _cli_output(running_show)
+    assert prompt not in running_show.stdout
+    assert prompt not in running_show.stderr
+    running_payload = json.loads(running_show.stdout)
+    assert isinstance(running_payload, dict)
+    assert running_payload.get("run_id") == run_id
+    assert running_payload.get("repo") == "scratch"
+    assert running_payload.get("agent") == "codex"
+    assert running_payload.get("state") == "running"
+    assert running_payload.get("snapshot_status") == "pending"
+    assert running_payload.get("resumable") is False
+    assert running_payload.get("base_sha") == runs_env.base_sha
+    assert running_payload.get("revision_sha") is None
+    assert running_payload.get("tree_sha") is None
+    assert running_payload.get("worktree") == str(expected_worktree)
+    running_created = _parse_utc(running_payload.get("created_at"))
+    running_started = _parse_utc(running_payload.get("started_at"))
+    assert running_created <= running_started
+    assert running_payload.get("finished_at") is None
+
+    running_events = running_payload.get("events")
+    assert isinstance(running_events, list) and len(running_events) == 6
+    assert all(isinstance(event, dict) for event in running_events)
+    assert [event.get("seq") for event in running_events] == [1, 2, 3, 4, 5, 6]
+    running_event_types = [event.get("type") for event in running_events]
+    assert set(running_event_types) <= CANONICAL_EVENT_TYPES
+    assert running_event_types == [
+        "run.queued",
+        "run.started",
+        "message.user",
+        "file.changed",
+        "file.changed",
+        "message.assistant",
+    ]
+    assert "run.finished" not in running_event_types
+    assert running_events[2].get("payload") == {
+        "delivery": "initial",
+        "prompt": _prompt_digest(prompt),
+    }
+    assert [event.get("payload") for event in running_events[3:5]] == [
+        {"path": "README.md", "status": "modified"},
+        {"path": "fixture-output.txt", "status": "added"},
+    ]
+    assistant_payload = running_events[5].get("payload")
+    assert isinstance(assistant_payload, dict)
+    assert isinstance(assistant_payload.get("text"), str) and assistant_payload["text"]
+    running_event_times = [
+        _parse_utc(event.get("created_at")) for event in running_events
+    ]
+    assert running_event_times == sorted(running_event_times)
+
+    assert completed_show.returncode == 0, _cli_output(completed_show)
+    assert prompt not in completed_show.stdout
+    assert prompt not in completed_show.stderr
+    completed_payload = json.loads(completed_show.stdout)
+    assert isinstance(completed_payload, dict)
+    assert completed_payload.get("run_id") == run_id
+    assert completed_payload.get("repo") == "scratch"
+    assert completed_payload.get("agent") == "codex"
+    assert completed_payload.get("state") == "completed"
+    assert completed_payload.get("snapshot_status") == "verified"
+    assert completed_payload.get("resumable") is True
+    assert completed_payload.get("base_sha") == runs_env.base_sha
+    assert completed_payload.get("revision_sha") == revision_sha
+    assert completed_payload.get("tree_sha") == tree_sha
+    assert completed_payload.get("worktree") == str(expected_worktree)
+    assert completed_payload.get("created_at") == running_payload.get("created_at")
+    assert completed_payload.get("started_at") == running_payload.get("started_at")
+    finished_time = _parse_utc(completed_payload.get("finished_at"))
+    assert running_started <= finished_time
+    assert _parse_utc(create_payload.get("finished_at")) == finished_time
+
+    completed_events = completed_payload.get("events")
+    assert isinstance(completed_events, list) and len(completed_events) == 7
+    assert all(isinstance(event, dict) for event in completed_events)
+    assert [event.get("seq") for event in completed_events] == [1, 2, 3, 4, 5, 6, 7]
+    assert completed_events[:6] == running_events
+    assert completed_events[-1].get("type") == "run.finished"
+    assert completed_events[-1].get("payload") == {
+        "status": "completed",
+        "snapshot_status": "verified",
+        "revision_sha": revision_sha,
+        "tree_sha": tree_sha,
+    }
+    completed_event_times = [
+        _parse_utc(event.get("created_at")) for event in completed_events
+    ]
+    assert completed_event_times == sorted(completed_event_times)
+    assert completed_event_times[-1] == finished_time
+
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    assert db_path.is_file() and not db_path.is_symlink()
+    run_rows = _read_runs_table(db_path)
+    assert len(run_rows) == 1
+    run_row = run_rows[0]
+    assert _row_run_id(run_row) == run_id
+    assert run_row["repo"] == "scratch"
+    assert run_row["agent"] == "codex"
+    assert run_row["state"] == "completed"
+    assert run_row["snapshot_status"] == "verified"
+    assert run_row["resumable"] == 1
+    assert run_row["worktree_ready"] == 1
+    assert run_row["worktree"] == str(expected_worktree)
+    assert run_row["base_sha"] == runs_env.base_sha
+    assert run_row["revision_sha"] == revision_sha
+    assert run_row["tree_sha"] == tree_sha
+    assert _parse_utc(run_row["created_at"]) == running_created
+    assert _parse_utc(run_row["started_at"]) == running_started
+    assert _parse_utc(run_row["finished_at"]) == finished_time
+
+    turn_rows = _read_turns_for_run(db_path, run_id)
+    assert len(turn_rows) == 1
+    assert turn_rows[0]["seq"] == 1
+    assert turn_rows[0]["state"] == "completed"
+    assert _parse_utc(turn_rows[0]["started_at"]) == running_started
+    assert _parse_utc(turn_rows[0]["finished_at"]) == finished_time
+
+    event_rows = _read_events_for_run(db_path, run_id)
+    assert [
+        {
+            "seq": int(row["seq"]),
+            "turn_id": row["turn_id"],
+            "type": row["type"],
+            "created_at": row["created_at"],
+            "payload": json.loads(str(row["payload_json"])),
+        }
+        for row in event_rows
+    ] == completed_events
+
+    assert expected_worktree.is_dir() and not expected_worktree.is_symlink()
+    worktree_readme = expected_worktree / "README.md"
+    worktree_output = expected_worktree / "fixture-output.txt"
+    assert worktree_readme.is_file() and not worktree_readme.is_symlink()
+    assert worktree_output.is_file() and not worktree_output.is_symlink()
+    readme_after = worktree_readme.read_bytes()
+    output_bytes = worktree_output.read_bytes()
+    assert readme_after.startswith(INITIAL_README_TEXT.encode("utf-8"))
+    assert readme_after != INITIAL_README_TEXT.encode("utf-8")
+    assert output_bytes.strip()
+    assert sorted(
+        path.name for path in expected_worktree.iterdir() if path.name != ".git"
+    ) == ["README.md", "fixture-output.txt"]
+
+    snapshots_git = run_dir / "snapshots.git"
+    assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
+    assert not snapshots_git.is_relative_to(expected_worktree)
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/base^{commit}",
+        ).strip()
+        == runs_env.base_sha
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/latest^{commit}",
+        ).strip()
+        == revision_sha
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{revision_sha}^{{tree}}",
+        ).strip()
+        == tree_sha
+    )
+    assert _git_store(
+        runs_env,
+        snapshots_git,
+        "diff-tree",
+        "--no-commit-id",
+        "--no-renames",
+        "--name-status",
+        "-r",
+        runs_env.base_sha,
+        revision_sha,
+    ).splitlines() == ["M\tREADME.md", "A\tfixture-output.txt"]
+    assert (
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{revision_sha}:README.md",
+            ceiling=runs_env.local_root,
+        )
+        == readme_after
+    )
+    assert (
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{revision_sha}:fixture-output.txt",
+            ceiling=runs_env.local_root,
+        )
+        == output_bytes
+    )
+
+    _assert_source_repo_unchanged(
+        runs_env,
+        expected_head=runs_env.base_sha,
+        expected_entries=["README.md"],
+    )
+
+    raw_audit, records = _read_audit_records(runs_env.audit_log)
+    assert prompt not in raw_audit
+    assert len(records) == 1
+    record = records[0]
+    assert record.get("action") == "create"
+    assert record.get("outcome") == "requested"
+    assert record.get("repo") == "scratch"
+    assert record.get("agent") == "codex"
+    assert record.get("prompt") == _prompt_digest(prompt)
+    audit_time = _parse_utc(record.get("time"))
+    assert audit_time <= completed_event_times[0]
+
+    assert {
+        "running_show": running_trace,
+        "completed_show": completed_trace,
+    } == {
+        "running_show": COHERENT_SHOW_READ_TRACE,
+        "completed_show": COHERENT_SHOW_READ_TRACE,
+    }
