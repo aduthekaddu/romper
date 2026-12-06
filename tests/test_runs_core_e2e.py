@@ -218,3 +218,111 @@ def test_create_rejects_unapproved_repo(runs_env: LocalRunsEnv) -> None:
         "length": len(prompt_bytes),
         "sha256": hashlib.sha256(prompt_bytes).hexdigest(),
     }
+
+
+def test_create_refuses_when_audit_unwritable(
+    runs_env: LocalRunsEnv,
+    tmp_path: Path,
+) -> None:
+    sentinel_dir = tmp_path.resolve() / "sentinel"
+    sentinel_dir.mkdir(mode=0o700)
+    sentinel_dir.chmod(0o700)
+    sentinel = sentinel_dir / "audit-sentinel.txt"
+    sentinel_text = "SYNTHETIC-AUDIT-SENTINEL-UNCHANGED\n"
+    sentinel.write_text(sentinel_text, encoding="utf-8")
+    sentinel.chmod(0o600)
+    sentinel_before = sentinel.lstat()
+
+    logs_dir = runs_env.audit_log.parent
+    logs_dir.mkdir(mode=0o700)
+    logs_dir.chmod(0o700)
+    runs_env.audit_log.symlink_to(sentinel)
+    assert runs_env.audit_log.is_symlink()
+    assert runs_env.audit_log.resolve(strict=True) == sentinel
+
+    tmp_entries_before = sorted(path.name for path in tmp_path.resolve().iterdir())
+    root_entries_before = sorted(path.name for path in runs_env.local_root.iterdir())
+    config_before = runs_env.config_path.read_text(encoding="utf-8")
+
+    prompt = "SYNTHETIC-AUDIT-PROBE"
+    result = runs_env.run_cli(
+        "run",
+        "create",
+        "--repo",
+        "scratch",
+        "--agent",
+        "codex",
+        "--prompt",
+        prompt,
+        "--wait",
+        "--config",
+        str(runs_env.config_path),
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+
+    assert result.returncode == 1, result.stderr or result.stdout
+
+    payload = json.loads(result.stdout)
+    assert isinstance(payload, dict)
+    assert payload.get("error") == "audit_unavailable"
+    assert isinstance(payload.get("message"), str) and payload["message"]
+    assert prompt not in result.stdout
+    assert prompt not in result.stderr
+
+    assert runs_env.audit_log.is_symlink()
+    assert runs_env.audit_log.resolve(strict=True) == sentinel
+    previous_audit = runs_env.audit_log.with_name("runs-audit.jsonl.1")
+    assert not previous_audit.exists()
+    assert not previous_audit.is_symlink()
+    assert sentinel.is_file() and not sentinel.is_symlink()
+    assert sentinel.read_text(encoding="utf-8") == sentinel_text
+    sentinel_after = sentinel.lstat()
+    assert (sentinel_after.st_dev, sentinel_after.st_ino) == (
+        sentinel_before.st_dev,
+        sentinel_before.st_ino,
+    )
+    assert stat.S_IMODE(sentinel_after.st_mode) == 0o600
+    assert sorted(path.name for path in sentinel_dir.iterdir()) == [sentinel.name]
+
+    assert not runs_env.state_dir.exists()
+    assert not (runs_env.state_dir / "runs.sqlite3").exists()
+    assert not list(runs_env.local_root.rglob("*.sqlite*"))
+    assert not (runs_env.state_dir / "runs").exists()
+    assert not list(runs_env.local_root.rglob("worktree"))
+    assert not list(runs_env.local_root.rglob("snapshots.git"))
+    assert (
+        sorted(path.name for path in tmp_path.resolve().iterdir()) == tmp_entries_before
+    )
+    assert (
+        sorted(path.name for path in runs_env.local_root.iterdir())
+        == root_entries_before
+    )
+    assert sorted(path.name for path in logs_dir.iterdir()) == [runs_env.audit_log.name]
+    assert runs_env.config_path.read_text(encoding="utf-8") == config_before
+
+    head_sha = _run_git(
+        runs_env.scratch_repo,
+        "rev-parse",
+        "HEAD",
+        ceiling=runs_env.local_root,
+    ).stdout.strip()
+    assert head_sha == runs_env.base_sha
+    status = _run_git(
+        runs_env.scratch_repo,
+        "status",
+        "--porcelain",
+        ceiling=runs_env.local_root,
+    ).stdout
+    assert status == ""
+    refs = _run_git(
+        runs_env.scratch_repo,
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        ceiling=runs_env.local_root,
+    ).stdout.splitlines()
+    assert refs == [f"refs/heads/main {runs_env.base_sha}"]
+    assert (runs_env.scratch_repo / "README.md").read_text(
+        encoding="utf-8"
+    ) == "synthetic scratch fixture\n"
