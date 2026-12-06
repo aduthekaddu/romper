@@ -1,11 +1,14 @@
 import hashlib
 import json
 import os
+import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -326,3 +329,520 @@ def test_create_refuses_when_audit_unwritable(
     assert (runs_env.scratch_repo / "README.md").read_text(
         encoding="utf-8"
     ) == "synthetic scratch fixture\n"
+
+
+INITIAL_README_TEXT = "synthetic scratch fixture\n"
+RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+SHA40_RE = re.compile(r"[0-9a-f]{40}")
+CANONICAL_EVENT_TYPES = frozenset(
+    {
+        "run.queued",
+        "run.started",
+        "message.user",
+        "message.assistant",
+        "tool.started",
+        "tool.finished",
+        "command.output",
+        "file.changed",
+        "approval.requested",
+        "artifact.created",
+        "usage.updated",
+        "run.finished",
+    }
+)
+
+
+def _prompt_digest(prompt: str) -> dict[str, int | str]:
+    prompt_bytes = prompt.encode("utf-8")
+    return {
+        "length": len(prompt_bytes),
+        "sha256": hashlib.sha256(prompt_bytes).hexdigest(),
+    }
+
+
+def _parse_utc(value: object) -> datetime:
+    assert isinstance(value, str) and value, f"expected ISO timestamp, got {value!r}"
+    parsed = datetime.fromisoformat(value)
+    assert parsed.tzinfo is not None and parsed.utcoffset() is not None, (
+        f"expected timezone-aware timestamp, got {value!r}"
+    )
+    return parsed.astimezone(UTC)
+
+
+def _cli_output(result: subprocess.CompletedProcess[str]) -> str:
+    return f"rc={result.returncode}\nstdout={result.stdout!r}\nstderr={result.stderr!r}"
+
+
+def _create_scratch_run(
+    runs_env: LocalRunsEnv,
+    prompt: str,
+) -> subprocess.CompletedProcess[str]:
+    return runs_env.run_cli(
+        "run",
+        "create",
+        "--repo",
+        "scratch",
+        "--agent",
+        "codex",
+        "--prompt",
+        prompt,
+        "--wait",
+        "--config",
+        str(runs_env.config_path),
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+
+
+def _git_store(runs_env: LocalRunsEnv, snapshots_git: Path, *args: str) -> str:
+    return _run_git(
+        runs_env.local_root,
+        "--git-dir",
+        str(snapshots_git),
+        *args,
+        ceiling=runs_env.local_root,
+    ).stdout
+
+
+def _run_git_bytes(
+    cwd: Path,
+    *args: str,
+    ceiling: Path,
+) -> bytes:
+    return subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.excludesFile=/dev/null",
+            *args,
+        ],
+        cwd=cwd,
+        env=_git_env(ceiling),
+        capture_output=True,
+        check=True,
+        timeout=CLI_TIMEOUT_SECONDS,
+    ).stdout
+
+
+def _read_runs_table(db_path: Path) -> list[dict[str, object]]:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        return [dict(row) for row in conn.execute("SELECT * FROM runs").fetchall()]
+    finally:
+        conn.close()
+
+
+def _row_run_id(row: dict[str, object]) -> object:
+    return row["run_id"] if "run_id" in row else row["id"]
+
+
+def _assert_source_repo_unchanged(
+    runs_env: LocalRunsEnv,
+    *,
+    expected_head: str,
+    expected_entries: list[str],
+) -> None:
+    head_sha = _run_git(
+        runs_env.scratch_repo,
+        "rev-parse",
+        "HEAD",
+        ceiling=runs_env.local_root,
+    ).stdout.strip()
+    assert head_sha == expected_head
+    status = _run_git(
+        runs_env.scratch_repo,
+        "status",
+        "--porcelain",
+        ceiling=runs_env.local_root,
+    ).stdout
+    assert status == ""
+    refs = _run_git(
+        runs_env.scratch_repo,
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        ceiling=runs_env.local_root,
+    ).stdout.splitlines()
+    assert refs == [f"refs/heads/main {expected_head}"]
+    remotes = _run_git(
+        runs_env.scratch_repo,
+        "remote",
+        "-v",
+        ceiling=runs_env.local_root,
+    ).stdout
+    assert remotes == ""
+    entries = sorted(
+        path.name for path in runs_env.scratch_repo.iterdir() if path.name != ".git"
+    )
+    assert entries == expected_entries
+    assert (runs_env.scratch_repo / "README.md").read_text(
+        encoding="utf-8"
+    ) == INITIAL_README_TEXT
+
+
+def test_create_show_completes_with_trusted_snapshot(
+    runs_env: LocalRunsEnv,
+) -> None:
+    prompt = "SYNTHETIC-FIXTURE-PROOF"
+    result = _create_scratch_run(runs_env, prompt)
+    assert result.returncode == 0, _cli_output(result)
+
+    payload = json.loads(result.stdout)
+    assert isinstance(payload, dict)
+    run_id = payload.get("run_id")
+    assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), payload
+    assert payload.get("state") == "completed"
+    assert payload.get("snapshot_status") == "verified"
+    assert payload.get("base_sha") == runs_env.base_sha
+    revision_sha = payload.get("revision_sha")
+    tree_sha = payload.get("tree_sha")
+    assert isinstance(revision_sha, str) and SHA40_RE.fullmatch(revision_sha)
+    assert isinstance(tree_sha, str) and SHA40_RE.fullmatch(tree_sha)
+    assert revision_sha != runs_env.base_sha
+
+    run_dir = runs_env.state_dir / "runs" / run_id
+    expected_worktree = run_dir / "worktree"
+    assert payload.get("worktree") == str(expected_worktree)
+    assert expected_worktree.is_dir() and not expected_worktree.is_symlink()
+
+    worktree_readme = expected_worktree / "README.md"
+    worktree_output = expected_worktree / "fixture-output.txt"
+    assert worktree_readme.is_file() and not worktree_readme.is_symlink()
+    assert worktree_output.is_file() and not worktree_output.is_symlink()
+    readme_after = worktree_readme.read_bytes()
+    output_bytes = worktree_output.read_bytes()
+    assert readme_after != INITIAL_README_TEXT.encode("utf-8") and readme_after.strip()
+    assert output_bytes.strip()
+    worktree_entries = sorted(
+        path.name for path in expected_worktree.iterdir() if path.name != ".git"
+    )
+    assert worktree_entries == ["README.md", "fixture-output.txt"]
+    worktree_status = _run_git(
+        expected_worktree,
+        "status",
+        "--porcelain",
+        ceiling=runs_env.local_root,
+    ).stdout.splitlines()
+    assert set(worktree_status) == {" M README.md", "?? fixture-output.txt"}
+    assert (
+        _run_git(
+            expected_worktree,
+            "rev-parse",
+            "HEAD",
+            ceiling=runs_env.local_root,
+        ).stdout.strip()
+        == runs_env.base_sha
+    )
+
+    snapshots_git = run_dir / "snapshots.git"
+    assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
+    assert not snapshots_git.is_relative_to(expected_worktree)
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/base^{commit}",
+        ).strip()
+        == runs_env.base_sha
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/latest^{commit}",
+        ).strip()
+        == revision_sha
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{revision_sha}^",
+        ).strip()
+        == runs_env.base_sha
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{revision_sha}^{{tree}}",
+        ).strip()
+        == tree_sha
+    )
+    assert _git_store(
+        runs_env,
+        snapshots_git,
+        "ls-tree",
+        "--name-only",
+        "-r",
+        tree_sha,
+    ).splitlines() == ["README.md", "fixture-output.txt"]
+    assert _git_store(
+        runs_env,
+        snapshots_git,
+        "diff-tree",
+        "--no-commit-id",
+        "--no-renames",
+        "--name-status",
+        "-r",
+        runs_env.base_sha,
+        revision_sha,
+    ).splitlines() == ["M\tREADME.md", "A\tfixture-output.txt"]
+    assert (
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{revision_sha}:README.md",
+            ceiling=runs_env.local_root,
+        )
+        == readme_after
+    )
+    assert (
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{revision_sha}:fixture-output.txt",
+            ceiling=runs_env.local_root,
+        )
+        == output_bytes
+    )
+
+    show_result = runs_env.run_cli(
+        "run",
+        "show",
+        run_id,
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+    assert show_result.returncode == 0, _cli_output(show_result)
+    show_payload = json.loads(show_result.stdout)
+    assert isinstance(show_payload, dict)
+    assert show_payload.get("run_id") == run_id
+    assert show_payload.get("state") == "completed"
+    assert show_payload.get("snapshot_status") == "verified"
+    assert show_payload.get("base_sha") == runs_env.base_sha
+    assert show_payload.get("revision_sha") == revision_sha
+    assert show_payload.get("tree_sha") == tree_sha
+    assert show_payload.get("worktree") == str(expected_worktree)
+    started_time = _parse_utc(show_payload.get("started_at"))
+
+    events = show_payload.get("events")
+    assert isinstance(events, list) and len(events) >= 6
+    assert all(isinstance(event, dict) for event in events)
+    assert [event.get("seq") for event in events] == list(range(1, len(events) + 1))
+    event_types = [event.get("type") for event in events]
+    assert set(event_types) <= CANONICAL_EVENT_TYPES
+    assert event_types[:3] == ["run.queued", "run.started", "message.user"]
+    assert event_types[-1] == "run.finished"
+    middle_types = event_types[3:-1]
+    assert "message.assistant" in middle_types
+    assert "file.changed" in middle_types
+    event_times = [_parse_utc(event.get("created_at")) for event in events]
+    assert event_times == sorted(event_times)
+
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    assert db_path.is_file() and not db_path.is_symlink()
+    run_rows = _read_runs_table(db_path)
+    assert len(run_rows) == 1
+    run_row = run_rows[0]
+    assert _row_run_id(run_row) == run_id
+    assert run_row["state"] == "completed"
+    assert run_row["snapshot_status"] == "verified"
+    assert run_row["base_sha"] == runs_env.base_sha
+    assert run_row["revision_sha"] == revision_sha
+    assert run_row["tree_sha"] == tree_sha
+    assert _parse_utc(run_row["started_at"]) == started_time
+
+    _assert_source_repo_unchanged(
+        runs_env,
+        expected_head=runs_env.base_sha,
+        expected_entries=["README.md"],
+    )
+
+    raw_audit, records = _read_audit_records(runs_env.audit_log)
+    assert prompt not in raw_audit
+    assert len(records) == 1
+    record = records[0]
+    assert record.get("action") == "create"
+    assert record.get("outcome") == "requested"
+    assert record.get("repo") == "scratch"
+    assert record.get("agent") == "codex"
+    assert record.get("prompt") == _prompt_digest(prompt)
+    audit_time = _parse_utc(record.get("time"))
+    assert audit_time <= event_times[0]
+    assert audit_time <= started_time <= event_times[-1]
+
+
+def test_create_refuses_unsafe_snapshot_inputs(
+    runs_env: LocalRunsEnv,
+    tmp_path: Path,
+) -> None:
+    outside_dir = tmp_path.resolve() / "outside-sentinel"
+    outside_dir.mkdir(mode=0o700)
+    outside_dir.chmod(0o700)
+    outside_file = outside_dir / "inert-target.txt"
+    outside_marker = "SYNTHETIC-OUTSIDE-CONTENT-SENTINEL"
+    outside_text = f"{outside_marker}\n"
+    outside_file.write_text(outside_text, encoding="utf-8")
+    outside_file.chmod(0o600)
+    outside_before = outside_file.lstat()
+
+    escape_link = runs_env.scratch_repo / "escape-link.txt"
+    escape_link.symlink_to(outside_file)
+    assert escape_link.is_symlink()
+    assert escape_link.resolve(strict=True) == outside_file
+    _run_git(
+        runs_env.scratch_repo,
+        "add",
+        "escape-link.txt",
+        ceiling=runs_env.local_root,
+    )
+    _run_git(
+        runs_env.scratch_repo,
+        "commit",
+        "--quiet",
+        "-m",
+        "Seed tracked escaping symlink",
+        ceiling=runs_env.local_root,
+    )
+    seeded_head = _run_git(
+        runs_env.scratch_repo,
+        "rev-parse",
+        "HEAD",
+        ceiling=runs_env.local_root,
+    ).stdout.strip()
+
+    prompt = "SYNTHETIC-UNSAFE-SNAPSHOT-PROOF"
+    result = _create_scratch_run(runs_env, prompt)
+    assert result.returncode == 1, _cli_output(result)
+
+    payload = json.loads(result.stdout)
+    assert isinstance(payload, dict)
+    assert payload.get("error") == "snapshot_unsafe", payload
+    assert isinstance(payload.get("message"), str) and payload["message"]
+    assert outside_marker not in result.stdout
+    assert outside_marker not in result.stderr
+    assert prompt not in result.stdout
+    assert prompt not in result.stderr
+
+    outside_bytes = outside_marker.encode("utf-8")
+    for snapshots_git in runs_env.local_root.rglob("snapshots.git"):
+        latest_ref = subprocess.run(
+            [
+                "git",
+                "--git-dir",
+                str(snapshots_git),
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/romper/latest",
+            ],
+            cwd=runs_env.local_root,
+            env=_git_env(runs_env.local_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=CLI_TIMEOUT_SECONDS,
+        )
+        assert latest_ref.returncode != 0, (
+            f"unsafe snapshot must not create refs/romper/latest in {snapshots_git}"
+        )
+        all_objects = _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "--batch-all-objects",
+            "--batch",
+            ceiling=runs_env.local_root,
+        )
+        assert outside_bytes not in all_objects
+
+    if runs_env.state_dir.exists():
+        for path in runs_env.state_dir.rglob("*"):
+            if stat.S_ISREG(path.lstat().st_mode):
+                assert outside_bytes not in path.read_bytes(), (
+                    f"outside synthetic content leaked into {path}"
+                )
+
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    run_id = payload.get("run_id")
+    run_rows: list[dict[str, object]] = []
+    if db_path.exists():
+        run_rows = _read_runs_table(db_path)
+        for row in run_rows:
+            assert row["state"] == "failed"
+            assert row["snapshot_status"] == "failed"
+            assert row.get("revision_sha") is None
+            assert row.get("tree_sha") is None
+    if isinstance(run_id, str) and run_id:
+        assert len(run_rows) == 1
+        assert _row_run_id(run_rows[0]) == run_id
+    for row in run_rows:
+        row_id = str(_row_run_id(row))
+        show_result = runs_env.run_cli(
+            "run",
+            "show",
+            row_id,
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        )
+        assert show_result.returncode == 0, _cli_output(show_result)
+        assert outside_marker not in show_result.stdout
+        assert outside_marker not in show_result.stderr
+        show_payload = json.loads(show_result.stdout)
+        assert show_payload.get("run_id") == row_id
+        assert show_payload.get("state") == "failed"
+        assert show_payload.get("snapshot_status") == "failed"
+        assert show_payload.get("revision_sha") is None
+        assert show_payload.get("tree_sha") is None
+
+    assert outside_file.is_file() and not outside_file.is_symlink()
+    assert outside_file.read_text(encoding="utf-8") == outside_text
+    outside_after = outside_file.lstat()
+    assert (outside_after.st_dev, outside_after.st_ino) == (
+        outside_before.st_dev,
+        outside_before.st_ino,
+    )
+    assert stat.S_IMODE(outside_after.st_mode) == 0o600
+    assert sorted(path.name for path in outside_dir.iterdir()) == [outside_file.name]
+
+    _assert_source_repo_unchanged(
+        runs_env,
+        expected_head=seeded_head,
+        expected_entries=["README.md", "escape-link.txt"],
+    )
+    assert escape_link.is_symlink()
+    assert escape_link.resolve(strict=True) == outside_file
+
+    raw_audit, records = _read_audit_records(runs_env.audit_log)
+    assert prompt not in raw_audit
+    assert outside_marker not in raw_audit
+    assert len(records) == 1
+    record = records[0]
+    assert record.get("action") == "create"
+    assert record.get("outcome") in {"requested", "denied"}
+    assert record.get("repo") == "scratch"
+    assert record.get("agent") == "codex"
+    assert record.get("prompt") == _prompt_digest(prompt)
