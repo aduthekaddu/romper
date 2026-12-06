@@ -14,6 +14,7 @@ Read [the architecture](../ARCHITECTURE.md) first if you want the shape of the s
 | What a token allows | [Threat model](threat-model.md) |
 | Why the product is shaped this way | [Decisions](decisions.md) |
 | Plan the v2 release | [v2 plan](plan.md) |
+| Review proposed deletions and simplifications | [Codebase audit and implementation plans](audit/README.md) |
 | Look up a completed v1 slice | [v1 slice record](archive/v1-plan.md) |
 
 Design notes for the usage ledger and the wall are [usage-design.md](usage-design.md) and [wall-design.md](wall-design.md). The [wall build brief](archive/slice-7-brief.md) and [fast lane build brief](archive/slice-8-brief.md) are archived.
