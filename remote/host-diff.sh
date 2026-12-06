@@ -74,7 +74,7 @@ packages() {
   arch=$(dpkg --print-architecture)
   join -a 1 -e manual -o 1.1,1.2,2.2 \
     <(dpkg-query -W -f '${db:Status-Abbrev} ${binary:Package} ${Version}\n' |
-      awk -v arch=":$arch" '$1 == "ii" { sub(arch "$", "", $2); print $2, $3 }' | sort) \
+      awk -v arch=":$arch" 'substr($1, 2) == "i" { sub(arch "$", "", $2); print $2, $3 }' | sort) \
     <(apt-mark showauto | sed "s/:$arch\$//" | awk '{print $1, "auto"}' | sort) |
     awk '{print "package", $1, $2, $3}'
 }
@@ -131,13 +131,88 @@ apt_files() {
 }
 
 deps() {
-  local arch names=()
-  arch=$(dpkg --print-architecture)
-  mapfile -t names <"$1"
-  ((${#names[@]})) || return 0
-  apt-cache depends --recurse --installed --no-recommends --no-suggests \
-    --no-conflicts --no-breaks --no-replaces --no-enhances "${names[@]}" |
-    grep -v '^[[:space:]<]' | sed "s/:$arch\$//" | sort -u
+  python3 - "$1" <<'PY'
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+roots = Path(sys.argv[1]).read_text().split()
+if not roots:
+    raise SystemExit(0)
+arch = subprocess.check_output(["dpkg", "--print-architecture"], text=True).strip()
+relation = re.compile(
+    r"(?:^|[,|])\s*([a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?)"
+    r"(?:\s*\(\s*(<<|<=|=|>=|>>)\s*([^()\s]+)\s*\))?"
+)
+
+def canonical(name):
+    return name.removesuffix(":" + arch).removesuffix(":native")
+
+metadata = subprocess.check_output([
+    "dpkg-query", "-W", "-f",
+    "${binary:Package}\t${db:Status-Abbrev}\t${Pre-Depends}\t${Depends}\t${Provides}\t${Multi-Arch}\n",
+], text=True)
+dependencies = {}
+providers = {}
+for row in metadata.splitlines():
+    name, status, predepends, depends, provides, multi_arch = row.split("\t")
+    if status[1:] != "i ":
+        continue
+    name = canonical(name)
+    dependencies[name] = relation.findall(predepends + "," + depends)
+    for alias, _, provided_version in relation.findall(provides):
+        alias = canonical(alias)
+        provider = (name, provided_version)
+        if multi_arch == "allowed" and ":" not in alias:
+            providers.setdefault(alias + ":any", set()).add(provider)
+        if ":" in name and ":" not in alias:
+            alias += ":" + name.rsplit(":", 1)[1]
+        providers.setdefault(alias, set()).add(provider)
+
+def version_matches(provided, operator, required):
+    if not operator:
+        return True
+    if not provided:
+        return False
+    result = subprocess.run(
+        ["dpkg", "--compare-versions", provided, operator, required],
+        capture_output=True,
+    )
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    return result.returncode == 0
+
+def installed_closure(names):
+    output = subprocess.check_output([
+        "apt-cache", "depends", "--recurse", "--installed", "--no-recommends",
+        "--no-suggests", "--no-conflicts", "--no-breaks", "--no-replaces",
+        "--no-enhances", *sorted(names),
+    ], text=True)
+    return {
+        canonical(line) for line in output.splitlines()
+        if line and not line[0].isspace() and not line.startswith("<")
+        and canonical(line) in dependencies
+    }
+
+found = installed_closure(roots)
+while True:
+    required = {
+        provider for name in found
+        for dependency, operator, required_version in dependencies[name]
+        for provider, provided_version in providers.get(canonical(dependency), ())
+        if version_matches(provided_version, operator, required_version)
+    }
+    missing = required - found
+    if not missing:
+        break
+    added = installed_closure(missing)
+    if not missing <= added:
+        raise SystemExit("cannot read an installed dependency provider")
+    found.update(added)
+for name in sorted(found):
+    print(name)
+PY
 }
 
 tailscale_serve() {

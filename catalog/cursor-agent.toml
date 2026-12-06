@@ -1,0 +1,17 @@
+name = "Cursor CLI"
+kind = "cli"
+version = "2026.10.22-27dcf5f"
+command = "cursor-agent"
+window = "Cursor CLI"
+icon = "utilities-terminal"
+args = ["--disable-auto-update"]
+
+[source]
+format = "tar"
+member = "dist-package/cursor-agent"
+bundle = true
+
+[source.x86_64]
+url = "https://downloads.cursor.com/lab/2026.10.22-27dcf5f/linux/x64/agent-cli-package.tar.gz"
+sha256 = "85296944e4600a83c4b764f578d1502bf9c416db200d33a593e8f3ecabfdc294"
+binary_sha256 = "2ccc9a8e167797641448b5e5c936f006ba137a2555f117f38c5eb76a5238a233"

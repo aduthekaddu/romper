@@ -22,6 +22,30 @@ if [[ -n $found ]]; then
   die "romper did not record creating these, so uninstall changed nothing. Check and remove them by hand: ${found//$'\n'/, }"
 fi
 
+if ours_unit romper-mcp.service; then
+  mcp_load=$(systemctl show -P LoadState romper-mcp.service) || die 'cannot check the MCP service before uninstall.'
+  if [[ $mcp_load != not-found ]]; then
+    systemctl stop romper-mcp.service || die 'cannot stop the MCP service before uninstall.'
+  fi
+fi
+
+if ours_unit romper-display@.service && [[ -x /opt/romper/tools/romper/bin/python ]]; then
+  /opt/romper/tools/romper/bin/python -I - <<'PYTHON'
+from romper.display import DisplayManager
+from romper.record import Recorder
+for recording in Recorder.configured().list():
+    if recording.state == "running":
+        Recorder.configured().stop(recording.id)
+for session in DisplayManager().list():
+    if session.display != ":77":
+        DisplayManager().stop(session.display)
+PYTHON
+fi
+
+if [[ -f $ETC/fast-lane-serve.json ]] || ours_unit romper-stream-fast.service; then
+  [[ -x /opt/romper/bin/romper ]] || die 'cannot remove the fast lane without the installed CLI.'
+  /opt/romper/bin/romper fast-lane stop
+fi
 
 if [[ -f $ETC/mcp-serve.json ]]; then
   [[ -x /opt/romper/bin/romper ]] || die 'cannot remove the recorded MCP entry without the installed CLI.'

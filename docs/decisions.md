@@ -1,6 +1,6 @@
 # Decisions for v0.1
 
-Agreed by the owner before any code was written. Each line gives the decision and the reason. [plan.md](plan.md) turns them into slices.
+Settled before any v0.1 code was written. Each line gives the decision and the reason. The [v1 slice record](archive/v1-plan.md) shows what shipped in v1. The [v2 plan](plan.md) records the v2 release that completes the project.
 
 1. **A new project with no inherited code.** An earlier terminal-first gateway proved the features below, but its code grew too large to carry. romper keeps its features and none of its code.
 2. **A desktop workspace with its own login.** It must be useful on its own, and a larger workspace product can consume it later over HTTP and MCP.
@@ -14,17 +14,15 @@ Agreed by the owner before any code was written. Each line gives the decision an
    - GUI: Chrome, Claude Desktop, ChatGPT/Codex, Cursor and Hermes Desktop.
    - CLIs: Claude Code, Codex, OpenCode, Grok Build and Hermes.
    - Each pinned by version and sha256, and updated only on request.
-10. **Computer-use MCP without a shell tool.** Screenshot, click, type, key, scroll and launch an app, with every call logged. SSH already covers the shell.
+10. **Computer-use MCP without a shell tool in v0.1.** Screenshot, click, type, key, scroll and launch an app, with every call logged. SSH already covers the shell in v0.1.
 11. **A usage ledger, not just quota bars.**
     - Coverage: cost and tokens by hour, day and month, split by agent, model and machine, for Claude, Codex, OpenCode, Grok, Hermes and Cursor.
     - A value view sets each plan's price against the API-equivalent cost of what was used.
     - Numbers romper cannot read show `unknown`.
-12. **Nothing scheduled on the owner's Mac.** Background jobs drain the battery. The Mac syncs its usage only when the owner runs `romper sync`.
+12. **Nothing scheduled on your Mac.** Background jobs drain the battery. The Mac syncs its usage only when you run `romper sync`.
 13. **Configurable, encrypted backups.**
     - restic, with Cloudflare R2 as the default destination.
     - Hourly by default, keeping 24 hourly, 7 daily, 4 weekly and 6 monthly snapshots.
     - Restores go to a separate folder, and a monthly check restores a sample.
-14. **Deferred to later versions.** One display per agent and a screen recorder for agent sessions come in v0.2. Filesystem rewind is dropped, because the target host's root filesystem is ext4, not btrfs.
+14. **Deferred from v0.1 to v2.** v0.1 deferred one display per agent and session recording to [v2 Slice 2](slices/v2-02-desktop.md). Filesystem rewind is dropped, because the target host's root filesystem is ext4, not btrfs.
 15. **A bash installer and one Python package.** The bash installer sets up the host. One Python package (`uv`, the MCP SDK) provides the `romper` CLI on both the Mac and the host, plus the web pages and the MCP server. `./setup HOST` runs from the Mac, deploys the package to the host, and is safe to re-run.
-
-The fast lane in [the plan](plan.md), and the later items in decision 14, are not in this tree.

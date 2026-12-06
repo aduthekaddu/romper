@@ -1,26 +1,17 @@
-# What is implemented
+# romper v2 plan
 
-The product decisions are in [decisions.md](decisions.md). Current behavior is in [the architecture](../ARCHITECTURE.md). This page only says which slice is in the tree.
+v2 completes romper. It turns the Ubuntu host into a vendor-neutral cloud-agent runner and multi-display desktop that you and any connected agent or coordinator bot can drive over Tailscale. Nothing is deferred to a later version.
 
-"Implemented" means the code is on `main`. It does not mean a live host proof was re-run for this page. Live checks stay in the feature recipes under `.agents/skills/verify-romper/`. Local checks cannot establish Access, installed apps, timers, an external backup, or isolation on a shared host.
+You can connect Claude, ChatGPT, Codex, Antigravity, Grok, Grok Bot, Cursor, OpenCode, Hermes, or any other MCP or HTTP client. Every connected client can drive an isolated desktop display like a human, record the session, start and steer concurrent background coding runs across any installed CLI, and ask the host to open a draft pull request.
 
-| Slice | State | Pull request | Where to read |
-| --- | --- | --- | --- |
-| 1. Scaffold and checks | Implemented | 2 | [CONTRIBUTING.md](../CONTRIBUTING.md) |
-| 2. Desktop node | Implemented | 3 | [Architecture](../ARCHITECTURE.md), [Host](host.md) |
-| 3. App catalog | Implemented | 4 | [Apps](apps.md) |
-| 4. Encrypted backup | Implemented | 5 | [Backup](backup.md) |
-| 5. Computer-use MCP | Implemented | 7 | [MCP](mcp.md), [Threat model](threat-model.md) |
-| 6. Usage ledger | Implemented | 12 | [Usage](usage.md) |
-| 7. Machine wall and pushes | Implemented | 15 | [Notify](notify.md), [Wall design](wall-design.md) |
-| 8. WebRTC fast lane | Not implemented |  | [Build brief](slices/08-fast-lane.md) |
+Slices 1 and 2 are implemented. Slices 3 through 5 are planned. See the [v1 slice record](archive/v1-plan.md) for what shipped in v1 and the [guides](README.md) for current commands.
 
-Slices 3, 4, and 5 can be read apart. They added their own command modules, install scripts, and units. Three files are shared when two of those slices change together. They are `pyproject.toml`, `uv.lock`, and `remote/versions.env`. Slice 8 waits on slice 5 because both touch Tailscale Serve.
+## Release slices
 
-## Slice 8. WebRTC fast lane
-
-A second Selkies process would serve the same X display in WebRTC mode with resize off, so only the main lane changes the screen size. It listens on loopback, behind the `inet romper` table. Tailscale Serve publishes it by proxying to a root-private Unix socket, the same shape as MCP, because the table refuses root on the TCP port and `tailscaled` runs as root. It has no TURN server, no Cloudflare route, and no bearer token. Tailnet membership is the gate. Anyone on the tailnet who can open that port can use the desktop, and with `agent_root = true` that is root. Basic auth stays off, matching the main lane. Both lanes share one desktop session, one keyboard, and one pointer. If clipboard or input conflicts appear while both are open, the fast lane becomes view-and-input only, with clipboard sync off. Uninstall removes the recorded fast-lane Serve entry and does not touch the MCP entry.
-
-The lane stays only if a measurement set up before the run shows a higher frame rate and a lower input-to-display delay than the websocket lane, inside a CPU budget chosen before the run. The build sequence, the failing test, and the stop conditions are in [the slice 8 brief](slices/08-fast-lane.md). The proof gate is in [planned slices](../.agents/skills/verify-romper/references/planned-slices.md).
-
-One display per agent, and a screen recorder, are not slices of this version. [Decision 14](decisions.md) leaves them for later.
+| Slice | Depends on | Done when |
+| --- | --- | --- |
+| [1. Multi-agent catalog, sign-in checks, and hooks](slices/v2-01-agents.md) | v1 | `agy` and `cursor-agent` join the pinned catalog. `[host] romper apps list` verifies live or unexpired logins across all seven coding CLIs ([#18](https://github.com/aduthekaddu/romper/issues/18)). `romper-notify` and `romper-usage` support every catalog agent. |
+| [2. Human desktop MCP, per-agent displays, and session recording](slices/v2-02-desktop.md) | Slice 1 | MCP clients drive isolated `Xvfb` displays with full pointer, window, clipboard, accessibility, and scoped command tools. `ffmpeg` records sessions to `.mp4` files playable in the web UI. |
+| [3. Cloud-agent run manager and live steering](slices/v2-03-runs.md) | Slices 1 and 2 | MCP clients and REST, SSE, or webhook coordinators start, follow, steer, resume, and stop concurrent sandboxed runs across all seven CLIs and generic ACP workers ([#13](https://github.com/aduthekaddu/romper/issues/13)). |
+| [4. Draft pull request publisher and bot triggers](slices/v2-04-publish.md) | Slice 3 | A separate publisher with a repo-scoped GitHub credential pushes a branch and opens one idempotent draft pull request bound to the reviewed run revision ([#13](https://github.com/aduthekaddu/romper/issues/13)). |
+| [5. Operational alerts, persistent backup status, and web wall](slices/v2-05-alerts.md) | Slices 1, 2, and 3 | The wall keeps backup results across reboots ([#20](https://github.com/aduthekaddu/romper/issues/20)), shares one theme stylesheet ([#19](https://github.com/aduthekaddu/romper/issues/19)), shows active runs and recordings, and sends pushes on backup failure ([#17](https://github.com/aduthekaddu/romper/issues/17)) and low plan quota ([#16](https://github.com/aduthekaddu/romper/issues/16)). |

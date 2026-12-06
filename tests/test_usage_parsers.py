@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from romper.usage.model import Counts
-from romper.usage.parsers import claude, codex, cursor, grok, hermes, opencode
+from romper.usage.parsers import claude, codex, collect, cursor, grok, hermes, opencode
+from romper.usage.store import Ledger
 
 FIXTURES = Path(__file__).parent / "fixtures/usage"
 NOW = datetime(2026, 10, 28, 12, tzinfo=UTC)
@@ -166,6 +167,67 @@ def test_cursor_does_not_infer_tokens_from_local_text(tmp_path):
     records, status = cursor.scan(tmp_path, NOW)
     assert records == ()
     assert status.status == "unknown"
+
+
+def test_agy_uses_recorded_counts_and_refresh_does_not_double_them(tmp_path):
+    source = (
+        tmp_path
+        / ".gemini/antigravity-cli/brain/session/.system_generated/logs/transcript.jsonl"
+    )
+    source.parent.mkdir(parents=True)
+    response = {
+        "type": "PLANNER_RESPONSE",
+        "step_index": 1,
+        "created_at": "2026-10-28T10:59:59Z",
+        "input_tokens": 12,
+        "output_tokens": 3,
+        "cache_read_tokens": 40,
+        "content": "Synthetic response",
+    }
+    source.write_text(
+        "".join(
+            json.dumps(row) + "\n"
+            for row in ({"type": "USER_INPUT"}, response, response)
+        )
+    )
+
+    first = collect(tmp_path, now=NOW)
+    assert len(first.records) == 1
+    record = first.records[0]
+    assert record.agent == "agy"
+    assert record.model == "unknown"
+    assert record.timestamp == datetime(2026, 10, 28, 10, 59, 59, tzinfo=UTC)
+    assert record.counts == Counts(12, 3, 40, 0)
+    statuses = {item.agent: item.status for item in first.coverage}
+    assert statuses["agy"] == "complete"
+    assert statuses["cursor-agent"] == "unknown"
+    assert statuses["cursor"] == "unknown"
+
+    ledger = Ledger(tmp_path / "usage.sqlite3")
+    ledger.ingest("host", first)
+    ledger.ingest("host", collect(tmp_path, now=NOW))
+    report = ledger.report(now=NOW)
+    assert report["totals"]["input"] == 12
+    assert report["totals"]["cache_read"] == 40
+
+
+@pytest.mark.parametrize("has_transcript", [False, True])
+def test_agy_usage_without_recorded_counts_is_unknown(tmp_path, has_transcript):
+    if has_transcript:
+        source = (
+            tmp_path
+            / ".gemini/antigravity-cli/brain/session/.system_generated/logs/transcript.jsonl"
+        )
+        source.parent.mkdir(parents=True)
+        source.write_text(
+            '{"type":"PLANNER_RESPONSE","step_index":1,'
+            '"created_at":"2026-10-28T10:59:59Z","content":"Synthetic response"}\n'
+        )
+
+    batch = collect(tmp_path, now=NOW)
+    assert batch.records == ()
+    coverage = {item.agent: item.status for item in batch.coverage}
+    assert coverage["agy"] == "unknown"
 
 
 def test_codex_cumulative_baseline_and_missing_events_are_not_exact(tmp_path):

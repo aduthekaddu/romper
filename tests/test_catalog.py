@@ -32,7 +32,7 @@ def recipe_data(**changes) -> dict:
 # -- the real catalog ---------------------------------------------------------
 
 
-def test_the_catalog_has_the_ten_planned_apps():
+def test_the_catalog_has_five_desktop_apps_and_seven_coding_clis():
     recipes = catalog.load(ROOT / "catalog")
     assert set(recipes) == {
         "chrome",
@@ -45,6 +45,8 @@ def test_the_catalog_has_the_ten_planned_apps():
         "opencode",
         "grok",
         "hermes",
+        "agy",
+        "cursor-agent",
     }
     assert [r.kind for r in recipes.values()].count("gui") == 5
 

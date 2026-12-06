@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from romper.usage import quota
-from romper.usage.model import Quota, QuotaWindow, iso
+from romper.usage.model import AGENTS, Quota, QuotaWindow, iso
 
 NOW = datetime(2026, 10, 28, 12, tzinfo=UTC)
 
@@ -102,13 +102,15 @@ def test_quota_expiration_and_staleness_show_unknown():
 
 def test_unsupported_and_missing_quota_are_unknown(tmp_path):
     result = quota.collect(tmp_path, now=NOW)
-    assert len(result) == 6
+    assert {item.agent for item in result} == set(AGENTS)
     assert all(item.status == "unknown" for item in result)
-    assert all(
-        item.reason == "unsupported"
-        for item in result
-        if item.agent in ("cursor", "hermes", "opencode")
-    )
+    assert {item.agent for item in result if item.reason == "unsupported"} == {
+        "agy",
+        "cursor",
+        "cursor-agent",
+        "hermes",
+        "opencode",
+    }
 
 
 def test_grok_fixed_endpoint_current_login_and_no_credential_writes(
@@ -240,7 +242,7 @@ def test_truncated_grok_http_response_keeps_other_usage_and_marks_quota_unknown(
     monkeypatch.setattr(quota.urllib.request, "build_opener", lambda *args: Opener())
     batch = collect(tmp_path, now=NOW)
     quotas = {item.agent: item for item in batch.quotas}
-    assert len(quotas) == 6
+    assert quotas.keys() == set(AGENTS)
     assert quotas["grok"].status == "unknown"
     assert quotas["claude"].status == "known"
     assert quotas["claude"].windows[0].used_percent == 25

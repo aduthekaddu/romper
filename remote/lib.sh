@@ -19,7 +19,8 @@ APPARMOR_DIR=/etc/apparmor.d
 UNITS=(romper-firewall.service romper-desktop.service romper-stream.service romper-tunnel.service
   romper-backup.service romper-backup.timer romper-restore-check.service romper-restore-check.timer
   romper-mcp.service romper-web.service romper-usage.service romper-usage.timer
-  romper-notify.service)
+  romper-notify.service romper-stream-fast.service romper-fast-proxy.socket romper-fast-proxy.service
+  romper-display@.service romper-display-stream@.service)
 TABLE='nft inet romper'
 # One line per path or nftables table romper created.
 OWNED=/var/lib/romper/owned
@@ -142,18 +143,50 @@ table_exists() { nft list table inet romper >/dev/null 2>&1; }
 # run, which names it, until the owner removes it.
 ours_unit() { owned "$UNIT_DIR/$1"; }
 
+foreign_template_dropins() {
+  local manager compiled root directories directory snippets snippet prefix=${1%@*}
+  local patterns=(-name "${1/@./@*.}.d")
+  while [[ $prefix == *-* ]]; do
+    prefix=${prefix%-*}
+    patterns+=(-o -name "$prefix-.service.d")
+  done
+  manager=$(systemctl show -P UnitPath) || return 0
+  compiled=$(systemd-analyze --system unit-paths) || return 0
+  [[ -n $manager && -n $compiled ]] || return 0
+  while IFS= read -r root; do
+    [[ $root == /* && $root != *[[:space:]]* ]] || return 0
+    [[ -e $root || -L $root ]] || continue
+    [[ -d $root ]] || return 0
+    directories=$(find -H "$root" -mindepth 1 -maxdepth 1 \( "${patterns[@]}" \) -print) || return 0
+    [[ -n $directories ]] || continue
+    while IFS= read -r directory; do
+      [[ ! -L $directory && -d $directory ]] && owned "$directory" || return 0
+      snippets=$(find "$directory" -mindepth 1 -maxdepth 1 -name '*.conf' -print) || return 0
+      [[ -n $snippets ]] || continue
+      while IFS= read -r snippet; do
+        [[ ! -L $snippet && -f $snippet ]] && owned "$snippet" || return 0
+      done <<<"$snippets"
+    done <<<"$directories"
+  done <<<"${manager// /$'\n'}"$'\n'"$compiled"$'\n'"$UNIT_DIR"
+  return 1
+}
+
 # foreign_unit NAME succeeds unless systemd answers that no unit of that name
 # exists, or loads it from romper's own file. A question systemd does not
 # answer counts as foreign, so setup never shadows a unit it cannot see.
 foreign_unit() {
-  local name=$1 load fragment
-  load=$(systemctl show -P LoadState "$name") || return 0
+  local name=$1 query load fragment
+  if [[ $name == romper-display@.service || $name == romper-display-stream@.service ]]; then
+    foreign_template_dropins "$name" && return 0
+  fi
+  query=${name/@./@romper-ownership-check.}
+  load=$(systemctl show -P LoadState "$query") || return 0
   if [[ $load == not-found ]]; then
     [[ -e $UNIT_DIR/$name ]] && ! ours_unit "$name"
     return
   fi
   [[ -n $load ]] || return 0
-  fragment=$(systemctl show -P FragmentPath "$name") || return 0
+  fragment=$(systemctl show -P FragmentPath "$query") || return 0
   ! { [[ $fragment == "$UNIT_DIR/$name" ]] && ours_unit "$name"; }
 }
 
@@ -276,13 +309,28 @@ preflight() {
 # wildcard). Romper's services and firewall use only those addresses, so a
 # program on the same port of another address does not conflict.
 port_free() {
-  local port=$1 addr process pid
+  local port=$1 protocol=${2:-tcp} expected=${3:-} addr process pid
   local loopback='^(127\.[0-9.]+|0\.0\.0\.0|\*|\[::\]|\[::1\]|\[::ffff:127\.[0-9.]+\])(%.*)?$'
+  local flags=-Hltnp
+  [[ $protocol != udp ]] || flags=-Haunp
+  local listeners
+  listeners=$(ss "$flags" "sport = :$port") || die "cannot check $protocol port $port"
+  [[ -n $listeners ]] || return 0
   while read -r _ _ _ addr _ process; do
-    [[ ${addr%:*} =~ $loopback ]] || continue
+    [[ $protocol != tcp || ${addr%:*} =~ $loopback ]] || continue
+    if [[ -n $expected && $process != *pid=* ]]; then
+      die "$protocol port $port is already in use. Pick another port in romper.toml."
+    fi
     while read -r pid; do
-      grep -q 'romper-[a-z]*\.service' "/proc/$pid/cgroup" 2>/dev/null ||
-        die "port $port is already in use on $addr by another program (pid $pid). Pick another port in romper.toml."
+      if [[ -n $expected ]]; then
+        if ! ours_unit "$expected" ||
+          ! awk -F/ -v unit="$expected" '$NF == unit { found=1 } END { exit !found }' "/proc/$pid/cgroup" 2>/dev/null; then
+          die "$protocol port $port is already in use. Pick another port in romper.toml."
+        fi
+      else
+        grep -q 'romper-[a-z]*\.service' "/proc/$pid/cgroup" 2>/dev/null ||
+          die "port $port is already in use on $addr by another program (pid $pid). Pick another port in romper.toml."
+      fi
     done < <(grep -o 'pid=[0-9]*' <<<"$process" | cut -d= -f2)
-  done < <(ss -Hltnp "sport = :$port")
+  done <<<"$listeners"
 }

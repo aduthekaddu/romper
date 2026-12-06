@@ -8,23 +8,23 @@ from pathlib import Path
 from romper import config, desktop, notify
 from romper.provision import host, services
 
-PARSERS = {"claude": notify.claude_event, "codex": notify.codex_event}
 TOPIC_FILE = "ntfy-topic"
 TOKEN_FILE = "ntfy-token"
+HOOK_STATES = {True: "wired", False: "not wired", None: "unknown"}
 
 
 def register(subparsers) -> None:
     parser = subparsers.add_parser(
-        "notify", help="[host] Send phone pushes when an agent waits."
+        "notify", help="[host] Send phone pushes for agent events."
     )
     actions = parser.add_subparsers(dest="action", required=True, metavar="ACTION")
     actions.add_parser("configure", help="[host] Ask for each missing ntfy secret.")
     actions.add_parser("serve", help="[host] Run the relay for romper-notify.service.")
     hook = actions.add_parser(
-        "hook", help="[host] Pass an agent's waiting event to the relay."
+        "hook", help="[host] Read an agent event from stdin and send it to the relay."
     )
-    hook.add_argument("agent", choices=sorted(PARSERS))
-    hook.add_argument("payload", nargs="?", default="")
+    hook.add_argument("agent", choices=sorted(notify.AGENT_NAMES))
+    hook.add_argument("payload", nargs="?", help="Legacy Codex notify payload.")
     status = actions.add_parser("status", help="[host] Show the relay and hook wiring.")
     status.add_argument("--home", type=Path)
     recent = actions.add_parser(
@@ -117,9 +117,8 @@ def _status(args) -> None:
         print(json.dumps(result))
         return
     print(f"Relay: {result['relay']}")
-    for agent, name in (("claude", "Claude Code"), ("codex", "Codex")):
-        state = "wired" if result["hooks"][agent] else "not wired"
-        print(f"{name} hook: {state}")
+    for agent, wired in result["hooks"].items():
+        print(f"{notify.AGENT_NAMES[agent]} hook: {HOOK_STATES[wired]}")
 
 
 def _recent(args) -> None:
@@ -134,12 +133,13 @@ def _recent(args) -> None:
 
 
 def _hook(args) -> None:
-    raw = (
-        sys.stdin.buffer.read(notify.MAX_PAYLOAD)
-        if args.agent == "claude"
-        else args.payload
-    )
-    event = PARSERS[args.agent](raw)
+    if args.agent == "codex" and args.payload is not None:
+        raw = args.payload
+    elif sys.stdin.isatty():
+        return
+    else:
+        raw = sys.stdin.buffer.read(notify.MAX_PAYLOAD + 1)
+    event = notify.hook_event(args.agent, raw)
     if event is not None:
         notify.send(event)
 

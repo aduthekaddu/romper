@@ -1,6 +1,6 @@
 # Usage ledger and manual sync
 
-Read [Track agent usage](../../../../docs/usage.md), [slice 6](../../../../docs/plan.md), and the [host session](../references/host-session.md). Runtime changes also affect MCP scope isolation and the desktop node's Cloudflare and firewall routes. Use their recipes for those boundaries.
+Read [Track agent usage](../../../../docs/usage.md), [slice 6](../../../../docs/archive/v1-plan.md), and the [host session](../references/host-session.md). Runtime changes also affect MCP scope isolation and the desktop node's Cloudflare and firewall routes. Use their recipes for those boundaries.
 
 ## Supplemental local proof
 
@@ -31,7 +31,7 @@ Start the host-session wrapper before deployment or any host mutation. Record th
 6. `[mac]` Run `curl -sI https://HOSTNAME/romper/usage` with raw headers redirected to a private file. Independently assert an HTTPS redirect to the recorded Cloudflare team domain and Access login path. Read back both tunnel origin rules and require the same Access AUD on web and desktop. Exercise the desktop route to detect path-routing regressions.
 7. `[host]` Require `romper-web.service` and `romper-usage.timer` active. Read the timer's next run and the refresh journal privately. Access the configured loopback API as `romper`, and require `nobody` to be refused. Do not broaden the firewall UID allowlist.
 8. `[mac]` Snapshot `launchctl list`, LaunchAgent names/content hashes, and `crontab -l` privately. Distinguish an absent crontab from another error. Create a dedicated `usage-sync` token through a private host terminal. Run the real `uv run --locked romper sync https://TAILNET_HOST:8443` against the host, without local DNS mapping or a replacement certificate. Keep the bearer in process memory only.
-9. `[host]` Read the synced `sync-NAME` rows through `/romper/api/usage?machine=sync-NAME` as the permitted `romper` UID. Compare counts with the Mac scan and the sync result. Repeat sync and require unchanged totals. Revoke only the run's token and require the next sync request to receive 401. Require a usage token to fail at `/mcp` and an MCP token to fail at `/usage-sync`.
+9. `[host]` Read the synced `sync-NAME` rows through `/romper/api/usage?machine=sync-NAME` as the permitted `romper` UID. Compare counts with the Mac scan and the sync result. Repeat sync and require unchanged totals. Revoke only the run's token. Send another HTTPS request to `/usage-sync` with the same bearer in memory and require HTTP 401. The sync CLI reports a generic failure. Require a usage token to fail at `/mcp` and an MCP token to fail at `/usage-sync`.
 10. Repeat Mac schedule snapshots and require no added or modified job. The browser port and public hostname must not accept sync writes. Read Tailscale Serve status before and after and require no change from adding the sync route. Finish the host session and independently inspect its ownership diff.
 
 The public web unit must remain unprivileged and read-only. Verify database group permissions after recreation in an owned scratch directory, not by deleting a live ledger. The default ledger directory is root-owned with group `romper` and mode 2750; the database is mode 0640.

@@ -31,6 +31,21 @@ mcp = 8782
 mcp_https = 8443
 # Protected loopback port for /romper/ browser pages.
 web = 8783
+# Ports reserved only when fast_lane.enabled is true.
+# fast_stream = 8784  # loopback TCP
+# fast_https = 8444   # Tailscale Serve HTTPS
+# fast_media = 8785   # WebRTC media UDP on the tailnet
+
+[recording]
+max_duration = 3600
+max_bytes = 5368709120
+max_age = 604800
+
+[fast_lane]
+# Anyone allowed to connect on the tailnet can drive the desktop.
+# If agent_root is true, that also means root on the host.
+enabled = false
+clipboard = true
 
 [apps]
 # The apps setup installs from the catalog in catalog/: "all", or a list of

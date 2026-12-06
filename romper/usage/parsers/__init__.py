@@ -14,7 +14,7 @@ def collect(home: Path, *, now: datetime | None = None) -> Batch:
     codex_quota = quota._unknown("codex", observed_at)
     for agent in AGENTS:
         try:
-            parser = import_module(f"{__name__}.{agent}")
+            parser = import_module(f"{__name__}.{agent.replace('-', '_')}")
             if agent == "codex":
                 items, status, codex_quota = parser.scan(home, observed_at)
             else:

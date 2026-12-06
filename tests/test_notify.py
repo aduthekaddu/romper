@@ -63,7 +63,7 @@ def test_codex_payloads_that_do_not_wait_send_nothing(payload):
 
 def test_events_outside_the_message_table_are_rejected():
     with pytest.raises(ValueError):
-        notify.Event("codex", "permission")
+        notify.Event("codex", "other")
 
 
 @pytest.mark.parametrize(
@@ -435,7 +435,7 @@ def test_relay_refuses_other_users(relay):
         b'{"agent": "claude", "kind": "permission", "text": "x"}\n',
         b'{"agent": "claude", "kind": "permission", "tool": "Bash\\nX"}\n',
         b'{"agent": "claude", "kind": "permission", "project": 5}\n',
-        b'{"agent": "claude", "kind": "turn-done"}\n',
+        b'{"agent": "claude", "kind": "other"}\n',
         b"[]\n",
         b"not json\n",
         b'{"agent": "claude", "kind": "permission", "said": "' + b"p" * 3000 + b'"}\n',
@@ -499,6 +499,82 @@ def test_hook_sends_codex_events_from_the_last_argument(monkeypatch, capsys, rel
     assert capsys.readouterr().out == ""
 
 
+AGENT_NAMES = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "grok": "Grok Build",
+    "opencode": "OpenCode",
+    "hermes": "Hermes Agent",
+    "cursor-agent": "Cursor Agent",
+    "agy": "Antigravity",
+    "custom": "Custom agent",
+}
+
+
+@pytest.mark.parametrize(
+    ("kind", "description"),
+    [
+        ("permission", "needs permission"),
+        ("idle", "is waiting for you"),
+        ("turn-done", "finished a turn"),
+        ("failed", "failed"),
+    ],
+)
+def test_each_agent_can_send_a_shared_hook_event(
+    monkeypatch, capsys, kind, description
+):
+    sent = []
+    monkeypatch.setattr(notify, "send", sent.append)
+    for agent, name in AGENT_NAMES.items():
+        _stdin(monkeypatch, json.dumps({"kind": kind, "said": "private"}).encode())
+        assert main(["notify", "hook", agent]) == 0
+        assert sent, agent
+        event = notify.decode(sent.pop().line())
+        assert (event.agent, event.kind) == (agent, kind)
+        title = (
+            "Codex is waiting for you"
+            if (agent, kind) == ("codex", "turn-done")
+            else f"{name} {description}"
+        )
+        assert notify.push_for(event, HOSTNAME) == notify.Push(
+            title, "host", f"https://{HOSTNAME}/"
+        )
+        assert sent == []
+    assert capsys.readouterr() == ("", "")
+
+
+def test_limiter_handles_every_agent_independently():
+    limiter = notify.Limiter(clock=lambda: 0)
+    for agent in AGENT_NAMES:
+        first = notify.Event(agent, "idle")
+        second = notify.Event(agent, "failed")
+        assert limiter.allow(first)
+        assert not limiter.allow(second)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(b'{"kind":"failed","agent":"codex"}', id="spoofed-agent"),
+        pytest.param(b'{"kind":"idle","project":5}', id="bad-detail"),
+        pytest.param(
+            b'{"kind":"idle","said":"' + b"x" * (1 << 20) + b'"}',
+            id="oversized-field",
+        ),
+        pytest.param(
+            b'{"kind":"failed"}' + b" " * (1 << 20) + b"garbage",
+            id="oversized-valid-prefix",
+        ),
+    ],
+)
+def test_shared_hook_rejects_invalid_payloads(monkeypatch, payload):
+    sent = []
+    monkeypatch.setattr(notify, "send", sent.append)
+    _stdin(monkeypatch, payload)
+    assert main(["notify", "hook", "custom"]) == 0
+    assert sent == []
+
+
 def test_hook_sends_nothing_for_other_payloads(monkeypatch, relay):
     monkeypatch.setattr(notify, "SOCKET", relay.path)
     assert main(["notify", "hook", "codex", fixture("codex-other.json").decode()]) == 0
@@ -522,10 +598,11 @@ def test_status_reads_the_romper_home_by_default(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(command.os, "geteuid", lambda: 4321)
     assert main(["notify", "status", "--json"]) == 0
     assert rerun == [True]
-    assert json.loads(capsys.readouterr().out) == {
-        "relay": "active",
-        "hooks": {"claude": True, "codex": False},
-    }
+    status = json.loads(capsys.readouterr().out)
+    assert status["relay"] == "active"
+    assert status["hooks"]["claude"] is True
+    assert status["hooks"]["codex"] is False
+    assert set(status["hooks"]) == set(AGENT_NAMES) - {"custom"}
 
 
 def _home(tmp_path, settings=None, codex=None) -> Path:
@@ -549,7 +626,54 @@ def test_wiring_finds_the_documented_hook_lines(tmp_path):
         _claude("/opt/romper/bin/romper notify hook claude"),
         'model = "x"\nnotify = ["romper", "notify", "hook", "codex"]\n',
     )
-    assert notify.wiring(home) == {"claude": True, "codex": True}
+    wiring = notify.wiring(home)
+    assert wiring["claude"] is True
+    assert wiring["codex"] is True
+
+
+@pytest.mark.parametrize(
+    ("agent", "relative", "settings"),
+    [
+        (
+            "cursor-agent",
+            ".cursor/hooks.json",
+            '{"version":1,"hooks":{"stop":[{"command":"romper notify hook cursor-agent"}]}}',
+        ),
+        (
+            "agy",
+            ".gemini/config/hooks.json",
+            '{"notify":{"Stop":[{"type":"command","command":"romper notify hook agy"}]}}',
+        ),
+        (
+            "grok",
+            ".grok/config.toml",
+            '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "romper notify hook grok"\n',
+        ),
+    ],
+)
+def test_wiring_finds_supported_global_commands_without_edits(
+    tmp_path, agent, relative, settings
+):
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True)
+    path.write_text(settings)
+    assert notify.wiring(tmp_path)[agent] is True
+    assert path.read_text() == settings
+
+
+def test_wiring_ignores_claude_hooks_on_events_that_send_no_push(tmp_path):
+    stop = {
+        "hooks": {
+            "Stop": [
+                {"hooks": [{"type": "command", "command": "romper notify hook claude"}]}
+            ]
+        }
+    }
+    assert notify.wiring(_home(tmp_path, json.dumps(stop), None))["claude"] is False
+
+
+def test_opaque_plugin_wiring_is_unknown(tmp_path):
+    assert notify.wiring(tmp_path)["opencode"] is None
 
 
 @pytest.mark.parametrize(
@@ -564,10 +688,9 @@ def test_wiring_finds_the_documented_hook_lines(tmp_path):
 def test_wiring_is_false_for_missing_wrong_or_malformed_settings(
     tmp_path, settings, codex
 ):
-    assert notify.wiring(_home(tmp_path, settings, codex)) == {
-        "claude": False,
-        "codex": False,
-    }
+    wiring = notify.wiring(_home(tmp_path, settings, codex))
+    assert wiring["claude"] is False
+    assert wiring["codex"] is False
 
 
 def test_notify_settings_default_to_ntfy_sh():

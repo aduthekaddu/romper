@@ -1,6 +1,6 @@
 # Scaffold and local checks
 
-The owner can discover romper's commands, and a contributor can run the same checks as CI without a host.
+You can discover romper's commands, and a contributor can run the same checks as CI without a host.
 
 ## Sub-features
 

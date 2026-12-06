@@ -13,7 +13,7 @@ proof=$(mktemp -d "$PWD/.proof/verify-romper.XXXXXX")
 export proof
 HOST=romper
 export HOST
-if ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" 'sudo -n true && test -x /opt/romper/bin/romper && . /etc/os-release && test "$VERSION_ID" = 24.04 && test "$(uname -m)" = x86_64 && /opt/romper/bin/romper --version' >"$proof/doctor.private" 2>&1; then
+if ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" 'sudo -n true && test -x /opt/romper/bin/romper && . /etc/os-release && test "$ID" = ubuntu && test "$VERSION_ID" = 24.04 && test "$(uname -m)" = x86_64 && /opt/romper/bin/romper --version' >"$proof/doctor.private" 2>&1; then
   doctor_rc=0
 else
   doctor_rc=$?
@@ -53,12 +53,12 @@ trap finish EXIT
 
 Only after the before snapshot, run the feature steps. Check every exit code. On failure, clean up run-created state, then `exit 1`. On success, clean up and `exit 0`. Either invokes `finish`. Do not leave this shell open with the after snapshot pending.
 
-A fresh host has no installed CLI, so the installed-node doctor intentionally blocks. For the owner-authorized slice 2 bootstrap only, first use the same doctor without `test -x` and `romper --version`, confirm the supported OS and sudo, then snapshot, register the trap, and run `[mac] ./setup HOST` interactively. After setup, require the full doctor. Do not bypass a failed installed-node doctor for unrelated proofs.
+A fresh host has no installed CLI, so the installed-node doctor intentionally blocks. For the authorized slice 2 bootstrap only, first use the same doctor without `test -x` and `romper --version`, confirm the supported OS and sudo, then snapshot, register the trap, and run `[mac] ./setup HOST` interactively. After setup, require the full doctor. Do not bypass a failed installed-node doctor for unrelated proofs.
 
 `deps` reads `/var/lib/romper/packages` and expands installed dependencies. `apps expected` supplies the app profiles, apt settings, and keyrings that may be added. These allow files permit additions. They do not permit upgrades of preexisting packages or edits to preexisting apt files. Read every changed line and its ownership, even when the script prints `ok`. Snapshot success requires populated sections, not just a nonempty file.
 
 Pass requires exit zero, `Every change belongs to romper.`, and no unexplained host change. The snapshot includes sockets with owning units, unit files, running services, packages, accounts, nftables tables, AppArmor, apt files, and Tailscale serve state. Never stop unrelated services to quiet a diff.
 
-For a change that adds a `tailscale serve` entry, such as slice 5 or the planned slice 8, `compare` rejects every changed `tailscale-serve` line. Retain that raw failure. Compare those two JSON objects separately and prove that only the precise romper-owned entry changed, with every preexisting entry identical. For slice 5, Serve also creates frontend TCP listeners owned by `tailscaled.service`. After the exact Serve JSON check, read `Self.TailscaleIPs` privately and use `without_serve_sockets` in `tests/mcp_smoke.py` to remove only those addresses on the configured MCP HTTPS port with the exact unit and executable. Retain and check the raw listener diff. Compare copies of the snapshots with the checked Serve listeners and the `tailscale-serve` lines removed to check all other sections. Report both verdicts and the raw comparator failure. Never label the original comparison PASS or allow the whole serve configuration.
+For a change that adds a `tailscale serve` entry, such as slice 5 or slice 8, `compare` rejects every changed `tailscale-serve` line. Retain that raw failure. Compare those two JSON objects separately and prove that only the precise romper-owned entry changed, with every preexisting entry identical. Serve also creates frontend TCP listeners owned by `tailscaled.service`. After the exact Serve JSON check, read `Self.TailscaleIPs` privately and use `without_serve_sockets` in `tests/mcp_smoke.py` to remove only those addresses on the verified HTTPS port with the exact unit and executable. Retain and check the raw listener diff. Compare copies of the snapshots with the checked Serve listeners and the `tailscale-serve` lines removed to check all other sections. Report both verdicts and the raw comparator failure. Never label the original comparison PASS or allow the whole serve configuration.
 
 Before publishing, produce a separate sanitized report from allowlisted facts. Raw files here may expose IPs, machine names, and private paths. Keep them local. All later recipes inherit this wrapper, including blocked attempts and cleanup.

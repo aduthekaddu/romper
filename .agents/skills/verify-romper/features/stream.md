@@ -15,23 +15,34 @@ Open `https://HOSTNAME` after Cloudflare Access. The proof script reaches the sa
 
 ## Driving it with stream_smoke.py
 
-Preconditions. Start the [host session](../references/host-session.md). Require Google Chrome on the Mac, an active desktop, stream, and firewall, and exclusive desktop use. The sudo input journey needs the owner's existing `agent_root = true` opt-in. Confirm that privately. If it is false, report the sudo journey BLOCKED. Do not grant root to make a test pass.
+Preconditions. Start the [host session](../references/host-session.md). Require Google Chrome on the Mac, an active desktop, stream, and firewall, and exclusive desktop use. The sudo input journey needs your existing `agent_root = true` opt-in. Confirm that privately. If it is false, report the sudo journey BLOCKED. Do not grant root to make a test pass.
 
 ```sh
 # [mac]
-set -euo pipefail
-screen_size=$(ssh "$HOST" 'sudo -n -u romper env DISPLAY=:77 XAUTHORITY=/run/romper/Xauthority xrandr --current' | sed -nE 's/^Screen 0:.*current ([0-9]+) x ([0-9]+),.*/\1x\2/p')
-[[ "$screen_size" =~ ^[0-9]+x[0-9]+$ ]]
+smoke_rc=0
+(
+set -uo pipefail
+screen_size=$(ssh "$HOST" 'sudo -n -u romper env DISPLAY=:77 XAUTHORITY=/run/romper/Xauthority xrandr --current' | sed -nE 's/^Screen 0:.*current ([0-9]+) x ([0-9]+),.*/\1x\2/p') || exit 1
+[[ "$screen_size" =~ ^[0-9]+x[0-9]+$ ]] || exit 1
+ssh "$HOST" 'sudo -n -u romper env DISPLAY=:77 XAUTHORITY=/run/romper/Xauthority xrandr --current' |
+  awk -v mode="$screen_size" '$1 == mode && /\*/ { found=1 } END { exit !found }' || exit 1
 restore_screen() {
-  ssh "$HOST" "sudo -n -u romper env DISPLAY=:77 XAUTHORITY=/run/romper/Xauthority xrandr --fb $screen_size"
-  restored_size=$(ssh "$HOST" 'sudo -n -u romper env DISPLAY=:77 XAUTHORITY=/run/romper/Xauthority xrandr --current' | sed -nE 's/^Screen 0:.*current ([0-9]+) x ([0-9]+),.*/\1x\2/p')
-  [[ "$restored_size" == "$screen_size" ]]
+  rc=$?
+  ssh "$HOST" "sudo -n -u romper env DISPLAY=:77 XAUTHORITY=/run/romper/Xauthority xrandr --fb $screen_size --output screen --mode $screen_size" || exit 1
+  restored_state=$(ssh "$HOST" 'sudo -n -u romper env DISPLAY=:77 XAUTHORITY=/run/romper/Xauthority xrandr --current') || exit 1
+  restored_size=$(sed -nE 's/^Screen 0:.*current ([0-9]+) x ([0-9]+),.*/\1x\2/p' <<<"$restored_state")
+  [[ "$restored_size" == "$screen_size" ]] || exit 1
+  awk -v mode="$screen_size" '$1 == mode && /\*/ { found=1 } END { exit !found }' <<<"$restored_state" || exit 1
+  exit "$rc"
 }
 trap restore_screen EXIT
 uv run --locked --group smoke python tests/stream_smoke.py "$HOST" --out "$proof/stream" >"$proof/stream.private" 2>&1
+) || smoke_rc=$?
 ```
 
-Default port and maximum size are 8780 and 3840x2160. If the configured values differ, pass the script's existing `--port`, `--max-width`, and `--max-height` flags with the observed numeric values. Do not dump config to discover them.
+The subshell restores the framebuffer size and the active output mode. The outer host session stays open for cleanup. If `smoke_rc` is nonzero, check for and remove the run's terminal window and marker before exiting with that status.
+
+Default port and maximum size are 8780 and 3840x2160. For other settings, pass the observed numeric values with `--port`, `--max-width`, and `--max-height`. Do not dump config to discover them. The 2x case proves clamping only if its 5660x3212 request exceeds a configured limit.
 
 Require exit zero and inspect `stream-smoke.json`. Each viewport must have positive fps, no waiting state, and an X screen size matching the expected clamped size within the script's ±16 px tolerance. Inspect all three viewport screenshots for the top bar and dock. Inspect `terminal-open.png` and `terminal-typed.png` for the input action and result.
 

@@ -49,7 +49,7 @@ romper token revoke mac
 
 ## Capture Claude quotas
 
-Claude Code passes plan rate limits to its status-line command. Romper reads those values without polling Anthropic's OAuth API. In the machine's Claude settings, use this command when no status line is configured:
+Claude Code passes plan rate limits to its status-line command. romper reads those values without polling Anthropic's OAuth API. In the machine's Claude settings, use this command when no status line is configured:
 
 ```json
 {
@@ -60,9 +60,9 @@ Claude Code passes plan rate limits to its status-line command. Romper reads tho
 }
 ```
 
-This command runs on `[mac]` or `[host]`, wherever Claude Code runs. If you already have a status line, keep it and arrange for its wrapper to feed the same stdin JSON to `romper usage statusline`. Romper does not overwrite your Claude settings. Until a valid payload arrives, Claude quotas show `unknown`.
+This command runs on `[mac]` or `[host]`, wherever Claude Code runs. If you already have a status line, keep it and arrange for its wrapper to feed the same stdin JSON to `romper usage statusline`. romper does not overwrite your Claude settings. Until a valid payload arrives, Claude quotas show `unknown`.
 
-Codex quotas come from its session records. Grok quotas come from its CLI billing endpoint using its existing local login. Romper neither refreshes nor changes those credentials. Expired observations and every other agent's quotas show `unknown`.
+Codex quotas come from its session records. Grok quotas come from its CLI billing endpoint using its existing local login. romper neither refreshes nor changes those credentials. Expired observations and every other agent's quotas show `unknown`.
 
 ## Compare a plan with API cost
 
@@ -83,11 +83,13 @@ The value view compares that configured amount once with the agent's combined us
 | OpenCode | Message records in SQLite or legacy message JSON. | Native message timestamps. |
 | Grok | Session turn usage records. | Native turn timestamps. |
 | Hermes | Cumulative session and model counters in SQLite. | Lifetime totals remain separate. Historical hours are unknown. |
-| Cursor | Local transcript stores and documented CLI output were checked. | Token counts and quotas remain unknown. |
+| Antigravity (`agy`) | Token counts in local planner transcript records. | Native timestamps. Model and API cost remain unknown when the transcript omits the model. |
+| Cursor Desktop (`cursor`) | Local transcript stores. | Token counts and quotas remain unknown. |
+| Cursor CLI (`cursor-agent`) | Local session files and documented CLI output. | Token counts and quotas remain unknown. |
 
 The pinned Hermes source accumulates usage by session, model, provider, and task. It cannot recover when each API call occurred. See the [pinned usage implementation](https://github.com/NousResearch/hermes-agent/blob/d923a5eb487a17c0a68801bba9ef0f56c81040a8/hermes_state_usage.py).
 
-The Cursor spike found transcript content without reliable token counters. Its [documented CLI output](https://cursor.com/docs/cli/reference/output-format) also lacks token usage fields. Romper does not estimate counts from text or context size. This gap includes historical desktop usage.
+Cursor's local transcripts and documented CLI output lack verified token counts. romper leaves those counts unknown. [Cursor CLI output format](https://cursor.com/docs/cli/reference/output-format)
 
 Unknown models remain unpriced. A known priced subtotal can appear beside an unknown full cost. Retained observations cannot reconstruct records that disappeared before the first refresh.
 

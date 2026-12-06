@@ -1,0 +1,34 @@
+[Unit]
+Description=romper WebRTC desktop stream
+BindsTo=romper-desktop.service romper-firewall.service tailscaled.service
+After=romper-desktop.service romper-firewall.service tailscaled.service
+
+[Service]
+Type=simple
+User=romper
+Group=romper
+WorkingDirectory=~
+EnvironmentFile=/etc/romper/romper.env
+EnvironmentFile=/opt/romper/share/fast-lane-origin.env
+Environment=XDG_RUNTIME_DIR=/run/romper XAUTHORITY=/run/romper/Xauthority
+RuntimeDirectory=romper-stream-fast
+RuntimeDirectoryMode=0700
+ExecCondition=/usr/bin/test ${ROMPER_FAST_ENABLED} = true
+ExecStart=/usr/bin/env DISPLAY=${ROMPER_DISPLAY} /opt/selkies/bin/python3 \
+  /opt/romper/libexec/selkies_launch.py \
+  --mode=webrtc --enable-dual-mode=false \
+  --addr=127.0.0.1 --port=${ROMPER_FAST_STREAM_PORT} \
+  --enable-https=false --enable-basic-auth=false --allowed-origins=${ROMPER_FAST_ALLOWED_ORIGIN} \
+  --enable-resize=false --second-screen=false --enable-clipboard=${ROMPER_FAST_CLIPBOARD} \
+  --framerate=30,8-60 --use-cpu=true \
+  --webrtc-ice-lite=true --webrtc-udp-mux-port=${ROMPER_FAST_MEDIA_PORT} \
+  --rtc-config-json=/opt/romper/share/fast-lane-rtc.json \
+  --audio-enabled=false --microphone-enabled=false \
+  --gamepad-enabled=false --uinput-gamepad=false \
+  --js-socket-path=/run/romper-stream-fast --web-root=/opt/romper/share/selkies-web
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

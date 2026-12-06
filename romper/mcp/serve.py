@@ -41,10 +41,10 @@ def occupied(config: dict, name: str, port: int) -> bool:
     )
 
 
-def matches(config: dict, name: str, port: int) -> bool:
+def matches(config: dict, name: str, port: int, *, target: str = TARGET) -> bool:
     return (
         config.get("TCP", {}).get(str(port)) == {"HTTPS": True}
-        and config.get("Web", {}).get(name) == {"Handlers": {"/": {"Proxy": TARGET}}}
+        and config.get("Web", {}).get(name) == {"Handlers": {"/": {"Proxy": target}}}
         and name not in config.get("AllowFunnel", {})
         and not any(
             occupied(value, name, port)
@@ -53,9 +53,20 @@ def matches(config: dict, name: str, port: int) -> bool:
     )
 
 
-class McpServe:
-    def __init__(self, *, state_path: Path = STATE, runner=subprocess.run):
+class TailscaleServe:
+    def __init__(
+        self,
+        *,
+        state_path: Path,
+        target: str,
+        path: str,
+        label: str,
+        runner=subprocess.run,
+    ):
         self.state_path = state_path
+        self.target = target
+        self.path = path
+        self.label = label
         self.runner = runner
 
     @contextmanager
@@ -90,9 +101,9 @@ class McpServe:
             or not DNS_NAME.fullmatch(data["hostname"])
             or type(data.get("port")) is not int
             or not 1024 <= data["port"] <= 65535
-            or data.get("target") != TARGET
+            or data.get("target") != self.target
         ):
-            raise ValueError("MCP serve ownership record is invalid")
+            raise ValueError(f"{self.label} serve ownership record is invalid")
         return data
 
     def _request(
@@ -135,7 +146,7 @@ class McpServe:
     def _replace(self, config: dict, etag: str) -> None:
         status, _, _ = self._request("POST", config, etag)
         if status == 412:
-            raise _Conflict("Tailscale serve changed before the MCP update")
+            raise _Conflict(f"Tailscale serve changed before the {self.label} update")
         if status != 200:
             raise host.HostError("Tailscale serve update failed")
 
@@ -151,28 +162,32 @@ class McpServe:
 
     def ensure(self, https_port: int) -> str:
         if type(https_port) is not int or not 1024 <= https_port <= 65535:
-            raise ValueError("MCP HTTPS port must be an unprivileged TCP port")
+            raise ValueError(
+                f"{self.label} HTTPS port must be an unprivileged TCP port"
+            )
         with self._lock():
             hostname = self.hostname()
             name = f"{hostname}:{https_port}"
             before, etag = self._snapshot()
             saved = self._record()
-            wanted = {"hostname": hostname, "port": https_port, "target": TARGET}
+            wanted = {"hostname": hostname, "port": https_port, "target": self.target}
             if saved and saved != wanted:
                 raise ValueError(
-                    "MCP serve settings changed; unpublish the recorded entry first"
+                    f"{self.label} serve settings changed; unpublish the recorded entry first"
                 )
             if occupied(before, name, https_port):
-                if not saved or not matches(before, name, https_port):
+                if not saved or not matches(
+                    before, name, https_port, target=self.target
+                ):
                     raise ValueError(
-                        "MCP HTTPS port is occupied by an unowned or changed entry"
+                        f"{self.label} HTTPS port is occupied by an unowned or changed entry"
                     )
             else:
                 host.write_json(self.state_path, wanted)
                 desired = copy.deepcopy(before)
                 desired.setdefault("TCP", {})[str(https_port)] = {"HTTPS": True}
                 desired.setdefault("Web", {})[name] = {
-                    "Handlers": {"/": {"Proxy": TARGET}}
+                    "Handlers": {"/": {"Proxy": self.target}}
                 }
                 try:
                     self._replace(desired, etag)
@@ -181,13 +196,15 @@ class McpServe:
                         self.state_path.unlink()
                     raise
                 after = self.config()
-                if not matches(after, name, https_port) or without_entry(
-                    after, name, https_port
-                ) != without_entry(before, name, https_port):
+                if not matches(
+                    after, name, https_port, target=self.target
+                ) or without_entry(after, name, https_port) != without_entry(
+                    before, name, https_port
+                ):
                     raise ValueError(
-                        "Tailscale serve readback changed more than the owned MCP entry"
+                        f"Tailscale serve readback changed more than the owned {self.label} entry"
                     )
-            return f"https://{name}/mcp"
+            return f"https://{name}{self.path}"
 
     def remove(self) -> None:
         with self._lock():
@@ -198,9 +215,9 @@ class McpServe:
             name = f"{hostname}:{port}"
             before, etag = self._snapshot()
             if occupied(before, name, port):
-                if saved.get("target") != TARGET or not matches(before, name, port):
+                if not matches(before, name, port, target=self.target):
                     raise ValueError(
-                        "recorded MCP serve entry was changed; left it in place"
+                        f"recorded {self.label} serve entry was changed; left it in place"
                     )
                 self._replace(without_entry(before, name, port), etag)
                 after = self.config()
@@ -208,7 +225,7 @@ class McpServe:
                     before, name, port
                 ) != without_entry(after, name, port):
                     raise ValueError(
-                        "Tailscale serve removal changed more than the owned MCP entry"
+                        f"Tailscale serve removal changed more than the owned {self.label} entry"
                     )
             self.state_path.unlink(missing_ok=True)
 
@@ -218,6 +235,19 @@ class McpServe:
             return {"published": False}
         name = f"{saved['hostname']}:{saved['port']}"
         return {
-            "published": matches(self.config(), name, saved["port"]),
-            "endpoint": f"https://{name}/mcp",
+            "published": matches(
+                self.config(), name, saved["port"], target=self.target
+            ),
+            "endpoint": f"https://{name}{self.path}",
         }
+
+
+class McpServe(TailscaleServe):
+    def __init__(self, *, state_path: Path = STATE, runner=subprocess.run):
+        super().__init__(
+            state_path=state_path,
+            target=TARGET,
+            path="/mcp",
+            label="MCP",
+            runner=runner,
+        )

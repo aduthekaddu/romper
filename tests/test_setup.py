@@ -19,6 +19,30 @@ def test_help_prints_usage():
     assert "/etc/romper/secrets/" in result.stdout
 
 
+def test_desktop_install_requests_gtk_accessibility_runtime(tmp_path, monkeypatch):
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    (remote / "lib.sh").write_text("apt_install() { printf '%s\\n' \"$@\"; exit 0; }\n")
+    monkeypatch.setenv("ROMPER_REMOTE", str(remote))
+
+    result = subprocess.run(
+        ["bash", str(SETUP.parent / "remote" / "install.d" / "20-desktop.sh")],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert {
+        "python3-gi",
+        "gir1.2-gtk-3.0",
+        "at-spi2-core",
+        "libatk-adaptor",
+        "xclip",
+        "ffmpeg",
+    } <= set(result.stdout.splitlines())
+
+
 @pytest.mark.parametrize("args", [(), ("-v",), ("host", "extra")])
 def test_bad_arguments_are_a_usage_error(args):
     result = run_setup(*args)

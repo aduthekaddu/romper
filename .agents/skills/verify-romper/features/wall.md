@@ -1,6 +1,6 @@
 # Machine wall and phone pushes
 
-Read [Get a phone push when an agent waits](../../../../docs/notify.md), [the wall design](../../../../docs/wall-design.md), [slice 7](../../../../docs/plan.md), and the [host session](../references/host-session.md). Runtime changes to `romper-web` also affect the usage page, and the relay adds a root unit. Use the usage and node recipes for those boundaries.
+Read [Get a phone push when an agent waits](../../../../docs/notify.md), [the wall design](../../../../docs/wall-design.md), [slice 7](../../../../docs/archive/v1-plan.md), and the [host session](../references/host-session.md). Runtime changes to `romper-web` also affect the usage page, and the relay adds a root unit. Use the usage and node recipes for those boundaries.
 
 Entry points, from their `--help`:
 
@@ -20,7 +20,7 @@ Run this before the host pass. It supplements Level 3 and cannot replace it.
 uv run --locked --group smoke python tests/wall_smoke.py --local --out "$proof/wall-local"
 ```
 
-Require exit zero and `PASS` from `wall-smoke.json`. The script serves the real app with a fake wall whose capture returns a new PNG on each call. In every theme at 1440, 1024, and 390 pixels wide, require:
+Require exit zero and `PASS` in the command output. Read the results in `wall-smoke.json`. The script serves the real app with a fake wall whose capture returns a new PNG on each call. In every theme at 1440, 1024, and 390 pixels wide, require:
 
 - `data-captured-at` advances between two reads 6 seconds apart.
 - No horizontal page scroll, text contrast of at least 4.5:1, no console or CSP errors.
@@ -31,7 +31,7 @@ Review every saved screenshot. Local proof cannot establish Access, a real deskt
 
 ## Host proof
 
-1. `[mac]` Start the host session. Record whether `romper-stream.service` and `romper-tunnel.service` are enabled and active. If the owner left them stopped, run `[host] sudo romper start` and stop them again at cleanup. Deploy this checkout with `./setup HOST`. Record the deployed checkout SHA and the installed wheel version. Setup must not prompt for the ntfy topic.
+1. `[mac]` Start the host session. If the stream or tunnel is stopped, follow the [node lifecycle precautions](node.md). For runtime changes, deploy with `[mac] ./setup HOST` and record the checkout SHA and installed wheel version. Setup must not prompt for the ntfy topic. For a docs-only check, use the existing deployment and record that limit.
 2. `[mac]` Require an Access redirect for each of `https://HOSTNAME/romper/`, `https://HOSTNAME/romper/api/wall`, and `https://HOSTNAME/romper/api/wall/machines/host/thumbnail`. Keep raw headers private. On the host, require `nobody` to be refused on the configured web port while `romper` can read `/romper/api/wall`.
 3. `[mac]` Run `uv run --locked --group smoke python tests/wall_smoke.py HOST --out "$proof/wall"`. The script reuses the stream smoke's account-aware relay. Require:
    - The capture time advances between two reads 6 seconds apart. The image is at most 640 pixels wide and has more than one color.
@@ -65,11 +65,11 @@ Review every saved screenshot. Local proof cannot establish Access, a real deskt
 
    Require the relay socket to be `root romper` mode 0660, the topic file to be `root` mode 0600, and a connection as `nobody` to fail. Count topic and token matches in `journalctl -u romper-notify` inside the host process; the journal must contain neither.
 
-   Capture one real waiting event per agent. As `romper`, in a run-created `tmux` session and a run-created scratch folder, start the pinned Claude Code with `--settings FILE`, where `FILE` is a run-created settings file whose `Notification` hook saves stdin. Ask it to run a shell command so it stops at a permission prompt. Start the pinned Codex with a `-c notify=[...]` override that saves its argument, and give it a one-line task so it finishes a turn. Read each pinned version's `--help` first to confirm the flags. Compare each saved payload with its fixture. If a field differs, fix the fixture and its failing parser test first, then fix the parser. Pipe each saved payload through the real hook and require its push in `recent`. Delete the saved payloads after the check because they can hold prompt text. If an agent is not signed in, or the owner declines the run, report that agent's real-event check as **BLOCKED**.
+   Capture one real waiting event per agent. As `romper`, in a run-created `tmux` session and a run-created scratch folder, start the pinned Claude Code with `--settings FILE`, where `FILE` is a run-created settings file whose `Notification` hook saves stdin. Ask it to run a shell command so it stops at a permission prompt. Start the pinned Codex with a `-c notify=[...]` override that saves its argument, and give it a one-line task so it finishes a turn. Read each pinned version's `--help` first to confirm the flags. Compare each saved payload with its fixture. If a field differs, fix the fixture and its failing parser test first, then fix the parser. Pipe each saved payload through the real hook and require its push in `recent`. Delete the saved payloads after the check because they can hold prompt text. If an agent is not signed in, or you decline the run, report that agent's real-event check as **BLOCKED**.
 
    Record `romper notify status --json` as `romper`, whatever it reports. Do not wire the hooks yourself.
-5. Ask the owner to confirm that the phone push arrived and a tap opened the desktop, and that `https://HOSTNAME/romper/` opened the desktop with one click after the Access sign-in. If the owner wired the hooks, ask them to trigger one real Claude Code permission prompt and confirm its push. Report each check as confirmed, or as not run with the reason.
+5. Confirm that the phone push arrived and a tap opened the desktop, and that `https://HOSTNAME/romper/` opened the desktop with one click after the Access sign-in. If you wired the hooks, trigger one real Claude Code permission prompt and confirm its push. Report each check as confirmed, or as not run with the reason.
 6. Cleanup: remove the fixtures copied to the host and close only the windows your run opened. Finish the host session. The host diff may show only `romper-notify.service` and its enable link, the changed `romper-web.service`, and no new TCP or UDP socket, package, nftables change, or Tailscale serve change.
 7. Post the Level 3 comment in the verify skill's format with the sanitized screenshots attached. Fetch the comment and confirm each attachment has a remote URL. Update docs where the build differs from the plan. Keep the PR a draft.
 
-Pass requires the Access redirects, the refused loopback request, an advancing capture time, independent readbacks for health, backup, usage, and every installed agent, a push read back from the configured topic for a real payload from each of Claude Code and Codex, the rate limit, the socket and secret permissions, the clean journal, the host diff, and the owner checks confirmed or listed as not run. A public topic is never a stand-in for the configured topic.
+Pass requires the Access redirects, the refused loopback request, an advancing capture time, independent readbacks for health, backup, usage, and every installed agent, a push read back from the configured topic for a real payload from each of Claude Code and Codex, the rate limit, the socket and secret permissions, the clean journal, the host diff, and the manual phone and browser checks confirmed or listed as not run. A public topic is never a stand-in for the configured topic.

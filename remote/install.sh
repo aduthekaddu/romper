@@ -56,6 +56,7 @@ if [[ -f $ETC/romper.env ]] && ! cmp -s "$env_file" "$ETC/romper.env"; then
   # change; romper start brings them back with the new settings.
   log 'Settings changed; the stream restarts at the end of setup'
   systemctl stop romper-tunnel.service romper-stream.service 2>/dev/null || true
+  if ours_unit romper-stream-fast.service; then /opt/romper/bin/romper fast-lane stop; fi
   if ours_unit romper-mcp.service; then systemctl stop romper-mcp.service; fi
   if ours_unit romper-web.service; then systemctl stop romper-web.service; fi
   screen='^ROMPER_(DISPLAY|MAX_WIDTH|MAX_HEIGHT)='
