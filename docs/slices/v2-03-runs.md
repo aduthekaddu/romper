@@ -6,7 +6,7 @@ This slice builds a self-hosted cloud-agent run manager modeled on how coordinat
 
 > **Reviewed baseline:** Romper `main` at `cccdfccb0e05`. AGY (Gemini 4 Neon XHigh) inspected `a43cabe`; the only intervening changes are the Droid CI removal and the notification test fix. Neither adds run-manager code.
 
-**Start here:** 3A is one local run from start to stop against a scratch repository. Make the first real CLI test fail, then get that same test to pass. Persist state in SQLite and prove the worker cannot change the source checkout. Leave remote access, live steering, more agents, and host deployment for separate PRs.
+**Start here:** 3A is one local, `--local-root`, fixture-backed run from start to stop against one approved scratch repository. Make each real CLI E2E test fail first on its intended assertion, then get that identical test to pass. Persist state in SQLite, capture snapshots in a run-isolated trusted Git store, and assert that **this fixture run leaves the source checkout unchanged** (without claiming same-user process groups enforce filesystem write denial). Leave OS-enforced sandboxing, real vendor CLIs, live steering, remote access, remaining adapters, GUI artifacts, and full host acceptance for separate PRs.
 
 ## Baseline inventory: shipped in `main` vs. unshipped
 
@@ -14,33 +14,36 @@ This slice builds a self-hosted cloud-agent run manager modeled on how coordinat
 
 | Area | Inspected paths and identifiers | Current behavior relevant to Slice 3 |
 | --- | --- | --- |
-| CLI discovery | `romper/cli.py` (`build_parser`, `main`), `romper/commands/*.py` | Auto-discovers modules in `romper/commands/` exposing `register(subparsers)` (14 modules currently; no `run.py`). |
+| CLI discovery | `romper/cli.py` (`build_parser`, `main`), `romper/commands/*.py` | Auto-discovers modules in `romper/commands/` exposing `register(subparsers)` (13 command modules currently; no `run.py`). |
 | Config & ports | `romper/config.py` (`Config`, `Config.env`, `parse`, `load`), `config/romper.example.toml` | Validates `[access]`, `[desktop]`, `[ports]`, `[recording]`, `[fast_lane]`, `[apps]`, `[backup]`, `[notify]`. Reserves TCP ports `8780` (`stream`), `8781` (`tunnel_metrics`), `8782` (`mcp`), `8443` (`mcp_https`), `8783` (`web`), plus opt-in `8784` (`fast_stream`), `8444` (`fast_https`), and UDP `8785` (`fast_media`). |
 | Local-root CLI testing | `romper/commands/backup.py` (`--local-root`), `tests/backup_proof.py` | Established pattern for driving a host CLI end-to-end against an isolated temp tree without `sudo`, systemd, or touching `/etc/romper`. |
 | Auth tokens & audit | `romper/mcp/tokens.py` (`Tokens`, `SCOPES`, `AUTH_SCOPES`), `romper/mcp/audit.py` (`Audit`, `Audit.record`, `_open_private`, `_digest`), `romper/commands/mcp.py` (`run_token`) | SHA256-hashed bearer tokens in `0700`/`0600` root-only files with `O_NOFOLLOW`, `fcntl.flock`, and `hmac.compare_digest` (currently only `mcp`, `mcp:exec`, `usage-sync`). Write-before-act 10 MiB rotating JSONL audit with SHA256+length redaction (`romper/mcp/audit.py` is currently coupled to `romper.mcp.tools.TOOLS`). |
 | Tailscale Serve & HTTP/MCP | `romper/mcp/serve.py` (`TailscaleServe`, `McpServe`, `occupied`, `matches`, `without_entry`), `romper/mcp/server.py` (`BearerGate`, `create_app`, `serve`, `StreamableHTTPSessionManager`, `TransportSecuritySettings`), `romper/commands/fast_lane.py` (`publisher`) | Reusable versioned ETag/`If-Match` Tailscale Serve manager over `/var/run/tailscale/tailscaled.sock` targeting root-private Unix sockets, plus Starlette/uvicorn + official MCP SDK Streamable HTTP transport with DNS-rebinding Host/Origin checks. |
-| Displays & recordings | `romper/display.py` (`DisplayManager`, `DisplaySession`, `state_lock`), `romper/record.py` (`Recorder`, `Recording`, `RecordingPolicy`, `valid_video`) | Allocates isolated `Xvfb :78..:199` units (`romper-display@.service`) and records them via transient `systemd-run --unit=romper-record-<id>` into `/var/lib/romper/recordings/<id>.mp4` (`root:romper`, `0640`). Note: `DisplayManager.start` hardcodes `reserved = {8780..8785, 8443, 8444}` plus `*_PORT` from `/etc/romper/romper.env`. |
-| Cgroup & process cleanup | `romper/mcp/tools.py` (`DesktopTools.exec`, `_stop_exec_scope`), `romper/apps.py` (`System.as_user`, `System.stop_processes`) | Transient `systemd-run --system --scope` with `KillMode=control-group`, `KillSignal=SIGKILL`, `BindsTo`, and explicit `cgroup.events` (`populated 0`) drain checks; `setpriv --no-new-privs`, `env -i`, and `pidfd_open`/`pidfd_send_signal` for race-free signaling. |
-| Catalog, sign-in & bwrap | `catalog/{codex,claude-code,grok,agy,cursor-agent,opencode,hermes}.toml`, `romper/signin.py` (`cli_state`, `_CHECKS`), `remote/apparmor/romper-codex-bwrap` | Pins all 7 coding CLIs (`codex 0.163.0`, `claude-code 2.1.304`, `grok 1.0.62`, `agy 1.5.0`, `cursor-agent 2026.10.22-27dcf5f`, `opencode 1.19.3`, `hermes 0.22.2`). `codex.toml` ships `codex-resources/bwrap` (`0750`, group `romper`, AppArmor `romper-codex-bwrap`). `hermes.toml` installs under `/home/romper/.hermes/hermes-agent`. `agy.toml` and `cursor-agent.toml` have no static `[signin] files` and probe via CLI. |
-| Usage ledger | `romper/usage/store.py` (`Ledger`, `DATABASE`, `Ledger.ingest`, `MACHINE`), `romper/usage/model.py` (`AGENTS`, `Batch`, `Record`, `Counts`, `identity`) | SQLite ledger at `/var/lib/romper/usage/usage.sqlite3` (`root:romper`, `0640`) keyed by `(machine, agent, event_id)`; `romper-usage.service` scans `/home/romper`. |
-| Host install, firewall & proof | `remote/install.sh`, `remote/lib.sh` (`UNITS`, `OWNED`, `ACCOUNTS`, `preflight`, `account`, `unit`, `port_free`), `remote/install.d/{10-base,40-firewall,60-apps,80-mcp,90-usage}.sh`, `remote/uninstall.sh`, `remote/host-diff.sh`, `tests/mcp_smoke.py` (`compare_serve`, `without_serve_sockets`, `Host`), `.github/workflows/check.yml` | Strict ownership ledger (`/var/lib/romper/owned`, `/var/lib/romper/accounts`), `table inet romper` loopback firewall admitting only `romper` and `romper-tunnel`, host-diff ownership audit, and GitHub-hosted `ubuntu-24.04` CI running `make check` (`shell`, `lint`, `test`, `secrets`). |
+| Displays & recordings | `romper/display.py` (`DisplayManager`, `DisplaySession`, `state_lock`), `remote/units/romper-display@.service`, `remote/desktop/session.sh`, `romper/record.py` (`Recorder`, `Recording`, `RecordingPolicy`, `valid_video`), `romper/web/routes_recordings.py` | Allocates isolated `Xvfb :78..:199` units (`romper-display@.service`) running Xfce as `romper` with a `0700` runtime dir (`/run/romper/display-%i`) and records via transient `systemd-run --unit=romper-record-<id>` into `/var/lib/romper/recordings/<id>.mp4` (`root:romper`, `0640`), which `romper-web` lists and serves to browser clients. Note: `DisplayManager.start` hardcodes `reserved = {8780..8785, 8443, 8444}` plus `*_PORT` from `/etc/romper/romper.env`, and `DisplayManager.stop()` currently checks only display number (not `DisplaySession.generation`). |
+| Cgroup & process cleanup | `romper/mcp/tools.py` (`DesktopTools.exec`, `_stop_exec_scope`), `romper/apps.py` (`System.as_user`, `System.stop_processes`) | Transient `systemd-run --system --scope` with `KillMode=control-group`, `KillSignal=SIGKILL`, `BindsTo`, and explicit `cgroup.events` (`populated 0`) drain checks targeting ONLY the exact recorded unit name; `setpriv --no-new-privs`, `env -i`, and `pidfd_open`/`pidfd_send_signal` for race-free signaling. |
+| Catalog, sign-in & bwrap | `catalog/{codex,claude-code,grok,agy,cursor-agent,opencode,hermes}.toml`, `romper/signin.py` (`cli_state`, `_CHECKS`), `remote/apparmor/romper-codex-bwrap` | Pins all 7 coding CLIs (`codex 0.163.0`, `claude-code 2.1.304`, `grok 1.0.62`, `agy 1.5.0`, `cursor-agent 2026.10.22-27dcf5f`, `opencode 1.19.3`, `hermes 0.22.2`). `codex.toml` ships `codex-resources/bwrap` (`0750`, group `romper`, AppArmor `romper-codex-bwrap`). `hermes.toml` installs under `/home/romper/.hermes/hermes-agent`. `signin.cli_state()` hardcodes `desktop.USER` (`romper`), desktop D-Bus/runtime env, and `desktop.as_desktop_user()`. |
+| Usage ledger | `romper/usage/store.py` (`Ledger`, `DATABASE`, `Ledger.ingest`, `MACHINE`), `romper/usage/model.py` (`AGENTS`, `Batch`, `Record`, `Counts`, `identity`), `romper/usage/parsers/codex.py` | SQLite ledger at `/var/lib/romper/usage/usage.sqlite3` (`root:romper`, `0640`) keyed by `(machine, agent, event_id)`; `romper-usage.service` scans `/home/romper`. `Ledger.ingest()` deduplicates only identical `(machine, agent, event_id)` keys and marks conflicts if `model` or `timestamp` diverges; `parsers/codex.py` explicitly separates cumulative counters from per-step increments. |
+| Host install, firewall & proof | `remote/install.sh`, `remote/lib.sh` (`UNITS`, `OWNED`, `ACCOUNTS`, `preflight`, `account`, `unit`, `port_free`), `remote/install.d/{10-base,40-firewall,60-apps,80-mcp,90-usage}.sh`, `remote/uninstall.sh`, `remote/host-diff.sh`, `tests/mcp_smoke.py` (`compare_serve`, `without_serve_sockets`, `Host`), `.github/workflows/check.yml` | Strict ownership ledger (`/var/lib/romper/owned`, `/var/lib/romper/accounts`), `table inet romper` loopback firewall admitting only `romper` and `romper-tunnel` (no runs rules yet), and GitHub-hosted `ubuntu-24.04` CI running `make check` (`shell`, `lint`, `test`, `secrets`). Note: `remote/host-diff.sh` accepts several `romper-*` prefixes and omits transient `.scope` units, and `tests/mcp_smoke.py:compare_serve` currently hardcodes `unix:/run/romper-mcp/http.sock`. |
 
 ### Unshipped work to build in Slice 3 (all proposed)
 
-- **Core run package (proposed)**: `romper/runs/` (`__init__.py`, `store.py`, `worktree.py`, `audit.py`, `sandbox.py`, `manager.py`, `tokens.py`, `server.py`, `mcp_tools.py`, `webhooks.py`, `serve.py`, `adapters/{__init__,base,codex,claude,grok,agy,cursor_agent,opencode,hermes,acp,cli}.py`).
+- **Core run package (proposed)**: `romper/runs/` (`__init__.py`, `store.py`, `worktree.py`, `audit.py`, `sandbox.py`, `readiness.py`, `usage.py`, `manager.py`, `tokens.py`, `server.py`, `mcp_tools.py`, `webhooks.py`, `serve.py`, `adapters/{__init__,base,codex,claude,grok,agy,cursor_agent,opencode,hermes,acp,cli}.py`).
 - **CLI module (proposed)**: `romper/commands/run.py` (auto-discovered by `romper/cli.py`).
-- **Host installer, firewall, AppArmor, and unit (proposed)**: `remote/units/romper-runs.service`, `remote/install.d/96-runs.sh`, `remote/apparmor/romper-run-bwrap`, plus targeted additions to `romper/config.py`, `config/romper.example.toml`, `romper/display.py`, `romper/commands/mcp.py` (or `run.py` token subcommands), `remote/lib.sh`, `remote/install.sh`, `remote/install.d/10-base.sh`, `remote/install.d/40-firewall.sh`, and `remote/uninstall.sh`.
+- **Host installer, firewall, AppArmor, and units (proposed)**: `remote/units/romper-runs.service`, `remote/units/romper-run-display@.service`, `remote/install.d/96-runs.sh`, `remote/apparmor/romper-run-bwrap`, standalone root-owned Hermes run runtime outside `/home/romper`, plus targeted additions to `romper/config.py`, `config/romper.example.toml`, `romper/display.py`, `romper/record.py`, `remote/lib.sh`, `remote/install.sh`, `remote/install.d/10-base.sh`, `remote/install.d/40-firewall.sh`, `remote/uninstall.sh`, and `tests/mcp_smoke.py` (`compare_serve` target parameter).
 - **Verification suites and docs (proposed)**: `tests/fixtures/runs/*`, `tests/test_runs_*_e2e.py`, `tests/runs_smoke.py`, `.agents/skills/verify-romper/features/runs.md`, plus updates to `ARCHITECTURE.md`, `docs/host.md`, `docs/threat-model.md`, and `.agents/skills/verify-romper/references/planned-slices.md`.
 
-## Scope preservation and explicit exclusions
+## Scope preservation, maintainer decisions, and exclusions
 
 ### Preserved Slice 3 target scope (delivered across Sub-slices 3A–3F)
 
-1. **Dedicated service & storage**: `romper-runs.service` backed by SQLite at `/var/lib/romper/runs/runs.sqlite3` and an append-only write-before-act audit log at `/var/log/romper/runs-audit.jsonl` (root-owned, mode `0600`), published over Tailscale Serve on its own recorded HTTPS port and root-private Unix socket (`/run/romper-runs/http.sock`).
-2. **Host CLI**: `[host] sudo romper run create|list|show|message|steer|interrupt|stop|resume|events|diff|artifacts|agents` (plus service/Serve lifecycle actions `serve|publish|unpublish|status`, proposed, matching `romper/commands/mcp.py`).
+1. **Dedicated service & storage**: `romper-runs.service` backed by SQLite WAL at `/var/lib/romper/runs/runs.sqlite3` and an append-only write-before-act audit log at `/var/log/romper/runs-audit.jsonl` (root-owned, mode `0600`), published over Tailscale Serve on its own recorded HTTPS port and root-private Unix socket (`/run/romper-runs/http.sock`).
+2. **Host CLI**:
+   - Run operations: `[host] sudo romper run create|list|show|message|steer|interrupt|stop|resume|events|diff|artifacts|agents`
+   - Daemon & Serve lifecycle (non-colliding namespace reserving `romper run publish` for Slice 4): `[host] sudo romper run daemon` (systemd `ExecStart`) and `[host] sudo romper run serve enable|disable|status`
+   - Run token management (isolated from MCP's `romper token`): `[host] sudo romper run token add|list|revoke`
 3. **Dual authenticated remote interfaces** over the same run state machine, gated by revocable, repo-scoped bearer tokens (`runs:read`, `runs:create`, `runs:steer`, `runs:stop`, `runs:publish`):
    - **MCP tools**: `run_create`, `run_list`, `run_get`, `run_message`, `run_steer`, `run_interrupt`, `run_stop`, `run_resume`, `run_events`, `run_diff`, `run_artifacts`, `agents_list`.
-   - **REST, SSE, and signed webhooks**: `POST /v1/runs` (with `Idempotency-Key`), `GET /v1/runs`, `GET /v1/runs/{id}`, `POST /v1/runs/{id}/messages` (`delivery: "queue"` or `"steer"`), `POST /v1/runs/{id}/interrupt`, `POST /v1/runs/{id}/stop`, `POST /v1/runs/{id}/resume`, `GET /v1/runs/{id}/events` (resumable SSE with `Last-Event-ID` and cursor pagination), `GET /v1/runs/{id}/diff`, `GET /v1/runs/{id}/artifacts`, `GET /v1/agents`, and HMAC-SHA256 signed outgoing webhooks with retry backoff.
+   - **REST, SSE, and signed webhooks**: `POST /v1/runs` (with `Idempotency-Key`), `GET /v1/runs`, `GET /v1/runs/{id}`, `POST /v1/runs/{id}/messages` (`delivery: "queue"` or `"steer"`), `POST /v1/runs/{id}/interrupt`, `POST /v1/runs/{id}/stop`, `POST /v1/runs/{id}/resume`, `GET /v1/runs/{id}/events` (resumable SSE with `Last-Event-ID` and cursor pagination), `GET /v1/runs/{id}/diff`, `GET /v1/runs/{id}/artifacts`, `GET /v1/runs/{id}/artifacts/{artifact_id}`, `GET /v1/agents`, and HMAC-SHA256 signed outgoing webhooks with retry backoff.
 4. **Canonical normalized event stream**: `run.queued`, `run.started`, `message.user`, `message.assistant`, `tool.started`, `tool.finished`, `command.output`, `file.changed`, `approval.requested`, `artifact.created`, `usage.updated`, `run.finished`.
 5. **Worker adapters** in `romper/runs/adapters/`:
    - **Codex (`codex`)**: `codex app-server` over JSON-RPC stdio for live turn steering and interrupts, with `codex exec --json` and `codex exec resume` fallback (see [non-interactive Codex docs](https://developers.openai.com/codex/noninteractive)).
@@ -49,18 +52,30 @@ This slice builds a self-hosted cloud-agent run manager modeled on how coordinat
    - **Antigravity (`agy`)**: `agy acp` (ACP stdio) and `agy -p --output-format stream-json --input-format stream-json --conversation <id>`.
    - **Cursor CLI (`cursor-agent`)**: `cursor-agent -p --output-format stream-json --stream-partial-output --resume <chatId>`.
    - **OpenCode (`opencode`)**: `opencode serve` and `opencode run --format json --session <id>`.
-   - **Hermes Agent (`hermes`)**: `hermes chat -q <prompt> --format stream-json --resume <id>`.
+   - **Hermes Agent (`hermes`)**: `hermes chat -q <prompt> --format stream-json --resume <id>` backed by a standalone root-owned runtime outside `/home/romper`.
    - **Generic ACP and CLI adapters**: configurable command templates speaking the [Agent Client Protocol](https://agentclientprotocol.com/protocol/v1/session-setup) or newline-delimited JSON.
-6. **Concurrency, worktree isolation, and sandboxing**: Configured global and per-agent concurrency limits; isolated per-run checkout at `/var/lib/romper/runs/<id>/worktree` materialized from a bare repo cache on the host; workers running as dedicated non-root `romper-run` inside `bwrap` (with optional Docker backend only if explicitly configured and already installed) binding only the run worktree read-write and approved run-only provider credentials when required; never exposing `/home/romper`, `/etc/romper/secrets/`, or `agent_root`.
-7. **GUI profiles & artifacts**: Opt-in GUI profile allocates an isolated `Xvfb :N` display via `romper/display.py:DisplayManager` and records it via `romper/record.py:Recorder`, saving screenshots and the completed `.mp4` recording as run artifacts.
-8. **Immutable worktree snapshots & usage accounting**: On every turn finish, stop, or interrupt, snapshot the worktree (including untracked files) into an immutable git commit (`revision_sha`) and tree SHA (`tree_sha`) inside the run repository; return them from `run_diff` and `GET /v1/runs/{id}/diff`; ingest run token usage into `/var/lib/romper/usage/usage.sqlite3`.
+   - *(Exact vendor CLI flags, sandbox flags, and wire frames remain unverified against the pinned binaries until their Tier 2A/2B gates.)*
+6. **Concurrency, worktree isolation, and sandboxing**: Configured global and per-agent concurrency limits; isolated per-run worker checkout at `/var/lib/romper/runs/<id>/worktree` materialized from a bare repo cache on the host; authoritative trusted snapshot store at `/var/lib/romper/runs/<id>/snapshots.git` (`root:root`, `0700`); workers running as dedicated non-root `romper-run` inside `bwrap` (with optional Docker backend only if explicitly configured and already installed) binding only the run worktree read-write and explicitly approved run-only provider credentials when required; never exposing `/home/romper`, `/etc/romper/secrets/`, or `agent_root`.
+7. **Opt-in GUI profiles & private run artifacts**: Opt-in GUI profile reserves a unique `:N` (`N >= 78`) generation via `DisplayManager`, starts a bare `Xvfb` owned by `romper-run` (`romper-run-display@<N>.service`, no `romper`-owned Xfce), mounts only `/tmp/.X11-unix/X<N>` and a per-run Xauthority file into the sandbox, and records directly into a private root-only run artifact directory (`/var/lib/romper/runs/<id>/artifacts/`) served only via repo-scoped run authorization.
+8. **Trusted immutable worktree snapshots & accurate usage accounting**: On every turn finish, stop, or interrupt, snapshot the drained worktree (including untracked files) via an unprivileged boundary-checked walker into the root-only trusted `snapshots.git` store (`revision_sha`, `tree_sha`); serve `show`/`diff`/`GET /v1/runs/{id}/diff` strictly from `snapshots.git`; ingest canonical non-overlapping usage into `/var/lib/romper/usage/usage.sqlite3` via a retryable outbox.
 9. **Documentation & host proof**: Update `ARCHITECTURE.md`, `docs/host.md`, `docs/threat-model.md`, and `.agents/skills/verify-romper/{features/runs.md,references/planned-slices.md}`.
+
+### Recorded scope tightening and unresolved maintainer decisions
+
+1. **No root workers or approval-bypass flags; `approval.requested` outcome**:
+   - *Recorded scope decision*: Slice 3 intentionally drops the original baseline's opt-in root worker profile and approval-bypass flags, keeping all three host root doors closed (`AGENTS.md`, `docs/threat-model.md`). Workers run strictly as unprivileged `romper-run` and retain adapter approval boundaries.
+   - *Safe Slice 3 default for `approval.requested`*: Because Slice 3 ships no interactive approval-response API, any `approval.requested` frame emitted by a worker is recorded (redacted) in the event stream and settled with a **bounded fail-closed denial** (sending a structured refusal over the adapter protocol, or cleanly interrupting/failing the turn if the protocol supports no refusal reply) so runs never hang indefinitely and the sandbox boundary stays intact.
+   - *Unresolved maintainer choice (settle before 3C/3E)*: Confirm whether Slice 3 retains bounded fail-closed denial (deferring interactive approval-response APIs) or adds an explicit interactive approval-response command/tool/route. Auto-approving or passing approval-bypass flags is explicitly ruled out.
+2. **Production repository cache read-side contract (unresolved — settle before building 3B host repo materialization)**:
+   - *Option A (safe zero-credential default for Slice 3)*: Operator-provisioned local bare mirror or local repository path declared under `[runs.repos.<slug>]` in `/etc/romper/romper.toml`. `create` resolves the configured `base_ref` (or an explicitly allowed `base_sha` already reachable in that mirror) to an immutable 40-hex `base_sha`, records it in SQLite, and seeds trusted `snapshots.git` without performing any network fetch.
+   - *Option B (daemon-managed read-only fetch)*: `romper-runs` fetches an operator-configured upstream URL into `/var/lib/romper/runs/repos/<slug>.git` (`root:root`, `0700`) using a strictly **read-only** host credential stored in `/etc/romper/secrets/` (`0600`, never exposed to `romper-run`), executed outside worker checkouts with `GIT_CONFIG_GLOBAL=/dev/null` and `core.hooksPath=/dev/null`, failing closed on fetch errors and pinning the resolved 40-hex `base_sha` before worktree creation. (In Slice 4, private-repo fetch can converge on the read-scoped GitHub App installation token per [v2-04-publish.md](v2-04-publish.md).)
+   - *Required decision*: Choose Option A or Option B and define whether `create` accepts per-run `base_ref`/`base_sha` overrides within the allowlisted repo. Never reuse write-capable or Slice 4 publishing credentials for Slice 3 reads, and never accept client-supplied remote URLs.
 
 ### Explicit exclusions (out of scope for Slice 3)
 
 - **Slice 4 ([v2-04-publish.md](v2-04-publish.md))**: No `[host] sudo romper run publish`, `run_publish` MCP tool, `POST /v1/runs/{id}/pr`, `git push` to remotes, `romper/<run-id>` branch publishing, GitHub App/fine-grained publishing credentials, or inbound webhook trigger daemon (`[host] sudo romper triggers serve`). Slice 3 accepts `runs:publish` in token metadata so Slice 4 can consume it without token migration, but no Slice 3 route pushes code or opens PRs.
 - **Slice 5 ([v2-05-alerts.md](v2-05-alerts.md))**: No `/romper/runs` HTML page, no `/romper/api/wall` active-runs panel, no `romper/web/theme.css` refactor, no persistent `backup.json` / `restore-check.json`, no `OnFailure=romper-notify-failure@%n.service` drop-ins, and no `[notify] quota_thresholds` alerts.
-- **Transport & packaging boundaries**: Never add `romper-runs.service` to Cloudflare Tunnel (Tailscale-only per [Decision 5](../decisions.md)). Do not install Docker onto the host during `./setup HOST`. Do not add new third-party Python runtime dependencies to `pyproject.toml` unless strictly justified (Starlette, uvicorn, Pydantic, and `mcp` are already in `pyproject.toml`; outgoing webhooks can use `urllib`/`http.client` with DNS-pinned sockets).
+- **Transport & packaging boundaries**: Never add `romper-runs.service` to Cloudflare Tunnel (Tailscale-only per [Decision 5](../decisions.md)). Do not install Docker onto the host during `./setup HOST`. Do not add new third-party Python runtime dependencies to `pyproject.toml` unless strictly justified (Starlette, uvicorn, Pydantic, and `mcp` are already available in the locked environment; outgoing webhooks can use `urllib`/`http.client` with DNS-pinned sockets).
 - **Testing & security boundaries**: No post-hoc unit tests written after implementation (E2E through public boundaries is the primary verification mechanism). No exploit development, sandbox escape payload crafting, or offensive workflows; security E2E tests verify fail-closed denials against synthetic sentinel files and blocked addresses.
 
 ## Architecture flow and key design decisions
@@ -77,32 +92,41 @@ flowchart LR
 
   subgraph Edge["Tailnet Edge (no Cloudflare)"]
     ts["Tailscale Serve :8445 -> unix:/run/romper-runs/http.sock"]
-    fw["nftables inet romper (loopback :8786 + egress guards)"]
+    fw["nftables inet romper (loopback :8786 + IPv4/IPv6/tailscale0 egress guards)"]
   end
 
   subgraph Daemon["romper-runs.service (root, UMask 0077)"]
     auth["RunsBearerGate (repo + scope tokens in /etc/romper/secrets/runs-tokens/)"]
     audit["Write-Before-Act Audit (/var/log/romper/runs-audit.jsonl, 0600)"]
     db[("SQLite WAL (/var/lib/romper/runs/runs.sqlite3)")]
-    mgr["RunManager + Scheduler + Git Snapshotter"]
-    wh["Signed Webhook Dispatcher (HTTPS + HMAC-SHA256)"]
+    mgr["RunManager + Scheduler + Trusted Snapshotter"]
+    wh["Signed Webhook Dispatcher (HTTPS + HMAC-SHA256 + DNS-pinned policy)"]
   end
 
-  subgraph Worker["Per-Run Isolation (transient systemd scope romper-run-ID.scope)"]
+  subgraph TrustedStore["Root-Only Run Authority (unmounted from worker)"]
+    cache["Bare Repo Cache (/var/lib/romper/runs/repos/SLUG.git, root 0700)"]
+    snaps["Trusted Snapshot Store (/var/lib/romper/runs/ID/snapshots.git, root 0700)"]
+    arts["Private Run Artifacts (/var/lib/romper/runs/ID/artifacts/, root 0700)"]
+  end
+
+  subgraph Worker["Per-Run Isolation (owned transient scope romper-run-ID-TURN.scope)"]
     bwrap["bwrap + AppArmor romper-run-bwrap (UID romper-run, no-new-privs)"]
-    wt["/var/lib/romper/runs/ID/worktree (RW, self-contained .git)"]
-    roauth["Run-only provider identity (opt-in, never desktop credentials)"]
-    adapter["Worker CLI (codex app-server, claude, ACP, ...)"]
+    wt["/var/lib/romper/runs/ID/worktree (RW, untrusted worker checkout)"]
+    roauth["Run-only provider identity or broker (opt-in, never desktop credentials)"]
+    adapter["Worker CLI (codex, claude, ACP, standalone hermes, ...)"]
+  end
+
+  subgraph Gui["Opt-In Isolated GUI (no romper Xfce)"]
+    xvfb["romper-run-display@<N>.service (bare Xvfb as romper-run, single socket + per-run Xauth)"]
+    rec["Private Recorder (.mp4 straight into arts, never /var/lib/romper/recordings/)"]
   end
 
   subgraph Reused["Reused Host Subsystems (root-mediated)"]
-    cache["Bare Repo Cache (/var/lib/romper/runs/repos/SLUG.git, root 0700)"]
-    disp["DisplayManager (:N) + Recorder (.mp4) [GUI profile only]"]
     usage[("Usage Ledger (/var/lib/romper/usage/usage.sqlite3)")]
   end
 
   subgraph Blocked["Explicitly Blocked from Workers"]
-    deny["/home/romper, /etc/romper/secrets, agent_root, loopback services, IMDS, Slice 4 publisher"]
+    deny["/home/romper, /etc/romper/secrets, snapshots.git, agent_root, loopback, IMDS, tailscale0/CGNAT/ULA, sibling displays"]
   end
 
   cli --> mgr
@@ -112,10 +136,15 @@ flowchart LR
   auth --> audit --> mgr
   mgr <--> db
   mgr --> cache
+  mgr --> snaps
+  mgr --> arts
   mgr --> bwrap --> adapter
   adapter <--> wt
-  roauth -.RO mount.- adapter
-  mgr -.GUI profile.- disp
+  mgr -.unprivileged walker.- wt
+  roauth -.opt-in mount/broker.- adapter
+  mgr -.GUI profile.- xvfb
+  xvfb -.single X socket + Xauth RO.- bwrap
+  rec --> arts
   mgr --> usage
   mgr --> wh
   bwrap -.denied.- deny
@@ -123,15 +152,51 @@ flowchart LR
 
 ### Key design decisions
 
-1. **Dedicated service, ports, and Serve ownership record**: Run `romper-runs.service` separately from `romper-mcp.service` so coding runs never share lifecycle locks, token stores, or crash domains with desktop control. Proposed defaults in `romper/config.py`: `ports.runs = 8786` (loopback TCP protected by `table inet romper` `@ports`) and `ports.runs_https = 8445` (Tailscale Serve HTTPS targeting `unix:/run/romper-runs/http.sock`, ownership record `/etc/romper/runs-serve.json` via `romper/mcp/serve.py:TailscaleServe`). Update `romper/display.py:DisplayManager.start`'s hardcoded `reserved` set alongside `Config.env()` (`ROMPER_RUNS_PORT`, `ROMPER_RUNS_HTTPS_PORT`) so extra display streams cannot collide with run ports.
-2. **Hard directory-level token isolation**: Store run tokens in `/etc/romper/secrets/runs-tokens/` (`root:root`, dir `0700`, files `0600`) rather than sharing `/etc/romper/secrets/mcp-tokens/`. Each token file stores JSON `{"sha256", "scopes", "repos"}` where `scopes` is a non-empty subset of `{"runs:read", "runs:create", "runs:steer", "runs:stop", "runs:publish"}` and `repos` is an explicit allowlist of configured repository slugs (never `*` by default). Structurally guarantees that `mcp`, `mcp:exec`, and `usage-sync` tokens cannot authenticate to `romper-runs`, and `romper token revoke --all` retains its documented MCP-only semantics.
+1. **Dedicated service, ports, and Serve ownership record**: Run `romper-runs.service` separately from `romper-mcp.service` so coding runs never share lifecycle locks, token stores, or crash domains with desktop control. Proposed defaults in `romper/config.py`: `ports.runs = 8786` (loopback TCP protected by `table inet romper` `@ports`) and `ports.runs_https = 8445` (Tailscale Serve HTTPS targeting `unix:/run/romper-runs/http.sock`, ownership record `/etc/romper/runs-serve.json` via `romper/mcp/serve.py:TailscaleServe`, managed via `[host] sudo romper run serve enable|disable|status`). Update `romper/display.py:DisplayManager.start`'s hardcoded `reserved` set alongside `Config.env()` (`ROMPER_RUNS_PORT`, `ROMPER_RUNS_HTTPS_PORT`) so extra display streams cannot collide with run ports.
+2. **Hard directory-level token isolation and explicit authorization contract**: Store run tokens in `/etc/romper/secrets/runs-tokens/` (`root:root`, dir `0700`, files `0600`) rather than sharing `/etc/romper/secrets/mcp-tokens/`. Each token file stores JSON `{"sha256", "scopes", "repos"}` where `scopes` is a non-empty subset of `{"runs:read", "runs:create", "runs:steer", "runs:stop", "runs:publish"}` and `repos` is an explicit allowlist of configured repository slugs (never `*` by default). Structurally guarantees that `mcp`, `mcp:exec`, and `usage-sync` tokens cannot authenticate to `romper-runs`, and `romper token revoke --all` retains its documented MCP-only semantics.
+   - **Per-action scope matrix** (identical across MCP tools and REST endpoints):
+
+     | Action (CLI / MCP / REST) | Required scope(s) | Repo check |
+     | --- | --- | --- |
+     | `list` / `run_list` / `GET /v1/runs` | `runs:read` | Filters results strictly to caller's allowed `repos`; returns `403` if caller requests an unapproved `repo` filter. |
+     | `show` / `run_get` / `GET /v1/runs/{id}` | `runs:read` | Run's `repo` must be in caller's allowed `repos` (else `403`). |
+     | `events` / `run_events` / `GET /v1/runs/{id}/events` | `runs:read` | Run's `repo` must be in caller's allowed `repos`; open SSE re-checks token validity and repo allowlist on every event/keepalive tick and closes immediately upon revocation. |
+     | `diff` / `run_diff` / `GET /v1/runs/{id}/diff` | `runs:read` | Run's `repo` must be in caller's allowed `repos`. |
+     | `artifacts` / `run_artifacts` / `GET /v1/runs/{id}/artifacts` & `GET /v1/runs/{id}/artifacts/{artifact_id}` | `runs:read` | Run's `repo` must be in caller's allowed `repos`. |
+     | `agents` / `agents_list` / `GET /v1/agents` | `runs:read` | Non-repo-specific run-readiness summary; exposes no credentials, host paths, or desktop sign-ins. |
+     | `create` / `run_create` / `POST /v1/runs` | `runs:create` | Requested `repo` must be configured AND in caller's allowed `repos` (enforced before idempotent replay lookup). |
+     | `resume` / `run_resume` / `POST /v1/runs/{id}/resume` | `runs:create` | Run's `repo` must be in caller's allowed `repos`. |
+     | `message` (`delivery="queue"`) / `run_message` / `POST /v1/runs/{id}/messages` | `runs:steer` when run is active; **requires `runs:create`** when re-queueing a settled run | Run's `repo` must be in caller's allowed `repos` (enforced before idempotent replay lookup). |
+     | `steer` / `run_steer` / `POST /v1/runs/{id}/messages` (`delivery="steer"`) | `runs:steer` | Run's `repo` must be in caller's allowed `repos`. |
+     | `interrupt` / `run_interrupt` / `POST /v1/runs/{id}/interrupt` | `runs:steer` **or** `runs:stop` | Run's `repo` must be in caller's allowed `repos`. |
+     | `stop` / `run_stop` / `POST /v1/runs/{id}/stop` | `runs:stop` | Run's `repo` must be in caller's allowed `repos`. |
+     | *(Slice 4 publish routes)* | `runs:publish` | Accepted in token metadata only; authorizes no Slice 3 route. |
+
 3. **Never place `romper-run` in the `romper` group**: Inspecting `romper/record.py`, `romper/usage/store.py`, `remote/install.d/20-desktop.sh`, `90-usage.sh`, `95-wall.sh`, and `catalog/codex.toml` shows that `root:romper` (`0640`/`0660`/`0750`) grants access to desktop recordings, the usage ledger, the notify socket, and Codex's bundled `bwrap`. Therefore `romper-run` MUST have its own primary group (`romper-run`) and zero membership in `romper` or `sudo`. Create `romper-run` via `account` in `remote/install.d/10-base.sh` and validate it in `remote/lib.sh:preflight` so `40-firewall.sh` has its UID before writing nftables rules.
-4. **Dedicated `bwrap` and AppArmor profile (`romper-run-bwrap`)**: Because `catalog/codex.toml`'s bundled `codex-resources/bwrap` is mode `0750` group `romper` and `remote/apparmor/romper-codex-bwrap` covers only that binary, install Debian's `bubblewrap` (`apt_install bubblewrap` in `96-runs.sh`, automatically tracked in `/var/lib/romper/packages` for `host-diff.sh`) plus a dedicated owned AppArmor profile `remote/apparmor/romper-run-bwrap` (automatically covered by `remote/lib.sh:unowned` and `remote/host-diff.sh`). Inside the outer `bwrap` sandbox (`--unshare-pid`, `--unshare-ipc`, `--unshare-uts`, `--die-with-parent`, `--new-session`, `--clearenv`), Codex runs with the outer `bwrap` as its isolation boundary instead of needing group `romper` access. Docker remains an optional, non-default backend only when already installed and explicitly selected in config.
-5. **Isolated self-contained worktree from a root-only bare cache**: Keep the bare repository cache `/var/lib/romper/runs/repos/<slug>.git` strictly `root:root` `0700` and NEVER mount it into a worker sandbox (a writable shared `.git/worktrees` or object store would let one run corrupt another run or plant git hooks). Materialize `/var/lib/romper/runs/<run-id>/worktree` by cloning locally with `git clone --local --no-hardlinks --single-branch` from the bare cache into the run's isolated checkout, removing the `origin` remote immediately, and setting `core.hooksPath=/dev/null`. The worker owns only `/var/lib/romper/runs/<run-id>/worktree` RW and an ephemeral scratch `$HOME` under `/var/lib/romper/runs/<run-id>/home`. Do not execute Git as root inside worker-controlled checkouts. Freeze or drain the worker before collecting changes. Snapshot through an unprivileged helper and trusted Git metadata isolated from the worker, never trusting worker-controlled Git config, hooks, filters, special files, or links escaping the checkout. Fail closed if a snapshot cannot be captured safely.
-6. **Dedicated provider identity, never desktop credentials**: The 3A fixture needs neither credentials nor egress. For real adapters, use an explicitly configured run-only identity or a broker that keeps provider credentials out of the worker. If an adapter requires a credential file directly, allow only the adapter's dedicated, narrowly scoped run credential after reviewing its egress and lifecycle. A read-only mount blocks writes, not copying. Never stage credentials from `/home/romper`, mount a desktop profile, or include a provider token in logs or artifacts. Keep a real adapter disabled until its supported sign-in method and isolation are verified. Map catalog ID `claude-code` to CLI key `claude` at the adapter boundary.
-7. **Deterministic usage ingestion without double-counting**: Because workers execute with `$HOME=/var/lib/romper/runs/<run-id>/home` instead of `/home/romper`, `romper-usage.service` will not scan worker sessions. When an adapter emits `usage.updated` or completes a turn with known token counts, `romper-runs` calls `romper/usage/store.py:Ledger.ingest("host", batch)` using `event_id = identity("run", run_id, turn_id, usage_seq)` so retries and replays are idempotent and never double-count.
-8. **Repository allowlist only**: Clients reference configured repo slugs (e.g., `[runs.repos.scratch]`) declared in `/etc/romper/romper.toml` (or `--config` in `--local-root` mode), never arbitrary filesystem paths or client-supplied remote URLs.
-9. **Installer ordering (`96-runs.sh`)**: Run `remote/install.d/96-runs.sh` after `10-base.sh` (`romper-run` account), `20-desktop.sh` (displays/recordings), `40-firewall.sh` (`ROMPER_RUNS_PORT` + egress guards), `60-apps.sh` (`git` + catalog CLIs), and `90-usage.sh` (`/var/lib/romper/usage/usage.sqlite3`).
+4. **Dedicated `bwrap`, AppArmor profile (`romper-run-bwrap`), and verified adapter sandbox configuration**: Because `catalog/codex.toml`'s bundled `codex-resources/bwrap` is mode `0750` group `romper` and `remote/apparmor/romper-codex-bwrap` covers only that binary, install Debian's `bubblewrap` (`apt_install bubblewrap` in `96-runs.sh`, tracked in `/var/lib/romper/packages`) plus a dedicated owned AppArmor profile `remote/apparmor/romper-run-bwrap` (covered by `remote/lib.sh:unowned` and `remote/host-diff.sh`). Inside the outer `bwrap` sandbox (`--unshare-pid`, `--unshare-ipc`, `--unshare-uts`, `--die-with-parent`, `--new-session`, `--clearenv`), workers rely on the outer `bwrap` boundary rather than group `romper` access. Verify Codex `0.163.0`'s supported outer-sandbox configuration against the pinned binary before marking Codex ready (never assume unverified flags work). Docker remains an optional, non-default backend only when already installed and explicitly selected in config.
+5. **Trusted snapshot store isolated from worker-writable checkouts**:
+   - Keep the bare repository cache `/var/lib/romper/runs/repos/<slug>.git` (`root:root`, `0700`) and each run's **trusted snapshot store** `/var/lib/romper/runs/<run-id>/snapshots.git` (`root:root`, `0700`) strictly outside the worker sandbox.
+   - At run creation, resolve and pin the exact 40-hex `base_sha` from the configured repo cache (per Decision 2 above), initialize `snapshots.git` with `refs/romper/base -> <base_sha>` (keeping base and all snapshot commits permanently reachable from GC), and then materialize the worker's disposable checkout `/var/lib/romper/runs/<run-id>/worktree` (`git clone --local --no-hardlinks --single-branch`, `origin` stripped, `core.hooksPath=/dev/null`, owned by `romper-run`) plus an ephemeral scratch `$HOME` under `/var/lib/romper/runs/<run-id>/home`.
+   - Treat the worker checkout's `.git` directory as **untrusted convenience metadata only** (so agents can run local `git status`/`git diff`), never as authoritative snapshot storage. Do not execute Git as root inside worker-controlled checkouts.
+   - To snapshot: first drain/freeze the worker (confirming `cgroup.events` `populated 0` on host, or exited process group in `--local-root`). An unprivileged helper walks only the worktree tree excluding `.git`, rejecting symlinks whose targets escape the worktree root, special files (FIFOs/sockets/devices), and unsafe paths, and streams validated tree entries to the daemon. The daemon constructs the immutable tree and commit (`revision_sha`, `tree_sha`) inside root-only `snapshots.git` using `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `core.hooksPath=/dev/null`, parenting on `base_sha` or the previous verified `revision_sha`, and updates `refs/romper/snapshots/<seq>` and `refs/romper/latest`.
+   - `show`, `diff` (`git --git-dir=<snapshots.git> diff <base_sha> <revision_sha>`), and Slice 4's publish binding read exclusively from `snapshots.git` (Slice 4 independently re-walks the drained worktree to verify its tree SHA still matches `revision_sha^{tree}`).
+   - **Drain/snapshot failure semantics**: If worker drain cannot be confirmed or snapshot capture fails (unsafe symlink, special file, I/O error), fail closed: transition the run to `failed`, set `snapshot_status = "failed"` and `resumable = 0`, and preserve the last verified `revision_sha`/`tree_sha` (if a prior turn succeeded) under its original verified status without advancing `revision_sha`. `show` returns `state: "failed"`, `snapshot_status: "failed"`, `resumable: false`, and `last_verified_revision` (or `null`); default `diff` refuses unverified current state with a structured error (never masquerading a stale revision as current worktree state); `resume` refuses non-resumable runs.
+6. **Dedicated provider identity, standalone runtimes, and separate run-readiness probes**:
+   - The 3A fixture requires neither credentials nor egress. For real adapters, use an explicitly configured run-only identity or a broker that keeps provider credentials out of the worker; never stage credentials from `/home/romper`, mount a desktop profile, or log provider tokens. Remember a read-only file mount blocks writes, not exfiltration/copying; review egress and credential scope before enabling any direct credential file.
+   - **Keep desktop catalog status and run readiness separate**: Do NOT wire `agents`/`agents_list`/`GET /v1/agents` to `romper/signin.py:cli_state`, which probes `desktop.USER` (`romper`) with `desktop.current_env()` D-Bus/XDG variables and `/home/romper` file ownership checks. Implement a dedicated `romper/runs/readiness.py` that probes each pinned launch path under the `romper-run` identity inside the `bwrap` sandbox (with only configured run-only auth and zero `/home/romper` or desktop D-Bus access), verifying binary reachability, run auth, and supported sandbox configuration before marking an adapter `ready`.
+   - **Standalone Hermes runtime**: Because `catalog/hermes.toml` installs under `/home/romper/.hermes/hermes-agent`, which the sandbox excludes, 3E installs a root-owned, read-only Hermes runtime outside `/home/romper` (e.g., `/opt/romper/apps/hermes-run/<version>/`) from the same pinned commit so `romper-run` can execute Hermes without touching `/home/romper`.
+   - Map catalog ID `claude-code` to run adapter key `claude` at the adapter boundary.
+7. **Accurate, non-overlapping, retryable usage accounting**:
+   - Because workers run with `$HOME=/var/lib/romper/runs/<run-id>/home`, `romper-usage.service` does not scan worker sessions.
+   - `Ledger.ingest()` deduplicates only on `(machine, agent, event_id)` and rejects conflicting `model`/`timestamp` values on the same key. Therefore `romper-runs` MUST NOT ingest overlapping interim `usage.updated` events and terminal turn totals under distinct `event_id`s.
+   - Define one canonical accounting source per adapter (`romper/runs/usage.py`): normalize either verified non-overlapping step deltas (reusing the cumulative-vs-delta discipline of `romper/usage/parsers/codex.py`) or one canonical finalized turn record with stable `(model, timestamp)` and deterministic `event_id = identity("run", run_id, turn_id, step_id)`. Keep streaming `usage.updated` events separate from committed ledger accounting rows.
+   - Commit canonical accounting rows into a `usage_outbox` table in `runs.sqlite3` within the turn-accounting transaction and deliver them to `Ledger.ingest("host", batch)` with idempotent startup/background retries so transient locks or restarts never drop or double-count totals. Skip ledger ingestion for non-catalog generic ACP/CLI agent identifiers outside `romper/usage/model.py:AGENTS` while still exposing their usage in run events and `show`.
+8. **Private GUI displays and private run artifact store**:
+   - Coordinate display numbers (`:78..:199`) and generation tokens through `DisplayManager` (extending `DisplayManager.stop(display, *, expected_generation=...)` so teardown verifies generation under `state_lock`), but **never** connect `romper-run` workers to a `romper`-owned Xfce display (`romper-display@.service`), where X11 input could drive desktop apps running as `romper`.
+   - Instead, launch GUI-profile run displays through `remote/units/romper-run-display@.service` running a bare `Xvfb` as `User=romper-run`, `Group=romper-run`, `-nolisten tcp`, with a per-run Xauthority cookie. Mount ONLY the single assigned `/tmp/.X11-unix/X<N>` socket and the single per-run Xauthority file (RO) into `bwrap` — never `/tmp/.X11-unix` as a whole or `/run/romper`.
+   - Extend `romper/record.py:Recorder` (or provide a private target directory mode) so run video capture writes directly into root-only `/var/lib/romper/runs/<run-id>/artifacts/` (`root:root`, dir `0700`, files `0600`) from capture start. Run recordings NEVER land in `/var/lib/romper/recordings/`, are NEVER group-readable by `romper`, and are NEVER listed or served by `romper/web/routes_recordings.py` (`/romper/recordings`, `/romper/api/recordings`, `/romper/recordings/{id}.mp4`). Serve them exclusively through repo-scoped run artifact endpoints.
+9. **Repository allowlist only**: Clients reference configured repo slugs (e.g., `[runs.repos.scratch]`) declared in `/etc/romper/romper.toml` (or `--config` in `--local-root` mode), never arbitrary filesystem paths or client-supplied remote URLs.
+10. **Incremental host installer ordering (`96-runs.sh`)**: `remote/install.d/96-runs.sh` runs after `10-base.sh` (`romper-run` account), `20-desktop.sh` (display/recording base), `40-firewall.sh` (egress guards + loopback port), `60-apps.sh` (`git` + catalog CLIs), and `90-usage.sh` (`/var/lib/romper/usage/usage.sqlite3`). Minimum host prerequisites ship in 3B to satisfy 3B's Ubuntu host gate; Serve/port wiring lands in 3D; GUI unit + standalone Hermes runtime land in 3E; full-system acceptance and docs finish in 3F.
 
 ## Lifecycle, state machine, and core invariants
 
@@ -142,66 +207,82 @@ stateDiagram-v2
   [*] --> queued: create (slot busy or queued)
   queued --> starting: scheduler acquires slot
   queued --> stopped: stop before start
-  starting --> running: worktree + sandbox + adapter ready
+  starting --> running: base pinned + snapshots.git + worktree + scope + adapter ready
   starting --> stopping: stop during startup
-  starting --> failed: setup or boot error
+  starting --> interrupted: crash/restart after worktree+base init + verified snapshot
+  starting --> failed: boot/setup error or crash before worktree+base init
   running --> running: turn ends + next queued turn popped
-  running --> completed: turn ends (queue empty) + snapshot saved
-  running --> interrupted: interrupt or service restart + snapshot saved
+  running --> completed: turn ends (queue empty) + verified snapshot
+  running --> interrupted: interrupt or service restart + verified snapshot
   running --> stopping: stop requested
-  running --> failed: worker crash / protocol error + best-effort snapshot
-  stopping --> stopped: worker killed + cgroup empty + snapshot saved
+  running --> failed: worker crash, drain failure, or snapshot refusal
+  stopping --> stopped: owned scope drained + verified snapshot
+  stopping --> failed: drain failure or snapshot refusal
   completed --> queued: resume / follow-up turn
   interrupted --> queued: resume / follow-up turn
   stopped --> queued: resume / follow-up turn
-  failed --> queued: resume (only if worktree intact)
+  failed --> queued: resume (only if resumable=1 and snapshot/worktree verified)
 ```
 
-- **Run states**: `queued`, `starting`, `running`, `stopping`, `completed`, `interrupted`, `stopped`, `failed`. Active states are `{queued, starting, running, stopping}`; settled (resumable) states are `{completed, interrupted, stopped, failed}`.
+- **Run states**: `queued`, `starting`, `running`, `stopping`, `completed`, `interrupted`, `stopped`, `failed`. Active states are `{queued, starting, running, stopping}`; settled states are `{completed, interrupted, stopped, failed}` (resumable only when `resumable = 1`, `worktree_ready = 1`, and `snapshot_status == "verified"`).
 - **Turn states**: `queued`, `running`, `interrupting`, `completed`, `interrupted`, `stopped`, `failed`.
-  - `message` with `delivery = "queue"` appends a `queued` turn to the run (or re-queues a settled run via the same path as `resume`).
+  - `message` with `delivery = "queue"` appends a `queued` turn to an active run (requires `runs:steer`), or re-queues a resumable settled run via the same path as `resume` (requires `runs:create`).
   - `message` with `delivery = "steer"` (or `steer`) requires an active `running` turn on an adapter supporting live steering (e.g., `codex app-server`); it injects the user turn message into the active protocol session without terminating the worker, emitting `message.user` with `delivery: "steer"`. On adapters without live steering, `steer` returns HTTP `409 Conflict` (or explicit structured refusal) rather than silently downgrading to `queue`.
-  - `interrupt` transitions the active turn `running -> interrupting`, sends the adapter's protocol interrupt (or `SIGINT` to the worker process group as fallback), waits for a bounded grace window, escalates to scope kill if unresponsive, snapshots the worktree, and settles the run to `interrupted`.
-  - `stop` transitions the run to `stopping`, cancels all `queued` turns (`stopped`), terminates the active worker scope, confirms cgroup drain, snapshots the worktree, and settles the run to `stopped`.
+  - `interrupt` transitions the active turn `running -> interrupting`, sends the adapter's protocol interrupt (or `SIGINT` to the worker process group as fallback), waits for a bounded grace window, escalates to owned scope kill if unresponsive, snapshots into `snapshots.git`, and settles to `interrupted` (or `failed` if drain/snapshot fails).
+  - `stop` transitions the run to `stopping`, cancels all `queued` turns (`stopped`), terminates the owned worker scope, confirms cgroup drain, snapshots into `snapshots.git`, and settles to `stopped` (or `failed` if drain/snapshot fails).
 
 ### Core invariants
 
-1. **Write-before-act audit**: Every mutating operation (`create`, `message`, `steer`, `interrupt`, `stop`, `resume`) appends a JSONL record (`time`, `actor`/`token`, `action`, `run_id`, `repo`, redacted digests of prompts/messages/webhook secrets) to `/var/log/romper/runs-audit.jsonl` (mode `0600`, `O_NOFOLLOW`, `fcntl.flock`, `os.fsync`, 10 MiB rotation to `.1`) BEFORE mutating SQLite or spawning/signaling any worker. If the audit write fails, the mutation is refused. Raw prompt text is replaced by `{"length", "sha256"}`.
+1. **Write-before-act audit**: Every mutating operation (`create`, `message`, `steer`, `interrupt`, `stop`, `resume`) appends a JSONL record (`time`, `actor`/`token`, `action`, `run_id`, `repo`, redacted digests of prompts/messages/webhook secrets) to `/var/log/romper/runs-audit.jsonl` (mode `0600`, `O_NOFOLLOW`, `fcntl.flock`, `os.fsync`, 10 MiB rotation to `.1`) BEFORE mutating SQLite or spawning/signaling any worker. If the audit write fails (unwritable path, wrong permissions, symlink), the mutation is refused and zero SQLite rows, worktrees, or worker processes are created. Raw prompt text is replaced by `{"length", "sha256"}`.
 2. **Single active turn per run**: Enforced at the SQLite layer via a partial unique index `CREATE UNIQUE INDEX turns_one_active ON turns(run_id) WHERE state IN ('running', 'interrupting')` inside `BEGIN IMMEDIATE` transactions.
-3. **Exclusive run resources**: Each `run_id` gets a unique hex ID, unique `/var/lib/romper/runs/<run-id>/worktree`, unique ephemeral worker `$HOME`, and (when GUI profile is requested) a unique `:N` display (`N >= 78`, never `:77`) and recording ID. Stopping or failing a run stops only its own display and recording and never affects `:77` or other runs.
-4. **Immutable snapshot before settle**: On every turn completion, interrupt, stop, or post-boot crash (whenever the worktree exists), an unprivileged snapshot helper creates a local snapshot commit capturing tracked changes, deletions, and untracked files (excluding `.git` and honoring worktree boundary checks so symlinks outside the worktree are never dereferenced or archived), records `revision_sha` (commit SHA) and `tree_sha` (`<commit>^{tree}`) on the turn and run rows in SQLite, and returns them in `show` / `diff` / `GET /v1/runs/{id}/diff`.
-5. **Restart and orphan handling**:
-   - On host mode, every worker runs inside a transient systemd scope `romper-run-<run-id>-<turn-seq>.scope` with `KillMode=control-group`, `KillSignal=SIGKILL`, `TimeoutStopSec=5`, and `BindsTo=romper-runs.service` (reusing the pattern in `romper/mcp/tools.py:DesktopTools.exec` and `_stop_exec_scope`). In `--local-root` mode, workers run in a dedicated process group (`start_new_session=True`) tracked by an owned local supervisor with process identity and a private control socket. The supervisor stays alive after a non-blocking `create` exits; `stop` asks it to terminate and reap the process group. Never signal a reused PID from SQLite. Linux pidfds are optional where supported.
-   - On graceful `SIGTERM`, `romper-runs.service` stops admitting new work, terminates active worker scopes, snapshots dirty worktrees, marks active runs `interrupted`, emits `run.finished`, and closes SQLite.
-   - On startup after crash/`SIGKILL`/restart, startup reconciliation runs BEFORE accepting requests: finds every run in `starting`/`running`/`stopping`, stops its scope unit and confirms `cgroup.events` reports `populated 0` (plus stops any stray `romper-run-*.scope` unit not mapped to an active run), finalizes any run-owned recording and stops any run-owned `:N` display, snapshots any uncommitted worktree delta, transitions `stopping -> stopped` and `starting|running -> interrupted` (`resumable = 1`), and only then restarts the scheduler for `queued` runs.
-6. **Idempotency**:
-   - `POST /v1/runs` (and CLI/MCP `create` with `idempotency_key`) persists `(actor, key, request_sha256, run_id)` in an `idempotency_keys` table within the same `BEGIN IMMEDIATE` transaction that inserts the run row.
-   - Replaying the same `(actor, key)` with identical normalized request payload returns the existing `run_id` and state without creating a second worktree or spawning a second worker.
-   - Replaying the same `(actor, key)` with a different payload digest fails with HTTP `409 Conflict` (or non-zero CLI error).
-   - `POST /v1/runs/{id}/messages` supports the same optional `Idempotency-Key` scoped to `(actor, run_id, key)`.
-7. **Event replay and ordering**:
-   - Every normalized event is inserted into SQLite `events(run_id, seq, turn_id, type, created_at, payload_json)` with `PRIMARY KEY(run_id, seq)` where `seq` is strictly monotonic (`1, 2, 3, ...`) per `run_id`, assigned under `BEGIN IMMEDIATE` before broadcasting to in-memory subscribers.
+3. **Ownership-verified run resources**: Each `run_id` gets a unique hex ID, unique `/var/lib/romper/runs/<run-id>/snapshots.git`, unique `/var/lib/romper/runs/<run-id>/worktree`, unique ephemeral worker `$HOME`, and (when GUI profile is requested) a unique `:N` display (`N >= 78`, never `:77`) with persisted `display_generation` and `recording_id`. Persist exact `scope_unit` (plus unit ownership metadata/invocation ID once started), `(display, display_generation)`, and `recording_id` in SQLite BEFORE launch. Cleanup and recovery stop ONLY resources matching persisted ownership records (`DisplayManager.stop(display, expected_generation=...)`, exact recorded scope unit with verified `BindsTo=romper-runs.service` / invocation identity) and **never** glob or stop unrecorded `romper-run-*.scope` units or unrelated displays.
+4. **Trusted immutable snapshot before settle (fail-closed)**: On every turn completion, interrupt, stop, or post-boot crash (whenever `worktree_ready = 1`), drain/freeze the worker, walk the worktree with an unprivileged boundary-checked helper (excluding `.git`, rejecting escaping symlinks and special files), and write the immutable commit (`revision_sha`, `tree_sha`) into root-only `snapshots.git`. If drain or snapshot fails, fail closed to `state = "failed"`, `snapshot_status = "failed"`, `resumable = 0`, preserving any prior verified revision under its original status and refusing default `diff` and `resume`.
+5. **Unified graceful shutdown and crash reconciliation**:
+   - On host mode, every worker runs inside an ownership-recorded transient systemd scope `romper-run-<run-id>-<turn-seq>.scope` with `KillMode=control-group`, `KillSignal=SIGKILL`, `TimeoutStopSec=5`, and `BindsTo=romper-runs.service` (reusing the exact-unit pattern in `romper/mcp/tools.py:_stop_exec_scope`). In `--local-root` mode, workers run in a dedicated process group (`start_new_session=True`) tracked by an owned local supervisor with process identity and a private control socket (never signaling a reused PID from SQLite; explicitly not a production sandbox).
+   - Graceful `SIGTERM` shutdown and post-crash (`SIGKILL`/restart) startup reconciliation apply the **same deterministic state rules** BEFORE accepting requests:
+     - Stop only SQLite-recorded active scopes, verify `cgroup.events` reports `populated 0`, finalize owned recordings, and stop owned `:N` displays only if `display_generation` still matches.
+     - If `state == "stopping"`: snapshot dirty worktree into `snapshots.git` and transition `stopping -> stopped` (or `failed`, `resumable = 0`, `snapshot_status = "failed"` if drain/snapshot fails).
+     - If `state == "starting"` and `worktree_ready == 0` (crashed before durable base/worktree setup): transition `starting -> failed` (`resumable = 0`).
+     - If `state == "running"` (or `state == "starting"` with `worktree_ready == 1`): snapshot dirty worktree into `snapshots.git` and transition to `interrupted` (`resumable = 1`) on verified snapshot, or `failed` (`resumable = 0`, `snapshot_status = "failed"`) on drain/snapshot failure.
+     - Emit `run.finished`, flush pending usage outbox retries, and only then accept new requests and resume scheduling `queued` runs.
+6. **Idempotency with authorization**:
+   - `POST /v1/runs` (and CLI/MCP `create` with `--idempotency-key` / `idempotency_key`) persists `(actor, repo, key, request_sha256, run_id)` in `idempotency_keys` within the same `BEGIN IMMEDIATE` transaction that inserts the run row.
+   - Every replay verifies current token validity, required scope, and repo allowlist BEFORE consulting `idempotency_keys`.
+   - Replaying the same `(actor, repo, key)` with identical normalized payload returns the existing `run_id` and state without creating a second worktree or worker; different payload digest fails with HTTP `409 Conflict` (or non-zero CLI error).
+   - `POST /v1/runs/{id}/messages` supports the same optional `Idempotency-Key` scoped to `(actor, run_id, key)` after auth/repo validation.
+7. **Strictly ordered event replay and wakeup-driven SSE drain**:
+   - Every normalized event is inserted into SQLite `events(run_id, seq, turn_id, type, created_at, payload_json)` with `PRIMARY KEY(run_id, seq)` where `seq` is strictly monotonic (`1, 2, 3, ...`) per `run_id`, assigned under `BEGIN IMMEDIATE`.
    - REST/MCP cursor pagination (`after_seq`, `limit`) queries `WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?` and returns `next_cursor` and `has_more`.
-   - Resumable SSE (`GET /v1/runs/{id}/events` with `Last-Event-ID: <seq>`) subscribes a bounded per-connection `asyncio.Queue` FIRST, streams all SQLite rows with `seq > last_seen`, then drains queued live events discarding any `seq <= last_seen` — eliminating both missed events and duplicates across the catch-up boundary. If a slow subscriber overflows its bounded queue, the server closes the SSE stream cleanly so the client reconnects with `Last-Event-ID`.
-8. **Least privilege, egress, and credential safety**:
-   - Workers run as `romper-run:romper-run` with `setpriv --no-new-privs`, `env -i` (strict allowlist), and `bwrap` mounting only `/usr`, `/lib*`, `/bin`, `/opt/romper/apps` (RO), `/etc/ssl/certs` & resolver files (RO), `/var/lib/romper/runs/<id>/worktree` (RW), ephemeral scratch `/var/lib/romper/runs/<id>/home` + `/tmp` (RW, `tmpfs` or private dir), and staged RO credential files.
-   - `/home/romper`, `/etc/romper/`, `/var/lib/romper/runs/repos/`, `/var/lib/romper/runs/runs.sqlite3`, `/var/log/romper/`, `/run/romper-mcp/`, and `/run/romper-runs/` (outside the worker's own staged auth mount) are unmounted and inaccessible.
-   - `table inet romper` output chain blocks UID `romper-run` from: (a) all romper loopback ports (already blocked because only `romper` and `romper-tunnel` are allowed), (b) cloud metadata addresses (`169.254.169.254/32` and `fd00:ec2::254/128`, blocking Lightsail/EC2 IMDS), and (c) tailnet CGNAT (`100.64.0.0/10`) so a compromised worker cannot pivot to other tailnet hosts or the MCP/runs Tailscale endpoints.
-   - No root worker profile or approval-bypass flags in Slice 3. Adapters must retain their approval boundaries; require an explicit operator decision for actions outside the approved scratch-workspace scope.
-   - Outgoing webhooks require `https://` URLs from a configured host allowlist (or explicitly permitted destinations), resolve DNS and reject loopback, link-local, RFC1918, CGNAT/tailnet, and IMDS IPs at socket connect time, disable HTTP redirects, enforce strict connect/read timeouts and exponential backoff with capped retries, and sign payloads (`X-Romper-Timestamp`, `X-Romper-Delivery`, `X-Romper-Signature-256: sha256=<hmac>`) using a root-owned secret in `/etc/romper/secrets/`.
+   - Resumable SSE (`GET /v1/runs/{id}/events` with `Last-Event-ID: <seq>`) registers a lightweight per-connection **wakeup signal** FIRST, then runs a loop that drains ordered batches directly from SQLite (`WHERE run_id = ? AND seq > last_seen ORDER BY seq ASC LIMIT ?`), advancing `last_seen` strictly in SQLite commit order and waiting on the wakeup signal (or bounded keepalive/auth-recheck timer) between drains. Because SSE never emits directly from an unordered post-commit broadcast queue, concurrent producers can never reorder or hide committed events. If a slow client exceeds bounded write/backpressure limits or its token/repo authorization is revoked on recheck, the server closes the SSE stream cleanly so authorized clients reconnect with `Last-Event-ID`.
+8. **Least privilege, IPv4+IPv6+tailnet egress, and webhook destination policy**:
+   - Workers run as `romper-run:romper-run` with `setpriv --no-new-privs`, `env -i` (strict allowlist), and `bwrap` mounting only `/usr`, `/lib*`, `/bin`, `/opt/romper/apps` (RO), `/etc/ssl/certs` & resolver files (RO), `/var/lib/romper/runs/<id>/worktree` (RW), ephemeral scratch `/var/lib/romper/runs/<id>/home` + `/tmp` (RW, `tmpfs` or private dir), any explicitly approved run-only credential mount, and (for GUI profile only) the single assigned `/tmp/.X11-unix/X<N>` socket + single per-run Xauthority file (RO).
+   - `/home/romper`, `/etc/romper/`, `/var/lib/romper/runs/repos/`, `/var/lib/romper/runs/<id>/snapshots.git`, `/var/lib/romper/runs/<id>/artifacts/`, `/var/lib/romper/runs/runs.sqlite3`, `/var/log/romper/`, `/run/romper/`, `/run/romper-mcp/`, and `/run/romper-runs/` are unmounted and inaccessible.
+   - `table inet romper` output chain blocks UID `romper-run` from:
+     - (a) all loopback addresses (`127.0.0.0/8`, `::1/128`, IPv4-mapped loopback) — covering all romper loopback ports and any other local services;
+     - (b) all cloud metadata and link-local destinations (`169.254.0.0/16` including `169.254.169.254`, `fe80::/10`, `fd00:ec2::254/128`);
+     - (c) all tailnet destinations: `oifname "tailscale0"` (blocking IPv4, IPv6, and any subnet-routed tailnet destinations) PLUS explicit destination drops for Tailscale IPv4 CGNAT (`100.64.0.0/10`) and Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`).
+   - Daemon outgoing webhooks have their own destination policy (separate from worker egress): require `https://` URLs matching an operator-configured host allowlist, disable HTTP redirects, enforce strict connect/read timeouts and exponential backoff with capped retries, sign payloads (`X-Romper-Timestamp`, `X-Romper-Delivery`, `X-Romper-Signature-256: sha256=<hmac>`) with a root-owned key in `/etc/romper/secrets/`, and verify resolved IPv4/IPv6 addresses at DNS-pinned socket connect time — allowing ONLY globally routable addresses (`is_global`, rejecting loopback, link-local, RFC1918, IPv6 ULA `fc00::/7`, CGNAT `100.64.0.0/10`, non-global IPv4-mapped IPv6, IMDS, multicast, and reserved ranges) unless an explicit operator-configured destination exception authorizes a specific target (never overridable by clients or workers).
 
 ## Phased delivery sequence (all unshipped)
 
-Each sub-slice is a self-contained PR (or small PR pair) that passes strict Red/Green E2E verification and `make check` before the next sub-slice begins.
+**Review and merge in small PRs.** The rows below are milestone boundaries, not a
+requirement to ship everything in one PR. Within 3A, keep the first PR to the
+smallest audited, fixture-backed `create → show` completion path and its trusted
+snapshot. Add local replay and the live `stop` path in follow-up PRs when
+they can be isolated without exposing an unsafe partial entry point. Within 3D,
+land repo-scoped REST and SSE first; land MCP parity and outgoing webhooks as
+separate follow-ups. No milestone is complete until all its listed gates pass.
+
+Each sub-slice is a milestone with independently reviewable PRs. Prerequisites ship before the gate they support, and each PR has a proof gate matching what it actually changes.
 
 | Sub-slice | Status | Scope | Primary verification tier |
 | --- | --- | --- | --- |
-| **3A. Narrow local core (PR 1)** | Unshipped | One trusted scratch repo (allowlisted in config), one Codex-compatible worker (`codex app-server` JSON-RPC stdio), local CLI `create\|list\|show\|stop` with `--local-root`, SQLite WAL store, isolated worktree + immutable snapshot commit (`revision_sha`, `tree_sha`, untracked files), write-before-act audit log. **Zero HTTP/MCP/Tailscale/systemd surface.** | Tier 1 (deterministic Codex JSON-RPC fixture E2E in CI) + optional Tier 2A (`codex` binary) |
-| **3B. Sandboxing, scopes, crash recovery & diff/events CLI** | Unshipped | `romper-run` + `bwrap` worker launcher + `remote/apparmor/romper-run-bwrap`, transient `systemd-run --scope` orphan guarantees (`cgroup.events` drain), startup crash/restart reconciliation, local CLI `events` (cursor pagination) and `diff` (pinned `revision_sha` unified diff). | Tier 1 (fixture + real `bwrap` E2E where userns permitted) + Tier 2B (Ubuntu host isolation/restart smoke) |
-| **3C. Live steering, queued turns, interrupt, resume & usage** | Unshipped | Multi-turn state machine: `message` (`queue` / `steer`), `steer`, `interrupt`, `resume`; Codex `app-server` mid-turn steer + interrupt + `codex exec --json` / `codex exec resume` fallback; idempotency keys; usage ingestion into `Ledger.ingest("host", ...)` with deterministic `event_id`. | Tier 1 (deterministic multi-turn steering/interrupt/resume fixture E2E) + Tier 2A (opt-in real `codex`) |
-| **3D. Tailnet REST, resumable SSE, MCP tools, auth & webhooks** | Unshipped | Repo-scoped token store (`/etc/romper/secrets/runs-tokens/`), `RunsBearerGate` (401/403 enforcement), Starlette+uvicorn REST (`/v1/runs*`, `/v1/agents`) + resumable SSE (`Last-Event-ID`) + Streamable HTTP MCP (`run_create`..`agents_list`), `TailscaleServe` publishing (`/etc/romper/runs-serve.json`, `unix:/run/romper-runs/http.sock`), HMAC-SHA256 outgoing webhooks with SSRF guards and retry backoff. | Tier 1 (real ASGI/loopback HTTP+SSE+MCP+webhook E2E) |
-| **3E. Concurrency, all 7 CLIs + generic ACP/CLI & GUI artifacts** | Unshipped | Global and per-agent concurrency scheduler (persistent FIFO queue), adapters for `claude`, `grok`, `agy`, `cursor-agent`, `opencode`, `hermes`, generic ACP, and generic NDJSON CLI, `agents`/`agents_list`/`GET /v1/agents` wired to `romper/signin.py:cli_state`, GUI profile allocating `DisplayManager` `:N` + `Recorder` `.mp4`, bounded `artifacts` listing/fetch. | Tier 1 (per-adapter protocol fixtures + concurrent scheduler E2E) + Tier 2A (opt-in real CLIs) |
-| **3F. Host installer, docs & full Level 3 Ubuntu proof** | Unshipped | `10-base.sh` (`romper-run`), `40-firewall.sh` (`ROMPER_RUNS_PORT` + egress guards), `96-runs.sh`, `romper-runs.service`, `lib.sh`, `install.sh`, `uninstall.sh`, `tests/runs_smoke.py`, `ARCHITECTURE.md`, `docs/host.md`, `docs/threat-model.md`, `.agents/skills/verify-romper/features/runs.md`, and complete Level 3 host proof on `HOST`. | Tier 1 (`make check`) + Tier 2B (full Level 3 Ubuntu host proof via `HOST`) |
+| **3A. Narrow local core** | Unshipped | Explicit `--local-root` mode only; one approved scratch repo; trusted Codex JSON-RPC stdio fixture only; local CLI `[host] romper run create\|list\|show\|stop`; SQLite WAL store; trusted run-local `snapshots.git` store + isolated worker clone (`revision_sha`, `tree_sha`, untracked files, fail-closed snapshot refusal); write-before-act `0600` audit log (including unwritable-audit refusal); `--idempotency-key`. **Zero HTTP/MCP/Tailscale/systemd/real-vendor/credential surface.** | **Tier 1 only** (deterministic fixture E2E in CI; asserts this fixture run leaves source checkout unchanged — NOT enforced OS write denial) |
+| **3B. Sandboxing, minimal host installer/service, scopes, crash recovery & diff/events CLI** | Unshipped | Minimum owned host prerequisites (`10-base.sh` `romper-run` account, `lib.sh` preflight + `UNITS`, `40-firewall.sh` IPv4/IPv6/`tailscale0` `romper-run` egress guards, `96-runs.sh` installing `bubblewrap` + `remote/apparmor/romper-run-bwrap` + private run dirs + `romper-runs.service`, `install.sh` restart hook, `uninstall.sh` cleanup, `run daemon`); `bwrap` worker launcher; ownership-persisted transient `systemd-run --scope` launch & exact-unit `cgroup.events` drain (preserving unrelated scopes); unified crash/restart recovery (`starting`/`running`/`stopping`, interrupted startup, snapshot refusal); CLI `events` (cursor pagination) and `diff` (from trusted `snapshots.git`). | **Tier 1** (fixture + real `bwrap` E2E where userns permitted, interrupted startup & snapshot refusal) + **Tier 2B** (Ubuntu host isolation, enforced source/secret/IMDS/tailnet denials, mid-run `systemctl restart romper-runs.service` recovery, zero-orphan owned-scope check, unrelated-scope preservation, `host-diff.sh`) |
+| **3C. Live steering, queued turns, interrupt, resume, usage accounting & first real adapter check** | Unshipped | Multi-turn state machine: `message` (`queue` / `steer`), `steer`, `interrupt`, `resume`, bounded fail-closed `approval.requested` denial (or maintainer Decision 1 outcome); Codex `app-server` mid-turn steer + interrupt + `codex exec --json` / `codex exec resume` fallback; dedicated run-identity readiness probe & Codex `0.163.0` outer-`bwrap` verification; canonical non-overlapping retryable usage outbox into `Ledger.ingest("host", ...)`. | **Tier 1** (deterministic multi-turn steer/interrupt/resume/approval-denial/usage-accuracy-on-replay fixture E2E) + **Tier 2A/2B** (first opt-in real `codex 0.163.0` smoke inside verified 3B sandbox with run-only credentials) |
+| **3D. Tailnet REST, wakeup-driven SSE, MCP tools, auth, Serve & webhooks** | Unshipped | Repo-scoped token store (`/etc/romper/secrets/runs-tokens/`, `run token add\|list\|revoke`), `RunsBearerGate` (full scope matrix, cross-repo denials, replay auth checks, open-SSE revocation); `config.py` (`ports.runs = 8786`, `ports.runs_https = 8445`), `display.py` reserved port update, `40-firewall.sh` loopback `@ports` rule; exact shipped routes (`POST /v1/runs`, `GET /v1/runs`, `GET /v1/runs/{id}`, `POST /v1/runs/{id}/messages`, `POST /v1/runs/{id}/interrupt`, `POST /v1/runs/{id}/stop`, `POST /v1/runs/{id}/resume`, `GET /v1/runs/{id}/events` wakeup-driven SQLite drain, `GET /v1/runs/{id}/diff`) and exact shipped MCP tools (`run_create`, `run_list`, `run_get`, `run_message`, `run_steer`, `run_interrupt`, `run_stop`, `run_resume`, `run_events`, `run_diff`); `TailscaleServe` publishing via `run serve enable\|disable\|status` (`/etc/romper/runs-serve.json`, `unix:/run/romper-runs/http.sock`), `96-runs.sh` Serve hook, `uninstall.sh` Serve removal, parameterized `compare_serve(..., target=...)`; HMAC-SHA256 webhooks with DNS-pinned destination policy & retry backoff. | **Tier 1** (ASGI/loopback HTTP + concurrent-write SSE catch-up/backpressure/revocation + MCP + cross-repo/scope auth + signed webhook retry E2E) + **Tier 2B** (real Ubuntu Tailscale Serve publication/removal gate via parameterized `compare_serve` + `without_serve_sockets` + `host-diff.sh` + tailnet 401/403 readback) |
+| **3E. Concurrency, all 7 CLIs + generic ACP/CLI, discovery & private GUI artifacts** | Unshipped | Global and per-agent concurrency scheduler (persistent FIFO queue); adapters for `claude`, `grok`, `agy`, `cursor-agent`, `opencode`, `hermes` (with standalone root-owned Hermes runtime outside `/home/romper`), generic ACP, and generic NDJSON CLI; run-identity readiness discovery wired to CLI `agents`, MCP `agents_list`, and REST `GET /v1/agents`; GUI profile (`DisplayManager.stop(..., expected_generation=...)`, `romper-run-display@.service` bare `Xvfb` as `romper-run`, private `Recorder` output into `/var/lib/romper/runs/<id>/artifacts/`), CLI `artifacts`, MCP `run_artifacts`, REST `GET /v1/runs/{id}/artifacts` & `GET /v1/runs/{id}/artifacts/{artifact_id}`. | **Tier 1** (per-adapter protocol fixtures, concurrent scheduler E2E, run-readiness E2E, private artifact auth + `/romper/recordings*` denial E2E) + **Tier 2A/2B** (opt-in real pinned CLI protocol checks inside 3B sandbox + Ubuntu GUI display/sibling-isolation/artifact smoke) |
+| **3F. Full-system Level 3 acceptance, uninstall/reinstall check & docs** | Unshipped | `tests/runs_smoke.py`, `.agents/skills/verify-romper/features/runs.md`, updates to `ARCHITECTURE.md`, `docs/host.md`, `docs/threat-model.md`, `.agents/skills/verify-romper/references/planned-slices.md`, and complete Level 3 host acceptance proof (including uninstall/reinstall ownership audit) on `HOST`. | **Tier 1** (`make check`) + **Tier 2B** (complete Level 3 Ubuntu host acceptance matrix via `HOST`) |
 
 ## Verification strategy and strict Red/Green E2E workflow
 
@@ -209,125 +290,175 @@ Each sub-slice is a self-contained PR (or small PR pair) that passes strict Red/
 
 Every sub-slice and behavioral increment MUST follow this strict Red/Green sequence with **E2E tests at the real public entry point as the sole test mechanism** (no post-hoc unit tests written after implementation):
 
-1. **Validate missing/failing behavior at the real entry point**: On the clean before commit, invoke the real public boundary (`[mac] uv run --locked romper ...`, REST/SSE HTTP request, or MCP tool call) and observe that the feature is absent or fails as expected.
-2. **Write the smallest useful E2E test FIRST**: Add one focused E2E test in `tests/test_runs_*_e2e.py` exercising the real CLI subprocess, real SQLite file, real git repo, real protocol worker subprocess, or real HTTP/SSE/MCP app before modifying any production code.
-3. **Run the test on the before commit (Prove Red)**: Execute the new E2E test against the unmodified codebase. Record the exact commit SHA, exact command, non-zero exit code, observed failure output, and root cause.
+1. **Probe the public boundary before each increment**: On the clean starting commit for the increment, invoke the real public entry point (`[mac] uv run --locked romper ...`, REST/SSE HTTP request, or MCP tool call) for that specific behavior and capture the missing/failing output.
+2. **Write the smallest focused E2E test FIRST**: Add one focused E2E test in `tests/test_runs_*_e2e.py` exercising the real CLI subprocess, real SQLite file, real git repos, real protocol worker subprocess, or real HTTP/SSE/MCP app before modifying any production code. Split tests whenever an early failure would mask another independent contract.
+3. **Prove Red reproducibly**: Record a **test-only Red commit SHA** (preferred) or the **base commit SHA plus the exact test patch**, execute the new E2E test against unmodified production code, and confirm it fails on the **intended assertion** (recording exact command, non-zero exit code, failure output, and root cause).
 4. **Implement the smallest fix (Go Green)**: Write only the minimal production code required to satisfy the E2E assertions. Do not expand scope or add extra unit tests after code.
-5. **Rerun the exact same test + `make check` (Prove Green)**: Execute the identical E2E command and `make check` (`shell`, `lint`, `test`, `secrets`). Record the new commit SHA, exit code `0`, and observable pass assertions before starting the next increment.
+5. **Prove Green + `make check` per increment**: Rerun the **identical** E2E command AND run `make check` (`shell`, `lint`, `test`, `secrets`). Retain both Red and Green transcripts and record the Green commit SHA before starting the next increment.
 
-### Execution tiers: CI fixture vs. opt-in real adapters vs. Lightsail Level 3 host proof
+### Execution tiers: evidence vs. guarantees and unverified live behavior
 
-| Tier | Where it runs | What it drives | What it proves (and cannot prove) |
+| Tier | Where it runs | What it drives | What it proves (and cannot guarantee) |
 | --- | --- | --- | --- |
-| **Tier 1: Deterministic Protocol Fixture E2E** (default in `make check` & CI) | Local dev Mac and GitHub-hosted `ubuntu-24.04` (`.github/workflows/check.yml`), **zero vendor login or internet** | Real `romper` CLI subprocess, real git repos/worktrees, real SQLite WAL DB, real `0600` audit JSONL, real HTTP/SSE/MCP server, and real child subprocess fixtures speaking the exact wire protocol (`codex app-server` JSON-RPC stdio, ACP stdio, NDJSON streams). | Exercises the covered Romper public CLI/REST/SSE/MCP contracts, state machine transitions, concurrency queueing, idempotency, cursor/SSE replay, HMAC signatures, worktree snapshots, and crash recovery deterministically on every PR. **Cannot prove** live vendor CLI flag/protocol drift, Ubuntu 24.04 AppArmor+`bwrap` userns, `systemd-run --scope`, `inet romper` nftables, Tailscale Serve, or `host-diff.sh`. |
-| **Tier 2A: Opt-in Real Adapter Smoke** (explicit operator opt-in) | Operator's Mac or Ubuntu host with signed-in catalog CLIs; **never enabled by default in `make check`** | Drives the pinned catalog binary (starting with `codex 0.163.0` from `catalog/codex.toml`, then remaining CLIs in 3E) against an isolated scratch git repo when explicitly enabled (e.g., proposed `ROMPER_RUNS_REAL_ADAPTER=codex`). | Proves real wire-protocol compatibility between each pinned CLI and its adapter. If a real CLI emits a different frame or flag than the Tier 1 fixture, update the fixture + E2E test first (Red), then fix the adapter (Green). |
-| **Tier 2B: Isolated Lightsail Ubuntu 24.04 Host Proof (Level 3)** | Operator's isolated Ubuntu 24.04 x86_64 host accessed through the operator's authorized SSH alias (written as `HOST` in tracked docs), wrapped in [host-session.md](../../.agents/skills/verify-romper/references/host-session.md) | Deploys checkout via `[mac] ./setup HOST`, runs proposed `[mac] uv run --locked python tests/runs_smoke.py HOST --out "$proof/runs"` over Tailscale + independent SSH readbacks, and finishes with `remote/host-diff.sh compare` + `compare_serve` + `without_serve_sockets`. | Exercises Slice 3 host acceptance criteria end-to-end: real `romper-runs.service`, `romper-run` + `bwrap` + `romper-run-bwrap` AppArmor isolation, denied reads of `/home/romper` & `/etc/romper/secrets/` & IMDS, Tailscale Serve ETag ownership, dual MCP + HTTP/SSE drivers, concurrent isolated worktrees/displays, live steer/interrupt/queue + final diff with untracked files & `revision_sha`, `Idempotency-Key` dedup, mid-run `systemctl restart romper-runs.service` recovery + zero-orphan cgroup check + resume, and 401/403 token/repo refusals. Missing host/credentials/sign-in is reported **BLOCKED** — never substituted with a fixture. |
+| **Tier 1: Deterministic Protocol Fixture E2E** (default in `make check` & CI) | Local dev Mac and GitHub-hosted `ubuntu-24.04` (`.github/workflows/check.yml`), **zero vendor login or internet** | Real `romper` CLI subprocess, real git repos/trusted snapshot store/worktrees, real SQLite WAL DB, real `0600` audit JSONL, real HTTP/SSE/MCP server, and real child subprocess fixtures speaking the wire protocols (`codex app-server` JSON-RPC stdio, ACP stdio, NDJSON streams). | Provides deterministic regression evidence for Romper's CLI/REST/SSE/MCP contracts, state transitions, concurrency queueing, idempotency, ordered SQLite SSE drain, HMAC webhook signing/SSRF checks, trusted snapshots, usage deduplication, and crash recovery. **Cannot prove** live vendor CLI flags/wire compatibility, Ubuntu 24.04 AppArmor+`bwrap` confinement, `systemd-run --scope` cgroup drain, `inet romper` IPv4/IPv6/`tailscale0` nftables, live Tailscale Serve updates, bare-Xvfb recording, or `host-diff.sh`. |
+| **Tier 2A: Opt-in Real Adapter Smoke** (explicit operator opt-in, starting only in 3C after 3B sandbox verification) | Operator's Ubuntu host (or explicitly configured isolated test environment) with verified isolation and run-only credentials; **never enabled by default in `make check`** | Drives each pinned catalog binary (`codex 0.163.0` in 3C, remaining CLIs + standalone `hermes 0.22.2` in 3E) against an approved scratch repo when explicitly enabled (e.g., proposed `ROMPER_RUNS_REAL_ADAPTER=codex`). | Tests real wire-protocol and outer-sandbox compatibility for each pinned CLI. If a real CLI emits a different frame or requires a different flag than the Tier 1 fixture, update the fixture + E2E test first (Red), then fix the adapter (Green). |
+| **Tier 2B: Isolated Ubuntu 24.04 Host Proof (Level 3)** | Operator's isolated Ubuntu 24.04 x86_64 host accessed through the operator's authorized SSH alias (`HOST` in tracked docs), wrapped in [host-session.md](../../.agents/skills/verify-romper/references/host-session.md) | Deploys checkout via `[mac] ./setup HOST`, runs phase-matched host checks (3B sandbox/restart, 3D Serve/auth, 3E real CLIs/GUI artifacts) and final proposed `[mac] uv run --locked python tests/runs_smoke.py HOST --out "$proof/runs"`, finishing with `remote/host-diff.sh compare` + parameterized `compare_serve` + `without_serve_sockets`. | Provides live Ubuntu host evidence for real `romper-runs.service`, `romper-run` + `bwrap` + `romper-run-bwrap` confinement, enforced denials of source/bare-cache/`/home/romper`/`/etc/romper/secrets`/loopback/IMDS/tailnet, Tailscale Serve ETag ownership, dual MCP + REST/SSE drivers, per-adapter verdicts, GUI & private artifact isolation, crash recovery + zero-orphan owned-scope drain, and 401/403/cross-repo refusals. Missing host, credentials, or sign-in is reported **BLOCKED** — never substituted with a fixture. |
+
+> **Unverified live behavior until Tier 2A/2B execution:** Vendor CLI flags and protocol frames (`codex 0.163.0` outer-`bwrap` configuration and `app-server` steering, `claude-code 2.1.304`, `grok 1.0.62`, `agy 1.5.0`, `cursor-agent 2026.10.22-27dcf5f`, `opencode 1.19.3`, `hermes 0.22.2` standalone runtime), Ubuntu 24.04 `bubblewrap` + `romper-run-bwrap` AppArmor userns confinement, `romper-run-display@.service` bare-Xvfb recording, `nftables` `oifname "tailscale0"` + IPv6 egress blocking, and live Tailscale Serve socket publishing are unverified at planning time. Do not treat static design or Tier 1 fixtures as proof of these live boundaries.
 
 ### Sanitized PR proof and artifact rules
 
 Follow [verify-romper](../../.agents/skills/verify-romper/SKILL.md) and `AGENTS.md` (`proof-home: pr-comment`):
 
-- Store raw transcripts, SQLite readbacks, and `host-diff.sh` snapshots only in a private, gitignored `.proof/<run>/` directory (`umask 077`, mode `0700`). Never commit proof artifacts.
+- Store raw transcripts, test patches, SQLite readbacks, and `host-diff.sh` snapshots only in a private, gitignored `.proof/<run>/` directory (`umask 077`, mode `0700`). Never commit proof artifacts.
 - Post one sanitized verification comment on the PR containing:
-  - **Commit IDs**: before SHA (Red), after SHA (Green), and final PR head SHA.
-  - **Red/Green log per increment**: exact command, exit code, observed failure (Red) and observed pass (Green) with root cause.
-  - **Level 1 (`make check`)**: exact command, exit code `0`, and complete sanitized summary (verifying zero unintended skips).
-  - **Level 3 (`HOST`, when applicable to the sub-slice)**: deployed revision + file-hash readback, exact sanitized commands and exit codes, independent SSH readbacks (worktree SHAs, audit permissions/redaction, zero orphan scopes, sandbox refusal checks, Serve JSON verdict, `host-diff.sh compare` verdict), cleanup confirmation, and `PASS` / `FAIL` / `BLOCKED` / `INCONCLUSIVE` verdict.
+  - **Commit IDs**: base SHA, each increment's test-only Red SHA (or base SHA + exact test patch reference) and Green SHA, and final PR head SHA.
+  - **Red/Green log per increment**: baseline public-boundary probe, exact E2E command, exit code, observed intended failure (Red), observed pass (Green), root cause, and per-increment `make check` exit code `0`.
+  - **Level 1 (`make check`)**: exact command, exit code `0`, and complete sanitized summary at final PR head (verifying zero unintended skips).
+  - **Level 3 (`HOST`, for 3B, 3D, 3E, 3F)**: deployed revision + file-hash readback, exact sanitized commands and exit codes, independent SSH readbacks (trusted `snapshots.git` SHAs, audit permissions/redaction, zero orphan owned scopes + unrelated scope preserved, sandbox/GUI/recording refusal checks, raw Serve comparator failure + parameterized `compare_serve` + filtered `host-diff.sh` verdict), cleanup confirmation, and `PASS` / `FAIL` / `BLOCKED` / `INCONCLUSIVE` verdict per feature and per adapter.
 - **Strict redaction**: Replace all private connection details with `HOST`, `HOSTNAME`, `TAILNET_HOST`, `TOPIC`, `example.com`, and `you@example.com`. Never include bearer tokens, HMAC keys, OAuth files, raw `romper.toml`, raw `/etc/romper/secrets/*`, personal emails, or real IP addresses/hostnames.
 
-## First PR checklist (Sub-slice 3A — narrow local core, unshipped)
+## 3A checklist: local core, in reviewable PRs (unshipped)
 
-Sub-slice 3A proves the core run engine locally with **one trusted scratch repository, one Codex-compatible JSON-RPC stdio worker integration, one local `create|list|show|stop` CLI flow, SQLite WAL persistence, isolated git worktree + immutable snapshot, and write-before-act audit** — with **zero** HTTP, MCP, Tailscale, systemd, webhook, or multi-adapter code.
+Sub-slice 3A proves the core run engine locally in explicit `--local-root` mode with **one approved scratch repository, one trusted Codex JSON-RPC stdio fixture, local `create|list|show|stop` CLI flow, SQLite WAL persistence, trusted run-local `snapshots.git` store + isolated worker clone, write-before-act audit (including unwritable-audit refusal), fail-closed snapshot refusal, and `--idempotency-key`** — with **zero** HTTP, MCP, Tailscale, systemd, webhook, credential, real-vendor, or multi-adapter code.
 
-**Hard stop for 3A:** Keep it local and fixture-backed by default, on one approved scratch repository. The test must demonstrate that non-blocking `create` returns while its supervisor stays alive, that a separate CLI can stop its worker and child, and that the source checkout is untouched. Defer credential staging, real vendor access, network surfaces, and host deployment until their separate verification gates. Do not report POSIX process-group cleanup as production sandbox containment.
+**Hard stop for 3A:** Require explicit `--local-root` mode and the trusted fixture on one approved scratch repository. The tests must demonstrate fail-closed repo/audit/snapshot refusals, non-blocking `create` returning while its supervisor stays alive, a separate CLI stopping the worker and its spawned child cleanly, and **that this fixture run leaves the source checkout unchanged**. Defer OS-enforced source-write denial, credential staging, real vendor CLIs, network surfaces, and host deployment until their separate verification gates (3B–3F). Do not report POSIX process-group cleanup or clean fixture readbacks as production sandbox containment.
 
-### Proposed file inventory for PR 1 (all unshipped)
+### Proposed file inventory for 3A (all unshipped)
 
 | Path (proposed) | Responsibility |
 | --- | --- |
 | `romper/commands/run.py` | Registers `[host] romper run create\|list\|show\|stop` with `--config`, `--local-root`, and `--json`; auto-discovered by `romper/cli.py`. |
 | `romper/runs/__init__.py` | Package exports and `RunError` exception hierarchy. |
-| `romper/runs/store.py` | SQLite WAL schema (`runs`, `turns`, `events`, `idempotency_keys`), `BEGIN IMMEDIATE` transitions, monotonic `seq`, and single-active-turn index. |
-| `romper/runs/worktree.py` | Bare-repo cache refresh (`repos/<slug>.git`), isolated per-run `--no-hardlinks` worktree creation (`<id>/worktree`) with `origin` stripped and `core.hooksPath=/dev/null`, and immutable snapshot commits (capturing untracked files) returning `(revision_sha, tree_sha)`. |
-| `romper/runs/audit.py` | Standalone write-before-act `RunsAudit` (`0600`, `O_NOFOLLOW`, `flock`, `fsync`, 10 MiB rotation, SHA256+length prompt redaction). |
+| `romper/runs/store.py` | SQLite WAL schema (`runs`, `turns`, `events`, `idempotency_keys`), `BEGIN IMMEDIATE` transitions, monotonic `seq`, `worktree_ready`, `snapshot_status`, `resumable`, and single-active-turn index. |
+| `romper/runs/worktree.py` | Configured scratch repo resolution pinning `base_sha`, trusted run-local `snapshots.git` initialization (`refs/romper/base`), isolated worker clone (`<id>/worktree`, `--no-hardlinks`, `origin` stripped, `core.hooksPath=/dev/null`), boundary-checked tree walker refusing escaping symlinks/special files, and immutable snapshot commits into `snapshots.git` returning `(revision_sha, tree_sha)`. |
+| `romper/runs/audit.py` | Standalone write-before-act `RunsAudit` (`0600`, `O_NOFOLLOW`, `flock`, `fsync`, 10 MiB rotation, SHA256+length prompt redaction, fail-closed refusal on unwritable/unsafe target). |
 | `romper/runs/adapters/base.py` & `codex.py` | Minimal `WorkerAdapter` interface and Codex-compatible JSON-RPC stdio driver (`codex app-server` handshake, turn start, normalized event stream, graceful stop). |
-| `romper/runs/manager.py` | Local `RunManager` orchestrating `create`, `list`, `show`, `stop`, audit-before-act, isolated process-group worker lifecycle through a persistent local supervisor, and snapshot-before-settle. |
-| `tests/fixtures/runs/codex_app_server_fixture.py` | Deterministic Python subprocess speaking `codex app-server` JSON-RPC 2.0 over stdio: supports normal completion (creating a tracked edit + new untracked file in the worktree) and a long-running hold mode (for `stop` and orphan-cleanup verification). |
-| `tests/test_runs_core_e2e.py` | Sole test suite for PR 1: end-to-end subprocess CLI tests covering every observable invariant below. |
+| `romper/runs/manager.py` | Local `RunManager` orchestrating `create`, `list`, `show`, `stop`, audit-before-act, idempotency, isolated process-group worker lifecycle through an owned persistent local supervisor, and trusted snapshot-before-settle. |
+| `tests/fixtures/runs/codex_app_server_fixture.py` | Deterministic Python subprocess speaking `codex app-server` JSON-RPC 2.0 over stdio: supports normal completion (tracked edit + new untracked file), unsafe-symlink mode (creates a symlink escaping the worktree), and hold mode (writes a partial file + spawns a background child in its process group, records both PIDs, then waits). |
+| `tests/test_runs_core_e2e.py` | Sole test suite for 3A: focused end-to-end subprocess CLI tests covering each independent contract below. |
 
-### Proposed CLI contract for PR 1 (`[host] romper run ...`, unshipped)
+### Proposed CLI contract for 3A (`[host] romper run ...`, unshipped)
 
 - `[host] romper run create --repo SLUG --agent codex --prompt TEXT [--idempotency-key KEY] [--wait] [--config FILE] [--local-root DIR] [--json]`
 - `[host] romper run list [--repo SLUG] [--state STATE] [--config FILE] [--local-root DIR] [--json]`
 - `[host] romper run show RUN_ID [--config FILE] [--local-root DIR] [--json]`
 - `[host] romper run stop RUN_ID [--config FILE] [--local-root DIR] [--json]`
 
-*(In `--local-root DIR` mode, just like `romper/commands/backup.py`, no `sudo` is invoked and all state lives under `DIR/{state/runs.sqlite3,state/repos/,state/worktrees/,logs/runs-audit.jsonl}`.)*
+*(In `--local-root DIR` mode, just like `romper/commands/backup.py`, no `sudo` is invoked and all state lives under `DIR/{state/runs.sqlite3,state/repos/,state/runs/<run-id>/{snapshots.git,worktree,home},logs/runs-audit.jsonl}`.)*
 
-### Step-by-step Red/Green checklist for PR 1
+### Step-by-step Red/Green checklist for 3A
+
+The first PR may expose only bounded, foreground fixture execution (`create
+--wait` and `show`) with fail-closed allowlist, audit, and snapshot behavior.
+Do not expose non-blocking `create` until a later PR can also stop and reap that
+run. List and replay can land separately. Run the test-first loop for each
+increment below, even when several increments share a PR.
 
 1. **Branch and baseline check**
    - [ ] Cut branch `feat/runs-core` from `main` (per [CONTRIBUTING.md](../../CONTRIBUTING.md)).
    - [ ] Record baseline head SHA (`git rev-parse HEAD`) and run `[mac] make check` to confirm a clean green baseline.
-   - [ ] Validate missing entry point at the real CLI:
+   - [ ] Capture the initial missing-command probe:
      ```sh
-     # [mac] baseline check (expected exit code 2: invalid choice 'run')
+     # [mac] baseline probe (expected exit code 2: invalid choice 'run')
      uv run --locked romper run --help
      ```
      Record exit code (`2`) and stderr showing `run` is not registered.
 
-2. **Increment 1 — Reject unapproved repositories before touching state (Red -> Green)**
-   - [ ] **Write E2E test first** in `tests/test_runs_core_e2e.py` (proposed: `test_create_rejects_unapproved_repo`): initializes a real temporary scratch git repo and a `--local-root` config allowing only `scratch`, invokes `romper run create --repo forbidden --agent codex --prompt "test" --local-root ... --json`.
-   - [ ] **Prove Red** (before code):
+2. **Increment 1a — Reject unapproved repositories before touching state (Red -> Green)**
+   - [ ] **Write E2E test first** in `tests/test_runs_core_e2e.py` (proposed: `test_create_rejects_unapproved_repo`): initializes a temporary scratch git repo and a `--local-root` config allowing only `scratch`, invokes `romper run create --repo forbidden --agent codex --prompt "SECRET-REJECT-MARKER" --local-root ... --json`.
+   - [ ] **Prove Red reproducibly**: commit a test-only Red SHA (or archive base SHA + exact test patch in `.proof/`), then run:
      ```sh
-     # [mac] proposed command — expected FAIL on before commit
+     # [mac] proposed command — expected FAIL on Red SHA
      uv run --locked pytest tests/test_runs_core_e2e.py -k test_create_rejects_unapproved_repo
      ```
-     Record commit SHA, non-zero exit code, and cause (`romper run` subcommand missing).
+     Record Red SHA/patch, non-zero exit code, failure output, and root cause (`run` subcommand missing).
    - [ ] **Implement minimal fix**: add `romper/commands/run.py`, config allowlist parsing for `[runs.repos.<slug>]`, `romper/runs/audit.py`, and fail-closed repo check.
-   - [ ] **Prove Green**: rerun the exact command above; assert exit code `0` on pytest, CLI returned non-zero exit code with structured refusal, zero worktrees created, and audit log written (`mode 0600`) without raw prompt text.
+   - [ ] **Prove Green + `make check`**: rerun the identical pytest command AND `[mac] make check`; assert pytest exit `0`, CLI returned non-zero with structured refusal, zero run directories/worktrees created, `runs-audit.jsonl` written (`mode 0600`) with prompt `length`+`sha256` and without `SECRET-REJECT-MARKER`, and `make check` exit `0`.
 
-3. **Increment 2 — Isolated worktree, Codex JSON-RPC fixture run, SQLite persistence, immutable snapshot, `list` & `show` (Red -> Green)**
-   - [ ] **Write E2E test first** in `tests/test_runs_core_e2e.py` (proposed: `test_create_list_show_completes_with_isolated_worktree_and_snapshot`) plus `tests/fixtures/runs/codex_app_server_fixture.py`:
-     - Seeds a real scratch git repo with an initial commit (`base_sha`) and configures the Codex worker command in `--local-root` config to launch the deterministic JSON-RPC fixture subprocess.
+3. **Increment 1b — Refuse valid mutation when audit log is unwritable (Red -> Green)**
+   - [ ] **Baseline probe**: invoke `romper run create --repo scratch --agent codex --prompt "audit-fail" --local-root ... --json` with the audit target made unwritable (e.g., read-only directory or wrong-mode/symlink audit file) and record current failure output before adding the guard.
+   - [ ] **Write E2E test first** (proposed: `test_create_refuses_when_audit_unwritable`): asserts a valid approved-repo `create` exits non-zero when the audit log cannot be safely opened/appended, AND independent readbacks confirm zero SQLite run rows, zero `state/runs/<id>` worktree/snapshot dirs, and zero worker processes were created.
+   - [ ] **Prove Red reproducibly**: record Red SHA/patch, run:
+     ```sh
+     # [mac] proposed command — expected FAIL on intended audit-refusal assertion
+     uv run --locked pytest tests/test_runs_core_e2e.py -k test_create_refuses_when_audit_unwritable
+     ```
+     Retain transcript.
+   - [ ] **Implement minimal fix**: enforce fail-closed write-before-act audit ordering before any DB/filesystem/worker mutation.
+   - [ ] **Prove Green + `make check`**: rerun the identical pytest command and `[mac] make check`; record Green SHA and transcripts.
+
+4. **Increment 2 — Isolated worktree, Codex fixture run, trusted snapshot store, SQLite persistence, `list` & `show` (Red -> Green)**
+   - [ ] **Baseline probe**: invoke `romper run create --repo scratch --agent codex --prompt "SECRET-PROMPT-MARKER" --wait --local-root ... --json` on Increment 1b Green head and capture failure.
+   - [ ] **Write E2E test first** (proposed: `test_create_list_show_completes_with_trusted_snapshot`) plus `tests/fixtures/runs/codex_app_server_fixture.py`:
+     - Seeds a scratch git repo with an initial commit (`base_sha`) and configures `--local-root` to launch the deterministic Codex JSON-RPC fixture.
      - Runs `romper run create --repo scratch --agent codex --prompt "SECRET-PROMPT-MARKER" --wait --local-root ... --json`, then `romper run list --local-root ... --json` and `romper run show <run_id> --local-root ... --json`.
      - **Observable assertions**:
-       - `create` exits `0`, returns `run_id`, `state == "completed"`, `worktree` under `<local-root>/state/worktrees/<run_id>/worktree`, and non-empty 40-hex `revision_sha` and `tree_sha`.
-       - Source scratch repo `HEAD` is unchanged (`base_sha`), working tree is clean, and no new branch or remote push occurred.
-       - Inside the run's isolated worktree, `git rev-parse HEAD` equals `revision_sha`, `git rev-parse HEAD^{tree}` equals `tree_sha`, `git status --porcelain` is clean (untracked file created by the fixture was captured in the snapshot commit), and `git diff-tree --no-commit-id --name-only -r <base_sha> <revision_sha>` lists both the modified tracked file and the newly created untracked file.
-       - `list` includes `<run_id>` with `state == "completed"`; `show` matches `revision_sha`, `tree_sha`, and persisted canonical events (`run.queued`, `run.started`, `message.user`, `message.assistant`, `file.changed`, `run.finished`) in strictly increasing `seq` order (`1..N`).
-       - `runs-audit.jsonl` has mode `0600`, records the `create` action before the run's `started_at` timestamp, contains `length` and `sha256` for the prompt, and NEVER contains the literal string `SECRET-PROMPT-MARKER`.
-       - Re-invoking `create` with the same `--idempotency-key` and same prompt returns the exact same `run_id` without creating a second worktree; same key with a different prompt fails with a conflict error.
-   - [ ] **Prove Red** (before code):
+       - `create` exits `0`, returns `run_id`, `state == "completed"`, `snapshot_status == "verified"`, `worktree` under `<local-root>/state/runs/<run_id>/worktree`, and 40-hex `base_sha`, `revision_sha`, and `tree_sha`.
+       - This fixture run leaves the source scratch repo unchanged: `HEAD == base_sha`, `git status --porcelain` is clean, and no new branch or remote push occurred.
+       - **Independent readback against the trusted `snapshots.git` store** (under `<local-root>/state/runs/<run_id>/snapshots.git`, never trusting worker checkout `.git`): `git --git-dir=<snapshots.git> rev-parse refs/romper/base` equals `base_sha`, `git --git-dir=<snapshots.git> rev-parse refs/romper/latest` equals `revision_sha`, `<revision_sha>^{tree}` equals `tree_sha`, and `git --git-dir=<snapshots.git> diff-tree --no-commit-id --name-only -r <base_sha> <revision_sha>` lists both the modified tracked file and the newly created untracked file.
+       - `list` includes `<run_id>` with `state == "completed"`; `show` matches `base_sha`, `revision_sha`, `tree_sha`, `snapshot_status == "verified"`, and persisted canonical events (`run.queued`, `run.started`, `message.user`, `message.assistant`, `file.changed`, `run.finished`) in strictly increasing `seq` order (`1..N`).
+       - `runs-audit.jsonl` has mode `0600`, records `create` before `started_at`, contains prompt `length` and `sha256`, and NEVER contains `SECRET-PROMPT-MARKER`.
+   - [ ] **Prove Red reproducibly**: record Red SHA/patch, run:
      ```sh
      # [mac] proposed command — expected FAIL before store/worktree/adapter exist
-     uv run --locked pytest tests/test_runs_core_e2e.py -k test_create_list_show_completes_with_isolated_worktree_and_snapshot
+     uv run --locked pytest tests/test_runs_core_e2e.py -k test_create_list_show_completes_with_trusted_snapshot
      ```
-     Record failure output and cause.
+     Retain transcript.
    - [ ] **Implement minimal fix**: add `romper/runs/store.py`, `romper/runs/worktree.py`, `romper/runs/adapters/{base,codex}.py`, and `romper/runs/manager.py` (`create`, `list`, `show`).
-   - [ ] **Prove Green**: rerun the exact same pytest command and confirm exit code `0`.
+   - [ ] **Prove Green + `make check`**: rerun the identical pytest command and `[mac] make check`; record Green SHA and transcripts.
 
-4. **Increment 3 — Clean `stop` of an active run with zero orphan processes and partial diff snapshot (Red -> Green)**
-   - [ ] **Write E2E test first** in `tests/test_runs_core_e2e.py` (proposed: `test_stop_terminates_worker_tree_and_preserves_partial_snapshot`):
-     - Launches the Codex JSON-RPC fixture in hold mode (writes a partial file + spawns a background child process in its process group, records both PIDs to a marker file inside the worktree, then waits).
-     - Starts `romper run create --repo scratch --agent codex --prompt "hold" --local-root ... --json` (non-blocking), polls `romper run show` until `state == "running"` and the fixture signals readiness, then runs `romper run stop <run_id> --local-root ... --json`.
+5. **Increment 3 — Idempotent `create` replay and payload-mismatch conflict (Red -> Green)**
+   - [ ] **Baseline probe**: invoke `romper run create --repo scratch --agent codex --prompt "idempotent-a" --idempotency-key key-1 --wait --local-root ... --json` twice on Increment 2 Green head and capture failure (unsupported option or duplicate run).
+   - [ ] **Write E2E test first** (proposed: `test_create_idempotency_replay_and_conflict`):
+     - First `create` explicitly passes `--idempotency-key key-1` and `--prompt "idempotent-a"` (`--wait`), recording `run_id_1`.
+     - Second `create` passes the exact same `--idempotency-key key-1` and `--prompt "idempotent-a"` and asserts exit `0`, identical `run_id_1`, and exactly one run/worktree in `list` and on disk.
+     - Third `create` passes `--idempotency-key key-1` with `--prompt "different-b"` and asserts non-zero exit with a structured conflict error while `run_id_1` and run count remain unchanged.
+   - [ ] **Prove Red reproducibly**: record Red SHA/patch, run:
+     ```sh
+     # [mac] proposed command — expected FAIL on intended idempotency assertion
+     uv run --locked pytest tests/test_runs_core_e2e.py -k test_create_idempotency_replay_and_conflict
+     ```
+     Retain transcript.
+   - [ ] **Implement minimal fix**: wire `--idempotency-key` and `idempotency_keys` lookup/conflict inside `BEGIN IMMEDIATE`.
+   - [ ] **Prove Green + `make check`**: rerun the identical pytest command and `[mac] make check`; record Green SHA and transcripts.
+
+6. **Increment 4 — Fail-closed snapshot refusal on unsafe worktree symlink escape (Red -> Green)**
+   - [ ] **Baseline probe**: drive the fixture in unsafe-symlink mode (creating a symlink inside the worktree pointing to a synthetic sentinel file outside the worktree) and observe missing refusal.
+   - [ ] **Write E2E test first** (proposed: `test_snapshot_fails_closed_on_escaping_symlink`):
+     - Fixture creates a symlink in the worktree pointing to an outside sentinel file containing `"OUTSIDE-SENTINEL"`.
+     - **Observable assertions**: `create --wait` settles fail-closed with `state == "failed"`, `snapshot_status == "failed"`, `resumable == false`; `show` reports `snapshot_status == "failed"` and `revision_sha == null` (never advancing to an unverified SHA); independent readback of `snapshots.git` confirms `refs/romper/latest` was not created and `"OUTSIDE-SENTINEL"` does not appear in any object.
+   - [ ] **Prove Red reproducibly**: record Red SHA/patch, run:
+     ```sh
+     # [mac] proposed command — expected FAIL on intended snapshot-refusal assertion
+     uv run --locked pytest tests/test_runs_core_e2e.py -k test_snapshot_fails_closed_on_escaping_symlink
+     ```
+     Retain transcript.
+   - [ ] **Implement minimal fix**: enforce boundary-checked worktree walking (rejecting escaping symlinks and special files) and fail-closed snapshot state updates.
+   - [ ] **Prove Green + `make check`**: rerun the identical pytest command and `[mac] make check`; record Green SHA and transcripts.
+
+7. **Increment 5 — Non-blocking `create`, clean `stop` via owned supervisor, zero surviving worker/child processes, and partial trusted snapshot (Red -> Green)**
+   - [ ] **Baseline probe**: invoke non-blocking `romper run create --repo scratch --agent codex --prompt "hold" --local-root ... --json` followed by `romper run stop <run_id> --local-root ... --json` and capture missing/failing stop behavior.
+   - [ ] **Write E2E test first** (proposed: `test_stop_terminates_worker_tree_and_preserves_partial_snapshot`):
+     - Launches the Codex JSON-RPC fixture in hold mode (writes a partial untracked file + spawns a background child process in its process group, records both PIDs to a marker file inside the worktree, then waits).
+     - Starts non-blocking `create` (returning while supervisor stays alive), polls `show` until `state == "running"` and the fixture signals readiness, then runs `romper run stop <run_id> --local-root ... --json`.
      - **Observable assertions**:
-       - `stop` exits `0` and returns `state == "stopped"`.
+       - `stop` exits `0` and returns `state == "stopped"`, `snapshot_status == "verified"`.
        - Both the worker PID and its spawned child PID have exited (zero surviving processes in the process group).
-       - `show` returns `state == "stopped"` with a pinned `revision_sha` and `tree_sha` capturing the partial untracked file written before `stop`, and `run.finished` (`status: "stopped"`) is the last monotonic event in SQLite.
+       - `show` and independent `snapshots.git` readback confirm a pinned `revision_sha` and `tree_sha` capturing the partial untracked file written before `stop`, and `run.finished` (`status: "stopped"`) is the last monotonic event in SQLite.
        - Calling `romper run stop <run_id>` a second time is idempotent (`exit 0`, state stays `stopped`, `revision_sha` unchanged).
-   - [ ] **Prove Red** (before code):
+   - [ ] **Prove Red reproducibly**: record Red SHA/patch, run:
      ```sh
      # [mac] proposed command — expected FAIL before stop lifecycle is implemented
      uv run --locked pytest tests/test_runs_core_e2e.py -k test_stop_terminates_worker_tree_and_preserves_partial_snapshot
      ```
-     Record failure output and cause.
-   - [ ] **Implement minimal fix**: add `RunManager.stop` through the owned local supervisor, with process-group termination (`SIGTERM` -> bounded wait -> `SIGKILL` + reap), partial worktree snapshot, and terminal SQLite update.
-   - [ ] **Prove Green**: rerun the exact same pytest command and confirm exit code `0`.
+     Retain transcript.
+   - [ ] **Implement minimal fix**: add `RunManager.stop` through the owned local supervisor, with process-group termination (`SIGTERM` -> bounded wait -> `SIGKILL` + reap), partial trusted snapshot into `snapshots.git`, and terminal SQLite update.
+   - [ ] **Prove Green + `make check`**: rerun the identical pytest command and `[mac] make check`; record Green SHA and transcripts.
 
-5. **PR 1 stop gate and proof submission**
-   - [ ] Confirm PR 1 contains **no** HTTP/SSE/MCP routes, no Tailscale Serve mutations, no `romper-runs.service` or `remote/install.d/` edits, no other adapters, and no post-hoc unit tests.
-   - [ ] Run the full repository gate into private `.proof/`:
+8. **3A exit gate and proof submission**
+   - [ ] Confirm the 3A PRs contain **no** HTTP/SSE/MCP routes, no Tailscale Serve mutations, no `romper-runs.service` or `remote/install.d/` edits, no real vendor CLI invocation or credential staging, no other adapters, and no post-hoc unit tests.
+   - [ ] Run the final repository gate into private `.proof/`:
      ```sh
      # [mac]
      umask 077
@@ -337,15 +468,20 @@ Sub-slice 3A proves the core run engine locally with **one trusted scratch repos
      make check 2>&1 | tee .proof/make-check.log
      ```
      Require exit code `0` (ShellCheck, Ruff lint, Ruff format, pytest with zero unintended skips, and full-history `gitleaks`).
-   - [ ] Post the sanitized PR comment (per [verify-romper](../../.agents/skills/verify-romper/SKILL.md)) containing: before/after/head commit SHAs, all three Red -> Green E2E command transcripts with exit codes and root causes, complete sanitized `make check` output, and an explicit note that Level 3 host proof is deferred until host-side sub-slices (3B/3F) land.
+   - [ ] Post the sanitized PR comment (per [verify-romper](../../.agents/skills/verify-romper/SKILL.md)) containing: base SHA, every increment's Red SHA (or base SHA + exact test patch reference) and Green SHA, final PR head SHA, all public-boundary probe and Red -> Green transcripts with exit codes and root causes, per-increment and final `make check` summaries, and an explicit note that OS sandbox containment, real vendor CLIs, and Level 3 host proof are deferred to Sub-slices 3B–3F.
 
 ## Host acceptance gate (Sub-slice 3F, unshipped)
 
 When Sub-slices 3A–3F are complete, run full Level 1 + Level 3 verification per [verify-romper](../../.agents/skills/verify-romper/SKILL.md) and [host-session.md](../../.agents/skills/verify-romper/references/host-session.md) on the isolated Ubuntu 24.04 x86_64 host (`HOST`):
 
-1. Deploy the final checkout with `[mac] ./setup HOST` inside a `host-session.md` wrapper and verify installed code hashes against the checkout SHA.
-2. Drive `romper-runs.service` over Tailscale using two independent clients — an MCP client and an HTTP/SSE coordinator (proposed: `[mac] uv run --locked python tests/runs_smoke.py HOST --out "$proof/runs"`) — launching concurrent runs in an approved scratch repo across installed worker adapters, reconnecting with `Last-Event-ID` and event cursors, and verifying isolated worktrees and displays.
-3. Exercise live steering (`delivery: "steer"`), `interrupt`, and a queued follow-up turn (`delivery: "queue"`) modifying the existing diff; confirm the final diff includes newly created untracked files and a pinned `revision_sha` / `tree_sha`, with zero remote branch pushes.
-4. Replay `POST /v1/runs` with the same `Idempotency-Key` and confirm exactly one worker executes; restart `romper-runs.service` mid-run and confirm the interrupted run marks `interrupted`, leaves zero surviving `romper-run-*.scope` processes, preserves its worktree snapshot, and resumes cleanly.
-5. Verify that unapproved repos, revoked tokens, and `mcp`/`mcp:exec`/`usage-sync` tokens receive HTTP `401` or `403`, and confirm from inside a sandboxed `romper-run` worker that `/home/romper`, `/etc/romper/secrets/`, romper loopback ports, and cloud metadata (`169.254.169.254`) are denied.
-6. Complete host cleanup and verify `remote/host-diff.sh compare` together with the separate Serve JSON check (`compare_serve` + `without_serve_sockets` for `unix:/run/romper-runs/http.sock`), then post the sanitized readbacks and host diff in the pull request comment.
+1. **Deploy and hash-verify**: Deploy the final checkout with `[mac] ./setup HOST` inside a `host-session.md` wrapper and verify installed wheel/file hashes against the checkout SHA.
+2. **Per-adapter verdict matrix (no single-adapter pass)**: Exercise and record an explicit `PASS` / `FAIL` / `BLOCKED` verdict for EVERY required Slice 3 adapter (`codex`, `claude`, `grok`, `agy`, `cursor-agent`, `opencode`, `hermes` via its standalone runtime outside `/home/romper`, generic ACP, and generic NDJSON CLI). Verify `[host] sudo romper run agents`, `agents_list`, and `GET /v1/agents` report run-identity readiness inside `bwrap` (not desktop `/home/romper` logins). Missing installation or run-only sign-in for any required adapter MUST be recorded `BLOCKED` (overall Slice 3 host verdict `INCONCLUSIVE`, never silently `PASS`).
+3. **Equivalent dual-transport coverage, concurrency & ordered SSE**: Drive `romper-runs.service` over Tailscale via proposed `[mac] uv run --locked python tests/runs_smoke.py HOST --out "$proof/runs"` covering equivalent actions across BOTH all 12 MCP tools AND all REST/SSE endpoints, launching concurrent runs in an approved scratch repo with isolated worktrees and `romper-run-display@:N` displays, verifying concurrent-write SSE catch-up, backpressure disconnect + `Last-Event-ID` reconnect, and cursor pagination with zero dropped or out-of-order sequences.
+4. **Live steering, interrupt, queue, trusted snapshots & accurate usage**: Exercise `delivery: "steer"`, `interrupt`, `delivery: "queue"` (both active and re-queueing a settled run), and bounded fail-closed `approval.requested` denial; confirm final diffs read from trusted `snapshots.git` include modified tracked and newly created untracked files with pinned `revision_sha`/`tree_sha` and zero remote branch pushes; confirm `[host] romper usage` / `Ledger.report()` reports exact non-duplicated token totals after interim updates, turn completion, and service replay.
+5. **Idempotency, crash recovery & strict ownership**: Replay `POST /v1/runs` with the same `Idempotency-Key` (and mismatched payload -> `409`) and confirm exactly one worker executes; simulate interrupted startup (`starting` before worktree ready -> `failed`, `resumable = 0`), mid-run `systemctl restart romper-runs.service` / `SIGKILL` (`running -> interrupted`, `stopping -> stopped`), and snapshot refusal (`failed`, `resumable = 0`, preserving last verified revision); confirm zero surviving owned scope processes (`cgroup.events` `populated 0`), preservation of an unrelated synthetic scope and sibling display generation, preserved trusted snapshot, and clean `resume`.
+6. **Authorization, webhooks, sandbox & GUI/artifact isolation**:
+   - Verify HTTP `401`/`403` for missing/revoked tokens (including immediate close of an open SSE stream upon revocation), `mcp`/`mcp:exec`/`usage-sync` tokens, insufficient scopes (e.g. `runs:read` or `runs:steer` refused on `create`/`resume`/re-queueing a settled run; `runs:create` refused on `stop`; `runs:publish` refused on all Slice 3 mutations), and **cross-repo denials** (token scoped to repo A refused on repo B's `list` filter, `show`, `events`, `diff`, `artifacts`, artifact fetch, and idempotent replay).
+   - Verify **HMAC-SHA256 signed outgoing webhooks**: valid signature verification, retry-after-transient-failure readback, and SSRF refusal of non-global/unapproved addresses.
+   - Verify **inside a sandboxed `romper-run` worker** that `/home/romper`, `/etc/romper/secrets/`, `/var/lib/romper/runs/repos/`, `snapshots.git`, `runs.sqlite3`, all loopback ports, IPv4+IPv6 cloud metadata (`169.254.169.254`, `fd00:ec2::254`), and tailnet IPv4/IPv6/routed destinations (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `tailscale0`) are denied.
+   - Verify **GUI & private artifact boundaries**: the GUI worker accesses its assigned `:N` X11 socket and captures a private `.mp4` downloadable only with repo-scoped `runs:read` auth; a sibling display (`:77` or another run's `:M`) is inaccessible from the worker; `/romper/recordings`, `/romper/api/recordings`, and `/romper/recordings/{id}.mp4` deny/omit all run recordings.
+7. **Host diff, parameterized Serve check & proof publication**: Complete host cleanup, run `remote/host-diff.sh compare` (retaining the raw comparator failure on the changed Serve line per `host-session.md`) plus the separate Serve JSON check using parameterized `compare_serve(..., target="unix:/run/romper-runs/http.sock")` and `without_serve_sockets`, verify filtered `host-diff.sh` passes cleanly, and post the complete sanitized readbacks, adapter verdict matrix, and host diff in the pull request comment.
