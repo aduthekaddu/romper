@@ -10,14 +10,23 @@ from pathlib import Path
 
 MAX_CONFIG_BYTES = 64 * 1024
 REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+SHA40_RE = re.compile(r"[0-9a-f]{40}")
 RESERVED_LOCAL_DIRS = frozenset({"logs", "state"})
 
 
 class RunError(RuntimeError):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        run_id: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.run_id = run_id
 
 
 @dataclass(frozen=True)
@@ -32,6 +41,57 @@ def valid_repo_slug(value: object) -> bool:
         and bool(REPO_SLUG.fullmatch(value))
         and ".." not in value
     )
+
+
+def valid_run_id(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(RUN_ID_RE.fullmatch(value))
+        and ".." not in value
+    )
+
+
+def valid_sha40(value: object) -> bool:
+    return isinstance(value, str) and bool(SHA40_RE.fullmatch(value))
+
+
+def check_private_dir(fd: int, label: str = "directory") -> None:
+    info = os.fstat(fd)
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+    ):
+        raise OSError(f"{label} must be private and owned by this user")
+
+
+def open_private_subdir(
+    parent_fd: int,
+    name: str,
+    *,
+    create: bool = False,
+    exclusive: bool = False,
+) -> int:
+    if name in ("", ".", "..") or "/" in name or "\x00" in name:
+        raise OSError("unsafe directory component")
+    check_private_dir(parent_fd)
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            if exclusive:
+                raise
+    dir_fd = os.open(
+        name,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+        dir_fd=parent_fd,
+    )
+    try:
+        check_private_dir(dir_fd)
+        return dir_fd
+    except BaseException:
+        os.close(dir_fd)
+        raise
 
 
 def _temp_roots() -> tuple[tuple[Path, Path], ...]:

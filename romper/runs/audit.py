@@ -141,10 +141,11 @@ class RunsAudit:
         repo: str,
         agent: str,
         prompt: str,
-    ) -> None:
+    ) -> str:
+        timestamp = datetime.now(UTC).isoformat()
         self.append(
             {
-                "time": datetime.now(UTC).isoformat(),
+                "time": timestamp,
                 "actor": "local-cli",
                 "action": "create",
                 "outcome": "requested",
@@ -153,6 +154,7 @@ class RunsAudit:
                 "prompt": digest_text(prompt),
             }
         )
+        return timestamp
 
     def record_denied_create(
         self,
