@@ -135,6 +135,25 @@ class RunsAudit:
         finally:
             os.close(logs_fd)
 
+    def record_create(
+        self,
+        *,
+        repo: str,
+        agent: str,
+        prompt: str,
+    ) -> None:
+        self.append(
+            {
+                "time": datetime.now(UTC).isoformat(),
+                "actor": "local-cli",
+                "action": "create",
+                "outcome": "requested",
+                "repo": repo,
+                "agent": agent,
+                "prompt": digest_text(prompt),
+            }
+        )
+
     def record_denied_create(
         self,
         *,

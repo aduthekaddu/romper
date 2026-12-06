@@ -72,26 +72,35 @@ def run(args: argparse.Namespace) -> int:
         settings = load_local_config(
             root_fd, args.local_root, resolved_root, args.config
         )
-        if args.repo == settings.slug:
+        audit = RunsAudit(root_fd)
+        approved = args.repo == settings.slug
+        try:
+            if approved:
+                audit.record_create(
+                    repo=settings.slug,
+                    agent=args.agent,
+                    prompt=args.prompt,
+                )
+            else:
+                audit_repo = (
+                    args.repo if valid_repo_slug(args.repo) else digest_text(args.repo)
+                )
+                audit.record_denied_create(
+                    repo=audit_repo,
+                    agent=args.agent,
+                    prompt=args.prompt,
+                    reason="repo_not_allowed",
+                )
+        except (OSError, ValueError):
+            raise RunError(
+                "audit_unavailable",
+                "audit log could not be written safely",
+            ) from None
+        if approved:
             raise RunError(
                 "fixture_unavailable",
                 "local fixture execution is not enabled yet",
             )
-        try:
-            audit_repo = (
-                args.repo if valid_repo_slug(args.repo) else digest_text(args.repo)
-            )
-            RunsAudit(root_fd).record_denied_create(
-                repo=audit_repo,
-                agent=args.agent,
-                prompt=args.prompt,
-                reason="repo_not_allowed",
-            )
-        except (OSError, ValueError):
-            raise RunError(
-                "audit_failed",
-                "audit log could not be written safely",
-            ) from None
         raise RunError("repo_not_allowed", "repository is not allowed")
     except RunError as error:
         return _emit_error(error, as_json=args.json)
