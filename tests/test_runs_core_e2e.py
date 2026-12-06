@@ -846,3 +846,185 @@ def test_create_refuses_unsafe_snapshot_inputs(
     assert record.get("repo") == "scratch"
     assert record.get("agent") == "codex"
     assert record.get("prompt") == _prompt_digest(prompt)
+
+
+def _assert_no_run_state(local_root: Path) -> None:
+    state_dir = local_root / "state"
+    assert not state_dir.exists()
+    assert not (state_dir / "runs.sqlite3").exists()
+    assert not list(local_root.rglob("*.sqlite*"))
+    assert not (state_dir / "runs").exists()
+    assert not list(local_root.rglob("worktree"))
+    assert not list(local_root.rglob("snapshots.git"))
+    assert not list(local_root.rglob("artifacts"))
+
+
+def test_create_refuses_group_writable_scratch_ancestor(tmp_path: Path) -> None:
+    test_root = tmp_path.resolve()
+    test_root.chmod(0o700)
+    assert stat.S_IMODE(test_root.lstat().st_mode) == 0o700
+
+    group_parent = test_root / "group-writable-parent"
+    group_parent.mkdir(mode=0o770)
+    group_parent.chmod(0o770)
+    parent_info = group_parent.lstat()
+    assert stat.S_ISDIR(parent_info.st_mode)
+    assert stat.S_IMODE(parent_info.st_mode) == 0o770
+
+    local_root = group_parent / "local-root"
+    local_root.mkdir(mode=0o700)
+    local_root.chmod(0o700)
+    local_root_info = local_root.lstat()
+    assert stat.S_ISDIR(local_root_info.st_mode)
+    assert local_root_info.st_uid == os.geteuid()
+    assert stat.S_IMODE(local_root_info.st_mode) == 0o700
+
+    scratch_repo = local_root / "repos" / "scratch"
+    base_sha = _seed_scratch_repo(scratch_repo, ceiling=local_root)
+    config_path = _write_runs_config(
+        local_root / "romper.toml",
+        {"scratch": scratch_repo},
+    )
+    env = LocalRunsEnv(
+        local_root=local_root,
+        config_path=config_path,
+        scratch_repo=scratch_repo,
+        base_sha=base_sha,
+    )
+
+    root_entries_before = sorted(path.name for path in env.local_root.iterdir())
+    config_before = env.config_path.read_text(encoding="utf-8")
+
+    prompt = "SYNTHETIC-GROUP-WRITABLE-ANCESTOR-PROBE"
+    result = _create_scratch_run(env, prompt)
+    assert result.returncode == 1, _cli_output(result)
+
+    payload = json.loads(result.stdout)
+    assert isinstance(payload, dict)
+    assert payload.get("error") == "invalid_local_root", payload
+    assert isinstance(payload.get("message"), str) and payload["message"]
+    assert payload.get("run_id") is None
+    assert prompt not in result.stdout
+    assert prompt not in result.stderr
+
+    _assert_no_run_state(env.local_root)
+    assert not env.audit_log.exists()
+    assert not env.audit_log.is_symlink()
+    assert not env.audit_log.parent.exists()
+    assert sorted(path.name for path in env.local_root.iterdir()) == root_entries_before
+    assert sorted(path.name for path in group_parent.iterdir()) == [local_root.name]
+    assert sorted(path.name for path in test_root.iterdir()) == [group_parent.name]
+    assert env.config_path.read_text(encoding="utf-8") == config_before
+    assert stat.S_IMODE(group_parent.lstat().st_mode) == 0o770
+    assert stat.S_IMODE(local_root.lstat().st_mode) == 0o700
+    _assert_source_repo_unchanged(
+        env,
+        expected_head=env.base_sha,
+        expected_entries=["README.md"],
+    )
+
+
+def test_create_refuses_linked_scratch_checkout(
+    runs_env: LocalRunsEnv,
+    tmp_path: Path,
+) -> None:
+    linked_checkout = runs_env.local_root / "repos" / "linked-scratch"
+    _run_git(
+        runs_env.scratch_repo,
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        str(linked_checkout),
+        "HEAD",
+        ceiling=runs_env.local_root,
+    )
+    assert linked_checkout.is_dir() and not linked_checkout.is_symlink()
+    linked_git = linked_checkout / ".git"
+    assert linked_git.is_file() and not linked_git.is_symlink()
+    linked_git_text = linked_git.read_text(encoding="utf-8")
+    assert linked_git_text.startswith("gitdir:")
+    gitdir_target = Path(linked_git_text.removeprefix("gitdir:").strip())
+    resolved_gitdir = (linked_checkout / gitdir_target).resolve(strict=True)
+    assert resolved_gitdir.is_relative_to(runs_env.local_root)
+
+    config_path = _write_runs_config(
+        runs_env.config_path,
+        {"scratch": linked_checkout},
+    )
+    linked_env = LocalRunsEnv(
+        local_root=runs_env.local_root,
+        config_path=config_path,
+        scratch_repo=linked_checkout,
+        base_sha=runs_env.base_sha,
+    )
+
+    tmp_entries_before = sorted(path.name for path in tmp_path.resolve().iterdir())
+    root_entries_before = sorted(path.name for path in linked_env.local_root.iterdir())
+    config_before = linked_env.config_path.read_text(encoding="utf-8")
+
+    prompt = "SYNTHETIC-LINKED-CHECKOUT-PROBE"
+    result = _create_scratch_run(linked_env, prompt)
+    assert result.returncode == 1, _cli_output(result)
+
+    payload = json.loads(result.stdout)
+    assert isinstance(payload, dict)
+    assert payload.get("error") == "invalid_repo", payload
+    assert isinstance(payload.get("message"), str) and payload["message"]
+    assert payload.get("run_id") is None
+    assert prompt not in result.stdout
+    assert prompt not in result.stderr
+
+    _assert_no_run_state(linked_env.local_root)
+    assert (
+        sorted(path.name for path in tmp_path.resolve().iterdir()) == tmp_entries_before
+    )
+    assert {path.name for path in linked_env.local_root.iterdir()} <= {
+        *root_entries_before,
+        "logs",
+    }
+    assert linked_env.config_path.read_text(encoding="utf-8") == config_before
+    if linked_env.audit_log.exists():
+        raw_audit, records = _read_audit_records(linked_env.audit_log)
+        assert prompt not in raw_audit
+        assert len(records) == 1
+        record = records[0]
+        assert record.get("action") == "create"
+        assert record.get("outcome") in {"requested", "denied"}
+        assert record.get("repo") == "scratch"
+        assert record.get("agent") == "codex"
+        assert record.get("prompt") == _prompt_digest(prompt)
+    else:
+        assert not linked_env.audit_log.is_symlink()
+
+    assert linked_git.is_file() and not linked_git.is_symlink()
+    assert linked_git.read_text(encoding="utf-8") == linked_git_text
+    assert (
+        _run_git(
+            linked_checkout,
+            "rev-parse",
+            "HEAD",
+            ceiling=linked_env.local_root,
+        ).stdout.strip()
+        == linked_env.base_sha
+    )
+    assert (
+        _run_git(
+            linked_checkout,
+            "status",
+            "--porcelain",
+            ceiling=linked_env.local_root,
+        ).stdout
+        == ""
+    )
+    assert sorted(
+        path.name for path in linked_checkout.iterdir() if path.name != ".git"
+    ) == ["README.md"]
+    assert (linked_checkout / "README.md").read_text(
+        encoding="utf-8"
+    ) == INITIAL_README_TEXT
+    _assert_source_repo_unchanged(
+        runs_env,
+        expected_head=runs_env.base_sha,
+        expected_entries=["README.md"],
+    )
