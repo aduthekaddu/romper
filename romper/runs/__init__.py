@@ -88,6 +88,13 @@ def open_private_subdir(
     )
     try:
         check_private_dir(dir_fd)
+        info = os.fstat(dir_fd)
+        entry = os.lstat(name, dir_fd=parent_fd)
+        if not stat.S_ISDIR(entry.st_mode) or (entry.st_dev, entry.st_ino) != (
+            info.st_dev,
+            info.st_ino,
+        ):
+            raise OSError("directory changed while opening")
         return dir_fd
     except BaseException:
         os.close(dir_fd)
@@ -111,7 +118,30 @@ def _temp_roots() -> tuple[tuple[Path, Path], ...]:
     return tuple(roots)
 
 
+def _os_sticky_temp_anchors() -> frozenset[Path]:
+    anchors: set[Path] = set()
+    for candidate in (Path("/tmp"), Path("/var/tmp")):
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            continue
+        if resolved != Path("/") and resolved.is_dir():
+            anchors.add(resolved)
+    return frozenset(anchors)
+
+
+def _is_inside_temp_root(canonical_root: Path) -> bool:
+    for _, resolved_base in _temp_roots():
+        if (
+            canonical_root.is_relative_to(resolved_base)
+            and canonical_root.relative_to(resolved_base).parts
+        ):
+            return True
+    return False
+
+
 def _open_dir_chain(start_fd: int, parts: tuple[str, ...]) -> int:
+    euid = os.geteuid()
     current_fd = os.dup(start_fd)
     try:
         for part in parts:
@@ -122,6 +152,19 @@ def _open_dir_chain(start_fd: int, parts: tuple[str, ...]) -> int:
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                 dir_fd=current_fd,
             )
+            try:
+                info = os.fstat(next_fd)
+                entry = os.lstat(part, dir_fd=current_fd)
+                if (
+                    not stat.S_ISDIR(entry.st_mode)
+                    or not stat.S_ISDIR(info.st_mode)
+                    or info.st_uid != euid
+                    or (entry.st_dev, entry.st_ino) != (info.st_dev, info.st_ino)
+                ):
+                    raise OSError("directory must be owned by this user")
+            except BaseException:
+                os.close(next_fd)
+                raise
             os.close(current_fd)
             current_fd = next_fd
         return current_fd
@@ -141,6 +184,159 @@ def _relative_under_root(
             if parts:
                 return parts
     return None
+
+
+def _open_validated_local_root(canonical_root: Path) -> int:
+    if not canonical_root.is_absolute() or ".." in canonical_root.parts:
+        raise RunError(
+            "invalid_local_root",
+            "local root must be an absolute path inside a temporary directory",
+        )
+    if not _is_inside_temp_root(canonical_root):
+        raise RunError(
+            "invalid_local_root",
+            "local root must be inside a user temporary directory",
+        )
+    parts = canonical_root.parts[1:]
+    if not parts:
+        raise RunError(
+            "invalid_local_root",
+            "local root must be inside a user temporary directory",
+        )
+    euid = os.geteuid()
+    sticky_anchors = _os_sticky_temp_anchors()
+    try:
+        current_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        raise RunError(
+            "invalid_local_root",
+            "local root ancestry could not be opened",
+        ) from None
+    try:
+        root_info = os.fstat(current_fd)
+        if (
+            not stat.S_ISDIR(root_info.st_mode)
+            or root_info.st_uid != 0
+            or root_info.st_mode & 0o022
+        ):
+            raise RunError(
+                "invalid_local_root",
+                "local root ancestry has untrusted root permissions",
+            )
+        current_path = Path("/")
+        entered_user_space = False
+        last_index = len(parts) - 1
+        for index, part in enumerate(parts):
+            if part in ("", ".", "..") or "/" in part or "\x00" in part:
+                raise RunError(
+                    "invalid_local_root",
+                    "local root contains an unsafe path component",
+                )
+            try:
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=current_fd,
+                )
+            except OSError:
+                raise RunError(
+                    "invalid_local_root",
+                    "local root must be an existing symlink-free directory",
+                ) from None
+            try:
+                info = os.fstat(next_fd)
+                entry_info = os.lstat(part, dir_fd=current_fd)
+            except OSError:
+                os.close(next_fd)
+                raise RunError(
+                    "invalid_local_root",
+                    "local root ancestry could not be verified",
+                ) from None
+            os.close(current_fd)
+            current_fd = next_fd
+            current_path = current_path / part
+            if (
+                not stat.S_ISDIR(entry_info.st_mode)
+                or not stat.S_ISDIR(info.st_mode)
+                or (entry_info.st_dev, entry_info.st_ino) != (info.st_dev, info.st_ino)
+            ):
+                raise RunError(
+                    "invalid_local_root",
+                    "local root ancestry changed while opening",
+                )
+            if index == last_index:
+                if info.st_uid != euid or info.st_mode & 0o077:
+                    raise RunError(
+                        "invalid_local_root",
+                        "local root must be a private directory owned by this user",
+                    )
+                continue
+            if not entered_user_space and current_path in sticky_anchors:
+                if info.st_uid != 0 or (
+                    info.st_mode & 0o022 and not (info.st_mode & stat.S_ISVTX)
+                ):
+                    raise RunError(
+                        "invalid_local_root",
+                        "temporary directory anchor has untrusted ownership or permissions",
+                    )
+                entered_user_space = True
+                continue
+            if info.st_mode & 0o022:
+                raise RunError(
+                    "invalid_local_root",
+                    "local root ancestor directory must not be group- or world-writable",
+                )
+            if entered_user_space:
+                if info.st_uid != euid:
+                    raise RunError(
+                        "invalid_local_root",
+                        "local root ancestor directory must be owned by this user",
+                    )
+            else:
+                if info.st_uid not in (0, euid):
+                    raise RunError(
+                        "invalid_local_root",
+                        "local root ancestor directory has untrusted ownership",
+                    )
+                if info.st_uid == euid and euid != 0:
+                    entered_user_space = True
+        return current_fd
+    except BaseException:
+        os.close(current_fd)
+        raise
+
+
+def open_validated_local_root(resolved_root: Path) -> int:
+    return _open_validated_local_root(resolved_root)
+
+
+def verify_local_root_path(root_fd: int, resolved_root: Path) -> None:
+    try:
+        expected = os.fstat(root_fd)
+    except OSError:
+        raise RunError(
+            "invalid_local_root",
+            "local root descriptor is no longer valid",
+        ) from None
+    if (
+        not stat.S_ISDIR(expected.st_mode)
+        or expected.st_uid != os.geteuid()
+        or expected.st_mode & 0o077
+    ):
+        raise RunError(
+            "invalid_local_root",
+            "local root must be a private directory owned by this user",
+        )
+    check_fd = _open_validated_local_root(resolved_root)
+    try:
+        current = os.fstat(check_fd)
+    finally:
+        os.close(check_fd)
+    if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
+        raise RunError(
+            "invalid_local_root",
+            "local root path changed since opening",
+        )
 
 
 def open_local_root(local_root: Path) -> tuple[int, Path]:
@@ -165,32 +361,9 @@ def open_local_root(local_root: Path) -> tuple[int, Path]:
             "local root must be inside a user temporary directory",
         )
     resolved_base, rel_parts = match
-    try:
-        base_fd = os.open(resolved_base, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            root_fd = _open_dir_chain(base_fd, rel_parts)
-        finally:
-            os.close(base_fd)
-    except OSError:
-        raise RunError(
-            "invalid_local_root",
-            "local root must be an existing symlink-free directory",
-        ) from None
-    try:
-        info = os.fstat(root_fd)
-        if (
-            not stat.S_ISDIR(info.st_mode)
-            or info.st_uid != os.geteuid()
-            or info.st_mode & 0o077
-        ):
-            raise RunError(
-                "invalid_local_root",
-                "local root must be a private directory owned by this user",
-            )
-        return root_fd, resolved_base.joinpath(*rel_parts)
-    except BaseException:
-        os.close(root_fd)
-        raise
+    canonical_root = resolved_base.joinpath(*rel_parts)
+    root_fd = _open_validated_local_root(canonical_root)
+    return root_fd, canonical_root
 
 
 def _read_local_toml(

@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from romper.runs import RunError, open_private_subdir
+from romper.runs import RunError, open_private_subdir, verify_local_root_path
 
 STATE_DIR = "state"
 DB_FILE = "runs.sqlite3"
@@ -172,6 +172,7 @@ class RunStore:
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        verify_local_root_path(self.root_fd, self.resolved_root)
         state_fd = open_private_subdir(self.root_fd, STATE_DIR, create=True)
         try:
             for sidecar in DB_SIDECARS:
@@ -189,6 +190,7 @@ class RunStore:
         finally:
             os.close(state_fd)
 
+        verify_local_root_path(self.root_fd, self.resolved_root)
         try:
             conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
         except sqlite3.Error:
@@ -221,6 +223,7 @@ class RunStore:
 
     @contextmanager
     def _read_conn(self) -> Iterator[sqlite3.Connection]:
+        verify_local_root_path(self.root_fd, self.resolved_root)
         try:
             state_fd = open_private_subdir(self.root_fd, STATE_DIR, create=False)
         except FileNotFoundError:
@@ -246,6 +249,7 @@ class RunStore:
         finally:
             os.close(state_fd)
 
+        verify_local_root_path(self.root_fd, self.resolved_root)
         query = "?mode=ro" if has_wal else "?mode=ro&immutable=1"
         try:
             conn = sqlite3.connect(
