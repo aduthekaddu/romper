@@ -12,7 +12,8 @@ from pathlib import Path
 from romper.provision import host
 
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
-SCOPES = ("mcp", "usage-sync")
+SCOPES = ("mcp", "usage-sync", "mcp,mcp:exec")
+AUTH_SCOPES = frozenset({"mcp", "mcp:exec", "usage-sync"})
 DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
@@ -104,7 +105,7 @@ class Tokens:
         return saved, saved_scope
 
     def authenticate(self, bearer: str, scope: str = "mcp") -> str | None:
-        if scope not in SCOPES or not bearer or len(bearer) > 256:
+        if scope not in AUTH_SCOPES or not bearer or len(bearer) > 256:
             return None
         digest = hashlib.sha256(bearer.encode()).hexdigest()
         for path in self.directory.glob("*.sha256"):
@@ -112,7 +113,7 @@ class Tokens:
             if record is None:
                 continue
             saved, saved_scope = record
-            if saved_scope == scope and hmac.compare_digest(saved, digest):
+            if scope in saved_scope.split(",") and hmac.compare_digest(saved, digest):
                 return path.stem
         return None
 
@@ -130,7 +131,8 @@ class Tokens:
             paths = [
                 path
                 for path in self.directory.glob("*.sha256")
-                if (record := self._read(path)) is not None and record[1] == "mcp"
+                if (record := self._read(path)) is not None
+                and "mcp" in record[1].split(",")
             ]
             for path in paths:
                 path.unlink()

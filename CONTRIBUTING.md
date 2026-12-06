@@ -10,7 +10,7 @@ You need uv 0.12 or later, ShellCheck 0.11, and gitleaks 8.19 or later, the firs
 make check
 ```
 
-`make check` runs ShellCheck, Ruff, pytest, and `gitleaks git` over the full history. CI runs the same target on every pull request. `make fmt` fixes the Ruff findings.
+`make check` runs ShellCheck, Ruff, pytest, and `gitleaks git` over the full history. GitHub Actions runs the same target on every pull request and each push to `main` using the GitHub-hosted `ubuntu-24.04` runner. `make fmt` fixes the Ruff findings.
 
 `make public-check` is the extra gate before this repository is made public. It runs `make check`, then fails on a commit whose author or committer email is not a GitHub noreply address, and on a public IP address or personal email anywhere in the history. A merge commit it cannot read from GitHub also fails it, unless its full SHA is listed in `scripts/purged-commits.txt` after GitHub Support purged it. It needs `gh` signed in.
 

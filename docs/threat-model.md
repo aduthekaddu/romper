@@ -1,6 +1,6 @@
 # Access to the desktop
 
-An MCP bearer token gives a client control of the `romper` desktop. The six tools are `screenshot`, `click`, `type`, `key`, `scroll`, and `launch_app`. There is no shell tool, but a client can open a terminal and type commands into it.
+An MCP bearer token with the `mcp` scope gives a client control of the `romper` desktops. Tools can capture screens, send input, manage windows and clipboards, and inspect or act on named accessibility controls. A client can open a terminal and type commands into it. The separate `exec` tool requires both `mcp` and `mcp:exec` scopes.
 
 With `agent_root = true`, a token means root on the host. The `romper` account has passwordless sudo and polkit approval. Cloudflare Access, an MCP token, fast-lane access, and control of the `romper` account can each grant that power. With `agent_root = false`, desktop actions run as `romper` and have that account's permissions. A token can still read its files, app sign-ins, and browser sessions.
 
@@ -24,13 +24,15 @@ Tailscale Serve reaches the fast lane through a separate root-private Unix socke
 
 Each client has a unique name and a random token. The host stores hashes under `/etc/romper/secrets/`, readable only by root. A token is shown once in a private terminal. Treat it like an SSH key and give each client its own name.
 
+`[host] sudo romper token add NAME --scope mcp,mcp:exec` creates a token allowed to run non-interactive host commands as `romper`. The ordinary `mcp` scope is refused by `exec`. This extra scope controls direct command execution. It does not prevent a desktop client from using a terminal. With `agent_root = true`, either route can reach root.
+
 Every HTTP request reads the current token state. Revocation takes effect on the next request, including requests through an existing client connection. An action that already started can finish. Revocation does not undo desktop input or close apps that a client opened.
 
 ## Audit records
 
 The service runs as root so it can read token hashes and append to `/var/log/romper/mcp-audit.jsonl`. The file is owned by root with mode 0600, outside the desktop home. Desktop actions run as `romper`. App launches resolve an installed catalog ID rather than a client-supplied executable.
 
-Each tool call records its UTC time, token name, tool, and arguments before the desktop action. Typed text is replaced by its character count and the SHA256 of its UTF-8 bytes. An audit write failure refuses the action. Typed content stays out of process arguments and server error messages.
+Each tool call records its UTC time, token name, tool, and arguments before the action. Typed text, clipboard writes, and accessibility text are hashed instead of logged in full. `exec` records command length, UTF-8 SHA256, working directory, and token name before starting the command. An audit write failure refuses the action. Server error messages do not echo supplied text.
 
 Audit storage retains the current file and one previous file, `mcp-audit.jsonl.1`, each limited to 10 MiB and mode 0600. Older records expire as the files fill. A record larger than the limit is refused before the action. Both files survive uninstall.
 
@@ -43,6 +45,12 @@ The wall at `https://HOSTNAME/romper/` shows a live thumbnail of the desktop. `r
 `romper-notify` runs as root and listens only on `/run/romper-notify/notify.sock`, owned by `root:romper` with mode 0660. It reads the connecting process's user with `SO_PEERCRED` and accepts only `romper` and root. It accepts one line of at most 2048 bytes that names an agent and an event kind from a fixed table, plus optional details that each match a strict pattern. The ntfy topic and token stay in `/etc/romper/secrets/`, readable only by root, so an agent can cause a push but cannot read the topic, choose the title, or change the link. With `details = true`, the push body carries the project folder name and up to 120 characters of agent output, such as a pending shell command. The ntfy server stores that text, and on a public server anyone with the topic can read it. Each agent gets at most one push every 30 seconds. The relay opens no TCP port and has no network path in.
 
 
-Clients share one display, pointer, keyboard, and app session. The server serializes individual actions. A sequence of calls can still interleave with another client or your browser session. Use one driver at a time for tasks that depend on focus.
+## Display and recording access
+
+Each extra display has its own Xauthority cookie, session bus, clipboard, pointer, focused window, and accessibility state. The server serializes actions within a display. A sequence of calls can still interleave with another client on that display or your browser session on `:77`. Use one driver per display for tasks that depend on focus. Accessibility references become stale when the active window or tree changes.
+
+Every display runs as `romper`. Clients share that account's home, installed apps, credentials, and permissions. A token is not restricted to the display it created. Isolated displays prevent input collisions. They do not isolate hostile clients from each other.
+
+Recordings can contain files, browser sessions, and anything else visible on the captured screen. Files under `/var/lib/romper/recordings/` are owned by `root:romper` with mode `0640`. Anyone who passes Cloudflare Access can view recordings through `romper-web`. Duration and disk limits bound storage. Retention can remove completed recordings, so copy any recording you need to keep through a private channel.
 
 This protects the endpoint from clients without a token and keeps desktop operations under the desktop account. It does not protect the machine from root or a client that has root through `agent_root = true`. Root can change token hashes, audit records, service code, and firewall rules. Back up data independently of a root-enabled agent's session.

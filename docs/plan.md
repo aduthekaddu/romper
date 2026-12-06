@@ -4,7 +4,7 @@ v2 completes romper. It turns the Ubuntu host into a vendor-neutral cloud-agent 
 
 You can connect Claude, ChatGPT, Codex, Antigravity, Grok, Grok Bot, Cursor, OpenCode, Hermes, or any other MCP or HTTP client. Every connected client can drive an isolated desktop display like a human, record the session, start and steer concurrent background coding runs across any installed CLI, and ask the host to open a draft pull request.
 
-Slice 1 is implemented. Slices 2 through 5 are planned. See the [v1 slice record](archive/v1-plan.md) for what shipped in v1 and the [guides](README.md) for current commands.
+Slices 1 and 2 are implemented. Slices 3 through 5 are planned. See the [v1 slice record](archive/v1-plan.md) for what shipped in v1 and the [guides](README.md) for current commands.
 
 ## Release slices
 
