@@ -1,0 +1,136 @@
+"""Test-only child bootstrap for injecting one synthetic fault into the romper CLI."""
+
+import argparse
+import inspect
+import json
+import os
+import runpy
+import stat
+import sys
+from pathlib import Path
+
+FIFO_FILENAME = "fixture-post-worker.fifo"
+SYNTHETIC_STORE_ERROR_CODE = "store_unavailable"
+SYNTHETIC_STORE_ERROR_MESSAGE = "synthetic storage error before settlement"
+
+
+def _write_observer(observer_path: Path, payload: dict[str, object]) -> None:
+    observer_path.write_text(
+        json.dumps(payload, sort_keys=True),
+        encoding="utf-8",
+    )
+
+
+def _install_complete_run_store_error(observer_path: Path) -> None:
+    from romper.runs import RunError
+    from romper.runs.store import RunStore
+
+    original_complete_run = RunStore.complete_run
+    signature = inspect.signature(original_complete_run)
+    calls = 0
+
+    def wrapped_complete_run(self: object, *args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        bound = signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        _write_observer(
+            observer_path,
+            {
+                "fault": "complete_run_store_error",
+                "calls": calls,
+                "run_id": bound.arguments.get("run_id"),
+                "turn_id": bound.arguments.get("turn_id"),
+                "revision_sha": bound.arguments.get("revision_sha"),
+                "tree_sha": bound.arguments.get("tree_sha"),
+                "finished_at": bound.arguments.get("finished_at"),
+            },
+        )
+        if calls == 1:
+            raise RunError(
+                SYNTHETIC_STORE_ERROR_CODE,
+                SYNTHETIC_STORE_ERROR_MESSAGE,
+            )
+        return original_complete_run(self, *args, **kwargs)
+
+    RunStore.complete_run = wrapped_complete_run  # type: ignore[method-assign]
+
+
+def _install_capture_create_fifo(observer_path: Path) -> None:
+    from romper.runs import worktree as worktree_mod
+
+    original_capture = worktree_mod.capture_snapshot
+    signature = inspect.signature(original_capture)
+    calls = 0
+
+    def wrapped_capture(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        run_dir = Path(bound.arguments["run_dir"])
+        worktree_dir = run_dir / "worktree"
+        if not worktree_dir.is_dir() or worktree_dir.is_symlink():
+            raise RuntimeError(f"expected private worktree directory at {worktree_dir}")
+        fifo_path = worktree_dir / FIFO_FILENAME
+        readme_exists = (worktree_dir / "README.md").is_file()
+        fixture_output_exists = (worktree_dir / "fixture-output.txt").is_file()
+        if calls == 1:
+            os.mkfifo(fifo_path, 0o600)
+        fifo_info = fifo_path.lstat()
+        _write_observer(
+            observer_path,
+            {
+                "fault": "capture_create_fifo",
+                "calls": calls,
+                "run_dir": str(run_dir),
+                "worktree": str(worktree_dir),
+                "fifo_path": str(fifo_path),
+                "fifo_is_fifo": stat.S_ISFIFO(fifo_info.st_mode),
+                "readme_exists_before_capture": readme_exists,
+                "fixture_output_exists_before_capture": fixture_output_exists,
+            },
+        )
+        return original_capture(*args, **kwargs)
+
+    worktree_mod.capture_snapshot = wrapped_capture
+    manager_mod = sys.modules.get("romper.runs.manager")
+    if manager_mod is not None and hasattr(manager_mod, "capture_snapshot"):
+        manager_mod.capture_snapshot = wrapped_capture
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if "--" not in raw_argv:
+        raise SystemExit("fault driver requires '--' before romper CLI arguments")
+    split_index = raw_argv.index("--")
+    driver_argv = raw_argv[:split_index]
+    cli_argv = raw_argv[split_index + 1 :]
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument(
+        "--fault",
+        required=True,
+        choices=("complete_run_store_error", "capture_create_fifo"),
+    )
+    parser.add_argument("--observer", type=Path, required=True)
+    parser.add_argument("--romper-bin", type=Path, required=True)
+    parsed = parser.parse_args(driver_argv)
+
+    if not parsed.romper_bin.is_file() or not os.access(parsed.romper_bin, os.X_OK):
+        raise SystemExit(
+            f"installed romper console script not found: {parsed.romper_bin}"
+        )
+
+    if parsed.fault == "complete_run_store_error":
+        _install_complete_run_store_error(parsed.observer)
+    else:
+        _install_capture_create_fifo(parsed.observer)
+
+    sys.argv = [str(parsed.romper_bin), *cli_argv]
+    runpy.run_path(str(parsed.romper_bin), run_name="__main__")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
