@@ -248,11 +248,8 @@ class RunStore:
         except FileNotFoundError:
             raise RunError("run_not_found", "run was not found") from None
         try:
-            has_wal = False
             for sidecar in DB_SIDECARS:
-                present = _check_sidecar(state_fd, sidecar)
-                if sidecar == f"{DB_FILE}-wal":
-                    has_wal = present
+                _check_sidecar(state_fd, sidecar)
             try:
                 db_fd = os.open(
                     DB_FILE,
@@ -269,10 +266,9 @@ class RunStore:
             os.close(state_fd)
 
         verify_local_root_path(self.root_fd, self.resolved_root)
-        query = "?mode=ro" if has_wal else "?mode=ro&immutable=1"
         try:
             conn = sqlite3.connect(
-                self.db_path.as_uri() + query,
+                f"{self.db_path.as_uri()}?mode=ro",
                 uri=True,
                 timeout=10,
                 isolation_level=None,
@@ -285,7 +281,18 @@ class RunStore:
         try:
             conn.execute("PRAGMA query_only = ON")
             conn.execute("PRAGMA busy_timeout = 10000")
-            yield conn
+            conn.execute("BEGIN DEFERRED")
+            try:
+                yield conn
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                raise
         finally:
             conn.close()
 
