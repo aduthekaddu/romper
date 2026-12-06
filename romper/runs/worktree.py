@@ -29,6 +29,9 @@ MAX_GIT_META_ENTRIES = 50_000
 SAFE_TREE_MODES = frozenset({"100644", "100755"})
 SNAPSHOT_AUTHOR_NAME = "Romper Snapshot"
 SNAPSHOT_AUTHOR_EMAIL = "you@example.com"
+SNAPSHOT_REF_FIRST = "refs/romper/snapshots/1"
+SNAPSHOT_REF_LATEST = "refs/romper/latest"
+SNAPSHOT_PUBLISHED_REFS = (SNAPSHOT_REF_FIRST, SNAPSHOT_REF_LATEST)
 
 HEX2_RE = re.compile(r"[0-9a-f]{2}")
 HEX38_RE = re.compile(r"[0-9a-f]{38}")
@@ -1887,12 +1890,13 @@ def _walk_worktree_hash(
             raise SnapshotUnsafeError("worktree contains an unsupported special file")
 
 
-def capture_snapshot(
+def _verify_snapshots_store(
     run_dir_fd: int,
     run_dir: Path,
-    parent_sha: str,
     ceiling: Path,
-) -> SnapshotResult:
+    *,
+    unsafe_error: bool = False,
+) -> Path:
     ceiling_fd = open_validated_local_root(ceiling)
     try:
         _verify_run_dir_under_root(ceiling_fd, ceiling, run_dir_fd, run_dir)
@@ -1900,23 +1904,34 @@ def capture_snapshot(
         os.close(ceiling_fd)
 
     try:
-        snaps_fd = os.open(
-            "snapshots.git",
-            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-            dir_fd=run_dir_fd,
-        )
+        snaps_fd = open_private_subdir(run_dir_fd, "snapshots.git", create=False)
     except OSError:
-        raise SnapshotUnsafeError(
-            "trusted snapshot store is missing or unsafe"
+        if unsafe_error:
+            raise SnapshotUnsafeError(
+                "trusted snapshot store is missing or unsafe"
+            ) from None
+        raise RunError(
+            "git_failed",
+            "trusted snapshot store is missing or unsafe",
         ) from None
-    try:
-        snaps_info = os.fstat(snaps_fd)
-        if not stat.S_ISDIR(snaps_info.st_mode) or snaps_info.st_uid != os.geteuid():
-            raise SnapshotUnsafeError("trusted snapshot store ownership is invalid")
-    finally:
-        os.close(snaps_fd)
+    os.close(snaps_fd)
+    return run_dir / "snapshots.git"
 
-    snapshots_git = run_dir / "snapshots.git"
+
+def capture_snapshot(
+    run_dir_fd: int,
+    run_dir: Path,
+    parent_sha: str,
+    ceiling: Path,
+) -> SnapshotResult:
+    if not valid_sha40(parent_sha):
+        raise SnapshotUnsafeError("trusted snapshot parent commit is invalid")
+    snapshots_git = _verify_snapshots_store(
+        run_dir_fd,
+        run_dir,
+        ceiling,
+        unsafe_error=True,
+    )
     verified_parent = _run_git_text(
         "--git-dir",
         str(snapshots_git),
@@ -2020,22 +2035,89 @@ def capture_snapshot(
         if not valid_sha40(revision_sha):
             raise RunError("git_failed", "snapshot commit id is invalid")
 
-    _run_git_bytes(
-        "--git-dir",
-        str(snapshots_git),
-        "update-ref",
-        "refs/romper/snapshots/1",
-        revision_sha,
-        cwd=run_dir,
-        ceiling=ceiling,
-    )
-    _run_git_bytes(
-        "--git-dir",
-        str(snapshots_git),
-        "update-ref",
-        "refs/romper/latest",
-        revision_sha,
-        cwd=run_dir,
-        ceiling=ceiling,
-    )
     return SnapshotResult(revision_sha=revision_sha, tree_sha=tree_sha)
+
+
+def publish_snapshot_refs(
+    run_dir_fd: int,
+    run_dir: Path,
+    revision_sha: str,
+    ceiling: Path,
+) -> None:
+    if not valid_sha40(revision_sha):
+        raise RunError("git_failed", "snapshot commit id is invalid")
+    snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, ceiling)
+    verified_commit = _run_git_text(
+        "--git-dir",
+        str(snapshots_git),
+        "rev-parse",
+        "--verify",
+        f"{revision_sha}^{{commit}}",
+        cwd=run_dir,
+        ceiling=ceiling,
+        error_message="candidate snapshot commit is missing",
+    ).strip()
+    if verified_commit != revision_sha:
+        raise RunError("git_failed", "candidate snapshot commit could not be verified")
+    tx_lines = [
+        "start",
+        *(f"create {ref} {revision_sha}" for ref in SNAPSHOT_PUBLISHED_REFS),
+        "prepare",
+        "commit",
+    ]
+    _run_git_bytes(
+        "--git-dir",
+        str(snapshots_git),
+        "update-ref",
+        "--no-deref",
+        "--stdin",
+        cwd=run_dir,
+        ceiling=ceiling,
+        input_bytes=("\n".join(tx_lines) + "\n").encode("ascii"),
+        error_message="could not publish snapshot references",
+    )
+
+
+def clear_snapshot_refs(
+    run_dir_fd: int,
+    run_dir: Path,
+    revision_sha: str,
+    ceiling: Path,
+) -> None:
+    if not valid_sha40(revision_sha):
+        return
+    snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, ceiling)
+    existing = _run_git_text(
+        "--git-dir",
+        str(snapshots_git),
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        *SNAPSHOT_PUBLISHED_REFS,
+        cwd=run_dir,
+        ceiling=ceiling,
+        error_message="could not inspect snapshot references",
+    )
+    to_delete: list[str] = []
+    for line in existing.splitlines():
+        ref_name, sep, oid = line.partition(" ")
+        if sep == " " and ref_name in SNAPSHOT_PUBLISHED_REFS and oid == revision_sha:
+            to_delete.append(ref_name)
+    if not to_delete:
+        return
+    tx_lines = [
+        "start",
+        *(f"delete {ref} {revision_sha}" for ref in to_delete),
+        "prepare",
+        "commit",
+    ]
+    _run_git_bytes(
+        "--git-dir",
+        str(snapshots_git),
+        "update-ref",
+        "--no-deref",
+        "--stdin",
+        cwd=run_dir,
+        ceiling=ceiling,
+        input_bytes=("\n".join(tx_lines) + "\n").encode("ascii"),
+        error_message="could not clear unsettled snapshot references",
+    )

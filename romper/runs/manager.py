@@ -16,7 +16,9 @@ from romper.runs.codex import run_codex_fixture
 from romper.runs.store import STATE_DIR, RunStore
 from romper.runs.worktree import (
     capture_snapshot,
+    clear_snapshot_refs,
     prepare_run_workspace,
+    publish_snapshot_refs,
     resolve_source_repo,
     validate_base_tree,
 )
@@ -131,13 +133,41 @@ class LocalRunManager:
                 base_sha,
                 self.resolved_root,
             )
-            return self.store.complete_run(
-                run_id=run_id,
-                turn_id=turn_id,
-                revision_sha=snapshot.revision_sha,
-                tree_sha=snapshot.tree_sha,
-                finished_at=clock.now(),
-            )
+            refs_staged = False
+            settled = False
+
+            def _publish_candidate_refs() -> None:
+                nonlocal refs_staged
+                refs_staged = True
+                publish_snapshot_refs(
+                    run_dir_fd,
+                    created_run_dir,
+                    snapshot.revision_sha,
+                    self.resolved_root,
+                )
+
+            try:
+                result = self.store.complete_run(
+                    run_id=run_id,
+                    turn_id=turn_id,
+                    revision_sha=snapshot.revision_sha,
+                    tree_sha=snapshot.tree_sha,
+                    finished_at=clock.now(),
+                    before_commit=_publish_candidate_refs,
+                )
+                settled = True
+                return result
+            finally:
+                if not settled and refs_staged:
+                    try:
+                        clear_snapshot_refs(
+                            run_dir_fd,
+                            created_run_dir,
+                            snapshot.revision_sha,
+                            self.resolved_root,
+                        )
+                    except (RunError, OSError):
+                        pass
         except RunError as error:
             try:
                 self.store.fail_run(
@@ -147,7 +177,7 @@ class LocalRunManager:
                     finished_at=clock.now(),
                     snapshot_status="failed",
                 )
-            except RunError:
+            except (RunError, OSError):
                 pass
             raise RunError(error.code, error.message, run_id=run_id) from None
         except (OSError, ValueError):
@@ -159,7 +189,7 @@ class LocalRunManager:
                     finished_at=clock.now(),
                     snapshot_status="failed",
                 )
-            except RunError:
+            except (RunError, OSError):
                 pass
             raise RunError(
                 "run_failed",

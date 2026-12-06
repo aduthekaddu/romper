@@ -4,11 +4,16 @@ import json
 import os
 import sqlite3
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from romper.runs import RunError, open_private_subdir, verify_local_root_path
+from romper.runs import (
+    RunError,
+    open_private_subdir,
+    valid_sha40,
+    verify_local_root_path,
+)
 
 STATE_DIR = "state"
 DB_FILE = "runs.sqlite3"
@@ -198,6 +203,7 @@ class RunStore:
                 "store_unavailable", "runs database could not be opened"
             ) from None
         conn.row_factory = sqlite3.Row
+        committed = False
         try:
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA busy_timeout = 10000")
@@ -208,18 +214,31 @@ class RunStore:
                 conn.execute(stmt)
             yield conn
             conn.execute("COMMIT")
+            committed = True
         except sqlite3.Error:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise RunError(
-                "store_unavailable", "runs database operation failed"
-            ) from None
+            if not committed and conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            if not committed:
+                raise RunError(
+                    "store_unavailable", "runs database operation failed"
+                ) from None
+            raise
         except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
+            if not committed and conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
             raise
         finally:
-            conn.close()
+            try:
+                conn.close()
+            except sqlite3.Error:
+                if not committed:
+                    raise
 
     @contextmanager
     def _read_conn(self) -> Iterator[sqlite3.Connection]:
@@ -381,9 +400,12 @@ class RunStore:
         revision_sha: str,
         tree_sha: str,
         finished_at: str,
+        before_commit: Callable[[], None] | None = None,
     ) -> dict[str, object]:
+        if not valid_sha40(revision_sha) or not valid_sha40(tree_sha):
+            raise RunError("git_failed", "snapshot identifiers are invalid")
         with self._write_tx() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 """
                 UPDATE runs
                 SET state = 'completed',
@@ -392,18 +414,26 @@ class RunStore:
                     revision_sha = ?,
                     tree_sha = ?,
                     finished_at = ?
-                WHERE run_id = ?
+                WHERE run_id = ? AND state = 'running'
                 """,
                 (revision_sha, tree_sha, finished_at, run_id),
             )
-            conn.execute(
+            if cursor.rowcount != 1:
+                raise RunError(
+                    "store_unavailable", "run state changed before settlement"
+                )
+            turn_cursor = conn.execute(
                 """
                 UPDATE turns
                 SET state = 'completed', finished_at = ?
-                WHERE turn_id = ? AND run_id = ?
+                WHERE turn_id = ? AND run_id = ? AND state = 'running'
                 """,
                 (finished_at, turn_id, run_id),
             )
+            if turn_cursor.rowcount != 1:
+                raise RunError(
+                    "store_unavailable", "turn state changed before settlement"
+                )
             _insert_event(
                 conn,
                 run_id=run_id,
@@ -420,7 +450,10 @@ class RunStore:
             row = conn.execute(
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
-            return _serialize_run(row)
+            result = _serialize_run(row)
+            if before_commit is not None:
+                before_commit()
+            return result
 
     def fail_run(
         self,
