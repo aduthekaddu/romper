@@ -114,6 +114,14 @@ class LocalRunManager:
             if idempotency_key is not None
             else None
         )
+        if idempotency_key is not None and request_sha256 is not None:
+            replayed_run = self.store.lookup_idempotency_claim(
+                repo=settings.slug,
+                idempotency_key=idempotency_key,
+                request_sha256=request_sha256,
+            )
+            if replayed_run is not None:
+                return replayed_run
         src_git_dir, base_sha = resolve_source_repo(
             self.root_fd,
             self.resolved_root,

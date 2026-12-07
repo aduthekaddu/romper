@@ -239,6 +239,62 @@ def _resolve_replayed_run(row: sqlite3.Row, *, expected_repo: str) -> dict[str, 
     )
 
 
+def _validate_idempotency_claim(
+    idempotency_key: str,
+    request_sha256: str | None,
+) -> str:
+    if not valid_idempotency_key(idempotency_key):
+        raise RunError(
+            "invalid_idempotency_key",
+            f"idempotency key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} "
+            "printable non-whitespace ASCII characters",
+        )
+    if not isinstance(request_sha256, str) or not SHA256_HEX_RE.fullmatch(
+        request_sha256
+    ):
+        raise ValueError("request_sha256 is required with idempotency_key")
+    return request_sha256
+
+
+def _lookup_existing_claim(
+    conn: sqlite3.Connection,
+    *,
+    actor: str,
+    repo: str,
+    idempotency_key: str,
+    request_sha256: str,
+) -> dict[str, object] | None:
+    existing_key = conn.execute(
+        """
+        SELECT request_sha256, run_id
+        FROM idempotency_keys
+        WHERE actor = ? AND repo = ? AND key = ?
+        """,
+        (actor, repo, idempotency_key),
+    ).fetchone()
+    if existing_key is None:
+        return None
+    existing_run_id = str(existing_key["run_id"])
+    existing_digest = str(existing_key["request_sha256"])
+    if not hmac.compare_digest(existing_digest, request_sha256):
+        raise RunError(
+            "idempotency_conflict",
+            "idempotency key is already bound to a different create "
+            f"request (run {existing_run_id})",
+            run_id=existing_run_id,
+        )
+    existing_run = conn.execute(
+        "SELECT * FROM runs WHERE run_id = ?",
+        (existing_run_id,),
+    ).fetchone()
+    if existing_run is None:
+        raise RunError(
+            "store_unavailable",
+            "idempotency record references a missing run",
+        )
+    return _resolve_replayed_run(existing_run, expected_repo=repo)
+
+
 def _serialize_run(row: sqlite3.Row) -> dict[str, object]:
     return {
         "run_id": row["run_id"],
@@ -357,13 +413,12 @@ class RunStore:
                 if not committed:
                     raise
 
-    @contextmanager
-    def _read_conn(self) -> Iterator[sqlite3.Connection]:
+    def _has_verified_read_db(self) -> bool:
         verify_local_root_path(self.root_fd, self.resolved_root)
         try:
             state_fd = open_private_subdir(self.root_fd, STATE_DIR, create=False)
         except FileNotFoundError:
-            raise RunError("run_not_found", "run was not found") from None
+            return False
         try:
             for sidecar in DB_SIDECARS:
                 _check_sidecar(state_fd, sidecar)
@@ -374,13 +429,20 @@ class RunStore:
                     dir_fd=state_fd,
                 )
             except FileNotFoundError:
-                raise RunError("run_not_found", "run was not found") from None
+                return False
             try:
                 _check_private_db_file(db_fd, state_fd, DB_FILE)
             finally:
                 os.close(db_fd)
         finally:
             os.close(state_fd)
+        return True
+
+    @contextmanager
+    def _maybe_read_conn(self) -> Iterator[sqlite3.Connection | None]:
+        if not self._has_verified_read_db():
+            yield None
+            return
 
         verify_local_root_path(self.root_fd, self.resolved_root)
         try:
@@ -413,6 +475,50 @@ class RunStore:
         finally:
             conn.close()
 
+    @contextmanager
+    def _read_conn(self) -> Iterator[sqlite3.Connection]:
+        with self._maybe_read_conn() as conn:
+            if conn is None:
+                raise RunError("run_not_found", "run was not found")
+            yield conn
+
+    def lookup_idempotency_claim(
+        self,
+        *,
+        repo: str,
+        idempotency_key: str,
+        request_sha256: str,
+        actor: str = LOCAL_CLI_ACTOR,
+    ) -> dict[str, object] | None:
+        validated_digest = _validate_idempotency_claim(
+            idempotency_key,
+            request_sha256,
+        )
+        try:
+            with self._maybe_read_conn() as conn:
+                if conn is None:
+                    return None
+                has_table = conn.execute(
+                    """
+                    SELECT 1
+                    FROM sqlite_master
+                    WHERE type = 'table' AND name = 'idempotency_keys'
+                    """
+                ).fetchone()
+                if has_table is None:
+                    return None
+                return _lookup_existing_claim(
+                    conn,
+                    actor=actor,
+                    repo=repo,
+                    idempotency_key=idempotency_key,
+                    request_sha256=validated_digest,
+                )
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+
     def create_run(
         self,
         *,
@@ -426,53 +532,24 @@ class RunStore:
         request_sha256: str | None = None,
         actor: str = LOCAL_CLI_ACTOR,
     ) -> CreateRunResult:
-        validated_digest: str | None = None
-        if idempotency_key is not None:
-            if not valid_idempotency_key(idempotency_key):
-                raise RunError(
-                    "invalid_idempotency_key",
-                    f"idempotency key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} "
-                    "printable non-whitespace ASCII characters",
-                )
-            if not isinstance(request_sha256, str) or not SHA256_HEX_RE.fullmatch(
-                request_sha256
-            ):
-                raise ValueError("request_sha256 is required with idempotency_key")
-            validated_digest = request_sha256
+        validated_digest = (
+            _validate_idempotency_claim(idempotency_key, request_sha256)
+            if idempotency_key is not None
+            else None
+        )
         with self._write_tx() as conn:
             if idempotency_key is not None and validated_digest is not None:
-                existing_key = conn.execute(
-                    """
-                    SELECT request_sha256, run_id
-                    FROM idempotency_keys
-                    WHERE actor = ? AND repo = ? AND key = ?
-                    """,
-                    (actor, repo, idempotency_key),
-                ).fetchone()
-                if existing_key is not None:
-                    existing_run_id = str(existing_key["run_id"])
-                    existing_digest = str(existing_key["request_sha256"])
-                    if not hmac.compare_digest(existing_digest, validated_digest):
-                        raise RunError(
-                            "idempotency_conflict",
-                            "idempotency key is already bound to a different create "
-                            f"request (run {existing_run_id})",
-                            run_id=existing_run_id,
-                        )
-                    existing_run = conn.execute(
-                        "SELECT * FROM runs WHERE run_id = ?",
-                        (existing_run_id,),
-                    ).fetchone()
-                    if existing_run is None:
-                        raise RunError(
-                            "store_unavailable",
-                            "idempotency record references a missing run",
-                        )
+                replayed_run = _lookup_existing_claim(
+                    conn,
+                    actor=actor,
+                    repo=repo,
+                    idempotency_key=idempotency_key,
+                    request_sha256=validated_digest,
+                )
+                if replayed_run is not None:
                     return CreateRunResult(
                         claimed=False,
-                        replayed_run=_resolve_replayed_run(
-                            existing_run, expected_repo=repo
-                        ),
+                        replayed_run=replayed_run,
                     )
             conn.execute(
                 """
