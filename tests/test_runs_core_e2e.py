@@ -4,6 +4,7 @@ import os
 import re
 import selectors
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -3062,3 +3063,1091 @@ def test_stop_terminates_worker_tree_and_preserves_partial_snapshot(
     assert _parse_utc(create_records[0].get("time")) <= event_times[0]
     assert stop_records
     assert all(record.get("run_id") == run_id for record in stop_records)
+
+
+FIXTURE_HOLD_CHILD_EXITED_MARKER = "fixture-hold-child-exited.txt"
+FIXTURE_HOLD_EXITED_MARKER = "fixture-hold-exited.txt"
+LAUNCH_GATE_SCRIPT = Path(__file__).resolve().with_name("_runs_cli_launch_gate.py")
+
+
+def _seed_hold_scratch_repo(runs_env: LocalRunsEnv) -> str:
+    hold_marker = runs_env.scratch_repo / FIXTURE_HOLD_MARKER
+    hold_marker.write_text("hold\n", encoding="utf-8")
+    _run_git(
+        runs_env.scratch_repo,
+        "add",
+        FIXTURE_HOLD_MARKER,
+        ceiling=runs_env.local_root,
+    )
+    _run_git(
+        runs_env.scratch_repo,
+        "commit",
+        "--quiet",
+        "-m",
+        "Seed fixture hold marker",
+        ceiling=runs_env.local_root,
+    )
+    return _run_git(
+        runs_env.scratch_repo,
+        "rev-parse",
+        "HEAD",
+        ceiling=runs_env.local_root,
+    ).stdout.strip()
+
+
+def _parse_positive_pid(value: object, *, label: str) -> int:
+    assert isinstance(value, int) and not isinstance(value, bool) and value > 0, (
+        f"expected positive integer {label}, got {value!r}"
+    )
+    return value
+
+
+def _assert_process_in_group(pid: int, expected_pgid: int, *, label: str) -> None:
+    try:
+        observed_pgid = os.getpgid(pid)
+    except ProcessLookupError as exc:
+        raise AssertionError(
+            f"expected live {label} PID {pid} in process group {expected_pgid}"
+        ) from exc
+    assert observed_pgid == expected_pgid, (
+        f"expected {label} PID {pid} in process group {expected_pgid}, "
+        f"got pgid {observed_pgid}"
+    )
+
+
+def _assert_process_exited(pid: int, *, label: str) -> None:
+    try:
+        surviving_pgid = os.getpgid(pid)
+    except ProcessLookupError:
+        return
+    raise AssertionError(
+        f"expected {label} PID {pid} to have exited and been reaped before "
+        f"stop returned, but os.getpgid({pid}) reported pgid {surviving_pgid}"
+    )
+
+
+def _cleanup_test_popen(proc: subprocess.Popen[str]) -> tuple[str, str]:
+    if proc.poll() is None:
+        try:
+            proc.send_signal(signal.SIGINT)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            pass
+    try:
+        return proc.communicate(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return proc.communicate(timeout=5.0)
+
+
+def test_local_lifecycle_review_stop_drains_fixture_and_child_before_snapshot(
+    runs_env: LocalRunsEnv,
+) -> None:
+    seeded_head = _seed_hold_scratch_repo(runs_env)
+    prompt = "SYNTHETIC-REVIEW-DRAIN-PROOF"
+
+    create_result = runs_env.run_cli(
+        "run",
+        "create",
+        "--repo",
+        "scratch",
+        "--agent",
+        "codex",
+        "--prompt",
+        prompt,
+        "--config",
+        str(runs_env.config_path),
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+    assert create_result.returncode == 0, _cli_output(create_result)
+    assert prompt not in create_result.stdout
+    assert prompt not in create_result.stderr
+
+    create_payload = json.loads(create_result.stdout)
+    assert isinstance(create_payload, dict), create_payload
+    run_id = create_payload.get("run_id")
+    assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), create_payload
+
+    stopped = False
+    try:
+        run_dir = runs_env.state_dir / "runs" / run_id
+        expected_worktree = run_dir / "worktree"
+        assert create_payload.get("repo") == "scratch"
+        assert create_payload.get("agent") == "codex"
+        assert create_payload.get("state") in {"queued", "starting", "running"}
+        assert create_payload.get("snapshot_status") == "pending"
+        assert create_payload.get("base_sha") == seeded_head
+        assert create_payload.get("revision_sha") is None
+        assert create_payload.get("tree_sha") is None
+        assert create_payload.get("finished_at") is None
+        assert create_payload.get("worktree") == str(expected_worktree)
+
+        ready_marker = expected_worktree / FIXTURE_HOLD_READY_MARKER
+        partial_file = expected_worktree / FIXTURE_PARTIAL_FILE
+        child_exit_marker = expected_worktree / FIXTURE_HOLD_CHILD_EXITED_MARKER
+        parent_exit_marker = expected_worktree / FIXTURE_HOLD_EXITED_MARKER
+
+        deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
+        running_payload: dict[str, object] | None = None
+        raw_ready = ""
+        while time.monotonic() < deadline:
+            show_running = runs_env.run_cli(
+                "run",
+                "show",
+                run_id,
+                "--local-root",
+                str(runs_env.local_root),
+                "--json",
+            )
+            assert show_running.returncode == 0, _cli_output(show_running)
+            assert prompt not in show_running.stdout
+            assert prompt not in show_running.stderr
+            candidate = json.loads(show_running.stdout)
+            assert isinstance(candidate, dict), candidate
+            state = candidate.get("state")
+            assert state in {"queued", "starting", "running"}, (
+                f"expected active hold run before stop, got state={state!r}: {candidate}"
+            )
+            ready_ok = (
+                ready_marker.is_file()
+                and not ready_marker.is_symlink()
+                and ready_marker.lstat().st_size > 0
+            )
+            partial_ok = (
+                ready_ok
+                and partial_file.is_file()
+                and not partial_file.is_symlink()
+                and partial_file.lstat().st_size > 0
+            )
+            if state == "running" and partial_ok:
+                candidate_ready = ready_marker.read_text(encoding="utf-8")
+                if not candidate_ready.lstrip().startswith("{"):
+                    raw_ready = candidate_ready
+                    running_payload = candidate
+                    break
+                try:
+                    json.loads(candidate_ready)
+                except json.JSONDecodeError:
+                    pass
+                else:
+                    raw_ready = candidate_ready
+                    running_payload = candidate
+                    break
+            time.sleep(0.05)
+
+        assert running_payload is not None, (
+            "timed out waiting for held fixture run to reach running state with "
+            f"{FIXTURE_HOLD_READY_MARKER} and {FIXTURE_PARTIAL_FILE}"
+        )
+
+        try:
+            ready_meta = json.loads(raw_ready)
+        except json.JSONDecodeError as exc:
+            raise AssertionError(
+                f"bundled hold fixture readiness marker {FIXTURE_HOLD_READY_MARKER} "
+                "must record JSON worker_pid, child_pid, and pgid for the fixture "
+                "parent and its harmless child to prove both exist before stop and "
+                f"drain before snapshot publication; got {raw_ready!r}"
+            ) from exc
+        assert isinstance(ready_meta, dict), (
+            f"expected JSON object in {FIXTURE_HOLD_READY_MARKER}, got {ready_meta!r}"
+        )
+        assert ready_meta.get("status") == "ready", ready_meta
+        worker_pid = _parse_positive_pid(
+            ready_meta.get("worker_pid"), label="worker_pid"
+        )
+        child_pid = _parse_positive_pid(ready_meta.get("child_pid"), label="child_pid")
+        pgid = _parse_positive_pid(ready_meta.get("pgid"), label="pgid")
+        assert child_pid != worker_pid, (
+            f"expected harmless child PID distinct from fixture parent: {ready_meta}"
+        )
+        assert pgid == worker_pid, (
+            f"expected fixture parent and harmless child to share pgid: {ready_meta}"
+        )
+
+        _assert_process_in_group(worker_pid, pgid, label="fixture parent")
+        _assert_process_in_group(child_pid, pgid, label="fixture child")
+        assert not child_exit_marker.exists()
+        assert not parent_exit_marker.exists()
+        assert not (expected_worktree / "fixture-output.txt").exists()
+        partial_bytes = partial_file.read_bytes()
+        assert partial_bytes.strip()
+
+        stop_result = runs_env.run_cli(
+            "run",
+            "stop",
+            run_id,
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        )
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+        assert prompt not in stop_result.stdout
+        assert prompt not in stop_result.stderr
+        stopped = True
+    finally:
+        if not stopped:
+            try:
+                runs_env.run_cli(
+                    "run",
+                    "stop",
+                    run_id,
+                    "--local-root",
+                    str(runs_env.local_root),
+                    "--json",
+                )
+            except subprocess.SubprocessError:
+                pass
+
+    _assert_process_exited(worker_pid, label="fixture parent")
+    _assert_process_exited(child_pid, label="fixture child")
+
+    stop_payload = json.loads(stop_result.stdout)
+    assert isinstance(stop_payload, dict), stop_payload
+    assert stop_payload.get("run_id") == run_id
+    assert stop_payload.get("repo") == "scratch"
+    assert stop_payload.get("agent") == "codex"
+    assert stop_payload.get("state") == "stopped"
+    assert stop_payload.get("snapshot_status") == "verified"
+    assert stop_payload.get("resumable") is True
+    assert stop_payload.get("base_sha") == seeded_head
+    revision_sha = stop_payload.get("revision_sha")
+    tree_sha = stop_payload.get("tree_sha")
+    assert isinstance(revision_sha, str) and SHA40_RE.fullmatch(revision_sha)
+    assert isinstance(tree_sha, str) and SHA40_RE.fullmatch(tree_sha)
+    assert revision_sha != seeded_head
+    assert _parse_utc(stop_payload.get("started_at")) <= _parse_utc(
+        stop_payload.get("finished_at")
+    )
+
+    snapshots_git = run_dir / "snapshots.git"
+    assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
+    assert not snapshots_git.is_relative_to(expected_worktree)
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/base^{commit}",
+        ).strip()
+        == seeded_head
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/latest^{commit}",
+        ).strip()
+        == revision_sha
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{revision_sha}^",
+        ).strip()
+        == seeded_head
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{revision_sha}^{{tree}}",
+        ).strip()
+        == tree_sha
+    )
+    snapshot_files = _git_store(
+        runs_env,
+        snapshots_git,
+        "ls-tree",
+        "--name-only",
+        "-r",
+        tree_sha,
+    ).splitlines()
+    assert "README.md" in snapshot_files
+    assert FIXTURE_HOLD_MARKER in snapshot_files
+    assert FIXTURE_PARTIAL_FILE in snapshot_files
+    assert FIXTURE_HOLD_READY_MARKER in snapshot_files
+    assert FIXTURE_HOLD_CHILD_EXITED_MARKER in snapshot_files, (
+        "expected harmless child exit marker inside published partial snapshot "
+        f"to prove child exited before capture: {snapshot_files}"
+    )
+    assert FIXTURE_HOLD_EXITED_MARKER in snapshot_files, (
+        "expected fixture parent drain marker inside published partial snapshot "
+        f"to prove parent reaped child before capture: {snapshot_files}"
+    )
+    assert "fixture-output.txt" not in snapshot_files
+
+    assert (
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{revision_sha}:{FIXTURE_PARTIAL_FILE}",
+            ceiling=runs_env.local_root,
+        )
+        == partial_bytes
+    )
+    snapshot_ready = json.loads(
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{revision_sha}:{FIXTURE_HOLD_READY_MARKER}",
+            ceiling=runs_env.local_root,
+        ).decode("utf-8")
+    )
+    assert snapshot_ready == ready_meta
+
+    snapshot_child_exit = json.loads(
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{revision_sha}:{FIXTURE_HOLD_CHILD_EXITED_MARKER}",
+            ceiling=runs_env.local_root,
+        ).decode("utf-8")
+    )
+    assert isinstance(snapshot_child_exit, dict), snapshot_child_exit
+    assert snapshot_child_exit.get("status") == "exited"
+    assert snapshot_child_exit.get("child_pid") == child_pid
+    assert snapshot_child_exit.get("pgid") == pgid
+
+    snapshot_parent_exit = json.loads(
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{revision_sha}:{FIXTURE_HOLD_EXITED_MARKER}",
+            ceiling=runs_env.local_root,
+        ).decode("utf-8")
+    )
+    assert isinstance(snapshot_parent_exit, dict), snapshot_parent_exit
+    assert snapshot_parent_exit.get("status") == "drained"
+    assert snapshot_parent_exit.get("worker_pid") == worker_pid
+    assert snapshot_parent_exit.get("child_pid") == child_pid
+    assert snapshot_parent_exit.get("pgid") == pgid
+    child_rc = snapshot_parent_exit.get("child_returncode")
+    assert isinstance(child_rc, int) and not isinstance(child_rc, bool), (
+        snapshot_parent_exit
+    )
+
+    show_result = runs_env.run_cli(
+        "run",
+        "show",
+        run_id,
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+    assert show_result.returncode == 0, _cli_output(show_result)
+    show_payload = json.loads(show_result.stdout)
+    assert show_payload.get("state") == "stopped"
+    assert show_payload.get("snapshot_status") == "verified"
+    assert show_payload.get("revision_sha") == revision_sha
+    assert show_payload.get("tree_sha") == tree_sha
+    events = show_payload.get("events")
+    assert isinstance(events, list) and len(events) >= 4
+    assert [event.get("seq") for event in events] == list(range(1, len(events) + 1))
+    assert events[-1].get("type") == "run.finished"
+    assert events[-1].get("payload") == {
+        "status": "stopped",
+        "snapshot_status": "verified",
+        "revision_sha": revision_sha,
+        "tree_sha": tree_sha,
+    }
+
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    run_rows = _read_runs_table(db_path)
+    assert len(run_rows) == 1
+    assert _row_run_id(run_rows[0]) == run_id
+    assert run_rows[0]["state"] == "stopped"
+    assert run_rows[0]["snapshot_status"] == "verified"
+    assert run_rows[0]["revision_sha"] == revision_sha
+    assert run_rows[0]["tree_sha"] == tree_sha
+    turn_rows = _read_turns_for_run(db_path, run_id)
+    assert len(turn_rows) == 1
+    assert turn_rows[0]["state"] == "stopped"
+
+    _assert_source_repo_unchanged(
+        runs_env,
+        expected_head=seeded_head,
+        expected_entries=["README.md", FIXTURE_HOLD_MARKER],
+    )
+    raw_audit, audit_records = _read_audit_records(runs_env.audit_log)
+    assert prompt not in raw_audit
+    assert any(
+        record.get("action") == "create"
+        and record.get("outcome") == "requested"
+        and record.get("prompt") == _prompt_digest(prompt)
+        for record in audit_records
+    )
+    assert any(
+        record.get("action") == "stop"
+        and record.get("outcome") == "requested"
+        and record.get("run_id") == run_id
+        for record in audit_records
+    )
+
+
+def test_local_lifecycle_review_stop_rejects_active_foreground_wait_without_mutation(
+    runs_env: LocalRunsEnv,
+) -> None:
+    seeded_head = _seed_hold_scratch_repo(runs_env)
+    prompt = "SYNTHETIC-REVIEW-FOREGROUND-STOP-PROOF"
+    db_path = runs_env.state_dir / "runs.sqlite3"
+
+    creator = subprocess.Popen(
+        [
+            str(_romper_executable()),
+            "run",
+            "create",
+            "--repo",
+            "scratch",
+            "--agent",
+            "codex",
+            "--prompt",
+            prompt,
+            "--wait",
+            "--config",
+            str(runs_env.config_path),
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    try:
+        discover_deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
+        run_id: str | None = None
+        while time.monotonic() < discover_deadline:
+            if creator.poll() is not None:
+                stdout, stderr = creator.communicate(timeout=5.0)
+                early = subprocess.CompletedProcess(
+                    creator.args, creator.returncode, stdout, stderr
+                )
+                raise AssertionError(
+                    "foreground create --wait exited before creating run row:\n"
+                    f"{_cli_output(early)}"
+                )
+            if db_path.is_file():
+                try:
+                    rows = _read_runs_table(db_path)
+                except sqlite3.OperationalError:
+                    rows = []
+                if rows:
+                    assert len(rows) == 1, rows
+                    candidate_id = _row_run_id(rows[0])
+                    assert isinstance(candidate_id, str) and RUN_ID_RE.fullmatch(
+                        candidate_id
+                    ), rows[0]
+                    run_id = candidate_id
+                    break
+            time.sleep(0.02)
+
+        assert run_id is not None, (
+            "timed out waiting for foreground create --wait to persist a run row"
+        )
+        run_dir = runs_env.state_dir / "runs" / run_id
+        expected_worktree = run_dir / "worktree"
+        snapshots_git = run_dir / "snapshots.git"
+        ready_marker = expected_worktree / FIXTURE_HOLD_READY_MARKER
+        partial_file = expected_worktree / FIXTURE_PARTIAL_FILE
+
+        ready_deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
+        show_before: dict[str, object] | None = None
+        while time.monotonic() < ready_deadline:
+            if creator.poll() is not None:
+                stdout, stderr = creator.communicate(timeout=5.0)
+                early = subprocess.CompletedProcess(
+                    creator.args, creator.returncode, stdout, stderr
+                )
+                raise AssertionError(
+                    "foreground create --wait exited before reaching held ready state:\n"
+                    f"{_cli_output(early)}"
+                )
+            show_running = runs_env.run_cli(
+                "run",
+                "show",
+                run_id,
+                "--local-root",
+                str(runs_env.local_root),
+                "--json",
+            )
+            assert show_running.returncode == 0, _cli_output(show_running)
+            assert prompt not in show_running.stdout
+            assert prompt not in show_running.stderr
+            candidate = json.loads(show_running.stdout)
+            assert isinstance(candidate, dict), candidate
+            events = candidate.get("events")
+            has_partial_event = isinstance(events, list) and any(
+                isinstance(event, dict)
+                and event.get("type") == "file.changed"
+                and isinstance(event.get("payload"), dict)
+                and event["payload"].get("path") == FIXTURE_PARTIAL_FILE
+                for event in events
+            )
+            ready_ok = (
+                ready_marker.is_file()
+                and not ready_marker.is_symlink()
+                and ready_marker.lstat().st_size > 0
+                and partial_file.is_file()
+                and not partial_file.is_symlink()
+                and partial_file.lstat().st_size > 0
+            )
+            if candidate.get("state") == "running" and ready_ok and has_partial_event:
+                show_before = candidate
+                break
+            time.sleep(0.02)
+
+        assert show_before is not None, (
+            "timed out waiting for active foreground create --wait run to become ready"
+        )
+        assert creator.poll() is None
+
+        runs_before = _read_runs_table(db_path)
+        turns_before = _read_turns_for_run(db_path, run_id)
+        events_before = _read_events_for_run(db_path, run_id)
+        refs_before = _git_store(
+            runs_env,
+            snapshots_git,
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+        ).splitlines()
+
+        assert len(runs_before) == 1
+        assert runs_before[0]["state"] == "running"
+        assert runs_before[0]["snapshot_status"] == "pending"
+        assert runs_before[0]["resumable"] == 0
+        assert runs_before[0]["worktree_ready"] == 1
+        assert runs_before[0]["base_sha"] == seeded_head
+        assert runs_before[0]["revision_sha"] is None
+        assert runs_before[0]["tree_sha"] is None
+        assert runs_before[0]["finished_at"] is None
+        assert len(turns_before) == 1
+        assert turns_before[0]["state"] == "running"
+        assert turns_before[0]["finished_at"] is None
+        assert all(event["type"] != "run.finished" for event in events_before)
+        assert refs_before == [f"refs/romper/base {seeded_head}"]
+        assert not _ref_exists(runs_env, snapshots_git, "refs/romper/latest")
+        assert not _ref_exists(runs_env, snapshots_git, "refs/romper/snapshots/1")
+
+        stop_result = runs_env.run_cli(
+            "run",
+            "stop",
+            run_id,
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        )
+        assert creator.poll() is None, (
+            "unsupported stop unexpectedly terminated active foreground create --wait"
+        )
+
+        show_after_result = runs_env.run_cli(
+            "run",
+            "show",
+            run_id,
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        )
+        runs_after = _read_runs_table(db_path)
+        turns_after = _read_turns_for_run(db_path, run_id)
+        events_after = _read_events_for_run(db_path, run_id)
+        refs_after = _git_store(
+            runs_env,
+            snapshots_git,
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+        ).splitlines()
+        has_latest_after = _ref_exists(runs_env, snapshots_git, "refs/romper/latest")
+        has_snap1_after = _ref_exists(
+            runs_env, snapshots_git, "refs/romper/snapshots/1"
+        )
+        raw_audit, audit_records = _read_audit_records(runs_env.audit_log)
+        assert creator.poll() is None, (
+            "foreground create --wait exited before post-stop readbacks completed"
+        )
+    finally:
+        _cleanup_test_popen(creator)
+
+    assert stop_result.returncode == 1, _cli_output(stop_result)
+    assert prompt not in stop_result.stdout
+    assert prompt not in stop_result.stderr
+    stop_payload = json.loads(stop_result.stdout)
+    assert isinstance(stop_payload, dict), stop_payload
+    assert isinstance(stop_payload.get("error"), str) and stop_payload["error"]
+    assert isinstance(stop_payload.get("message"), str) and stop_payload["message"]
+    assert stop_payload.get("run_id") in (None, run_id), stop_payload
+
+    assert runs_after == runs_before, (
+        "unsupported stop of active foreground create --wait mutated SQLite runs "
+        f"row: before={runs_before!r} after={runs_after!r} "
+        f"(stop_payload={stop_payload!r})"
+    )
+    assert stop_payload.get("state") in (None, "running"), (
+        "unsupported stop of active foreground create --wait must not report a "
+        f"mutated state: {stop_payload}"
+    )
+
+    assert show_after_result.returncode == 0, _cli_output(show_after_result)
+    assert prompt not in show_after_result.stdout
+    assert prompt not in show_after_result.stderr
+    show_after = json.loads(show_after_result.stdout)
+    assert show_after == show_before, (
+        "unsupported stop of active foreground create --wait mutated run show "
+        f"state: before={show_before!r} after={show_after!r}"
+    )
+    assert turns_after == turns_before, (
+        "unsupported stop of active foreground create --wait mutated SQLite turns "
+        f"row: before={turns_before!r} after={turns_after!r}"
+    )
+    assert events_after == events_before
+    assert refs_after == refs_before
+    assert not has_latest_after
+    assert not has_snap1_after
+
+    assert prompt not in raw_audit
+    create_records = [
+        record for record in audit_records if record.get("action") == "create"
+    ]
+    stop_records = [
+        record for record in audit_records if record.get("action") == "stop"
+    ]
+    assert len(create_records) == 1
+    assert create_records[0].get("outcome") == "requested"
+    assert create_records[0].get("prompt") == _prompt_digest(prompt)
+    assert len(stop_records) == 1
+    assert stop_records[0].get("outcome") == "requested"
+    assert stop_records[0].get("run_id") == run_id
+
+    _assert_source_repo_unchanged(
+        runs_env,
+        expected_head=seeded_head,
+        expected_entries=["README.md", FIXTURE_HOLD_MARKER],
+    )
+
+
+def test_local_lifecycle_review_stop_during_background_launch_settles_consistently(
+    runs_env: LocalRunsEnv,
+) -> None:
+    assert LAUNCH_GATE_SCRIPT.is_file() and not LAUNCH_GATE_SCRIPT.is_symlink()
+    seeded_head = _seed_hold_scratch_repo(runs_env)
+    prompt = "SYNTHETIC-REVIEW-LAUNCH-STOP-PROOF"
+    db_path = runs_env.state_dir / "runs.sqlite3"
+
+    ready_r, ready_w = os.pipe()
+    release_r, release_w = os.pipe()
+    creator: subprocess.Popen[str] | None = None
+    stopper: subprocess.Popen[str] | None = None
+    run_id: str | None = None
+    stop_result: subprocess.CompletedProcess[str] | None = None
+    create_result: subprocess.CompletedProcess[str] | None = None
+
+    try:
+        creator = subprocess.Popen(
+            [
+                sys.executable,
+                "-P",
+                str(LAUNCH_GATE_SCRIPT),
+                "--ready-fd",
+                str(ready_w),
+                "--release-fd",
+                str(release_r),
+                "--timeout",
+                str(CLI_TIMEOUT_SECONDS),
+                "--romper-bin",
+                str(_romper_executable()),
+                "--",
+                "run",
+                "create",
+                "--repo",
+                "scratch",
+                "--agent",
+                "codex",
+                "--prompt",
+                prompt,
+                "--config",
+                str(runs_env.config_path),
+                "--local-root",
+                str(runs_env.local_root),
+                "--json",
+            ],
+            cwd=runs_env.local_root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            pass_fds=(ready_w, release_r),
+        )
+        os.close(ready_w)
+        ready_w = -1
+        os.close(release_r)
+        release_r = -1
+
+        ready_line = _read_pipe_line(ready_r, timeout=CLI_TIMEOUT_SECONDS)
+        os.close(ready_r)
+        ready_r = -1
+
+        if not ready_line.endswith("\n"):
+            stdout, stderr = creator.communicate(timeout=CLI_TIMEOUT_SECONDS)
+            early = subprocess.CompletedProcess(
+                creator.args, creator.returncode, stdout, stderr
+            )
+            raise AssertionError(
+                f"creator exited before background owner launch gate:\n{_cli_output(early)}"
+            )
+
+        candidate_id = ready_line.strip()
+        assert RUN_ID_RE.fullmatch(candidate_id), (
+            f"unexpected paused run_id: {candidate_id!r}"
+        )
+        run_id = candidate_id
+
+        queued_show = runs_env.run_cli(
+            "run",
+            "show",
+            run_id,
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        )
+        assert queued_show.returncode == 0, _cli_output(queued_show)
+        assert prompt not in queued_show.stdout
+        assert prompt not in queued_show.stderr
+        queued_payload = json.loads(queued_show.stdout)
+        assert isinstance(queued_payload, dict), queued_payload
+        assert queued_payload.get("run_id") == run_id
+        assert queued_payload.get("state") == "queued"
+        assert queued_payload.get("snapshot_status") == "pending"
+        assert queued_payload.get("base_sha") == seeded_head
+        assert queued_payload.get("revision_sha") is None
+        assert queued_payload.get("tree_sha") is None
+        assert queued_payload.get("started_at") is None
+        assert queued_payload.get("finished_at") is None
+        queued_events = queued_payload.get("events")
+        assert isinstance(queued_events, list) and len(queued_events) == 1
+        assert queued_events[0].get("type") == "run.queued"
+
+        stopper = subprocess.Popen(
+            [
+                str(_romper_executable()),
+                "run",
+                "stop",
+                run_id,
+                "--local-root",
+                str(runs_env.local_root),
+                "--json",
+            ],
+            cwd=runs_env.local_root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+
+        stop_observed = False
+        observe_deadline = time.monotonic() + 10.0
+        stopping_seen_at: float | None = None
+        audit_seen_at: float | None = None
+        while time.monotonic() < observe_deadline:
+            if stopper.poll() is not None:
+                stop_observed = True
+                break
+            run_rows = _read_runs_table(db_path)
+            matching = [row for row in run_rows if _row_run_id(row) == run_id]
+            if matching and matching[0]["state"] == "stopping":
+                if stopping_seen_at is None:
+                    stopping_seen_at = time.monotonic()
+                elif time.monotonic() - stopping_seen_at >= 0.2:
+                    stop_observed = True
+                    break
+            if runs_env.audit_log.is_file():
+                _, audit_records = _read_audit_records(runs_env.audit_log)
+                if any(
+                    record.get("action") == "stop" and record.get("run_id") == run_id
+                    for record in audit_records
+                ):
+                    if audit_seen_at is None:
+                        audit_seen_at = time.monotonic()
+                    elif (
+                        stopping_seen_at is None
+                        and time.monotonic() - audit_seen_at >= 0.5
+                    ):
+                        stop_observed = True
+                        break
+            time.sleep(0.02)
+
+        assert stop_observed, (
+            "timed out waiting for stop CLI to observe the queued background launch"
+        )
+
+        _write_pipe_all(release_w, b"go\n")
+        os.close(release_w)
+        release_w = -1
+
+        create_stdout, create_stderr = creator.communicate(timeout=CLI_TIMEOUT_SECONDS)
+        create_result = subprocess.CompletedProcess(
+            creator.args, creator.returncode, create_stdout, create_stderr
+        )
+        stop_stdout, stop_stderr = stopper.communicate(timeout=CLI_TIMEOUT_SECONDS)
+        stop_result = subprocess.CompletedProcess(
+            stopper.args, stopper.returncode, stop_stdout, stop_stderr
+        )
+    finally:
+        for fd in (ready_r, ready_w, release_r, release_w):
+            if fd >= 0:
+                os.close(fd)
+        if creator is not None and creator.poll() is None:
+            _cleanup_test_popen(creator)
+        if stopper is not None and stopper.poll() is None:
+            _cleanup_test_popen(stopper)
+        if run_id is not None and (stop_result is None or stop_result.returncode != 0):
+            settle_deadline = time.monotonic() + 5.0
+            settled = False
+            while time.monotonic() < settle_deadline:
+                try:
+                    rows = _read_runs_table(db_path)
+                except (FileNotFoundError, sqlite3.OperationalError):
+                    break
+                matching = [row for row in rows if _row_run_id(row) == run_id]
+                if matching and matching[0]["state"] in {
+                    "stopped",
+                    "completed",
+                    "interrupted",
+                    "failed",
+                }:
+                    settled = True
+                    break
+                time.sleep(0.05)
+            if not settled:
+                try:
+                    runs_env.run_cli(
+                        "run",
+                        "stop",
+                        run_id,
+                        "--local-root",
+                        str(runs_env.local_root),
+                        "--json",
+                    )
+                except subprocess.SubprocessError:
+                    pass
+
+    assert create_result is not None and stop_result is not None and run_id is not None
+    assert create_result.returncode == 0, _cli_output(create_result)
+    assert prompt not in create_result.stdout
+    assert prompt not in create_result.stderr
+    create_payload = json.loads(create_result.stdout)
+    assert isinstance(create_payload, dict), create_payload
+    assert create_payload.get("run_id") == run_id
+    assert create_payload.get("repo") == "scratch"
+    assert create_payload.get("agent") == "codex"
+    assert create_payload.get("base_sha") == seeded_head
+    assert create_payload.get("state") in {
+        "queued",
+        "starting",
+        "running",
+        "stopping",
+        "stopped",
+    }
+
+    show_result = runs_env.run_cli(
+        "run",
+        "show",
+        run_id,
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+    assert show_result.returncode == 0, _cli_output(show_result)
+    assert prompt not in show_result.stdout
+    assert prompt not in show_result.stderr
+    show_payload = json.loads(show_result.stdout)
+    assert isinstance(show_payload, dict), show_payload
+
+    assert stop_result.returncode == 0, (
+        "expected stop during ordinary background launch to wait for owner handoff "
+        "and settle consistently rather than failing and contradicting final state "
+        f"{show_payload.get('state')!r} "
+        f"(snapshot={show_payload.get('snapshot_status')!r}):\n"
+        f"stop: {_cli_output(stop_result)}\n"
+        f"create: {_cli_output(create_result)}"
+    )
+    assert prompt not in stop_result.stdout
+    assert prompt not in stop_result.stderr
+
+    stop_payload = json.loads(stop_result.stdout)
+    assert isinstance(stop_payload, dict), stop_payload
+    assert stop_payload.get("run_id") == run_id
+    assert stop_payload.get("repo") == "scratch"
+    assert stop_payload.get("agent") == "codex"
+    assert stop_payload.get("state") == "stopped"
+    assert stop_payload.get("snapshot_status") == "verified"
+    assert stop_payload.get("resumable") is True
+    assert stop_payload.get("base_sha") == seeded_head
+    revision_sha = stop_payload.get("revision_sha")
+    tree_sha = stop_payload.get("tree_sha")
+    assert isinstance(revision_sha, str) and SHA40_RE.fullmatch(revision_sha)
+    assert isinstance(tree_sha, str) and SHA40_RE.fullmatch(tree_sha)
+    assert revision_sha != seeded_head
+    assert _parse_utc(stop_payload.get("created_at")) <= _parse_utc(
+        stop_payload.get("finished_at")
+    )
+
+    assert show_payload.get("run_id") == run_id
+    assert show_payload.get("state") == "stopped"
+    assert show_payload.get("snapshot_status") == "verified"
+    assert show_payload.get("base_sha") == seeded_head
+    assert show_payload.get("revision_sha") == revision_sha
+    assert show_payload.get("tree_sha") == tree_sha
+    events = show_payload.get("events")
+    assert isinstance(events, list) and len(events) >= 2
+    assert [event.get("seq") for event in events] == list(range(1, len(events) + 1))
+    event_types = [event.get("type") for event in events]
+    assert set(event_types) <= CANONICAL_EVENT_TYPES
+    assert event_types[0] == "run.queued"
+    assert event_types[-1] == "run.finished"
+    assert events[-1].get("payload") == {
+        "status": "stopped",
+        "snapshot_status": "verified",
+        "revision_sha": revision_sha,
+        "tree_sha": tree_sha,
+    }
+    event_times = [_parse_utc(event.get("created_at")) for event in events]
+    assert event_times == sorted(event_times)
+
+    run_rows = _read_runs_table(db_path)
+    assert len(run_rows) == 1
+    assert _row_run_id(run_rows[0]) == run_id
+    assert run_rows[0]["state"] == "stopped"
+    assert run_rows[0]["snapshot_status"] == "verified"
+    assert run_rows[0]["base_sha"] == seeded_head
+    assert run_rows[0]["revision_sha"] == revision_sha
+    assert run_rows[0]["tree_sha"] == tree_sha
+    turn_rows = _read_turns_for_run(db_path, run_id)
+    assert len(turn_rows) == 1
+    assert turn_rows[0]["state"] == "stopped"
+    assert turn_rows[0]["finished_at"] is not None
+
+    run_dir = runs_env.state_dir / "runs" / run_id
+    snapshots_git = run_dir / "snapshots.git"
+    assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/base^{commit}",
+        ).strip()
+        == seeded_head
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/latest^{commit}",
+        ).strip()
+        == revision_sha
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{revision_sha}^",
+        ).strip()
+        == seeded_head
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{revision_sha}^{{tree}}",
+        ).strip()
+        == tree_sha
+    )
+
+    repeat_stop = runs_env.run_cli(
+        "run",
+        "stop",
+        run_id,
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+    assert repeat_stop.returncode == 0, _cli_output(repeat_stop)
+    repeat_payload = json.loads(repeat_stop.stdout)
+    assert repeat_payload.get("run_id") == run_id
+    assert repeat_payload.get("state") == "stopped"
+    assert repeat_payload.get("snapshot_status") == "verified"
+    assert repeat_payload.get("revision_sha") == revision_sha
+    assert repeat_payload.get("tree_sha") == tree_sha
+
+    raw_audit, audit_records = _read_audit_records(runs_env.audit_log)
+    assert prompt not in raw_audit
+    create_records = [
+        record for record in audit_records if record.get("action") == "create"
+    ]
+    stop_records = [
+        record for record in audit_records if record.get("action") == "stop"
+    ]
+    assert len(create_records) == 1
+    assert create_records[0].get("outcome") == "requested"
+    assert create_records[0].get("prompt") == _prompt_digest(prompt)
+    assert len(stop_records) >= 2
+    assert all(record.get("run_id") == run_id for record in stop_records)
+
+    _assert_source_repo_unchanged(
+        runs_env,
+        expected_head=seeded_head,
+        expected_entries=["README.md", FIXTURE_HOLD_MARKER],
+    )
