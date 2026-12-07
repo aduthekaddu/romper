@@ -53,7 +53,6 @@ def register(subparsers) -> None:
     create.add_argument(
         "--wait",
         action="store_true",
-        required=True,
         help="wait for the local fixture run to complete",
     )
     create.add_argument(
@@ -85,6 +84,21 @@ def register(subparsers) -> None:
     )
     show.add_argument("--json", action="store_true", help="print JSON")
     show.set_defaults(run=run)
+
+    stop = actions.add_parser(
+        "stop",
+        help="[host] Stop a local fixture run.",
+        description="[host] Stop a local fixture run.",
+    )
+    stop.add_argument("run_id", metavar="RUN_ID", help="run identifier")
+    stop.add_argument(
+        "--local-root",
+        type=Path,
+        required=True,
+        help="private temporary local root directory",
+    )
+    stop.add_argument("--json", action="store_true", help="print JSON")
+    stop.set_defaults(run=run)
 
 
 def _emit_error(error: RunError, *, as_json: bool) -> int:
@@ -122,6 +136,20 @@ def run(args: argparse.Namespace) -> int:
                 raise RunError("invalid_run_id", "run id is invalid")
             root_fd, resolved_root = open_local_root(args.local_root)
             result = LocalRunManager(root_fd, resolved_root).show(args.run_id)
+            return _emit_result(result, as_json=args.json)
+
+        if args.action == "stop":
+            if not valid_run_id(args.run_id):
+                raise RunError("invalid_run_id", "run id is invalid")
+            root_fd, resolved_root = open_local_root(args.local_root)
+            try:
+                RunsAudit(root_fd).record_stop(run_id=args.run_id)
+            except (OSError, ValueError):
+                raise RunError(
+                    "audit_unavailable",
+                    "audit log could not be written safely",
+                ) from None
+            result = LocalRunManager(root_fd, resolved_root).stop(args.run_id)
             return _emit_result(result, as_json=args.json)
 
         if args.action != "create":
@@ -179,13 +207,23 @@ def run(args: argparse.Namespace) -> int:
                 "printable non-whitespace ASCII characters",
             )
 
-        result = LocalRunManager(root_fd, resolved_root).create_and_wait(
-            settings=settings,
-            agent=args.agent,
-            prompt=args.prompt,
-            audit_time=audit_time,
-            idempotency_key=args.idempotency_key,
-        )
+        manager = LocalRunManager(root_fd, resolved_root)
+        if args.wait:
+            result = manager.create_and_wait(
+                settings=settings,
+                agent=args.agent,
+                prompt=args.prompt,
+                audit_time=audit_time,
+                idempotency_key=args.idempotency_key,
+            )
+        else:
+            result = manager.create_background(
+                settings=settings,
+                agent=args.agent,
+                prompt=args.prompt,
+                audit_time=audit_time,
+                idempotency_key=args.idempotency_key,
+            )
         return _emit_result(result, as_json=args.json)
     except RunError as error:
         return _emit_error(error, as_json=args.json)

@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from romper.runs import (
@@ -113,6 +114,12 @@ class CreateRunResult:
     claimed: bool
     turn_id: int | None = None
     replayed_run: dict[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class StopRequestResult:
+    settled_run: dict[str, object] | None = None
+    needs_wait: bool = False
 
 
 def _check_private_db_file(fd: int, state_fd: int, name: str) -> None:
@@ -311,6 +318,68 @@ def _serialize_run(row: sqlite3.Row) -> dict[str, object]:
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],
     }
+
+
+def _parse_utc_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _monotonic_timestamp(
+    conn: sqlite3.Connection,
+    run_id: str,
+    candidate: str,
+) -> str:
+    candidate_dt = _parse_utc_timestamp(candidate)
+    if candidate_dt is None:
+        return candidate
+    floor_dt = candidate_dt
+    run_row = conn.execute(
+        "SELECT created_at, started_at FROM runs WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if run_row is not None:
+        for raw_ts in (run_row["created_at"], run_row["started_at"]):
+            parsed = _parse_utc_timestamp(raw_ts)
+            if parsed is not None and parsed > floor_dt:
+                floor_dt = parsed
+    event_row = conn.execute(
+        "SELECT created_at FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    if event_row is not None:
+        parsed = _parse_utc_timestamp(event_row["created_at"])
+        if parsed is not None and parsed > floor_dt:
+            floor_dt = parsed
+    return candidate if floor_dt == candidate_dt else floor_dt.isoformat()
+
+
+def _failure_reason(conn: sqlite3.Connection, run_id: str) -> str:
+    row = conn.execute(
+        """
+        SELECT payload_json
+        FROM events
+        WHERE run_id = ? AND type = 'run.finished'
+        ORDER BY seq DESC
+        LIMIT 1
+        """,
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        return "run_failed"
+    try:
+        payload = json.loads(str(row["payload_json"]))
+    except json.JSONDecodeError:
+        return "run_failed"
+    reason = payload.get("reason") if isinstance(payload, dict) else None
+    return reason if isinstance(reason, str) and reason else "run_failed"
 
 
 def _insert_event(
@@ -606,16 +675,27 @@ class RunStore:
         base_sha: str,
         message_at: str,
         prompt_digest: dict[str, int | str],
-    ) -> None:
+    ) -> dict[str, object]:
         with self._write_tx() as conn:
-            conn.execute(
+            existing = conn.execute(
+                "SELECT state FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if existing is None:
+                raise RunError("run_not_found", "run was not found")
+            current_state = str(existing["state"])
+            if current_state not in ("queued", "stopping"):
+                raise RunError("store_unavailable", "run state changed before start")
+            next_state = "stopping" if current_state == "stopping" else "running"
+            cursor = conn.execute(
                 """
                 UPDATE runs
-                SET state = 'running', worktree_ready = 1, started_at = ?
-                WHERE run_id = ?
+                SET state = ?, worktree_ready = 1, started_at = ?
+                WHERE run_id = ? AND state = ?
                 """,
-                (started_at, run_id),
+                (next_state, started_at, run_id, current_state),
             )
+            if cursor.rowcount != 1:
+                raise RunError("store_unavailable", "run state changed before start")
             conn.execute(
                 """
                 UPDATE turns
@@ -640,6 +720,119 @@ class RunStore:
                 created_at=message_at,
                 payload={"delivery": "initial", "prompt": prompt_digest},
             )
+            row = conn.execute(
+                "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            return _serialize_run(row)
+
+    def is_stop_requested(self, run_id: str) -> bool:
+        try:
+            with self._maybe_read_conn() as conn:
+                if conn is None:
+                    return False
+                row = conn.execute(
+                    "SELECT state FROM runs WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
+                return row is not None and str(row["state"]) == "stopping"
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+
+    def request_stop(self, *, run_id: str) -> StopRequestResult:
+        if not self._has_verified_read_db():
+            raise RunError("run_not_found", "run was not found")
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                raise RunError("run_not_found", "run was not found")
+            state = str(row["state"])
+            if state == "stopped":
+                if (
+                    str(row["snapshot_status"]) != "verified"
+                    or not valid_sha40(row["base_sha"])
+                    or not valid_sha40(row["revision_sha"])
+                    or not valid_sha40(row["tree_sha"])
+                ):
+                    raise RunError(
+                        "run_failed",
+                        f"stopped run {run_id} does not have a verified snapshot",
+                        run_id=run_id,
+                        state=state,
+                    )
+                return StopRequestResult(
+                    settled_run=_serialize_run(row),
+                    needs_wait=False,
+                )
+            if state == "completed":
+                raise RunError(
+                    "run_already_completed",
+                    f"run {run_id} already completed",
+                    run_id=run_id,
+                    state=state,
+                )
+            if state == "interrupted":
+                raise RunError(
+                    "run_interrupted",
+                    f"run {run_id} is already interrupted",
+                    run_id=run_id,
+                    state=state,
+                )
+            if state == "failed":
+                raise RunError(
+                    _failure_reason(conn, run_id),
+                    f"run {run_id} already failed",
+                    run_id=run_id,
+                    state=state,
+                )
+            if state in ("queued", "starting", "running"):
+                conn.execute(
+                    """
+                    UPDATE runs
+                    SET state = 'stopping'
+                    WHERE run_id = ? AND state IN ('queued', 'starting', 'running')
+                    """,
+                    (run_id,),
+                )
+                return StopRequestResult(needs_wait=True)
+            if state == "stopping":
+                return StopRequestResult(needs_wait=True)
+            raise RunError(
+                "store_unavailable",
+                "run has an unsupported state",
+                run_id=run_id,
+                state=state,
+            )
+
+    def read_run_for_stop(self, run_id: str) -> tuple[dict[str, object], str | None]:
+        try:
+            with self._read_conn() as conn:
+                row = conn.execute(
+                    "SELECT * FROM runs WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
+                if row is None:
+                    raise RunError("run_not_found", "run was not found")
+                reason = (
+                    _failure_reason(conn, run_id)
+                    if str(row["state"]) == "failed"
+                    else None
+                )
+                return _serialize_run(row), reason
+        except sqlite3.OperationalError as error:
+            if "no such table" in str(error).lower():
+                raise RunError("run_not_found", "run was not found") from None
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
 
     def append_event(
         self,
@@ -723,6 +916,95 @@ class RunStore:
                 before_commit()
             return result
 
+    def settle_background_run(
+        self,
+        *,
+        run_id: str,
+        turn_id: int,
+        revision_sha: str,
+        tree_sha: str,
+        finished_at: str,
+        force_stopped: bool = False,
+        before_commit: Callable[[], None] | None = None,
+    ) -> dict[str, object]:
+        if not valid_sha40(revision_sha) or not valid_sha40(tree_sha):
+            raise RunError("git_failed", "snapshot identifiers are invalid")
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                "SELECT state FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if existing is None:
+                raise RunError("store_unavailable", "run disappeared before settlement")
+            current_state = str(existing["state"])
+            if current_state == "stopping":
+                target_state = "stopped"
+            elif current_state == "running" and not force_stopped:
+                target_state = "completed"
+            else:
+                raise RunError(
+                    "store_unavailable", "run state changed before settlement"
+                )
+            effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
+            cursor = conn.execute(
+                """
+                UPDATE runs
+                SET state = ?,
+                    snapshot_status = 'verified',
+                    resumable = 1,
+                    revision_sha = ?,
+                    tree_sha = ?,
+                    finished_at = ?
+                WHERE run_id = ? AND state = ?
+                """,
+                (
+                    target_state,
+                    revision_sha,
+                    tree_sha,
+                    effective_finished_at,
+                    run_id,
+                    current_state,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise RunError(
+                    "store_unavailable", "run state changed before settlement"
+                )
+            turn_cursor = conn.execute(
+                """
+                UPDATE turns
+                SET state = ?, finished_at = ?
+                WHERE turn_id = ?
+                  AND run_id = ?
+                  AND state IN ('queued', 'running', 'interrupting')
+                """,
+                (target_state, effective_finished_at, turn_id, run_id),
+            )
+            if turn_cursor.rowcount != 1:
+                raise RunError(
+                    "store_unavailable", "turn state changed before settlement"
+                )
+            _insert_event(
+                conn,
+                run_id=run_id,
+                turn_id=turn_id,
+                event_type="run.finished",
+                created_at=effective_finished_at,
+                payload={
+                    "status": target_state,
+                    "snapshot_status": "verified",
+                    "revision_sha": revision_sha,
+                    "tree_sha": tree_sha,
+                },
+            )
+            row = conn.execute(
+                "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            result = _serialize_run(row)
+            if before_commit is not None:
+                before_commit()
+            return result
+
     def fail_run(
         self,
         *,
@@ -733,7 +1015,8 @@ class RunStore:
         snapshot_status: str = "failed",
     ) -> None:
         with self._write_tx() as conn:
-            conn.execute(
+            effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
+            cursor = conn.execute(
                 """
                 UPDATE runs
                 SET state = 'failed',
@@ -742,24 +1025,26 @@ class RunStore:
                     revision_sha = NULL,
                     tree_sha = NULL,
                     finished_at = ?
-                WHERE run_id = ?
+                WHERE run_id = ? AND state IN ('queued', 'starting', 'running', 'stopping')
                 """,
-                (snapshot_status, finished_at, run_id),
+                (snapshot_status, effective_finished_at, run_id),
             )
+            if cursor.rowcount != 1:
+                return
             conn.execute(
                 """
                 UPDATE turns
                 SET state = 'failed', finished_at = ?
                 WHERE turn_id = ? AND run_id = ?
                 """,
-                (finished_at, turn_id, run_id),
+                (effective_finished_at, turn_id, run_id),
             )
             _insert_event(
                 conn,
                 run_id=run_id,
                 turn_id=turn_id,
                 event_type="run.finished",
-                created_at=finished_at,
+                created_at=effective_finished_at,
                 payload={
                     "status": "failed",
                     "reason": reason,
