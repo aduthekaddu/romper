@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MAX_CONFIG_BYTES = 64 * 1024
+MAX_IDEMPOTENCY_KEY_LENGTH = 128
 REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 SHA40_RE = re.compile(r"[0-9a-f]{40}")
@@ -22,11 +23,13 @@ class RunError(RuntimeError):
         message: str,
         *,
         run_id: str | None = None,
+        state: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.run_id = run_id
+        self.state = state
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,14 @@ def valid_run_id(value: object) -> bool:
 
 def valid_sha40(value: object) -> bool:
     return isinstance(value, str) and bool(SHA40_RE.fullmatch(value))
+
+
+def valid_idempotency_key(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= MAX_IDEMPOTENCY_KEY_LENGTH
+        and all(33 <= ord(char) <= 126 for char in value)
+    )
 
 
 def check_private_dir(fd: int, label: str = "directory") -> None:

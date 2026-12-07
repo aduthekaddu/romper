@@ -1,14 +1,18 @@
 """Synchronous local-root fixture run manager."""
 
+import hashlib
+import json
 import os
 import secrets
 from datetime import UTC, datetime
 from pathlib import Path
 
 from romper.runs import (
+    MAX_IDEMPOTENCY_KEY_LENGTH,
     LocalRunsConfig,
     RunError,
     open_private_subdir,
+    valid_idempotency_key,
     valid_run_id,
 )
 from romper.runs.audit import digest_text
@@ -24,6 +28,28 @@ from romper.runs.worktree import (
 )
 
 RUNS_SUBDIR = "runs"
+
+
+def _create_request_digest(
+    *,
+    repo: str,
+    repo_path: Path,
+    agent: str,
+    prompt: str,
+) -> str:
+    canonical = json.dumps(
+        {
+            "version": 1,
+            "repo": repo,
+            "repo_path": str(repo_path),
+            "agent": agent,
+            "prompt": prompt,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 class _MonotonicClock:
@@ -65,12 +91,29 @@ class LocalRunManager:
         agent: str,
         prompt: str,
         audit_time: str,
+        idempotency_key: str | None = None,
     ) -> dict[str, object]:
         if agent != "codex":
             raise RunError("unsupported_agent", "only the codex fixture is supported")
+        if idempotency_key is not None and not valid_idempotency_key(idempotency_key):
+            raise RunError(
+                "invalid_idempotency_key",
+                f"idempotency key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} "
+                "printable non-whitespace ASCII characters",
+            )
 
         clock = _MonotonicClock(audit_time)
         prompt_digest = digest_text(prompt)
+        request_sha256 = (
+            _create_request_digest(
+                repo=settings.slug,
+                repo_path=settings.repo_path,
+                agent=agent,
+                prompt=prompt,
+            )
+            if idempotency_key is not None
+            else None
+        )
         src_git_dir, base_sha = resolve_source_repo(
             self.root_fd,
             self.resolved_root,
@@ -81,14 +124,29 @@ class LocalRunManager:
         run_dir = self.resolved_root / STATE_DIR / RUNS_SUBDIR / run_id
         expected_worktree = run_dir / "worktree"
 
-        turn_id = self.store.create_run(
+        reservation = self.store.create_run(
             run_id=run_id,
             repo=settings.slug,
             agent=agent,
             worktree=str(expected_worktree),
             base_sha=base_sha,
             created_at=clock.now(),
+            idempotency_key=idempotency_key,
+            request_sha256=request_sha256,
         )
+        if not reservation.claimed:
+            if reservation.replayed_run is None:
+                raise RunError(
+                    "store_unavailable",
+                    "idempotency replay did not return a persisted run",
+                )
+            return reservation.replayed_run
+        if reservation.turn_id is None:
+            raise RunError(
+                "store_unavailable",
+                "run reservation did not return an initial turn",
+            )
+        turn_id = reservation.turn_id
 
         run_dir_fd: int | None = None
         try:
