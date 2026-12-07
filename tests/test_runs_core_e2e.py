@@ -1,0 +1,1998 @@
+import hashlib
+import json
+import os
+import re
+import selectors
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+CLI_TIMEOUT_SECONDS = 30
+SYNTHETIC_COMMITTER_NAME = "Romper Test"
+SYNTHETIC_COMMITTER_EMAIL = "you@example.com"
+
+
+def _romper_executable() -> Path:
+    candidate = Path(sys.executable).with_name("romper")
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return candidate
+    found = shutil.which("romper")
+    if found is not None:
+        return Path(found)
+    raise AssertionError("installed romper console executable not found")
+
+
+def _git_env(ceiling: Path) -> dict[str, str]:
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    env.update(
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_CEILING_DIRECTORIES=str(ceiling),
+    )
+    return env
+
+
+def _run_git(
+    repo: Path,
+    *args: str,
+    ceiling: Path,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.excludesFile=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            f"user.name={SYNTHETIC_COMMITTER_NAME}",
+            "-c",
+            f"user.email={SYNTHETIC_COMMITTER_EMAIL}",
+            *args,
+        ],
+        cwd=repo,
+        env=_git_env(ceiling),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+        timeout=CLI_TIMEOUT_SECONDS,
+    )
+
+
+def _seed_scratch_repo(repo_dir: Path, *, ceiling: Path) -> str:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _run_git(
+        repo_dir, "-c", "init.defaultBranch=main", "init", "--quiet", ceiling=ceiling
+    )
+    (repo_dir / "README.md").write_text(
+        "synthetic scratch fixture\n",
+        encoding="utf-8",
+    )
+    _run_git(repo_dir, "add", "README.md", ceiling=ceiling)
+    _run_git(
+        repo_dir,
+        "commit",
+        "--quiet",
+        "-m",
+        "Initial synthetic fixture",
+        ceiling=ceiling,
+    )
+    return _run_git(repo_dir, "rev-parse", "HEAD", ceiling=ceiling).stdout.strip()
+
+
+def _write_runs_config(config_path: Path, repos: dict[str, Path]) -> Path:
+    lines: list[str] = []
+    for slug, repo_path in repos.items():
+        lines.append(f"[runs.repos.{slug}]")
+        lines.append(f"path = {json.dumps(str(repo_path))}")
+        lines.append("")
+    config_path.write_text("\n".join(lines), encoding="utf-8")
+    return config_path
+
+
+def _run_romper_cli(
+    *args: str,
+    cwd: Path,
+    timeout: float = CLI_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(_romper_executable()), *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=timeout,
+    )
+
+
+def _read_audit_records(audit_path: Path) -> tuple[str, list[dict[str, object]]]:
+    assert not audit_path.is_symlink(), (
+        f"audit path must not be a symlink: {audit_path}"
+    )
+    assert audit_path.is_file(), f"expected audit log at {audit_path}"
+    info = audit_path.lstat()
+    assert stat.S_ISREG(info.st_mode)
+    assert stat.S_IMODE(info.st_mode) == 0o600
+    raw_text = audit_path.read_text(encoding="utf-8")
+    lines = raw_text.splitlines()
+    assert lines, f"expected at least one JSONL record in {audit_path}"
+    records = [json.loads(line) for line in lines]
+    assert all(isinstance(record, dict) for record in records)
+    return raw_text, records
+
+
+@dataclass(frozen=True)
+class LocalRunsEnv:
+    local_root: Path
+    config_path: Path
+    scratch_repo: Path
+    base_sha: str
+
+    @property
+    def audit_log(self) -> Path:
+        return self.local_root / "logs" / "runs-audit.jsonl"
+
+    @property
+    def state_dir(self) -> Path:
+        return self.local_root / "state"
+
+    def run_cli(
+        self,
+        *args: str,
+        timeout: float = CLI_TIMEOUT_SECONDS,
+    ) -> subprocess.CompletedProcess[str]:
+        return _run_romper_cli(*args, cwd=self.local_root, timeout=timeout)
+
+
+@pytest.fixture
+def runs_env(tmp_path: Path) -> LocalRunsEnv:
+    local_root = tmp_path.resolve() / "local-root"
+    local_root.mkdir(mode=0o700)
+    local_root.chmod(0o700)
+    scratch_repo = local_root / "repos" / "scratch"
+    base_sha = _seed_scratch_repo(scratch_repo, ceiling=local_root)
+    config_path = _write_runs_config(
+        local_root / "romper.toml",
+        {"scratch": scratch_repo},
+    )
+    return LocalRunsEnv(
+        local_root=local_root,
+        config_path=config_path,
+        scratch_repo=scratch_repo,
+        base_sha=base_sha,
+    )
+
+
+def test_create_rejects_unapproved_repo(runs_env: LocalRunsEnv) -> None:
+    prompt_marker = "SYNTHETIC-UNAPPROVED-REPO-MARKER"
+    prompt = f"{prompt_marker}-café"
+
+    result = runs_env.run_cli(
+        "run",
+        "create",
+        "--repo",
+        "forbidden",
+        "--agent",
+        "codex",
+        "--prompt",
+        prompt,
+        "--wait",
+        "--config",
+        str(runs_env.config_path),
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+
+    assert result.returncode == 1, result.stderr or result.stdout
+
+    payload = json.loads(result.stdout)
+    assert isinstance(payload, dict)
+    assert payload.get("error") == "repo_not_allowed"
+
+    assert not (runs_env.state_dir / "runs.sqlite3").exists()
+    assert not list(runs_env.local_root.rglob("*.sqlite3*"))
+    assert not (runs_env.state_dir / "runs").exists()
+    assert not list(runs_env.local_root.rglob("worktree"))
+    assert not list(runs_env.local_root.rglob("snapshots.git"))
+
+    raw_audit, records = _read_audit_records(runs_env.audit_log)
+    assert prompt not in raw_audit
+    assert prompt_marker not in raw_audit
+    assert len(records) == 1
+    record = records[0]
+    assert record.get("action") == "create"
+    assert record.get("outcome") == "denied"
+    prompt_bytes = prompt.encode("utf-8")
+    assert record.get("prompt") == {
+        "length": len(prompt_bytes),
+        "sha256": hashlib.sha256(prompt_bytes).hexdigest(),
+    }
+
+
+def test_create_refuses_when_audit_unwritable(
+    runs_env: LocalRunsEnv,
+    tmp_path: Path,
+) -> None:
+    sentinel_dir = tmp_path.resolve() / "sentinel"
+    sentinel_dir.mkdir(mode=0o700)
+    sentinel_dir.chmod(0o700)
+    sentinel = sentinel_dir / "audit-sentinel.txt"
+    sentinel_text = "SYNTHETIC-AUDIT-SENTINEL-UNCHANGED\n"
+    sentinel.write_text(sentinel_text, encoding="utf-8")
+    sentinel.chmod(0o600)
+    sentinel_before = sentinel.lstat()
+
+    logs_dir = runs_env.audit_log.parent
+    logs_dir.mkdir(mode=0o700)
+    logs_dir.chmod(0o700)
+    runs_env.audit_log.symlink_to(sentinel)
+    assert runs_env.audit_log.is_symlink()
+    assert runs_env.audit_log.resolve(strict=True) == sentinel
+
+    tmp_entries_before = sorted(path.name for path in tmp_path.resolve().iterdir())
+    root_entries_before = sorted(path.name for path in runs_env.local_root.iterdir())
+    config_before = runs_env.config_path.read_text(encoding="utf-8")
+
+    prompt = "SYNTHETIC-AUDIT-PROBE"
+    result = runs_env.run_cli(
+        "run",
+        "create",
+        "--repo",
+        "scratch",
+        "--agent",
+        "codex",
+        "--prompt",
+        prompt,
+        "--wait",
+        "--config",
+        str(runs_env.config_path),
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+
+    assert result.returncode == 1, result.stderr or result.stdout
+
+    payload = json.loads(result.stdout)
+    assert isinstance(payload, dict)
+    assert payload.get("error") == "audit_unavailable"
+    assert isinstance(payload.get("message"), str) and payload["message"]
+    assert prompt not in result.stdout
+    assert prompt not in result.stderr
+
+    assert runs_env.audit_log.is_symlink()
+    assert runs_env.audit_log.resolve(strict=True) == sentinel
+    previous_audit = runs_env.audit_log.with_name("runs-audit.jsonl.1")
+    assert not previous_audit.exists()
+    assert not previous_audit.is_symlink()
+    assert sentinel.is_file() and not sentinel.is_symlink()
+    assert sentinel.read_text(encoding="utf-8") == sentinel_text
+    sentinel_after = sentinel.lstat()
+    assert (sentinel_after.st_dev, sentinel_after.st_ino) == (
+        sentinel_before.st_dev,
+        sentinel_before.st_ino,
+    )
+    assert stat.S_IMODE(sentinel_after.st_mode) == 0o600
+    assert sorted(path.name for path in sentinel_dir.iterdir()) == [sentinel.name]
+
+    assert not runs_env.state_dir.exists()
+    assert not (runs_env.state_dir / "runs.sqlite3").exists()
+    assert not list(runs_env.local_root.rglob("*.sqlite*"))
+    assert not (runs_env.state_dir / "runs").exists()
+    assert not list(runs_env.local_root.rglob("worktree"))
+    assert not list(runs_env.local_root.rglob("snapshots.git"))
+    assert (
+        sorted(path.name for path in tmp_path.resolve().iterdir()) == tmp_entries_before
+    )
+    assert (
+        sorted(path.name for path in runs_env.local_root.iterdir())
+        == root_entries_before
+    )
+    assert sorted(path.name for path in logs_dir.iterdir()) == [runs_env.audit_log.name]
+    assert runs_env.config_path.read_text(encoding="utf-8") == config_before
+
+    head_sha = _run_git(
+        runs_env.scratch_repo,
+        "rev-parse",
+        "HEAD",
+        ceiling=runs_env.local_root,
+    ).stdout.strip()
+    assert head_sha == runs_env.base_sha
+    status = _run_git(
+        runs_env.scratch_repo,
+        "status",
+        "--porcelain",
+        ceiling=runs_env.local_root,
+    ).stdout
+    assert status == ""
+    refs = _run_git(
+        runs_env.scratch_repo,
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        ceiling=runs_env.local_root,
+    ).stdout.splitlines()
+    assert refs == [f"refs/heads/main {runs_env.base_sha}"]
+    assert (runs_env.scratch_repo / "README.md").read_text(
+        encoding="utf-8"
+    ) == "synthetic scratch fixture\n"
+
+
+INITIAL_README_TEXT = "synthetic scratch fixture\n"
+RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+SHA40_RE = re.compile(r"[0-9a-f]{40}")
+CANONICAL_EVENT_TYPES = frozenset(
+    {
+        "run.queued",
+        "run.started",
+        "message.user",
+        "message.assistant",
+        "tool.started",
+        "tool.finished",
+        "command.output",
+        "file.changed",
+        "approval.requested",
+        "artifact.created",
+        "usage.updated",
+        "run.finished",
+    }
+)
+
+
+def _prompt_digest(prompt: str) -> dict[str, int | str]:
+    prompt_bytes = prompt.encode("utf-8")
+    return {
+        "length": len(prompt_bytes),
+        "sha256": hashlib.sha256(prompt_bytes).hexdigest(),
+    }
+
+
+def _parse_utc(value: object) -> datetime:
+    assert isinstance(value, str) and value, f"expected ISO timestamp, got {value!r}"
+    parsed = datetime.fromisoformat(value)
+    assert parsed.tzinfo is not None and parsed.utcoffset() is not None, (
+        f"expected timezone-aware timestamp, got {value!r}"
+    )
+    return parsed.astimezone(UTC)
+
+
+def _cli_output(result: subprocess.CompletedProcess[str]) -> str:
+    return f"rc={result.returncode}\nstdout={result.stdout!r}\nstderr={result.stderr!r}"
+
+
+def _create_scratch_run(
+    runs_env: LocalRunsEnv,
+    prompt: str,
+) -> subprocess.CompletedProcess[str]:
+    return runs_env.run_cli(
+        "run",
+        "create",
+        "--repo",
+        "scratch",
+        "--agent",
+        "codex",
+        "--prompt",
+        prompt,
+        "--wait",
+        "--config",
+        str(runs_env.config_path),
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+
+
+def _git_store(runs_env: LocalRunsEnv, snapshots_git: Path, *args: str) -> str:
+    return _run_git(
+        runs_env.local_root,
+        "--git-dir",
+        str(snapshots_git),
+        *args,
+        ceiling=runs_env.local_root,
+    ).stdout
+
+
+def _run_git_bytes(
+    cwd: Path,
+    *args: str,
+    ceiling: Path,
+) -> bytes:
+    return subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.excludesFile=/dev/null",
+            *args,
+        ],
+        cwd=cwd,
+        env=_git_env(ceiling),
+        capture_output=True,
+        check=True,
+        timeout=CLI_TIMEOUT_SECONDS,
+    ).stdout
+
+
+def _read_runs_table(db_path: Path) -> list[dict[str, object]]:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        return [dict(row) for row in conn.execute("SELECT * FROM runs").fetchall()]
+    finally:
+        conn.close()
+
+
+def _row_run_id(row: dict[str, object]) -> object:
+    return row["run_id"] if "run_id" in row else row["id"]
+
+
+def _assert_source_repo_unchanged(
+    runs_env: LocalRunsEnv,
+    *,
+    expected_head: str,
+    expected_entries: list[str],
+) -> None:
+    head_sha = _run_git(
+        runs_env.scratch_repo,
+        "rev-parse",
+        "HEAD",
+        ceiling=runs_env.local_root,
+    ).stdout.strip()
+    assert head_sha == expected_head
+    status = _run_git(
+        runs_env.scratch_repo,
+        "status",
+        "--porcelain",
+        ceiling=runs_env.local_root,
+    ).stdout
+    assert status == ""
+    refs = _run_git(
+        runs_env.scratch_repo,
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        ceiling=runs_env.local_root,
+    ).stdout.splitlines()
+    assert refs == [f"refs/heads/main {expected_head}"]
+    remotes = _run_git(
+        runs_env.scratch_repo,
+        "remote",
+        "-v",
+        ceiling=runs_env.local_root,
+    ).stdout
+    assert remotes == ""
+    entries = sorted(
+        path.name for path in runs_env.scratch_repo.iterdir() if path.name != ".git"
+    )
+    assert entries == expected_entries
+    assert (runs_env.scratch_repo / "README.md").read_text(
+        encoding="utf-8"
+    ) == INITIAL_README_TEXT
+
+
+def test_create_show_completes_with_trusted_snapshot(
+    runs_env: LocalRunsEnv,
+) -> None:
+    prompt = "SYNTHETIC-FIXTURE-PROOF"
+    result = _create_scratch_run(runs_env, prompt)
+    assert result.returncode == 0, _cli_output(result)
+
+    payload = json.loads(result.stdout)
+    assert isinstance(payload, dict)
+    run_id = payload.get("run_id")
+    assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), payload
+    assert payload.get("state") == "completed"
+    assert payload.get("snapshot_status") == "verified"
+    assert payload.get("base_sha") == runs_env.base_sha
+    revision_sha = payload.get("revision_sha")
+    tree_sha = payload.get("tree_sha")
+    assert isinstance(revision_sha, str) and SHA40_RE.fullmatch(revision_sha)
+    assert isinstance(tree_sha, str) and SHA40_RE.fullmatch(tree_sha)
+    assert revision_sha != runs_env.base_sha
+
+    run_dir = runs_env.state_dir / "runs" / run_id
+    expected_worktree = run_dir / "worktree"
+    assert payload.get("worktree") == str(expected_worktree)
+    assert expected_worktree.is_dir() and not expected_worktree.is_symlink()
+
+    worktree_readme = expected_worktree / "README.md"
+    worktree_output = expected_worktree / "fixture-output.txt"
+    assert worktree_readme.is_file() and not worktree_readme.is_symlink()
+    assert worktree_output.is_file() and not worktree_output.is_symlink()
+    readme_after = worktree_readme.read_bytes()
+    output_bytes = worktree_output.read_bytes()
+    assert readme_after != INITIAL_README_TEXT.encode("utf-8") and readme_after.strip()
+    assert output_bytes.strip()
+    worktree_entries = sorted(
+        path.name for path in expected_worktree.iterdir() if path.name != ".git"
+    )
+    assert worktree_entries == ["README.md", "fixture-output.txt"]
+    worktree_status = _run_git(
+        expected_worktree,
+        "status",
+        "--porcelain",
+        ceiling=runs_env.local_root,
+    ).stdout.splitlines()
+    assert set(worktree_status) == {" M README.md", "?? fixture-output.txt"}
+    assert (
+        _run_git(
+            expected_worktree,
+            "rev-parse",
+            "HEAD",
+            ceiling=runs_env.local_root,
+        ).stdout.strip()
+        == runs_env.base_sha
+    )
+
+    snapshots_git = run_dir / "snapshots.git"
+    assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
+    assert not snapshots_git.is_relative_to(expected_worktree)
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/base^{commit}",
+        ).strip()
+        == runs_env.base_sha
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/latest^{commit}",
+        ).strip()
+        == revision_sha
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{revision_sha}^",
+        ).strip()
+        == runs_env.base_sha
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{revision_sha}^{{tree}}",
+        ).strip()
+        == tree_sha
+    )
+    assert _git_store(
+        runs_env,
+        snapshots_git,
+        "ls-tree",
+        "--name-only",
+        "-r",
+        tree_sha,
+    ).splitlines() == ["README.md", "fixture-output.txt"]
+    assert _git_store(
+        runs_env,
+        snapshots_git,
+        "diff-tree",
+        "--no-commit-id",
+        "--no-renames",
+        "--name-status",
+        "-r",
+        runs_env.base_sha,
+        revision_sha,
+    ).splitlines() == ["M\tREADME.md", "A\tfixture-output.txt"]
+    assert (
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{revision_sha}:README.md",
+            ceiling=runs_env.local_root,
+        )
+        == readme_after
+    )
+    assert (
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{revision_sha}:fixture-output.txt",
+            ceiling=runs_env.local_root,
+        )
+        == output_bytes
+    )
+
+    show_result = runs_env.run_cli(
+        "run",
+        "show",
+        run_id,
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+    assert show_result.returncode == 0, _cli_output(show_result)
+    show_payload = json.loads(show_result.stdout)
+    assert isinstance(show_payload, dict)
+    assert show_payload.get("run_id") == run_id
+    assert show_payload.get("state") == "completed"
+    assert show_payload.get("snapshot_status") == "verified"
+    assert show_payload.get("base_sha") == runs_env.base_sha
+    assert show_payload.get("revision_sha") == revision_sha
+    assert show_payload.get("tree_sha") == tree_sha
+    assert show_payload.get("worktree") == str(expected_worktree)
+    started_time = _parse_utc(show_payload.get("started_at"))
+
+    events = show_payload.get("events")
+    assert isinstance(events, list) and len(events) >= 6
+    assert all(isinstance(event, dict) for event in events)
+    assert [event.get("seq") for event in events] == list(range(1, len(events) + 1))
+    event_types = [event.get("type") for event in events]
+    assert set(event_types) <= CANONICAL_EVENT_TYPES
+    assert event_types[:3] == ["run.queued", "run.started", "message.user"]
+    assert event_types[-1] == "run.finished"
+    middle_types = event_types[3:-1]
+    assert "message.assistant" in middle_types
+    assert "file.changed" in middle_types
+    event_times = [_parse_utc(event.get("created_at")) for event in events]
+    assert event_times == sorted(event_times)
+
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    assert db_path.is_file() and not db_path.is_symlink()
+    run_rows = _read_runs_table(db_path)
+    assert len(run_rows) == 1
+    run_row = run_rows[0]
+    assert _row_run_id(run_row) == run_id
+    assert run_row["state"] == "completed"
+    assert run_row["snapshot_status"] == "verified"
+    assert run_row["base_sha"] == runs_env.base_sha
+    assert run_row["revision_sha"] == revision_sha
+    assert run_row["tree_sha"] == tree_sha
+    assert _parse_utc(run_row["started_at"]) == started_time
+
+    _assert_source_repo_unchanged(
+        runs_env,
+        expected_head=runs_env.base_sha,
+        expected_entries=["README.md"],
+    )
+
+    raw_audit, records = _read_audit_records(runs_env.audit_log)
+    assert prompt not in raw_audit
+    assert len(records) == 1
+    record = records[0]
+    assert record.get("action") == "create"
+    assert record.get("outcome") == "requested"
+    assert record.get("repo") == "scratch"
+    assert record.get("agent") == "codex"
+    assert record.get("prompt") == _prompt_digest(prompt)
+    audit_time = _parse_utc(record.get("time"))
+    assert audit_time <= event_times[0]
+    assert audit_time <= started_time <= event_times[-1]
+
+
+def test_create_refuses_unsafe_snapshot_inputs(
+    runs_env: LocalRunsEnv,
+    tmp_path: Path,
+) -> None:
+    outside_dir = tmp_path.resolve() / "outside-sentinel"
+    outside_dir.mkdir(mode=0o700)
+    outside_dir.chmod(0o700)
+    outside_file = outside_dir / "inert-target.txt"
+    outside_marker = "SYNTHETIC-OUTSIDE-CONTENT-SENTINEL"
+    outside_text = f"{outside_marker}\n"
+    outside_file.write_text(outside_text, encoding="utf-8")
+    outside_file.chmod(0o600)
+    outside_before = outside_file.lstat()
+
+    escape_link = runs_env.scratch_repo / "escape-link.txt"
+    escape_link.symlink_to(outside_file)
+    assert escape_link.is_symlink()
+    assert escape_link.resolve(strict=True) == outside_file
+    _run_git(
+        runs_env.scratch_repo,
+        "add",
+        "escape-link.txt",
+        ceiling=runs_env.local_root,
+    )
+    _run_git(
+        runs_env.scratch_repo,
+        "commit",
+        "--quiet",
+        "-m",
+        "Seed tracked escaping symlink",
+        ceiling=runs_env.local_root,
+    )
+    seeded_head = _run_git(
+        runs_env.scratch_repo,
+        "rev-parse",
+        "HEAD",
+        ceiling=runs_env.local_root,
+    ).stdout.strip()
+
+    prompt = "SYNTHETIC-UNSAFE-SNAPSHOT-PROOF"
+    result = _create_scratch_run(runs_env, prompt)
+    assert result.returncode == 1, _cli_output(result)
+
+    payload = json.loads(result.stdout)
+    assert isinstance(payload, dict)
+    assert payload.get("error") == "snapshot_unsafe", payload
+    assert isinstance(payload.get("message"), str) and payload["message"]
+    assert outside_marker not in result.stdout
+    assert outside_marker not in result.stderr
+    assert prompt not in result.stdout
+    assert prompt not in result.stderr
+
+    outside_bytes = outside_marker.encode("utf-8")
+    for snapshots_git in runs_env.local_root.rglob("snapshots.git"):
+        latest_ref = subprocess.run(
+            [
+                "git",
+                "--git-dir",
+                str(snapshots_git),
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/romper/latest",
+            ],
+            cwd=runs_env.local_root,
+            env=_git_env(runs_env.local_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=CLI_TIMEOUT_SECONDS,
+        )
+        assert latest_ref.returncode != 0, (
+            f"unsafe snapshot must not create refs/romper/latest in {snapshots_git}"
+        )
+        all_objects = _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "--batch-all-objects",
+            "--batch",
+            ceiling=runs_env.local_root,
+        )
+        assert outside_bytes not in all_objects
+
+    if runs_env.state_dir.exists():
+        for path in runs_env.state_dir.rglob("*"):
+            if stat.S_ISREG(path.lstat().st_mode):
+                assert outside_bytes not in path.read_bytes(), (
+                    f"outside synthetic content leaked into {path}"
+                )
+
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    run_id = payload.get("run_id")
+    run_rows: list[dict[str, object]] = []
+    if db_path.exists():
+        run_rows = _read_runs_table(db_path)
+        for row in run_rows:
+            assert row["state"] == "failed"
+            assert row["snapshot_status"] == "failed"
+            assert row.get("revision_sha") is None
+            assert row.get("tree_sha") is None
+    if isinstance(run_id, str) and run_id:
+        assert len(run_rows) == 1
+        assert _row_run_id(run_rows[0]) == run_id
+    for row in run_rows:
+        row_id = str(_row_run_id(row))
+        show_result = runs_env.run_cli(
+            "run",
+            "show",
+            row_id,
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        )
+        assert show_result.returncode == 0, _cli_output(show_result)
+        assert outside_marker not in show_result.stdout
+        assert outside_marker not in show_result.stderr
+        show_payload = json.loads(show_result.stdout)
+        assert show_payload.get("run_id") == row_id
+        assert show_payload.get("state") == "failed"
+        assert show_payload.get("snapshot_status") == "failed"
+        assert show_payload.get("revision_sha") is None
+        assert show_payload.get("tree_sha") is None
+
+    assert outside_file.is_file() and not outside_file.is_symlink()
+    assert outside_file.read_text(encoding="utf-8") == outside_text
+    outside_after = outside_file.lstat()
+    assert (outside_after.st_dev, outside_after.st_ino) == (
+        outside_before.st_dev,
+        outside_before.st_ino,
+    )
+    assert stat.S_IMODE(outside_after.st_mode) == 0o600
+    assert sorted(path.name for path in outside_dir.iterdir()) == [outside_file.name]
+
+    _assert_source_repo_unchanged(
+        runs_env,
+        expected_head=seeded_head,
+        expected_entries=["README.md", "escape-link.txt"],
+    )
+    assert escape_link.is_symlink()
+    assert escape_link.resolve(strict=True) == outside_file
+
+    raw_audit, records = _read_audit_records(runs_env.audit_log)
+    assert prompt not in raw_audit
+    assert outside_marker not in raw_audit
+    assert len(records) == 1
+    record = records[0]
+    assert record.get("action") == "create"
+    assert record.get("outcome") in {"requested", "denied"}
+    assert record.get("repo") == "scratch"
+    assert record.get("agent") == "codex"
+    assert record.get("prompt") == _prompt_digest(prompt)
+
+
+def _assert_no_run_state(local_root: Path) -> None:
+    state_dir = local_root / "state"
+    assert not state_dir.exists()
+    assert not (state_dir / "runs.sqlite3").exists()
+    assert not list(local_root.rglob("*.sqlite*"))
+    assert not (state_dir / "runs").exists()
+    assert not list(local_root.rglob("worktree"))
+    assert not list(local_root.rglob("snapshots.git"))
+    assert not list(local_root.rglob("artifacts"))
+
+
+def test_create_refuses_group_writable_scratch_ancestor(tmp_path: Path) -> None:
+    test_root = tmp_path.resolve()
+    test_root.chmod(0o700)
+    assert stat.S_IMODE(test_root.lstat().st_mode) == 0o700
+
+    group_parent = test_root / "group-writable-parent"
+    group_parent.mkdir(mode=0o770)
+    group_parent.chmod(0o770)
+    parent_info = group_parent.lstat()
+    assert stat.S_ISDIR(parent_info.st_mode)
+    assert stat.S_IMODE(parent_info.st_mode) == 0o770
+
+    local_root = group_parent / "local-root"
+    local_root.mkdir(mode=0o700)
+    local_root.chmod(0o700)
+    local_root_info = local_root.lstat()
+    assert stat.S_ISDIR(local_root_info.st_mode)
+    assert local_root_info.st_uid == os.geteuid()
+    assert stat.S_IMODE(local_root_info.st_mode) == 0o700
+
+    scratch_repo = local_root / "repos" / "scratch"
+    base_sha = _seed_scratch_repo(scratch_repo, ceiling=local_root)
+    config_path = _write_runs_config(
+        local_root / "romper.toml",
+        {"scratch": scratch_repo},
+    )
+    env = LocalRunsEnv(
+        local_root=local_root,
+        config_path=config_path,
+        scratch_repo=scratch_repo,
+        base_sha=base_sha,
+    )
+
+    root_entries_before = sorted(path.name for path in env.local_root.iterdir())
+    config_before = env.config_path.read_text(encoding="utf-8")
+
+    prompt = "SYNTHETIC-GROUP-WRITABLE-ANCESTOR-PROBE"
+    result = _create_scratch_run(env, prompt)
+    assert result.returncode == 1, _cli_output(result)
+
+    payload = json.loads(result.stdout)
+    assert isinstance(payload, dict)
+    assert payload.get("error") == "invalid_local_root", payload
+    assert isinstance(payload.get("message"), str) and payload["message"]
+    assert payload.get("run_id") is None
+    assert prompt not in result.stdout
+    assert prompt not in result.stderr
+
+    _assert_no_run_state(env.local_root)
+    assert not env.audit_log.exists()
+    assert not env.audit_log.is_symlink()
+    assert not env.audit_log.parent.exists()
+    assert sorted(path.name for path in env.local_root.iterdir()) == root_entries_before
+    assert sorted(path.name for path in group_parent.iterdir()) == [local_root.name]
+    assert sorted(path.name for path in test_root.iterdir()) == [group_parent.name]
+    assert env.config_path.read_text(encoding="utf-8") == config_before
+    assert stat.S_IMODE(group_parent.lstat().st_mode) == 0o770
+    assert stat.S_IMODE(local_root.lstat().st_mode) == 0o700
+    _assert_source_repo_unchanged(
+        env,
+        expected_head=env.base_sha,
+        expected_entries=["README.md"],
+    )
+
+
+def test_create_refuses_linked_scratch_checkout(
+    runs_env: LocalRunsEnv,
+    tmp_path: Path,
+) -> None:
+    linked_checkout = runs_env.local_root / "repos" / "linked-scratch"
+    _run_git(
+        runs_env.scratch_repo,
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        str(linked_checkout),
+        "HEAD",
+        ceiling=runs_env.local_root,
+    )
+    assert linked_checkout.is_dir() and not linked_checkout.is_symlink()
+    linked_git = linked_checkout / ".git"
+    assert linked_git.is_file() and not linked_git.is_symlink()
+    linked_git_text = linked_git.read_text(encoding="utf-8")
+    assert linked_git_text.startswith("gitdir:")
+    gitdir_target = Path(linked_git_text.removeprefix("gitdir:").strip())
+    resolved_gitdir = (linked_checkout / gitdir_target).resolve(strict=True)
+    assert resolved_gitdir.is_relative_to(runs_env.local_root)
+
+    config_path = _write_runs_config(
+        runs_env.config_path,
+        {"scratch": linked_checkout},
+    )
+    linked_env = LocalRunsEnv(
+        local_root=runs_env.local_root,
+        config_path=config_path,
+        scratch_repo=linked_checkout,
+        base_sha=runs_env.base_sha,
+    )
+
+    tmp_entries_before = sorted(path.name for path in tmp_path.resolve().iterdir())
+    root_entries_before = sorted(path.name for path in linked_env.local_root.iterdir())
+    config_before = linked_env.config_path.read_text(encoding="utf-8")
+
+    prompt = "SYNTHETIC-LINKED-CHECKOUT-PROBE"
+    result = _create_scratch_run(linked_env, prompt)
+    assert result.returncode == 1, _cli_output(result)
+
+    payload = json.loads(result.stdout)
+    assert isinstance(payload, dict)
+    assert payload.get("error") == "invalid_repo", payload
+    assert isinstance(payload.get("message"), str) and payload["message"]
+    assert payload.get("run_id") is None
+    assert prompt not in result.stdout
+    assert prompt not in result.stderr
+
+    _assert_no_run_state(linked_env.local_root)
+    assert (
+        sorted(path.name for path in tmp_path.resolve().iterdir()) == tmp_entries_before
+    )
+    assert {path.name for path in linked_env.local_root.iterdir()} <= {
+        *root_entries_before,
+        "logs",
+    }
+    assert linked_env.config_path.read_text(encoding="utf-8") == config_before
+    if linked_env.audit_log.exists():
+        raw_audit, records = _read_audit_records(linked_env.audit_log)
+        assert prompt not in raw_audit
+        assert len(records) == 1
+        record = records[0]
+        assert record.get("action") == "create"
+        assert record.get("outcome") in {"requested", "denied"}
+        assert record.get("repo") == "scratch"
+        assert record.get("agent") == "codex"
+        assert record.get("prompt") == _prompt_digest(prompt)
+    else:
+        assert not linked_env.audit_log.is_symlink()
+
+    assert linked_git.is_file() and not linked_git.is_symlink()
+    assert linked_git.read_text(encoding="utf-8") == linked_git_text
+    assert (
+        _run_git(
+            linked_checkout,
+            "rev-parse",
+            "HEAD",
+            ceiling=linked_env.local_root,
+        ).stdout.strip()
+        == linked_env.base_sha
+    )
+    assert (
+        _run_git(
+            linked_checkout,
+            "status",
+            "--porcelain",
+            ceiling=linked_env.local_root,
+        ).stdout
+        == ""
+    )
+    assert sorted(
+        path.name for path in linked_checkout.iterdir() if path.name != ".git"
+    ) == ["README.md"]
+    assert (linked_checkout / "README.md").read_text(
+        encoding="utf-8"
+    ) == INITIAL_README_TEXT
+    _assert_source_repo_unchanged(
+        runs_env,
+        expected_head=runs_env.base_sha,
+        expected_entries=["README.md"],
+    )
+
+
+FAULT_DRIVER_SCRIPT = Path(__file__).resolve().with_name("_runs_cli_fault_driver.py")
+POST_WORKER_FIFO_NAME = "fixture-post-worker.fifo"
+
+
+def _create_scratch_run_with_fault(
+    runs_env: LocalRunsEnv,
+    *,
+    prompt: str,
+    fault: str,
+    observer_path: Path,
+    timeout: float = CLI_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[str]:
+    assert FAULT_DRIVER_SCRIPT.is_file() and not FAULT_DRIVER_SCRIPT.is_symlink()
+    return subprocess.run(
+        [
+            sys.executable,
+            "-P",
+            str(FAULT_DRIVER_SCRIPT),
+            "--fault",
+            fault,
+            "--observer",
+            str(observer_path),
+            "--romper-bin",
+            str(_romper_executable()),
+            "--",
+            "run",
+            "create",
+            "--repo",
+            "scratch",
+            "--agent",
+            "codex",
+            "--prompt",
+            prompt,
+            "--wait",
+            "--config",
+            str(runs_env.config_path),
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=timeout,
+    )
+
+
+def _read_turns_for_run(db_path: Path, run_id: str) -> list[dict[str, object]]:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        rows = conn.execute(
+            "SELECT * FROM turns WHERE run_id = ? ORDER BY seq ASC",
+            (run_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def _read_events_for_run(db_path: Path, run_id: str) -> list[dict[str, object]]:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        rows = conn.execute(
+            "SELECT * FROM events WHERE run_id = ? ORDER BY seq ASC",
+            (run_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def _ref_exists(
+    runs_env: LocalRunsEnv,
+    snapshots_git: Path,
+    ref_name: str,
+) -> bool:
+    check = subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.excludesFile=/dev/null",
+            "--git-dir",
+            str(snapshots_git),
+            "show-ref",
+            "--verify",
+            "--quiet",
+            ref_name,
+        ],
+        cwd=runs_env.local_root,
+        env=_git_env(runs_env.local_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=CLI_TIMEOUT_SECONDS,
+    )
+    if check.returncode == 0:
+        return True
+    if check.returncode == 1:
+        return False
+    raise AssertionError(
+        f"git show-ref failed unexpectedly for {ref_name} in {snapshots_git}: "
+        f"rc={check.returncode} stderr={check.stderr!r}"
+    )
+
+
+def _find_fifos(root: Path) -> list[Path]:
+    found: list[Path] = []
+    for current_dir, dir_names, file_names in os.walk(root, followlinks=False):
+        current_path = Path(current_dir)
+        for name in sorted((*dir_names, *file_names)):
+            candidate = current_path / name
+            if stat.S_ISFIFO(candidate.lstat().st_mode):
+                found.append(candidate)
+    return sorted(found)
+
+
+def _assert_failed_run_readbacks(
+    runs_env: LocalRunsEnv,
+    *,
+    run_id: str,
+    expected_worktree: Path,
+    expected_reason: str,
+) -> list[datetime]:
+    show_result = runs_env.run_cli(
+        "run",
+        "show",
+        run_id,
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+    assert show_result.returncode == 0, _cli_output(show_result)
+    show_payload = json.loads(show_result.stdout)
+    assert isinstance(show_payload, dict)
+    assert show_payload.get("run_id") == run_id
+    assert show_payload.get("state") == "failed"
+    assert show_payload.get("resumable") is False
+    assert show_payload.get("snapshot_status") == "failed"
+    assert show_payload.get("base_sha") == runs_env.base_sha
+    assert show_payload.get("revision_sha") is None
+    assert show_payload.get("tree_sha") is None
+    assert show_payload.get("worktree") == str(expected_worktree)
+    started_time = _parse_utc(show_payload.get("started_at"))
+    finished_time = _parse_utc(show_payload.get("finished_at"))
+    assert started_time <= finished_time
+
+    events = show_payload.get("events")
+    assert isinstance(events, list) and len(events) >= 7
+    assert all(isinstance(event, dict) for event in events)
+    assert [event.get("seq") for event in events] == list(range(1, len(events) + 1))
+    event_types = [event.get("type") for event in events]
+    assert set(event_types) <= CANONICAL_EVENT_TYPES
+    assert event_types[:3] == ["run.queued", "run.started", "message.user"]
+    assert event_types[-1] == "run.finished"
+    middle_events = events[3:-1]
+    file_changes = [
+        event.get("payload")
+        for event in middle_events
+        if event.get("type") == "file.changed"
+    ]
+    assert {"path": "README.md", "status": "modified"} in file_changes
+    assert {"path": "fixture-output.txt", "status": "added"} in file_changes
+    assistant_events = [
+        event for event in middle_events if event.get("type") == "message.assistant"
+    ]
+    assert assistant_events
+    assert isinstance(assistant_events[0].get("payload"), dict)
+    assert isinstance(assistant_events[0]["payload"].get("text"), str)
+    assert assistant_events[0]["payload"]["text"]
+
+    terminal_payload = events[-1].get("payload")
+    assert isinstance(terminal_payload, dict)
+    assert terminal_payload.get("status") == "failed"
+    assert terminal_payload.get("reason") == expected_reason
+    assert terminal_payload.get("snapshot_status") == "failed"
+    assert "revision_sha" not in terminal_payload
+    assert "tree_sha" not in terminal_payload
+
+    event_times = [_parse_utc(event.get("created_at")) for event in events]
+    assert event_times == sorted(event_times)
+
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    assert db_path.is_file() and not db_path.is_symlink()
+    run_rows = _read_runs_table(db_path)
+    assert len(run_rows) == 1
+    run_row = run_rows[0]
+    assert _row_run_id(run_row) == run_id
+    assert run_row["state"] == "failed"
+    assert run_row["resumable"] == 0
+    assert run_row["snapshot_status"] == "failed"
+    assert run_row["base_sha"] == runs_env.base_sha
+    assert run_row["revision_sha"] is None
+    assert run_row["tree_sha"] is None
+    assert run_row["worktree"] == str(expected_worktree)
+    assert _parse_utc(run_row["started_at"]) == started_time
+    assert _parse_utc(run_row["finished_at"]) == finished_time
+
+    turn_rows = _read_turns_for_run(db_path, run_id)
+    assert len(turn_rows) == 1
+    assert turn_rows[0]["state"] == "failed"
+    assert _parse_utc(turn_rows[0]["started_at"]) == started_time
+    assert _parse_utc(turn_rows[0]["finished_at"]) == finished_time
+
+    event_rows = _read_events_for_run(db_path, run_id)
+    assert len(event_rows) == len(events)
+    assert [row["seq"] for row in event_rows] == list(range(1, len(events) + 1))
+    assert [row["type"] for row in event_rows] == event_types
+    db_terminal_payload = json.loads(str(event_rows[-1]["payload_json"]))
+    assert db_terminal_payload == terminal_payload
+
+    return event_times
+
+
+def test_failed_settlement_does_not_publish_snapshot(
+    runs_env: LocalRunsEnv,
+    tmp_path: Path,
+) -> None:
+    observer_path = tmp_path.resolve() / "settlement-fault-observer.json"
+    prompt = "SYNTHETIC-SETTLEMENT-FAILURE-PROOF"
+    result = _create_scratch_run_with_fault(
+        runs_env,
+        prompt=prompt,
+        fault="complete_run_store_error",
+        observer_path=observer_path,
+    )
+    assert result.returncode == 1, _cli_output(result)
+
+    payload = json.loads(result.stdout)
+    assert isinstance(payload, dict)
+    assert payload.get("error") == "store_unavailable", payload
+    assert isinstance(payload.get("message"), str) and payload["message"]
+    run_id = payload.get("run_id")
+    assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), payload
+    assert prompt not in result.stdout
+    assert prompt not in result.stderr
+
+    assert observer_path.is_file() and not observer_path.is_symlink(), (
+        f"RunStore.complete_run wrapper was never reached:\n{_cli_output(result)}"
+    )
+    observer = json.loads(observer_path.read_text(encoding="utf-8"))
+    assert observer.get("fault") == "complete_run_store_error"
+    assert observer.get("calls") == 1
+    assert observer.get("run_id") == run_id
+    captured_revision_sha = observer.get("revision_sha")
+    captured_tree_sha = observer.get("tree_sha")
+    assert isinstance(captured_revision_sha, str) and SHA40_RE.fullmatch(
+        captured_revision_sha
+    ), observer
+    assert isinstance(captured_tree_sha, str) and SHA40_RE.fullmatch(
+        captured_tree_sha
+    ), observer
+    assert captured_revision_sha != runs_env.base_sha
+
+    run_dir = runs_env.state_dir / "runs" / run_id
+    assert run_dir.is_dir() and not run_dir.is_symlink()
+    expected_worktree = run_dir / "worktree"
+    assert expected_worktree.is_dir() and not expected_worktree.is_symlink()
+    worktree_readme = expected_worktree / "README.md"
+    worktree_output = expected_worktree / "fixture-output.txt"
+    assert worktree_readme.is_file() and not worktree_readme.is_symlink()
+    assert worktree_output.is_file() and not worktree_output.is_symlink()
+    readme_after = worktree_readme.read_bytes()
+    output_bytes = worktree_output.read_bytes()
+    assert readme_after.startswith(INITIAL_README_TEXT.encode("utf-8"))
+    assert readme_after != INITIAL_README_TEXT.encode("utf-8")
+    assert output_bytes.strip()
+    worktree_entries = sorted(
+        path.name for path in expected_worktree.iterdir() if path.name != ".git"
+    )
+    assert worktree_entries == ["README.md", "fixture-output.txt"]
+
+    snapshots_git = run_dir / "snapshots.git"
+    assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
+    assert not snapshots_git.is_relative_to(expected_worktree)
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/base^{commit}",
+        ).strip()
+        == runs_env.base_sha
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "cat-file",
+            "-t",
+            captured_revision_sha,
+        ).strip()
+        == "commit"
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{captured_revision_sha}^",
+        ).strip()
+        == runs_env.base_sha
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{captured_revision_sha}^{{tree}}",
+        ).strip()
+        == captured_tree_sha
+    )
+    assert _git_store(
+        runs_env,
+        snapshots_git,
+        "ls-tree",
+        "--name-only",
+        "-r",
+        captured_tree_sha,
+    ).splitlines() == ["README.md", "fixture-output.txt"]
+    assert (
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{captured_revision_sha}:README.md",
+            ceiling=runs_env.local_root,
+        )
+        == readme_after
+    )
+    assert (
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{captured_revision_sha}:fixture-output.txt",
+            ceiling=runs_env.local_root,
+        )
+        == output_bytes
+    )
+
+    event_times = _assert_failed_run_readbacks(
+        runs_env,
+        run_id=run_id,
+        expected_worktree=expected_worktree,
+        expected_reason="store_unavailable",
+    )
+
+    _assert_source_repo_unchanged(
+        runs_env,
+        expected_head=runs_env.base_sha,
+        expected_entries=["README.md"],
+    )
+
+    raw_audit, records = _read_audit_records(runs_env.audit_log)
+    assert prompt not in raw_audit
+    assert len(records) == 1
+    record = records[0]
+    assert record.get("action") == "create"
+    assert record.get("outcome") == "requested"
+    assert record.get("repo") == "scratch"
+    assert record.get("agent") == "codex"
+    assert record.get("prompt") == _prompt_digest(prompt)
+    audit_time = _parse_utc(record.get("time"))
+    assert audit_time <= event_times[0]
+
+    published_refs = [
+        ref
+        for ref in ("refs/romper/latest", "refs/romper/snapshots/1")
+        if _ref_exists(runs_env, snapshots_git, ref)
+    ]
+    assert published_refs == [], (
+        f"failed settlement must not publish snapshot refs in {snapshots_git}: "
+        f"{published_refs}"
+    )
+
+
+def test_capture_refuses_fixture_fifo_after_worker(
+    runs_env: LocalRunsEnv,
+    tmp_path: Path,
+) -> None:
+    observer_path = tmp_path.resolve() / "capture-fifo-observer.json"
+    prompt = "SYNTHETIC-POST-WORKER-FIFO-PROOF"
+    result = _create_scratch_run_with_fault(
+        runs_env,
+        prompt=prompt,
+        fault="capture_create_fifo",
+        observer_path=observer_path,
+    )
+    assert result.returncode == 1, _cli_output(result)
+
+    payload = json.loads(result.stdout)
+    assert isinstance(payload, dict)
+    assert payload.get("error") == "snapshot_unsafe", payload
+    assert isinstance(payload.get("message"), str) and payload["message"]
+    run_id = payload.get("run_id")
+    assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), payload
+    assert prompt not in result.stdout
+    assert prompt not in result.stderr
+
+    run_dir = runs_env.state_dir / "runs" / run_id
+    assert run_dir.is_dir() and not run_dir.is_symlink()
+    expected_worktree = run_dir / "worktree"
+    assert expected_worktree.is_dir() and not expected_worktree.is_symlink()
+    expected_fifo = expected_worktree / POST_WORKER_FIFO_NAME
+
+    assert observer_path.is_file() and not observer_path.is_symlink(), (
+        f"capture_snapshot wrapper was never reached:\n{_cli_output(result)}"
+    )
+    observer = json.loads(observer_path.read_text(encoding="utf-8"))
+    assert observer.get("fault") == "capture_create_fifo"
+    assert observer.get("calls") == 1
+    assert observer.get("run_dir") == str(run_dir)
+    assert observer.get("worktree") == str(expected_worktree)
+    assert observer.get("fifo_path") == str(expected_fifo)
+    assert observer.get("fifo_is_fifo") is True
+    assert observer.get("readme_exists_before_capture") is True
+    assert observer.get("fixture_output_exists_before_capture") is True
+
+    fifo_info = expected_fifo.lstat()
+    assert stat.S_ISFIFO(fifo_info.st_mode)
+    assert expected_fifo.parent == expected_worktree
+    assert expected_fifo.is_relative_to(expected_worktree)
+    assert _find_fifos(tmp_path.resolve()) == [expected_fifo]
+    assert _find_fifos(runs_env.local_root) == [expected_fifo]
+
+    worktree_readme = expected_worktree / "README.md"
+    worktree_output = expected_worktree / "fixture-output.txt"
+    assert worktree_readme.is_file() and not worktree_readme.is_symlink()
+    assert worktree_output.is_file() and not worktree_output.is_symlink()
+    readme_after = worktree_readme.read_bytes()
+    output_bytes = worktree_output.read_bytes()
+    assert readme_after.startswith(INITIAL_README_TEXT.encode("utf-8"))
+    assert readme_after != INITIAL_README_TEXT.encode("utf-8")
+    assert output_bytes.strip()
+    worktree_entries = sorted(
+        path.name for path in expected_worktree.iterdir() if path.name != ".git"
+    )
+    assert worktree_entries == [
+        "README.md",
+        "fixture-output.txt",
+        POST_WORKER_FIFO_NAME,
+    ]
+
+    event_times = _assert_failed_run_readbacks(
+        runs_env,
+        run_id=run_id,
+        expected_worktree=expected_worktree,
+        expected_reason="snapshot_unsafe",
+    )
+
+    snapshots_git = run_dir / "snapshots.git"
+    assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
+    assert not snapshots_git.is_relative_to(expected_worktree)
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/base^{commit}",
+        ).strip()
+        == runs_env.base_sha
+    )
+    published_refs = [
+        ref
+        for ref in ("refs/romper/latest", "refs/romper/snapshots/1")
+        if _ref_exists(runs_env, snapshots_git, ref)
+    ]
+    assert published_refs == [], (
+        f"unsafe FIFO capture must not publish snapshot refs in {snapshots_git}: "
+        f"{published_refs}"
+    )
+
+    _assert_source_repo_unchanged(
+        runs_env,
+        expected_head=runs_env.base_sha,
+        expected_entries=["README.md"],
+    )
+
+    raw_audit, records = _read_audit_records(runs_env.audit_log)
+    assert prompt not in raw_audit
+    assert len(records) == 1
+    record = records[0]
+    assert record.get("action") == "create"
+    assert record.get("outcome") == "requested"
+    assert record.get("repo") == "scratch"
+    assert record.get("agent") == "codex"
+    assert record.get("prompt") == _prompt_digest(prompt)
+    audit_time = _parse_utc(record.get("time"))
+    assert audit_time <= event_times[0]
+
+
+SHOW_OBSERVER_SCRIPT = Path(__file__).resolve().with_name("_runs_cli_show_observer.py")
+COHERENT_SHOW_READ_TRACE = {
+    "events_queried": True,
+    "events_queried_in_transaction": True,
+    "explicit_begin_before_reads": True,
+    "file_uri": True,
+    "mode_ro": True,
+    "no_immutable_param": True,
+    "query_only_enabled": True,
+    "runs_and_events_same_transaction": True,
+    "runs_queried": True,
+    "runs_queried_in_transaction": True,
+    "single_connection": True,
+    "used_uri": True,
+}
+
+
+def _read_pipe_line(fd: int, *, timeout: float, max_bytes: int = 256) -> str:
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    selector = selectors.DefaultSelector()
+    selector.register(fd, selectors.EVENT_READ)
+    try:
+        while b"\n" not in buf and len(buf) < max_bytes:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, "timed out waiting for pre-settlement ready pipe"
+            assert selector.select(timeout=remaining), (
+                "timed out waiting for pre-settlement ready pipe"
+            )
+            chunk = os.read(fd, max_bytes - len(buf))
+            if not chunk:
+                break
+            buf.extend(chunk)
+    finally:
+        selector.unregister(fd)
+        selector.close()
+    return buf.decode("utf-8")
+
+
+def _write_pipe_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        count = os.write(fd, view[written:])
+        assert count > 0, "short write on pre-settlement release pipe"
+        written += count
+
+
+def _show_run_observed(
+    runs_env: LocalRunsEnv,
+    *,
+    run_id: str,
+    observer_path: Path,
+    timeout: float = CLI_TIMEOUT_SECONDS,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, bool]]:
+    assert SHOW_OBSERVER_SCRIPT.is_file() and not SHOW_OBSERVER_SCRIPT.is_symlink()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-P",
+            str(SHOW_OBSERVER_SCRIPT),
+            "--mode",
+            "observe-show",
+            "--observer",
+            str(observer_path),
+            "--romper-bin",
+            str(_romper_executable()),
+            "--",
+            "run",
+            "show",
+            run_id,
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=timeout,
+    )
+    assert observer_path.is_file() and not observer_path.is_symlink(), (
+        f"show SQLite observer did not write trace output:\n{_cli_output(result)}"
+    )
+    raw_trace = json.loads(observer_path.read_text(encoding="utf-8"))
+    assert isinstance(raw_trace, dict)
+    assert all(
+        isinstance(key, str) and isinstance(value, bool)
+        for key, value in raw_trace.items()
+    ), raw_trace
+    return result, raw_trace
+
+
+def test_show_uses_coherent_read_snapshot(
+    runs_env: LocalRunsEnv,
+    tmp_path: Path,
+) -> None:
+    assert SHOW_OBSERVER_SCRIPT.is_file() and not SHOW_OBSERVER_SCRIPT.is_symlink()
+    prompt = "SYNTHETIC-COHERENT-SHOW-PROOF"
+    running_observer_path = tmp_path.resolve() / "show-running-trace.json"
+    completed_observer_path = tmp_path.resolve() / "show-completed-trace.json"
+
+    ready_r, ready_w = os.pipe()
+    release_r, release_w = os.pipe()
+    creator: subprocess.Popen[str] | None = None
+    try:
+        creator = subprocess.Popen(
+            [
+                sys.executable,
+                "-P",
+                str(SHOW_OBSERVER_SCRIPT),
+                "--mode",
+                "pause-before-settlement",
+                "--ready-fd",
+                str(ready_w),
+                "--release-fd",
+                str(release_r),
+                "--timeout",
+                str(CLI_TIMEOUT_SECONDS),
+                "--romper-bin",
+                str(_romper_executable()),
+                "--",
+                "run",
+                "create",
+                "--repo",
+                "scratch",
+                "--agent",
+                "codex",
+                "--prompt",
+                prompt,
+                "--wait",
+                "--config",
+                str(runs_env.config_path),
+                "--local-root",
+                str(runs_env.local_root),
+                "--json",
+            ],
+            cwd=runs_env.local_root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            pass_fds=(ready_w, release_r),
+        )
+        os.close(ready_w)
+        ready_w = -1
+        os.close(release_r)
+        release_r = -1
+
+        ready_line = _read_pipe_line(ready_r, timeout=CLI_TIMEOUT_SECONDS)
+        os.close(ready_r)
+        ready_r = -1
+
+        if not ready_line.endswith("\n"):
+            stdout, stderr = creator.communicate(timeout=CLI_TIMEOUT_SECONDS)
+            early = subprocess.CompletedProcess(
+                creator.args, creator.returncode, stdout, stderr
+            )
+            raise AssertionError(
+                f"creator exited before pre-settlement boundary:\n{_cli_output(early)}"
+            )
+
+        run_id = ready_line.strip()
+        assert RUN_ID_RE.fullmatch(run_id), f"unexpected paused run_id: {run_id!r}"
+
+        running_show, running_trace = _show_run_observed(
+            runs_env,
+            run_id=run_id,
+            observer_path=running_observer_path,
+        )
+
+        _write_pipe_all(release_w, b"go\n")
+        os.close(release_w)
+        release_w = -1
+
+        create_stdout, create_stderr = creator.communicate(timeout=CLI_TIMEOUT_SECONDS)
+        create_result = subprocess.CompletedProcess(
+            creator.args,
+            creator.returncode,
+            create_stdout,
+            create_stderr,
+        )
+    finally:
+        for fd in (ready_r, ready_w, release_r, release_w):
+            if fd >= 0:
+                os.close(fd)
+        if creator is not None and creator.poll() is None:
+            creator.kill()
+            creator.wait(timeout=5.0)
+
+    assert create_result.returncode == 0, _cli_output(create_result)
+    assert prompt not in create_result.stdout
+    assert prompt not in create_result.stderr
+    create_payload = json.loads(create_result.stdout)
+    assert isinstance(create_payload, dict)
+    assert create_payload.get("run_id") == run_id
+    assert create_payload.get("repo") == "scratch"
+    assert create_payload.get("agent") == "codex"
+    assert create_payload.get("state") == "completed"
+    assert create_payload.get("snapshot_status") == "verified"
+    assert create_payload.get("resumable") is True
+    assert create_payload.get("base_sha") == runs_env.base_sha
+    revision_sha = create_payload.get("revision_sha")
+    tree_sha = create_payload.get("tree_sha")
+    assert isinstance(revision_sha, str) and SHA40_RE.fullmatch(revision_sha)
+    assert isinstance(tree_sha, str) and SHA40_RE.fullmatch(tree_sha)
+    assert revision_sha != runs_env.base_sha
+
+    run_dir = runs_env.state_dir / "runs" / run_id
+    expected_worktree = run_dir / "worktree"
+    assert create_payload.get("worktree") == str(expected_worktree)
+
+    completed_show, completed_trace = _show_run_observed(
+        runs_env,
+        run_id=run_id,
+        observer_path=completed_observer_path,
+    )
+
+    assert running_show.returncode == 0, _cli_output(running_show)
+    assert prompt not in running_show.stdout
+    assert prompt not in running_show.stderr
+    running_payload = json.loads(running_show.stdout)
+    assert isinstance(running_payload, dict)
+    assert running_payload.get("run_id") == run_id
+    assert running_payload.get("repo") == "scratch"
+    assert running_payload.get("agent") == "codex"
+    assert running_payload.get("state") == "running"
+    assert running_payload.get("snapshot_status") == "pending"
+    assert running_payload.get("resumable") is False
+    assert running_payload.get("base_sha") == runs_env.base_sha
+    assert running_payload.get("revision_sha") is None
+    assert running_payload.get("tree_sha") is None
+    assert running_payload.get("worktree") == str(expected_worktree)
+    running_created = _parse_utc(running_payload.get("created_at"))
+    running_started = _parse_utc(running_payload.get("started_at"))
+    assert running_created <= running_started
+    assert running_payload.get("finished_at") is None
+
+    running_events = running_payload.get("events")
+    assert isinstance(running_events, list) and len(running_events) == 6
+    assert all(isinstance(event, dict) for event in running_events)
+    assert [event.get("seq") for event in running_events] == [1, 2, 3, 4, 5, 6]
+    running_event_types = [event.get("type") for event in running_events]
+    assert set(running_event_types) <= CANONICAL_EVENT_TYPES
+    assert running_event_types == [
+        "run.queued",
+        "run.started",
+        "message.user",
+        "file.changed",
+        "file.changed",
+        "message.assistant",
+    ]
+    assert "run.finished" not in running_event_types
+    assert running_events[2].get("payload") == {
+        "delivery": "initial",
+        "prompt": _prompt_digest(prompt),
+    }
+    assert [event.get("payload") for event in running_events[3:5]] == [
+        {"path": "README.md", "status": "modified"},
+        {"path": "fixture-output.txt", "status": "added"},
+    ]
+    assistant_payload = running_events[5].get("payload")
+    assert isinstance(assistant_payload, dict)
+    assert isinstance(assistant_payload.get("text"), str) and assistant_payload["text"]
+    running_event_times = [
+        _parse_utc(event.get("created_at")) for event in running_events
+    ]
+    assert running_event_times == sorted(running_event_times)
+
+    assert completed_show.returncode == 0, _cli_output(completed_show)
+    assert prompt not in completed_show.stdout
+    assert prompt not in completed_show.stderr
+    completed_payload = json.loads(completed_show.stdout)
+    assert isinstance(completed_payload, dict)
+    assert completed_payload.get("run_id") == run_id
+    assert completed_payload.get("repo") == "scratch"
+    assert completed_payload.get("agent") == "codex"
+    assert completed_payload.get("state") == "completed"
+    assert completed_payload.get("snapshot_status") == "verified"
+    assert completed_payload.get("resumable") is True
+    assert completed_payload.get("base_sha") == runs_env.base_sha
+    assert completed_payload.get("revision_sha") == revision_sha
+    assert completed_payload.get("tree_sha") == tree_sha
+    assert completed_payload.get("worktree") == str(expected_worktree)
+    assert completed_payload.get("created_at") == running_payload.get("created_at")
+    assert completed_payload.get("started_at") == running_payload.get("started_at")
+    finished_time = _parse_utc(completed_payload.get("finished_at"))
+    assert running_started <= finished_time
+    assert _parse_utc(create_payload.get("finished_at")) == finished_time
+
+    completed_events = completed_payload.get("events")
+    assert isinstance(completed_events, list) and len(completed_events) == 7
+    assert all(isinstance(event, dict) for event in completed_events)
+    assert [event.get("seq") for event in completed_events] == [1, 2, 3, 4, 5, 6, 7]
+    assert completed_events[:6] == running_events
+    assert completed_events[-1].get("type") == "run.finished"
+    assert completed_events[-1].get("payload") == {
+        "status": "completed",
+        "snapshot_status": "verified",
+        "revision_sha": revision_sha,
+        "tree_sha": tree_sha,
+    }
+    completed_event_times = [
+        _parse_utc(event.get("created_at")) for event in completed_events
+    ]
+    assert completed_event_times == sorted(completed_event_times)
+    assert completed_event_times[-1] == finished_time
+
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    assert db_path.is_file() and not db_path.is_symlink()
+    run_rows = _read_runs_table(db_path)
+    assert len(run_rows) == 1
+    run_row = run_rows[0]
+    assert _row_run_id(run_row) == run_id
+    assert run_row["repo"] == "scratch"
+    assert run_row["agent"] == "codex"
+    assert run_row["state"] == "completed"
+    assert run_row["snapshot_status"] == "verified"
+    assert run_row["resumable"] == 1
+    assert run_row["worktree_ready"] == 1
+    assert run_row["worktree"] == str(expected_worktree)
+    assert run_row["base_sha"] == runs_env.base_sha
+    assert run_row["revision_sha"] == revision_sha
+    assert run_row["tree_sha"] == tree_sha
+    assert _parse_utc(run_row["created_at"]) == running_created
+    assert _parse_utc(run_row["started_at"]) == running_started
+    assert _parse_utc(run_row["finished_at"]) == finished_time
+
+    turn_rows = _read_turns_for_run(db_path, run_id)
+    assert len(turn_rows) == 1
+    assert turn_rows[0]["seq"] == 1
+    assert turn_rows[0]["state"] == "completed"
+    assert _parse_utc(turn_rows[0]["started_at"]) == running_started
+    assert _parse_utc(turn_rows[0]["finished_at"]) == finished_time
+
+    event_rows = _read_events_for_run(db_path, run_id)
+    assert [
+        {
+            "seq": int(row["seq"]),
+            "turn_id": row["turn_id"],
+            "type": row["type"],
+            "created_at": row["created_at"],
+            "payload": json.loads(str(row["payload_json"])),
+        }
+        for row in event_rows
+    ] == completed_events
+
+    assert expected_worktree.is_dir() and not expected_worktree.is_symlink()
+    worktree_readme = expected_worktree / "README.md"
+    worktree_output = expected_worktree / "fixture-output.txt"
+    assert worktree_readme.is_file() and not worktree_readme.is_symlink()
+    assert worktree_output.is_file() and not worktree_output.is_symlink()
+    readme_after = worktree_readme.read_bytes()
+    output_bytes = worktree_output.read_bytes()
+    assert readme_after.startswith(INITIAL_README_TEXT.encode("utf-8"))
+    assert readme_after != INITIAL_README_TEXT.encode("utf-8")
+    assert output_bytes.strip()
+    assert sorted(
+        path.name for path in expected_worktree.iterdir() if path.name != ".git"
+    ) == ["README.md", "fixture-output.txt"]
+
+    snapshots_git = run_dir / "snapshots.git"
+    assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
+    assert not snapshots_git.is_relative_to(expected_worktree)
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/base^{commit}",
+        ).strip()
+        == runs_env.base_sha
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/latest^{commit}",
+        ).strip()
+        == revision_sha
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{revision_sha}^{{tree}}",
+        ).strip()
+        == tree_sha
+    )
+    assert _git_store(
+        runs_env,
+        snapshots_git,
+        "diff-tree",
+        "--no-commit-id",
+        "--no-renames",
+        "--name-status",
+        "-r",
+        runs_env.base_sha,
+        revision_sha,
+    ).splitlines() == ["M\tREADME.md", "A\tfixture-output.txt"]
+    assert (
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{revision_sha}:README.md",
+            ceiling=runs_env.local_root,
+        )
+        == readme_after
+    )
+    assert (
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{revision_sha}:fixture-output.txt",
+            ceiling=runs_env.local_root,
+        )
+        == output_bytes
+    )
+
+    _assert_source_repo_unchanged(
+        runs_env,
+        expected_head=runs_env.base_sha,
+        expected_entries=["README.md"],
+    )
+
+    raw_audit, records = _read_audit_records(runs_env.audit_log)
+    assert prompt not in raw_audit
+    assert len(records) == 1
+    record = records[0]
+    assert record.get("action") == "create"
+    assert record.get("outcome") == "requested"
+    assert record.get("repo") == "scratch"
+    assert record.get("agent") == "codex"
+    assert record.get("prompt") == _prompt_digest(prompt)
+    audit_time = _parse_utc(record.get("time"))
+    assert audit_time <= completed_event_times[0]
+
+    assert {
+        "running_show": running_trace,
+        "completed_show": completed_trace,
+    } == {
+        "running_show": COHERENT_SHOW_READ_TRACE,
+        "completed_show": COHERENT_SHOW_READ_TRACE,
+    }
