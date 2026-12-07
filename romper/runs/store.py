@@ -29,6 +29,9 @@ LOCAL_CLI_ACTOR = "local-cli"
 BUSY_TIMEOUT_MS = 10_000
 BUSY_RETRY_SECONDS = 10.0
 ACTIVE_RUN_STATES = frozenset({"queued", "starting", "running", "stopping"})
+EXECUTION_MODE_FOREGROUND = "foreground"
+EXECUTION_MODE_BACKGROUND = "background"
+EXECUTION_MODES = frozenset({EXECUTION_MODE_FOREGROUND, EXECUTION_MODE_BACKGROUND})
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 
 CANONICAL_EVENT_TYPES = frozenset(
@@ -64,7 +67,8 @@ SCHEMA_STATEMENTS = (
         tree_sha TEXT,
         created_at TEXT NOT NULL,
         started_at TEXT,
-        finished_at TEXT
+        finished_at TEXT,
+        execution_mode TEXT NOT NULL DEFAULT 'background'
     )
     """,
     """
@@ -382,6 +386,19 @@ def _failure_reason(conn: sqlite3.Connection, run_id: str) -> str:
     return reason if isinstance(reason, str) and reason else "run_failed"
 
 
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    for stmt in SCHEMA_STATEMENTS:
+        conn.execute(stmt)
+    columns = {
+        str(col["name"]) for col in conn.execute("PRAGMA table_info(runs)").fetchall()
+    }
+    if "execution_mode" not in columns:
+        conn.execute(
+            "ALTER TABLE runs "
+            f"ADD COLUMN execution_mode TEXT NOT NULL DEFAULT '{EXECUTION_MODE_BACKGROUND}'"
+        )
+
+
 def _insert_event(
     conn: sqlite3.Connection,
     *,
@@ -452,8 +469,7 @@ class RunStore:
         committed = False
         try:
             _begin_write_tx(conn)
-            for stmt in SCHEMA_STATEMENTS:
-                conn.execute(stmt)
+            _ensure_schema(conn)
             yield conn
             conn.execute("COMMIT")
             committed = True
@@ -597,10 +613,13 @@ class RunStore:
         worktree: str,
         base_sha: str,
         created_at: str,
+        execution_mode: str = EXECUTION_MODE_FOREGROUND,
         idempotency_key: str | None = None,
         request_sha256: str | None = None,
         actor: str = LOCAL_CLI_ACTOR,
     ) -> CreateRunResult:
+        if execution_mode not in EXECUTION_MODES:
+            raise ValueError(f"unsupported execution mode: {execution_mode}")
         validated_digest = (
             _validate_idempotency_claim(idempotency_key, request_sha256)
             if idempotency_key is not None
@@ -625,11 +644,14 @@ class RunStore:
                 INSERT INTO runs (
                     run_id, repo, agent, state, snapshot_status,
                     resumable, worktree_ready, worktree, base_sha,
-                    revision_sha, tree_sha, created_at, started_at, finished_at
+                    revision_sha, tree_sha, created_at, started_at, finished_at,
+                    execution_mode
                 )
-                VALUES (?, ?, ?, 'queued', 'pending', 0, 0, ?, ?, NULL, NULL, ?, NULL, NULL)
+                VALUES (
+                    ?, ?, ?, 'queued', 'pending', 0, 0, ?, ?, NULL, NULL, ?, NULL, NULL, ?
+                )
                 """,
-                (run_id, repo, agent, worktree, base_sha, created_at),
+                (run_id, repo, agent, worktree, base_sha, created_at, execution_mode),
             )
             cursor = conn.execute(
                 """
@@ -686,13 +708,14 @@ class RunStore:
             if current_state not in ("queued", "stopping"):
                 raise RunError("store_unavailable", "run state changed before start")
             next_state = "stopping" if current_state == "stopping" else "running"
+            effective_started_at = _monotonic_timestamp(conn, run_id, started_at)
             cursor = conn.execute(
                 """
                 UPDATE runs
                 SET state = ?, worktree_ready = 1, started_at = ?
                 WHERE run_id = ? AND state = ?
                 """,
-                (next_state, started_at, run_id, current_state),
+                (next_state, effective_started_at, run_id, current_state),
             )
             if cursor.rowcount != 1:
                 raise RunError("store_unavailable", "run state changed before start")
@@ -702,22 +725,23 @@ class RunStore:
                 SET state = 'running', started_at = ?
                 WHERE turn_id = ? AND run_id = ?
                 """,
-                (started_at, turn_id, run_id),
+                (effective_started_at, turn_id, run_id),
             )
             _insert_event(
                 conn,
                 run_id=run_id,
                 turn_id=turn_id,
                 event_type="run.started",
-                created_at=started_at,
+                created_at=effective_started_at,
                 payload={"base_sha": base_sha},
             )
+            effective_message_at = _monotonic_timestamp(conn, run_id, message_at)
             _insert_event(
                 conn,
                 run_id=run_id,
                 turn_id=turn_id,
                 event_type="message.user",
-                created_at=message_at,
+                created_at=effective_message_at,
                 payload={"delivery": "initial", "prompt": prompt_digest},
             )
             row = conn.execute(
@@ -786,6 +810,13 @@ class RunStore:
                 raise RunError(
                     _failure_reason(conn, run_id),
                     f"run {run_id} already failed",
+                    run_id=run_id,
+                    state=state,
+                )
+            if str(row["execution_mode"]) == EXECUTION_MODE_FOREGROUND:
+                raise RunError(
+                    "stop_unsupported",
+                    f"stop is not supported for active foreground --wait run {run_id}",
                     run_id=run_id,
                     state=state,
                 )

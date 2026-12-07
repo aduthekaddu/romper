@@ -18,7 +18,7 @@ from romper.runs import RunError
 _FIXTURE_SCRIPT = Path(__file__).resolve().with_name("_codex_fixture.py")
 FIXTURE_TIMEOUT_SECONDS = 10.0
 BACKGROUND_FIXTURE_TIMEOUT_SECONDS = 50.0
-CANCEL_GRACE_SECONDS = 5.0
+CANCEL_GRACE_SECONDS = 8.0
 STOP_POLL_INTERVAL_SECONDS = 0.05
 MAX_FRAME_BYTES = 64 * 1024
 MAX_FRAMES = 64
@@ -150,6 +150,7 @@ class CodexFixtureSession:
         self.reader = reader
         self.thread_id = thread_id
         self._closed = False
+        self._verified_exit = False
 
     @classmethod
     def start(
@@ -245,13 +246,20 @@ class CodexFixtureSession:
         self.reader.close()
         _reap_process(self.proc)
 
+    def verify_exited(self) -> None:
+        if not self._verified_exit or self.proc.poll() != 0:
+            raise RunError(
+                "worker_failed",
+                "codex fixture did not exit cleanly before snapshot",
+            )
+
     def _finish_process(self, deadline: float) -> None:
         if self.proc.stdin is not None:
             try:
                 self.proc.stdin.close()
             except OSError:
                 pass
-        remaining = max(0.1, deadline - time.monotonic())
+        remaining = max(0.2, deadline - time.monotonic())
         try:
             rc = self.proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
@@ -260,6 +268,7 @@ class CodexFixtureSession:
             ) from None
         if rc != 0:
             raise RunError("worker_failed", "codex fixture exited non-zero")
+        self._verified_exit = True
 
     def run_turn(
         self,

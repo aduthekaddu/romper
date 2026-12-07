@@ -47,7 +47,11 @@ class _MonotonicClock:
         return current.isoformat()
 
 
-def check_private_lock_file(fd: int, run_dir_fd: int) -> None:
+def check_private_lock_file(
+    fd: int,
+    run_dir_fd: int,
+    filename: str = OWNER_LOCK_FILE,
+) -> None:
     info = os.fstat(fd)
     if (
         not stat.S_ISREG(info.st_mode)
@@ -56,7 +60,7 @@ def check_private_lock_file(fd: int, run_dir_fd: int) -> None:
         or info.st_nlink != 1
     ):
         raise OSError("owner lock must be a private single-link regular file")
-    entry = os.lstat(OWNER_LOCK_FILE, dir_fd=run_dir_fd)
+    entry = os.lstat(filename, dir_fd=run_dir_fd)
     if not stat.S_ISREG(entry.st_mode) or (entry.st_dev, entry.st_ino) != (
         info.st_dev,
         info.st_ino,
@@ -219,6 +223,7 @@ def main(argv: list[str] | None = None) -> int:
             should_stop=lambda: store.is_stop_requested(run_id),
             timeout=BACKGROUND_FIXTURE_TIMEOUT_SECONDS,
         )
+        session.verify_exited()
         session.close()
         session = None
 
