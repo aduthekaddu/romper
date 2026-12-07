@@ -2724,3 +2724,341 @@ def test_create_replays_settled_claim_without_current_head(
     assert sum(record.get("prompt") == first_digest for record in audit_records) >= 2
     assert sum(record.get("prompt") == conflict_digest for record in audit_records) >= 1
     assert sum(record.get("prompt") == new_digest for record in audit_records) >= 1
+
+
+FIXTURE_HOLD_MARKER = "fixture-hold.txt"
+FIXTURE_HOLD_READY_MARKER = "fixture-hold-ready.txt"
+FIXTURE_PARTIAL_FILE = "fixture-partial.txt"
+
+
+def test_stop_terminates_worker_tree_and_preserves_partial_snapshot(
+    runs_env: LocalRunsEnv,
+) -> None:
+    hold_marker = runs_env.scratch_repo / FIXTURE_HOLD_MARKER
+    hold_marker.write_text("hold\n", encoding="utf-8")
+    _run_git(
+        runs_env.scratch_repo,
+        "add",
+        FIXTURE_HOLD_MARKER,
+        ceiling=runs_env.local_root,
+    )
+    _run_git(
+        runs_env.scratch_repo,
+        "commit",
+        "--quiet",
+        "-m",
+        "Seed fixture hold marker",
+        ceiling=runs_env.local_root,
+    )
+    seeded_head = _run_git(
+        runs_env.scratch_repo,
+        "rev-parse",
+        "HEAD",
+        ceiling=runs_env.local_root,
+    ).stdout.strip()
+
+    prompt = "SYNTHETIC-STOP-HOLD-PROOF"
+    create_result = runs_env.run_cli(
+        "run",
+        "create",
+        "--repo",
+        "scratch",
+        "--agent",
+        "codex",
+        "--prompt",
+        prompt,
+        "--config",
+        str(runs_env.config_path),
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+    assert create_result.returncode == 0, _cli_output(create_result)
+    assert prompt not in create_result.stdout
+    assert prompt not in create_result.stderr
+
+    create_payload = json.loads(create_result.stdout)
+    assert isinstance(create_payload, dict), create_payload
+    run_id = create_payload.get("run_id")
+    assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), create_payload
+
+    stopped = False
+    try:
+        run_dir = runs_env.state_dir / "runs" / run_id
+        expected_worktree = run_dir / "worktree"
+        assert create_payload.get("repo") == "scratch"
+        assert create_payload.get("agent") == "codex"
+        assert create_payload.get("state") in {"queued", "starting", "running"}
+        assert create_payload.get("snapshot_status") == "pending"
+        assert create_payload.get("base_sha") == seeded_head
+        assert create_payload.get("revision_sha") is None
+        assert create_payload.get("tree_sha") is None
+        assert create_payload.get("finished_at") is None
+        assert create_payload.get("worktree") == str(expected_worktree)
+
+        ready_marker = expected_worktree / FIXTURE_HOLD_READY_MARKER
+        partial_file = expected_worktree / FIXTURE_PARTIAL_FILE
+        deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
+        running_payload: dict[str, object] | None = None
+        while time.monotonic() < deadline:
+            show_running = runs_env.run_cli(
+                "run",
+                "show",
+                run_id,
+                "--local-root",
+                str(runs_env.local_root),
+                "--json",
+            )
+            assert show_running.returncode == 0, _cli_output(show_running)
+            assert prompt not in show_running.stdout
+            assert prompt not in show_running.stderr
+            candidate = json.loads(show_running.stdout)
+            assert isinstance(candidate, dict), candidate
+            state = candidate.get("state")
+            assert state in {"queued", "starting", "running"}, (
+                f"expected busy hold run before stop, got state={state!r}: {candidate}"
+            )
+            ready_ok = ready_marker.is_file() and not ready_marker.is_symlink()
+            partial_ok = (
+                ready_ok
+                and partial_file.is_file()
+                and not partial_file.is_symlink()
+                and partial_file.lstat().st_size > 0
+            )
+            if state == "running" and partial_ok:
+                running_payload = candidate
+                break
+            time.sleep(0.05)
+
+        assert running_payload is not None, (
+            "timed out waiting for held fixture run to reach running state with "
+            f"{FIXTURE_HOLD_READY_MARKER} and {FIXTURE_PARTIAL_FILE}"
+        )
+        assert expected_worktree.is_dir() and not expected_worktree.is_symlink()
+        assert running_payload.get("snapshot_status") == "pending"
+        assert running_payload.get("revision_sha") is None
+        assert running_payload.get("tree_sha") is None
+        assert running_payload.get("finished_at") is None
+        assert not (expected_worktree / "fixture-output.txt").exists()
+        partial_bytes = partial_file.read_bytes()
+        assert partial_bytes.strip()
+
+        stop_result = runs_env.run_cli(
+            "run",
+            "stop",
+            run_id,
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        )
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+        assert prompt not in stop_result.stdout
+        assert prompt not in stop_result.stderr
+        stopped = True
+    finally:
+        if not stopped:
+            try:
+                runs_env.run_cli(
+                    "run",
+                    "stop",
+                    run_id,
+                    "--local-root",
+                    str(runs_env.local_root),
+                    "--json",
+                )
+            except subprocess.SubprocessError:
+                pass
+
+    stop_payload = json.loads(stop_result.stdout)
+    assert isinstance(stop_payload, dict), stop_payload
+    assert stop_payload.get("run_id") == run_id
+    assert stop_payload.get("repo") == "scratch"
+    assert stop_payload.get("agent") == "codex"
+    assert stop_payload.get("state") == "stopped"
+    assert stop_payload.get("snapshot_status") == "verified"
+    assert stop_payload.get("base_sha") == seeded_head
+    revision_sha = stop_payload.get("revision_sha")
+    tree_sha = stop_payload.get("tree_sha")
+    assert isinstance(revision_sha, str) and SHA40_RE.fullmatch(revision_sha)
+    assert isinstance(tree_sha, str) and SHA40_RE.fullmatch(tree_sha)
+    assert revision_sha != seeded_head
+    assert stop_payload.get("worktree") == str(expected_worktree)
+    started_time = _parse_utc(stop_payload.get("started_at"))
+    finished_time = _parse_utc(stop_payload.get("finished_at"))
+    assert started_time <= finished_time
+
+    assert partial_file.is_file() and not partial_file.is_symlink()
+    assert partial_file.read_bytes() == partial_bytes
+    assert not (expected_worktree / "fixture-output.txt").exists()
+
+    snapshots_git = run_dir / "snapshots.git"
+    assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
+    assert not snapshots_git.is_relative_to(expected_worktree)
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/base^{commit}",
+        ).strip()
+        == seeded_head
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/latest^{commit}",
+        ).strip()
+        == revision_sha
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{revision_sha}^",
+        ).strip()
+        == seeded_head
+    )
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{revision_sha}^{{tree}}",
+        ).strip()
+        == tree_sha
+    )
+    snapshot_files = _git_store(
+        runs_env,
+        snapshots_git,
+        "ls-tree",
+        "--name-only",
+        "-r",
+        tree_sha,
+    ).splitlines()
+    assert "README.md" in snapshot_files
+    assert FIXTURE_HOLD_MARKER in snapshot_files
+    assert FIXTURE_PARTIAL_FILE in snapshot_files
+    assert "fixture-output.txt" not in snapshot_files
+    diff_status = _git_store(
+        runs_env,
+        snapshots_git,
+        "diff-tree",
+        "--no-commit-id",
+        "--no-renames",
+        "--name-status",
+        "-r",
+        seeded_head,
+        revision_sha,
+    ).splitlines()
+    assert f"A\t{FIXTURE_PARTIAL_FILE}" in diff_status
+    assert (
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{revision_sha}:{FIXTURE_PARTIAL_FILE}",
+            ceiling=runs_env.local_root,
+        )
+        == partial_bytes
+    )
+
+    repeat_stop = runs_env.run_cli(
+        "run",
+        "stop",
+        run_id,
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+    assert repeat_stop.returncode == 0, _cli_output(repeat_stop)
+    assert prompt not in repeat_stop.stdout
+    assert prompt not in repeat_stop.stderr
+    repeat_payload = json.loads(repeat_stop.stdout)
+    assert isinstance(repeat_payload, dict), repeat_payload
+    assert repeat_payload.get("run_id") == run_id
+    assert repeat_payload.get("state") == "stopped"
+    assert repeat_payload.get("snapshot_status") == "verified"
+    assert repeat_payload.get("revision_sha") == revision_sha
+    assert repeat_payload.get("tree_sha") == tree_sha
+
+    show_result = runs_env.run_cli(
+        "run",
+        "show",
+        run_id,
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+    assert show_result.returncode == 0, _cli_output(show_result)
+    assert prompt not in show_result.stdout
+    assert prompt not in show_result.stderr
+    show_payload = json.loads(show_result.stdout)
+    assert isinstance(show_payload, dict), show_payload
+    assert show_payload.get("run_id") == run_id
+    assert show_payload.get("state") == "stopped"
+    assert show_payload.get("snapshot_status") == "verified"
+    assert show_payload.get("base_sha") == seeded_head
+    assert show_payload.get("revision_sha") == revision_sha
+    assert show_payload.get("tree_sha") == tree_sha
+    assert show_payload.get("worktree") == str(expected_worktree)
+
+    events = show_payload.get("events")
+    assert isinstance(events, list) and len(events) >= 4
+    assert all(isinstance(event, dict) for event in events)
+    assert [event.get("seq") for event in events] == list(range(1, len(events) + 1))
+    event_types = [event.get("type") for event in events]
+    assert set(event_types) <= CANONICAL_EVENT_TYPES
+    assert event_types[:3] == ["run.queued", "run.started", "message.user"]
+    assert event_types[-1] == "run.finished"
+    terminal_payload = events[-1].get("payload")
+    assert isinstance(terminal_payload, dict)
+    assert terminal_payload.get("status") == "stopped"
+    assert terminal_payload.get("snapshot_status") == "verified"
+    assert terminal_payload.get("revision_sha") == revision_sha
+    assert terminal_payload.get("tree_sha") == tree_sha
+    event_times = [_parse_utc(event.get("created_at")) for event in events]
+    assert event_times == sorted(event_times)
+
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    assert db_path.is_file() and not db_path.is_symlink()
+    run_rows = _read_runs_table(db_path)
+    assert len(run_rows) == 1
+    run_row = run_rows[0]
+    assert _row_run_id(run_row) == run_id
+    assert run_row["state"] == "stopped"
+    assert run_row["snapshot_status"] == "verified"
+    assert run_row["base_sha"] == seeded_head
+    assert run_row["revision_sha"] == revision_sha
+    assert run_row["tree_sha"] == tree_sha
+
+    _assert_source_repo_unchanged(
+        runs_env,
+        expected_head=seeded_head,
+        expected_entries=["README.md", FIXTURE_HOLD_MARKER],
+    )
+
+    raw_audit, audit_records = _read_audit_records(runs_env.audit_log)
+    assert prompt not in raw_audit
+    create_records = [
+        record for record in audit_records if record.get("action") == "create"
+    ]
+    stop_records = [
+        record for record in audit_records if record.get("action") == "stop"
+    ]
+    assert len(create_records) == 1
+    assert create_records[0].get("outcome") == "requested"
+    assert create_records[0].get("repo") == "scratch"
+    assert create_records[0].get("agent") == "codex"
+    assert create_records[0].get("prompt") == _prompt_digest(prompt)
+    assert _parse_utc(create_records[0].get("time")) <= event_times[0]
+    assert stop_records
+    assert all(record.get("run_id") == run_id for record in stop_records)
