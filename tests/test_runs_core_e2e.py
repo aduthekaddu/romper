@@ -1996,3 +1996,431 @@ def test_show_uses_coherent_read_snapshot(
         "running_show": COHERENT_SHOW_READ_TRACE,
         "completed_show": COHERENT_SHOW_READ_TRACE,
     }
+
+
+FIXTURE_OBSERVER_SCRIPT = (
+    Path(__file__).resolve().with_name("_runs_cli_fixture_observer.py")
+)
+
+
+def _create_scratch_run_idempotent(
+    runs_env: LocalRunsEnv,
+    *,
+    prompt: str,
+    idempotency_key: str,
+    observer_path: Path,
+    timeout: float = CLI_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[str]:
+    assert (
+        FIXTURE_OBSERVER_SCRIPT.is_file() and not FIXTURE_OBSERVER_SCRIPT.is_symlink()
+    )
+    return subprocess.run(
+        [
+            sys.executable,
+            "-P",
+            str(FIXTURE_OBSERVER_SCRIPT),
+            "--observer",
+            str(observer_path),
+            "--romper-bin",
+            str(_romper_executable()),
+            "--",
+            "run",
+            "create",
+            "--repo",
+            "scratch",
+            "--agent",
+            "codex",
+            "--prompt",
+            prompt,
+            "--idempotency-key",
+            idempotency_key,
+            "--wait",
+            "--config",
+            str(runs_env.config_path),
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=timeout,
+    )
+
+
+def _read_fixture_observer(
+    observer_path: Path,
+    result: subprocess.CompletedProcess[str],
+) -> dict[str, object]:
+    assert observer_path.is_file() and not observer_path.is_symlink(), (
+        f"codex fixture observer did not write output:\n{_cli_output(result)}"
+    )
+    payload = json.loads(observer_path.read_text(encoding="utf-8"))
+    assert isinstance(payload, dict), payload
+    return payload
+
+
+def _read_table_count(db_path: Path, table: str) -> int:
+    assert table in {"turns", "events"}
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+        assert row is not None
+        return int(row[0])
+    finally:
+        conn.close()
+
+
+def _capture_replay_state(
+    runs_env: LocalRunsEnv,
+    *,
+    db_path: Path,
+    run_id: str,
+    expected_worktree: Path,
+    snapshots_git: Path,
+    revision_sha: str,
+) -> dict[str, object]:
+    worktree_stat = expected_worktree.lstat()
+    return {
+        "runs": _read_runs_table(db_path),
+        "turns": _read_turns_for_run(db_path, run_id),
+        "turns_count": _read_table_count(db_path, "turns"),
+        "events": _read_events_for_run(db_path, run_id),
+        "events_count": _read_table_count(db_path, "events"),
+        "snapshot_refs": _git_store(
+            runs_env,
+            snapshots_git,
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+        ).splitlines(),
+        "latest_sha": _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            "refs/romper/latest^{commit}",
+        ).strip(),
+        "tree_sha": _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{revision_sha}^{{tree}}",
+        ).strip(),
+        "run_dirs": sorted(
+            path.name for path in (runs_env.state_dir / "runs").iterdir()
+        ),
+        "worktrees": sorted(runs_env.local_root.rglob("worktree")),
+        "snapshots_stores": sorted(runs_env.local_root.rglob("snapshots.git")),
+        "worktree_id": (worktree_stat.st_dev, worktree_stat.st_ino),
+        "worktree_entries": sorted(
+            path.name for path in expected_worktree.iterdir() if path.name != ".git"
+        ),
+        "readme_bytes": (expected_worktree / "README.md").read_bytes(),
+        "output_bytes": (expected_worktree / "fixture-output.txt").read_bytes(),
+    }
+
+
+def test_create_idempotency_replay_and_conflict(
+    runs_env: LocalRunsEnv,
+    tmp_path: Path,
+) -> None:
+    idempotency_key = "key-1"
+    first_prompt = "idempotent-a"
+    conflict_prompt = "different-b"
+    first_digest = _prompt_digest(first_prompt)
+    conflict_digest = _prompt_digest(conflict_prompt)
+    first_observer_path = tmp_path.resolve() / "idempotent-first-observer.json"
+    replay_observer_path = tmp_path.resolve() / "idempotent-replay-observer.json"
+    conflict_observer_path = tmp_path.resolve() / "idempotent-conflict-observer.json"
+
+    first_result = _create_scratch_run_idempotent(
+        runs_env,
+        prompt=first_prompt,
+        idempotency_key=idempotency_key,
+        observer_path=first_observer_path,
+    )
+    assert first_result.returncode == 0, _cli_output(first_result)
+    assert first_prompt not in first_result.stdout
+    assert first_prompt not in first_result.stderr
+
+    first_payload = json.loads(first_result.stdout)
+    assert isinstance(first_payload, dict)
+    run_id = first_payload.get("run_id")
+    assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), first_payload
+    revision_sha = first_payload.get("revision_sha")
+    tree_sha = first_payload.get("tree_sha")
+    assert isinstance(revision_sha, str) and SHA40_RE.fullmatch(revision_sha)
+    assert isinstance(tree_sha, str) and SHA40_RE.fullmatch(tree_sha)
+    assert revision_sha != runs_env.base_sha
+    created_at = _parse_utc(first_payload.get("created_at"))
+    started_at = _parse_utc(first_payload.get("started_at"))
+    finished_at = _parse_utc(first_payload.get("finished_at"))
+    assert created_at <= started_at <= finished_at
+
+    run_dir = runs_env.state_dir / "runs" / run_id
+    expected_worktree = run_dir / "worktree"
+    snapshots_git = run_dir / "snapshots.git"
+    expected_run_fields = {
+        "run_id": run_id,
+        "repo": "scratch",
+        "agent": "codex",
+        "state": "completed",
+        "snapshot_status": "verified",
+        "resumable": True,
+        "base_sha": runs_env.base_sha,
+        "revision_sha": revision_sha,
+        "tree_sha": tree_sha,
+        "worktree": str(expected_worktree),
+        "created_at": first_payload.get("created_at"),
+        "started_at": first_payload.get("started_at"),
+        "finished_at": first_payload.get("finished_at"),
+    }
+    assert {
+        key: first_payload.get(key) for key in expected_run_fields
+    } == expected_run_fields
+    assert expected_worktree.is_dir() and not expected_worktree.is_symlink()
+    assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
+    assert not snapshots_git.is_relative_to(expected_worktree)
+
+    first_observer = _read_fixture_observer(first_observer_path, first_result)
+    assert first_observer == {
+        "calls": 1,
+        "launches": [
+            {
+                "worktree": str(expected_worktree),
+                "prompt_digest": first_digest,
+            }
+        ],
+    }
+
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    assert db_path.is_file() and not db_path.is_symlink()
+    state_before = _capture_replay_state(
+        runs_env,
+        db_path=db_path,
+        run_id=run_id,
+        expected_worktree=expected_worktree,
+        snapshots_git=snapshots_git,
+        revision_sha=revision_sha,
+    )
+
+    run_rows = state_before["runs"]
+    assert isinstance(run_rows, list) and len(run_rows) == 1
+    run_row = run_rows[0]
+    assert {
+        "run_id": _row_run_id(run_row),
+        "repo": run_row["repo"],
+        "agent": run_row["agent"],
+        "state": run_row["state"],
+        "snapshot_status": run_row["snapshot_status"],
+        "resumable": run_row["resumable"],
+        "worktree_ready": run_row["worktree_ready"],
+        "worktree": run_row["worktree"],
+        "base_sha": run_row["base_sha"],
+        "revision_sha": run_row["revision_sha"],
+        "tree_sha": run_row["tree_sha"],
+    } == {
+        "run_id": run_id,
+        "repo": "scratch",
+        "agent": "codex",
+        "state": "completed",
+        "snapshot_status": "verified",
+        "resumable": 1,
+        "worktree_ready": 1,
+        "worktree": str(expected_worktree),
+        "base_sha": runs_env.base_sha,
+        "revision_sha": revision_sha,
+        "tree_sha": tree_sha,
+    }
+    assert _parse_utc(run_row["created_at"]) == created_at
+    assert _parse_utc(run_row["started_at"]) == started_at
+    assert _parse_utc(run_row["finished_at"]) == finished_at
+
+    turn_rows = state_before["turns"]
+    assert isinstance(turn_rows, list) and len(turn_rows) == 1
+    assert state_before["turns_count"] == 1
+    assert turn_rows[0]["seq"] == 1
+    assert turn_rows[0]["state"] == "completed"
+    assert _parse_utc(turn_rows[0]["started_at"]) == started_at
+    assert _parse_utc(turn_rows[0]["finished_at"]) == finished_at
+
+    event_rows = state_before["events"]
+    assert isinstance(event_rows, list) and len(event_rows) >= 6
+    assert state_before["events_count"] == len(event_rows)
+    assert [int(row["seq"]) for row in event_rows] == list(
+        range(1, len(event_rows) + 1)
+    )
+    event_types = [row["type"] for row in event_rows]
+    assert set(event_types) <= CANONICAL_EVENT_TYPES
+    assert event_types[:3] == ["run.queued", "run.started", "message.user"]
+    assert event_types[-1] == "run.finished"
+    assert "file.changed" in event_types[3:-1]
+    assert "message.assistant" in event_types[3:-1]
+    assert json.loads(str(event_rows[2]["payload_json"])) == {
+        "delivery": "initial",
+        "prompt": first_digest,
+    }
+    assert json.loads(str(event_rows[-1]["payload_json"])) == {
+        "status": "completed",
+        "snapshot_status": "verified",
+        "revision_sha": revision_sha,
+        "tree_sha": tree_sha,
+    }
+    event_times = [_parse_utc(row["created_at"]) for row in event_rows]
+    assert event_times == sorted(event_times)
+
+    assert state_before["snapshot_refs"] == [
+        f"refs/romper/base {runs_env.base_sha}",
+        f"refs/romper/latest {revision_sha}",
+        f"refs/romper/snapshots/1 {revision_sha}",
+    ]
+    assert state_before["latest_sha"] == revision_sha
+    assert state_before["tree_sha"] == tree_sha
+    assert (
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "rev-parse",
+            "--verify",
+            f"{revision_sha}^",
+        ).strip()
+        == runs_env.base_sha
+    )
+    assert _git_store(
+        runs_env,
+        snapshots_git,
+        "diff-tree",
+        "--no-commit-id",
+        "--no-renames",
+        "--name-status",
+        "-r",
+        runs_env.base_sha,
+        revision_sha,
+    ).splitlines() == ["M\tREADME.md", "A\tfixture-output.txt"]
+    assert state_before["run_dirs"] == [run_id]
+    assert state_before["worktrees"] == [expected_worktree]
+    assert state_before["snapshots_stores"] == [snapshots_git]
+    assert state_before["worktree_entries"] == ["README.md", "fixture-output.txt"]
+    readme_bytes = state_before["readme_bytes"]
+    output_bytes = state_before["output_bytes"]
+    assert isinstance(readme_bytes, bytes)
+    assert isinstance(output_bytes, bytes)
+    assert readme_bytes != INITIAL_README_TEXT.encode("utf-8") and readme_bytes.strip()
+    assert output_bytes.strip()
+    assert (
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{revision_sha}:README.md",
+            ceiling=runs_env.local_root,
+        )
+        == readme_bytes
+    )
+    assert (
+        _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "blob",
+            f"{revision_sha}:fixture-output.txt",
+            ceiling=runs_env.local_root,
+        )
+        == output_bytes
+    )
+
+    replay_result = _create_scratch_run_idempotent(
+        runs_env,
+        prompt=first_prompt,
+        idempotency_key=idempotency_key,
+        observer_path=replay_observer_path,
+    )
+    assert replay_result.returncode == 0, _cli_output(replay_result)
+    assert first_prompt not in replay_result.stdout
+    assert first_prompt not in replay_result.stderr
+
+    replay_payload = json.loads(replay_result.stdout)
+    assert isinstance(replay_payload, dict)
+    assert {
+        key: replay_payload.get(key) for key in expected_run_fields
+    } == expected_run_fields
+
+    replay_observer = _read_fixture_observer(replay_observer_path, replay_result)
+    assert replay_observer == {"calls": 0, "launches": []}
+    assert (
+        _capture_replay_state(
+            runs_env,
+            db_path=db_path,
+            run_id=run_id,
+            expected_worktree=expected_worktree,
+            snapshots_git=snapshots_git,
+            revision_sha=revision_sha,
+        )
+        == state_before
+    )
+
+    conflict_result = _create_scratch_run_idempotent(
+        runs_env,
+        prompt=conflict_prompt,
+        idempotency_key=idempotency_key,
+        observer_path=conflict_observer_path,
+    )
+    assert conflict_result.returncode == 1, _cli_output(conflict_result)
+    assert first_prompt not in conflict_result.stdout
+    assert first_prompt not in conflict_result.stderr
+    assert conflict_prompt not in conflict_result.stdout
+    assert conflict_prompt not in conflict_result.stderr
+
+    conflict_payload = json.loads(conflict_result.stdout)
+    assert isinstance(conflict_payload, dict)
+    assert conflict_payload.get("error") == "idempotency_conflict", conflict_payload
+    assert (
+        isinstance(conflict_payload.get("message"), str) and conflict_payload["message"]
+    )
+    assert conflict_payload.get("run_id") in (None, run_id), conflict_payload
+
+    conflict_observer = _read_fixture_observer(conflict_observer_path, conflict_result)
+    assert conflict_observer == {"calls": 0, "launches": []}
+    assert [
+        first_observer["calls"],
+        replay_observer["calls"],
+        conflict_observer["calls"],
+    ] == [1, 0, 0]
+
+    assert (
+        _capture_replay_state(
+            runs_env,
+            db_path=db_path,
+            run_id=run_id,
+            expected_worktree=expected_worktree,
+            snapshots_git=snapshots_git,
+            revision_sha=revision_sha,
+        )
+        == state_before
+    )
+
+    _assert_source_repo_unchanged(
+        runs_env,
+        expected_head=runs_env.base_sha,
+        expected_entries=["README.md"],
+    )
+
+    raw_audit, audit_records = _read_audit_records(runs_env.audit_log)
+    assert first_prompt not in raw_audit
+    assert conflict_prompt not in raw_audit
+    assert len(audit_records) >= 3
+    for record in audit_records:
+        assert record.get("action") == "create"
+        assert record.get("repo") == "scratch"
+        assert record.get("agent") == "codex"
+        assert record.get("prompt") in (first_digest, conflict_digest)
+    assert sum(record.get("prompt") == first_digest for record in audit_records) >= 2
+    assert sum(record.get("prompt") == conflict_digest for record in audit_records) >= 1
+    assert _parse_utc(audit_records[0].get("time")) <= event_times[0]
