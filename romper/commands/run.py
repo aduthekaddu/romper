@@ -7,9 +7,11 @@ import sys
 from pathlib import Path
 
 from romper.runs import (
+    MAX_IDEMPOTENCY_KEY_LENGTH,
     RunError,
     load_local_config,
     open_local_root,
+    valid_idempotency_key,
     valid_repo_slug,
     valid_run_id,
 )
@@ -38,6 +40,16 @@ def register(subparsers) -> None:
         help="worker adapter",
     )
     create.add_argument("--prompt", required=True, help="prompt text")
+    create.add_argument(
+        "--idempotency-key",
+        metavar="KEY",
+        help=(
+            f"optional replay key (1-{MAX_IDEMPOTENCY_KEY_LENGTH} printable "
+            "non-whitespace ASCII characters); replays a completed run for an "
+            "identical request and returns a nonzero error without "
+            "auto-relaunching existing in-progress, failed, or conflicting claims"
+        ),
+    )
     create.add_argument(
         "--wait",
         action="store_true",
@@ -83,6 +95,8 @@ def _emit_error(error: RunError, *, as_json: bool) -> int:
         }
         if error.run_id is not None:
             payload["run_id"] = error.run_id
+        if error.state is not None:
+            payload["state"] = error.state
         print(json.dumps(payload))
     else:
         print(f"romper: {error.message}", file=sys.stderr)
@@ -119,14 +133,11 @@ def run(args: argparse.Namespace) -> int:
         )
         audit = RunsAudit(root_fd)
         approved = args.repo == settings.slug
+        key_valid = args.idempotency_key is None or valid_idempotency_key(
+            args.idempotency_key
+        )
         try:
-            if approved:
-                audit_time = audit.record_create(
-                    repo=settings.slug,
-                    agent=args.agent,
-                    prompt=args.prompt,
-                )
-            else:
+            if not approved:
                 audit_repo = (
                     args.repo if valid_repo_slug(args.repo) else digest_text(args.repo)
                 )
@@ -135,8 +146,25 @@ def run(args: argparse.Namespace) -> int:
                     agent=args.agent,
                     prompt=args.prompt,
                     reason="repo_not_allowed",
+                    idempotency_key=args.idempotency_key,
                 )
                 audit_time = ""
+            elif not key_valid:
+                audit.record_denied_create(
+                    repo=settings.slug,
+                    agent=args.agent,
+                    prompt=args.prompt,
+                    reason="invalid_idempotency_key",
+                    idempotency_key=args.idempotency_key,
+                )
+                audit_time = ""
+            else:
+                audit_time = audit.record_create(
+                    repo=settings.slug,
+                    agent=args.agent,
+                    prompt=args.prompt,
+                    idempotency_key=args.idempotency_key,
+                )
         except (OSError, ValueError):
             raise RunError(
                 "audit_unavailable",
@@ -144,12 +172,19 @@ def run(args: argparse.Namespace) -> int:
             ) from None
         if not approved:
             raise RunError("repo_not_allowed", "repository is not allowed")
+        if not key_valid:
+            raise RunError(
+                "invalid_idempotency_key",
+                f"idempotency key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} "
+                "printable non-whitespace ASCII characters",
+            )
 
         result = LocalRunManager(root_fd, resolved_root).create_and_wait(
             settings=settings,
             agent=args.agent,
             prompt=args.prompt,
             audit_time=audit_time,
+            idempotency_key=args.idempotency_key,
         )
         return _emit_result(result, as_json=args.json)
     except RunError as error:

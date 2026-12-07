@@ -21,6 +21,14 @@ def digest_text(value: str) -> dict[str, int | str]:
     }
 
 
+def _digest_key(value: str) -> dict[str, int | str]:
+    raw = value.encode("utf-8", errors="surrogateescape")
+    return {
+        "length": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
 def _check_private_dir(fd: int) -> None:
     info = os.fstat(fd)
     if (
@@ -141,19 +149,21 @@ class RunsAudit:
         repo: str,
         agent: str,
         prompt: str,
+        idempotency_key: str | None = None,
     ) -> str:
         timestamp = datetime.now(UTC).isoformat()
-        self.append(
-            {
-                "time": timestamp,
-                "actor": "local-cli",
-                "action": "create",
-                "outcome": "requested",
-                "repo": repo,
-                "agent": agent,
-                "prompt": digest_text(prompt),
-            }
-        )
+        record: dict[str, object] = {
+            "time": timestamp,
+            "actor": "local-cli",
+            "action": "create",
+            "outcome": "requested",
+            "repo": repo,
+            "agent": agent,
+            "prompt": digest_text(prompt),
+        }
+        if idempotency_key is not None:
+            record["idempotency_key"] = _digest_key(idempotency_key)
+        self.append(record)
         return timestamp
 
     def record_denied_create(
@@ -163,16 +173,18 @@ class RunsAudit:
         agent: str,
         prompt: str,
         reason: str,
+        idempotency_key: str | None = None,
     ) -> None:
-        self.append(
-            {
-                "time": datetime.now(UTC).isoformat(),
-                "actor": "local-cli",
-                "action": "create",
-                "outcome": "denied",
-                "reason": reason,
-                "repo": repo,
-                "agent": agent,
-                "prompt": digest_text(prompt),
-            }
-        )
+        record: dict[str, object] = {
+            "time": datetime.now(UTC).isoformat(),
+            "actor": "local-cli",
+            "action": "create",
+            "outcome": "denied",
+            "reason": reason,
+            "repo": repo,
+            "agent": agent,
+            "prompt": digest_text(prompt),
+        }
+        if idempotency_key is not None:
+            record["idempotency_key"] = _digest_key(idempotency_key)
+        self.append(record)
