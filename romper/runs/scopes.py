@@ -213,8 +213,7 @@ def _signal(record: ScopeRecord, cgroup_root: Path, grace: float) -> StopResult:
         if killed is None or killed.returncode:
             state = _read_unit(record, cgroup_root)
             if isinstance(state, Gone) or (
-                isinstance(state, Owned)
-                and _cgroup(cgroup_root, record.unit) == "empty"
+                isinstance(state, Owned) and _drained(record, cgroup_root)
             ):
                 return Drained()
             return Refused(f"systemctl kill {name} failed and the scope is not empty")
