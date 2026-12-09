@@ -3,8 +3,9 @@ set -euo pipefail
 
 # Usage: uninstall.sh STAGE [--cloudflare]
 # romper uninstall HOST runs this on the host as root. It removes what romper
-# installed and leaves the romper account and its home, the packages romper
-# installed (listed in /var/lib/romper/packages) and Tailscale in place.
+# installed and leaves the romper, romper-tunnel and romper-run accounts, the
+# romper home, the packages romper installed (listed in
+# /var/lib/romper/packages) and Tailscale in place.
 
 stage=${1:?usage: uninstall.sh STAGE [--cloudflare]}
 cloudflare=0
@@ -124,5 +125,5 @@ else
   rm -f "$ETC/romper.env" "$ETC/nftables.nft"
   log "Kept $ETC: settings, secrets and the Cloudflare record, for a later setup or uninstall --cloudflare."
 fi
-log 'Kept the romper account and its home, the packages romper installed, and Tailscale.'
+log 'Kept the romper, romper-tunnel and romper-run accounts, the romper home, the packages romper installed, and Tailscale.'
 log 'Kept the apps installed as packages and their /etc/default files, which keep their vendors from adding apt sources. Remove an app first with romper apps remove ID on the host.'
