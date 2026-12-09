@@ -1,0 +1,461 @@
+"""Crash recovery: a restarted run daemon settles what the dead one owned."""
+
+import json
+import os
+import signal
+import subprocess
+from pathlib import Path
+
+import pytest
+from conftest import CLI_TIMEOUT_SECONDS, RunDaemon
+from test_runs_core_e2e import (
+    FIXTURE_PARTIAL_FILE,
+    LocalRunsEnv,
+    _cli_output,
+    _cli_payload,
+    _fault_launcher,
+    _finish_cli,
+    _git_store,
+    _json_payload,
+    _kill_leftover_group,
+    _observer_lines,
+    _read_audit_records,
+    _read_runs_table,
+    _ref_exists,
+    _run_git_bytes,
+    _run_id_args,
+    _seed_hold_scratch_repo,
+    _spawn_cli,
+    _start_background_run,
+    _wait_for_hold_ready,
+    _wait_for_observer_line,
+    _wait_for_run_state,
+    _wait_group_gone,
+)
+from test_runs_daemon_e2e import _held_daemon_lock
+
+from romper.runs import daemon as daemon_mod
+
+pytest_plugins = ["test_runs_core_e2e"]
+
+LATEST_REF = "refs/romper/latest"
+SENTINEL = "SYNTHETIC-OUTSIDE-SECRET"
+RECOVERY_WAIT_SECONDS = 60.0
+
+
+@pytest.fixture
+def runs_env(unserved_runs_env: LocalRunsEnv) -> LocalRunsEnv:
+    """Every test here starts its own daemon, crashes it, and starts another."""
+    return unserved_runs_env
+
+
+def _start(run_daemon, runs_env: LocalRunsEnv, **kwargs: object) -> RunDaemon:
+    return run_daemon(runs_env.local_root, runs_env.config_path, **kwargs)
+
+
+def _crash(served: RunDaemon) -> None:
+    """Crash one daemon: SIGKILL its exact PID, never a pattern."""
+    assert served.proc.poll() is None, served.output()
+    os.kill(served.proc.pid, signal.SIGKILL)
+    served.proc.wait(timeout=CLI_TIMEOUT_SECONDS)
+
+
+def _run_dir(runs_env: LocalRunsEnv, run_id: str) -> Path:
+    return runs_env.state_dir / "runs" / run_id
+
+
+def _row(runs_env: LocalRunsEnv, run_id: str) -> dict[str, object]:
+    rows = [
+        row
+        for row in _read_runs_table(runs_env.state_dir / "runs.sqlite3")
+        if row["run_id"] == run_id
+    ]
+    assert len(rows) == 1, rows
+    return rows[0]
+
+
+def _show(runs_env: LocalRunsEnv, run_id: str) -> dict[str, object]:
+    result, payload = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+    assert result.returncode == 0, _cli_output(result)
+    return payload
+
+
+def _finished_event(payload: dict[str, object]) -> dict[str, object]:
+    events = payload["events"]
+    assert isinstance(events, list) and events, payload
+    last = events[-1]
+    assert isinstance(last, dict) and last["type"] == "run.finished", events
+    body = last["payload"]
+    assert isinstance(body, dict), last
+    return body
+
+
+def _recovery_records(runs_env: LocalRunsEnv) -> list[dict[str, object]]:
+    _, records = _read_audit_records(runs_env.audit_log)
+    return [record for record in records if record.get("actor") == "daemon"]
+
+
+def _all_objects(runs_env: LocalRunsEnv, snapshots_git: Path) -> bytes:
+    return _run_git_bytes(
+        runs_env.local_root,
+        "--git-dir",
+        str(snapshots_git),
+        "cat-file",
+        "--batch-all-objects",
+        "--batch",
+        ceiling=runs_env.local_root,
+    )
+
+
+def test_restart_interrupts_running_run_with_verified_snapshot(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """A run still running when its daemon dies becomes interrupted with a
+    verified snapshot of the worker's partial work, and can resume."""
+    _seed_hold_scratch_repo(runs_env)
+    first = _start(run_daemon, runs_env)
+    assert first.notify == "READY=1", first.output()
+    run_id = _start_background_run(runs_env, "SYNTHETIC-RECOVERY-RUNNING")
+    pids = _wait_for_hold_ready(runs_env, run_id)
+    _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+
+    _crash(first)
+    # The worker reads EOF on its stdin when the daemon's pipe closes, so it
+    # drains its own child and exits. That frees the run's worker lock.
+    assert _wait_group_gone(pids, timeout=CLI_TIMEOUT_SECONDS) == []
+
+    second = _start(run_daemon, runs_env)
+    assert second.notify == "READY=1", second.output()
+
+    # Recovery runs before READY=1, so the run is already settled.
+    payload = _show(runs_env, run_id)
+    assert payload["state"] == "interrupted", payload
+    assert payload["snapshot_status"] == "verified", payload
+    assert payload["resumable"] is True, payload
+    revision = payload["revision_sha"]
+    assert isinstance(revision, str), payload
+
+    snapshots_git = _run_dir(runs_env, run_id) / "snapshots.git"
+    assert (
+        _git_store(runs_env, snapshots_git, "rev-parse", "--verify", LATEST_REF).strip()
+        == revision
+    )
+    listed = _git_store(runs_env, snapshots_git, "ls-tree", "--name-only", revision)
+    assert FIXTURE_PARTIAL_FILE in listed.split(), listed
+    assert _finished_event(payload) == {
+        "status": "interrupted",
+        "snapshot_status": "verified",
+        "revision_sha": revision,
+        "tree_sha": payload["tree_sha"],
+    }
+    records = _recovery_records(runs_env)
+    assert [record["action"] for record in records] == ["recover"], records
+    assert records[0]["run_id"] == run_id, records
+    assert records[0]["outcome"] == "interrupted", records
+    assert records[0]["repo"] == "scratch", records
+
+
+def test_restart_fails_run_that_died_before_worktree_ready(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A run whose daemon died before its worktree was ready has nothing to
+    snapshot, so it fails and cannot resume."""
+    observer = tmp_path / "hold-after-claim.jsonl"
+    never = tmp_path / "release-that-never-appears"
+    gated = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("hold_after_claim", observer, never),
+    )
+    assert gated.notify == "READY=1", gated.output()
+    run_id = _start_background_run(runs_env, "SYNTHETIC-RECOVERY-STARTING")
+    _wait_for_observer_line(observer, {"fault": "hold_after_claim", "run_id": run_id})
+    _wait_for_run_state(runs_env, run_id, frozenset({"starting"}))
+    assert _row(runs_env, run_id)["worktree_ready"] == 0, _row(runs_env, run_id)
+
+    _crash(gated)
+    second = _start(run_daemon, runs_env)
+    assert second.notify == "READY=1", second.output()
+
+    payload = _show(runs_env, run_id)
+    assert payload["state"] == "failed", payload
+    assert payload["snapshot_status"] == "failed", payload
+    assert payload["resumable"] is False, payload
+    assert payload["revision_sha"] is None, payload
+    assert payload["tree_sha"] is None, payload
+    assert _finished_event(payload) == {
+        "status": "failed",
+        "reason": "daemon_crashed",
+        "snapshot_status": "failed",
+    }
+    assert not _run_dir(runs_env, run_id).exists(), "no workspace was ever built"
+    assert [record["outcome"] for record in _recovery_records(runs_env)] == ["failed"]
+
+
+def test_restart_settles_stopping_run_as_stopped(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A stop that the dead daemon never served is honoured by the next one:
+    the run snapshots and settles stopped."""
+    _seed_hold_scratch_repo(runs_env)
+    observer = tmp_path / "ignore-stop.jsonl"
+    gated = _start(
+        run_daemon, runs_env, launcher=_fault_launcher("ignore_stop", observer)
+    )
+    assert gated.notify == "READY=1", gated.output()
+    run_id = _start_background_run(runs_env, "SYNTHETIC-RECOVERY-STOPPING")
+    pids = _wait_for_hold_ready(runs_env, run_id)
+
+    stop = _spawn_cli(runs_env, _run_id_args(runs_env, "stop", run_id))
+    try:
+        _wait_for_run_state(runs_env, run_id, frozenset({"stopping"}))
+        _wait_for_observer_line(observer, {"fault": "ignore_stop"})
+        _crash(gated)
+        assert _wait_group_gone(pids, timeout=CLI_TIMEOUT_SECONDS) == []
+        stopped = _finish_cli(stop)
+    finally:
+        _kill_leftover_group(pids)
+    assert stopped.returncode == 1, _cli_output(stopped)
+    assert _json_payload(stopped)["error"] == "worker_unavailable"
+
+    second = _start(run_daemon, runs_env)
+    assert second.notify == "READY=1", second.output()
+    payload = _show(runs_env, run_id)
+    assert payload["state"] == "stopped", payload
+    assert payload["snapshot_status"] == "verified", payload
+    assert payload["resumable"] is True, payload
+    revision = payload["revision_sha"]
+    snapshots_git = _run_dir(runs_env, run_id) / "snapshots.git"
+    assert (
+        _git_store(runs_env, snapshots_git, "rev-parse", "--verify", LATEST_REF).strip()
+        == revision
+    )
+    assert _finished_event(payload)["status"] == "stopped"
+    assert [record["outcome"] for record in _recovery_records(runs_env)] == ["stopped"]
+
+
+def test_restart_fails_closed_on_unsafe_recovery_snapshot(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A worktree that cannot be snapshotted safely fails the run and
+    publishes nothing."""
+    _seed_hold_scratch_repo(runs_env)
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text(f"{SENTINEL}\n", encoding="utf-8")
+    first = _start(run_daemon, runs_env)
+    assert first.notify == "READY=1", first.output()
+    run_id = _start_background_run(runs_env, "SYNTHETIC-RECOVERY-UNSAFE")
+    pids = _wait_for_hold_ready(runs_env, run_id)
+
+    worktree = _run_dir(runs_env, run_id) / "worktree"
+    (worktree / "escape.txt").symlink_to(outside)
+
+    _crash(first)
+    assert _wait_group_gone(pids, timeout=CLI_TIMEOUT_SECONDS) == []
+    second = _start(run_daemon, runs_env)
+    assert second.notify == "READY=1", second.output()
+
+    payload = _show(runs_env, run_id)
+    assert payload["state"] == "failed", payload
+    assert payload["snapshot_status"] == "failed", payload
+    assert payload["resumable"] is False, payload
+    assert payload["revision_sha"] is None, payload
+    assert _finished_event(payload) == {
+        "status": "failed",
+        "reason": "snapshot_unsafe",
+        "snapshot_status": "failed",
+    }
+    snapshots_git = _run_dir(runs_env, run_id) / "snapshots.git"
+    assert not _ref_exists(runs_env, snapshots_git, LATEST_REF)
+    assert SENTINEL.encode("utf-8") not in _all_objects(runs_env, snapshots_git)
+    assert str(outside).encode("utf-8") not in _all_objects(runs_env, snapshots_git)
+
+
+def test_restart_runs_runs_left_queued(runs_env: LocalRunsEnv, run_daemon) -> None:
+    """Recovery settles nothing that never started: a queued run waits for the
+    new daemon to claim it."""
+    with _held_daemon_lock(runs_env):
+        first_id = _start_background_run(runs_env, "SYNTHETIC-RECOVERY-QUEUED-1")
+        second_id = _start_background_run(runs_env, "SYNTHETIC-RECOVERY-QUEUED-2")
+        for run_id in (first_id, second_id):
+            assert _row(runs_env, run_id)["state"] == "queued"
+
+    served = _start(run_daemon, runs_env)
+    assert served.notify == "READY=1", served.output()
+    for run_id in (first_id, second_id):
+        payload = _wait_for_run_state(
+            runs_env,
+            run_id,
+            frozenset({"completed"}),
+            timeout=RECOVERY_WAIT_SECONDS,
+        )
+        assert payload["snapshot_status"] == "verified", payload
+    assert _recovery_records(runs_env) == []
+
+
+def test_daemon_refuses_to_start_when_recovery_cannot_be_audited(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """With no writable audit log the daemon changes no row and never reports
+    ready, so nothing is recovered unrecorded."""
+    _seed_hold_scratch_repo(runs_env)
+    first = _start(run_daemon, runs_env)
+    assert first.notify == "READY=1", first.output()
+    run_id = _start_background_run(runs_env, "SYNTHETIC-RECOVERY-AUDIT")
+    pids = _wait_for_hold_ready(runs_env, run_id)
+    _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+    _crash(first)
+    assert _wait_group_gone(pids, timeout=CLI_TIMEOUT_SECONDS) == []
+
+    audit_bytes = runs_env.audit_log.read_bytes()
+    runs_env.audit_log.chmod(0o400)
+    try:
+        refused = _start(run_daemon, runs_env)
+        assert refused.notify is None, refused.output()
+        assert refused.proc.poll() == 1, refused.output()
+        assert json.loads(refused.stdout())["error"] == "audit_unavailable", (
+            refused.output()
+        )
+    finally:
+        runs_env.audit_log.chmod(0o600)
+    assert runs_env.audit_log.read_bytes() == audit_bytes
+
+    row = _row(runs_env, run_id)
+    assert row["state"] == "running", row
+    assert row["snapshot_status"] == "pending", row
+    assert row["resumable"] == 0, row
+
+    # The control: with the audit log writable the same restart recovers it.
+    third = _start(run_daemon, runs_env)
+    assert third.notify == "READY=1", third.output()
+    payload = _show(runs_env, run_id)
+    assert payload["state"] == "interrupted", payload
+    assert payload["snapshot_status"] == "verified", payload
+    assert [record["outcome"] for record in _recovery_records(runs_env)] == [
+        "interrupted"
+    ]
+
+
+def test_show_recovers_wal_after_writer_killed_mid_transaction(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A read answers from the last committed state after a writer dies inside
+    a write transaction."""
+    observer = tmp_path / "hold-in-write-tx.jsonl"
+    never = tmp_path / "release-that-never-appears"
+    gated = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("hold_in_write_tx", observer, never),
+    )
+    assert gated.notify == "READY=1", gated.output()
+    run_id = _start_background_run(runs_env, "SYNTHETIC-WAL-MID-TRANSACTION")
+    _wait_for_observer_line(observer, {"fault": "hold_in_write_tx"})
+    _crash(gated)
+
+    payload = _show(runs_env, run_id)
+    assert payload["state"] == "starting", payload
+    assert payload["snapshot_status"] == "pending", payload
+    types = [event["type"] for event in payload["events"]]
+    assert types == ["run.queued"], types
+
+
+def test_show_rebuilds_a_wal_index_only_a_writer_can_rebuild(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """SQLite on a root romper accepts never returned SQLITE_READONLY_RECOVERY
+    in testing, so the gate raises it for the first read-only open. The read
+    opens the database read-write once to recover the WAL, then answers (#45).
+    """
+    served = _start(run_daemon, runs_env)
+    assert served.notify == "READY=1", served.output()
+    run_id = _start_background_run(runs_env, "SYNTHETIC-WAL-INDEX", "--wait")
+    observer = tmp_path / "readonly-recovery.jsonl"
+    shown = subprocess.run(
+        [
+            *_fault_launcher("readonly_recovery", observer),
+            *_run_id_args(runs_env, "show", run_id),
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        timeout=CLI_TIMEOUT_SECONDS,
+        check=False,
+    )
+    assert shown.returncode == 0, _cli_output(shown)
+    payload = json.loads(shown.stdout)
+    assert payload["run_id"] == run_id, payload
+    assert payload["state"] == "completed", payload
+    assert _observer_lines(observer) == [
+        {"fault": "readonly_recovery", "open_calls": 1},
+        {"fault": "readonly_recovery", "recovered": True},
+        {"fault": "readonly_recovery", "open_calls": 2},
+    ]
+
+
+ROWS = (
+    # state, worktree_ready, drain, snapshot, settle
+    ("queued", False, "not_needed", "not_needed", None),
+    ("starting", False, "free", "not_needed", ("failed", "failed", 0)),
+    ("starting", True, "free", "verified", ("interrupted", "verified", 1)),
+    ("running", True, "free", "verified", ("interrupted", "verified", 1)),
+    ("stopping", True, "free", "verified", ("stopped", "verified", 1)),
+    ("stopping", False, "free", "not_needed", ("stopped", "pending", 0)),
+    ("starting", True, "held", "not_needed", ("failed", "failed", 0)),
+    ("running", True, "held", "not_needed", ("failed", "failed", 0)),
+    ("stopping", True, "held", "not_needed", ("failed", "failed", 0)),
+    ("starting", True, "free", "failed", ("failed", "failed", 0)),
+    ("running", True, "free", "failed", ("failed", "failed", 0)),
+    ("stopping", True, "free", "failed", ("failed", "failed", 0)),
+)
+
+
+@pytest.mark.parametrize(("state", "ready", "drain", "snapshot", "settle"), ROWS)
+def test_recovery_decides_one_row(
+    state: str,
+    ready: bool,
+    drain: str,
+    snapshot: str,
+    settle: tuple[str, str, int] | None,
+) -> None:
+    """One row of the recovery table, with no disk and no daemon."""
+    decided = daemon_mod.decide(
+        state=state,
+        worktree_ready=ready,
+        drain=daemon_mod.Drain(drain),
+        snapshot=daemon_mod.Snapshot(snapshot),
+    )
+    if settle is None:
+        assert decided is None
+        return
+    assert decided is not None
+    assert (decided.state, decided.snapshot_status, decided.resumable) == settle
+
+
+@pytest.mark.parametrize(
+    ("state", "ready", "expected"),
+    (
+        ("queued", False, False),
+        ("starting", False, False),
+        ("starting", True, True),
+        ("running", True, True),
+        ("stopping", True, True),
+        ("stopping", False, False),
+    ),
+)
+def test_recovery_snapshots_only_a_ready_worktree(
+    state: str, ready: bool, expected: bool
+) -> None:
+    assert daemon_mod.needs_snapshot(state, ready) is expected
+
+
+@pytest.mark.parametrize("state", ("completed", "interrupted", "stopped", "failed"))
+def test_recovery_refuses_a_settled_state(state: str) -> None:
+    """A settled run is never recovered, so the table has no row for one."""
+    with pytest.raises(ValueError):
+        daemon_mod.decide(
+            state=state,
+            worktree_ready=True,
+            drain=daemon_mod.Drain.FREE,
+            snapshot=daemon_mod.Snapshot.VERIFIED,
+        )

@@ -19,6 +19,7 @@ RUN_PATH_NAMES = frozenset(
         "logs",
         "runs.sqlite3",
         "daemon.lock",
+        "worker.lock",
         "runs-audit.jsonl",
         "runs-audit.jsonl.1",
         "snapshots.git",
@@ -109,6 +110,7 @@ def test_the_check_finds_the_layout_paths():
         "logs",
         "runs.sqlite3",
         "daemon.lock",
+        "worker.lock",
         "runs-audit.jsonl",
     ):
         assert any(hit.endswith(f": {name!r}") for hit in found), name

@@ -197,6 +197,82 @@ def _install_short_fixture_timeout(observer_path: Path) -> None:
     )
 
 
+def _install_ignore_stop(observer_path: Path) -> None:
+    """Hide every stop request from the run thread, so the row stays stopping
+    with the worker still held."""
+    from romper.runs.store import RunStore
+
+    def wrapped_is_stop_requested(self: object, run_id: str) -> bool:
+        _append_observer_line(observer_path, {"fault": "ignore_stop", "run_id": run_id})
+        return False
+
+    RunStore.is_stop_requested = wrapped_is_stop_requested  # type: ignore[method-assign]
+
+
+def _install_hold_in_write_tx(observer_path: Path, release: Path) -> None:
+    """Hold the first write transaction open after it has written, until the
+    release file exists."""
+    import time
+
+    from romper.runs import store
+
+    original_insert = store._insert_event
+    held = False
+
+    def wrapped_insert(conn: object, **kwargs: object) -> object:
+        nonlocal held
+        seq = original_insert(conn, **kwargs)  # type: ignore[arg-type]
+        if not held:
+            held = True
+            _append_observer_line(
+                observer_path,
+                {
+                    "fault": "hold_in_write_tx",
+                    "run_id": kwargs.get("run_id"),
+                    "event_type": kwargs.get("event_type"),
+                },
+            )
+            deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+            while not release.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+        return seq
+
+    store._insert_event = wrapped_insert
+
+
+def _install_readonly_recovery(observer_path: Path) -> None:
+    """Fail the first read-only open the way SQLite reports a WAL index only a
+    writer can rebuild (#45)."""
+    import sqlite3
+
+    from romper.runs import store
+
+    original_open = store._open_read_tx
+    original_recover = store._recover_wal
+    calls = 0
+
+    def wrapped_open(database: Path) -> object:
+        nonlocal calls
+        calls += 1
+        _append_observer_line(
+            observer_path, {"fault": "readonly_recovery", "open_calls": calls}
+        )
+        if calls == 1:
+            error = sqlite3.OperationalError("attempt to write a readonly database")
+            error.sqlite_errorname = "SQLITE_READONLY_RECOVERY"
+            raise error
+        return original_open(database)
+
+    def wrapped_recover(database: Path) -> None:
+        _append_observer_line(
+            observer_path, {"fault": "readonly_recovery", "recovered": True}
+        )
+        original_recover(database)
+
+    store._open_read_tx = wrapped_open
+    store._recover_wal = wrapped_recover
+
+
 def _install_settle_before_create_returns(observer_path: Path) -> None:
     """Hold create after its run row commits until the run settles."""
     import time
@@ -379,6 +455,9 @@ def main(argv: list[str] | None = None) -> int:
             "append_event_error",
             "publish_then_raise",
             "short_fixture_timeout",
+            "ignore_stop",
+            "hold_in_write_tx",
+            "readonly_recovery",
             "settle_before_create_returns",
             "thread_start_fails",
             "schema_race",
@@ -417,6 +496,14 @@ def main(argv: list[str] | None = None) -> int:
         _install_publish_then_raise(parsed.observer)
     elif parsed.fault == "short_fixture_timeout":
         _install_short_fixture_timeout(parsed.observer)
+    elif parsed.fault == "ignore_stop":
+        _install_ignore_stop(parsed.observer)
+    elif parsed.fault == "hold_in_write_tx":
+        if parsed.target is None:
+            raise SystemExit("--fault hold_in_write_tx requires --target RELEASE_FILE")
+        _install_hold_in_write_tx(parsed.observer, parsed.target)
+    elif parsed.fault == "readonly_recovery":
+        _install_readonly_recovery(parsed.observer)
     elif parsed.fault == "settle_before_create_returns":
         _install_settle_before_create_returns(parsed.observer)
     elif parsed.fault == "thread_start_fails":
