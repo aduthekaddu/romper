@@ -280,12 +280,17 @@ owned_marker() {
 
 # preflight stops setup before it changes anything when the host already has
 # an account, home folder or command with romper's names that romper did not
-# create.
+# create, or a romper-run account in any group but its own.
 preflight() {
-  local name
-  for name in romper romper-tunnel; do
+  local name groups
+  for name in romper romper-tunnel romper-run; do
     owned_account "$name" || true
   done
+  if id romper-run >/dev/null 2>&1; then
+    groups=$(id -nG romper-run)
+    [[ $groups == romper-run ]] ||
+      die "romper-run must be in its own group only, but its groups are $groups. Remove it from the others, then run setup again."
+  fi
   if id romper >/dev/null 2>&1; then
     private_home romper "$HOMES/romper"
   elif [[ -e $HOMES/romper ]]; then
