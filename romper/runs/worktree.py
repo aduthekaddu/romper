@@ -9,13 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from romper.runs import (
-    RESERVED_LOCAL_DIRS,
     RunError,
     open_private_subdir,
-    open_validated_local_root,
     valid_sha40,
-    verify_local_root_path,
 )
+from romper.runs.layout import HOME, SNAPSHOTS, WORKTREE, RunsLayout
 
 GIT_TIMEOUT_SECONDS = 15.0
 MAX_SNAPSHOT_FILES = 10_000
@@ -1334,20 +1332,20 @@ def _validate_source_git_dir_fd(git_dir_fd: int, *, is_bare: bool) -> None:
 
 
 def _preflight_source_git_dir_from_root(
+    layout: RunsLayout,
     root_fd: int,
-    resolved_root: Path,
     src_git_dir: Path,
 ) -> None:
     if not src_git_dir.is_absolute() or ".." in src_git_dir.parts:
         raise RunError(
             "invalid_repo", "approved repository git directory is outside local root"
         )
-    if not src_git_dir.is_relative_to(resolved_root):
+    if not src_git_dir.is_relative_to(layout.root):
         raise RunError(
             "invalid_repo", "approved repository git directory is outside local root"
         )
-    rel_parts = src_git_dir.relative_to(resolved_root).parts
-    if not rel_parts or rel_parts[0] in RESERVED_LOCAL_DIRS:
+    rel_parts = src_git_dir.relative_to(layout.root).parts
+    if not rel_parts or rel_parts[0] in layout.reserved_dirs:
         raise RunError(
             "invalid_repo",
             "approved repository git directory must live outside logs/ and state/",
@@ -1371,27 +1369,26 @@ def _preflight_source_git_dir_from_root(
 
 
 def resolve_source_repo(
-    root_fd: int,
-    resolved_root: Path,
+    layout: RunsLayout,
     repo_path: Path,
 ) -> tuple[Path, str]:
-    verify_local_root_path(root_fd, resolved_root)
+    layout.verify_root()
     if not repo_path.is_absolute() or ".." in repo_path.parts:
         raise RunError(
             "invalid_repo", "approved repository path must be inside the local root"
         )
-    if not repo_path.is_relative_to(resolved_root):
+    if not repo_path.is_relative_to(layout.root):
         raise RunError(
             "invalid_repo", "approved repository path must be inside the local root"
         )
-    rel_parts = repo_path.relative_to(resolved_root).parts
-    if not rel_parts or rel_parts[0] in RESERVED_LOCAL_DIRS:
+    rel_parts = repo_path.relative_to(layout.root).parts
+    if not rel_parts or rel_parts[0] in layout.reserved_dirs:
         raise RunError(
             "invalid_repo",
             "approved repository path must live inside the local root outside logs/ and state/",
         )
     try:
-        repo_fd = _open_dir_chain(root_fd, rel_parts)
+        repo_fd = _open_dir_chain(layout.root_fd, rel_parts)
     except OSError:
         raise RunError(
             "invalid_repo", "approved repository directory is not accessible"
@@ -1456,15 +1453,15 @@ def resolve_source_repo(
     finally:
         os.close(repo_fd)
 
-    verify_local_root_path(root_fd, resolved_root)
+    layout.verify_root()
     base_sha = _run_git_text(
         "--git-dir",
         str(src_git_dir),
         "rev-parse",
         "--verify",
         "HEAD^{commit}",
-        cwd=resolved_root,
-        ceiling=resolved_root,
+        cwd=layout.root,
+        ceiling=layout.root,
         error_code="invalid_repo",
         error_message="approved repository has no valid HEAD commit",
     ).strip()
@@ -1502,14 +1499,15 @@ def _validate_rel_path(rel_path: str) -> None:
 def validate_base_tree(
     src_git_dir: Path,
     base_sha: str,
-    ceiling: Path,
+    layout: RunsLayout,
     *,
     preflight_source: bool = True,
 ) -> None:
-    ceiling_fd = open_validated_local_root(ceiling)
+    ceiling = layout.root
+    ceiling_fd = layout.reopen_root()
     try:
         if preflight_source:
-            _preflight_source_git_dir_from_root(ceiling_fd, ceiling, src_git_dir)
+            _preflight_source_git_dir_from_root(layout, ceiling_fd, src_git_dir)
     finally:
         os.close(ceiling_fd)
     raw = _run_git_bytes(
@@ -1568,21 +1566,22 @@ def prepare_run_workspace(
     run_dir: Path,
     src_git_dir: Path,
     base_sha: str,
-    ceiling: Path,
+    layout: RunsLayout,
 ) -> tuple[Path, Path, Path]:
-    ceiling_fd = open_validated_local_root(ceiling)
+    ceiling = layout.root
+    ceiling_fd = layout.reopen_root()
     try:
         _verify_run_dir_under_root(ceiling_fd, ceiling, run_dir_fd, run_dir)
-        _preflight_source_git_dir_from_root(ceiling_fd, ceiling, src_git_dir)
+        _preflight_source_git_dir_from_root(layout, ceiling_fd, src_git_dir)
     finally:
         os.close(ceiling_fd)
 
-    home_fd = open_private_subdir(run_dir_fd, "home", create=True, exclusive=True)
+    home_fd = open_private_subdir(run_dir_fd, HOME, create=True, exclusive=True)
     os.close(home_fd)
-    home_dir = run_dir / "home"
+    home_dir = run_dir / HOME
 
-    os.mkdir("snapshots.git", 0o700, dir_fd=run_dir_fd)
-    snapshots_git = run_dir / "snapshots.git"
+    os.mkdir(SNAPSHOTS, 0o700, dir_fd=run_dir_fd)
+    snapshots_git = run_dir / SNAPSHOTS
     _run_git_bytes(
         "init",
         "--bare",
@@ -1611,10 +1610,10 @@ def prepare_run_workspace(
         cwd=run_dir,
         ceiling=ceiling,
     )
-    ceiling_fd = open_validated_local_root(ceiling)
+    ceiling_fd = layout.reopen_root()
     try:
         _verify_run_dir_under_root(ceiling_fd, ceiling, run_dir_fd, run_dir)
-        _preflight_source_git_dir_from_root(ceiling_fd, ceiling, src_git_dir)
+        _preflight_source_git_dir_from_root(layout, ceiling_fd, src_git_dir)
     finally:
         os.close(ceiling_fd)
     _run_git_bytes(
@@ -1644,9 +1643,9 @@ def prepare_run_workspace(
             "invalid_repo",
             "source repository HEAD changed while seeding snapshot store",
         )
-    validate_base_tree(snapshots_git, base_sha, ceiling, preflight_source=False)
+    validate_base_tree(snapshots_git, base_sha, layout, preflight_source=False)
 
-    worktree = run_dir / "worktree"
+    worktree = run_dir / WORKTREE
     _run_git_bytes(
         "clone",
         "--local",
@@ -1662,7 +1661,7 @@ def prepare_run_workspace(
         error_message="could not create isolated worker clone",
     )
     wt_fd = os.open(
-        "worktree",
+        WORKTREE,
         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
         dir_fd=run_dir_fd,
     )
@@ -1893,18 +1892,18 @@ def _walk_worktree_hash(
 def _verify_snapshots_store(
     run_dir_fd: int,
     run_dir: Path,
-    ceiling: Path,
+    layout: RunsLayout,
     *,
     unsafe_error: bool = False,
 ) -> Path:
-    ceiling_fd = open_validated_local_root(ceiling)
+    ceiling_fd = layout.reopen_root()
     try:
-        _verify_run_dir_under_root(ceiling_fd, ceiling, run_dir_fd, run_dir)
+        _verify_run_dir_under_root(ceiling_fd, layout.root, run_dir_fd, run_dir)
     finally:
         os.close(ceiling_fd)
 
     try:
-        snaps_fd = open_private_subdir(run_dir_fd, "snapshots.git", create=False)
+        snaps_fd = open_private_subdir(run_dir_fd, SNAPSHOTS, create=False)
     except OSError:
         if unsafe_error:
             raise SnapshotUnsafeError(
@@ -1915,21 +1914,22 @@ def _verify_snapshots_store(
             "trusted snapshot store is missing or unsafe",
         ) from None
     os.close(snaps_fd)
-    return run_dir / "snapshots.git"
+    return run_dir / SNAPSHOTS
 
 
 def capture_snapshot(
     run_dir_fd: int,
     run_dir: Path,
     parent_sha: str,
-    ceiling: Path,
+    layout: RunsLayout,
 ) -> SnapshotResult:
+    ceiling = layout.root
     if not valid_sha40(parent_sha):
         raise SnapshotUnsafeError("trusted snapshot parent commit is invalid")
     snapshots_git = _verify_snapshots_store(
         run_dir_fd,
         run_dir,
-        ceiling,
+        layout,
         unsafe_error=True,
     )
     verified_parent = _run_git_text(
@@ -1946,7 +1946,7 @@ def capture_snapshot(
 
     try:
         wt_fd = os.open(
-            "worktree",
+            WORKTREE,
             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
             dir_fd=run_dir_fd,
         )
@@ -1954,7 +1954,7 @@ def capture_snapshot(
         raise SnapshotUnsafeError("worker checkout is missing or unsafe") from None
     try:
         wt_info = os.fstat(wt_fd)
-        if not stat.S_ISDIR(wt_info.st_mode) or wt_info.st_uid != os.geteuid():
+        if not stat.S_ISDIR(wt_info.st_mode) or wt_info.st_uid != layout.worker_uid:
             raise SnapshotUnsafeError("worker checkout ownership is invalid")
         wt_key = (wt_info.st_dev, wt_info.st_ino)
         _walk_worktree_validate(wt_fd, (), {wt_key}, [0])
@@ -2042,11 +2042,12 @@ def publish_snapshot_refs(
     run_dir_fd: int,
     run_dir: Path,
     revision_sha: str,
-    ceiling: Path,
+    layout: RunsLayout,
 ) -> None:
+    ceiling = layout.root
     if not valid_sha40(revision_sha):
         raise RunError("git_failed", "snapshot commit id is invalid")
-    snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, ceiling)
+    snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, layout)
     verified_commit = _run_git_text(
         "--git-dir",
         str(snapshots_git),
@@ -2082,11 +2083,12 @@ def clear_snapshot_refs(
     run_dir_fd: int,
     run_dir: Path,
     revision_sha: str,
-    ceiling: Path,
+    layout: RunsLayout,
 ) -> None:
+    ceiling = layout.root
     if not valid_sha40(revision_sha):
         return
-    snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, ceiling)
+    snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, layout)
     existing = _run_git_text(
         "--git-dir",
         str(snapshots_git),

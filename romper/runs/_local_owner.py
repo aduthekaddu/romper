@@ -16,7 +16,6 @@ from pathlib import Path
 
 from romper.runs import (
     RunError,
-    open_local_root,
     open_private_subdir,
     valid_run_id,
     valid_sha40,
@@ -25,14 +24,14 @@ from romper.runs.codex import (
     BACKGROUND_FIXTURE_TIMEOUT_SECONDS,
     CodexFixtureSession,
 )
-from romper.runs.store import SHA256_HEX_RE, STATE_DIR, RunStore
+from romper.runs.layout import HOME, WORKTREE, RunsLayout
+from romper.runs.store import SHA256_HEX_RE, RunStore
 from romper.runs.worktree import (
     capture_snapshot,
     clear_snapshot_refs,
     publish_snapshot_refs,
 )
 
-RUNS_SUBDIR = "runs"
 OWNER_LOCK_FILE = "owner.lock"
 
 
@@ -67,18 +66,6 @@ def check_private_lock_file(
         info.st_ino,
     ):
         raise OSError("owner lock path changed while opening")
-
-
-def _open_run_dir(root_fd: int, run_id: str) -> int:
-    state_fd = open_private_subdir(root_fd, STATE_DIR, create=False)
-    try:
-        runs_fd = open_private_subdir(state_fd, RUNS_SUBDIR, create=False)
-    finally:
-        os.close(state_fd)
-    try:
-        return open_private_subdir(runs_fd, run_id, create=False)
-    finally:
-        os.close(runs_fd)
 
 
 def acquire_private_lock(run_dir_fd: int, filename: str, busy_message: str) -> int:
@@ -163,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
             except OSError:
                 pass
 
-    root_fd: int | None = None
+    layout: RunsLayout | None = None
     run_dir_fd: int | None = None
     lock_fd: int | None = None
     session: CodexFixtureSession | None = None
@@ -198,20 +185,20 @@ def main(argv: list[str] | None = None) -> int:
             "sha256": prompt_sha256,
         }
 
-        root_fd, resolved_root = open_local_root(parsed.local_root)
-        run_dir_fd = _open_run_dir(root_fd, run_id)
-        run_dir = resolved_root / STATE_DIR / RUNS_SUBDIR / run_id
-        worktree_fd = open_private_subdir(run_dir_fd, "worktree", create=False)
+        layout = RunsLayout.local(parsed.local_root)
+        run_dir_fd = layout.open_run_dir(run_id, create=False)
+        run_dir = layout.run_dir(run_id)
+        worktree_fd = open_private_subdir(run_dir_fd, WORKTREE, create=False)
         os.close(worktree_fd)
-        home_fd = open_private_subdir(run_dir_fd, "home", create=False)
+        home_fd = open_private_subdir(run_dir_fd, HOME, create=False)
         os.close(home_fd)
-        worktree = run_dir / "worktree"
-        home_dir = run_dir / "home"
+        worktree = run_dir / WORKTREE
+        home_dir = run_dir / HOME
 
         lock_fd = acquire_private_lock(
             run_dir_fd, OWNER_LOCK_FILE, "run already has an active local owner"
         )
-        store = RunStore(root_fd, resolved_root)
+        store = RunStore(layout)
         session = CodexFixtureSession.start(worktree=worktree, home_dir=home_dir)
 
         started_at = clock.now()
@@ -250,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
             run_dir_fd,
             run_dir,
             base_sha,
-            resolved_root,
+            layout,
         )
         refs_staged = False
 
@@ -262,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_dir_fd,
                 run_dir,
                 snapshot.revision_sha,
-                resolved_root,
+                layout,
             )
 
         try:
@@ -285,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
                             run_dir_fd,
                             run_dir,
                             snapshot.revision_sha,
-                            resolved_root,
+                            layout,
                         )
                 except (RunError, OSError):
                     pass
@@ -329,9 +316,9 @@ def main(argv: list[str] | None = None) -> int:
                 os.close(run_dir_fd)
             except OSError:
                 pass
-        if root_fd is not None:
+        if layout is not None:
             try:
-                os.close(root_fd)
+                os.close(layout.root_fd)
             except OSError:
                 pass
 

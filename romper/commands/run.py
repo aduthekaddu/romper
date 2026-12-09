@@ -10,12 +10,12 @@ from romper.runs import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     RunError,
     load_local_config,
-    open_local_root,
     valid_idempotency_key,
     valid_repo_slug,
     valid_run_id,
 )
 from romper.runs.audit import RunsAudit, digest_text
+from romper.runs.layout import RunsLayout
 from romper.runs.manager import LocalRunManager
 from romper.runs.store import RUN_STATES
 
@@ -154,28 +154,24 @@ def _emit_result(result: dict[str, object], *, as_json: bool) -> int:
 
 
 def run(args: argparse.Namespace) -> int:
-    root_fd: int | None = None
+    layout: RunsLayout | None = None
     try:
         if args.action == "show":
             if not valid_run_id(args.run_id):
                 raise RunError("invalid_run_id", "run id is invalid")
-            root_fd, resolved_root = open_local_root(args.local_root)
-            result = LocalRunManager(root_fd, resolved_root).show(args.run_id)
+            layout = RunsLayout.local(args.local_root)
+            result = LocalRunManager(layout).show(args.run_id)
             return _emit_result(result, as_json=args.json)
 
         if args.action == "list":
             if args.repo is not None and args.config is None:
                 raise RunError("config_required", "--repo needs --config")
-            root_fd, resolved_root = open_local_root(args.local_root)
+            layout = RunsLayout.local(args.local_root)
             if args.config is not None:
-                settings = load_local_config(
-                    root_fd, args.local_root, resolved_root, args.config
-                )
+                settings = load_local_config(layout, args.local_root, args.config)
                 if args.repo is not None and args.repo != settings.slug:
                     raise RunError("repo_not_allowed", "repository is not allowed")
-            runs = LocalRunManager(root_fd, resolved_root).list_runs(
-                repo=args.repo, state=args.state
-            )
+            runs = LocalRunManager(layout).list_runs(repo=args.repo, state=args.state)
             if args.json:
                 print(json.dumps({"runs": runs}))
             else:
@@ -186,11 +182,11 @@ def run(args: argparse.Namespace) -> int:
         if args.action == "stop":
             if not valid_run_id(args.run_id):
                 raise RunError("invalid_run_id", "run id is invalid")
-            root_fd, resolved_root = open_local_root(args.local_root)
-            manager = LocalRunManager(root_fd, resolved_root)
+            layout = RunsLayout.local(args.local_root)
+            manager = LocalRunManager(layout)
             repo = str(manager.show(args.run_id)["repo"])
             try:
-                RunsAudit(root_fd).record_stop(run_id=args.run_id, repo=repo)
+                RunsAudit(layout).record_stop(run_id=args.run_id, repo=repo)
             except (OSError, ValueError):
                 raise RunError(
                     "audit_unavailable",
@@ -202,11 +198,9 @@ def run(args: argparse.Namespace) -> int:
         if args.action != "create":
             raise RunError("unsupported_action", "unsupported run action")
 
-        root_fd, resolved_root = open_local_root(args.local_root)
-        settings = load_local_config(
-            root_fd, args.local_root, resolved_root, args.config
-        )
-        audit = RunsAudit(root_fd)
+        layout = RunsLayout.local(args.local_root)
+        settings = load_local_config(layout, args.local_root, args.config)
+        audit = RunsAudit(layout)
         approved = args.repo == settings.slug
         key_valid = args.idempotency_key is None or valid_idempotency_key(
             args.idempotency_key
@@ -254,7 +248,7 @@ def run(args: argparse.Namespace) -> int:
                 "printable non-whitespace ASCII characters",
             )
 
-        manager = LocalRunManager(root_fd, resolved_root)
+        manager = LocalRunManager(layout)
         if args.wait:
             result = manager.create_and_wait(
                 settings=settings,
@@ -280,5 +274,5 @@ def run(args: argparse.Namespace) -> int:
             as_json=args.json,
         )
     finally:
-        if root_fd is not None:
-            os.close(root_fd)
+        if layout is not None:
+            os.close(layout.root_fd)

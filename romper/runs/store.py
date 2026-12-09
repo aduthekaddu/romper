@@ -11,20 +11,16 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 
 from romper.runs import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     RunError,
-    open_private_subdir,
     valid_idempotency_key,
     valid_sha40,
-    verify_local_root_path,
 )
+from romper.runs.layout import DATABASE, RunsLayout
 
-STATE_DIR = "state"
-DB_FILE = "runs.sqlite3"
-DB_SIDECARS = (f"{DB_FILE}-wal", f"{DB_FILE}-shm", f"{DB_FILE}-journal")
+DB_SIDECARS = (f"{DATABASE}-wal", f"{DATABASE}-shm", f"{DATABASE}-journal")
 LOCAL_CLI_ACTOR = "local-cli"
 BUSY_TIMEOUT_MS = 10_000
 BUSY_RETRY_SECONDS = 10.0
@@ -454,34 +450,34 @@ def _insert_event(
 
 
 class RunStore:
-    def __init__(self, root_fd: int, resolved_root: Path) -> None:
-        self.root_fd = root_fd
-        self.resolved_root = resolved_root
-        self.db_path = resolved_root / STATE_DIR / DB_FILE
+    def __init__(self, layout: RunsLayout) -> None:
+        self.layout = layout
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
-        verify_local_root_path(self.root_fd, self.resolved_root)
-        state_fd = open_private_subdir(self.root_fd, STATE_DIR, create=True)
+        self.layout.verify_root()
+        state_fd = self.layout.open_state_dir(create=True)
         try:
             for sidecar in DB_SIDECARS:
                 _check_sidecar(state_fd, sidecar)
             db_fd = os.open(
-                DB_FILE,
+                DATABASE,
                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
                 0o600,
                 dir_fd=state_fd,
             )
             try:
-                _check_private_db_file(db_fd, state_fd, DB_FILE)
+                _check_private_db_file(db_fd, state_fd, DATABASE)
             finally:
                 os.close(db_fd)
         finally:
             os.close(state_fd)
 
-        verify_local_root_path(self.root_fd, self.resolved_root)
+        self.layout.verify_root()
         try:
-            conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
+            conn = sqlite3.connect(
+                self.layout.database, timeout=10, isolation_level=None
+            )
         except sqlite3.Error:
             raise RunError(
                 "store_unavailable", "runs database could not be opened"
@@ -520,9 +516,9 @@ class RunStore:
                     raise
 
     def _has_verified_read_db(self) -> bool:
-        verify_local_root_path(self.root_fd, self.resolved_root)
+        self.layout.verify_root()
         try:
-            state_fd = open_private_subdir(self.root_fd, STATE_DIR, create=False)
+            state_fd = self.layout.open_state_dir(create=False)
         except FileNotFoundError:
             return False
         try:
@@ -530,14 +526,14 @@ class RunStore:
                 _check_sidecar(state_fd, sidecar)
             try:
                 db_fd = os.open(
-                    DB_FILE,
+                    DATABASE,
                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                     dir_fd=state_fd,
                 )
             except FileNotFoundError:
                 return False
             try:
-                _check_private_db_file(db_fd, state_fd, DB_FILE)
+                _check_private_db_file(db_fd, state_fd, DATABASE)
             finally:
                 os.close(db_fd)
         finally:
@@ -550,10 +546,10 @@ class RunStore:
             yield None
             return
 
-        verify_local_root_path(self.root_fd, self.resolved_root)
+        self.layout.verify_root()
         try:
             conn = sqlite3.connect(
-                f"{self.db_path.as_uri()}?mode=ro",
+                f"{self.layout.database.as_uri()}?mode=ro",
                 uri=True,
                 timeout=10,
                 isolation_level=None,

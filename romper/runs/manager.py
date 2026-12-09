@@ -17,11 +17,9 @@ from romper.runs import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     LocalRunsConfig,
     RunError,
-    open_private_subdir,
     valid_idempotency_key,
     valid_run_id,
     valid_sha40,
-    verify_local_root_path,
 )
 from romper.runs._local_owner import (
     OWNER_LOCK_FILE,
@@ -34,10 +32,10 @@ from romper.runs.codex import (
     ensure_codex_fixture_available,
     run_codex_fixture,
 )
+from romper.runs.layout import WORKTREE, RunsLayout
 from romper.runs.store import (
     EXECUTION_MODE_BACKGROUND,
     EXECUTION_MODE_FOREGROUND,
-    STATE_DIR,
     RunStore,
 )
 from romper.runs.worktree import (
@@ -49,7 +47,6 @@ from romper.runs.worktree import (
     validate_base_tree,
 )
 
-RUNS_SUBDIR = "runs"
 LAUNCH_LOCK_FILE = "launch.lock"
 OWNER_STARTUP_TIMEOUT_SECONDS = 15.0
 OWNER_TERM_GRACE_SECONDS = GROUP_TERM_GRACE_SECONDS + 3.0
@@ -178,66 +175,37 @@ class _MonotonicClock:
 
 
 class LocalRunManager:
-    def __init__(self, root_fd: int, resolved_root: Path) -> None:
-        self.root_fd = root_fd
-        self.resolved_root = resolved_root
-        self.store = RunStore(root_fd, resolved_root)
-
-    def _create_run_dir(self, run_id: str) -> tuple[int, Path]:
-        state_fd = open_private_subdir(self.root_fd, STATE_DIR, create=True)
-        try:
-            runs_fd = open_private_subdir(state_fd, RUNS_SUBDIR, create=True)
-        finally:
-            os.close(state_fd)
-        try:
-            run_dir_fd = open_private_subdir(
-                runs_fd, run_id, create=True, exclusive=True
-            )
-        finally:
-            os.close(runs_fd)
-        return run_dir_fd, self.resolved_root / STATE_DIR / RUNS_SUBDIR / run_id
+    def __init__(self, layout: RunsLayout) -> None:
+        self.layout = layout
+        self.store = RunStore(layout)
 
     def _inspect_lock(self, run_id: str, filename: str) -> LockState:
-        verify_local_root_path(self.root_fd, self.resolved_root)
+        self.layout.verify_root()
         try:
-            state_fd = open_private_subdir(self.root_fd, STATE_DIR, create=False)
+            run_dir_fd = self.layout.open_run_dir(run_id, create=False)
         except FileNotFoundError:
             return LockState.ABSENT
         try:
             try:
-                runs_fd = open_private_subdir(state_fd, RUNS_SUBDIR, create=False)
+                lock_fd = os.open(
+                    filename,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=run_dir_fd,
+                )
             except FileNotFoundError:
                 return LockState.ABSENT
             try:
+                check_private_lock_file(lock_fd, run_dir_fd, filename)
                 try:
-                    run_dir_fd = open_private_subdir(runs_fd, run_id, create=False)
-                except FileNotFoundError:
-                    return LockState.ABSENT
-                try:
-                    try:
-                        lock_fd = os.open(
-                            filename,
-                            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                            dir_fd=run_dir_fd,
-                        )
-                    except FileNotFoundError:
-                        return LockState.ABSENT
-                    try:
-                        check_private_lock_file(lock_fd, run_dir_fd, filename)
-                        try:
-                            fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                        except BlockingIOError:
-                            return LockState.HELD
-                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                        return LockState.RELEASED
-                    finally:
-                        os.close(lock_fd)
-                finally:
-                    os.close(run_dir_fd)
+                    fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return LockState.HELD
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                return LockState.RELEASED
             finally:
-                os.close(runs_fd)
+                os.close(lock_fd)
         finally:
-            os.close(state_fd)
+            os.close(run_dir_fd)
 
     def _reserve_run(
         self,
@@ -295,15 +263,10 @@ class LocalRunManager:
                     prompt_digest,
                     clock,
                 )
-        src_git_dir, base_sha = resolve_source_repo(
-            self.root_fd,
-            self.resolved_root,
-            settings.repo_path,
-        )
+        src_git_dir, base_sha = resolve_source_repo(self.layout, settings.repo_path)
 
         run_id = secrets.token_hex(8)
-        run_dir = self.resolved_root / STATE_DIR / RUNS_SUBDIR / run_id
-        expected_worktree = run_dir / "worktree"
+        expected_worktree = self.layout.run_dir(run_id) / WORKTREE
 
         reservation = self.store.create_run(
             run_id=run_id,
@@ -376,14 +339,15 @@ class LocalRunManager:
 
         run_dir_fd: int | None = None
         try:
-            validate_base_tree(src_git_dir, base_sha, self.resolved_root)
-            run_dir_fd, created_run_dir = self._create_run_dir(run_id)
+            validate_base_tree(src_git_dir, base_sha, self.layout)
+            run_dir_fd = self.layout.open_run_dir(run_id, create=True)
+            created_run_dir = self.layout.run_dir(run_id)
             _, worktree, home_dir = prepare_run_workspace(
                 run_dir_fd,
                 created_run_dir,
                 src_git_dir,
                 base_sha,
-                self.resolved_root,
+                self.layout,
             )
             started_at = clock.now()
             message_at = clock.now()
@@ -415,7 +379,7 @@ class LocalRunManager:
                 run_dir_fd,
                 created_run_dir,
                 base_sha,
-                self.resolved_root,
+                self.layout,
             )
             refs_staged = False
             settled = False
@@ -427,7 +391,7 @@ class LocalRunManager:
                     run_dir_fd,
                     created_run_dir,
                     snapshot.revision_sha,
-                    self.resolved_root,
+                    self.layout,
                 )
 
             try:
@@ -448,7 +412,7 @@ class LocalRunManager:
                             run_dir_fd,
                             created_run_dir,
                             snapshot.revision_sha,
-                            self.resolved_root,
+                            self.layout,
                         )
                     except (RunError, OSError):
                         pass
@@ -519,18 +483,19 @@ class LocalRunManager:
         owner_proc: subprocess.Popen[bytes] | None = None
         handed_off = False
         try:
-            run_dir_fd, created_run_dir = self._create_run_dir(run_id)
+            run_dir_fd = self.layout.open_run_dir(run_id, create=True)
+            created_run_dir = self.layout.run_dir(run_id)
             launch_lock_fd = acquire_private_lock(
                 run_dir_fd, LAUNCH_LOCK_FILE, "run already has an active local launch"
             )
-            validate_base_tree(src_git_dir, base_sha, self.resolved_root)
+            validate_base_tree(src_git_dir, base_sha, self.layout)
             ensure_codex_fixture_available()
             prepare_run_workspace(
                 run_dir_fd,
                 created_run_dir,
                 src_git_dir,
                 base_sha,
-                self.resolved_root,
+                self.layout,
             )
             ready_r, ready_w = os.pipe()
             try:
@@ -542,7 +507,7 @@ class LocalRunManager:
                         "-m",
                         "romper.runs._local_owner",
                         "--local-root",
-                        str(self.resolved_root),
+                        str(self.layout.root),
                         "--run-id",
                         run_id,
                         "--turn-id",
