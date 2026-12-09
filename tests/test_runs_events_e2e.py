@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -13,6 +14,10 @@ from test_runs_core_e2e import (
     _seed_scratch_repo,
     _write_runs_config,
 )
+
+from romper.runs import RunError
+from romper.runs.layout import RunsLayout
+from romper.runs.store import RunStore
 
 MAX_CURSOR = 2**63 - 1
 SQLITE_INDEX_FILES = {"state", "state/runs.sqlite3-shm", "state/runs.sqlite3-wal"}
@@ -291,3 +296,59 @@ def test_events_reads_only_the_requested_run(runs_env: LocalRunsEnv) -> None:
         "next_cursor": other_total,
         "has_more": False,
     }
+
+
+def test_events_page_holds_the_cursor_and_limit_rules(runs_env: LocalRunsEnv) -> None:
+    # Contract: RunStore.events_page enforces the paging rules itself, so a
+    # caller other than the CLI gets them too. after_seq is a whole number from
+    # 0 to 2**63 - 1 and defaults to 0. limit is a whole number from 1 to 1000
+    # and defaults to 100.
+    run_id = _completed_run(runs_env, "SYNTHETIC-EVENTS-STORE-RULES")
+    total = 150
+    _append_synthetic_events(runs_env, run_id, total)
+    shown = _shown_events(runs_env, run_id)
+    layout = RunsLayout.local(runs_env.local_root)
+    try:
+        store = RunStore(layout)
+        refusals = [
+            (-1, 100, "invalid_cursor"),
+            (MAX_CURSOR + 1, 100, "invalid_cursor"),
+            (1.5, 100, "invalid_cursor"),
+            (True, 100, "invalid_cursor"),
+            (0, 0, "invalid_limit"),
+            (0, -2, "invalid_limit"),
+            (0, 1001, "invalid_limit"),
+            (0, True, "invalid_limit"),
+        ]
+        for after_seq, limit, code in refusals:
+            with pytest.raises(RunError) as refused:
+                store.events_page(run_id, after_seq=after_seq, limit=limit)
+            assert refused.value.code == code, (after_seq, limit)
+
+        # Controls: each bound is accepted, and the defaults page from the start.
+        assert store.events_page(run_id, after_seq=0, limit=1) == {
+            "run_id": run_id,
+            "events": shown[:1],
+            "next_cursor": 1,
+            "has_more": True,
+        }
+        assert store.events_page(run_id, after_seq=0, limit=1000) == {
+            "run_id": run_id,
+            "events": shown,
+            "next_cursor": total,
+            "has_more": False,
+        }
+        assert store.events_page(run_id, after_seq=MAX_CURSOR, limit=1) == {
+            "run_id": run_id,
+            "events": [],
+            "next_cursor": MAX_CURSOR,
+            "has_more": False,
+        }
+        assert store.events_page(run_id) == {
+            "run_id": run_id,
+            "events": shown[:100],
+            "next_cursor": 100,
+            "has_more": True,
+        }
+    finally:
+        os.close(layout.root_fd)
