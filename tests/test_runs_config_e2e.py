@@ -6,11 +6,14 @@ from pathlib import Path
 
 import pytest
 from test_runs_core_e2e import (
+    TERMINAL_RUN_STATES,
+    LocalRunsEnv,
     _assert_no_run_state,
     _cli_output,
     _run_git,
     _run_romper_cli,
     _seed_scratch_repo,
+    _wait_for_run_state,
 )
 
 FIXTURE_OUTPUT = "fixture-output.txt"
@@ -36,7 +39,7 @@ def _write_config(local_root: Path, repos: dict[str, dict[str, object]]) -> Path
 
 
 def _create(
-    local_root: Path, config: Path, repo: str, *extra: str
+    local_root: Path, config: Path, repo: str, *extra: str, wait: bool = True
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
     result = _run_romper_cli(
         "run",
@@ -47,7 +50,7 @@ def _create(
         "codex",
         "--prompt",
         "SYNTHETIC-BASE-REF-RUN",
-        "--wait",
+        *(["--wait"] if wait else []),
         *extra,
         "--config",
         str(config),
@@ -148,6 +151,40 @@ def test_create_pins_configured_base_ref_not_source_head(local_root: Path) -> No
         result
     )
     assert _run_files(local_root, payload["run_id"]) == {
+        "snapshot_base": main_sha,
+        "revision_parent": main_sha,
+        "worktree_head": main_sha,
+        "worktree_entries": ["README.md", FIXTURE_OUTPUT],
+    }
+    assert _source_state(repo, local_root) == source_before
+
+
+def test_background_create_pins_configured_base_ref_not_source_head(
+    local_root: Path,
+) -> None:
+    repo = local_root / "repos" / "scratch"
+    main_sha = _seed_scratch_repo(repo, ceiling=local_root)
+    _git(repo, local_root, "switch", "--quiet", "-c", "wip")
+    _commit_file(repo, local_root, "wip.txt")
+    source_before = _source_state(repo, local_root)
+    config = _write_config(
+        local_root,
+        {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
+    )
+
+    result, payload = _create(local_root, config, "scratch", wait=False)
+
+    assert (result.returncode, payload.get("base_sha")) == (0, main_sha), _cli_output(
+        result
+    )
+    run_id = payload["run_id"]
+    assert isinstance(run_id, str)
+    env = LocalRunsEnv(
+        local_root=local_root, config_path=config, scratch_repo=repo, base_sha=main_sha
+    )
+    shown = _wait_for_run_state(env, run_id, TERMINAL_RUN_STATES)
+    assert (shown.get("state"), shown.get("base_sha")) == ("completed", main_sha)
+    assert _run_files(local_root, run_id) == {
         "snapshot_base": main_sha,
         "revision_parent": main_sha,
         "worktree_head": main_sha,
