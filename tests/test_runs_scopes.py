@@ -473,6 +473,20 @@ def test_stop_refuses_without_a_cgroup_v2_system_slice(host, damage):
     assert host.calls() == []
 
 
+def test_stop_refuses_unreadable_system_slice_and_reaps_launcher(host, spawn):
+    host.shows(show())
+    process = spawn(["sleep", "60"])
+    host.cgroup.parent.chmod(0)
+    try:
+        result = host.stop(process)
+    finally:
+        host.cgroup.parent.chmod(0o755)
+
+    assert isinstance(result, Refused)
+    assert process.returncode == -signal.SIGKILL
+    assert host.calls() == []
+
+
 @pytest.mark.parametrize("damage", ["events_is_a_directory", "no_events_file"])
 def test_stop_refuses_scope_whose_cgroup_cannot_be_read(host, damage):
     host.shows(show())
