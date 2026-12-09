@@ -698,7 +698,9 @@ class LocalRunManager:
     def stop(self, run_id: str) -> dict[str, object]:
         if not valid_run_id(run_id):
             raise RunError("invalid_run_id", "run id is invalid")
-        request = self.store.request_stop(run_id=run_id)
+        request = self.store.request_stop(
+            run_id=run_id, requested_at=_MonotonicClock().now()
+        )
         if not request.needs_wait:
             if request.settled_run is None:
                 raise RunError(

@@ -435,6 +435,36 @@ def _failure_reason(conn: sqlite3.Connection, run_id: str) -> str:
     return reason if isinstance(reason, str) and reason else "run_failed"
 
 
+def _stop_queued_run(
+    conn: sqlite3.Connection, run_id: str, requested_at: str
+) -> dict[str, object]:
+    """Settle a queued run as stopped. It never started, so it has no worktree,
+    no snapshot, and cannot resume."""
+    finished_at = _monotonic_timestamp(conn, run_id, requested_at)
+    conn.execute(
+        "UPDATE runs SET state = 'stopped', resumable = 0, finished_at = ? "
+        "WHERE run_id = ?",
+        (finished_at, run_id),
+    )
+    turn_id = conn.execute(
+        "SELECT turn_id FROM turns WHERE run_id = ? AND seq = 1", (run_id,)
+    ).fetchone()["turn_id"]
+    conn.execute(
+        "UPDATE turns SET state = 'stopped', finished_at = ? WHERE turn_id = ?",
+        (finished_at, turn_id),
+    )
+    row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    _insert_event(
+        conn,
+        run_id=run_id,
+        turn_id=turn_id,
+        event_type="run.finished",
+        created_at=finished_at,
+        payload={"status": "stopped", "snapshot_status": row["snapshot_status"]},
+    )
+    return _serialize_run(row)
+
+
 def _schema_is_new(conn: sqlite3.Connection) -> bool:
     """True for an empty database. Refuse any schema version but ours.
 
@@ -929,7 +959,7 @@ class RunStore:
                 "store_unavailable", "runs database could not be read"
             ) from None
 
-    def request_stop(self, *, run_id: str) -> StopRequestResult:
+    def request_stop(self, *, run_id: str, requested_at: str) -> StopRequestResult:
         if not self._has_verified_read_db():
             raise RunError("run_not_found", "run was not found")
         with self._write_tx() as conn:
@@ -941,7 +971,8 @@ class RunStore:
                 raise RunError("run_not_found", "run was not found")
             state = str(row["state"])
             if state == "stopped":
-                if (
+                # A run stopped before it started has no worktree to snapshot.
+                if int(row["worktree_ready"]) == 1 and (
                     str(row["snapshot_status"]) != "verified"
                     or not valid_sha40(row["base_sha"])
                     or not valid_sha40(row["revision_sha"])
@@ -984,6 +1015,12 @@ class RunStore:
                     f"stop is not supported for active foreground --wait run {run_id}",
                     run_id=run_id,
                     state=state,
+                )
+            if state == "queued" and row["execution_mode"] == EXECUTION_MODE_DAEMON:
+                # No daemon thread holds a queued run, so stop settles it here.
+                return StopRequestResult(
+                    settled_run=_stop_queued_run(conn, run_id, requested_at),
+                    needs_wait=False,
                 )
             if state in ("queued", "starting", "running"):
                 conn.execute(
