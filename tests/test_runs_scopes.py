@@ -577,6 +577,16 @@ def test_stop_reads_unit_again_after_kill_error(
     assert host.calls() == [SHOW, kill("SIGTERM"), SHOW]
 
 
+def test_stop_reads_unit_again_when_cgroup_goes_after_kill_error(host):
+    host.shows(show(), show(), NOT_FOUND)
+    host.populate(1)
+    host.kill_exits(1)
+    host.on_kill("SIGTERM", "vanish")
+
+    assert host.stop() == Drained()
+    assert host.calls() == [SHOW, kill("SIGTERM"), SHOW, SHOW]
+
+
 def test_stop_kills_and_reaps_live_launcher_when_unit_not_found(host, launcher):
     host.shows(NOT_FOUND)
     process = launcher(1.0)
