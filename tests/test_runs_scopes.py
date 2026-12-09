@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -48,6 +49,9 @@ elif args[0] == "kill":
         (cgroup / "cgroup.events").write_text("populated 0\\nfrozen 0\\n")
     elif action == "vanish":
         shutil.rmtree(cgroup)
+    elif action == "break":
+        (cgroup / "cgroup.events").unlink()
+        (cgroup / "cgroup.events").mkdir()
     code = state / "kill-exit"
     sys.exit(int(code.read_text()) if code.exists() else 0)
 """
@@ -94,6 +98,7 @@ class Host:
         self.bin = root / "bin"
         for directory in (self.bin, self.state, self.cgroup.parent):
             directory.mkdir(parents=True)
+        (self.cgroup.parent / "cgroup.events").write_text("populated 1\nfrozen 0\n")
         for name, body in (
             ("systemctl", STUB_SYSTEMCTL),
             ("systemd-run", STUB_SYSTEMD_RUN),
@@ -292,6 +297,56 @@ def test_stop_refuses_unloaded_unit_with_live_cgroup(host):
     assert isinstance(host.stop(), Refused)
     assert host.calls() == [SHOW]
     assert host.populated() == "populated 1"
+
+
+@pytest.mark.parametrize("damage", ["no_system_slice", "no_cgroup_v2_events"])
+def test_stop_refuses_without_a_cgroup_v2_system_slice(host, damage):
+    host.shows(show())
+    if damage == "no_system_slice":
+        shutil.rmtree(host.cgroup.parent)
+    else:
+        (host.cgroup.parent / "cgroup.events").unlink()
+
+    assert isinstance(host.stop(), Refused)
+    assert host.calls() == []
+
+
+@pytest.mark.parametrize("damage", ["events_is_a_directory", "no_events_file"])
+def test_stop_refuses_scope_whose_cgroup_cannot_be_read(host, damage):
+    host.shows(show())
+    host.cgroup.mkdir()
+    if damage == "events_is_a_directory":
+        (host.cgroup / "cgroup.events").mkdir()
+    host.on_kill("SIGKILL", "drain")
+
+    assert isinstance(host.stop(), Refused)
+    assert host.calls() == [SHOW]
+
+
+def test_stop_refuses_scope_whose_cgroup_turns_unreadable_after_sigterm(host):
+    host.shows(show())
+    host.populate(1)
+    host.on_kill("SIGTERM", "break")
+
+    assert isinstance(host.stop(), Refused)
+    assert host.calls() == [SHOW, kill("SIGTERM")]
+
+
+def test_stop_counts_vanished_cgroup_as_drained_once_unit_is_gone(host):
+    host.shows(show(), NOT_FOUND)
+    host.populate(1)
+    host.on_kill("SIGTERM", "vanish")
+
+    assert host.stop() == Drained()
+    assert host.calls() == [SHOW, kill("SIGTERM"), SHOW]
+
+
+def test_stop_refuses_vanished_cgroup_while_unit_is_loaded(host):
+    host.shows(show())
+    host.populate(1)
+    host.on_kill("SIGTERM", "vanish")
+
+    assert isinstance(host.stop(), Refused)
 
 
 @pytest.mark.parametrize("active", ["inactive", "failed"])
