@@ -4151,3 +4151,120 @@ def test_local_lifecycle_review_stop_during_background_launch_settles_consistent
         expected_head=seeded_head,
         expected_entries=["README.md", FIXTURE_HOLD_MARKER],
     )
+
+
+def _file_tree_state(root: Path) -> dict[str, tuple[object, ...]]:
+    state: dict[str, tuple[object, ...]] = {}
+    for path in sorted(root.rglob("*")):
+        info = path.lstat()
+        entry: tuple[object, ...] = (
+            stat.S_IFMT(info.st_mode),
+            stat.S_IMODE(info.st_mode),
+            info.st_size,
+            info.st_mtime_ns,
+        )
+        if stat.S_ISREG(info.st_mode):
+            entry += (hashlib.sha256(path.read_bytes()).hexdigest(),)
+        state[str(path.relative_to(root))] = entry
+    return state
+
+
+def _list_runs(runs_env: LocalRunsEnv, *args: str) -> subprocess.CompletedProcess[str]:
+    return runs_env.run_cli(
+        "run", "list", *args, "--local-root", str(runs_env.local_root)
+    )
+
+
+def test_list_reports_runs_newest_first_with_filters_and_writes_nothing(
+    runs_env: LocalRunsEnv,
+) -> None:
+    # Contract: `list --json` prints {"runs": [...]}, newest created_at first
+    # (run_id breaks ties). Each entry has show's fields without "events".
+    # --state and --repo filter exactly. Like show, list reads one read-only
+    # SQLite snapshot. That may leave SQLite's -shm index and an empty -wal
+    # beside the database, but list changes no other file, including the
+    # database and the audit log.
+    run_ids: list[str] = []
+    for prompt in ("SYNTHETIC-LIST-FIRST", "SYNTHETIC-LIST-SECOND"):
+        created = _create_scratch_run(runs_env, prompt)
+        assert created.returncode == 0, _cli_output(created)
+        run_ids.append(json.loads(created.stdout)["run_id"])
+    first_id, second_id = run_ids
+    before = _file_tree_state(runs_env.local_root)
+
+    listed = _list_runs(runs_env, "--json")
+    by_state = _list_runs(runs_env, "--state", "completed", "--json")
+    other_state = _list_runs(runs_env, "--state", "failed", "--json")
+    by_repo = _list_runs(
+        runs_env, "--repo", "scratch", "--config", str(runs_env.config_path), "--json"
+    )
+    as_text = _list_runs(runs_env)
+
+    after = _file_tree_state(runs_env.local_root)
+    wal = runs_env.state_dir / "runs.sqlite3-wal"
+    assert not wal.exists() or wal.stat().st_size == 0
+    sqlite_index = {"state", "state/runs.sqlite3-shm", "state/runs.sqlite3-wal"}
+    assert {k: v for k, v in after.items() if k not in sqlite_index} == {
+        k: v for k, v in before.items() if k not in sqlite_index
+    }
+    for result in (listed, by_state, other_state, by_repo, as_text):
+        assert result.returncode == 0, _cli_output(result)
+
+    expected: list[dict[str, object]] = []
+    for run_id in (second_id, first_id):
+        shown = runs_env.run_cli(
+            "run", "show", run_id, "--local-root", str(runs_env.local_root), "--json"
+        )
+        assert shown.returncode == 0, _cli_output(shown)
+        payload = json.loads(shown.stdout)
+        del payload["events"]
+        expected.append(payload)
+    assert expected[0]["created_at"] > expected[1]["created_at"]
+
+    assert json.loads(listed.stdout) == {"runs": expected}
+    assert json.loads(by_state.stdout) == {"runs": expected}
+    assert json.loads(other_state.stdout) == {"runs": []}
+    assert json.loads(by_repo.stdout) == {"runs": expected}
+    assert as_text.stdout.splitlines() == [
+        f"{second_id} completed (snapshot=verified)",
+        f"{first_id} completed (snapshot=verified)",
+    ]
+
+
+def test_list_on_empty_root_and_refusals_create_no_state(
+    runs_env: LocalRunsEnv,
+) -> None:
+    # Contract: with no database yet, list prints {"runs": []} and creates no
+    # state, database, or audit log. An unknown --state is an argparse usage
+    # error (exit 2). --repo needs --config, and a slug the config does not
+    # approve is refused with repo_not_allowed. None of these write a file.
+    before = _file_tree_state(runs_env.local_root)
+
+    empty = _list_runs(runs_env, "--json")
+    bad_state = _list_runs(runs_env, "--state", "bogus", "--json")
+    forbidden = _list_runs(
+        runs_env,
+        "--repo",
+        "forbidden",
+        "--config",
+        str(runs_env.config_path),
+        "--json",
+    )
+    no_config = _list_runs(runs_env, "--repo", "scratch", "--json")
+
+    assert empty.returncode == 0, _cli_output(empty)
+    assert json.loads(empty.stdout) == {"runs": []}
+
+    assert bad_state.returncode == 2, _cli_output(bad_state)
+    assert bad_state.stdout == ""
+    assert "invalid choice: 'bogus'" in bad_state.stderr
+
+    assert forbidden.returncode == 1, _cli_output(forbidden)
+    assert json.loads(forbidden.stdout).get("error") == "repo_not_allowed"
+
+    assert no_config.returncode == 1, _cli_output(no_config)
+    assert json.loads(no_config.stdout).get("error") == "config_required"
+
+    assert _file_tree_state(runs_env.local_root) == before
+    _assert_no_run_state(runs_env.local_root)
+    assert not (runs_env.local_root / "logs").exists()
