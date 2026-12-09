@@ -522,6 +522,25 @@ def test_wait_invocation_id_polls_until_loaded(host, spawn):
     assert host.calls() == [SHOW, SHOW, SHOW]
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        show(binds="romper-mcp.service", invocation="f" * 32),
+        show(group="/system.slice/romper-run-0123abcd-2.scope", invocation="f" * 32),
+        show(active="inactive", group="", invocation="f" * 32),
+    ],
+    ids=["binds_to", "control_group", "no_cgroup_yet"],
+)
+def test_wait_invocation_id_waits_for_the_owned_scope(host, spawn, reply):
+    host.shows(reply, show())
+    process = spawn(["sleep", "60"])
+
+    assert (
+        scopes.wait_invocation_id(process, ScopeRecord(UNIT), timeout=10) == INVOCATION
+    )
+    assert host.calls() == [SHOW, SHOW]
+
+
 def test_wait_invocation_id_returns_none_when_launcher_exits_first(host, spawn):
     host.shows(NOT_FOUND)
     process = spawn(["true"])
