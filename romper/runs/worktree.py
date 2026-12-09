@@ -13,6 +13,8 @@ from pathlib import Path
 from romper.runs import (
     RunError,
     open_private_subdir,
+    valid_base_ref,
+    valid_git_ref_name,
     valid_sha40,
 )
 from romper.runs.layout import HOME, SNAPSHOTS, WORKTREE, RunsLayout
@@ -64,7 +66,7 @@ NON_BARE_TOP_FILES = frozenset(
         "AUTO_MERGE",
     }
 )
-BARE_TOP_FILES = frozenset({"description", "packed-refs"})
+BARE_TOP_FILES = frozenset({"description", "packed-refs", "FETCH_HEAD"})
 ALLOWED_NO_SUBSECTION_CONFIG_SECTIONS = frozenset(
     {"core", "user", "init", "commit", "tag", "gc"}
 )
@@ -326,6 +328,7 @@ def _open_dir_chain(start_fd: int, parts: tuple[str, ...]) -> int:
                     or (entry.st_dev, entry.st_ino) != (info.st_dev, info.st_ino)
                 ):
                     raise OSError("directory must be owned by this user")
+                _refuse_shared_write(info)
             except BaseException:
                 os.close(next_fd)
                 raise
@@ -378,6 +381,16 @@ def _verify_run_dir_under_root(
         os.close(current_fd)
     if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
         raise RunError("invalid_local_root", "run directory path changed since opening")
+
+
+def _refuse_shared_write(info: os.stat_result) -> None:
+    if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise RunError(
+            "invalid_repo",
+            "approved repository has an entry, or a parent directory in the local "
+            "root, that group or others can write; run chmod -R go-w on the "
+            "repository and chmod go-w on its parent directories",
+        )
 
 
 def _bump_meta_counter(counter: list[int]) -> None:
@@ -450,6 +463,7 @@ def _open_verified_meta_dir(
                 "invalid_repo",
                 "approved repository metadata directory changed during validation",
             )
+        _refuse_shared_write(info)
         visited_dirs.add(dir_key)
         return dir_fd
     except BaseException:
@@ -476,12 +490,18 @@ def _open_verified_meta_file(
     if (
         not stat.S_ISREG(entry.st_mode)
         or entry.st_uid != euid
-        or entry.st_nlink != 1
         or (max_bytes is not None and entry.st_size > max_bytes)
     ):
         raise RunError(
             "invalid_repo",
             "approved repository metadata must contain only owned single-link regular files",
+        )
+    if entry.st_nlink != 1:
+        raise RunError(
+            "invalid_repo",
+            "approved repository metadata file has more than one hard link; "
+            "clone the repository with git clone --no-hardlinks or from a "
+            "file:// URL",
         )
     try:
         file_fd = os.open(
@@ -506,6 +526,7 @@ def _open_verified_meta_file(
                 "invalid_repo",
                 "approved repository metadata file changed or failed validation",
             )
+        _refuse_shared_write(info)
         return file_fd
     except BaseException:
         os.close(file_fd)
@@ -549,31 +570,6 @@ def _read_verified_meta_file(
     return raw
 
 
-def _valid_git_ref_name(ref: str) -> bool:
-    if (
-        not ref.startswith("refs/")
-        or ref == "refs/replace"
-        or ref.startswith("refs/replace/")
-        or ref.endswith(("/", ".", ".lock"))
-        or "//" in ref
-        or ".." in ref
-        or "@{" in ref
-        or "\\" in ref
-    ):
-        return False
-    for char in ref:
-        code = ord(char)
-        if code <= 32 or code == 127 or char in "~^:?*[":
-            return False
-    parts = ref.split("/")
-    if len(parts) < 2:
-        return False
-    return all(
-        part and not part.startswith(".") and not part.endswith(".lock")
-        for part in parts
-    )
-
-
 def _validate_loose_ref_bytes(raw: bytes) -> None:
     if len(raw) > MAX_GIT_REF_BYTES or b"\x00" in raw:
         raise RunError("invalid_repo", "approved repository ref file is invalid")
@@ -595,7 +591,7 @@ def _validate_loose_ref_bytes(raw: bytes) -> None:
         return
     if line.startswith("ref:"):
         target = line[4:].strip(" \t")
-        if _valid_git_ref_name(target):
+        if valid_git_ref_name(target):
             return
     raise RunError(
         "invalid_repo", "approved repository contains an unsupported ref target"
@@ -621,7 +617,7 @@ def _validate_packed_refs_bytes(raw: bytes) -> None:
                 )
             continue
         sha, sep, ref_name = line.partition(" ")
-        if sep != " " or not valid_sha40(sha) or not _valid_git_ref_name(ref_name):
+        if sep != " " or not valid_sha40(sha) or not valid_git_ref_name(ref_name):
             raise RunError(
                 "invalid_repo",
                 "approved repository packed-refs contains an unsupported ref",
@@ -649,6 +645,23 @@ def _safe_config_text(value: str, *, allow_newlines: bool = False) -> bool:
     return True
 
 
+def _valid_remote_name(name: str | None) -> bool:
+    return name is not None and valid_git_ref_name(f"refs/remotes/{name}/HEAD")
+
+
+def _valid_fetch_refspec(value: str | None) -> bool:
+    if value is None:
+        return False
+    src, _, dst = value.removeprefix("+").partition(":")
+    wildcards = src.count("*")
+    return (
+        wildcards <= 1
+        and dst.count("*") == wildcards
+        and valid_git_ref_name(src.replace("*", "x"))
+        and valid_git_ref_name(dst.replace("*", "x"))
+    )
+
+
 def _validate_git_config_section(section: str, subsection: str | None) -> None:
     if subsection is None:
         if section not in ALLOWED_NO_SUBSECTION_CONFIG_SECTIONS:
@@ -657,7 +670,9 @@ def _validate_git_config_section(section: str, subsection: str | None) -> None:
                 "approved repository git config contains an unsupported section",
             )
         return
-    if section == "branch" and _valid_git_ref_name(f"refs/heads/{subsection}"):
+    if section == "branch" and valid_git_ref_name(f"refs/heads/{subsection}"):
+        return
+    if section == "remote" and _valid_remote_name(subsection):
         return
     raise RunError(
         "invalid_repo",
@@ -990,7 +1005,7 @@ def _validate_git_config_bytes(raw: bytes, *, is_bare: bool) -> None:
                 )
         elif section == "init" and subsection is None:
             if key == "defaultbranch":
-                if value is None or not _valid_git_ref_name(f"refs/heads/{value}"):
+                if value is None or not valid_git_ref_name(f"refs/heads/{value}"):
                     raise RunError(
                         "invalid_repo",
                         "approved repository git config has invalid init.defaultBranch",
@@ -1037,10 +1052,56 @@ def _validate_git_config_bytes(raw: bytes, *, is_bare: bool) -> None:
                         "invalid_repo",
                         "approved repository git config has invalid branch description",
                     )
+            elif key == "remote":
+                if not _valid_remote_name(value):
+                    raise RunError(
+                        "invalid_repo",
+                        "approved repository git config has invalid branch remote",
+                    )
+            elif key == "merge":
+                if (
+                    value is None
+                    or not value.startswith("refs/heads/")
+                    or not valid_git_ref_name(value)
+                ):
+                    raise RunError(
+                        "invalid_repo",
+                        "approved repository git config has invalid branch merge",
+                    )
             else:
                 raise RunError(
                     "invalid_repo",
                     "approved repository git config contains an unsupported branch key",
+                )
+        elif section == "remote" and subsection is not None:
+            if key == "url":
+                if not value or value.startswith("-") or not _safe_config_text(value):
+                    raise RunError(
+                        "invalid_repo",
+                        "approved repository git config has invalid remote url",
+                    )
+            elif key == "fetch":
+                if not _valid_fetch_refspec(value):
+                    raise RunError(
+                        "invalid_repo",
+                        "approved repository git config has invalid remote fetch refspec",
+                    )
+            elif key in ("mirror", "prune", "prunetags"):
+                if _parse_git_bool(value) is None:
+                    raise RunError(
+                        "invalid_repo",
+                        "approved repository git config has invalid boolean value",
+                    )
+            elif key == "tagopt":
+                if value not in ("--tags", "--no-tags"):
+                    raise RunError(
+                        "invalid_repo",
+                        "approved repository git config has invalid remote tagOpt",
+                    )
+            else:
+                raise RunError(
+                    "invalid_repo",
+                    "approved repository git config contains an unsupported remote key",
                 )
         else:
             raise RunError(
@@ -1201,7 +1262,7 @@ def _validate_refs_dir(
                 os.close(child_fd)
         elif stat.S_ISREG(entry.st_mode):
             ref_path = "/".join(("refs", *prefix, name))
-            if not _valid_git_ref_name(ref_path):
+            if not valid_git_ref_name(ref_path):
                 raise RunError(
                     "invalid_repo",
                     "approved repository contains an unsafe ref name",
@@ -1275,6 +1336,7 @@ def _validate_source_git_dir_fd(git_dir_fd: int, *, is_bare: bool) -> None:
             "invalid_repo",
             "approved repository git directory must be owned by this user",
         )
+    _refuse_shared_write(git_info)
     try:
         top_names = set(os.listdir(git_dir_fd))
     except OSError:
@@ -1427,10 +1489,19 @@ def _preflight_source_git_dir_from_root(
         os.close(git_dir_fd)
 
 
+def _require_base_ref(base_ref: str) -> None:
+    if not valid_base_ref(base_ref):
+        raise RunError(
+            "invalid_config", "base_ref must be a full refs/heads/ or refs/tags/ name"
+        )
+
+
 def resolve_source_repo(
     layout: RunsLayout,
     repo_path: Path,
+    base_ref: str,
 ) -> tuple[Path, str]:
+    _require_base_ref(base_ref)
     layout.verify_root()
     if not repo_path.is_absolute() or ".." in repo_path.parts:
         raise RunError(
@@ -1518,14 +1589,14 @@ def resolve_source_repo(
         str(src_git_dir),
         "rev-parse",
         "--verify",
-        "HEAD^{commit}",
+        f"{base_ref}^{{commit}}",
         cwd=layout.root,
         ceiling=layout.root,
         error_code="invalid_repo",
-        error_message="approved repository has no valid HEAD commit",
+        error_message=f"approved repository has no commit at {base_ref}",
     ).strip()
     if not valid_sha40(base_sha):
-        raise RunError("invalid_repo", "approved repository HEAD commit is invalid")
+        raise RunError("invalid_repo", f"approved repository {base_ref} is invalid")
     return src_git_dir, base_sha
 
 
@@ -1624,9 +1695,11 @@ def prepare_run_workspace(
     run_dir_fd: int,
     run_dir: Path,
     src_git_dir: Path,
+    base_ref: str,
     base_sha: str,
     layout: RunsLayout,
 ) -> tuple[Path, Path, Path]:
+    _require_base_ref(base_ref)
     ceiling = layout.root
     ceiling_fd = layout.reopen_root()
     try:
@@ -1681,8 +1754,9 @@ def prepare_run_workspace(
         "fetch",
         "--no-tags",
         "--quiet",
+        "--",
         str(src_git_dir),
-        "HEAD:refs/romper/base",
+        f"{base_ref}:refs/romper/base",
         cwd=run_dir,
         ceiling=ceiling,
         allow_file_protocol=True,
@@ -1700,8 +1774,17 @@ def prepare_run_workspace(
     if fetched_sha != base_sha:
         raise RunError(
             "invalid_repo",
-            "source repository HEAD changed while seeding snapshot store",
+            f"source repository {base_ref} moved while seeding snapshot store",
         )
+    _run_git_bytes(
+        "--git-dir",
+        str(snapshots_git),
+        "update-ref",
+        "refs/romper/base",
+        base_sha,
+        cwd=run_dir,
+        ceiling=ceiling,
+    )
     validate_base_tree(snapshots_git, base_sha, layout, preflight_source=False)
 
     worktree = run_dir / WORKTREE

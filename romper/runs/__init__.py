@@ -5,7 +5,7 @@ import re
 import stat
 import tempfile
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,6 +17,7 @@ MAX_IDEMPOTENCY_KEY_LENGTH = 128
 REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 SHA40_RE = re.compile(r"[0-9a-f]{40}")
+BASE_REF_PREFIXES = ("refs/heads/", "refs/tags/")
 
 
 class RunError(RuntimeError):
@@ -36,9 +37,12 @@ class RunError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class LocalRunsConfig:
+class RepoConfig:
+    """One [runs.repos.<slug>] table: the repository and the ref runs start from."""
+
     slug: str
-    repo_path: Path
+    path: Path
+    base_ref: str
 
 
 def valid_repo_slug(value: object) -> bool:
@@ -67,6 +71,84 @@ def valid_idempotency_key(value: object) -> bool:
         and 1 <= len(value) <= MAX_IDEMPOTENCY_KEY_LENGTH
         and all(33 <= ord(char) <= 126 for char in value)
     )
+
+
+def valid_git_ref_name(ref: str) -> bool:
+    if (
+        not ref.startswith("refs/")
+        or ref == "refs/replace"
+        or ref.startswith("refs/replace/")
+        or ref.endswith(("/", ".", ".lock"))
+        or "//" in ref
+        or ".." in ref
+        or "@{" in ref
+        or "\\" in ref
+    ):
+        return False
+    for char in ref:
+        code = ord(char)
+        if code <= 32 or code == 127 or char in "~^:?*[":
+            return False
+    parts = ref.split("/")
+    if len(parts) < 2:
+        return False
+    return all(
+        part and not part.startswith(".") and not part.endswith(".lock")
+        for part in parts
+    )
+
+
+def valid_base_ref(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value.startswith(BASE_REF_PREFIXES)
+        and valid_git_ref_name(value)
+    )
+
+
+def _valid_repo_path(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value.startswith("/")
+        and not value.startswith("//")
+        and value == value.strip()
+        and ".." not in Path(value).parts
+        and not any(ord(char) < 32 or ord(char) == 127 for char in value)
+    )
+
+
+def parse_runs_table(runs: object) -> dict[str, RepoConfig]:
+    """Check the shape of a [runs] table. Reads no file, so a host path
+    passes on any machine."""
+    if not isinstance(runs, dict) or set(runs) != {"repos"}:
+        raise RunError("invalid_config", "[runs] may contain only [runs.repos]")
+    repos = runs["repos"]
+    if not isinstance(repos, dict) or not repos:
+        raise RunError(
+            "invalid_config", "[runs.repos] must declare at least one repository"
+        )
+    parsed: dict[str, RepoConfig] = {}
+    for slug, section in repos.items():
+        if not valid_repo_slug(slug):
+            raise RunError(
+                "invalid_config", "[runs.repos] has an invalid repository slug"
+            )
+        key = f"runs.repos.{slug}"
+        if not isinstance(section, dict) or not set(section) <= {"path", "base_ref"}:
+            raise RunError("invalid_config", f"{key} may set only path and base_ref")
+        path = section.get("path")
+        if not _valid_repo_path(path):
+            raise RunError(
+                "invalid_config", f"{key}.path must be an absolute directory path"
+            )
+        base_ref = section.get("base_ref")
+        if not valid_base_ref(base_ref):
+            raise RunError(
+                "invalid_config",
+                f"{key}.base_ref must be a full refs/heads/ or refs/tags/ name",
+            )
+        parsed[slug] = RepoConfig(slug=slug, path=Path(path), base_ref=base_ref)
+    return parsed
 
 
 def check_private_dir(fd: int, label: str = "directory") -> None:
@@ -435,43 +517,20 @@ def _read_local_toml(layout: "RunsLayout", local_root: Path, config_path: Path) 
 
 def load_local_config(
     layout: "RunsLayout", local_root: Path, config_path: Path
-) -> LocalRunsConfig:
+) -> dict[str, RepoConfig]:
     data = _read_local_toml(layout, local_root, config_path)
     if set(data.keys()) != {"runs"}:
         raise RunError(
             "invalid_config", "local runs config may contain only the [runs] section"
         )
-    runs = data["runs"]
-    if not isinstance(runs, dict) or set(runs.keys()) != {"repos"}:
-        raise RunError("invalid_config", "[runs] may contain only [runs.repos]")
-    repos = runs["repos"]
-    if not isinstance(repos, dict) or len(repos) != 1:
-        raise RunError(
-            "invalid_config",
-            "[runs.repos] must declare exactly one approved scratch repository",
-        )
-    ((slug, repo_section),) = repos.items()
-    if not valid_repo_slug(slug):
-        raise RunError("invalid_config", "approved repository slug is invalid")
-    if not isinstance(repo_section, dict) or set(repo_section.keys()) != {"path"}:
-        raise RunError(
-            "invalid_config",
-            "approved repository config may contain only a local path",
-        )
-    raw_path = repo_section["path"]
-    if (
-        not isinstance(raw_path, str)
-        or not raw_path
-        or raw_path != raw_path.strip()
-        or raw_path.startswith(("-", "//"))
-        or "://" in raw_path
-        or any(ord(char) < 32 for char in raw_path)
-    ):
-        raise RunError(
-            "invalid_config",
-            "approved repository path must be a local absolute directory path",
-        )
-    repo_rel = _relative_under_root(Path(raw_path), local_root, layout.root)
+    return {
+        slug: _local_repo(layout, local_root, repo)
+        for slug, repo in parse_runs_table(data["runs"]).items()
+    }
+
+
+def _local_repo(layout: "RunsLayout", local_root: Path, repo: RepoConfig) -> RepoConfig:
+    repo_rel = _relative_under_root(repo.path, local_root, layout.root)
     if repo_rel is None or repo_rel[0] in layout.reserved_dirs:
         raise RunError(
             "invalid_config",
@@ -493,4 +552,4 @@ def load_local_config(
             )
     finally:
         os.close(repo_fd)
-    return LocalRunsConfig(slug=slug, repo_path=layout.root.joinpath(*repo_rel))
+    return replace(repo, path=layout.root.joinpath(*repo_rel))
