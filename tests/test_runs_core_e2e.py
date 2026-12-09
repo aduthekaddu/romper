@@ -4943,3 +4943,28 @@ def test_stop_refuses_an_active_run_stored_before_execution_mode(
         if creator.poll() is None:
             _cleanup_test_popen(creator)
         _kill_leftover_group(pids)
+
+
+def test_stop_audit_record_names_the_run_repo(runs_env: LocalRunsEnv) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-STOP-AUDIT-REPO")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        stop_result, stopped = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+
+        _, records = _read_audit_records(runs_env.audit_log)
+        stop_records = [record for record in records if record.get("action") == "stop"]
+        assert len(stop_records) == 1, records
+        assert stop_records[0].get("run_id") == run_id, stop_records
+        assert stop_records[0].get("repo") == "scratch", stop_records
+        assert _parse_utc(stop_records[0].get("time")) <= _parse_utc(
+            stopped.get("finished_at")
+        )
+    finally:
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
