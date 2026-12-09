@@ -380,8 +380,13 @@ def test_stop_refuses_unloaded_unit_with_live_cgroup(host):
     assert host.populated() == "populated 1"
 
 
-def test_stop_reads_again_when_unit_appears_during_the_read(host):
-    host.shows(NOT_FOUND, show())
+@pytest.mark.parametrize(
+    "first",
+    [NOT_FOUND, show(active="inactive", group="")],
+    ids=["not_found", "queued_start"],
+)
+def test_stop_reads_again_when_unit_appears_during_the_read(host, first):
+    host.shows(first, show())
     host.populate(1)
     host.on_kill("SIGTERM", "drain")
 
@@ -551,7 +556,7 @@ def test_stop_refuses_dead_scope_with_live_cgroup(host):
     host.on_kill("SIGTERM", "drain")
 
     assert isinstance(host.stop(), Refused)
-    assert host.calls() == [SHOW]
+    assert host.calls() == [SHOW, SHOW]
     assert host.populated() == "populated 1"
 
 
