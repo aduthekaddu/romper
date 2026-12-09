@@ -116,6 +116,34 @@ def _install_sigterm_after_settle(observer_path: Path) -> None:
     RunStore.settle_background_run = wrapped_settle  # type: ignore[method-assign]
 
 
+def _install_walker_dies_mid_stream(observer_path: Path) -> None:
+    """Run a stand-in for the snapshot walker that streams one entry and then
+    kills itself, the way a walker that dies under the parent would."""
+    import subprocess
+
+    from romper.runs import worktree as worktree_mod
+
+    stub = (
+        "import os,signal,sys;"
+        'sys.stdout.buffer.write(b\'{"mode":"100644","path":"README.md",'
+        '"size":5}\\n\');'
+        "sys.stdout.buffer.write(b'stub\\n');"
+        "sys.stdout.buffer.flush();"
+        "os.kill(os.getpid(), signal.SIGKILL)"
+    )
+
+    def wrapped_start(*args: object, **kwargs: object) -> object:
+        _append_observer_line(observer_path, {"fault": "walker_dies_mid_stream"})
+        return subprocess.Popen(
+            [sys.executable, "-I", "-c", stub],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    worktree_mod._start_snapshot_walker = wrapped_start
+
+
 def _install_record_claims(observer_path: Path, release: Path | None) -> None:
     """Record each claim. With release, hold each claim until that file exists."""
     import time
@@ -473,6 +501,7 @@ def main(argv: list[str] | None = None) -> int:
             "capture_create_fifo",
             "settle_then_raise",
             "sigterm_after_settle",
+            "walker_dies_mid_stream",
             "record_claims",
             "hold_claims",
             "hold_after_claim",
@@ -506,6 +535,8 @@ def main(argv: list[str] | None = None) -> int:
         _install_settle_then_raise(parsed.observer)
     elif parsed.fault == "sigterm_after_settle":
         _install_sigterm_after_settle(parsed.observer)
+    elif parsed.fault == "walker_dies_mid_stream":
+        _install_walker_dies_mid_stream(parsed.observer)
     elif parsed.fault == "record_claims":
         _install_record_claims(parsed.observer, None)
     elif parsed.fault == "hold_claims":
