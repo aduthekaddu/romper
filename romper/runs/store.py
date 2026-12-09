@@ -1132,6 +1132,26 @@ class RunStore:
         return [_serialize_run(row) for row in rows]
 
     def show_run(self, run_id: str) -> dict[str, object]:
+        row, events = self._read_run(run_id, after_seq=0, limit=None)
+        return {**_serialize_run(row), "events": events}
+
+    def events_page(
+        self, run_id: str, *, after_seq: int, limit: int
+    ) -> dict[str, object]:
+        _, events = self._read_run(run_id, after_seq=after_seq, limit=limit + 1)
+        page = events[:limit]
+        return {
+            "run_id": run_id,
+            "events": page,
+            "next_cursor": page[-1]["seq"] if page else after_seq,
+            "has_more": len(events) > limit,
+        }
+
+    def _read_run(
+        self, run_id: str, *, after_seq: int, limit: int | None
+    ) -> tuple[sqlite3.Row, list[dict[str, object]]]:
+        """Read the run's row and its events after after_seq, in seq order,
+        at most limit of them, in one read transaction."""
         try:
             with self._read_conn() as conn:
                 row = conn.execute(
@@ -1143,10 +1163,11 @@ class RunStore:
                     """
                     SELECT seq, turn_id, type, created_at, payload_json
                     FROM events
-                    WHERE run_id = ?
+                    WHERE run_id = ? AND seq > ?
                     ORDER BY seq ASC
+                    LIMIT ?
                     """,
-                    (run_id,),
+                    (run_id, after_seq, -1 if limit is None else limit),
                 ).fetchall()
         except sqlite3.OperationalError as error:
             if "no such table" in str(error).lower():
@@ -1158,8 +1179,7 @@ class RunStore:
             raise RunError(
                 "store_unavailable", "runs database could not be read"
             ) from None
-        result = _serialize_run(row)
-        result["events"] = [
+        return row, [
             {
                 "seq": int(event["seq"]),
                 "turn_id": event["turn_id"],
@@ -1169,4 +1189,3 @@ class RunStore:
             }
             for event in event_rows
         ]
-        return result
