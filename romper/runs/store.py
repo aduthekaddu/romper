@@ -143,19 +143,20 @@ def _check_private_db_file(fd: int, state_fd: int, name: str) -> None:
         raise OSError("runs database path changed while opening")
 
 
-def _check_sidecar(state_fd: int, name: str) -> bool:
+def _check_sidecar(state_fd: int, name: str) -> None:
     try:
         info = os.lstat(name, dir_fd=state_fd)
     except FileNotFoundError:
-        return False
+        return
+    # SQLite deletes -wal and -shm when its last connection closes. If that
+    # happens during lstat, macOS can return the unlinked file with 0 links.
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_uid != os.geteuid()
-        or info.st_nlink != 1
+        or info.st_nlink > 1
         or info.st_mode & 0o077
     ):
         raise OSError("runs database sidecar must be a private single-link file")
-    return True
 
 
 def _is_sqlite_busy(error: sqlite3.OperationalError) -> bool:
