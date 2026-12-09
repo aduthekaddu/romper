@@ -621,6 +621,19 @@ def test_stop_signals_unit_that_appears_after_launcher_is_killed(host, launcher)
     assert host.calls() == [SHOW, SHOW, kill("SIGTERM")]
 
 
+def test_stop_refuses_foreign_unit_that_appears_after_launcher_is_killed(
+    host, launcher
+):
+    host.shows(NOT_FOUND, (show(invocation="f" * 32), 1))
+    host.on_kill("SIGTERM", "drain")
+    process = launcher(30)
+
+    assert isinstance(host.stop(process), Refused)
+    assert process.returncode == -signal.SIGKILL
+    assert host.calls() == [SHOW, SHOW]
+    assert host.populated() == "populated 1"
+
+
 @pytest.mark.parametrize(
     "argv,returncode",
     [(["sleep", "60"], -signal.SIGKILL), (["sleep", "0.1"], 0)],
