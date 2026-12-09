@@ -431,6 +431,20 @@ def _run_git_bytes(
     ).stdout
 
 
+def _has_runs_table(db_path: Path) -> bool:
+    if not db_path.exists():
+        return False
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        found = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'"
+        ).fetchone()
+        return found is not None
+    finally:
+        conn.close()
+
+
 def _read_runs_table(db_path: Path) -> list[dict[str, object]]:
     conn = sqlite3.connect(db_path)
     try:
@@ -5297,7 +5311,7 @@ def test_stop_refuses_an_active_run_stored_before_execution_mode(
     pids: dict[str, int] | None = None
     try:
         deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
-        while not db_path.exists() or not _read_runs_table(db_path):
+        while not _has_runs_table(db_path) or not _read_runs_table(db_path):
             assert creator.poll() is None, _cli_output(_finish_cli(creator))
             assert time.monotonic() < deadline, "create --wait stored no run"
             time.sleep(0.05)
