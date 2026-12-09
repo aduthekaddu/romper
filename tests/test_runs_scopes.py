@@ -23,10 +23,12 @@ SHOW = ["show", "-p", "LoadState,ActiveState,ControlGroup,BindsTo,InvocationID",
 STUB_SYSTEMCTL = """
 import json
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
 
+VANISH_LATER = "import shutil, sys, time; time.sleep(0.2); shutil.rmtree(sys.argv[1])"
 root = Path(__file__).resolve().parent.parent
 state = root / "state"
 args = sys.argv[1:]
@@ -56,6 +58,13 @@ elif args[0] == "kill":
         (cgroup / "cgroup.events").write_text("populated 0\\nfrozen 0\\n")
     elif action == "vanish":
         shutil.rmtree(cgroup)
+    elif action == "vanish-later":
+        subprocess.Popen(
+            [sys.executable, "-c", VANISH_LATER, str(cgroup)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     elif action == "break":
         (cgroup / "cgroup.events").unlink()
         (cgroup / "cgroup.events").mkdir()
@@ -491,6 +500,18 @@ def test_stop_counts_vanished_cgroup_as_drained_once_unit_is_gone(host):
     host.on_kill("SIGTERM", "vanish")
 
     assert host.stop() == Drained()
+    assert host.calls() == [SHOW, kill("SIGTERM"), SHOW]
+
+
+def test_stop_reads_unit_when_cgroup_goes_later_in_the_grace(host):
+    host.shows(show(), NOT_FOUND)
+    host.populate(1)
+    host.on_kill("SIGTERM", "vanish-later")
+    grace = 4
+
+    started = time.monotonic()
+    assert host.stop(grace=grace) == Drained()
+    assert time.monotonic() - started < grace / 2
     assert host.calls() == [SHOW, kill("SIGTERM"), SHOW]
 
 
