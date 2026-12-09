@@ -12,6 +12,7 @@ from pathlib import Path
 FIFO_FILENAME = "fixture-post-worker.fifo"
 SYNTHETIC_STORE_ERROR_CODE = "store_unavailable"
 SYNTHETIC_STORE_ERROR_MESSAGE = "synthetic storage error before settlement"
+HOLD_TIMEOUT_SECONDS = 60.0
 GROUP_WRITE_HOOKS = {
     "group_write_after_resolve": "resolve_source_repo",
     "group_write_after_tree_check": "validate_base_tree",
@@ -97,12 +98,22 @@ def _install_settle_then_raise(observer_path: Path) -> None:
     driver.drive_claimed_run = wrapped_drive
 
 
-def _install_record_claims(observer_path: Path) -> None:
+def _install_record_claims(observer_path: Path, release: Path | None) -> None:
+    """Record each claim. With release, hold each claim until that file exists."""
+    import time
+
     from romper.runs.store import RunStore
 
     original_claim = RunStore.claim_run
 
     def wrapped_claim(self: object, run_id: str) -> object:
+        if release is not None:
+            _append_observer_line(
+                observer_path, {"fault": "hold_claims", "run_id": run_id}
+            )
+            deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+            while not release.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
         claim = original_claim(self, run_id)
         _append_observer_line(
             observer_path,
@@ -242,6 +253,7 @@ def main(argv: list[str] | None = None) -> int:
             "capture_create_fifo",
             "settle_then_raise",
             "record_claims",
+            "hold_claims",
             "schema_race",
             *GROUP_WRITE_HOOKS,
         ),
@@ -263,7 +275,11 @@ def main(argv: list[str] | None = None) -> int:
     elif parsed.fault == "settle_then_raise":
         _install_settle_then_raise(parsed.observer)
     elif parsed.fault == "record_claims":
-        _install_record_claims(parsed.observer)
+        _install_record_claims(parsed.observer, None)
+    elif parsed.fault == "hold_claims":
+        if parsed.target is None:
+            raise SystemExit("--fault hold_claims requires --target RELEASE_FILE")
+        _install_record_claims(parsed.observer, parsed.target)
     elif parsed.fault == "schema_race":
         if parsed.target is None:
             raise SystemExit("--fault schema_race requires --target LOCAL_ROOT")

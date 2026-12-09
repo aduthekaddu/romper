@@ -276,6 +276,50 @@ def test_stop_waits_for_a_daemon_run_that_ignores_cancel(
         _kill_leftover_group(pids)
 
 
+def test_stop_settles_a_queued_daemon_run_without_starting_it(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    observer = tmp_path / "claims.jsonl"
+    release = tmp_path / "release-claims"
+    daemon = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("hold_claims", observer, release),
+    )
+    assert daemon.notify == "READY=1", daemon.output()
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-DAEMON-QUEUED-STOP")
+        # The daemon saw the run queued and waits to claim it.
+        _wait_for_observer_line(observer, {"fault": "hold_claims", "run_id": run_id})
+
+        stop_result, stopped = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+        assert stopped["state"] == "stopped", stopped
+        assert stopped["resumable"] is False, stopped
+        assert stopped["revision_sha"] is None, stopped
+    finally:
+        release.touch()
+
+    lines = _wait_for_observer_line(
+        observer, {"fault": "record_claims", "run_id": run_id}
+    )
+    assert {"fault": "record_claims", "run_id": run_id, "claimed": False} in lines
+    again_result, again = _cli_payload(runs_env, _run_id_args(runs_env, "stop", run_id))
+    assert again_result.returncode == 0, _cli_output(again_result)
+    assert again == stopped
+    _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+    assert shown["state"] == "stopped", shown
+    assert [event["type"] for event in shown["events"]] == [
+        "run.queued",
+        "run.finished",
+    ], shown
+    assert shown["events"][-1]["payload"]["status"] == "stopped", shown
+    assert not _run_dir(runs_env, run_id).exists()
+    assert daemon.proc.poll() is None, daemon.output()
+
+
 @pytest.mark.parametrize("version", [0, 2])
 def test_store_refuses_unknown_schema_version(
     runs_env: LocalRunsEnv, run_daemon, version: int
