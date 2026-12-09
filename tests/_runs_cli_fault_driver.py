@@ -124,6 +124,25 @@ def _install_record_claims(observer_path: Path, release: Path | None) -> None:
     RunStore.claim_run = wrapped_claim  # type: ignore[attr-defined]
 
 
+def _install_kill_after_insert(observer_path: Path) -> None:
+    """SIGKILL this create right after its run row commits."""
+    import signal
+
+    from romper.runs.store import RunStore
+
+    original_create = RunStore.create_run
+
+    def wrapped_create(self: object, *args: object, **kwargs: object) -> object:
+        original_create(self, *args, **kwargs)
+        _append_observer_line(
+            observer_path, {"fault": "kill_after_insert", "run_id": kwargs["run_id"]}
+        )
+        os.kill(os.getpid(), signal.SIGKILL)
+        raise AssertionError("SIGKILL returned")
+
+    RunStore.create_run = wrapped_create  # type: ignore[method-assign]
+
+
 def _install_schema_race(observer_path: Path, local_root: Path) -> None:
     """Right after this process first reads user_version, let a second writer
     create the schema and commit before this process runs its next statement."""
@@ -254,6 +273,7 @@ def main(argv: list[str] | None = None) -> int:
             "settle_then_raise",
             "record_claims",
             "hold_claims",
+            "kill_after_insert",
             "schema_race",
             *GROUP_WRITE_HOOKS,
         ),
@@ -280,6 +300,8 @@ def main(argv: list[str] | None = None) -> int:
         if parsed.target is None:
             raise SystemExit("--fault hold_claims requires --target RELEASE_FILE")
         _install_record_claims(parsed.observer, parsed.target)
+    elif parsed.fault == "kill_after_insert":
+        _install_kill_after_insert(parsed.observer)
     elif parsed.fault == "schema_race":
         if parsed.target is None:
             raise SystemExit("--fault schema_race requires --target LOCAL_ROOT")

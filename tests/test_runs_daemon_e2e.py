@@ -320,6 +320,38 @@ def test_stop_settles_a_queued_daemon_run_without_starting_it(
     assert daemon.proc.poll() is None, daemon.output()
 
 
+def test_stop_does_not_wait_on_the_daemon_for_a_run_it_does_not_own(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    # With no daemon, create starts a per-run owner. This create dies right
+    # after its row commits, before it takes any per-run lock.
+    observer = tmp_path / "kill-after-insert.jsonl"
+    killed = subprocess.run(
+        [
+            *_fault_launcher("kill_after_insert", observer),
+            *_create_args(runs_env, "SYNTHETIC-DAEMON-NOT-OWNER"),
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert killed.returncode == -9, _cli_output(killed)
+    [fault] = _observer_lines(observer)
+    run_id = str(fault["run_id"])
+    daemon = _start(run_daemon, runs_env)
+    assert daemon.notify == "READY=1", daemon.output()
+
+    stop_result, payload = _cli_payload(
+        runs_env, _run_id_args(runs_env, "stop", run_id)
+    )
+    assert stop_result.returncode == 1, _cli_output(stop_result)
+    assert payload["error"] == "worker_unavailable", payload
+    assert not _run_dir(runs_env, run_id).exists()
+    assert daemon.proc.poll() is None, daemon.output()
+
+
 @pytest.mark.parametrize("version", [0, 2])
 def test_store_refuses_unknown_schema_version(
     runs_env: LocalRunsEnv, run_daemon, version: int
