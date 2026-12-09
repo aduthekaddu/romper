@@ -18,6 +18,7 @@ PROPERTIES = ("LoadState", "ActiveState", "ControlGroup", "BindsTo", "Invocation
 SYSTEMCTL_TIMEOUT_SECONDS = 5
 SHOW_FLOOR_SECONDS = 1
 POLL_SECONDS = 0.05
+UNIT_READ_SECONDS = 1
 LAUNCHER_ALIVE = "systemd-run did not exit after SIGKILL"
 UNREADABLE = "scope cgroup could not be read"
 
@@ -53,6 +54,7 @@ class Foreign:
 
 UnitState = Gone | Owned | Foreign
 Cgroup = Literal["absent", "empty", "populated"]
+Drain = Literal["drained", "waiting", "timed out"]
 
 
 @dataclass(frozen=True)
@@ -184,31 +186,26 @@ def _read_unit(
     return Owned(properties["InvocationID"])
 
 
-def _drained(
-    record: ScopeRecord, cgroup_root: Path, deadline: float = math.inf
-) -> bool:
-    match _cgroup(cgroup_root, record.unit):
-        case "empty":
-            return True
-        case "absent":
-            return isinstance(_read_unit(record, cgroup_root, deadline), Gone)
-        case "populated":
-            return False
+def _drain(cgroup: Cgroup, unit: UnitState | None, expired: bool) -> Drain:
+    if cgroup == "empty" or (cgroup == "absent" and isinstance(unit, Gone)):
+        return "drained"
+    return "timed out" if expired else "waiting"
 
 
 def _wait_drained(record: ScopeRecord, cgroup_root: Path, seconds: float) -> bool:
     deadline = time.monotonic() + seconds
-    while _cgroup(cgroup_root, record.unit) == "populated":
-        if time.monotonic() >= deadline:
-            return False
+    unit: UnitState | None = None
+    read_at = -math.inf
+    while True:
+        now = time.monotonic()
+        expired = now >= deadline
+        cgroup = _cgroup(cgroup_root, record.unit)
+        if cgroup == "absent" and (expired or now - read_at >= UNIT_READ_SECONDS):
+            unit, read_at = _read_unit(record, cgroup_root, deadline), now
+        drain = _drain(cgroup, unit, expired)
+        if drain != "waiting":
+            return drain == "drained"
         time.sleep(POLL_SECONDS)
-    if _drained(record, cgroup_root, deadline):
-        return True
-    while time.monotonic() < deadline:
-        time.sleep(POLL_SECONDS)
-        if _cgroup(cgroup_root, record.unit) == "empty":
-            return True
-    return False
 
 
 def _signal(record: ScopeRecord, cgroup_root: Path, grace: float) -> StopResult:
@@ -217,7 +214,7 @@ def _signal(record: ScopeRecord, cgroup_root: Path, grace: float) -> StopResult:
         if killed is None or killed.returncode:
             state = _read_unit(record, cgroup_root)
             if isinstance(state, Gone) or (
-                isinstance(state, Owned) and _drained(record, cgroup_root)
+                isinstance(state, Owned) and _wait_drained(record, cgroup_root, 0)
             ):
                 return Drained()
             return Refused(f"systemctl kill {name} failed and the scope is not empty")
