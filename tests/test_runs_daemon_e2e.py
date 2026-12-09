@@ -299,6 +299,44 @@ def test_daemon_fails_a_run_with_an_invalid_stored_timestamp(
     assert daemon.proc.poll() is None, daemon.output()
 
 
+def test_store_refuses_a_run_with_a_worker_it_does_not_run(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    [run_id] = _queue_runs_for_no_daemon(runs_env, ["SYNTHETIC-DAEMON-BAD-WORKER"])
+    _set_run_column(runs_env, run_id, "worker", "other")
+    show_args = _run_id_args(runs_env, "show", run_id)
+    list_args = ["run", "list", "--local-root", str(runs_env.local_root), "--json"]
+    for args in (show_args, list_args):
+        refused = runs_env.run_cli(*args)
+        assert (refused.returncode, _error_code(refused)) == (
+            1,
+            "store_unavailable",
+        ), _cli_output(refused)
+
+    observer = tmp_path / "claims.jsonl"
+    daemon = _start(
+        run_daemon, runs_env, launcher=_fault_launcher("record_claims", observer)
+    )
+    assert daemon.notify == "READY=1", daemon.output()
+    _wait_for_observer_line(
+        observer, {"fault": "record_claims", "run_id": run_id, "claimed": True}
+    )
+    deadline = time.monotonic() + 15
+    while True:
+        _, page = _cli_payload(runs_env, _run_id_args(runs_env, "events", run_id))
+        last = page["events"][-1]
+        if last["type"] == "run.finished" or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    assert last["payload"] == {
+        "status": "failed",
+        "reason": "store_unavailable",
+        "snapshot_status": "failed",
+    }, page
+    assert not _run_dir(runs_env, run_id).exists()
+    assert daemon.proc.poll() is None, daemon.output()
+
+
 def test_second_daemon_refuses_same_root(runs_env: LocalRunsEnv, run_daemon) -> None:
     first = _start(run_daemon, runs_env)
     assert first.notify == "READY=1", first.output()
