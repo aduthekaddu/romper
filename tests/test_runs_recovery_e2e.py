@@ -10,6 +10,7 @@ import pytest
 from conftest import CLI_TIMEOUT_SECONDS, RunDaemon
 from test_runs_core_e2e import (
     FIXTURE_PARTIAL_FILE,
+    STUBBORN_HOLD,
     LocalRunsEnv,
     _cli_output,
     _cli_payload,
@@ -269,6 +270,45 @@ def test_restart_fails_closed_on_unsafe_recovery_snapshot(
     assert not _ref_exists(runs_env, snapshots_git, LATEST_REF)
     assert SENTINEL.encode("utf-8") not in _all_objects(runs_env, snapshots_git)
     assert str(outside).encode("utf-8") not in _all_objects(runs_env, snapshots_git)
+
+
+def test_restart_fails_a_run_whose_worker_is_still_alive(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """A worker that outlives its daemon still holds the run's worker lock, so
+    the restart refuses to touch that worktree and fails the run."""
+    _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
+    pids: dict[str, int] | None = None
+    try:
+        first = _start(run_daemon, runs_env)
+        assert first.notify == "READY=1", first.output()
+        run_id = _start_background_run(runs_env, "SYNTHETIC-RECOVERY-UNDRAINED")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+        _crash(first)
+        # The stubborn worker ignores every hint to leave, so it is still
+        # running, and still holding the lock, when the next daemon starts.
+        assert _wait_group_gone(pids, timeout=1.0) != []
+
+        second = _start(run_daemon, runs_env)
+        assert second.notify == "READY=1", second.output()
+        payload = _show(runs_env, run_id)
+        assert payload["state"] == "failed", payload
+        assert payload["snapshot_status"] == "failed", payload
+        assert payload["resumable"] is False, payload
+        assert payload["revision_sha"] is None, payload
+        assert _finished_event(payload) == {
+            "status": "failed",
+            "reason": "worker_unavailable",
+            "snapshot_status": "failed",
+        }
+        snapshots_git = _run_dir(runs_env, run_id) / "snapshots.git"
+        assert not _ref_exists(runs_env, snapshots_git, LATEST_REF)
+        assert [record["outcome"] for record in _recovery_records(runs_env)] == [
+            "failed"
+        ]
+    finally:
+        _kill_leftover_group(pids)
 
 
 def test_restart_runs_runs_left_queued(runs_env: LocalRunsEnv, run_daemon) -> None:
