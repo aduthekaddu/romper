@@ -68,7 +68,7 @@ SCHEMA_STATEMENTS = (
         created_at TEXT NOT NULL,
         started_at TEXT,
         finished_at TEXT,
-        execution_mode TEXT NOT NULL DEFAULT 'background'
+        execution_mode TEXT NOT NULL DEFAULT 'foreground'
     )
     """,
     """
@@ -406,7 +406,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     if "execution_mode" not in columns:
         conn.execute(
             "ALTER TABLE runs "
-            f"ADD COLUMN execution_mode TEXT NOT NULL DEFAULT '{EXECUTION_MODE_BACKGROUND}'"
+            f"ADD COLUMN execution_mode TEXT NOT NULL DEFAULT '{EXECUTION_MODE_FOREGROUND}'"
         )
 
 
