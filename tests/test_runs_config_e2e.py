@@ -1,17 +1,26 @@
 """Each configured repository pins its runs to its base_ref, not the source HEAD."""
 
 import json
+import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from test_runs_core_e2e import (
+    TERMINAL_RUN_STATES,
+    LocalRunsEnv,
     _assert_no_run_state,
     _cli_output,
     _run_git,
     _run_romper_cli,
     _seed_scratch_repo,
+    _wait_for_run_state,
 )
+
+from romper.runs import RunError, worktree
+from romper.runs.layout import RunsLayout
+from romper.runs.worktree import prepare_run_workspace, resolve_source_repo
 
 FIXTURE_OUTPUT = "fixture-output.txt"
 
@@ -36,7 +45,7 @@ def _write_config(local_root: Path, repos: dict[str, dict[str, object]]) -> Path
 
 
 def _create(
-    local_root: Path, config: Path, repo: str, *extra: str
+    local_root: Path, config: Path, repo: str, *extra: str, wait: bool = True
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
     result = _run_romper_cli(
         "run",
@@ -47,7 +56,7 @@ def _create(
         "codex",
         "--prompt",
         "SYNTHETIC-BASE-REF-RUN",
-        "--wait",
+        *(["--wait"] if wait else []),
         *extra,
         "--config",
         str(config),
@@ -114,7 +123,7 @@ def _run_files(local_root: Path, run_id: object) -> dict[str, object]:
     latest = _git(local_root, local_root, *store, "rev-parse", "refs/romper/latest")
     return {
         "snapshot_base": _git(
-            local_root, local_root, *store, "rev-parse", "refs/romper/base^{commit}"
+            local_root, local_root, *store, "rev-parse", "refs/romper/base"
         ),
         "revision_parent": _git(
             local_root, local_root, *store, "rev-parse", f"{latest}^"
@@ -148,6 +157,40 @@ def test_create_pins_configured_base_ref_not_source_head(local_root: Path) -> No
         result
     )
     assert _run_files(local_root, payload["run_id"]) == {
+        "snapshot_base": main_sha,
+        "revision_parent": main_sha,
+        "worktree_head": main_sha,
+        "worktree_entries": ["README.md", FIXTURE_OUTPUT],
+    }
+    assert _source_state(repo, local_root) == source_before
+
+
+def test_background_create_pins_configured_base_ref_not_source_head(
+    local_root: Path,
+) -> None:
+    repo = local_root / "repos" / "scratch"
+    main_sha = _seed_scratch_repo(repo, ceiling=local_root)
+    _git(repo, local_root, "switch", "--quiet", "-c", "wip")
+    _commit_file(repo, local_root, "wip.txt")
+    source_before = _source_state(repo, local_root)
+    config = _write_config(
+        local_root,
+        {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
+    )
+
+    result, payload = _create(local_root, config, "scratch", wait=False)
+
+    assert (result.returncode, payload.get("base_sha")) == (0, main_sha), _cli_output(
+        result
+    )
+    run_id = payload["run_id"]
+    assert isinstance(run_id, str)
+    env = LocalRunsEnv(
+        local_root=local_root, config_path=config, scratch_repo=repo, base_sha=main_sha
+    )
+    shown = _wait_for_run_state(env, run_id, TERMINAL_RUN_STATES)
+    assert (shown.get("state"), shown.get("base_sha")) == ("completed", main_sha)
+    assert _run_files(local_root, run_id) == {
         "snapshot_base": main_sha,
         "revision_parent": main_sha,
         "worktree_head": main_sha,
@@ -317,3 +360,86 @@ def test_idempotency_key_conflicts_when_base_ref_changes(local_root: Path) -> No
         1,
         "idempotency_conflict",
     ), _cli_output(moved_result)
+
+
+def test_workspace_refuses_base_ref_the_config_would_refuse(
+    local_root: Path, tmp_path: Path
+) -> None:
+    repo = local_root / "repos" / "scratch"
+    main_sha = _seed_scratch_repo(repo, ceiling=local_root)
+    marker = tmp_path / "upload-pack-ran"
+    refs = {
+        "HEAD": "HEAD",
+        "option": f"--upload-pack=touch {marker} #",
+        "control": "refs/heads/main",
+    }
+    outcomes: dict[str, object] = {}
+    layout = RunsLayout.local(local_root)
+    try:
+        src_git_dir = repo / ".git"
+        for index, (label, base_ref) in enumerate(refs.items()):
+            outcomes[f"resolve {label}"] = _outcome_of(
+                resolve_source_repo, layout, repo, base_ref
+            )
+            run_id = f"base-ref-check-{index}"
+            run_dir_fd = layout.open_run_dir(run_id, create=True)
+            try:
+                outcomes[f"prepare {label}"] = _outcome_of(
+                    prepare_run_workspace,
+                    run_dir_fd,
+                    layout.run_dir(run_id),
+                    src_git_dir,
+                    base_ref,
+                    main_sha,
+                    layout,
+                )
+            finally:
+                os.close(run_dir_fd)
+    finally:
+        os.close(layout.root_fd)
+
+    assert {**outcomes, "upload-pack ran": marker.exists()} == {
+        "resolve HEAD": "invalid_config",
+        "prepare HEAD": "invalid_config",
+        "resolve option": "invalid_config",
+        "prepare option": "invalid_config",
+        "resolve control": "accepted",
+        "prepare control": "accepted",
+        "upload-pack ran": False,
+    }
+
+
+def test_fetch_takes_an_unchecked_option_shaped_base_ref_as_a_refspec(
+    local_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = local_root / "repos" / "scratch"
+    main_sha = _seed_scratch_repo(repo, ceiling=local_root)
+    marker = tmp_path / "upload-pack-ran"
+    monkeypatch.setattr(worktree, "valid_base_ref", lambda _: True)
+    layout = RunsLayout.local(local_root)
+    try:
+        run_dir_fd = layout.open_run_dir("option-ref", create=True)
+        try:
+            outcome = _outcome_of(
+                prepare_run_workspace,
+                run_dir_fd,
+                layout.run_dir("option-ref"),
+                repo / ".git",
+                f"--upload-pack=touch {marker} #",
+                main_sha,
+                layout,
+            )
+        finally:
+            os.close(run_dir_fd)
+    finally:
+        os.close(layout.root_fd)
+
+    assert (outcome, marker.exists()) == ("git_failed", False)
+
+
+def _outcome_of(call: Callable[..., object], *args: object) -> str:
+    try:
+        call(*args)
+    except RunError as error:
+        return error.code
+    return "accepted"
