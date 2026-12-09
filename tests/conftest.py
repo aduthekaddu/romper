@@ -120,9 +120,15 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
         return daemon
 
     yield start
-    for daemon, local_root in started:
-        if daemon.proc.poll() is None:
-            _stop_active_runs(local_root)
+    try:
+        for daemon, local_root in started:
+            if daemon.proc.poll() is None:
+                _stop_active_runs(local_root)
+    finally:
+        for daemon, _ in started:
             daemon.proc.kill()
-        daemon.proc.wait(timeout=CLI_TIMEOUT_SECONDS)
-    shutil.rmtree(work)
+        try:
+            for daemon, _ in started:
+                daemon.proc.wait(timeout=CLI_TIMEOUT_SECONDS)
+        finally:
+            shutil.rmtree(work)

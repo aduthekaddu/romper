@@ -69,10 +69,11 @@ def _append_observer_line(observer_path: Path, payload: dict[str, object]) -> No
 
 
 def _install_settle_then_raise(observer_path: Path) -> None:
-    from romper.runs import RunError
+    from romper.runs import RunError, driver
     from romper.runs.store import RunStore
 
     original_settle = RunStore.settle_background_run
+    original_drive = driver.drive_claimed_run
 
     def wrapped_settle(self: object, *args: object, **kwargs: object) -> object:
         settled = original_settle(self, *args, **kwargs)
@@ -82,7 +83,18 @@ def _install_settle_then_raise(observer_path: Path) -> None:
         )
         raise RunError(SYNTHETIC_STORE_ERROR_CODE, "synthetic error after settle")
 
+    def wrapped_drive(layout: object, repo: object, claim: object) -> None:
+        # Written after the run thread's error handlers have finished.
+        try:
+            original_drive(layout, repo, claim)
+        finally:
+            _append_observer_line(
+                observer_path,
+                {"fault": "run_thread_done", "run_id": claim.run_id},  # type: ignore[attr-defined]
+            )
+
     RunStore.settle_background_run = wrapped_settle  # type: ignore[method-assign]
+    driver.drive_claimed_run = wrapped_drive
 
 
 def _install_record_claims(observer_path: Path) -> None:

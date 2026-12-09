@@ -6,6 +6,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -115,6 +116,19 @@ def _fault_launcher(fault: str, observer: Path) -> list[str]:
 
 def _observer_lines(observer: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in observer.read_text("utf-8").splitlines()]
+
+
+def _wait_for_observer_line(
+    observer: Path, expected: dict[str, object], *, timeout: float = 30.0
+) -> list[dict[str, object]]:
+    """Wait until the observer holds a line with every expected field."""
+    deadline = time.monotonic() + timeout
+    while True:
+        lines = _observer_lines(observer) if observer.exists() else []
+        if any(expected.items() <= line.items() for line in lines):
+            return lines
+        assert time.monotonic() < deadline, (expected, lines)
+        time.sleep(0.05)
 
 
 def _error_code(result: subprocess.CompletedProcess[str]) -> object:
@@ -311,7 +325,10 @@ def test_daemon_keeps_verified_refs_when_an_error_follows_the_settle_commit(
     )
     assert result.returncode == 0, _cli_output(result)
     run_id = str(completed["run_id"])
-    [fault] = _observer_lines(observer)
+    lines = _wait_for_observer_line(
+        observer, {"fault": "run_thread_done", "run_id": run_id}
+    )
+    [fault] = [line for line in lines if line["fault"] == "settle_then_raise"]
     assert fault["run"]["run_id"] == run_id, fault
 
     _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
