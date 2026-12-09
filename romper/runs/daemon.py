@@ -2,19 +2,23 @@
 
 It holds the daemon lock while it serves, checks the store schema, settles
 every run an earlier daemon left active, sends READY=1 to NOTIFY_SOCKET, then
-claims queued runs oldest first and drives each one in its own thread. It
-installs no signal handler.
+claims queued runs oldest first and drives each one in its own thread.
+
+On SIGTERM it sends STOPPING=1, claims nothing more, lets each live worker go,
+and settles what it owned with the same rule table a restart applies, inside a
+budget. A run it cannot settle in budget stays active and the next start
+settles it by the same rules (invariant 5).
 """
 
 import fcntl
 import os
+import signal
 import socket
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from typing import NoReturn
 
 from romper.runs import RepoConfig, RunError, driver, store, worktree
 from romper.runs.audit import RunsAudit
@@ -25,10 +29,31 @@ POLL_INTERVAL_SECONDS = 0.1
 LOCK_WAIT_SECONDS = 1.0
 # How long a restart waits for a dead daemon's worker to drop its lock.
 DRAIN_GRACE_SECONDS = 10.0
+# The whole stop, under the unit's TimeoutStopSec of 90 s.
+SHUTDOWN_BUDGET_SECONDS = 60.0
+# How much of that budget waits for the run threads to let their workers go.
+SHUTDOWN_JOIN_SECONDS = 20.0
 # Why a run that a dead daemon left active could not be finished.
 CRASH_REASON = "daemon_crashed"
+# Why a run its own daemon could not finish before it stopped.
+SHUTDOWN_REASON = "daemon_stopping"
 WORKER_HELD_REASON = "worker_unavailable"
 SNAPSHOT_STATES = frozenset({"starting", "running", "stopping"})
+
+
+class Shutdown:
+    """Whether this daemon has been asked to stop.
+
+    A signal handler assigns the flag and does nothing else, so it takes no
+    lock and cannot deadlock with the thread it interrupts. Every reader polls
+    it; nothing waits on it.
+    """
+
+    def __init__(self) -> None:
+        self.requested = False
+
+    def request(self, *_unused: object) -> None:
+        self.requested = True
 
 
 class Drain(Enum):
@@ -126,14 +151,18 @@ def _worker_lock_held(layout: RunsLayout, run_id: str) -> bool:
         os.close(run_dir_fd)
 
 
-def _drain_worker(layout: RunsLayout, run_id: str) -> Drain:
+def _drain_worker(
+    layout: RunsLayout, run_id: str, *, deadline: float | None = None
+) -> Drain:
     """Wait a bounded grace for the run's worker lock to be free. It never
     signals a PID read from storage."""
-    deadline = time.monotonic() + DRAIN_GRACE_SECONDS
+    grace_ends = time.monotonic() + DRAIN_GRACE_SECONDS
+    if deadline is not None:
+        grace_ends = min(grace_ends, deadline)
     while True:
         if not _worker_lock_held(layout, run_id):
             return Drain.FREE
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= grace_ends:
             return Drain.HELD
         time.sleep(POLL_INTERVAL_SECONDS)
 
@@ -178,14 +207,18 @@ def _apply(
     )
 
 
-def _recover_run(
+def _settle_run(
     layout: RunsLayout,
     runs: store.RunStore,
     audit: RunsAudit,
     run: store.ActiveRun,
+    *,
+    reason: str,
+    deadline: float | None = None,
 ) -> None:
-    """Settle one run an earlier daemon left active."""
-    drain = _drain_worker(layout, run.run_id)
+    """Settle one active run with the rule table: prove its worker is gone,
+    capture what it left, then write the decision."""
+    drain = _drain_worker(layout, run.run_id, deadline=deadline)
     if drain is Drain.HELD or not needs_snapshot(run.state, run.worktree_ready):
         _apply(
             runs,
@@ -197,7 +230,7 @@ def _recover_run(
                 drain=drain,
                 snapshot=Snapshot.NOT_NEEDED,
             ),
-            reason=WORKER_HELD_REASON if drain is Drain.HELD else CRASH_REASON,
+            reason=WORKER_HELD_REASON if drain is Drain.HELD else reason,
         )
         return
 
@@ -209,7 +242,6 @@ def _recover_run(
                 run_dir_fd, run_dir, run.base_sha, layout
             )
         except (RunError, OSError) as error:
-            reason = error.code if isinstance(error, RunError) else "snapshot_unsafe"
             _apply(
                 runs,
                 audit,
@@ -220,25 +252,31 @@ def _recover_run(
                     drain=drain,
                     snapshot=Snapshot.FAILED,
                 ),
-                reason=reason,
+                reason=error.code if isinstance(error, RunError) else "snapshot_unsafe",
             )
             return
-        _apply(
+        with driver.staged_snapshot_refs(
             runs,
-            audit,
-            run,
-            decide(
-                state=run.state,
-                worktree_ready=run.worktree_ready,
-                drain=drain,
-                snapshot=Snapshot.VERIFIED,
-            ),
-            reason=CRASH_REASON,
-            snapshot=snapshot,
-            before_commit=lambda: worktree.publish_snapshot_refs(
-                run_dir_fd, run_dir, snapshot.revision_sha, layout
-            ),
-        )
+            layout,
+            run_dir_fd,
+            run_dir,
+            run_id=run.run_id,
+            revision_sha=snapshot.revision_sha,
+        ) as publish_refs:
+            _apply(
+                runs,
+                audit,
+                run,
+                decide(
+                    state=run.state,
+                    worktree_ready=run.worktree_ready,
+                    drain=drain,
+                    snapshot=Snapshot.VERIFIED,
+                ),
+                reason=reason,
+                snapshot=snapshot,
+                before_commit=publish_refs,
+            )
     finally:
         os.close(run_dir_fd)
 
@@ -246,41 +284,85 @@ def _recover_run(
 def recover(layout: RunsLayout, runs: store.RunStore, audit: RunsAudit) -> None:
     """Settle every run an earlier daemon left active, before serving."""
     for run in runs.active_runs():
-        _recover_run(layout, runs, audit, run)
+        _settle_run(layout, runs, audit, run, reason=CRASH_REASON)
 
 
 def _notify(message: str) -> None:
     """Send one sd_notify message when NOTIFY_SOCKET names a socket path or an
-    @ abstract address."""
+    @ abstract address. Readiness is a report, so a socket nobody reads from
+    stops nothing, which is how systemd's own sd_notify treats it."""
     address = os.environ.get("NOTIFY_SOCKET")
     if not address:
         return
     if address.startswith("@"):
         address = "\0" + address[1:]
-    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
-        sock.sendto(message.encode("utf-8"), address)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(message.encode("utf-8"), address)
+    except OSError:
+        pass
 
 
-def serve(layout: RunsLayout, repos: dict[str, RepoConfig]) -> NoReturn:
-    """Serve the root until the process is killed."""
+def shut_down(
+    layout: RunsLayout,
+    runs: store.RunStore,
+    audit: RunsAudit,
+    threads: dict[str, threading.Thread],
+    *,
+    budget: float = SHUTDOWN_BUDGET_SECONDS,
+) -> None:
+    """Settle the runs this daemon owns, then let the caller release the lock.
+
+    Each run thread leaves its run as it is and terminates its own worker, so
+    the settle that follows reads the same state a restart would, and applies
+    the same table. A run whose thread outlasts the join, or that the budget
+    does not reach, stays active for the next start.
+    """
+    deadline = time.monotonic() + budget
+    _notify("STOPPING=1")
+    join_ends = min(deadline, time.monotonic() + SHUTDOWN_JOIN_SECONDS)
+    for thread in threads.values():
+        thread.join(max(0.0, join_ends - time.monotonic()))
+    undrained = {run_id for run_id, thread in threads.items() if thread.is_alive()}
+    for run in runs.active_runs():
+        if run.run_id in undrained or time.monotonic() >= deadline:
+            continue
+        _settle_run(layout, runs, audit, run, reason=SHUTDOWN_REASON, deadline=deadline)
+
+
+def serve(layout: RunsLayout, repos: dict[str, RepoConfig]) -> int:
+    """Serve the root until it is asked to stop, then settle what it owns."""
     lock_fd = layout.open_daemon_lock(create=True)
     try:
         _take_lock(lock_fd)
         runs = store.RunStore(layout)
         runs.check_schema()
-        recover(layout, runs, RunsAudit(layout))
-        _notify("READY=1")
-        while True:
+        audit = RunsAudit(layout)
+        shutdown = Shutdown()
+        signal.signal(signal.SIGTERM, shutdown.request)
+        recover(layout, runs, audit)
+        threads: dict[str, threading.Thread] = {}
+        if not shutdown.requested:
+            _notify("READY=1")
+        while not shutdown.requested:
             for run_id in runs.queued_run_ids():
+                if shutdown.requested:
+                    break
                 claim = runs.claim_run(run_id)
                 if claim is None:
                     continue
+                if shutdown.requested:
+                    # Claimed as the stop arrived. Start no worker for it; the
+                    # settle below decides it with the rest.
+                    break
                 try:
-                    threading.Thread(
+                    thread = threading.Thread(
                         target=driver.drive_claimed_run,
                         args=(layout, repos.get(claim.repo), claim),
+                        kwargs={"stopping": lambda: shutdown.requested},
                         daemon=True,
-                    ).start()
+                    )
+                    thread.start()
                 except RuntimeError:
                     # The thread could not start, so no thread owns the claimed
                     # run. Settle it here and keep serving.
@@ -291,6 +373,15 @@ def serve(layout: RunsLayout, repos: dict[str, RepoConfig]) -> NoReturn:
                         "run_failed",
                         driver.MonotonicClock(),
                     )
+                    continue
+                threads[claim.run_id] = thread
+            threads = {
+                run_id: thread
+                for run_id, thread in threads.items()
+                if thread.is_alive()
+            }
             time.sleep(POLL_INTERVAL_SECONDS)
+        shut_down(layout, runs, audit, threads)
+        return 0
     finally:
         os.close(lock_fd)

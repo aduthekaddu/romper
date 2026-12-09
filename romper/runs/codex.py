@@ -29,6 +29,15 @@ MAX_FRAMES = 64
 ALLOWED_CHANGE_STATUSES = frozenset({"added", "modified", "deleted"})
 
 
+class WorkerAbandoned(Exception):
+    """The daemon is shutting down, so this turn is left where it is.
+
+    The session's own cleanup terminates and reaps the worker group, and the
+    daemon then settles the run with the recovery table, as a restart after a
+    crash would. Nothing about the run is written on this path.
+    """
+
+
 def ensure_codex_fixture_available() -> Path:
     if not _FIXTURE_SCRIPT.is_file() or _FIXTURE_SCRIPT.is_symlink():
         raise RunError("worker_failed", "bundled codex fixture is unavailable")
@@ -309,9 +318,31 @@ class CodexFixtureSession:
         prompt_digest: dict[str, int | str],
         on_event: Callable[[str, dict[str, object]], None],
         should_stop: Callable[[], bool] | None = None,
+        should_abandon: Callable[[], bool] | None = None,
         timeout: float = FIXTURE_TIMEOUT_SECONDS,
     ) -> str:
+        def abandon_poll() -> bool:
+            """Raise as soon as the daemon is shutting down. The turn is
+            abandoned rather than cancelled, because a cancelled turn settles
+            and this one is left for the daemon's own settle."""
+            if should_abandon is not None and should_abandon():
+                raise WorkerAbandoned("the run daemon is shutting down")
+            return False
+
+        def stop_poll() -> bool:
+            abandon_poll()
+            return should_stop is not None and should_stop()
+
+        # While the turn runs, a poll watches for a stop and for a shutdown.
+        # After a cancel, only the shutdown is left to watch for.
+        running_poll: Callable[[], bool] | None = None
+        if should_stop is not None:
+            running_poll = stop_poll
+        elif should_abandon is not None:
+            running_poll = abandon_poll
+        cancelled_poll = abandon_poll if should_abandon is not None else None
         deadline = time.monotonic() + timeout
+        abandon_poll()
         if should_stop is not None and should_stop():
             self._finish_process(min(deadline, time.monotonic() + CANCEL_GRACE_SECONDS))
             return "stopped"
@@ -360,7 +391,7 @@ class CodexFixtureSession:
                 _send_cancel()
             frame = self.reader.read_frame(
                 active_deadline,
-                on_poll=should_stop if not cancel_sent else None,
+                on_poll=running_poll if not cancel_sent else cancelled_poll,
             )
             if frame is None:
                 if not cancel_sent:

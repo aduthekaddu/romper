@@ -197,10 +197,11 @@ def register(subparsers) -> None:
         "daemon",
         help="[host] Run the local fixture runs that create queues.",
         description=(
-            "[host] Own the local fixture runs under one local root until killed. "
-            "While it runs, create queues each run for it, and it starts queued "
-            "runs oldest first. It sends READY=1 to NOTIFY_SOCKET when set. A "
-            "second daemon on the same root is refused."
+            "[host] Own the local fixture runs under one local root until it is "
+            "asked to stop. While it runs, create queues each run for it, and it "
+            "starts queued runs oldest first. It sends READY=1 to NOTIFY_SOCKET "
+            "when set, and on SIGTERM it sends STOPPING=1, settles the runs it "
+            "owns and exits 0. A second daemon on the same root is refused."
         ),
     )
     daemon_parser.add_argument(
@@ -356,7 +357,7 @@ def run(args: argparse.Namespace) -> int:
 
         if args.action == "daemon":
             layout = RunsLayout.local(args.local_root)
-            daemon.serve(
+            return daemon.serve(
                 layout, load_local_config(layout, args.local_root, args.config)
             )
 

@@ -7,7 +7,10 @@ attribute for each.
 
 import fcntl
 import os
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 
 from romper.runs import RepoConfig, RunError, codex, store, worktree
 from romper.runs.layout import HOME, WORKTREE, RunsLayout
@@ -43,6 +46,53 @@ def take_worker_lock(layout: RunsLayout, run_dir_fd: int) -> int:
     return lock_fd
 
 
+@contextmanager
+def staged_snapshot_refs(
+    runs: store.RunStore,
+    layout: RunsLayout,
+    run_dir_fd: int,
+    run_dir: Path,
+    *,
+    run_id: str,
+    revision_sha: str,
+) -> Iterator[Callable[[], None]]:
+    """Publish a snapshot's refs inside a settle, then keep or clear them by
+    the committed row.
+
+    The settle calls the yielded function as its `before_commit`, so the refs
+    are on disk before the row names them. If anything then raises, the commit
+    may already have happened, so this reads the row back and clears the refs
+    only when the row does not hold that revision. It never decides from how
+    far the caller got (#51).
+    """
+    staged = False
+
+    def publish() -> None:
+        nonlocal staged
+        staged = True
+        worktree.publish_snapshot_refs(run_dir_fd, run_dir, revision_sha, layout)
+
+    try:
+        yield publish
+    except BaseException:
+        if staged:
+            try:
+                if runs.show_run(run_id)["revision_sha"] != revision_sha:
+                    worktree.clear_snapshot_refs(
+                        run_dir_fd, run_dir, revision_sha, layout
+                    )
+            except (RunError, OSError):
+                pass
+        raise
+
+
+def abandon_if_stopping(stopping: Callable[[], bool] | None) -> None:
+    """Leave the run where it is when the daemon is shutting down, so the
+    daemon's own settle decides it with the recovery table."""
+    if stopping is not None and stopping():
+        raise codex.WorkerAbandoned("the run daemon is shutting down")
+
+
 def drive_turn(
     layout: RunsLayout,
     runs: store.RunStore,
@@ -54,6 +104,7 @@ def drive_turn(
     prompt_digest: dict[str, int | str],
     clock: MonotonicClock,
     lock_fd: int,
+    stopping: Callable[[], bool] | None = None,
 ) -> None:
     """Run the fixture turn, polling for stop, then snapshot and settle."""
     run_dir = layout.run_dir(run_id)
@@ -83,6 +134,7 @@ def drive_turn(
             prompt_digest=prompt_digest,
             on_event=record_event,
             should_stop=lambda: runs.is_stop_requested(run_id),
+            should_abandon=stopping,
             timeout=codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS,
         )
         session.verify_exited()
@@ -90,16 +142,14 @@ def drive_turn(
         session.close()
 
     snapshot = worktree.capture_snapshot(run_dir_fd, run_dir, base_sha, layout)
-    refs_staged = False
-
-    def publish_refs() -> None:
-        nonlocal refs_staged
-        refs_staged = True
-        worktree.publish_snapshot_refs(
-            run_dir_fd, run_dir, snapshot.revision_sha, layout
-        )
-
-    try:
+    with staged_snapshot_refs(
+        runs,
+        layout,
+        run_dir_fd,
+        run_dir,
+        run_id=run_id,
+        revision_sha=snapshot.revision_sha,
+    ) as publish_refs:
         runs.settle_background_run(
             run_id=run_id,
             turn_id=turn_id,
@@ -109,25 +159,18 @@ def drive_turn(
             force_stopped=(outcome == "stopped"),
             before_commit=publish_refs,
         )
-    except BaseException:
-        # The settle may have committed before this error. Keep or clear the
-        # staged refs by the committed row, never by how far this code got.
-        if refs_staged:
-            try:
-                if runs.show_run(run_id)["revision_sha"] != snapshot.revision_sha:
-                    worktree.clear_snapshot_refs(
-                        run_dir_fd, run_dir, snapshot.revision_sha, layout
-                    )
-            except (RunError, OSError):
-                pass
-        raise
 
 
 def drive_claimed_run(
-    layout: RunsLayout, repo: RepoConfig | None, claim: store.RunClaim
+    layout: RunsLayout,
+    repo: RepoConfig | None,
+    claim: store.RunClaim,
+    *,
+    stopping: Callable[[], bool] | None = None,
 ) -> None:
     """Build a claimed run's workspace, then drive its turn. Any error
-    settles the run failed."""
+    settles the run failed. A shutdown instead leaves the run as it is, for
+    the daemon to settle with the recovery table."""
     runs = store.RunStore(layout)
     clock = MonotonicClock()
     run_dir_fd: int | None = None
@@ -136,6 +179,7 @@ def drive_claimed_run(
         # Stored values are parsed here, inside the handler, so a bad one
         # settles the run failed instead of ending the thread.
         clock = MonotonicClock(claim.created_at)
+        abandon_if_stopping(stopping)
         store.check_worker(claim.worker)
         if repo is None:
             raise RunError(
@@ -150,6 +194,9 @@ def drive_claimed_run(
             run_dir_fd, run_dir, src_git_dir, repo.base_ref, claim.base_sha, layout
         )
         runs.mark_worktree_ready(claim.run_id)
+        # No worker starts once the daemon is stopping: the run then has a
+        # ready worktree and no worker, which the table settles interrupted.
+        abandon_if_stopping(stopping)
         lock_fd = take_worker_lock(layout, run_dir_fd)
         drive_turn(
             layout,
@@ -161,7 +208,12 @@ def drive_claimed_run(
             prompt_digest=claim.prompt_digest,
             clock=clock,
             lock_fd=lock_fd,
+            stopping=stopping,
         )
+    except codex.WorkerAbandoned:
+        # The daemon settles this run before it exits, so the row is left
+        # exactly as it is and no event is appended here.
+        pass
     except RunError as error:
         fail_run(runs, claim.run_id, claim.turn_id, error.code, clock)
     except BaseException:

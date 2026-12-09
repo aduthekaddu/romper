@@ -79,10 +79,11 @@ def _install_settle_then_raise(observer_path: Path) -> None:
         )
         raise RunError(SYNTHETIC_STORE_ERROR_CODE, "synthetic error after settle")
 
-    def wrapped_drive(layout: object, repo: object, claim: object) -> None:
+    def wrapped_drive(*args: object, **kwargs: object) -> None:
         # Written after the run thread's error handlers have finished.
+        claim = args[2]
         try:
-            original_drive(layout, repo, claim)
+            original_drive(*args, **kwargs)  # type: ignore[arg-type]
         finally:
             _append_observer_line(
                 observer_path,
