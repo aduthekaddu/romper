@@ -3,10 +3,12 @@
 Trusted same-user local-root test fixture only; not an OS-enforced sandbox.
 """
 
+import errno
 import json
 import os
 import selectors
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -16,6 +18,10 @@ from collections.abc import Callable
 MAX_LINE_BYTES = 64 * 1024
 MAX_README_BYTES = 1024 * 1024
 MAX_HOLD_MARKER_BYTES = 4096
+MAX_PROBE_MARKER_BYTES = 8192
+MAX_PROBE_TARGETS = 16
+MAX_PROBE_NAME_LENGTH = 64
+PROBE_TIMEOUT_SECONDS = 1.0
 MAX_CHILD_READY_BYTES = 64
 IDLE_TIMEOUT_SECONDS = 60.0
 HOLD_TIMEOUT_SECONDS = 45.0
@@ -28,6 +34,10 @@ TURN_ID = "fixture-turn-1"
 README_FILE = "README.md"
 OUTPUT_FILE = "fixture-output.txt"
 HOLD_MARKER_FILE = "fixture-hold.txt"
+PROBE_MARKER_FILE = "fixture-probe.json"
+PROBE_RESULT_FILE = "fixture-probe-result.json"
+PROBE_KINDS = frozenset({"read", "write", "tcp", "abstract"})
+PROBE_WRITE_CONTENT = b"romper codex fixture probe write\n"
 HOLD_READY_FILE = "fixture-hold-ready.txt"
 HOLD_CHILD_EXITED_FILE = "fixture-hold-child-exited.txt"
 HOLD_EXITED_FILE = "fixture-hold-exited.txt"
@@ -86,12 +96,10 @@ def _write_safe_file(filename: str, content: bytes) -> None:
         os.close(out_fd)
 
 
-def _hold_mode() -> str | None:
+def _read_marker(filename: str, max_bytes: int) -> bytes | None:
+    """One marker file from the checkout, or None when it is not there."""
     try:
-        marker_fd = os.open(
-            HOLD_MARKER_FILE,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-        )
+        marker_fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     try:
@@ -99,13 +107,134 @@ def _hold_mode() -> str | None:
         if (
             not stat.S_ISREG(info.st_mode)
             or info.st_nlink != 1
-            or info.st_size > MAX_HOLD_MARKER_BYTES
+            or info.st_size > max_bytes
         ):
-            raise OSError("fixture-hold.txt is not a safe regular file")
-        content = os.read(marker_fd, MAX_HOLD_MARKER_BYTES + 1)
+            raise OSError(f"{filename} is not a safe regular file")
+        return os.read(marker_fd, max_bytes + 1)
     finally:
         os.close(marker_fd)
+
+
+def _hold_mode() -> str | None:
+    content = _read_marker(HOLD_MARKER_FILE, MAX_HOLD_MARKER_BYTES)
+    if content is None:
+        return None
     return "stubborn" if content == STUBBORN_MARKER_CONTENT else "hold"
+
+
+def _check_probe_target(target: object) -> dict[str, object]:
+    """One target from the marker. The fixture probes only what the marker
+    spells out: a path, a numeric IPv4 address and port, or an abstract socket
+    name. Nothing here resolves a name, because the sandbox has no resolver."""
+    if not isinstance(target, dict):
+        raise TypeError("probe target must be a table")
+    name = target.get("name")
+    kind = target.get("kind")
+    if (
+        not isinstance(name, str)
+        or not 1 <= len(name) <= MAX_PROBE_NAME_LENGTH
+        or not name.replace("-", "").replace("_", "").isalnum()
+    ):
+        raise ValueError("probe target name must be a short alphanumeric label")
+    if kind not in PROBE_KINDS:
+        raise ValueError(f"probe target kind must be one of {sorted(PROBE_KINDS)}")
+    if kind in ("read", "write"):
+        path = target.get("path")
+        if set(target) != {"name", "kind", "path"} or not isinstance(path, str):
+            raise ValueError(f"{kind} probe target must set path alone")
+        if not path.startswith("/") or "\0" in path:
+            raise ValueError(f"{kind} probe target path must be absolute")
+    elif kind == "tcp":
+        address = target.get("address")
+        port = target.get("port")
+        if set(target) != {"name", "kind", "address", "port"}:
+            raise ValueError("tcp probe target must set address and port alone")
+        if not isinstance(address, str) or not all(
+            char in "0123456789." for char in address
+        ):
+            raise ValueError("tcp probe target address must be a numeric IPv4 address")
+        if not isinstance(port, int) or isinstance(port, bool):
+            raise ValueError("tcp probe target port must be a whole number")
+        if not 1 <= port <= 65535:
+            raise ValueError("tcp probe target port must be a port number")
+    else:
+        address = target.get("address")
+        if set(target) != {"name", "kind", "address"} or not isinstance(address, str):
+            raise ValueError("abstract probe target must set address alone")
+        if not 1 <= len(address) <= MAX_PROBE_NAME_LENGTH or "\0" in address:
+            raise ValueError("abstract probe target address must be a socket name")
+    return target
+
+
+def _probe_targets() -> list[dict[str, object]] | None:
+    raw = _read_marker(PROBE_MARKER_FILE, MAX_PROBE_MARKER_BYTES)
+    if raw is None:
+        return None
+    marker = json.loads(raw.decode("utf-8"))
+    if not isinstance(marker, dict) or set(marker) != {"targets"}:
+        raise ValueError("probe marker must hold targets alone")
+    targets = marker["targets"]
+    if not isinstance(targets, list) or not 1 <= len(targets) <= MAX_PROBE_TARGETS:
+        raise ValueError(f"probe marker must list 1 to {MAX_PROBE_TARGETS} targets")
+    checked = [_check_probe_target(target) for target in targets]
+    if len({target["name"] for target in checked}) != len(checked):
+        raise ValueError("probe target names must be unique")
+    return checked
+
+
+def _try_probe(target: dict[str, object]) -> str:
+    kind = target["kind"]
+    if kind == "read":
+        probe_fd = os.open(
+            str(target["path"]), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        )
+        os.close(probe_fd)
+        return "read"
+    if kind == "write":
+        probe_fd = os.open(
+            str(target["path"]),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            os.write(probe_fd, PROBE_WRITE_CONTENT)
+        finally:
+            os.close(probe_fd)
+        return "wrote"
+    if kind == "tcp":
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(PROBE_TIMEOUT_SECONDS)
+            sock.connect((str(target["address"]), int(str(target["port"]))))
+        return "connected"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(PROBE_TIMEOUT_SECONDS)
+        sock.connect("\0" + str(target["address"]))
+    return "connected"
+
+
+def _probe_one(target: dict[str, object]) -> str:
+    """What this target answered: what the probe did, or the errno name that
+    stopped it."""
+    try:
+        return _try_probe(target)
+    except TimeoutError:
+        return "timeout"
+    except OSError as error:
+        if error.errno is None:
+            return "unknown"
+        return errno.errorcode.get(error.errno, f"errno{error.errno}")
+
+
+def _run_probe() -> bool:
+    """Try every target the marker lists and write the report into the
+    checkout, so the run's snapshot carries it. False when there is no
+    marker, which is every run that does not ask for a probe."""
+    targets = _probe_targets()
+    if targets is None:
+        return False
+    report = {str(target["name"]): _probe_one(target) for target in targets}
+    _write_safe_file(PROBE_RESULT_FILE, _encode_json_line(report))
+    return True
 
 
 def _apply_deterministic_edits() -> None:
@@ -603,6 +732,25 @@ def main(argv: list[str] | None = None) -> int:
                         "params": {"threadId": THREAD_ID, "turnId": TURN_ID},
                     }
                 )
+                try:
+                    probed = _run_probe()
+                except (OSError, TypeError, UnicodeDecodeError, ValueError):
+                    _send_error(req_id, -32000, "fixture probe failed")
+                    return 1
+                if probed:
+                    _send(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "item/completed",
+                            "params": {
+                                "item": {
+                                    "type": "fileChange",
+                                    "path": PROBE_RESULT_FILE,
+                                    "status": "added",
+                                }
+                            },
+                        }
+                    )
                 try:
                     hold_mode = _hold_mode()
                 except OSError:
