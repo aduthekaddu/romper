@@ -161,18 +161,18 @@ def _foreign_reason(record: ScopeRecord, properties: dict[str, str]) -> str | No
 def _read_unit(
     record: ScopeRecord, cgroup_root: Path, deadline: float = math.inf
 ) -> UnitState:
-    if not (cgroup_root / "system.slice" / "cgroup.events").is_file():
-        return Foreign("cgroup root has no cgroup v2 system.slice")
-    for _ in range(2):
-        properties = _show(record.unit, deadline)
-        if properties is None:
-            return Foreign("systemctl show failed")
-        try:
+    try:
+        if not (cgroup_root / "system.slice" / "cgroup.events").is_file():
+            return Foreign("cgroup root has no cgroup v2 system.slice")
+        for _ in range(2):
+            properties = _show(record.unit, deadline)
+            if properties is None:
+                return Foreign("systemctl show failed")
             absent = _cgroup(cgroup_root, record.unit) == "absent"
-        except OSError as error:
-            return Foreign(f"{UNREADABLE}: {error}")
-        if properties["ControlGroup"] or absent:
-            break
+            if properties["ControlGroup"] or absent:
+                break
+    except OSError as error:
+        return Foreign(f"{UNREADABLE}: {error}")
     load = properties["LoadState"]
     dead = properties["ActiveState"] in {"inactive", "failed"}
     if absent and (
