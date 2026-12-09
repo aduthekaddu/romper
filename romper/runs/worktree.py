@@ -1610,6 +1610,7 @@ def prepare_run_workspace(
         "fetch",
         "--no-tags",
         "--quiet",
+        "--",
         str(src_git_dir),
         f"{base_ref}:refs/romper/base",
         cwd=run_dir,
