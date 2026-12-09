@@ -333,8 +333,18 @@ def test_stop_refuses_unloaded_unit_with_live_cgroup(host):
     host.on_kill("SIGTERM", "drain")
 
     assert isinstance(host.stop(), Refused)
-    assert host.calls() == [SHOW]
+    assert host.calls() == [SHOW, SHOW]
     assert host.populated() == "populated 1"
+
+
+def test_stop_reads_again_when_unit_appears_during_the_read(host):
+    host.shows(NOT_FOUND, show())
+    host.populate(1)
+    host.on_kill("SIGTERM", "drain")
+
+    assert host.stop() == Drained()
+    assert host.calls() == [SHOW, SHOW, kill("SIGTERM")]
+    assert host.populated() == "populated 0"
 
 
 @pytest.mark.parametrize("damage", ["no_system_slice", "no_cgroup_v2_events"])
@@ -494,7 +504,9 @@ def test_stop_reaps_its_own_launcher_when_it_refuses_the_unit(host, spawn):
     host.populate(1)
     process = spawn(["sleep", "60"])
 
-    assert isinstance(host.stop(process), Refused)
+    started = time.monotonic()
+    assert isinstance(host.stop(process, grace=5), Refused)
+    assert time.monotonic() - started < 2.5
     assert process.returncode == -signal.SIGKILL
     assert host.calls() == [SHOW]
     assert host.populated() == "populated 1"
