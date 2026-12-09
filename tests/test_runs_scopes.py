@@ -242,7 +242,7 @@ def test_stop_escalates_to_sigkill_after_grace(host):
     started = time.monotonic()
     assert host.stop() == Drained()
     assert time.monotonic() - started >= GRACE
-    assert host.calls() == [SHOW, kill("SIGTERM"), kill("SIGKILL")]
+    assert host.calls() == [SHOW, kill("SIGTERM"), SHOW, kill("SIGKILL")]
 
 
 def test_stop_refuses_scope_that_never_drains(host):
@@ -250,7 +250,27 @@ def test_stop_refuses_scope_that_never_drains(host):
     host.populate(1)
 
     assert isinstance(host.stop(), Refused)
-    assert host.calls() == [SHOW, kill("SIGTERM"), kill("SIGKILL")]
+    assert host.calls() == [SHOW, kill("SIGTERM"), SHOW, kill("SIGKILL")]
+    assert host.populated() == "populated 1"
+
+
+@pytest.mark.parametrize(
+    "record,reply",
+    [
+        (RECORD, show(invocation="f" * 32)),
+        (ScopeRecord(UNIT), show(invocation="f" * 32)),
+        (RECORD, show(binds="romper-mcp.service")),
+        (RECORD, show(group="/system.slice/romper-run-0123abcd-2.scope")),
+    ],
+    ids=["invocation_id", "unrecorded_invocation_id", "binds_to", "control_group"],
+)
+def test_stop_checks_identity_again_before_sigkill(host, record, reply):
+    host.shows(show(), reply)
+    host.populate(1)
+    host.on_kill("SIGKILL", "drain")
+
+    assert isinstance(host.stop(record=record), Refused)
+    assert host.calls() == [SHOW, kill("SIGTERM"), SHOW]
     assert host.populated() == "populated 1"
 
 
@@ -269,6 +289,16 @@ def test_stop_refuses_scope_with_wrong_identity(host, reply):
     host.on_kill("SIGTERM", "drain")
 
     assert isinstance(host.stop(), Refused)
+    assert host.calls() == [SHOW]
+    assert host.populated() == "populated 1"
+
+
+def test_stop_refuses_unit_without_invocation_id(host):
+    host.shows(show(invocation=""))
+    host.populate(1)
+    host.on_kill("SIGTERM", "drain")
+
+    assert isinstance(host.stop(record=ScopeRecord(UNIT)), Refused)
     assert host.calls() == [SHOW]
     assert host.populated() == "populated 1"
 
