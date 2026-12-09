@@ -101,6 +101,7 @@ def _write_runs_config(config_path: Path, repos: dict[str, Path]) -> Path:
     for slug, repo_path in repos.items():
         lines.append(f"[runs.repos.{slug}]")
         lines.append(f"path = {json.dumps(str(repo_path))}")
+        lines.append('base_ref = "refs/heads/main"')
         lines.append("")
     config_path.write_text("\n".join(lines), encoding="utf-8")
     return config_path

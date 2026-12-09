@@ -11,6 +11,7 @@ from pathlib import Path
 from romper.runs import (
     RunError,
     open_private_subdir,
+    valid_git_ref_name,
     valid_sha40,
 )
 from romper.runs.layout import HOME, SNAPSHOTS, WORKTREE, RunsLayout
@@ -490,31 +491,6 @@ def _read_verified_meta_file(
     return raw
 
 
-def _valid_git_ref_name(ref: str) -> bool:
-    if (
-        not ref.startswith("refs/")
-        or ref == "refs/replace"
-        or ref.startswith("refs/replace/")
-        or ref.endswith(("/", ".", ".lock"))
-        or "//" in ref
-        or ".." in ref
-        or "@{" in ref
-        or "\\" in ref
-    ):
-        return False
-    for char in ref:
-        code = ord(char)
-        if code <= 32 or code == 127 or char in "~^:?*[":
-            return False
-    parts = ref.split("/")
-    if len(parts) < 2:
-        return False
-    return all(
-        part and not part.startswith(".") and not part.endswith(".lock")
-        for part in parts
-    )
-
-
 def _validate_loose_ref_bytes(raw: bytes) -> None:
     if len(raw) > MAX_GIT_REF_BYTES or b"\x00" in raw:
         raise RunError("invalid_repo", "approved repository ref file is invalid")
@@ -536,7 +512,7 @@ def _validate_loose_ref_bytes(raw: bytes) -> None:
         return
     if line.startswith("ref:"):
         target = line[4:].strip(" \t")
-        if _valid_git_ref_name(target):
+        if valid_git_ref_name(target):
             return
     raise RunError(
         "invalid_repo", "approved repository contains an unsupported ref target"
@@ -562,7 +538,7 @@ def _validate_packed_refs_bytes(raw: bytes) -> None:
                 )
             continue
         sha, sep, ref_name = line.partition(" ")
-        if sep != " " or not valid_sha40(sha) or not _valid_git_ref_name(ref_name):
+        if sep != " " or not valid_sha40(sha) or not valid_git_ref_name(ref_name):
             raise RunError(
                 "invalid_repo",
                 "approved repository packed-refs contains an unsupported ref",
@@ -598,7 +574,7 @@ def _validate_git_config_section(section: str, subsection: str | None) -> None:
                 "approved repository git config contains an unsupported section",
             )
         return
-    if section == "branch" and _valid_git_ref_name(f"refs/heads/{subsection}"):
+    if section == "branch" and valid_git_ref_name(f"refs/heads/{subsection}"):
         return
     raise RunError(
         "invalid_repo",
@@ -931,7 +907,7 @@ def _validate_git_config_bytes(raw: bytes, *, is_bare: bool) -> None:
                 )
         elif section == "init" and subsection is None:
             if key == "defaultbranch":
-                if value is None or not _valid_git_ref_name(f"refs/heads/{value}"):
+                if value is None or not valid_git_ref_name(f"refs/heads/{value}"):
                     raise RunError(
                         "invalid_repo",
                         "approved repository git config has invalid init.defaultBranch",
@@ -1142,7 +1118,7 @@ def _validate_refs_dir(
                 os.close(child_fd)
         elif stat.S_ISREG(entry.st_mode):
             ref_path = "/".join(("refs", *prefix, name))
-            if not _valid_git_ref_name(ref_path):
+            if not valid_git_ref_name(ref_path):
                 raise RunError(
                     "invalid_repo",
                     "approved repository contains an unsafe ref name",
@@ -1371,6 +1347,7 @@ def _preflight_source_git_dir_from_root(
 def resolve_source_repo(
     layout: RunsLayout,
     repo_path: Path,
+    base_ref: str,
 ) -> tuple[Path, str]:
     layout.verify_root()
     if not repo_path.is_absolute() or ".." in repo_path.parts:
@@ -1459,14 +1436,14 @@ def resolve_source_repo(
         str(src_git_dir),
         "rev-parse",
         "--verify",
-        "HEAD^{commit}",
+        f"{base_ref}^{{commit}}",
         cwd=layout.root,
         ceiling=layout.root,
         error_code="invalid_repo",
-        error_message="approved repository has no valid HEAD commit",
+        error_message=f"approved repository has no commit at {base_ref}",
     ).strip()
     if not valid_sha40(base_sha):
-        raise RunError("invalid_repo", "approved repository HEAD commit is invalid")
+        raise RunError("invalid_repo", f"approved repository {base_ref} is invalid")
     return src_git_dir, base_sha
 
 
@@ -1565,6 +1542,7 @@ def prepare_run_workspace(
     run_dir_fd: int,
     run_dir: Path,
     src_git_dir: Path,
+    base_ref: str,
     base_sha: str,
     layout: RunsLayout,
 ) -> tuple[Path, Path, Path]:
@@ -1623,7 +1601,7 @@ def prepare_run_workspace(
         "--no-tags",
         "--quiet",
         str(src_git_dir),
-        "HEAD:refs/romper/base",
+        f"{base_ref}:refs/romper/base",
         cwd=run_dir,
         ceiling=ceiling,
         allow_file_protocol=True,
@@ -1641,7 +1619,7 @@ def prepare_run_workspace(
     if fetched_sha != base_sha:
         raise RunError(
             "invalid_repo",
-            "source repository HEAD changed while seeding snapshot store",
+            f"source repository {base_ref} moved while seeding snapshot store",
         )
     validate_base_tree(snapshots_git, base_sha, layout, preflight_source=False)
 
