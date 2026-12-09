@@ -18,6 +18,7 @@ from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.layout import RunsLayout
 from romper.runs.manager import LocalRunManager
 from romper.runs.store import RUN_STATES
+from romper.runs.worktree import DiffTooLargeError, read_snapshot_diff
 
 
 def register(subparsers) -> None:
@@ -125,6 +126,25 @@ def register(subparsers) -> None:
     stop.add_argument("--json", action="store_true", help="print JSON")
     stop.set_defaults(run=run)
 
+    diff = actions.add_parser(
+        "diff",
+        help="[host] Show a local fixture run's patch from its trusted snapshot.",
+        description=(
+            "[host] Show a settled local fixture run's patch from its trusted "
+            "snapshot store, never the worker checkout. A patch over 8 MiB is "
+            "refused."
+        ),
+    )
+    diff.add_argument("run_id", metavar="RUN_ID", help="run identifier")
+    diff.add_argument(
+        "--local-root",
+        type=Path,
+        required=True,
+        help="private temporary local root directory",
+    )
+    diff.add_argument("--json", action="store_true", help="print JSON")
+    diff.set_defaults(run=run)
+
 
 def _emit_error(error: RunError, *, as_json: bool) -> int:
     if as_json:
@@ -136,6 +156,8 @@ def _emit_error(error: RunError, *, as_json: bool) -> int:
             payload["run_id"] = error.run_id
         if error.state is not None:
             payload["state"] = error.state
+        if isinstance(error, DiffTooLargeError):
+            payload["files"] = error.files
         print(json.dumps(payload))
     else:
         print(f"romper: {error.message}", file=sys.stderr)
@@ -194,6 +216,18 @@ def run(args: argparse.Namespace) -> int:
                 ) from None
             result = manager.stop(args.run_id)
             return _emit_result(result, as_json=args.json)
+
+        if args.action == "diff":
+            if not valid_run_id(args.run_id):
+                raise RunError("invalid_run_id", "run id is invalid")
+            layout = RunsLayout.local(args.local_root)
+            shown = LocalRunManager(layout).show(args.run_id)
+            result = read_snapshot_diff(layout, shown)
+            if args.json:
+                print(json.dumps(result))
+            else:
+                sys.stdout.buffer.write(str(result["patch"]).encode("utf-8"))
+            return 0
 
         if args.action != "create":
             raise RunError("unsupported_action", "unsupported run action")
