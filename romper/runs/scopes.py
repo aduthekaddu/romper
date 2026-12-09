@@ -165,7 +165,7 @@ def _read_unit(
             absent = _cgroup(cgroup_root, record.unit) == "absent"
         except OSError as error:
             return Foreign(f"{UNREADABLE}: {error}")
-        if properties["LoadState"] != "not-found" or absent:
+        if properties["ControlGroup"] or absent:
             break
     load = properties["LoadState"]
     dead = properties["ActiveState"] in {"inactive", "failed"}
