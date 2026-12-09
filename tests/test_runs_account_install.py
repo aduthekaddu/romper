@@ -6,7 +6,8 @@ from test_install_lib import run
 REMOTE = Path(__file__).resolve().parent.parent / "remote"
 
 
-def test_base_creates_romper_run_in_its_own_group_only(tmp_path):
+@pytest.mark.parametrize("usergroups_enab", ["yes", "no"])
+def test_base_creates_romper_run_in_its_own_group_only(tmp_path, usergroups_enab):
     remote = tmp_path / "remote"
     remote.mkdir()
     # run() has already sourced lib.sh with the test paths.
@@ -15,6 +16,7 @@ def test_base_creates_romper_run_in_its_own_group_only(tmp_path):
     for name in ("romper", "romper-tunnel"):
         (tmp_path / f"exists-{name}").touch()
     (tmp_path / "accounts").write_text("romper 1500\nromper-tunnel 1500\n")
+    (tmp_path / f"usergroups-enab-{usergroups_enab}").touch()
     base = run(
         tmp_path,
         f"""
@@ -27,11 +29,18 @@ source "{REMOTE}/install.d/10-base.sh"
 """,
     )
     assert base.returncode == 0, base.stderr
+    passwd = run(tmp_path, "getent passwd romper-run")
+    assert passwd.returncode == 0, passwd.stderr
+    _, _, uid, _, _, home, shell = passwd.stdout.rstrip("\n").split(":")
+    assert (home, shell) == ("/nonexistent", "/usr/sbin/nologin")
+    # Ubuntu's SYS_UID_MIN to SYS_UID_MAX.
+    assert 100 <= int(uid) <= 999
     assert run(tmp_path, "id -nG romper-run").stdout == "romper-run\n"
+    assert not (tmp_path / "root").exists(), "useradd created a home folder"
     assert (tmp_path / "accounts").read_text().splitlines() == [
         "romper 1500",
         "romper-tunnel 1500",
-        "romper-run 1500",
+        f"romper-run {uid}",
     ]
 
 

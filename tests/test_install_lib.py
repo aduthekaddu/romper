@@ -6,30 +6,49 @@ import pytest
 
 LIB = Path(__file__).resolve().parent.parent / "remote" / "lib.sh"
 
-# Stand-ins for id, useradd and stat: an account exists when its marker file does,
-# and id -nG prints its groups file.
+# Stand-ins for id, getent, useradd and stat: an account exists when its marker
+# file does. useradd acts as on Ubuntu: uid 999 with --system and 1500 without,
+# its own group unless -N or usergroups-enab-no (login.defs USERGROUPS_ENAB no),
+# shell /bin/sh unless --shell, and a home folder, under $T/root, only with
+# --create-home.
 STUBS = """
 id() {
-  if [[ $1 == -u ]]; then echo 1500
+  if [[ $1 == -u ]]; then
+    if [[ -e $T/passwd-$2 ]]; then cut -d: -f3 "$T/passwd-$2"; else echo 1500; fi
   elif [[ $1 == -nG ]]; then
     [[ -e $T/exists-$2 ]] || return 1
     cat "$T/groups-$2" 2>/dev/null || echo "$2"
   else [[ -e $T/exists-$1 ]]; fi
 }
+getent() { [[ $1 == passwd && -e $T/passwd-$2 ]] && cat "$T/passwd-$2" || return 2; }
 useradd() {
-  local name=${*: -1} primary=${*: -1} others=
+  local name=${*: -1} uid=1500 user_group=yes shell=/bin/sh comment=
+  local home=/home/$name create= primary= gid= others=
+  [[ ! -e $T/usergroups-enab-no ]] || user_group=
   while (($# > 1)); do
     case $1 in
-      -g | --gid) primary=$2 ;;
+      -r | --system) uid=999 ;;
+      -U | --user-group) user_group=yes ;;
+      -N | --no-user-group) user_group= ;;
+      -d | --home-dir) home=$2; shift ;;
+      -m | --create-home) create=yes ;;
+      -M | --no-create-home) create= ;;
+      -s | --shell) shell=$2; shift ;;
+      -c | --comment) comment=$2; shift ;;
+      -g | --gid) primary=$2; shift ;;
       --gid=*) primary=${1#*=} ;;
-      -G | --groups) others=,$2 ;;
+      -G | --groups) others=,$2; shift ;;
       --groups=*) others=,${1#*=} ;;
     esac
     shift
   done
+  if [[ -n $primary ]]; then gid=$primary
+  elif [[ -n $user_group ]]; then primary=$name gid=$uid
+  else primary=users gid=100; fi
   touch "$T/exists-$name"
-  mkdir -p "$T/home"
+  echo "$name:x:$uid:$gid:$comment:$home:$shell" >"$T/passwd-$name"
   printf '%s\\n' "$primary${others//,/ }" >"$T/groups-$name"
+  [[ -z $create ]] || mkdir -p "$T/root$home"
 }
 table_exists() { [[ -e $T/table ]]; }
 systemctl() {
