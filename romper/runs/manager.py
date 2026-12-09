@@ -1,10 +1,16 @@
-"""Synchronous local-root fixture run manager."""
+"""Local-root fixture run manager."""
 
+import fcntl
 import hashlib
 import json
 import os
 import secrets
+import selectors
+import subprocess
+import sys
+import time
 from datetime import UTC, datetime
+from enum import Enum
 from pathlib import Path
 
 from romper.runs import (
@@ -14,10 +20,26 @@ from romper.runs import (
     open_private_subdir,
     valid_idempotency_key,
     valid_run_id,
+    valid_sha40,
+    verify_local_root_path,
+)
+from romper.runs._local_owner import (
+    OWNER_LOCK_FILE,
+    acquire_private_lock,
+    check_private_lock_file,
 )
 from romper.runs.audit import digest_text
-from romper.runs.codex import run_codex_fixture
-from romper.runs.store import STATE_DIR, RunStore
+from romper.runs.codex import (
+    GROUP_TERM_GRACE_SECONDS,
+    ensure_codex_fixture_available,
+    run_codex_fixture,
+)
+from romper.runs.store import (
+    EXECUTION_MODE_BACKGROUND,
+    EXECUTION_MODE_FOREGROUND,
+    STATE_DIR,
+    RunStore,
+)
 from romper.runs.worktree import (
     capture_snapshot,
     clear_snapshot_refs,
@@ -28,6 +50,13 @@ from romper.runs.worktree import (
 )
 
 RUNS_SUBDIR = "runs"
+LAUNCH_LOCK_FILE = "launch.lock"
+OWNER_STARTUP_TIMEOUT_SECONDS = 15.0
+OWNER_TERM_GRACE_SECONDS = GROUP_TERM_GRACE_SECONDS + 3.0
+MISSING_OWNER_GRACE_SECONDS = 3.0
+STOP_WAIT_TIMEOUT_SECONDS = 25.0
+STOP_POLL_INTERVAL_SECONDS = 0.02
+MAX_READY_BYTES = 16 * 1024
 
 
 def _create_request_digest(
@@ -50,6 +79,90 @@ def _create_request_digest(
         ensure_ascii=False,
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _owner_env() -> dict[str, str]:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LC_ALL": "C",
+    }
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        value = os.environ.get(key)
+        if value:
+            env[key] = value
+    return env
+
+
+def _read_ready_payload(fd: int, *, timeout: float) -> dict[str, object]:
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    selector = selectors.DefaultSelector()
+    selector.register(fd, selectors.EVENT_READ)
+    try:
+        while b"\n" not in buf and len(buf) < MAX_READY_BYTES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RunError("worker_timeout", "timed out starting local run owner")
+            if not selector.select(timeout=remaining):
+                raise RunError("worker_timeout", "timed out starting local run owner")
+            chunk = os.read(fd, MAX_READY_BYTES - len(buf))
+            if not chunk:
+                break
+            buf.extend(chunk)
+    except OSError:
+        raise RunError(
+            "worker_failed", "could not read local run owner readiness"
+        ) from None
+    finally:
+        selector.unregister(fd)
+        selector.close()
+
+    if b"\n" not in buf:
+        raise RunError("worker_failed", "local run owner failed to start")
+    line = bytes(buf.partition(b"\n")[0])
+    try:
+        payload = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise RunError(
+            "worker_failed", "local run owner returned invalid startup response"
+        ) from None
+    if not isinstance(payload, dict):
+        raise RunError(
+            "worker_failed", "local run owner returned invalid startup response"
+        )
+    return payload
+
+
+def _reap_owner_process(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=OWNER_TERM_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+class LockState(Enum):
+    ABSENT = "absent"
+    HELD = "held"
+    RELEASED = "released"
 
 
 class _MonotonicClock:
@@ -84,15 +197,66 @@ class LocalRunManager:
             os.close(runs_fd)
         return run_dir_fd, self.resolved_root / STATE_DIR / RUNS_SUBDIR / run_id
 
-    def create_and_wait(
+    def _inspect_lock(self, run_id: str, filename: str) -> LockState:
+        verify_local_root_path(self.root_fd, self.resolved_root)
+        try:
+            state_fd = open_private_subdir(self.root_fd, STATE_DIR, create=False)
+        except FileNotFoundError:
+            return LockState.ABSENT
+        try:
+            try:
+                runs_fd = open_private_subdir(state_fd, RUNS_SUBDIR, create=False)
+            except FileNotFoundError:
+                return LockState.ABSENT
+            try:
+                try:
+                    run_dir_fd = open_private_subdir(runs_fd, run_id, create=False)
+                except FileNotFoundError:
+                    return LockState.ABSENT
+                try:
+                    try:
+                        lock_fd = os.open(
+                            filename,
+                            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                            dir_fd=run_dir_fd,
+                        )
+                    except FileNotFoundError:
+                        return LockState.ABSENT
+                    try:
+                        check_private_lock_file(lock_fd, run_dir_fd, filename)
+                        try:
+                            fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            return LockState.HELD
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                        return LockState.RELEASED
+                    finally:
+                        os.close(lock_fd)
+                finally:
+                    os.close(run_dir_fd)
+            finally:
+                os.close(runs_fd)
+        finally:
+            os.close(state_fd)
+
+    def _reserve_run(
         self,
         *,
         settings: LocalRunsConfig,
         agent: str,
         prompt: str,
         audit_time: str,
+        execution_mode: str,
         idempotency_key: str | None = None,
-    ) -> dict[str, object]:
+    ) -> tuple[
+        dict[str, object] | None,
+        str,
+        int,
+        Path,
+        str,
+        dict[str, int | str],
+        _MonotonicClock,
+    ]:
         if agent != "codex":
             raise RunError("unsupported_agent", "only the codex fixture is supported")
         if idempotency_key is not None and not valid_idempotency_key(idempotency_key):
@@ -119,9 +283,18 @@ class LocalRunManager:
                 repo=settings.slug,
                 idempotency_key=idempotency_key,
                 request_sha256=request_sha256,
+                execution_mode=execution_mode,
             )
             if replayed_run is not None:
-                return replayed_run
+                return (
+                    replayed_run,
+                    "",
+                    0,
+                    settings.repo_path,
+                    "",
+                    prompt_digest,
+                    clock,
+                )
         src_git_dir, base_sha = resolve_source_repo(
             self.root_fd,
             self.resolved_root,
@@ -139,6 +312,7 @@ class LocalRunManager:
             worktree=str(expected_worktree),
             base_sha=base_sha,
             created_at=clock.now(),
+            execution_mode=execution_mode,
             idempotency_key=idempotency_key,
             request_sha256=request_sha256,
         )
@@ -148,13 +322,57 @@ class LocalRunManager:
                     "store_unavailable",
                     "idempotency replay did not return a persisted run",
                 )
-            return reservation.replayed_run
+            return (
+                reservation.replayed_run,
+                "",
+                0,
+                src_git_dir,
+                base_sha,
+                prompt_digest,
+                clock,
+            )
         if reservation.turn_id is None:
             raise RunError(
                 "store_unavailable",
                 "run reservation did not return an initial turn",
             )
-        turn_id = reservation.turn_id
+        return (
+            None,
+            run_id,
+            reservation.turn_id,
+            src_git_dir,
+            base_sha,
+            prompt_digest,
+            clock,
+        )
+
+    def create_and_wait(
+        self,
+        *,
+        settings: LocalRunsConfig,
+        agent: str,
+        prompt: str,
+        audit_time: str,
+        idempotency_key: str | None = None,
+    ) -> dict[str, object]:
+        (
+            replayed_run,
+            run_id,
+            turn_id,
+            src_git_dir,
+            base_sha,
+            prompt_digest,
+            clock,
+        ) = self._reserve_run(
+            settings=settings,
+            agent=agent,
+            prompt=prompt,
+            audit_time=audit_time,
+            execution_mode=EXECUTION_MODE_FOREGROUND,
+            idempotency_key=idempotency_key,
+        )
+        if replayed_run is not None:
+            return replayed_run
 
         run_dir_fd: int | None = None
         try:
@@ -265,6 +483,265 @@ class LocalRunManager:
         finally:
             if run_dir_fd is not None:
                 os.close(run_dir_fd)
+
+    def create_background(
+        self,
+        *,
+        settings: LocalRunsConfig,
+        agent: str,
+        prompt: str,
+        audit_time: str,
+        idempotency_key: str | None = None,
+    ) -> dict[str, object]:
+        (
+            replayed_run,
+            run_id,
+            turn_id,
+            src_git_dir,
+            base_sha,
+            prompt_digest,
+            clock,
+        ) = self._reserve_run(
+            settings=settings,
+            agent=agent,
+            prompt=prompt,
+            audit_time=audit_time,
+            execution_mode=EXECUTION_MODE_BACKGROUND,
+            idempotency_key=idempotency_key,
+        )
+        if replayed_run is not None:
+            return replayed_run
+
+        run_dir_fd: int | None = None
+        launch_lock_fd: int | None = None
+        ready_r: int | None = None
+        ready_w: int | None = None
+        owner_proc: subprocess.Popen[bytes] | None = None
+        handed_off = False
+        try:
+            run_dir_fd, created_run_dir = self._create_run_dir(run_id)
+            launch_lock_fd = acquire_private_lock(
+                run_dir_fd, LAUNCH_LOCK_FILE, "run already has an active local launch"
+            )
+            validate_base_tree(src_git_dir, base_sha, self.resolved_root)
+            ensure_codex_fixture_available()
+            prepare_run_workspace(
+                run_dir_fd,
+                created_run_dir,
+                src_git_dir,
+                base_sha,
+                self.resolved_root,
+            )
+            ready_r, ready_w = os.pipe()
+            try:
+                owner_proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-P",
+                        "-B",
+                        "-m",
+                        "romper.runs._local_owner",
+                        "--local-root",
+                        str(self.resolved_root),
+                        "--run-id",
+                        run_id,
+                        "--turn-id",
+                        str(turn_id),
+                        "--base-sha",
+                        base_sha,
+                        "--audit-time",
+                        clock.now(),
+                        "--prompt-length",
+                        str(prompt_digest["length"]),
+                        "--prompt-sha256",
+                        str(prompt_digest["sha256"]),
+                        "--ready-fd",
+                        str(ready_w),
+                    ],
+                    cwd=created_run_dir,
+                    env=_owner_env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    pass_fds=(ready_w,),
+                    start_new_session=True,
+                )
+            except OSError:
+                raise RunError(
+                    "worker_failed", "could not launch local run owner"
+                ) from None
+            os.close(ready_w)
+            ready_w = None
+
+            response = _read_ready_payload(
+                ready_r, timeout=OWNER_STARTUP_TIMEOUT_SECONDS
+            )
+            if response.get("ok") is True and isinstance(response.get("run"), dict):
+                handed_off = True
+                return response["run"]
+
+            code = response.get("code")
+            message = response.get("message")
+            raise RunError(
+                code if isinstance(code, str) and code else "worker_failed",
+                (
+                    message
+                    if isinstance(message, str) and message
+                    else "local run owner failed to start"
+                ),
+                run_id=run_id,
+            )
+        except RunError as error:
+            if owner_proc is not None and not handed_off:
+                _reap_owner_process(owner_proc)
+            try:
+                self.store.fail_run(
+                    run_id=run_id,
+                    turn_id=turn_id,
+                    reason=error.code,
+                    finished_at=clock.now(),
+                    snapshot_status="failed",
+                )
+            except (RunError, OSError):
+                pass
+            raise RunError(error.code, error.message, run_id=run_id) from None
+        except (OSError, ValueError):
+            if owner_proc is not None and not handed_off:
+                _reap_owner_process(owner_proc)
+            try:
+                self.store.fail_run(
+                    run_id=run_id,
+                    turn_id=turn_id,
+                    reason="run_failed",
+                    finished_at=clock.now(),
+                    snapshot_status="failed",
+                )
+            except (RunError, OSError):
+                pass
+            raise RunError(
+                "run_failed",
+                "local run execution failed",
+                run_id=run_id,
+            ) from None
+        finally:
+            if ready_r is not None:
+                os.close(ready_r)
+            if ready_w is not None:
+                os.close(ready_w)
+            if launch_lock_fd is not None:
+                os.close(launch_lock_fd)
+            if run_dir_fd is not None:
+                os.close(run_dir_fd)
+
+    def stop(self, run_id: str) -> dict[str, object]:
+        if not valid_run_id(run_id):
+            raise RunError("invalid_run_id", "run id is invalid")
+        request = self.store.request_stop(run_id=run_id)
+        if not request.needs_wait:
+            if request.settled_run is None:
+                raise RunError(
+                    "store_unavailable",
+                    "stopped run readback was unavailable",
+                    run_id=run_id,
+                )
+            return request.settled_run
+
+        deadline = time.monotonic() + STOP_WAIT_TIMEOUT_SECONDS
+        startup_deadline = min(
+            deadline, time.monotonic() + OWNER_STARTUP_TIMEOUT_SECONDS
+        )
+        missing_owner_deadline = min(
+            startup_deadline, time.monotonic() + MISSING_OWNER_GRACE_SECONDS
+        )
+        while True:
+            # Probe before reading the row: each lock holder settles or fails
+            # the run before it releases its lock, and publishes the lock only
+            # once held, so this row read already shows why a lock is free.
+            try:
+                launch = self._inspect_lock(run_id, LAUNCH_LOCK_FILE)
+                owner = self._inspect_lock(run_id, OWNER_LOCK_FILE)
+            except OSError:
+                raise RunError(
+                    "run_failed",
+                    "local run owner lock could not be verified",
+                    run_id=run_id,
+                ) from None
+
+            run_payload, failure_reason = self.store.read_run_for_stop(run_id)
+            state = str(run_payload["state"])
+            if state == "stopped":
+                if (
+                    run_payload.get("snapshot_status") != "verified"
+                    or not valid_sha40(run_payload.get("base_sha"))
+                    or not valid_sha40(run_payload.get("revision_sha"))
+                    or not valid_sha40(run_payload.get("tree_sha"))
+                ):
+                    raise RunError(
+                        "run_failed",
+                        f"stopped run {run_id} does not have a verified snapshot",
+                        run_id=run_id,
+                        state=state,
+                    )
+                while owner is LockState.HELD and time.monotonic() < deadline:
+                    time.sleep(STOP_POLL_INTERVAL_SECONDS)
+                    try:
+                        owner = self._inspect_lock(run_id, OWNER_LOCK_FILE)
+                    except OSError:
+                        break
+                return run_payload
+            if state == "failed":
+                raise RunError(
+                    failure_reason or "run_failed",
+                    f"run {run_id} failed during stop",
+                    run_id=run_id,
+                    state=state,
+                )
+            if state == "completed":
+                raise RunError(
+                    "run_already_completed",
+                    f"run {run_id} completed before stop",
+                    run_id=run_id,
+                    state=state,
+                )
+            if state == "interrupted":
+                raise RunError(
+                    "run_interrupted",
+                    f"run {run_id} is already interrupted",
+                    run_id=run_id,
+                    state=state,
+                )
+
+            now = time.monotonic()
+            if owner is LockState.HELD:
+                pass
+            elif (
+                owner is LockState.RELEASED
+                or launch is LockState.RELEASED
+                or (launch is LockState.ABSENT and now >= missing_owner_deadline)
+            ):
+                raise RunError(
+                    "worker_unavailable",
+                    f"local run owner for {run_id} is unavailable",
+                    run_id=run_id,
+                    state=state,
+                )
+            elif launch is LockState.HELD and now >= startup_deadline:
+                raise RunError(
+                    "stop_timeout",
+                    f"timed out waiting for run {run_id} owner startup",
+                    run_id=run_id,
+                    state=state,
+                )
+
+            if now >= deadline:
+                raise RunError(
+                    "stop_timeout",
+                    f"timed out waiting for run {run_id} to stop",
+                    run_id=run_id,
+                    state=state,
+                )
+            time.sleep(STOP_POLL_INTERVAL_SECONDS)
 
     def show(self, run_id: str) -> dict[str, object]:
         if not valid_run_id(run_id):

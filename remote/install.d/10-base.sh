@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Base packages, the romper and romper-tunnel accounts, romper's root access
-# when agent_root is on, and Tailscale.
+# Base packages, the romper, romper-tunnel and romper-run accounts, romper's
+# root access when agent_root is on, and Tailscale.
 
 # shellcheck source=remote/lib.sh
 source "$ROMPER_REMOTE/lib.sh"
@@ -19,6 +19,9 @@ private_home romper /home/romper
 passwd --quiet --lock romper
 account romper-tunnel /nonexistent --system --user-group --no-create-home \
   --shell /usr/sbin/nologin --comment 'romper Cloudflare Tunnel'
+# Coding runs never join romper or sudo; preflight refuses any other group.
+account romper-run /nonexistent --system --user-group --no-create-home \
+  --shell /usr/sbin/nologin --comment 'romper coding runs'
 
 if [[ $ROMPER_AGENT_ROOT == true ]]; then
   printf 'romper ALL=(ALL:ALL) NOPASSWD: ALL\n' >"$ROMPER_RUN/sudoers"
