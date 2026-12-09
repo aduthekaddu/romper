@@ -139,6 +139,8 @@ class CreateRunResult:
     claimed: bool
     turn_id: int | None = None
     replayed_run: dict[str, object] | None = None
+    # The new run as this transaction committed it.
+    created_run: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -817,7 +819,12 @@ class RunStore:
                         created_at,
                     ),
                 )
-            return CreateRunResult(claimed=True, turn_id=turn_id)
+            created = conn.execute(
+                "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            return CreateRunResult(
+                claimed=True, turn_id=turn_id, created_run=_serialize_run(created)
+            )
 
     def check_schema(self) -> None:
         """Create the schema in a new database; refuse another version."""

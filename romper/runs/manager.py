@@ -240,6 +240,7 @@ class LocalRunManager:
         str,
         dict[str, int | str],
         _MonotonicClock,
+        dict[str, object] | None,
     ]:
         if agent != "codex":
             raise RunError("unsupported_agent", "only the codex fixture is supported")
@@ -277,6 +278,7 @@ class LocalRunManager:
                     "",
                     prompt_digest,
                     clock,
+                    None,
                 )
         src_git_dir, base_sha = resolve_source_repo(
             self.layout, repo.path, repo.base_ref
@@ -311,6 +313,7 @@ class LocalRunManager:
                 base_sha,
                 prompt_digest,
                 clock,
+                None,
             )
         if reservation.turn_id is None:
             raise RunError(
@@ -325,6 +328,7 @@ class LocalRunManager:
             base_sha,
             prompt_digest,
             clock,
+            reservation.created_run,
         )
 
     def create(
@@ -348,7 +352,7 @@ class LocalRunManager:
                 audit_time=audit_time,
                 idempotency_key=idempotency_key,
             )
-        replayed_run, run_id, *_ = self._reserve_run(
+        replayed_run, *_, created_run = self._reserve_run(
             repo=repo,
             agent=agent,
             prompt=prompt,
@@ -356,11 +360,14 @@ class LocalRunManager:
             execution_mode=EXECUTION_MODE_DAEMON,
             idempotency_key=idempotency_key,
         )
-        if replayed_run is not None:
-            run_id = str(replayed_run["run_id"])
+        # The run as committed or replayed, never a later read: the daemon
+        # may already have moved it on.
+        run = replayed_run if replayed_run is not None else created_run
+        if run is None:
+            raise RunError("store_unavailable", "run reservation returned no run")
         if wait:
-            return self._wait_for_settle(run_id)
-        return self.store.read_run_for_stop(run_id)[0]
+            return self._wait_for_settle(str(run["run_id"]))
+        return run
 
     def _wait_for_settle(self, run_id: str) -> dict[str, object]:
         """Poll a daemon run until it settles. Only completed is a result."""
@@ -420,6 +427,7 @@ class LocalRunManager:
             base_sha,
             prompt_digest,
             clock,
+            _,
         ) = self._reserve_run(
             repo=repo,
             agent=agent,
@@ -560,6 +568,7 @@ class LocalRunManager:
             base_sha,
             prompt_digest,
             clock,
+            _,
         ) = self._reserve_run(
             repo=repo,
             agent=agent,
