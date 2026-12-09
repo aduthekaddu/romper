@@ -26,7 +26,7 @@ PAUSE_POINTS = (
     "exclusive-lock",
     "owner-running",
 )
-FAULT_POINTS = ("append-event", "sigterm-after-settle")
+FAULT_POINTS = ("append-event", "sigterm-after-publish", "sigterm-after-settle")
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -159,6 +159,7 @@ def _install_pause(point: str, gate: _Gate) -> None:
 
 
 def _install_fault(point: str) -> None:
+    from romper.runs import worktree
     from romper.runs.store import RunStore
 
     def fault(*_args: object, **_kwargs: object) -> None:
@@ -166,6 +167,12 @@ def _install_fault(point: str) -> None:
 
     if point == "append-event":
         _wrap(RunStore, "append_event", before=fault)
+    elif point == "sigterm-after-publish":
+        _wrap(
+            worktree,
+            "publish_snapshot_refs",
+            after=lambda: signal.raise_signal(signal.SIGTERM),
+        )
     elif point == "sigterm-after-settle":
         _wrap(
             RunStore,
