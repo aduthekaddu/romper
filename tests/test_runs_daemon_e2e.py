@@ -16,22 +16,29 @@ from test_runs_core_e2e import (
     STUBBORN_HOLD,
     TERMINAL_RUN_STATES,
     LocalRunsEnv,
+    _assert_no_run_state,
     _assert_process_exited,
+    _cleanup_test_popen,
     _cli_output,
     _cli_payload,
     _create_args,
     _fault_launcher,
+    _finish_cli,
     _git_store,
+    _json_payload,
     _kill_leftover_group,
     _observer_lines,
     _prompt_digest,
+    _read_audit_records,
     _ref_exists,
     _run_git_bytes,
     _run_id_args,
     _seed_hold_scratch_repo,
+    _spawn_cli,
     _start_background_run,
     _wait_for_hold_ready,
     _wait_for_observer_line,
+    _wait_for_one_listed_run,
     _wait_for_run_state,
     _wait_group_gone,
 )
@@ -487,36 +494,74 @@ def test_stop_settles_a_queued_daemon_run_without_starting_it(
     assert daemon.proc.poll() is None, daemon.output()
 
 
-def test_stop_does_not_wait_on_the_daemon_for_a_run_it_does_not_own(
-    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+def test_create_refuses_without_a_running_daemon(
+    runs_env: LocalRunsEnv, run_daemon
 ) -> None:
-    # With no daemon, create starts a per-run owner. This create dies right
-    # after its row commits, before it takes any per-run lock.
-    observer = tmp_path / "kill-after-insert.jsonl"
-    killed = subprocess.run(
-        [
-            *_fault_launcher("kill_after_insert", observer),
-            *_create_args(runs_env, "SYNTHETIC-DAEMON-NOT-OWNER"),
-        ],
-        cwd=runs_env.local_root,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert killed.returncode == -9, _cli_output(killed)
-    [fault] = _observer_lines(observer)
-    run_id = str(fault["run_id"])
+    """Q5: with no daemon, create writes its audit record and refuses. It
+    stores no run row, makes no run directory and opens no database."""
+    prompts = ["SYNTHETIC-NO-DAEMON", "SYNTHETIC-NO-DAEMON-WAIT"]
+    for prompt, extra in zip(prompts, ([], ["--wait"]), strict=True):
+        refused, payload = _cli_payload(
+            runs_env, _create_args(runs_env, prompt, *extra)
+        )
+        assert refused.returncode == 1, _cli_output(refused)
+        assert payload["error"] == "daemon_unavailable", payload
+        assert payload.get("run_id") is None, payload
+
+    _assert_no_run_state(runs_env.local_root)
+    raw_audit, records = _read_audit_records(runs_env.audit_log)
+    assert [record["action"] for record in records] == ["create", "create"], records
+    assert [record["outcome"] for record in records] == ["requested"] * 2, records
+    assert [record["prompt"] for record in records] == [
+        _prompt_digest(prompt) for prompt in prompts
+    ], records
+    assert all(prompt not in raw_audit for prompt in prompts)
+
+    # Control: the same create is accepted once a daemon serves the root.
     daemon = _start(run_daemon, runs_env)
     assert daemon.notify == "READY=1", daemon.output()
-
-    stop_result, payload = _cli_payload(
-        runs_env, _run_id_args(runs_env, "stop", run_id)
+    accepted, completed = _cli_payload(
+        runs_env, _create_args(runs_env, "SYNTHETIC-DAEMON-SERVING", "--wait")
     )
-    assert stop_result.returncode == 1, _cli_output(stop_result)
-    assert payload["error"] == "worker_unavailable", payload
-    assert not _run_dir(runs_env, run_id).exists()
-    assert daemon.proc.poll() is None, daemon.output()
+    assert accepted.returncode == 0, _cli_output(accepted)
+    assert completed["state"] == "completed", completed
+
+
+def test_create_wait_reports_daemon_loss(runs_env: LocalRunsEnv, run_daemon) -> None:
+    """Q12: a daemon that releases its lock before the run settles ends the
+    wait with daemon_unavailable and the run as it stands."""
+    _seed_hold_scratch_repo(runs_env)
+    daemon = _start(run_daemon, runs_env)
+    assert daemon.notify == "READY=1", daemon.output()
+    creator: subprocess.Popen[str] | None = None
+    pids: dict[str, int] | None = None
+    try:
+        creator = _spawn_cli(
+            runs_env, _create_args(runs_env, "SYNTHETIC-DAEMON-LOSS", "--wait")
+        )
+        run_id = _wait_for_one_listed_run(runs_env, creator)
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+        assert creator.poll() is None, "create --wait exited before the daemon died"
+
+        daemon.proc.kill()
+        daemon.proc.wait(timeout=30)
+        lost = _finish_cli(creator)
+        assert lost.returncode == 1, _cli_output(lost)
+        payload = _json_payload(lost)
+        assert payload["error"] == "daemon_unavailable", payload
+        assert payload["run_id"] == run_id, payload
+        assert payload["state"] == "running", payload
+        assert payload["snapshot_status"] == "pending", payload
+        assert payload["revision_sha"] is None, payload
+        # The whole run, as a later show reports it: nothing settled it.
+        _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+        run_fields = {key: value for key, value in shown.items() if key != "events"}
+        assert {key: payload.get(key) for key in run_fields} == run_fields, payload
+    finally:
+        if creator is not None and creator.poll() is None:
+            _cleanup_test_popen(creator)
+        _kill_leftover_group(pids)
 
 
 @pytest.mark.parametrize("version", [0, 2])

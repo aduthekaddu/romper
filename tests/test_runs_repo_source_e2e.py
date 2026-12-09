@@ -1,10 +1,8 @@
 """Runs read from operator bare mirrors and refuse metadata others could change."""
 
-import json
 import os
 import stat
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -18,13 +16,12 @@ from test_runs_config_e2e import (
 )
 from test_runs_core_e2e import (
     CLI_TIMEOUT_SECONDS,
-    FAULT_DRIVER_SCRIPT,
-    LocalRunsEnv,
     _assert_no_run_state,
+    _assert_no_stored_runs,
     _cli_output,
+    _fault_launcher,
     _git_env,
     _observer_lines,
-    _romper_executable,
     _run_git,
     _seed_scratch_repo,
 )
@@ -212,7 +209,7 @@ def _add_config(local_root: Path, config_file: Path, key: str, value: str) -> No
     )
 
 
-def test_mirror_config_still_refuses_active_keys(local_root: Path) -> None:
+def test_mirror_config_still_refuses_active_keys(local_root: Path, run_daemon) -> None:
     upstream = _seed_upstream(local_root)
     mirror = _clone(local_root, "--mirror", upstream, "mirror.git")
     _run_git(mirror, "fetch", "--quiet", ceiling=local_root)
@@ -231,6 +228,10 @@ def test_mirror_config_still_refuses_active_keys(local_root: Path) -> None:
         local_root,
         {"mirror": {"path": str(mirror), "base_ref": "refs/heads/main"}},
     )
+    # create reaches its own repository checks only while a daemon serves the
+    # root, so the daemon runs for the refusals as well as for the control.
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
     refused = {
         "remote uploadpack": ("remote.origin.uploadpack", "/bin/false"),
         "remote receivepack": ("remote.origin.receivepack", "/bin/false"),
@@ -266,7 +267,7 @@ def test_mirror_config_still_refuses_active_keys(local_root: Path) -> None:
             mirror_config.write_bytes(config_before)
 
     assert outcomes == {label: REFUSED for label in refused}
-    _assert_no_run_state(local_root)
+    _assert_no_stored_runs(local_root)
 
     # Control: the same mirror, with every accepted remote and branch key and
     # without the added one, starts a run.
@@ -277,7 +278,7 @@ def test_mirror_config_still_refuses_active_keys(local_root: Path) -> None:
     assert mirror_config.read_bytes() == config_before
 
 
-def test_repo_refuses_group_writable_git_metadata(local_root: Path) -> None:
+def test_repo_refuses_group_writable_git_metadata(local_root: Path, run_daemon) -> None:
     repo = local_root / "repos" / "scratch"
     main_sha = _seed_scratch_repo(repo, ceiling=local_root)
     git_dir = repo / ".git"
@@ -286,6 +287,10 @@ def test_repo_refuses_group_writable_git_metadata(local_root: Path) -> None:
         local_root,
         {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
     )
+    # create reaches its own repository checks only while a daemon serves the
+    # root, so the daemon runs for the refusals as well as for the control.
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
     targets = {
         "parent directory in the local root": (repo.parent, stat.S_IWGRP),
         "repository directory": (repo, stat.S_IWGRP),
@@ -316,7 +321,7 @@ def test_repo_refuses_group_writable_git_metadata(local_root: Path) -> None:
         label: {"returncode": 1, "error": "invalid_repo", "names the fix": True}
         for label in targets
     }
-    _assert_no_run_state(local_root)
+    _assert_no_stored_runs(local_root)
 
     # Control: the same repository without the bit starts a run.
     result, payload = _create(local_root, config, "scratch")
@@ -342,95 +347,41 @@ def _run_store_holds(local_root: Path, run_id: object, sha: str) -> bool:
 GROUP_WRITE_FAULTS = ("group_write_after_resolve", "group_write_after_tree_check")
 
 
-def _create_scratch_run_with_fault(
-    runs_env: LocalRunsEnv,
-    *,
-    prompt: str,
-    fault: str,
-    observer_path: Path,
-    target: Path,
-) -> subprocess.CompletedProcess[str]:
-    """Create one run with the fault inside the create process itself: the
-    repository turns group-writable between create's own checks, so create
-    refuses before it stores a run. The 3A path, which B8 replaces."""
-    assert FAULT_DRIVER_SCRIPT.is_file() and not FAULT_DRIVER_SCRIPT.is_symlink()
-    return subprocess.run(
-        [
-            sys.executable,
-            "-P",
-            str(FAULT_DRIVER_SCRIPT),
-            "--fault",
-            fault,
-            "--observer",
-            str(observer_path),
-            "--romper-bin",
-            str(_romper_executable()),
-            "--target",
-            str(target),
-            "--",
-            "run",
-            "create",
-            "--repo",
-            "scratch",
-            "--agent",
-            "codex",
-            "--prompt",
-            prompt,
-            "--wait",
-            "--config",
-            str(runs_env.config_path),
-            "--local-root",
-            str(runs_env.local_root),
-            "--json",
-        ],
-        cwd=runs_env.local_root,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-        timeout=CLI_TIMEOUT_SECONDS,
-    )
-
-
 def test_repo_made_group_writable_after_resolve_is_never_fetched(
-    local_root: Path, tmp_path: Path
+    local_root: Path, run_daemon, tmp_path: Path
 ) -> None:
+    """A repository that turns group-writable between the run thread's own
+    checks is never fetched: the run fails and its store holds no commit."""
     repo = local_root / "repos" / "scratch"
     main_sha = _seed_scratch_repo(repo, ceiling=local_root)
     config = _write_config(
         local_root,
         {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
     )
-    env = LocalRunsEnv(
-        local_root=local_root,
-        config_path=config,
-        scratch_repo=repo,
-        base_sha=main_sha,
-    )
     mode = stat.S_IMODE(repo.lstat().st_mode)
     assert not mode & (stat.S_IWGRP | stat.S_IWOTH)
 
     outcomes = {}
     for fault in GROUP_WRITE_FAULTS:
-        observer = tmp_path / f"{fault}.json"
+        observer = tmp_path / f"{fault}.jsonl"
+        # The daemon's run thread makes these checks, so the fault lives in
+        # the daemon, and create reports the stored failure of the run.
+        daemon = run_daemon(
+            local_root, config, launcher=_fault_launcher(fault, observer, repo)
+        )
+        assert daemon.notify == "READY=1", daemon.output()
         try:
-            result = _create_scratch_run_with_fault(
-                env,
-                prompt="SYNTHETIC-GROUP-WRITE-AFTER-RESOLVE",
-                fault=fault,
-                observer_path=observer,
-                target=repo,
-            )
+            result, payload = _create(local_root, config, "scratch")
         finally:
             repo.chmod(mode)
-        payload = json.loads(result.stdout)
-        message = payload.get("message")
+            daemon.stop()
         outcomes[fault] = {
             "repo made group-writable": _observer_lines(observer)[0]["target_mode"]
             == mode | stat.S_IWGRP,
             "returncode": result.returncode,
             "error": payload.get("error"),
-            "names the fix": isinstance(message, str) and "chmod -R go-w" in message,
+            "state": payload.get("state"),
+            "snapshot_status": payload.get("snapshot_status"),
             "run store holds the source commit": _run_store_holds(
                 local_root, payload.get("run_id"), main_sha
             ),
@@ -441,7 +392,8 @@ def test_repo_made_group_writable_after_resolve_is_never_fetched(
             "repo made group-writable": True,
             "returncode": 1,
             "error": "invalid_repo",
-            "names the fix": True,
+            "state": "failed",
+            "snapshot_status": "failed",
             "run store holds the source commit": False,
         }
         for fault in GROUP_WRITE_FAULTS
@@ -449,6 +401,8 @@ def test_repo_made_group_writable_after_resolve_is_never_fetched(
 
     # Control: the same repository, left without the bit, starts a run whose
     # store holds the source commit.
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
     result, payload = _create(local_root, config, "scratch")
     assert _outcome(result, payload) == _completed("scratch", main_sha), _cli_output(
         result

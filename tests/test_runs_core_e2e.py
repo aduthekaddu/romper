@@ -1,9 +1,7 @@
-import fcntl
 import hashlib
 import json
 import os
 import re
-import selectors
 import shutil
 import signal
 import sqlite3
@@ -904,6 +902,20 @@ def _assert_no_run_state(local_root: Path) -> None:
     assert not list(local_root.rglob("artifacts"))
 
 
+def _assert_no_stored_runs(local_root: Path) -> None:
+    """A refusal stores no run. A daemon serving the root owns the state
+    directory and the database, so this checks the rows and the run paths
+    instead of the state directory itself."""
+    state_dir = local_root / "state"
+    assert not (state_dir / "runs").exists()
+    assert not list(local_root.rglob("worktree"))
+    assert not list(local_root.rglob("snapshots.git"))
+    assert not list(local_root.rglob("artifacts"))
+    db_path = state_dir / "runs.sqlite3"
+    if _has_runs_table(db_path):
+        assert _read_runs_table(db_path) == []
+
+
 def test_create_refuses_group_writable_scratch_ancestor(tmp_path: Path) -> None:
     test_root = tmp_path.resolve()
     test_root.chmod(0o700)
@@ -1597,37 +1609,6 @@ COHERENT_SHOW_READ_TRACE = {
     "single_connection": True,
     "used_uri": True,
 }
-
-
-def _read_pipe_line(fd: int, *, timeout: float, max_bytes: int = 256) -> str:
-    deadline = time.monotonic() + timeout
-    buf = bytearray()
-    selector = selectors.DefaultSelector()
-    selector.register(fd, selectors.EVENT_READ)
-    try:
-        while b"\n" not in buf and len(buf) < max_bytes:
-            remaining = deadline - time.monotonic()
-            assert remaining > 0, "timed out waiting for pre-settlement ready pipe"
-            assert selector.select(timeout=remaining), (
-                "timed out waiting for pre-settlement ready pipe"
-            )
-            chunk = os.read(fd, max_bytes - len(buf))
-            if not chunk:
-                break
-            buf.extend(chunk)
-    finally:
-        selector.unregister(fd)
-        selector.close()
-    return buf.decode("utf-8")
-
-
-def _write_pipe_all(fd: int, data: bytes) -> None:
-    view = memoryview(data)
-    written = 0
-    while written < len(view):
-        count = os.write(fd, view[written:])
-        assert count > 0, "short write on pre-settlement release pipe"
-        written += count
 
 
 def _show_run_observed(
@@ -3026,7 +3007,6 @@ def test_stop_terminates_worker_tree_and_preserves_partial_snapshot(
 
 FIXTURE_HOLD_CHILD_EXITED_MARKER = "fixture-hold-child-exited.txt"
 FIXTURE_HOLD_EXITED_MARKER = "fixture-hold-exited.txt"
-LAUNCH_GATE_SCRIPT = Path(__file__).resolve().with_name("_runs_cli_launch_gate.py")
 
 
 def _seed_hold_scratch_repo(runs_env: LocalRunsEnv, content: str = "hold\n") -> str:
@@ -3487,245 +3467,81 @@ def test_local_lifecycle_review_stop_drains_fixture_and_child_before_snapshot(
     )
 
 
-def test_local_lifecycle_review_stop_rejects_active_foreground_wait_without_mutation(
-    unserved_runs_env: LocalRunsEnv,
-) -> None:
-    # The 3A per-run owner path, which B8 deletes. No daemon serves this
-    # root, so create takes that path.
-    runs_env = unserved_runs_env
+def _wait_for_one_listed_run(
+    runs_env: LocalRunsEnv,
+    proc: subprocess.Popen[str],
+    *,
+    timeout: float = CLI_TIMEOUT_SECONDS,
+) -> str:
+    """The run id of the one run `list` reports while proc still runs."""
+    deadline = time.monotonic() + timeout
+    while True:
+        assert proc.poll() is None, _cli_output(_finish_cli(proc))
+        listed = _list_json(runs_env).get("runs")
+        assert isinstance(listed, list), listed
+        if listed:
+            assert len(listed) == 1, listed
+            run_id = listed[0].get("run_id")
+            assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), listed
+            return run_id
+        assert time.monotonic() < deadline, "no run was listed"
+        time.sleep(0.05)
+
+
+def test_stop_during_create_wait_settles_both(runs_env: LocalRunsEnv) -> None:
+    """stop wins over a waiting create: the run settles stopped with a verified
+    snapshot, and the waiting create exits 1 with run_stopped and the whole
+    run in its JSON (Q12)."""
     seeded_head = _seed_hold_scratch_repo(runs_env)
-    prompt = "SYNTHETIC-REVIEW-FOREGROUND-STOP-PROOF"
+    prompt = "SYNTHETIC-STOP-DURING-CREATE-WAIT"
     db_path = runs_env.state_dir / "runs.sqlite3"
-
-    creator = subprocess.Popen(
-        [
-            str(_romper_executable()),
-            "run",
-            "create",
-            "--repo",
-            "scratch",
-            "--agent",
-            "codex",
-            "--prompt",
-            prompt,
-            "--wait",
-            "--config",
-            str(runs_env.config_path),
-            "--local-root",
-            str(runs_env.local_root),
-            "--json",
-        ],
-        cwd=runs_env.local_root,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-    )
+    creator = _spawn_cli(runs_env, _create_args(runs_env, prompt, "--wait"))
+    pids: dict[str, int] | None = None
     try:
-        discover_deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
-        run_id: str | None = None
-        while time.monotonic() < discover_deadline:
-            if creator.poll() is not None:
-                stdout, stderr = creator.communicate(timeout=5.0)
-                early = subprocess.CompletedProcess(
-                    creator.args, creator.returncode, stdout, stderr
-                )
-                raise AssertionError(
-                    "foreground create --wait exited before creating run row:\n"
-                    f"{_cli_output(early)}"
-                )
-            if db_path.is_file():
-                try:
-                    rows = _read_runs_table(db_path)
-                except sqlite3.OperationalError:
-                    rows = []
-                if rows:
-                    assert len(rows) == 1, rows
-                    candidate_id = _row_run_id(rows[0])
-                    assert isinstance(candidate_id, str) and RUN_ID_RE.fullmatch(
-                        candidate_id
-                    ), rows[0]
-                    run_id = candidate_id
-                    break
-            time.sleep(0.02)
+        run_id = _wait_for_one_listed_run(runs_env, creator)
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        running = _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+        assert running.get("snapshot_status") == "pending", running
+        assert creator.poll() is None, "create --wait exited before the stop"
 
-        assert run_id is not None, (
-            "timed out waiting for foreground create --wait to persist a run row"
+        stop_result, stopped = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
         )
-        run_dir = runs_env.state_dir / "runs" / run_id
-        expected_worktree = run_dir / "worktree"
-        snapshots_git = run_dir / "snapshots.git"
-        ready_marker = expected_worktree / FIXTURE_HOLD_READY_MARKER
-        partial_file = expected_worktree / FIXTURE_PARTIAL_FILE
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+        assert stopped.get("state") == "stopped", stopped
+        assert stopped.get("snapshot_status") == "verified", stopped
+        assert stopped.get("resumable") is True, stopped
+        assert stopped.get("base_sha") == seeded_head, stopped
+        revision_sha = stopped.get("revision_sha")
+        assert _is_sha40(revision_sha) and revision_sha != seeded_head, stopped
 
-        ready_deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
-        show_before: dict[str, object] | None = None
-        while time.monotonic() < ready_deadline:
-            if creator.poll() is not None:
-                stdout, stderr = creator.communicate(timeout=5.0)
-                early = subprocess.CompletedProcess(
-                    creator.args, creator.returncode, stdout, stderr
-                )
-                raise AssertionError(
-                    "foreground create --wait exited before reaching held ready state:\n"
-                    f"{_cli_output(early)}"
-                )
-            show_running = runs_env.run_cli(
-                "run",
-                "show",
-                run_id,
-                "--local-root",
-                str(runs_env.local_root),
-                "--json",
-            )
-            assert show_running.returncode == 0, _cli_output(show_running)
-            assert prompt not in show_running.stdout
-            assert prompt not in show_running.stderr
-            candidate = json.loads(show_running.stdout)
-            assert isinstance(candidate, dict), candidate
-            events = candidate.get("events")
-            has_partial_event = isinstance(events, list) and any(
-                isinstance(event, dict)
-                and event.get("type") == "file.changed"
-                and isinstance(event.get("payload"), dict)
-                and event["payload"].get("path") == FIXTURE_PARTIAL_FILE
-                for event in events
-            )
-            ready_ok = (
-                ready_marker.is_file()
-                and not ready_marker.is_symlink()
-                and ready_marker.lstat().st_size > 0
-                and partial_file.is_file()
-                and not partial_file.is_symlink()
-                and partial_file.lstat().st_size > 0
-            )
-            if candidate.get("state") == "running" and ready_ok and has_partial_event:
-                show_before = candidate
-                break
-            time.sleep(0.02)
-
-        assert show_before is not None, (
-            "timed out waiting for active foreground create --wait run to become ready"
-        )
-        assert creator.poll() is None
-
-        runs_before = _read_runs_table(db_path)
-        turns_before = _read_turns_for_run(db_path, run_id)
-        events_before = _read_events_for_run(db_path, run_id)
-        refs_before = _git_store(
-            runs_env,
-            snapshots_git,
-            "for-each-ref",
-            "--format=%(refname) %(objectname)",
-        ).splitlines()
-
-        assert len(runs_before) == 1
-        assert runs_before[0]["state"] == "running"
-        assert runs_before[0]["snapshot_status"] == "pending"
-        assert runs_before[0]["resumable"] == 0
-        assert runs_before[0]["worktree_ready"] == 1
-        assert runs_before[0]["base_sha"] == seeded_head
-        assert runs_before[0]["revision_sha"] is None
-        assert runs_before[0]["tree_sha"] is None
-        assert runs_before[0]["finished_at"] is None
-        assert len(turns_before) == 1
-        assert turns_before[0]["state"] == "running"
-        assert turns_before[0]["finished_at"] is None
-        assert all(event["type"] != "run.finished" for event in events_before)
-        assert refs_before == [f"refs/romper/base {seeded_head}"]
-        assert not _ref_exists(runs_env, snapshots_git, "refs/romper/latest")
-        assert not _ref_exists(runs_env, snapshots_git, "refs/romper/snapshots/1")
-
-        stop_result = runs_env.run_cli(
-            "run",
-            "stop",
-            run_id,
-            "--local-root",
-            str(runs_env.local_root),
-            "--json",
-        )
-        assert creator.poll() is None, (
-            "unsupported stop unexpectedly terminated active foreground create --wait"
-        )
-
-        show_after_result = runs_env.run_cli(
-            "run",
-            "show",
-            run_id,
-            "--local-root",
-            str(runs_env.local_root),
-            "--json",
-        )
-        runs_after = _read_runs_table(db_path)
-        turns_after = _read_turns_for_run(db_path, run_id)
-        events_after = _read_events_for_run(db_path, run_id)
-        refs_after = _git_store(
-            runs_env,
-            snapshots_git,
-            "for-each-ref",
-            "--format=%(refname) %(objectname)",
-        ).splitlines()
-        has_latest_after = _ref_exists(runs_env, snapshots_git, "refs/romper/latest")
-        has_snap1_after = _ref_exists(
-            runs_env, snapshots_git, "refs/romper/snapshots/1"
-        )
-        raw_audit, audit_records = _read_audit_records(runs_env.audit_log)
-        assert creator.poll() is None, (
-            "foreground create --wait exited before post-stop readbacks completed"
-        )
+        create_result = _finish_cli(creator)
+        assert _wait_group_gone(pids) == [], pids
     finally:
-        _cleanup_test_popen(creator)
+        if creator.poll() is None:
+            _cleanup_test_popen(creator)
+        _kill_leftover_group(pids)
 
-    assert stop_result.returncode == 1, _cli_output(stop_result)
-    assert prompt not in stop_result.stdout
-    assert prompt not in stop_result.stderr
-    stop_payload = json.loads(stop_result.stdout)
-    assert isinstance(stop_payload, dict), stop_payload
-    assert isinstance(stop_payload.get("error"), str) and stop_payload["error"]
-    assert isinstance(stop_payload.get("message"), str) and stop_payload["message"]
-    assert stop_payload.get("run_id") in (None, run_id), stop_payload
+    assert create_result.returncode == 1, _cli_output(create_result)
+    assert prompt not in create_result.stdout + create_result.stderr
+    waited = _json_payload(create_result)
+    assert waited.get("error") == "run_stopped", waited
+    # Q12: the code beside the whole run, so no second command is needed.
+    assert {key: waited.get(key) for key in stopped} == stopped, waited
 
-    assert runs_after == runs_before, (
-        "unsupported stop of active foreground create --wait mutated SQLite runs "
-        f"row: before={runs_before!r} after={runs_after!r} "
-        f"(stop_payload={stop_payload!r})"
+    snapshots_git = runs_env.state_dir / "runs" / run_id / "snapshots.git"
+    assert (
+        FIXTURE_PARTIAL_FILE
+        in _git_store(
+            runs_env, snapshots_git, "ls-tree", "--name-only", "-r", str(revision_sha)
+        ).splitlines()
     )
-    assert stop_payload.get("state") in (None, "running"), (
-        "unsupported stop of active foreground create --wait must not report a "
-        f"mutated state: {stop_payload}"
-    )
-
-    assert show_after_result.returncode == 0, _cli_output(show_after_result)
-    assert prompt not in show_after_result.stdout
-    assert prompt not in show_after_result.stderr
-    show_after = json.loads(show_after_result.stdout)
-    assert show_after == show_before, (
-        "unsupported stop of active foreground create --wait mutated run show "
-        f"state: before={show_before!r} after={show_after!r}"
-    )
-    assert turns_after == turns_before, (
-        "unsupported stop of active foreground create --wait mutated SQLite turns "
-        f"row: before={turns_before!r} after={turns_after!r}"
-    )
-    assert events_after == events_before
-    assert refs_after == refs_before
-    assert not has_latest_after
-    assert not has_snap1_after
-
+    assert [row["state"] for row in _read_turns_for_run(db_path, run_id)] == ["stopped"]
+    raw_audit, audit_records = _read_audit_records(runs_env.audit_log)
     assert prompt not in raw_audit
-    create_records = [
-        record for record in audit_records if record.get("action") == "create"
-    ]
-    stop_records = [
-        record for record in audit_records if record.get("action") == "stop"
-    ]
-    assert len(create_records) == 1
-    assert create_records[0].get("outcome") == "requested"
-    assert create_records[0].get("prompt") == _prompt_digest(prompt)
-    assert len(stop_records) == 1
-    assert stop_records[0].get("outcome") == "requested"
-    assert stop_records[0].get("run_id") == run_id
-
+    assert [record.get("action") for record in audit_records] == ["create", "stop"]
+    assert audit_records[0].get("prompt") == _prompt_digest(prompt)
+    assert audit_records[1].get("run_id") == run_id
     _assert_source_repo_unchanged(
         runs_env,
         expected_head=seeded_head,
@@ -3733,283 +3549,67 @@ def test_local_lifecycle_review_stop_rejects_active_foreground_wait_without_muta
     )
 
 
-def test_local_lifecycle_review_stop_during_background_launch_settles_consistently(
+def test_stop_during_starting_settles_the_run_and_its_create(
     unserved_runs_env: LocalRunsEnv,
+    run_daemon,
+    tmp_path: Path,
 ) -> None:
-    # The 3A per-run owner path, which B8 deletes. No daemon serves this
-    # root, so create takes that path.
+    """stop between the claim and the worker launch: the daemon settles the run
+    stopped with a verified snapshot, and stop waits for it."""
     runs_env = unserved_runs_env
-    assert LAUNCH_GATE_SCRIPT.is_file() and not LAUNCH_GATE_SCRIPT.is_symlink()
     seeded_head = _seed_hold_scratch_repo(runs_env)
-    prompt = "SYNTHETIC-REVIEW-LAUNCH-STOP-PROOF"
     db_path = runs_env.state_dir / "runs.sqlite3"
-
-    ready_r, ready_w = os.pipe()
-    release_r, release_w = os.pipe()
-    creator: subprocess.Popen[str] | None = None
+    observer = tmp_path / "hold-after-claim.jsonl"
+    release = tmp_path / "release-claim"
+    daemon = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fault_launcher("hold_after_claim", observer, release),
+    )
+    assert daemon.notify == "READY=1", daemon.output()
+    prompt = "SYNTHETIC-STOP-WHILE-STARTING"
     stopper: subprocess.Popen[str] | None = None
-    run_id: str | None = None
-    stop_result: subprocess.CompletedProcess[str] | None = None
-    create_result: subprocess.CompletedProcess[str] | None = None
-
     try:
-        creator = subprocess.Popen(
-            [
-                sys.executable,
-                "-P",
-                str(LAUNCH_GATE_SCRIPT),
-                "--ready-fd",
-                str(ready_w),
-                "--release-fd",
-                str(release_r),
-                "--timeout",
-                str(CLI_TIMEOUT_SECONDS),
-                "--romper-bin",
-                str(_romper_executable()),
-                "--",
-                "run",
-                "create",
-                "--repo",
-                "scratch",
-                "--agent",
-                "codex",
-                "--prompt",
-                prompt,
-                "--config",
-                str(runs_env.config_path),
-                "--local-root",
-                str(runs_env.local_root),
-                "--json",
-            ],
-            cwd=runs_env.local_root,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            pass_fds=(ready_w, release_r),
+        run_id = _start_background_run(runs_env, prompt)
+        _wait_for_observer_line(
+            observer, {"fault": "hold_after_claim", "run_id": run_id}
         )
-        os.close(ready_w)
-        ready_w = -1
-        os.close(release_r)
-        release_r = -1
+        _, starting = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+        assert starting.get("state") == "starting", starting
+        assert not (runs_env.state_dir / "runs" / run_id).exists()
 
-        ready_line = _read_pipe_line(ready_r, timeout=CLI_TIMEOUT_SECONDS)
-        os.close(ready_r)
-        ready_r = -1
-
-        if not ready_line.endswith("\n"):
-            stdout, stderr = creator.communicate(timeout=CLI_TIMEOUT_SECONDS)
-            early = subprocess.CompletedProcess(
-                creator.args, creator.returncode, stdout, stderr
-            )
-            raise AssertionError(
-                f"creator exited before background owner launch gate:\n{_cli_output(early)}"
-            )
-
-        candidate_id = ready_line.strip()
-        assert RUN_ID_RE.fullmatch(candidate_id), (
-            f"unexpected paused run_id: {candidate_id!r}"
-        )
-        run_id = candidate_id
-
-        queued_show = runs_env.run_cli(
-            "run",
-            "show",
-            run_id,
-            "--local-root",
-            str(runs_env.local_root),
-            "--json",
-        )
-        assert queued_show.returncode == 0, _cli_output(queued_show)
-        assert prompt not in queued_show.stdout
-        assert prompt not in queued_show.stderr
-        queued_payload = json.loads(queued_show.stdout)
-        assert isinstance(queued_payload, dict), queued_payload
-        assert queued_payload.get("run_id") == run_id
-        assert queued_payload.get("state") == "queued"
-        assert queued_payload.get("snapshot_status") == "pending"
-        assert queued_payload.get("base_sha") == seeded_head
-        assert queued_payload.get("revision_sha") is None
-        assert queued_payload.get("tree_sha") is None
-        assert queued_payload.get("started_at") is None
-        assert queued_payload.get("finished_at") is None
-        queued_events = queued_payload.get("events")
-        assert isinstance(queued_events, list) and len(queued_events) == 1
-        assert queued_events[0].get("type") == "run.queued"
-
-        stopper = subprocess.Popen(
-            [
-                str(_romper_executable()),
-                "run",
-                "stop",
-                run_id,
-                "--local-root",
-                str(runs_env.local_root),
-                "--json",
-            ],
-            cwd=runs_env.local_root,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-        )
-
-        stop_observed = False
-        observe_deadline = time.monotonic() + 10.0
-        stopping_seen_at: float | None = None
-        audit_seen_at: float | None = None
-        while time.monotonic() < observe_deadline:
-            if stopper.poll() is not None:
-                stop_observed = True
-                break
-            run_rows = _read_runs_table(db_path)
-            matching = [row for row in run_rows if _row_run_id(row) == run_id]
-            if matching and matching[0]["state"] == "stopping":
-                if stopping_seen_at is None:
-                    stopping_seen_at = time.monotonic()
-                elif time.monotonic() - stopping_seen_at >= 0.2:
-                    stop_observed = True
-                    break
-            if runs_env.audit_log.is_file():
-                _, audit_records = _read_audit_records(runs_env.audit_log)
-                if any(
-                    record.get("action") == "stop" and record.get("run_id") == run_id
-                    for record in audit_records
-                ):
-                    if audit_seen_at is None:
-                        audit_seen_at = time.monotonic()
-                    elif (
-                        stopping_seen_at is None
-                        and time.monotonic() - audit_seen_at >= 0.5
-                    ):
-                        stop_observed = True
-                        break
-            time.sleep(0.02)
-
-        assert stop_observed, (
-            "timed out waiting for stop CLI to observe the queued background launch"
-        )
-
-        _write_pipe_all(release_w, b"go\n")
-        os.close(release_w)
-        release_w = -1
-
-        create_stdout, create_stderr = creator.communicate(timeout=CLI_TIMEOUT_SECONDS)
-        create_result = subprocess.CompletedProcess(
-            creator.args, creator.returncode, create_stdout, create_stderr
-        )
-        stop_stdout, stop_stderr = stopper.communicate(timeout=CLI_TIMEOUT_SECONDS)
-        stop_result = subprocess.CompletedProcess(
-            stopper.args, stopper.returncode, stop_stdout, stop_stderr
+        stopper = _spawn_cli(runs_env, _run_id_args(runs_env, "stop", run_id))
+        _wait_for_run_state(runs_env, run_id, frozenset({"stopping"}))
+        try:
+            stopper.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        assert stopper.poll() is None, (
+            f"stop gave up on a starting run:\n{_cli_output(_finish_cli(stopper))}"
         )
     finally:
-        for fd in (ready_r, ready_w, release_r, release_w):
-            if fd >= 0:
-                os.close(fd)
-        if creator is not None and creator.poll() is None:
-            _cleanup_test_popen(creator)
-        if stopper is not None and stopper.poll() is None:
-            _cleanup_test_popen(stopper)
-        if run_id is not None and (stop_result is None or stop_result.returncode != 0):
-            settle_deadline = time.monotonic() + 5.0
-            settled = False
-            while time.monotonic() < settle_deadline:
-                try:
-                    rows = _read_runs_table(db_path)
-                except (FileNotFoundError, sqlite3.OperationalError):
-                    break
-                matching = [row for row in rows if _row_run_id(row) == run_id]
-                if matching and matching[0]["state"] in {
-                    "stopped",
-                    "completed",
-                    "interrupted",
-                    "failed",
-                }:
-                    settled = True
-                    break
-                time.sleep(0.05)
-            if not settled:
-                try:
-                    runs_env.run_cli(
-                        "run",
-                        "stop",
-                        run_id,
-                        "--local-root",
-                        str(runs_env.local_root),
-                        "--json",
-                    )
-                except subprocess.SubprocessError:
-                    pass
+        release.touch()
 
-    assert create_result is not None and stop_result is not None and run_id is not None
-    assert create_result.returncode == 0, _cli_output(create_result)
-    assert prompt not in create_result.stdout
-    assert prompt not in create_result.stderr
-    create_payload = json.loads(create_result.stdout)
-    assert isinstance(create_payload, dict), create_payload
-    assert create_payload.get("run_id") == run_id
-    assert create_payload.get("repo") == "scratch"
-    assert create_payload.get("agent") == "codex"
-    assert create_payload.get("base_sha") == seeded_head
-    assert create_payload.get("state") in {
-        "queued",
-        "starting",
-        "running",
-        "stopping",
-        "stopped",
-    }
-
-    show_result = runs_env.run_cli(
-        "run",
-        "show",
-        run_id,
-        "--local-root",
-        str(runs_env.local_root),
-        "--json",
-    )
-    assert show_result.returncode == 0, _cli_output(show_result)
-    assert prompt not in show_result.stdout
-    assert prompt not in show_result.stderr
-    show_payload = json.loads(show_result.stdout)
-    assert isinstance(show_payload, dict), show_payload
-
-    assert stop_result.returncode == 0, (
-        "expected stop during ordinary background launch to wait for owner handoff "
-        "and settle consistently rather than failing and contradicting final state "
-        f"{show_payload.get('state')!r} "
-        f"(snapshot={show_payload.get('snapshot_status')!r}):\n"
-        f"stop: {_cli_output(stop_result)}\n"
-        f"create: {_cli_output(create_result)}"
-    )
-    assert prompt not in stop_result.stdout
-    assert prompt not in stop_result.stderr
-
-    stop_payload = json.loads(stop_result.stdout)
-    assert isinstance(stop_payload, dict), stop_payload
-    assert stop_payload.get("run_id") == run_id
-    assert stop_payload.get("repo") == "scratch"
-    assert stop_payload.get("agent") == "codex"
-    assert stop_payload.get("state") == "stopped"
-    assert stop_payload.get("snapshot_status") == "verified"
-    assert stop_payload.get("resumable") is True
-    assert stop_payload.get("base_sha") == seeded_head
-    revision_sha = stop_payload.get("revision_sha")
-    tree_sha = stop_payload.get("tree_sha")
-    assert isinstance(revision_sha, str) and SHA40_RE.fullmatch(revision_sha)
-    assert isinstance(tree_sha, str) and SHA40_RE.fullmatch(tree_sha)
-    assert revision_sha != seeded_head
-    assert _parse_utc(stop_payload.get("created_at")) <= _parse_utc(
-        stop_payload.get("finished_at")
+    stop_result = _finish_cli(stopper)
+    assert stop_result.returncode == 0, _cli_output(stop_result)
+    stopped = _json_payload(stop_result)
+    assert stopped.get("run_id") == run_id, stopped
+    assert stopped.get("state") == "stopped", stopped
+    assert stopped.get("snapshot_status") == "verified", stopped
+    assert stopped.get("resumable") is True, stopped
+    assert stopped.get("base_sha") == seeded_head, stopped
+    revision_sha = stopped.get("revision_sha")
+    tree_sha = stopped.get("tree_sha")
+    assert _is_sha40(revision_sha) and revision_sha != seeded_head, stopped
+    assert _is_sha40(tree_sha), stopped
+    assert _parse_utc(stopped.get("created_at")) <= _parse_utc(
+        stopped.get("finished_at")
     )
 
-    assert show_payload.get("run_id") == run_id
-    assert show_payload.get("state") == "stopped"
-    assert show_payload.get("snapshot_status") == "verified"
-    assert show_payload.get("base_sha") == seeded_head
-    assert show_payload.get("revision_sha") == revision_sha
-    assert show_payload.get("tree_sha") == tree_sha
-    events = show_payload.get("events")
-    assert isinstance(events, list) and len(events) >= 2
+    _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+    assert {key: shown.get(key) for key in stopped} == stopped, shown
+    events = shown.get("events")
+    assert isinstance(events, list), shown
     assert [event.get("seq") for event in events] == list(range(1, len(events) + 1))
     event_types = [event.get("type") for event in events]
     assert set(event_types) <= CANONICAL_EVENT_TYPES
@@ -4028,74 +3628,27 @@ def test_local_lifecycle_review_stop_during_background_launch_settles_consistent
     assert len(run_rows) == 1
     assert _row_run_id(run_rows[0]) == run_id
     assert run_rows[0]["state"] == "stopped"
-    assert run_rows[0]["snapshot_status"] == "verified"
-    assert run_rows[0]["base_sha"] == seeded_head
-    assert run_rows[0]["revision_sha"] == revision_sha
-    assert run_rows[0]["tree_sha"] == tree_sha
     turn_rows = _read_turns_for_run(db_path, run_id)
-    assert len(turn_rows) == 1
-    assert turn_rows[0]["state"] == "stopped"
+    assert [row["state"] for row in turn_rows] == ["stopped"], turn_rows
     assert turn_rows[0]["finished_at"] is not None
 
-    run_dir = runs_env.state_dir / "runs" / run_id
-    snapshots_git = run_dir / "snapshots.git"
-    assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
-    assert (
-        _git_store(
-            runs_env,
-            snapshots_git,
-            "rev-parse",
-            "--verify",
-            "refs/romper/base^{commit}",
-        ).strip()
-        == seeded_head
-    )
-    assert (
-        _git_store(
-            runs_env,
-            snapshots_git,
-            "rev-parse",
-            "--verify",
-            "refs/romper/latest^{commit}",
-        ).strip()
-        == revision_sha
-    )
-    assert (
-        _git_store(
-            runs_env,
-            snapshots_git,
-            "rev-parse",
-            "--verify",
-            f"{revision_sha}^",
-        ).strip()
-        == seeded_head
-    )
-    assert (
-        _git_store(
-            runs_env,
-            snapshots_git,
-            "rev-parse",
-            "--verify",
-            f"{revision_sha}^{{tree}}",
-        ).strip()
-        == tree_sha
-    )
+    snapshots_git = runs_env.state_dir / "runs" / run_id / "snapshots.git"
 
-    repeat_stop = runs_env.run_cli(
-        "run",
-        "stop",
-        run_id,
-        "--local-root",
-        str(runs_env.local_root),
-        "--json",
+    def _rev(name: str) -> str:
+        return _git_store(
+            runs_env, snapshots_git, "rev-parse", "--verify", name
+        ).strip()
+
+    assert _rev("refs/romper/base^{commit}") == seeded_head
+    assert _rev("refs/romper/latest^{commit}") == revision_sha
+    assert _rev(f"{revision_sha}^") == seeded_head
+    assert _rev(f"{revision_sha}^{{tree}}") == tree_sha
+
+    repeat_stop, repeated = _cli_payload(
+        runs_env, _run_id_args(runs_env, "stop", run_id)
     )
     assert repeat_stop.returncode == 0, _cli_output(repeat_stop)
-    repeat_payload = json.loads(repeat_stop.stdout)
-    assert repeat_payload.get("run_id") == run_id
-    assert repeat_payload.get("state") == "stopped"
-    assert repeat_payload.get("snapshot_status") == "verified"
-    assert repeat_payload.get("revision_sha") == revision_sha
-    assert repeat_payload.get("tree_sha") == tree_sha
+    assert repeated == stopped
 
     raw_audit, audit_records = _read_audit_records(runs_env.audit_log)
     assert prompt not in raw_audit
@@ -4106,16 +3659,15 @@ def test_local_lifecycle_review_stop_during_background_launch_settles_consistent
         record for record in audit_records if record.get("action") == "stop"
     ]
     assert len(create_records) == 1
-    assert create_records[0].get("outcome") == "requested"
     assert create_records[0].get("prompt") == _prompt_digest(prompt)
-    assert len(stop_records) >= 2
+    assert len(stop_records) == 2
     assert all(record.get("run_id") == run_id for record in stop_records)
-
     _assert_source_repo_unchanged(
         runs_env,
         expected_head=seeded_head,
         expected_entries=["README.md", FIXTURE_HOLD_MARKER],
     )
+    assert daemon.proc.poll() is None, daemon.output()
 
 
 def _file_tree_state(root: Path) -> dict[str, tuple[object, ...]]:
@@ -4750,13 +4302,25 @@ def test_stop_kills_held_fixture_group_that_ignores_cancel(
         _kill_leftover_group(pids)
 
 
-def test_wait_timeout_kills_held_fixture_group_that_ignores_cancel(
+def test_create_wait_reports_the_fixture_timeout_that_kills_the_group(
     unserved_runs_env: LocalRunsEnv,
+    run_daemon,
+    tmp_path: Path,
 ) -> None:
-    # The 3A in-process --wait path, which B8 deletes: its fixture timeout is
-    # 10 s, where the daemon's background timeout is 50 s.
+    """A held turn that ignores cancel reaches the run thread's fixture
+    timeout: the group is killed, the run fails, and create --wait reports it."""
     runs_env = unserved_runs_env
     _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
+    observer = tmp_path / "short-fixture-timeout.jsonl"
+    daemon = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fault_launcher("short_fixture_timeout", observer),
+    )
+    assert daemon.notify == "READY=1", daemon.output()
+    assert [line["fault"] for line in _observer_lines(observer)] == [
+        "short_fixture_timeout"
+    ]
     pids: dict[str, int] | None = None
     try:
         result, payload = _cli_payload(
@@ -4764,97 +4328,19 @@ def test_wait_timeout_kills_held_fixture_group_that_ignores_cancel(
         )
         assert result.returncode == 1, _cli_output(result)
         assert payload.get("error") == "worker_timeout", payload
+        assert payload.get("state") == "failed", payload
+        assert payload.get("snapshot_status") == "failed", payload
+        assert payload.get("resumable") is False, payload
+        assert payload.get("revision_sha") is None, payload
         run_id = payload.get("run_id")
         assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), payload
         pids = _wait_for_hold_ready(runs_env, run_id, timeout=0.0)
         assert _wait_group_gone(pids) == [], (
-            f"fixture group {pids} survived the --wait timeout of run {run_id}"
+            f"fixture group {pids} survived the fixture timeout of run {run_id}"
         )
-        _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
-        assert shown.get("state") == "failed", shown
+        assert daemon.proc.poll() is None, daemon.output()
     finally:
         _kill_leftover_group(pids)
-
-
-class _GatePipes:
-    def __init__(self) -> None:
-        self.ready_r, self.ready_w = os.pipe()
-        self.release_r, self.release_w = os.pipe()
-
-    def close_child_ends(self) -> None:
-        os.close(self.ready_w)
-        os.close(self.release_r)
-        self.ready_w = self.release_r = -1
-
-    def wait(self, *, timeout: float = CLI_TIMEOUT_SECONDS) -> str:
-        line = _read_pipe_line(self.ready_r, timeout=timeout)
-        assert line.endswith("\n"), "gated process exited before its pause point"
-        return line.strip()
-
-    def release(self) -> None:
-        if self.release_w >= 0:
-            _write_pipe_all(self.release_w, b"go\n")
-            os.close(self.release_w)
-            self.release_w = -1
-
-    def close(self) -> None:
-        for name in ("ready_r", "ready_w", "release_r", "release_w"):
-            fd = getattr(self, name)
-            if fd >= 0:
-                os.close(fd)
-                setattr(self, name, -1)
-
-
-def _spawn_gated_cli(
-    runs_env: LocalRunsEnv,
-    cli_args: list[str],
-    *,
-    gate: _GatePipes | None = None,
-    pause_at: str | None = None,
-    owner_gate: _GatePipes | None = None,
-    owner_pause_at: str | None = None,
-    owner_raise_at: str | None = None,
-) -> subprocess.Popen[str]:
-    driver = [
-        sys.executable,
-        "-P",
-        str(LAUNCH_GATE_SCRIPT),
-        "--romper-bin",
-        str(_romper_executable()),
-        "--timeout",
-        str(CLI_TIMEOUT_SECONDS),
-    ]
-    pass_fds: list[int] = []
-    if gate is not None:
-        driver += ["--ready-fd", str(gate.ready_w), "--release-fd", str(gate.release_r)]
-        pass_fds += [gate.ready_w, gate.release_r]
-    if pause_at is not None:
-        driver += ["--pause-at", pause_at]
-    if owner_gate is not None:
-        driver += [
-            "--owner-ready-fd",
-            str(owner_gate.ready_w),
-            "--owner-release-fd",
-            str(owner_gate.release_r),
-        ]
-        pass_fds += [owner_gate.ready_w, owner_gate.release_r]
-    if owner_pause_at is not None:
-        driver += ["--owner-pause-at", owner_pause_at]
-    if owner_raise_at is not None:
-        driver += ["--owner-raise-at", owner_raise_at]
-    proc = subprocess.Popen(
-        [*driver, "--", *cli_args],
-        cwd=runs_env.local_root,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        pass_fds=tuple(pass_fds),
-    )
-    for pipes in (gate, owner_gate):
-        if pipes is not None:
-            pipes.close_child_ends()
-    return proc
 
 
 def _finish_cli(proc: subprocess.Popen[str]) -> subprocess.CompletedProcess[str]:
@@ -4871,291 +4357,110 @@ def _json_payload(result: subprocess.CompletedProcess[str]) -> dict[str, object]
     return payload
 
 
-def test_owner_sigterm_kills_fixture_group_and_fails_run(
+def _hold_pids_if_ready(runs_env: LocalRunsEnv, run_id: str) -> dict[str, int] | None:
+    """The held fixture's pids, or None when it never reached its ready marker."""
+    marker = (
+        runs_env.state_dir / "runs" / run_id / "worktree" / FIXTURE_HOLD_READY_MARKER
+    )
+    if not marker.is_file():
+        return None
+    return _wait_for_hold_ready(runs_env, run_id, timeout=0.0)
+
+
+def test_run_thread_error_fails_the_run_and_kills_the_fixture_group(
     unserved_runs_env: LocalRunsEnv,
+    run_daemon,
+    tmp_path: Path,
 ) -> None:
-    # The 3A per-run owner path, which B8 deletes. No daemon serves this
-    # root, so create takes that path.
-    runs_env = unserved_runs_env
-    _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
-    run_id: str | None = None
-    pids: dict[str, int] | None = None
-    try:
-        run_id = _start_background_run(runs_env, "SYNTHETIC-OWNER-SIGTERM")
-        pids = _wait_for_hold_ready(runs_env, run_id)
-        owner_pid = pids["parent_pid"]
-        assert os.getpgid(owner_pid) == owner_pid, "owner is not a session leader"
-        os.kill(owner_pid, signal.SIGTERM)
-
-        failed = _wait_for_run_state(
-            runs_env, run_id, TERMINAL_RUN_STATES, timeout=15.0
-        )
-        assert failed.get("state") == "failed", failed
-        assert failed.get("snapshot_status") == "failed", failed
-        assert _wait_group_gone(pids) == [], (
-            f"fixture group {pids} survived SIGTERM of owner {owner_pid}"
-        )
-        stop_result, stop_payload = _cli_payload(
-            runs_env, _run_id_args(runs_env, "stop", run_id)
-        )
-        assert stop_result.returncode == 1, _cli_output(stop_result)
-        assert stop_payload.get("error") == "owner_terminated", stop_payload
-    finally:
-        _settle_for_cleanup(runs_env, run_id)
-        _kill_leftover_group(pids)
-
-
-def test_owner_unexpected_error_fails_run_and_kills_fixture_group(
-    unserved_runs_env: LocalRunsEnv,
-) -> None:
-    # The 3A per-run owner path, which B8 deletes. No daemon serves this
-    # root, so create takes that path.
+    """An unexpected error inside the daemon's run thread fails the run and
+    leaves no worker behind, the rule the per-run owner used to carry."""
     runs_env = unserved_runs_env
     _seed_hold_scratch_repo(runs_env)
-    creator = _spawn_gated_cli(
-        runs_env,
-        _create_args(runs_env, "SYNTHETIC-OWNER-FAULT"),
-        owner_raise_at="append-event",
+    observer = tmp_path / "append-event-error.jsonl"
+    daemon = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fault_launcher("append_event_error", observer),
     )
-    run_id: str | None = None
-    try:
-        create_result = _finish_cli(creator)
-        assert create_result.returncode == 0, _cli_output(create_result)
-        run_id = str(_json_payload(create_result)["run_id"])
-
-        failed = _wait_for_run_state(
-            runs_env, run_id, TERMINAL_RUN_STATES, timeout=15.0
-        )
-        assert failed.get("state") == "failed", failed
-        assert failed.get("snapshot_status") == "failed", failed
-        stop_result, stop_payload = _cli_payload(
-            runs_env, _run_id_args(runs_env, "stop", run_id)
-        )
-        assert stop_result.returncode == 1, _cli_output(stop_result)
-        assert stop_payload.get("error") == "run_failed", stop_payload
-        ready_marker = (
-            runs_env.state_dir
-            / "runs"
-            / run_id
-            / "worktree"
-            / FIXTURE_HOLD_READY_MARKER
-        )
-        if ready_marker.exists():
-            pids = _wait_for_hold_ready(runs_env, run_id)
-            assert _wait_group_gone(pids) == []
-    finally:
-        if creator.poll() is None:
-            _cleanup_test_popen(creator)
-        _settle_for_cleanup(runs_env, run_id)
-
-
-def test_owner_sigterm_after_settle_keeps_the_verified_snapshot(
-    unserved_runs_env: LocalRunsEnv,
-) -> None:
-    # The 3A per-run owner path, which B8 deletes. No daemon serves this
-    # root, so create takes that path.
-    runs_env = unserved_runs_env
-    _seed_hold_scratch_repo(runs_env)
-    creator = _spawn_gated_cli(
-        runs_env,
-        _create_args(runs_env, "SYNTHETIC-SIGTERM-AFTER-SETTLE"),
-        owner_raise_at="sigterm-after-settle",
-    )
-    run_id: str | None = None
+    assert daemon.notify == "READY=1", daemon.output()
     pids: dict[str, int] | None = None
     try:
-        create_result = _finish_cli(creator)
-        assert create_result.returncode == 0, _cli_output(create_result)
-        run_id = str(_json_payload(create_result)["run_id"])
-        pids = _wait_for_hold_ready(runs_env, run_id)
-
-        stop_result, stopped = _cli_payload(
-            runs_env, _run_id_args(runs_env, "stop", run_id)
+        result, payload = _cli_payload(
+            runs_env, _create_args(runs_env, "SYNTHETIC-RUN-THREAD-FAULT", "--wait")
         )
-        assert stop_result.returncode == 0, _cli_output(stop_result)
-        assert stopped.get("state") == "stopped", stopped
-        _wait_owner_gone(pids["parent_pid"])
+        assert result.returncode == 1, _cli_output(result)
+        assert payload.get("error") == "store_unavailable", payload
+        assert payload.get("state") == "failed", payload
+        assert payload.get("snapshot_status") == "failed", payload
+        assert payload.get("resumable") is False, payload
+        run_id = payload.get("run_id")
+        assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), payload
+        [fault] = _observer_lines(observer)
+        assert fault == {
+            "fault": "append_event_error",
+            "run_id": run_id,
+            "event_type": "file.changed",
+        }, fault
 
-        _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
-        assert shown.get("state") == "stopped", shown
-        assert shown.get("snapshot_status") == "verified", shown
+        pids = _hold_pids_if_ready(runs_env, run_id)
+        if pids is not None:
+            assert _wait_group_gone(pids) == [], (
+                f"fixture group {pids} survived the run thread error"
+            )
         snapshots_git = runs_env.state_dir / "runs" / run_id / "snapshots.git"
-        assert _ref_exists(runs_env, snapshots_git, "refs/romper/latest"), (
-            f"refs/romper/latest is gone for {shown.get('state')} run {run_id} "
-            f"with verified revision {shown.get('revision_sha')}"
-        )
-        latest = _git_store(
-            runs_env, snapshots_git, "rev-parse", "--verify", "refs/romper/latest"
-        )
-        assert latest.strip() == shown.get("revision_sha"), shown
-    finally:
-        if creator.poll() is None:
-            _cleanup_test_popen(creator)
-        _settle_for_cleanup(runs_env, run_id)
-        _kill_leftover_group(pids)
-
-
-def test_owner_sigterm_before_settle_commit_clears_staged_refs(
-    unserved_runs_env: LocalRunsEnv,
-) -> None:
-    # The 3A per-run owner path, which B8 deletes. No daemon serves this
-    # root, so create takes that path.
-    runs_env = unserved_runs_env
-    _seed_hold_scratch_repo(runs_env)
-    creator = _spawn_gated_cli(
-        runs_env,
-        _create_args(runs_env, "SYNTHETIC-SIGTERM-AFTER-PUBLISH"),
-        owner_raise_at="sigterm-after-publish",
-    )
-    run_id: str | None = None
-    pids: dict[str, int] | None = None
-    try:
-        create_result = _finish_cli(creator)
-        assert create_result.returncode == 0, _cli_output(create_result)
-        run_id = str(_json_payload(create_result)["run_id"])
-        pids = _wait_for_hold_ready(runs_env, run_id)
+        assert not _ref_exists(runs_env, snapshots_git, "refs/romper/latest")
 
         stop_result, stop_payload = _cli_payload(
             runs_env, _run_id_args(runs_env, "stop", run_id)
         )
         assert stop_result.returncode == 1, _cli_output(stop_result)
-        assert stop_payload.get("error") == "owner_terminated", stop_payload
-        _wait_owner_gone(pids["parent_pid"])
-
-        _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
-        assert shown.get("state") == "failed", shown
-        assert shown.get("snapshot_status") == "failed", shown
-        assert shown.get("revision_sha") is None, shown
-        snapshots_git = runs_env.state_dir / "runs" / run_id / "snapshots.git"
-        assert not _ref_exists(runs_env, snapshots_git, "refs/romper/latest"), (
-            f"refs/romper/latest names an unsettled snapshot of failed run {run_id}"
-        )
+        assert stop_payload.get("error") == "store_unavailable", stop_payload
+        assert daemon.proc.poll() is None, daemon.output()
     finally:
-        if creator.poll() is None:
-            _cleanup_test_popen(creator)
-        _settle_for_cleanup(runs_env, run_id)
         _kill_leftover_group(pids)
 
 
-def _wait_owner_gone(owner_pid: int, *, timeout: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout
-    while _in_group(owner_pid, owner_pid):
-        assert time.monotonic() < deadline, f"owner {owner_pid} never exited"
-        time.sleep(0.05)
-
-
-def _paused_run_id(runs_env: LocalRunsEnv) -> str:
-    rows = _read_runs_table(runs_env.state_dir / "runs.sqlite3")
-    assert len(rows) == 1, rows
-    run_id = _row_run_id(rows[0])
-    assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), rows
-    return run_id
-
-
-@pytest.mark.parametrize("lock_name", ["launch.lock", "owner.lock"])
-def test_stop_lock_probe_never_fails_an_exclusive_lock(
+def test_error_after_the_publish_leaves_no_latest_ref(
     unserved_runs_env: LocalRunsEnv,
-    lock_name: str,
+    run_daemon,
+    tmp_path: Path,
 ) -> None:
-    # The 3A per-run owner path, which B8 deletes. No daemon serves this
-    # root, so create takes that path.
+    """The refs a settle stages are judged by the committed row: an error
+    between the publish and the commit leaves a failed run with no latest."""
     runs_env = unserved_runs_env
-    gate = _GatePipes()
-    if lock_name == "launch.lock":
-        hooks: dict[str, object] = {"gate": gate, "pause_at": "exclusive-lock"}
-    else:
-        hooks = {"owner_gate": gate, "owner_pause_at": "exclusive-lock"}
-    creator = _spawn_gated_cli(
-        runs_env,
-        _create_args(runs_env, "SYNTHETIC-LOCK-PROBE"),
-        **hooks,  # type: ignore[arg-type]
+    observer = tmp_path / "publish-then-raise.jsonl"
+    daemon = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fault_launcher("publish_then_raise", observer),
     )
-    run_id: str | None = None
-    probe_fd = -1
-    try:
-        gate.wait()
-        run_id = _paused_run_id(runs_env)
-        lock_path = runs_env.state_dir / "runs" / run_id / lock_name
-        # Probe the way stop inspects a lock: open it and take a shared lock.
-        try:
-            probe_fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            probe_fd = -1
-        if probe_fd >= 0:
-            fcntl.flock(probe_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        gate.release()
-        time.sleep(0.3)
-        if probe_fd >= 0:
-            os.close(probe_fd)
-            probe_fd = -1
+    assert daemon.notify == "READY=1", daemon.output()
 
-        create_result = _finish_cli(creator)
-        assert create_result.returncode == 0, _cli_output(create_result)
-        assert _json_payload(create_result).get("run_id") == run_id
-        settled = _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES)
-        assert settled.get("state") == "completed", settled
-    finally:
-        if probe_fd >= 0:
-            os.close(probe_fd)
-        gate.close()
-        if creator.poll() is None:
-            _cleanup_test_popen(creator)
-
-
-def test_stop_waits_for_owner_that_starts_between_probe_and_row_read(
-    unserved_runs_env: LocalRunsEnv,
-) -> None:
-    # The 3A per-run owner path, which B8 deletes. No daemon serves this
-    # root, so create takes that path.
-    runs_env = unserved_runs_env
-    _seed_hold_scratch_repo(runs_env)
-    launch_gate, owner_gate, stop_gate = _GatePipes(), _GatePipes(), _GatePipes()
-    creator = _spawn_gated_cli(
-        runs_env,
-        _create_args(runs_env, "SYNTHETIC-STOP-STALE-PROBE"),
-        gate=launch_gate,
-        pause_at="owner-launch",
-        owner_gate=owner_gate,
-        owner_pause_at="owner-running",
+    result, payload = _cli_payload(
+        runs_env, _create_args(runs_env, "SYNTHETIC-PUBLISH-THEN-FAIL", "--wait")
     )
-    stopper: subprocess.Popen[str] | None = None
-    run_id: str | None = None
-    try:
-        run_id = launch_gate.wait()
-        stopper = _spawn_gated_cli(
-            runs_env,
-            _run_id_args(runs_env, "stop", run_id),
-            gate=stop_gate,
-            pause_at="stop-row-read",
-        )
-        stop_gate.wait()
-        launch_gate.release()
-        owner_gate.wait()
-        stop_gate.release()
-        try:
-            stopper.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            pass
-        assert stopper.poll() is None, (
-            "stop gave up on a run whose owner started after its lock probe:\n"
-            f"{_cli_output(_finish_cli(stopper))}"
-        )
-        owner_gate.release()
+    assert result.returncode == 1, _cli_output(result)
+    assert payload.get("error") == "store_unavailable", payload
+    assert payload.get("state") == "failed", payload
+    assert payload.get("snapshot_status") == "failed", payload
+    assert payload.get("resumable") is False, payload
+    assert payload.get("revision_sha") is None, payload
+    assert payload.get("tree_sha") is None, payload
+    run_id = payload.get("run_id")
+    assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), payload
+    assert _observer_lines(observer) == [{"fault": "publish_then_raise"}]
 
-        stop_result = _finish_cli(stopper)
-        assert stop_result.returncode == 0, _cli_output(stop_result)
-        stop_payload = _json_payload(stop_result)
-        assert stop_payload.get("state") == "stopped", stop_payload
-        assert stop_payload.get("snapshot_status") == "verified", stop_payload
-        create_result = _finish_cli(creator)
-        assert create_result.returncode == 0, _cli_output(create_result)
-    finally:
-        for pipes in (launch_gate, owner_gate, stop_gate):
-            pipes.close()
-        for proc in (creator, stopper):
-            if proc is not None and proc.poll() is None:
-                _cleanup_test_popen(proc)
-        _settle_for_cleanup(runs_env, run_id)
+    _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+    assert shown.get("state") == "failed", shown
+    assert shown.get("snapshot_status") == "failed", shown
+    assert shown.get("revision_sha") is None, shown
+    snapshots_git = runs_env.state_dir / "runs" / run_id / "snapshots.git"
+    assert _ref_exists(runs_env, snapshots_git, "refs/romper/base")
+    assert not _ref_exists(runs_env, snapshots_git, "refs/romper/latest"), (
+        f"refs/romper/latest names an unsettled snapshot of failed run {run_id}"
+    )
+    assert not _ref_exists(runs_env, snapshots_git, "refs/romper/snapshots/1")
+    assert daemon.proc.poll() is None, daemon.output()
 
 
 def _spawn_cli(runs_env: LocalRunsEnv, cli_args: list[str]) -> subprocess.Popen[str]:
@@ -5169,61 +4474,16 @@ def _spawn_cli(runs_env: LocalRunsEnv, cli_args: list[str]) -> subprocess.Popen[
     )
 
 
-def test_stop_waits_through_a_slow_create_preflight(
-    unserved_runs_env: LocalRunsEnv,
+def test_replay_returns_the_existing_run_and_wait_follows_it(
+    runs_env: LocalRunsEnv,
 ) -> None:
-    # The 3A per-run owner path, which B8 deletes. No daemon serves this
-    # root, so create takes that path.
-    runs_env = unserved_runs_env
+    """A replay returns the run that holds the key and starts no second one.
+    A --wait replay follows an active run to its settled state (Q12)."""
     _seed_hold_scratch_repo(runs_env)
-    gate = _GatePipes()
-    creator = _spawn_gated_cli(
-        runs_env,
-        _create_args(runs_env, "SYNTHETIC-SLOW-PREFLIGHT"),
-        gate=gate,
-        pause_at="validate-base-tree",
-    )
-    stopper: subprocess.Popen[str] | None = None
-    run_id: str | None = None
-    try:
-        gate.wait()
-        run_id = _paused_run_id(runs_env)
-        stopper = _spawn_cli(runs_env, _run_id_args(runs_env, "stop", run_id))
-        # Longer than stop's 3 s grace for a run with no launch lock yet.
-        try:
-            stopper.wait(timeout=4.0)
-        except subprocess.TimeoutExpired:
-            pass
-        assert stopper.poll() is None, (
-            "stop gave up while create was still in its preflight:\n"
-            f"{_cli_output(_finish_cli(stopper))}"
-        )
-        gate.release()
-
-        stop_result = _finish_cli(stopper)
-        assert stop_result.returncode == 0, _cli_output(stop_result)
-        assert _json_payload(stop_result).get("state") == "stopped"
-        create_result = _finish_cli(creator)
-        assert create_result.returncode == 0, _cli_output(create_result)
-    finally:
-        gate.close()
-        for proc in (creator, stopper):
-            if proc is not None and proc.poll() is None:
-                _cleanup_test_popen(proc)
-        _settle_for_cleanup(runs_env, run_id)
-
-
-def test_background_replay_returns_the_existing_run_and_state(
-    unserved_runs_env: LocalRunsEnv,
-) -> None:
-    # The 3A per-run owner path, which B8 deletes. No daemon serves this
-    # root, so create takes that path.
-    runs_env = unserved_runs_env
-    _seed_hold_scratch_repo(runs_env)
-    prompt = "SYNTHETIC-BACKGROUND-REPLAY"
+    prompt = "SYNTHETIC-DAEMON-REPLAY"
     key_args = ("--idempotency-key", "replay-key-1")
-    run_id: str | None = None
     pids: dict[str, int] | None = None
+    waiter: subprocess.Popen[str] | None = None
     try:
         run_id = _start_background_run(runs_env, prompt, *key_args)
         pids = _wait_for_hold_ready(runs_env, run_id)
@@ -5237,24 +4497,35 @@ def test_background_replay_returns_the_existing_run_and_state(
         assert replay_payload.get("state") == "running", replay_payload
         assert "--wait" not in replay.stdout + replay.stderr
 
-        wait_replay, wait_payload = _cli_payload(
+        waiter = _spawn_cli(
             runs_env, _create_args(runs_env, prompt, *key_args, "--wait")
         )
-        assert wait_replay.returncode == 1, _cli_output(wait_replay)
-        assert wait_payload.get("error") == "run_in_progress", wait_payload
-        assert wait_payload.get("run_id") == run_id, wait_payload
+        try:
+            waiter.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        assert waiter.poll() is None, (
+            "a --wait replay refused an active run instead of waiting for it:\n"
+            f"{_cli_output(_finish_cli(waiter))}"
+        )
 
         stop_result, stopped = _cli_payload(
             runs_env, _run_id_args(runs_env, "stop", run_id)
         )
         assert stop_result.returncode == 0, _cli_output(stop_result)
+        assert stopped.get("state") == "stopped", stopped
+
+        waited = _finish_cli(waiter)
+        assert waited.returncode == 1, _cli_output(waited)
+        waited_payload = _json_payload(waited)
+        assert waited_payload.get("error") == "run_stopped", waited_payload
+        assert {key: waited_payload.get(key) for key in stopped} == stopped
 
         settled, settled_payload = _cli_payload(
             runs_env, _create_args(runs_env, prompt, *key_args)
         )
         assert settled.returncode == 0, _cli_output(settled)
         assert settled_payload == stopped
-        assert "--wait" not in settled.stdout + settled.stderr
 
         wait_settled, wait_settled_payload = _cli_payload(
             runs_env, _create_args(runs_env, prompt, *key_args, "--wait")
@@ -5267,86 +4538,40 @@ def test_background_replay_returns_the_existing_run_and_state(
             run_id
         ]
     finally:
-        _settle_for_cleanup(runs_env, run_id)
+        if waiter is not None and waiter.poll() is None:
+            _cleanup_test_popen(waiter)
         _kill_leftover_group(pids)
 
 
-def test_completed_replay_ignores_the_claiming_mode(
-    unserved_runs_env: LocalRunsEnv,
+def test_completed_replay_is_the_same_with_and_without_wait(
+    runs_env: LocalRunsEnv,
 ) -> None:
-    # The 3A per-run owner path, which B8 deletes. No daemon serves this
-    # root, so create takes that path.
-    runs_env = unserved_runs_env
-    background_args = ("--idempotency-key", "claimed-in-background")
-    background_id = _start_background_run(
-        runs_env, "SYNTHETIC-CROSS-MODE-A", *background_args
-    )
-    background_run = _wait_for_run_state(runs_env, background_id, TERMINAL_RUN_STATES)
-    assert background_run.get("state") == "completed", background_run
+    """One daemon owns every run, so a replay reads the same completed run
+    whether or not the create that made it waited."""
+    queued_key = ("--idempotency-key", "claimed-without-wait")
+    queued_id = _start_background_run(runs_env, "SYNTHETIC-REPLAY-A", *queued_key)
+    completed = _wait_for_run_state(runs_env, queued_id, TERMINAL_RUN_STATES)
+    assert completed.get("state") == "completed", completed
     waited, waited_payload = _cli_payload(
-        runs_env,
-        _create_args(runs_env, "SYNTHETIC-CROSS-MODE-A", *background_args, "--wait"),
+        runs_env, _create_args(runs_env, "SYNTHETIC-REPLAY-A", *queued_key, "--wait")
     )
     assert waited.returncode == 0, _cli_output(waited)
-    assert waited_payload.get("run_id") == background_id, waited_payload
-    assert waited_payload.get("revision_sha") == background_run.get("revision_sha")
+    assert waited_payload.get("run_id") == queued_id, waited_payload
+    assert waited_payload.get("revision_sha") == completed.get("revision_sha")
 
-    foreground_args = ("--idempotency-key", "claimed-with-wait", "--wait")
+    wait_key = ("--idempotency-key", "claimed-with-wait")
     claimed, claimed_payload = _cli_payload(
-        runs_env, _create_args(runs_env, "SYNTHETIC-CROSS-MODE-B", *foreground_args)
+        runs_env, _create_args(runs_env, "SYNTHETIC-REPLAY-B", *wait_key, "--wait")
     )
     assert claimed.returncode == 0, _cli_output(claimed)
+    assert claimed_payload.get("state") == "completed", claimed_payload
     replayed, replayed_payload = _cli_payload(
-        runs_env,
-        _create_args(runs_env, "SYNTHETIC-CROSS-MODE-B", *foreground_args[:2]),
+        runs_env, _create_args(runs_env, "SYNTHETIC-REPLAY-B", *wait_key)
     )
     assert replayed.returncode == 0, _cli_output(replayed)
     assert replayed_payload == claimed_payload
 
     assert len(_read_runs_table(runs_env.state_dir / "runs.sqlite3")) == 2
-
-
-def test_stop_refuses_an_active_run_stored_before_execution_mode(
-    unserved_runs_env: LocalRunsEnv,
-) -> None:
-    # The 3A per-run owner path, which B8 deletes. No daemon serves this
-    # root, so create takes that path.
-    runs_env = unserved_runs_env
-    _seed_hold_scratch_repo(runs_env)
-    db_path = runs_env.state_dir / "runs.sqlite3"
-    creator = _spawn_cli(
-        runs_env, _create_args(runs_env, "SYNTHETIC-LEGACY-FOREGROUND", "--wait")
-    )
-    pids: dict[str, int] | None = None
-    try:
-        deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
-        while not _has_runs_table(db_path) or not _read_runs_table(db_path):
-            assert creator.poll() is None, _cli_output(_finish_cli(creator))
-            assert time.monotonic() < deadline, "create --wait stored no run"
-            time.sleep(0.05)
-        run_id = _paused_run_id(runs_env)
-        pids = _wait_for_hold_ready(runs_env, run_id)
-
-        # Runs written before #39 had no execution_mode column and were all
-        # foreground --wait runs.
-        conn = sqlite3.connect(db_path)
-        try:
-            conn.execute("ALTER TABLE runs DROP COLUMN execution_mode")
-            conn.commit()
-        finally:
-            conn.close()
-
-        stop_result, stop_payload = _cli_payload(
-            runs_env, _run_id_args(runs_env, "stop", run_id)
-        )
-        assert stop_result.returncode == 1, _cli_output(stop_result)
-        assert stop_payload.get("error") == "stop_unsupported", stop_payload
-        rows = _read_runs_table(db_path)
-        assert [row["state"] for row in rows] == ["running"], rows
-    finally:
-        if creator.poll() is None:
-            _cleanup_test_popen(creator)
-        _kill_leftover_group(pids)
 
 
 def test_stop_audit_record_names_the_run_repo(runs_env: LocalRunsEnv) -> None:

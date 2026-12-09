@@ -13,6 +13,7 @@ FIFO_FILENAME = "fixture-post-worker.fifo"
 SYNTHETIC_STORE_ERROR_CODE = "store_unavailable"
 SYNTHETIC_STORE_ERROR_MESSAGE = "synthetic storage error before settlement"
 HOLD_TIMEOUT_SECONDS = 60.0
+SHORT_FIXTURE_TIMEOUT_SECONDS = 2.0
 GROUP_WRITE_HOOKS = {
     "group_write_after_resolve": "resolve_source_repo",
     "group_write_after_tree_check": "validate_base_tree",
@@ -118,23 +119,82 @@ def _install_record_claims(observer_path: Path, release: Path | None) -> None:
     RunStore.claim_run = wrapped_claim  # type: ignore[attr-defined]
 
 
-def _install_kill_after_insert(observer_path: Path) -> None:
-    """SIGKILL this create right after its run row commits."""
-    import signal
+def _install_hold_after_claim(observer_path: Path, release: Path) -> None:
+    """Hold each claimed run in starting until the release file exists."""
+    import time
 
     from romper.runs.store import RunStore
 
-    original_create = RunStore.create_run
+    original_claim = RunStore.claim_run
 
-    def wrapped_create(self: object, *args: object, **kwargs: object) -> object:
-        original_create(self, *args, **kwargs)
+    def wrapped_claim(self: object, run_id: str) -> object:
+        claim = original_claim(self, run_id)
+        if claim is None:
+            return None
         _append_observer_line(
-            observer_path, {"fault": "kill_after_insert", "run_id": kwargs["run_id"]}
+            observer_path, {"fault": "hold_after_claim", "run_id": run_id}
         )
-        os.kill(os.getpid(), signal.SIGKILL)
-        raise AssertionError("SIGKILL returned")
+        deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return claim
 
-    RunStore.create_run = wrapped_create  # type: ignore[method-assign]
+    RunStore.claim_run = wrapped_claim  # type: ignore[method-assign]
+
+
+def _install_append_event_error(observer_path: Path) -> None:
+    """Fail the first event the run thread appends, as a storage error would."""
+    from romper.runs import RunError
+    from romper.runs.store import RunStore
+
+    original_append = RunStore.append_event
+    calls = 0
+
+    def wrapped_append(self: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            return original_append(self, **kwargs)  # type: ignore[arg-type]
+        _append_observer_line(
+            observer_path,
+            {
+                "fault": "append_event_error",
+                "run_id": kwargs.get("run_id"),
+                "event_type": kwargs.get("event_type"),
+            },
+        )
+        raise RunError(SYNTHETIC_STORE_ERROR_CODE, "synthetic error appending an event")
+
+    RunStore.append_event = wrapped_append  # type: ignore[method-assign]
+
+
+def _install_publish_then_raise(observer_path: Path) -> None:
+    """Publish the snapshot refs, then fail before the settle commits."""
+    from romper.runs import RunError
+    from romper.runs import worktree as worktree_mod
+
+    original_publish = worktree_mod.publish_snapshot_refs
+
+    def wrapped_publish(*args: object, **kwargs: object) -> None:
+        original_publish(*args, **kwargs)
+        _append_observer_line(observer_path, {"fault": "publish_then_raise"})
+        raise RunError(SYNTHETIC_STORE_ERROR_CODE, "synthetic error after the publish")
+
+    worktree_mod.publish_snapshot_refs = wrapped_publish
+
+
+def _install_short_fixture_timeout(observer_path: Path) -> None:
+    """Shorten the run thread's fixture timeout, so a held turn reaches it."""
+    from romper.runs import codex
+
+    codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS = SHORT_FIXTURE_TIMEOUT_SECONDS
+    _append_observer_line(
+        observer_path,
+        {
+            "fault": "short_fixture_timeout",
+            "timeout": codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS,
+        },
+    )
 
 
 def _install_settle_before_create_returns(observer_path: Path) -> None:
@@ -315,7 +375,10 @@ def main(argv: list[str] | None = None) -> int:
             "settle_then_raise",
             "record_claims",
             "hold_claims",
-            "kill_after_insert",
+            "hold_after_claim",
+            "append_event_error",
+            "publish_then_raise",
+            "short_fixture_timeout",
             "settle_before_create_returns",
             "thread_start_fails",
             "schema_race",
@@ -344,8 +407,16 @@ def main(argv: list[str] | None = None) -> int:
         if parsed.target is None:
             raise SystemExit("--fault hold_claims requires --target RELEASE_FILE")
         _install_record_claims(parsed.observer, parsed.target)
-    elif parsed.fault == "kill_after_insert":
-        _install_kill_after_insert(parsed.observer)
+    elif parsed.fault == "hold_after_claim":
+        if parsed.target is None:
+            raise SystemExit("--fault hold_after_claim requires --target RELEASE_FILE")
+        _install_hold_after_claim(parsed.observer, parsed.target)
+    elif parsed.fault == "append_event_error":
+        _install_append_event_error(parsed.observer)
+    elif parsed.fault == "publish_then_raise":
+        _install_publish_then_raise(parsed.observer)
+    elif parsed.fault == "short_fixture_timeout":
+        _install_short_fixture_timeout(parsed.observer)
     elif parsed.fault == "settle_before_create_returns":
         _install_settle_before_create_returns(parsed.observer)
     elif parsed.fault == "thread_start_fails":
