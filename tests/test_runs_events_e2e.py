@@ -55,6 +55,23 @@ def _shown_events(runs_env: LocalRunsEnv, run_id: str) -> list[dict[str, object]
     return json.loads(shown.stdout)["events"]
 
 
+def _append_synthetic_events(runs_env: LocalRunsEnv, run_id: str, total: int) -> None:
+    """Append events to a run until its last seq is total. The fixture writes
+    only a few events, so tests that need more add them here."""
+    stored = len(_shown_events(runs_env, run_id))
+    conn = sqlite3.connect(runs_env.state_dir / "runs.sqlite3")
+    try:
+        conn.executemany(
+            "INSERT INTO events (run_id, seq, turn_id, type, created_at, "
+            "payload_json) VALUES (?, ?, 1, 'command.output', "
+            "'2026-01-01T00:00:00+00:00', '{\"text\": \"synthetic\"}')",
+            [(run_id, seq) for seq in range(stored + 1, total + 1)],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _read_only_state(runs_env: LocalRunsEnv) -> dict[str, tuple[object, ...]]:
     """The local root's files, minus the index a SQLite reader may leave."""
     return {
@@ -210,22 +227,9 @@ def test_events_refuses_bad_cursor_limit_and_unknown_run(
 
 
 def test_events_default_page_holds_100_events(runs_env: LocalRunsEnv) -> None:
-    # The fixture writes fewer than 100 events, so the test appends
-    # synthetic ones to reach past one default page.
     run_id = _completed_run(runs_env, "SYNTHETIC-EVENTS-DEFAULT")
-    stored = len(_shown_events(runs_env, run_id))
     total = 150
-    conn = sqlite3.connect(runs_env.state_dir / "runs.sqlite3")
-    try:
-        conn.executemany(
-            "INSERT INTO events (run_id, seq, turn_id, type, created_at, "
-            "payload_json) VALUES (?, ?, 1, 'command.output', "
-            "'2026-01-01T00:00:00+00:00', '{\"text\": \"synthetic\"}')",
-            [(run_id, seq) for seq in range(stored + 1, total + 1)],
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    _append_synthetic_events(runs_env, run_id, total)
     shown = _shown_events(runs_env, run_id)
     assert [event["seq"] for event in shown] == list(range(1, total + 1))
 
@@ -243,5 +247,47 @@ def test_events_default_page_holds_100_events(runs_env: LocalRunsEnv) -> None:
         "run_id": run_id,
         "events": shown[100:],
         "next_cursor": total,
+        "has_more": False,
+    }
+
+
+def test_events_reads_only_the_requested_run(runs_env: LocalRunsEnv) -> None:
+    # Contract: events pages one run's events. Another run in the same root,
+    # with more events of its own, changes neither the page nor has_more nor
+    # next_cursor.
+    run_id = _completed_run(runs_env, "SYNTHETIC-EVENTS-ONE-RUN")
+    alone = _shown_events(runs_env, run_id)
+    total = len(alone)
+    other_id = _completed_run(runs_env, "SYNTHETIC-EVENTS-OTHER-RUN")
+    other_total = total + 3
+    _append_synthetic_events(runs_env, other_id, other_total)
+
+    page = _events(runs_env, run_id, "--limit", str(total))
+    assert page.returncode == 0, _cli_output(page)
+    assert json.loads(page.stdout) == {
+        "run_id": run_id,
+        "events": alone,
+        "next_cursor": total,
+        "has_more": False,
+    }
+    past_end = _events(runs_env, run_id, "--after-seq", str(total))
+    assert past_end.returncode == 0, _cli_output(past_end)
+    assert json.loads(past_end.stdout) == {
+        "run_id": run_id,
+        "events": [],
+        "next_cursor": total,
+        "has_more": False,
+    }
+
+    # Control: the other run's later events are there to leak.
+    assert _shown_events(runs_env, run_id) == alone
+    other = _shown_events(runs_env, other_id)
+    assert [event["seq"] for event in other] == list(range(1, other_total + 1))
+    other_page = _events(runs_env, other_id, "--after-seq", str(total))
+    assert other_page.returncode == 0, _cli_output(other_page)
+    assert json.loads(other_page.stdout) == {
+        "run_id": other_id,
+        "events": other[total:],
+        "next_cursor": other_total,
         "has_more": False,
     }
