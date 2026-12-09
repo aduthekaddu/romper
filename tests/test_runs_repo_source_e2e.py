@@ -133,6 +133,61 @@ def test_create_accepts_real_mirror_and_bare_clones(local_root: Path) -> None:
     assert refusals == {label: REFUSED for label in ("symlink", "fifo", "second link")}
 
 
+def test_create_names_hard_links_and_the_fix_for_a_plain_path_clone(
+    local_root: Path,
+) -> None:
+    upstream = _seed_upstream(local_root)
+    main_sha = _git(upstream, upstream.parent, "rev-parse", "refs/heads/main")
+    repos = {
+        "linked": local_root / "repos" / "linked.git",
+        "unlinked": local_root / "repos" / "unlinked.git",
+    }
+    for slug, options in (("linked", ()), ("unlinked", ("--no-hardlinks",))):
+        _run_git(
+            local_root,
+            "clone",
+            "--quiet",
+            "--mirror",
+            *options,
+            str(upstream),
+            str(repos[slug]),
+            ceiling=local_root,
+        )
+    assert any(
+        path.lstat().st_nlink > 1
+        for path in (repos["linked"] / "objects").rglob("*")
+        if path.is_file()
+    )
+    config = _write_config(
+        local_root,
+        {
+            slug: {"path": str(path), "base_ref": "refs/heads/main"}
+            for slug, path in repos.items()
+        },
+    )
+
+    result, payload = _create(local_root, config, "linked")
+    message = payload.get("message")
+    assert {
+        "returncode": result.returncode,
+        "error": payload.get("error"),
+        "names hard links": isinstance(message, str) and "hard link" in message,
+        "names the fix": isinstance(message, str) and "--no-hardlinks" in message,
+    } == {
+        "returncode": 1,
+        "error": "invalid_repo",
+        "names hard links": True,
+        "names the fix": True,
+    }, _cli_output(result)
+    _assert_no_run_state(local_root)
+
+    # Control: the same upstream cloned with the named fix starts a run.
+    result, payload = _create(local_root, config, "unlinked")
+    assert _outcome(result, payload) == _completed("unlinked", main_sha), _cli_output(
+        result
+    )
+
+
 def _add_config(local_root: Path, config_file: Path, key: str, value: str) -> None:
     _run_git(
         local_root,
