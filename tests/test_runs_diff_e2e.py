@@ -2,8 +2,10 @@
 
 import json
 import os
+import signal
 import sqlite3
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -24,6 +26,8 @@ from test_runs_core_e2e import (
     _wait_for_hold_ready,
     _wait_for_run_state,
 )
+
+from romper.runs import RunError, worktree
 
 pytest_plugins = ["test_runs_core_e2e"]
 
@@ -280,3 +284,102 @@ def _set_run_column(db_path: Path, run_id: str, column: str, value: object) -> N
             )
     finally:
         conn.close()
+
+
+def _fake_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> Path:
+    """Put a git on PATH that records its pid, then runs body."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    pid_file = tmp_path / "git.pid"
+    git = bin_dir / "git"
+    git.write_text(
+        f"#!/bin/sh\necho $$ > {pid_file}.tmp\nmv {pid_file}.tmp {pid_file}\n{body}\n",
+        encoding="utf-8",
+    )
+    git.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return pid_file
+
+
+def _child_reaped(pid_file: Path) -> bool:
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    try:
+        exited, _ = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        return True
+    if exited == 0:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    return False
+
+
+def _read_git(tmp_path: Path) -> bytes | None:
+    return worktree._run_git_bytes_limited(
+        "diff", cwd=tmp_path, ceiling=tmp_path, limit=1024
+    )
+
+
+def test_git_reader_never_signals_a_reaped_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_git(tmp_path, monkeypatch, "echo patch-bytes")
+    monkeypatch.setattr(worktree, "GIT_TIMEOUT_SECONDS", 1.0)
+    real_waitpid, real_kill = os.waitpid, os.kill
+    reaped: set[int] = set()
+    signalled_after_reap: list[tuple[int, int]] = []
+
+    def slow_waitpid(pid: int, options: int) -> tuple[int, int]:
+        result = real_waitpid(pid, options)
+        if result[0] == pid:
+            reaped.add(pid)
+            # The kernel may hand the pid to a new process from here on.
+            time.sleep(1.5)
+        return result
+
+    def recording_kill(pid: int, sig: int) -> None:
+        if pid in reaped:
+            signalled_after_reap.append((pid, sig))
+            return
+        real_kill(pid, sig)
+
+    monkeypatch.setattr(os, "waitpid", slow_waitpid)
+    monkeypatch.setattr(os, "kill", recording_kill)
+
+    assert _read_git(tmp_path) == b"patch-bytes\n"
+    assert signalled_after_reap == []
+
+
+def test_git_reader_kills_and_reaps_git_past_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid_file = _fake_git(tmp_path, monkeypatch, "exec sleep 30")
+    monkeypatch.setattr(worktree, "GIT_TIMEOUT_SECONDS", 1.0)
+
+    started = time.monotonic()
+    with pytest.raises(RunError) as raised:
+        _read_git(tmp_path)
+    assert raised.value.code == "git_failed"
+    assert time.monotonic() - started < 10.0
+    assert _child_reaped(pid_file), "git outlived its deadline"
+
+
+def test_git_reader_kills_and_reaps_git_when_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid_file = _fake_git(tmp_path, monkeypatch, "exec sleep 30")
+
+    def interrupt_once_git_runs(signum: int, frame: object) -> None:
+        if not pid_file.exists():
+            signal.setitimer(signal.ITIMER_REAL, 0.05)
+            return
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGALRM, interrupt_once_git_runs)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.2)
+        with pytest.raises(KeyboardInterrupt):
+            _read_git(tmp_path)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    assert _child_reaped(pid_file), "git kept running after the interrupt"
