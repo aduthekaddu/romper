@@ -114,7 +114,7 @@ def _run_files(local_root: Path, run_id: object) -> dict[str, object]:
     latest = _git(local_root, local_root, *store, "rev-parse", "refs/romper/latest")
     return {
         "snapshot_base": _git(
-            local_root, local_root, *store, "rev-parse", "refs/romper/base^{commit}"
+            local_root, local_root, *store, "rev-parse", "refs/romper/base"
         ),
         "revision_parent": _git(
             local_root, local_root, *store, "rev-parse", f"{latest}^"
