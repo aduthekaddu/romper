@@ -119,6 +119,7 @@ def drive_claimed_run(
         # Stored values are parsed here, inside the handler, so a bad one
         # settles the run failed instead of ending the thread.
         clock = MonotonicClock(claim.created_at)
+        store.check_worker(claim.worker)
         if repo is None:
             raise RunError(
                 "repo_not_allowed", "repository is not in the run daemon's config"

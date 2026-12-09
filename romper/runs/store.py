@@ -150,6 +150,7 @@ class RunClaim:
     run_id: str
     turn_id: int
     repo: str
+    worker: str
     base_sha: str
     created_at: str
     prompt_digest: dict[str, int | str]
@@ -358,7 +359,16 @@ def _lookup_existing_claim(
     )
 
 
+def check_worker(worker: object) -> None:
+    """Refuse a stored worker this romper does not run."""
+    if worker != FIXTURE_WORKER:
+        raise RunError(
+            "store_unavailable", "run names a worker this romper does not run"
+        )
+
+
 def _serialize_run(row: sqlite3.Row) -> dict[str, object]:
+    check_worker(row["worker"])
     return {
         "run_id": row["run_id"],
         "repo": row["repo"],
@@ -860,7 +870,8 @@ class RunStore:
                 return None
             row = conn.execute(
                 """
-                SELECT runs.repo, runs.base_sha, runs.created_at, turns.turn_id,
+                SELECT runs.repo, runs.worker, runs.base_sha, runs.created_at,
+                       turns.turn_id,
                        turns.prompt_length, turns.prompt_sha256
                 FROM runs JOIN turns ON turns.run_id = runs.run_id AND turns.seq = 1
                 WHERE runs.run_id = ?
@@ -871,6 +882,7 @@ class RunStore:
                 run_id=run_id,
                 turn_id=int(row["turn_id"]),
                 repo=str(row["repo"]),
+                worker=str(row["worker"]),
                 base_sha=str(row["base_sha"]),
                 created_at=str(row["created_at"]),
                 prompt_digest={
