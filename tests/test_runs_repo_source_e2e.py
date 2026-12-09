@@ -124,6 +124,7 @@ def test_create_accepts_real_mirror_and_bare_clones(local_root: Path) -> None:
     refusals["fifo"] = _refusal(local_root, config, "mirror")
     fetch_head.unlink()
     fetch_head.write_bytes(fetch_head_bytes)
+    fetch_head.chmod(0o644)
     second_link = local_root.parent / "fetch-head-second-link"
     os.link(fetch_head, second_link)
     refusals["second link"] = _refusal(local_root, config, "mirror")
