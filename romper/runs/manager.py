@@ -283,6 +283,7 @@ class LocalRunManager:
                 repo=settings.slug,
                 idempotency_key=idempotency_key,
                 request_sha256=request_sha256,
+                execution_mode=execution_mode,
             )
             if replayed_run is not None:
                 return (

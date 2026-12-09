@@ -189,13 +189,20 @@ def _begin_write_tx(conn: sqlite3.Connection) -> None:
             delay = min(delay * 1.5, 0.05)
 
 
-def _resolve_replayed_run(row: sqlite3.Row, *, expected_repo: str) -> dict[str, object]:
+def _resolve_replayed_run(
+    row: sqlite3.Row,
+    *,
+    expected_repo: str,
+    execution_mode: str,
+) -> dict[str, object]:
     existing_run_id = str(row["run_id"])
     if str(row["repo"]) != expected_repo:
         raise RunError(
             "store_unavailable",
             "idempotency record does not match the persisted run repository",
         )
+    if execution_mode == EXECUTION_MODE_BACKGROUND:
+        return _serialize_run(row)
     state = str(row["state"])
     snapshot_status = str(row["snapshot_status"])
     if state == "completed":
@@ -275,6 +282,7 @@ def _lookup_existing_claim(
     repo: str,
     idempotency_key: str,
     request_sha256: str,
+    execution_mode: str,
 ) -> dict[str, object] | None:
     existing_key = conn.execute(
         """
@@ -304,7 +312,9 @@ def _lookup_existing_claim(
             "store_unavailable",
             "idempotency record references a missing run",
         )
-    return _resolve_replayed_run(existing_run, expected_repo=repo)
+    return _resolve_replayed_run(
+        existing_run, expected_repo=repo, execution_mode=execution_mode
+    )
 
 
 def _serialize_run(row: sqlite3.Row) -> dict[str, object]:
@@ -574,6 +584,7 @@ class RunStore:
         repo: str,
         idempotency_key: str,
         request_sha256: str,
+        execution_mode: str,
         actor: str = LOCAL_CLI_ACTOR,
     ) -> dict[str, object] | None:
         validated_digest = _validate_idempotency_claim(
@@ -599,6 +610,7 @@ class RunStore:
                     repo=repo,
                     idempotency_key=idempotency_key,
                     request_sha256=validated_digest,
+                    execution_mode=execution_mode,
                 )
         except sqlite3.Error:
             raise RunError(
@@ -634,6 +646,7 @@ class RunStore:
                     repo=repo,
                     idempotency_key=idempotency_key,
                     request_sha256=validated_digest,
+                    execution_mode=execution_mode,
                 )
                 if replayed_run is not None:
                     return CreateRunResult(
