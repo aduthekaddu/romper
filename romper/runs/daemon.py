@@ -2,7 +2,10 @@
 
 It holds the daemon lock while it serves, checks the store schema, settles
 every run an earlier daemon left active, sends READY=1 to NOTIFY_SOCKET, then
-claims queued runs oldest first and drives each one in its own thread.
+claims queued runs oldest first and drives each one in its own thread. When the
+config names a sandbox, the daemon first checks that the binary can mount a
+run's directories from a descriptor and unshare the network, and refuses to
+serve the root at all when it cannot.
 
 On SIGTERM it sends STOPPING=1, claims nothing more, lets each live worker go,
 and settles what it owned with the same rule table a restart applies, inside a
@@ -20,7 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
-from romper.runs import RepoConfig, RunError, driver, store, worktree
+from romper.runs import RunError, RunsConfig, driver, launcher, store, worktree
 from romper.runs.audit import RunsAudit
 from romper.runs.layout import RunsLayout, lock_is_held
 
@@ -330,8 +333,12 @@ def shut_down(
         _settle_run(layout, runs, audit, run, reason=SHUTDOWN_REASON, deadline=deadline)
 
 
-def serve(layout: RunsLayout, repos: dict[str, RepoConfig]) -> int:
+def serve(layout: RunsLayout, config: RunsConfig) -> int:
     """Serve the root until it is asked to stop, then settle what it owns."""
+    # A sandbox that cannot do what a run needs is refused before anything is
+    # opened or created, so a refused root keeps every byte it had.
+    if config.sandbox is not None:
+        launcher.check_sandbox_available(config.sandbox)
     lock_fd = layout.open_daemon_lock(create=True)
     try:
         _take_lock(lock_fd)
@@ -358,8 +365,11 @@ def serve(layout: RunsLayout, repos: dict[str, RepoConfig]) -> int:
                 try:
                     thread = threading.Thread(
                         target=driver.drive_claimed_run,
-                        args=(layout, repos.get(claim.repo), claim),
-                        kwargs={"stopping": lambda: shutdown.requested},
+                        args=(layout, config.repos.get(claim.repo), claim),
+                        kwargs={
+                            "sandbox": config.sandbox,
+                            "stopping": lambda: shutdown.requested,
+                        },
                         daemon=True,
                     )
                     thread.start()

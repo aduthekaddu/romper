@@ -48,6 +48,23 @@ class RepoConfig:
     base_ref: str
 
 
+@dataclass(frozen=True)
+class SandboxConfig:
+    """The [runs.sandbox] table: the bubblewrap copy every worker of this local
+    root runs inside. A host run uses the installed copy instead."""
+
+    bwrap: Path
+
+
+@dataclass(frozen=True)
+class RunsConfig:
+    """One local runs config: the approved repositories, and the sandbox when
+    the config asks for one."""
+
+    repos: dict[str, RepoConfig]
+    sandbox: SandboxConfig | None
+
+
 def valid_repo_slug(value: object) -> bool:
     return (
         isinstance(value, str)
@@ -109,7 +126,7 @@ def valid_base_ref(value: object) -> bool:
     )
 
 
-def _valid_repo_path(value: object) -> bool:
+def _valid_absolute_path(value: object) -> bool:
     return (
         isinstance(value, str)
         and value.startswith("/")
@@ -118,6 +135,19 @@ def _valid_repo_path(value: object) -> bool:
         and ".." not in Path(value).parts
         and not any(ord(char) < 32 or ord(char) == 127 for char in value)
     )
+
+
+def _parse_sandbox_table(sandbox: object) -> SandboxConfig:
+    """Check the shape of a [runs.sandbox] table. Only a local root may set
+    one, so this is not part of the shared [runs] check."""
+    if not isinstance(sandbox, dict) or set(sandbox) != {"bwrap"}:
+        raise RunError("invalid_config", "[runs.sandbox] may set only bwrap")
+    bwrap = sandbox["bwrap"]
+    if not _valid_absolute_path(bwrap):
+        raise RunError(
+            "invalid_config", "[runs.sandbox].bwrap must be an absolute binary path"
+        )
+    return SandboxConfig(bwrap=Path(str(bwrap)))
 
 
 def parse_runs_table(runs: object) -> dict[str, RepoConfig]:
@@ -140,7 +170,7 @@ def parse_runs_table(runs: object) -> dict[str, RepoConfig]:
         if not isinstance(section, dict) or not set(section) <= {"path", "base_ref"}:
             raise RunError("invalid_config", f"{key} may set only path and base_ref")
         path = section.get("path")
-        if not _valid_repo_path(path):
+        if not _valid_absolute_path(path):
             raise RunError(
                 "invalid_config", f"{key}.path must be an absolute directory path"
             )
@@ -520,16 +550,25 @@ def _read_local_toml(layout: "RunsLayout", local_root: Path, config_path: Path) 
 
 def load_local_config(
     layout: "RunsLayout", local_root: Path, config_path: Path
-) -> dict[str, RepoConfig]:
+) -> RunsConfig:
     data = _read_local_toml(layout, local_root, config_path)
     if set(data.keys()) != {"runs"}:
         raise RunError(
             "invalid_config", "local runs config may contain only the [runs] section"
         )
-    return {
-        slug: _local_repo(layout, local_root, repo)
-        for slug, repo in parse_runs_table(data["runs"]).items()
-    }
+    runs = data["runs"]
+    if not isinstance(runs, dict):
+        raise RunError("invalid_config", "[runs] must be a table")
+    sandbox = runs.get("sandbox")
+    repos = parse_runs_table(
+        {key: value for key, value in runs.items() if key != "sandbox"}
+    )
+    return RunsConfig(
+        repos={
+            slug: _local_repo(layout, local_root, repo) for slug, repo in repos.items()
+        },
+        sandbox=None if sandbox is None else _parse_sandbox_table(sandbox),
+    )
 
 
 def _local_repo(layout: "RunsLayout", local_root: Path, repo: RepoConfig) -> RepoConfig:

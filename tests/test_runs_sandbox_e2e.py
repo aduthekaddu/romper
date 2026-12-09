@@ -33,6 +33,8 @@ from test_runs_core_e2e import (
     _wait_for_hold_ready,
 )
 
+from romper.runs import launcher
+
 pytest_plugins = ["test_runs_core_e2e"]
 
 PROBE_MARKER = "fixture-probe.json"
@@ -93,11 +95,11 @@ def _start_sandbox_daemon(
     bwrap: Path,
     run_daemon,
     *,
-    launcher: list[str] | None = None,
+    run_under: list[str] | None = None,
 ) -> RunDaemon:
     _add_sandbox_config(runs_env, bwrap)
     daemon = run_daemon(
-        runs_env.local_root, runs_env.config_path, launcher=launcher or ()
+        runs_env.local_root, runs_env.config_path, launcher=run_under or ()
     )
     assert daemon.notify == "READY=1", daemon.output()
     return daemon
@@ -158,7 +160,7 @@ def _accepted(sock: socket.socket) -> int:
     while True:
         try:
             connection, _ = sock.accept()
-        except (BlockingIOError, OSError):
+        except OSError:
             return count
         connection.close()
         count += 1
@@ -244,7 +246,9 @@ def _host_ipv4() -> str | None:
     )
 
 
-def _read_targets(runs_env: LocalRunsEnv, sentinel: Path, run_dir: Path) -> list[dict]:
+def _read_targets(
+    runs_env: LocalRunsEnv, sentinel: Path, run_dir: Path
+) -> list[dict[str, object]]:
     """Every path outside the worker's own checkout that a run of this root
     holds: the approved repository, a file elsewhere under the local root, the
     test user's home, and an earlier run's snapshot store, database and audit
@@ -484,7 +488,7 @@ def test_bwrap_stop_drains_sandboxed_worker_tree(
         runs_env,
         sandbox_binary,
         run_daemon,
-        launcher=_fixture_observer_launcher(observer),
+        run_under=_fixture_observer_launcher(observer),
     )
     _seed_hold_scratch_repo(runs_env)
     result, payload = _cli_payload(
@@ -566,3 +570,48 @@ def test_daemon_refuses_sandbox_binary_without_bind_fd(
     assert isinstance(payload, dict), daemon.output()
     assert payload.get("error") == "sandbox_unavailable", payload
     assert not runs_env.state_dir.exists()
+
+
+def _option_pairs(argv: list[str], option: str) -> list[tuple[str, str]]:
+    return [
+        (argv[index + 1], argv[index + 2])
+        for index, part in enumerate(argv)
+        if part == option
+    ]
+
+
+def test_sandbox_argv_unshares_every_namespace_and_mounts_usr_alone() -> None:
+    """The argv every sandboxed process of a run shares. This is the contract
+    with bubblewrap, so it is spelled out here and proved by the tests above
+    where a real binary reads it."""
+    binary = Path("/opt/romper/libexec/romper-run-bwrap")
+    argv = launcher.sandbox_argv(binary)
+
+    assert argv[0] == str(binary)
+    assert set(argv[1:10]) == {
+        "--unshare-user",
+        "--unshare-ipc",
+        "--unshare-pid",
+        "--unshare-net",
+        "--unshare-uts",
+        "--unshare-cgroup-try",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+    }
+    assert _option_pairs(argv, "--setenv") == [
+        ("HOME", "/home/run"),
+        ("TMPDIR", "/tmp"),
+        ("PATH", "/usr/bin:/bin"),
+        ("LC_ALL", "C"),
+    ]
+    # Only /usr, read-only, plus the usrmerge links this host has. No /etc, so
+    # no host resolver, no certificates and no account files reach a worker.
+    assert _option_pairs(argv, "--ro-bind") == [("/usr", "/usr")]
+    assert {link for _, link in _option_pairs(argv, "--symlink")} <= set(
+        launcher.USRMERGE_LINKS
+    )
+    assert argv[-6:] == ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    assert "/etc" not in argv
+    # The run's own directories are mounted by the caller that holds them.
+    assert not {"--bind", "--bind-fd", "--ro-bind-fd", "--chdir"} & set(argv)

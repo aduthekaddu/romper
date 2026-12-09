@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from romper.runs import RepoConfig, RunError, codex, store, worktree
+from romper.runs import RepoConfig, RunError, SandboxConfig, codex, store, worktree
 from romper.runs.layout import HOME, WORKTREE, RunsLayout
 
 
@@ -104,12 +104,16 @@ def drive_turn(
     prompt_digest: dict[str, int | str],
     clock: MonotonicClock,
     lock_fd: int,
+    sandbox: SandboxConfig | None = None,
     stopping: Callable[[], bool] | None = None,
 ) -> None:
     """Run the fixture turn, polling for stop, then snapshot and settle."""
     run_dir = layout.run_dir(run_id)
     session = codex.CodexFixtureSession.start(
-        worktree=run_dir / WORKTREE, home_dir=run_dir / HOME, lock_fd=lock_fd
+        worktree=run_dir / WORKTREE,
+        home_dir=run_dir / HOME,
+        lock_fd=lock_fd,
+        sandbox=sandbox,
     )
     try:
         runs.mark_running(
@@ -166,6 +170,7 @@ def drive_claimed_run(
     repo: RepoConfig | None,
     claim: store.RunClaim,
     *,
+    sandbox: SandboxConfig | None = None,
     stopping: Callable[[], bool] | None = None,
 ) -> None:
     """Build a claimed run's workspace, then drive its turn. Any error
@@ -208,6 +213,7 @@ def drive_claimed_run(
             prompt_digest=claim.prompt_digest,
             clock=clock,
             lock_fd=lock_fd,
+            sandbox=sandbox,
             stopping=stopping,
         )
     except codex.WorkerAbandoned:

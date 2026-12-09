@@ -9,13 +9,12 @@ import os
 import selectors
 import signal
 import subprocess
-import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import IO
 
-from romper.runs import RunError
+from romper.runs import RunError, SandboxConfig, launcher
 
 _FIXTURE_SCRIPT = Path(__file__).resolve().with_name("_codex_fixture.py")
 FIXTURE_TIMEOUT_SECONDS = 10.0
@@ -196,31 +195,19 @@ class CodexFixtureSession:
         worktree: Path,
         home_dir: Path,
         lock_fd: int,
+        sandbox: SandboxConfig | None = None,
         startup_timeout: float = FIXTURE_TIMEOUT_SECONDS,
     ) -> "CodexFixtureSession":
-        """Launch the fixture in its own process group, holding the run's
-        worker lock through an inherited descriptor, so the lock stays taken
-        while any process of that group can still write to the run."""
-        script_path = ensure_codex_fixture_available()
-        env = {
-            "HOME": str(home_dir),
-            "TMPDIR": str(home_dir),
-            "PATH": "/usr/bin:/bin",
-            "LC_ALL": "C",
-        }
-        try:
-            proc = subprocess.Popen(
-                [sys.executable, "-I", "-B", str(script_path)],
-                cwd=worktree,
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                pass_fds=(lock_fd,),
-            )
-        except OSError:
-            raise RunError("worker_failed", "could not launch codex fixture") from None
+        """Launch the fixture, inside the sandbox when this root has one. The
+        launcher owns how the process starts. This session owns the handshake
+        and the turn, which read the same way either way."""
+        proc = launcher.start_worker(
+            script=ensure_codex_fixture_available(),
+            worktree=worktree,
+            home_dir=home_dir,
+            lock_fd=lock_fd,
+            sandbox=sandbox,
+        )
 
         reader: _FrameReader | None = None
         try:

@@ -72,11 +72,12 @@ def run_installer(
     remote.mkdir(exist_ok=True)
     (remote / "lib.sh").write_text(STUBS)
     if ship_profile:
+        # The profile romper ships, not a stand-in, so these tests read back
+        # the bytes a host would load.
+        shipped = ROOT / "remote/apparmor/romper-run-bwrap"
+        assert shipped.is_file(), f"{shipped} does not exist"
         (remote / "apparmor").mkdir(exist_ok=True)
-        (remote / "apparmor" / "romper-run-bwrap").write_text(
-            "profile romper-run-bwrap /opt/romper/libexec/romper-run-bwrap "
-            "flags=(unconfined) {\n  userns,\n}\n"
-        )
+        (remote / "apparmor" / "romper-run-bwrap").write_bytes(shipped.read_bytes())
     bwrap = tmp_path / "bwrap"
     option = "--bind-fd FD DEST" if bind_fd else "--bind SRC DEST"
     bwrap.write_text(

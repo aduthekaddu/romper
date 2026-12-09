@@ -316,7 +316,7 @@ def run(args: argparse.Namespace) -> int:
                 raise RunError("config_required", "--repo needs --config")
             layout = RunsLayout.local(args.local_root)
             if args.config is not None:
-                repos = load_local_config(layout, args.local_root, args.config)
+                repos = load_local_config(layout, args.local_root, args.config).repos
                 if args.repo is not None and args.repo not in repos:
                     raise RunError("repo_not_allowed", "repository is not allowed")
             runs = LocalRunManager(layout).list_runs(repo=args.repo, state=args.state)
@@ -365,7 +365,9 @@ def run(args: argparse.Namespace) -> int:
             raise RunError("unsupported_action", "unsupported run action")
 
         layout = RunsLayout.local(args.local_root)
-        repo = load_local_config(layout, args.local_root, args.config).get(args.repo)
+        repo = load_local_config(layout, args.local_root, args.config).repos.get(
+            args.repo
+        )
         audit = RunsAudit(layout)
         key_valid = args.idempotency_key is None or valid_idempotency_key(
             args.idempotency_key

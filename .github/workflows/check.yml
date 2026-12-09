@@ -78,4 +78,36 @@ jobs:
           else
             echo "bwrap: absent"
           fi
+      # The run sandbox tests need a bubblewrap copy that may create user
+      # namespaces. Unprivileged ones are restricted on this runner, so the
+      # copy carries the same AppArmor profile a romper host installs, and only
+      # that path gets the grant. Everything here is thrown away with the VM.
+      - name: Install the run sandbox binary and its profile
+        if: runner.environment == 'github-hosted'
+        run: |
+          if ! command -v bwrap >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap
+          fi
+          bwrap --version
+          bwrap --help 2>&1 | grep -q -- --bind-fd || {
+            echo "this bubblewrap cannot mount a directory from a descriptor"
+            exit 1
+          }
+          sudo install -D -m 0755 /usr/bin/bwrap /opt/romper/libexec/romper-run-bwrap
+          if [[ -e /sys/kernel/security/apparmor ]]; then
+            sudo apparmor_parser -r -W remote/apparmor/romper-run-bwrap
+          fi
+          /opt/romper/libexec/romper-run-bwrap \
+            --unshare-user --unshare-net --ro-bind / / true ||
+            {
+              echo "the sandbox copy cannot create a user namespace here"
+              exit 1
+            }
+          echo "ROMPER_TEST_BWRAP=/opt/romper/libexec/romper-run-bwrap" >> "$GITHUB_ENV"
+          echo "ROMPER_REQUIRE_BWRAP=1" >> "$GITHUB_ENV"
+          # With that variable set a sandbox test fails instead of skipping, so
+          # a green run proves the sandbox tests ran. The skip list says which
+          # tests this runner skipped and why.
+          echo "PYTEST_ADDOPTS=-rs" >> "$GITHUB_ENV"
       - run: make check

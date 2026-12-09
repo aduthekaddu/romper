@@ -20,6 +20,10 @@ AUDIT_FILE = "runs-audit.jsonl"
 WORKTREE = "worktree"
 HOME = "home"
 SNAPSHOTS = "snapshots.git"
+# Where those two directories appear inside the worker sandbox. A worker never
+# learns the host path of anything, so these are the only run paths it sees.
+WORKTREE_MOUNT = "/work"
+HOME_MOUNT = "/home/run"
 
 _STATE_DIR = "state"
 _DAEMON_LOCK = "daemon.lock"
