@@ -60,6 +60,47 @@ def _install_complete_run_store_error(observer_path: Path) -> None:
     RunStore.complete_run = wrapped_complete_run  # type: ignore[method-assign]
 
 
+def _append_observer_line(observer_path: Path, payload: dict[str, object]) -> None:
+    """Append one JSON line and sync it, so a later SIGKILL keeps the record."""
+    with observer_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _install_settle_then_raise(observer_path: Path) -> None:
+    from romper.runs import RunError
+    from romper.runs.store import RunStore
+
+    original_settle = RunStore.settle_background_run
+
+    def wrapped_settle(self: object, *args: object, **kwargs: object) -> object:
+        settled = original_settle(self, *args, **kwargs)
+        _append_observer_line(
+            observer_path,
+            {"fault": "settle_then_raise", "run": settled},
+        )
+        raise RunError(SYNTHETIC_STORE_ERROR_CODE, "synthetic error after settle")
+
+    RunStore.settle_background_run = wrapped_settle  # type: ignore[method-assign]
+
+
+def _install_record_claims(observer_path: Path) -> None:
+    from romper.runs.store import RunStore
+
+    original_claim = RunStore.claim_run
+
+    def wrapped_claim(self: object, run_id: str) -> object:
+        claim = original_claim(self, run_id)
+        _append_observer_line(
+            observer_path,
+            {"fault": "record_claims", "run_id": run_id, "claimed": claim is not None},
+        )
+        return claim
+
+    RunStore.claim_run = wrapped_claim  # type: ignore[attr-defined]
+
+
 def _install_capture_create_fifo(observer_path: Path) -> None:
     from romper.runs import worktree as worktree_mod
 
@@ -147,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
         choices=(
             "complete_run_store_error",
             "capture_create_fifo",
+            "settle_then_raise",
+            "record_claims",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -164,6 +207,10 @@ def main(argv: list[str] | None = None) -> int:
         _install_complete_run_store_error(parsed.observer)
     elif parsed.fault == "capture_create_fifo":
         _install_capture_create_fifo(parsed.observer)
+    elif parsed.fault == "settle_then_raise":
+        _install_settle_then_raise(parsed.observer)
+    elif parsed.fault == "record_claims":
+        _install_record_claims(parsed.observer)
     else:
         if parsed.target is None:
             raise SystemExit(f"--fault {parsed.fault} requires --target")

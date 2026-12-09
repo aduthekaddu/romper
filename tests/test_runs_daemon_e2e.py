@@ -1,0 +1,333 @@
+"""`romper run daemon` owns queued local runs beside the per-run owner."""
+
+import fcntl
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from test_runs_core_e2e import (
+    FAULT_DRIVER_SCRIPT,
+    FIXTURE_PARTIAL_FILE,
+    TERMINAL_RUN_STATES,
+    LocalRunsEnv,
+    _assert_process_exited,
+    _cli_output,
+    _cli_payload,
+    _create_args,
+    _git_store,
+    _kill_leftover_group,
+    _prompt_digest,
+    _ref_exists,
+    _romper_executable,
+    _run_id_args,
+    _seed_hold_scratch_repo,
+    _start_background_run,
+    _wait_for_hold_ready,
+    _wait_for_run_state,
+)
+
+pytest_plugins = ["test_runs_core_e2e"]
+
+DAEMON_RUN_ENTRIES = ["home", "snapshots.git", "worktree"]
+
+# The schema 3A and #39 leave behind, at user_version 0.
+STORE_V0_STATEMENTS = (
+    """
+    CREATE TABLE runs (
+        run_id TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        state TEXT NOT NULL,
+        snapshot_status TEXT NOT NULL,
+        resumable INTEGER NOT NULL DEFAULT 0,
+        worktree_ready INTEGER NOT NULL DEFAULT 0,
+        worktree TEXT NOT NULL,
+        base_sha TEXT NOT NULL,
+        revision_sha TEXT,
+        tree_sha TEXT,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        finished_at TEXT,
+        execution_mode TEXT NOT NULL DEFAULT 'foreground'
+    )
+    """,
+    """
+    CREATE TABLE turns (
+        turn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        seq INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        finished_at TEXT,
+        UNIQUE(run_id, seq)
+    )
+    """,
+    """
+    CREATE TABLE events (
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        seq INTEGER NOT NULL,
+        turn_id INTEGER,
+        type TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        PRIMARY KEY(run_id, seq)
+    )
+    """,
+    """
+    INSERT INTO runs (
+        run_id, repo, agent, state, snapshot_status, worktree, base_sha,
+        created_at, execution_mode
+    )
+    VALUES (
+        '0123456789abcdef', 'scratch', 'codex', 'queued', 'pending',
+        'unused', '0000000000000000000000000000000000000000',
+        '2026-01-01T00:00:00+00:00', 'background'
+    )
+    """,
+)
+
+
+def _start(run_daemon, runs_env: LocalRunsEnv, **kwargs: object):
+    return run_daemon(runs_env.local_root, runs_env.config_path, **kwargs)
+
+
+def _fault_launcher(fault: str, observer: Path) -> list[str]:
+    return [
+        sys.executable,
+        "-P",
+        str(FAULT_DRIVER_SCRIPT),
+        "--fault",
+        fault,
+        "--observer",
+        str(observer),
+        "--romper-bin",
+        str(_romper_executable()),
+        "--",
+    ]
+
+
+def _observer_lines(observer: Path) -> list[dict[str, object]]:
+    return [json.loads(line) for line in observer.read_text("utf-8").splitlines()]
+
+
+def _error_code(result: subprocess.CompletedProcess[str]) -> object:
+    try:
+        return json.loads(result.stdout).get("error")
+    except (json.JSONDecodeError, AttributeError):
+        return None
+
+
+def _run_dir(runs_env: LocalRunsEnv, run_id: str) -> Path:
+    return runs_env.state_dir / "runs" / run_id
+
+
+def _assert_trusted_snapshot(runs_env: LocalRunsEnv, run: dict[str, object]) -> Path:
+    snapshots_git = _run_dir(runs_env, str(run["run_id"])) / "snapshots.git"
+
+    def rev(name: str) -> str:
+        return _git_store(runs_env, snapshots_git, "rev-parse", "--verify", name)
+
+    revision = str(run["revision_sha"])
+    assert rev("refs/romper/base^{commit}").strip() == runs_env.base_sha
+    assert rev("refs/romper/latest^{commit}").strip() == revision, run
+    assert rev(f"{revision}^").strip() == run["base_sha"] == runs_env.base_sha
+    assert rev(f"{revision}^{{tree}}").strip() == run["tree_sha"]
+    return snapshots_git
+
+
+def test_daemon_signals_ready_and_runs_a_queued_run(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    daemon = _start(run_daemon, runs_env)
+    assert daemon.notify == "READY=1", daemon.output()
+
+    prompt = "SYNTHETIC-DAEMON-QUEUED-RUN"
+    created_result, created = _cli_payload(runs_env, _create_args(runs_env, prompt))
+    assert created_result.returncode == 0, _cli_output(created_result)
+    assert created["state"] in {"queued", "starting"}, created
+    assert created["worker"] == "fixture", created
+    run_id = str(created["run_id"])
+
+    shown = _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES)
+    assert shown["state"] == "completed", shown
+    assert shown["snapshot_status"] == "verified", shown
+    assert shown["worker"] == "fixture", shown
+    events = shown["events"]
+    assert [event["type"] for event in events[:3]] == [
+        "run.queued",
+        "run.started",
+        "message.user",
+    ]
+    assert events[2]["payload"]["prompt"] == _prompt_digest(prompt)
+    assert events[-1]["type"] == "run.finished"
+    assert prompt not in json.dumps(shown)
+
+    snapshots_git = _assert_trusted_snapshot(runs_env, shown)
+    assert _git_store(
+        runs_env, snapshots_git, "ls-tree", "--name-only", "-r", str(shown["tree_sha"])
+    ).splitlines() == ["README.md", "fixture-output.txt"]
+    run_dir = _run_dir(runs_env, run_id)
+    assert sorted(path.name for path in run_dir.iterdir()) == DAEMON_RUN_ENTRIES
+    assert daemon.proc.poll() is None, daemon.output()
+
+
+def test_second_daemon_refuses_same_root(runs_env: LocalRunsEnv, run_daemon) -> None:
+    first = _start(run_daemon, runs_env)
+    assert first.notify == "READY=1", first.output()
+
+    second = _start(run_daemon, runs_env)
+    assert second.notify is None, second.output()
+    assert second.proc.wait(timeout=30) == 1, second.output()
+    assert json.loads(second.stdout())["error"] == "daemon_running", second.output()
+
+    assert first.proc.poll() is None, first.output()
+    result, completed = _cli_payload(
+        runs_env, _create_args(runs_env, "SYNTHETIC-DAEMON-STILL-SERVING", "--wait")
+    )
+    assert result.returncode == 0, _cli_output(result)
+    assert completed["state"] == "completed", completed
+    _assert_trusted_snapshot(runs_env, completed)
+
+
+def test_stop_reaches_a_daemon_owned_run(runs_env: LocalRunsEnv, run_daemon) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    daemon = _start(run_daemon, runs_env)
+    assert daemon.notify == "READY=1", daemon.output()
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-DAEMON-STOP")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        assert pids["parent_pid"] == daemon.proc.pid, pids
+
+        stop_result, stopped = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+        assert stopped["state"] == "stopped", stopped
+        assert stopped["snapshot_status"] == "verified", stopped
+        _assert_process_exited(pids["worker_pid"], label="fixture worker")
+        _assert_process_exited(pids["child_pid"], label="fixture child")
+
+        snapshots_git = _assert_trusted_snapshot(runs_env, stopped)
+        snapshot_files = _git_store(
+            runs_env,
+            snapshots_git,
+            "ls-tree",
+            "--name-only",
+            "-r",
+            str(stopped["revision_sha"]),
+        ).splitlines()
+        assert FIXTURE_PARTIAL_FILE in snapshot_files, snapshot_files
+        run_dir = _run_dir(runs_env, run_id)
+        assert sorted(path.name for path in run_dir.iterdir()) == DAEMON_RUN_ENTRIES
+        assert daemon.proc.poll() is None, daemon.output()
+    finally:
+        _kill_leftover_group(pids)
+
+
+@pytest.mark.parametrize("version", [0, 2])
+def test_store_refuses_unknown_schema_version(
+    runs_env: LocalRunsEnv, run_daemon, version: int
+) -> None:
+    runs_env.state_dir.mkdir(mode=0o700)
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    conn = sqlite3.connect(db_path)
+    try:
+        if version == 0:
+            conn.execute("PRAGMA journal_mode = WAL")
+        for statement in STORE_V0_STATEMENTS:
+            conn.execute(statement)
+        conn.execute(f"PRAGMA user_version = {version}")
+        conn.commit()
+    finally:
+        conn.close()
+    db_path.chmod(0o600)
+    before = db_path.read_bytes()
+
+    listed = runs_env.run_cli(
+        "run", "list", "--local-root", str(runs_env.local_root), "--json"
+    )
+    assert (listed.returncode, _error_code(listed)) == (1, "store_unavailable"), (
+        _cli_output(listed)
+    )
+    created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-SCHEMA-VERSION"))
+    assert (created.returncode, _error_code(created)) == (1, "store_unavailable"), (
+        _cli_output(created)
+    )
+    daemon = _start(run_daemon, runs_env)
+    assert daemon.notify is None, daemon.output()
+    assert daemon.proc.wait(timeout=30) == 1, daemon.output()
+    assert json.loads(daemon.stdout())["error"] == "store_unavailable", daemon.output()
+    assert db_path.read_bytes() == before
+
+
+def test_daemon_keeps_verified_refs_when_an_error_follows_the_settle_commit(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    observer = tmp_path / "settle-then-raise.jsonl"
+    daemon = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("settle_then_raise", observer),
+    )
+    assert daemon.notify == "READY=1", daemon.output()
+
+    result, completed = _cli_payload(
+        runs_env, _create_args(runs_env, "SYNTHETIC-DAEMON-SETTLE-RAISE", "--wait")
+    )
+    assert result.returncode == 0, _cli_output(result)
+    run_id = str(completed["run_id"])
+    [fault] = _observer_lines(observer)
+    assert fault["run"]["run_id"] == run_id, fault
+
+    _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+    assert shown["state"] == "completed", shown
+    assert shown["snapshot_status"] == "verified", shown
+    assert shown["revision_sha"] == fault["run"]["revision_sha"], (shown, fault)
+    snapshots_git = _run_dir(runs_env, run_id) / "snapshots.git"
+    assert _ref_exists(runs_env, snapshots_git, "refs/romper/latest"), (
+        f"refs/romper/latest is gone for completed run {run_id} with verified "
+        f"revision {shown['revision_sha']}"
+    )
+    _assert_trusted_snapshot(runs_env, shown)
+
+
+def test_daemon_claims_queued_runs_oldest_first(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    # Hold the daemon lock, as a busy daemon would, so create queues runs
+    # that no daemon has claimed yet.
+    runs_env.state_dir.mkdir(mode=0o700)
+    lock_fd = os.open(
+        runs_env.state_dir / "daemon.lock",
+        os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        run_ids = []
+        for n in range(3):
+            result, created = _cli_payload(
+                runs_env, _create_args(runs_env, f"SYNTHETIC-DAEMON-FIFO-{n}")
+            )
+            assert result.returncode == 0, _cli_output(result)
+            assert created["state"] == "queued", created
+            run_ids.append(str(created["run_id"]))
+    finally:
+        os.close(lock_fd)
+
+    observer = tmp_path / "claims.jsonl"
+    daemon = _start(
+        run_daemon, runs_env, launcher=_fault_launcher("record_claims", observer)
+    )
+    assert daemon.notify == "READY=1", daemon.output()
+    for run_id in run_ids:
+        shown = _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES)
+        assert shown["state"] == "completed", shown
+    claims = _observer_lines(observer)
+    assert [claim["run_id"] for claim in claims if claim["claimed"]] == run_ids, claims
