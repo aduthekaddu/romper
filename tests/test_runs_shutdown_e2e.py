@@ -258,6 +258,9 @@ def test_sigterm_after_a_settle_commit_keeps_the_committed_run(
     assert payload["snapshot_status"] == "verified", payload
     revision = payload["revision_sha"]
     assert isinstance(revision, str), payload
+    assert _ref_exists(runs_env, _snapshots_git(runs_env, run_id), LATEST_REF), (
+        f"the completed run lost the refs its settle published: {revision}"
+    )
     assert _latest_ref(runs_env, run_id) == revision
     assert _finished_event(payload)["status"] == "completed"
     # The run settled itself, so the shutdown had nothing left to settle.
