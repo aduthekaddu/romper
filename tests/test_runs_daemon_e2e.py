@@ -392,6 +392,28 @@ def test_stop_reaches_a_daemon_owned_run(runs_env: LocalRunsEnv, run_daemon) -> 
         _kill_leftover_group(pids)
 
 
+def test_stop_reports_a_daemon_run_whose_daemon_is_gone(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    daemon = _start(run_daemon, runs_env)
+    assert daemon.notify == "READY=1", daemon.output()
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-DAEMON-GONE")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        daemon.proc.kill()
+        daemon.proc.wait(timeout=30)
+
+        stop_result, payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 1, _cli_output(stop_result)
+        assert payload["error"] == "worker_unavailable", payload
+    finally:
+        _kill_leftover_group(pids)
+
+
 def test_stop_waits_for_a_daemon_run_that_ignores_cancel(
     runs_env: LocalRunsEnv, run_daemon
 ) -> None:
