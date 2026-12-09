@@ -72,11 +72,12 @@ def _run_git(
         encoding="utf-8",
         check=True,
         timeout=CLI_TIMEOUT_SECONDS,
+        umask=0o022,
     )
 
 
 def _seed_scratch_repo(repo_dir: Path, *, ceiling: Path) -> str:
-    repo_dir.mkdir(parents=True, exist_ok=True)
+    repo_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     _run_git(
         repo_dir, "-c", "init.defaultBranch=main", "init", "--quiet", ceiling=ceiling
     )
