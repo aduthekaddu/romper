@@ -146,18 +146,26 @@ def host(tmp_path, monkeypatch):
     return host
 
 
+class Unkillable(subprocess.Popen):
+    """A launcher that SIGKILL does not end, as in uninterruptible sleep."""
+
+    def send_signal(self, sig):
+        pass
+
+
 @pytest.fixture
 def spawn():
     processes = []
 
-    def start(argv):
-        process = subprocess.Popen(argv)
+    def start(argv, kind=subprocess.Popen):
+        process = kind(argv)
         processes.append(process)
         return process
 
     yield start
     for process in processes:
-        process.kill()
+        if process.poll() is None:
+            os.kill(process.pid, signal.SIGKILL)
         process.wait()
 
 
@@ -462,6 +470,23 @@ def test_stop_kills_launcher_still_alive_after_grace(host, spawn, argv, returnco
     assert host.stop(process) == Drained()
     assert process.returncode == returncode
     assert host.calls() == [SHOW, kill("SIGTERM")]
+
+
+@pytest.mark.parametrize(
+    "reply,populated",
+    [(NOT_FOUND, None), (show(), 1), (show(invocation="f" * 32), 1)],
+    ids=["unit_not_found", "owned_scope", "foreign_unit"],
+)
+def test_stop_refuses_when_launcher_survives_sigkill(host, spawn, reply, populated):
+    host.shows(reply)
+    if populated is not None:
+        host.populate(populated)
+    host.on_kill("SIGTERM", "drain")
+    process = spawn(["sleep", "5"], Unkillable)
+
+    started = time.monotonic()
+    assert isinstance(host.stop(process), Refused)
+    assert time.monotonic() - started < 3
 
 
 def test_stop_reaps_its_own_launcher_when_it_refuses_the_unit(host, spawn):
