@@ -2,9 +2,11 @@
 
 import os
 import re
+import selectors
 import stat
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,8 +18,11 @@ from romper.runs import (
     valid_sha40,
 )
 from romper.runs.layout import HOME, SNAPSHOTS, WORKTREE, RunsLayout
+from romper.runs.store import ACTIVE_RUN_STATES
 
 GIT_TIMEOUT_SECONDS = 15.0
+MAX_DIFF_PATCH_BYTES = 8 * 1024 * 1024
+DIFF_FILE_STATUSES = {"A": "added", "M": "modified", "D": "deleted"}
 MAX_SNAPSHOT_FILES = 10_000
 MAX_SNAPSHOT_FILE_BYTES = 64 * 1024 * 1024
 MAX_WALK_DEPTH = 64
@@ -29,6 +34,7 @@ MAX_GIT_META_ENTRIES = 50_000
 SAFE_TREE_MODES = frozenset({"100644", "100755"})
 SNAPSHOT_AUTHOR_NAME = "Romper Snapshot"
 SNAPSHOT_AUTHOR_EMAIL = "you@example.com"
+SNAPSHOT_REF_BASE = "refs/romper/base"
 SNAPSHOT_REF_FIRST = "refs/romper/snapshots/1"
 SNAPSHOT_REF_LATEST = "refs/romper/latest"
 SNAPSHOT_PUBLISHED_REFS = (SNAPSHOT_REF_FIRST, SNAPSHOT_REF_LATEST)
@@ -87,6 +93,17 @@ ALLOWED_CORE_BOOL_KEYS = frozenset(
 class SnapshotUnsafeError(RunError):
     def __init__(self, message: str, *, run_id: str | None = None) -> None:
         super().__init__("snapshot_unsafe", message, run_id=run_id)
+
+
+class DiffTooLargeError(RunError):
+    def __init__(self, files: list[dict[str, str]], *, run_id: str, state: str) -> None:
+        super().__init__(
+            "diff_too_large",
+            f"run patch is larger than {MAX_DIFF_PATCH_BYTES // 1024 // 1024} MiB",
+            run_id=run_id,
+            state=state,
+        )
+        self.files = files
 
 
 @dataclass(frozen=True)
@@ -245,6 +262,48 @@ def _run_git_text(
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         raise RunError(error_code, error_message) from None
+
+
+def _run_git_bytes_limited(
+    *args: str, cwd: Path, ceiling: Path, limit: int
+) -> bytes | None:
+    """Return git's output, or None once it passes limit bytes."""
+    deadline = time.monotonic() + GIT_TIMEOUT_SECONDS
+    try:
+        proc = subprocess.Popen(
+            _git_cmd(*args),
+            cwd=cwd,
+            env=_git_env(ceiling),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        raise RunError("git_failed", "local git operation failed") from None
+    try:
+        output = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while len(output) <= limit:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(timeout=remaining):
+                    raise RunError("git_failed", "local git operation failed")
+                chunk = os.read(proc.stdout.fileno(), limit + 1 - len(output))
+                if not chunk:
+                    break
+                output += chunk
+        if len(output) > limit:
+            return None
+        if proc.wait(timeout=max(deadline - time.monotonic(), 0)) != 0:
+            raise RunError("git_failed", "local git operation failed")
+        return bytes(output)
+    except (OSError, subprocess.TimeoutExpired):
+        raise RunError("git_failed", "local git operation failed") from None
+    finally:
+        # Only this thread waits on proc, so kill() skips a reaped child.
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
 
 
 def _open_dir_chain(start_fd: int, parts: tuple[str, ...]) -> int:
@@ -2206,3 +2265,141 @@ def clear_snapshot_refs(
         input_bytes=("\n".join(tx_lines) + "\n").encode("ascii"),
         error_message="could not clear unsettled snapshot references",
     )
+
+
+def _parse_diff_files(raw: bytes) -> list[dict[str, str]]:
+    fields = raw.split(b"\x00")
+    if fields.pop() != b"":
+        raise RunError("git_failed", "snapshot file list is malformed")
+    files = []
+    for status, path in zip(fields[::2], fields[1::2], strict=True):
+        name = DIFF_FILE_STATUSES.get(status.decode("ascii"))
+        if name is None:
+            raise RunError("git_failed", "snapshot file list has an unknown status")
+        files.append({"path": path.decode("utf-8"), "status": name})
+    return files
+
+
+def _verified_snapshots_git(
+    layout: RunsLayout, run_id: str, base_sha: str, revision_sha: str, tree_sha: str
+) -> Path | None:
+    """Return the run's snapshots.git if its refs and tree match the row."""
+    run_dir = layout.run_dir(run_id)
+    run_dir_fd = layout.open_run_dir(run_id, create=False)
+    try:
+        snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, layout)
+    finally:
+        os.close(run_dir_fd)
+    git_dir = ("--git-dir", str(snapshots_git))
+    refs = _run_git_text(
+        *git_dir,
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        SNAPSHOT_REF_BASE,
+        SNAPSHOT_REF_LATEST,
+        cwd=run_dir,
+        ceiling=layout.root,
+    )
+    revision_tree = _run_git_text(
+        *git_dir,
+        "rev-parse",
+        "--verify",
+        f"{revision_sha}^{{tree}}",
+        cwd=run_dir,
+        ceiling=layout.root,
+    ).strip()
+    expected_refs = (
+        f"{SNAPSHOT_REF_BASE} {base_sha}\n{SNAPSHOT_REF_LATEST} {revision_sha}\n"
+    )
+    if refs != expected_refs or revision_tree != tree_sha:
+        return None
+    return snapshots_git
+
+
+def read_snapshot_diff(layout: RunsLayout, run: dict[str, object]) -> dict[str, object]:
+    """Diff a settled run's base and revision in snapshots.git.
+
+    The worker checkout is never read, so nothing the worker wrote after the
+    snapshot, in its files or its .git, can change the result.
+    """
+    run_id = str(run["run_id"])
+    state = str(run["state"])
+    if state in ACTIVE_RUN_STATES:
+        raise RunError(
+            "snapshot_unavailable",
+            "run has not settled a snapshot yet",
+            run_id=run_id,
+            state=state,
+        )
+    if run["snapshot_status"] != "verified":
+        raise RunError(
+            "snapshot_unverified",
+            "run snapshot is not verified",
+            run_id=run_id,
+            state=state,
+        )
+    base_sha, revision_sha, tree_sha = (
+        run["base_sha"],
+        run["revision_sha"],
+        run["tree_sha"],
+    )
+    if not (
+        valid_sha40(base_sha) and valid_sha40(revision_sha) and valid_sha40(tree_sha)
+    ):
+        raise RunError(
+            "snapshot_unavailable",
+            "run has no snapshot revision",
+            run_id=run_id,
+            state=state,
+        )
+    try:
+        snapshots_git = _verified_snapshots_git(
+            layout, run_id, base_sha, revision_sha, tree_sha
+        )
+    except (OSError, RunError):
+        snapshots_git = None
+    if snapshots_git is None:
+        raise RunError(
+            "snapshot_unverified",
+            "trusted snapshot store does not match the run",
+            run_id=run_id,
+            state=state,
+        )
+    run_dir = layout.run_dir(run_id)
+    diff = (
+        "--git-dir",
+        str(snapshots_git),
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+    )
+    files = _parse_diff_files(
+        _run_git_bytes(
+            *diff,
+            "--name-status",
+            "-z",
+            base_sha,
+            revision_sha,
+            cwd=run_dir,
+            ceiling=layout.root,
+        )
+    )
+    patch = _run_git_bytes_limited(
+        *diff,
+        base_sha,
+        revision_sha,
+        cwd=run_dir,
+        ceiling=layout.root,
+        limit=MAX_DIFF_PATCH_BYTES,
+    )
+    if patch is None:
+        raise DiffTooLargeError(files, run_id=run_id, state=state)
+    return {
+        "run_id": run_id,
+        "base_sha": base_sha,
+        "revision_sha": revision_sha,
+        "tree_sha": tree_sha,
+        "files": files,
+        "patch": patch.decode("utf-8", errors="replace"),
+    }
