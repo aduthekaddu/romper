@@ -16,6 +16,7 @@ UNIT_RE = re.compile(rf"romper-run-{RUN_ID_RE.pattern}-[1-9][0-9]*\.scope")
 INVOCATION_ID_RE = re.compile(r"[0-9a-f]{32}")
 PROPERTIES = ("LoadState", "ActiveState", "ControlGroup", "BindsTo", "InvocationID")
 SYSTEMCTL_TIMEOUT_SECONDS = 5
+SHOW_FLOOR_SECONDS = 1
 POLL_SECONDS = 0.05
 LAUNCHER_ALIVE = "systemd-run did not exit after SIGKILL"
 UNREADABLE = "scope cgroup could not be read"
@@ -111,7 +112,10 @@ def _systemctl(
 
 
 def _show(unit: str, deadline: float = math.inf) -> dict[str, str] | None:
-    timeout = min(SYSTEMCTL_TIMEOUT_SECONDS, deadline - time.monotonic())
+    timeout = max(
+        SHOW_FLOOR_SECONDS,
+        min(SYSTEMCTL_TIMEOUT_SECONDS, deadline - time.monotonic()),
+    )
     shown = _systemctl("show", "-p", ",".join(PROPERTIES), unit, timeout=timeout)
     if shown is None or shown.returncode:
         return None
