@@ -46,9 +46,10 @@ def register(subparsers) -> None:
         metavar="KEY",
         help=(
             f"optional replay key (1-{MAX_IDEMPOTENCY_KEY_LENGTH} printable "
-            "non-whitespace ASCII characters); replays a completed run for an "
-            "identical request and returns a nonzero error without "
-            "auto-relaunching existing in-progress, failed, or conflicting claims"
+            "non-whitespace ASCII characters); an identical request returns the "
+            "run that holds the key in its current state and never starts "
+            "another; with --wait it returns only a completed run and exits "
+            "nonzero for any other state; a different request exits nonzero"
         ),
     )
     create.add_argument(

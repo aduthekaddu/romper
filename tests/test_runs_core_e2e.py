@@ -4777,6 +4777,95 @@ def test_owner_unexpected_error_fails_run_and_kills_fixture_group(
         _settle_for_cleanup(runs_env, run_id)
 
 
+def test_owner_sigterm_after_settle_keeps_the_verified_snapshot(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    creator = _spawn_gated_cli(
+        runs_env,
+        _create_args(runs_env, "SYNTHETIC-SIGTERM-AFTER-SETTLE"),
+        owner_raise_at="sigterm-after-settle",
+    )
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        create_result = _finish_cli(creator)
+        assert create_result.returncode == 0, _cli_output(create_result)
+        run_id = str(_json_payload(create_result)["run_id"])
+        pids = _wait_for_hold_ready(runs_env, run_id)
+
+        stop_result, stopped = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+        assert stopped.get("state") == "stopped", stopped
+        _wait_owner_gone(pids["parent_pid"])
+
+        _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+        assert shown.get("state") == "stopped", shown
+        assert shown.get("snapshot_status") == "verified", shown
+        snapshots_git = runs_env.state_dir / "runs" / run_id / "snapshots.git"
+        assert _ref_exists(runs_env, snapshots_git, "refs/romper/latest"), (
+            f"refs/romper/latest is gone for {shown.get('state')} run {run_id} "
+            f"with verified revision {shown.get('revision_sha')}"
+        )
+        latest = _git_store(
+            runs_env, snapshots_git, "rev-parse", "--verify", "refs/romper/latest"
+        )
+        assert latest.strip() == shown.get("revision_sha"), shown
+    finally:
+        if creator.poll() is None:
+            _cleanup_test_popen(creator)
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
+
+
+def test_owner_sigterm_before_settle_commit_clears_staged_refs(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    creator = _spawn_gated_cli(
+        runs_env,
+        _create_args(runs_env, "SYNTHETIC-SIGTERM-AFTER-PUBLISH"),
+        owner_raise_at="sigterm-after-publish",
+    )
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        create_result = _finish_cli(creator)
+        assert create_result.returncode == 0, _cli_output(create_result)
+        run_id = str(_json_payload(create_result)["run_id"])
+        pids = _wait_for_hold_ready(runs_env, run_id)
+
+        stop_result, stop_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 1, _cli_output(stop_result)
+        assert stop_payload.get("error") == "owner_terminated", stop_payload
+        _wait_owner_gone(pids["parent_pid"])
+
+        _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+        assert shown.get("state") == "failed", shown
+        assert shown.get("snapshot_status") == "failed", shown
+        assert shown.get("revision_sha") is None, shown
+        snapshots_git = runs_env.state_dir / "runs" / run_id / "snapshots.git"
+        assert not _ref_exists(runs_env, snapshots_git, "refs/romper/latest"), (
+            f"refs/romper/latest names an unsettled snapshot of failed run {run_id}"
+        )
+    finally:
+        if creator.poll() is None:
+            _cleanup_test_popen(creator)
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
+
+
+def _wait_owner_gone(owner_pid: int, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while _in_group(owner_pid, owner_pid):
+        assert time.monotonic() < deadline, f"owner {owner_pid} never exited"
+        time.sleep(0.05)
+
+
 def _paused_run_id(runs_env: LocalRunsEnv) -> str:
     rows = _read_runs_table(runs_env.state_dir / "runs.sqlite3")
     assert len(rows) == 1, rows

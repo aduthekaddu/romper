@@ -279,12 +279,14 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             if not settled and refs_staged:
                 try:
-                    clear_snapshot_refs(
-                        run_dir_fd,
-                        run_dir,
-                        snapshot.revision_sha,
-                        resolved_root,
-                    )
+                    stored = store.show_run(run_id)
+                    if stored["revision_sha"] != snapshot.revision_sha:
+                        clear_snapshot_refs(
+                            run_dir_fd,
+                            run_dir,
+                            snapshot.revision_sha,
+                            resolved_root,
+                        )
                 except (RunError, OSError):
                     pass
         return 0
