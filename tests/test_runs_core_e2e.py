@@ -4151,3 +4151,289 @@ def test_local_lifecycle_review_stop_during_background_launch_settles_consistent
         expected_head=seeded_head,
         expected_entries=["README.md", FIXTURE_HOLD_MARKER],
     )
+
+
+TERMINAL_RUN_STATES = frozenset({"completed", "interrupted", "stopped", "failed"})
+ACTIVE_RUN_STATES = frozenset({"queued", "starting", "running", "stopping"})
+
+
+def _is_sha40(value: object) -> bool:
+    return isinstance(value, str) and SHA40_RE.fullmatch(value) is not None
+
+
+def _read_table_rows(db_path: Path, table: str) -> list[dict[str, object]]:
+    assert table in {"runs", "turns", "events"}, table
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        return [dict(row) for row in conn.execute(f"SELECT * FROM {table}")]
+    finally:
+        conn.close()
+
+
+def _create_args(runs_env: LocalRunsEnv, prompt: str, *extra: str) -> list[str]:
+    return [
+        "run",
+        "create",
+        "--repo",
+        "scratch",
+        "--agent",
+        "codex",
+        "--prompt",
+        prompt,
+        *extra,
+        "--config",
+        str(runs_env.config_path),
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    ]
+
+
+def _run_id_args(runs_env: LocalRunsEnv, action: str, run_id: str) -> list[str]:
+    return ["run", action, run_id, "--local-root", str(runs_env.local_root), "--json"]
+
+
+def _cli_payload(
+    runs_env: LocalRunsEnv,
+    args: list[str],
+    *,
+    timeout: float = CLI_TIMEOUT_SECONDS,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
+    result = runs_env.run_cli(*args, timeout=timeout)
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        raise AssertionError(_cli_output(result)) from None
+    assert isinstance(payload, dict), _cli_output(result)
+    return result, payload
+
+
+def _start_background_run(runs_env: LocalRunsEnv, prompt: str, *extra: str) -> str:
+    result, payload = _cli_payload(runs_env, _create_args(runs_env, prompt, *extra))
+    assert result.returncode == 0, _cli_output(result)
+    run_id = payload.get("run_id")
+    assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), payload
+    return run_id
+
+
+def _wait_for_run_state(
+    runs_env: LocalRunsEnv,
+    run_id: str,
+    states: frozenset[str],
+    *,
+    timeout: float = CLI_TIMEOUT_SECONDS,
+) -> dict[str, object]:
+    deadline = time.monotonic() + timeout
+    while True:
+        result, payload = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+        assert result.returncode == 0, _cli_output(result)
+        if payload.get("state") in states:
+            return payload
+        assert time.monotonic() < deadline, (
+            f"run {run_id} stayed {payload.get('state')!r}, expected one of "
+            f"{sorted(states)}"
+        )
+        time.sleep(0.1)
+
+
+def _wait_for_hold_ready(
+    runs_env: LocalRunsEnv,
+    run_id: str,
+    *,
+    timeout: float = CLI_TIMEOUT_SECONDS,
+) -> dict[str, int]:
+    marker = runs_env.state_dir / "runs" / run_id / "worktree"
+    marker = marker / FIXTURE_HOLD_READY_MARKER
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            ready = json.loads(marker.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            ready = None
+        if isinstance(ready, dict):
+            return {
+                "worker_pid": _parse_positive_pid(
+                    ready.get("worker_pid"), label="worker"
+                ),
+                "child_pid": _parse_positive_pid(ready.get("child_pid"), label="child"),
+                "pgid": _parse_positive_pid(ready.get("pgid"), label="pgid"),
+            }
+        assert time.monotonic() < deadline, f"fixture for {run_id} never held"
+        time.sleep(0.05)
+
+
+def _in_group(pid: int, pgid: int) -> bool:
+    try:
+        return os.getpgid(pid) == pgid
+    except ProcessLookupError:
+        return False
+
+
+def _wait_group_gone(pids: dict[str, int], *, timeout: float = 5.0) -> list[str]:
+    deadline = time.monotonic() + timeout
+    while True:
+        alive = [
+            label
+            for label in ("worker_pid", "child_pid")
+            if _in_group(pids[label], pids["pgid"])
+        ]
+        if not alive or time.monotonic() >= deadline:
+            return alive
+        time.sleep(0.05)
+
+
+def _kill_leftover_group(pids: dict[str, int] | None) -> None:
+    if pids is None:
+        return
+    for label in ("worker_pid", "child_pid"):
+        if _in_group(pids[label], pids["pgid"]):
+            os.kill(pids[label], signal.SIGKILL)
+
+
+def _settle_for_cleanup(runs_env: LocalRunsEnv, run_id: str | None) -> None:
+    if run_id is None:
+        return
+    try:
+        runs_env.run_cli(*_run_id_args(runs_env, "stop", run_id))
+    except subprocess.SubprocessError:
+        pass
+
+
+def test_background_create_completes_and_stop_reports_completed(
+    runs_env: LocalRunsEnv,
+) -> None:
+    run_id = _start_background_run(runs_env, "SYNTHETIC-NATURAL-COMPLETION")
+
+    completed = _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES)
+    assert completed.get("state") == "completed", completed
+    assert completed.get("snapshot_status") == "verified", completed
+    assert _is_sha40(completed.get("revision_sha")), completed
+    assert _is_sha40(completed.get("tree_sha")), completed
+
+    stop_result, stop_payload = _cli_payload(
+        runs_env, _run_id_args(runs_env, "stop", run_id)
+    )
+    assert stop_result.returncode == 1, _cli_output(stop_result)
+    assert stop_payload.get("error") == "run_already_completed", stop_payload
+    assert stop_payload.get("state") == "completed", stop_payload
+
+    _, after = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+    assert after == completed
+    _assert_source_repo_unchanged(
+        runs_env, expected_head=runs_env.base_sha, expected_entries=["README.md"]
+    )
+
+
+def test_stop_refuses_without_mutation_when_audit_unwritable(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    real_audit = runs_env.audit_log.with_name("runs-audit.real")
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-AUDIT-REFUSAL")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+        before = {
+            table: _read_table_rows(db_path, table)
+            for table in ("runs", "turns", "events")
+        }
+
+        runs_env.audit_log.rename(real_audit)
+        runs_env.audit_log.symlink_to(real_audit)
+        refused, refused_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        runs_env.audit_log.unlink()
+        real_audit.rename(runs_env.audit_log)
+
+        assert refused.returncode == 1, _cli_output(refused)
+        assert refused_payload.get("error") == "audit_unavailable", refused_payload
+        after = {
+            table: _read_table_rows(db_path, table)
+            for table in ("runs", "turns", "events")
+        }
+        assert after == before
+        assert _in_group(pids["worker_pid"], pids["pgid"])
+        assert _in_group(pids["child_pid"], pids["pgid"])
+        _, audit_records = _read_audit_records(runs_env.audit_log)
+        assert not any(record.get("action") == "stop" for record in audit_records)
+
+        stopped, stopped_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stopped.returncode == 0, _cli_output(stopped)
+        assert stopped_payload.get("state") == "stopped", stopped_payload
+    finally:
+        if real_audit.exists() and not runs_env.audit_log.exists():
+            real_audit.rename(runs_env.audit_log)
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
+
+
+def test_stop_fails_closed_on_unsafe_worktree_entry(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    sentinel = runs_env.local_root / "outside-sentinel.txt"
+    sentinel.write_text("OUTSIDE-SENTINEL\n", encoding="utf-8")
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-UNSAFE-AT-STOP")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        run_dir = runs_env.state_dir / "runs" / run_id
+        (run_dir / "worktree" / "escape-link").symlink_to(sentinel)
+
+        stop_result, stop_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 1, _cli_output(stop_result)
+        assert stop_payload.get("error") == "snapshot_unsafe", stop_payload
+        assert stop_payload.get("state") == "failed", stop_payload
+
+        _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+        assert shown.get("state") == "failed", shown
+        assert shown.get("snapshot_status") == "failed", shown
+        assert shown.get("resumable") is False, shown
+        assert shown.get("revision_sha") is None, shown
+        assert shown.get("tree_sha") is None, shown
+        snapshots_git = run_dir / "snapshots.git"
+        assert not _ref_exists(runs_env, snapshots_git, "refs/romper/latest")
+        objects = _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "--batch-all-objects",
+            "--batch",
+            ceiling=runs_env.local_root,
+        )
+        assert b"OUTSIDE-SENTINEL" not in objects
+        assert _wait_group_gone(pids) == []
+    finally:
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
+
+
+def test_stop_unknown_or_invalid_run_id_creates_no_database(
+    runs_env: LocalRunsEnv,
+) -> None:
+    unknown, unknown_payload = _cli_payload(
+        runs_env, _run_id_args(runs_env, "stop", "0123456789abcdef")
+    )
+    assert unknown.returncode == 1, _cli_output(unknown)
+    assert unknown_payload.get("error") == "run_not_found", unknown_payload
+
+    invalid, invalid_payload = _cli_payload(
+        runs_env, _run_id_args(runs_env, "stop", "../escape")
+    )
+    assert invalid.returncode == 1, _cli_output(invalid)
+    assert invalid_payload.get("error") == "invalid_run_id", invalid_payload
+
+    assert not (runs_env.state_dir / "runs.sqlite3").exists()
+    assert not (runs_env.state_dir / "runs").exists()
