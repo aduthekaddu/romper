@@ -6,9 +6,9 @@ set -euo pipefail
 # where romper's services listen. Every other local account, root included,
 # gets a TCP reset. It touches no other table, and other services that use the
 # same port numbers on other addresses are not affected. The same table rejects
-# traffic from the romper-run account, which runs coding agents, to every
-# address of this host, to link-local and cloud metadata addresses, and to the
-# tailnet.
+# traffic from the romper-run account, which runs coding agents, to every local
+# and broadcast address of this host, to link-local and cloud metadata
+# addresses, and to the tailnet.
 
 # shellcheck source=remote/lib.sh
 source "$ROMPER_REMOTE/lib.sh"
@@ -36,7 +36,7 @@ tunnel_uid=$(id -u romper-tunnel)
 run_uid=$(id -u romper-run 2>/dev/null) ||
   die 'the romper-run account is missing, so the firewall cannot block coding runs from local, metadata and tailnet addresses. Run setup again to create it.'
 run_guards=$(
-  for destination in 'fib daddr type local' 'ip daddr 169.254.0.0/16' \
+  for destination in 'fib daddr type { local, broadcast }' 'ip daddr 169.254.0.0/16' \
     'ip6 daddr fe80::/10' 'ip6 daddr fd00:ec2::254' 'oifname "tailscale0"' \
     'ip daddr 100.64.0.0/10' 'ip6 daddr fd7a:115c:a1e0::/48'; do
     printf '    meta skuid %s %s meta l4proto tcp counter reject with tcp reset\n' "$run_uid" "$destination"
