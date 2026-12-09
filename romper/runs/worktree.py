@@ -431,12 +431,18 @@ def _open_verified_meta_file(
     if (
         not stat.S_ISREG(entry.st_mode)
         or entry.st_uid != euid
-        or entry.st_nlink != 1
         or (max_bytes is not None and entry.st_size > max_bytes)
     ):
         raise RunError(
             "invalid_repo",
             "approved repository metadata must contain only owned single-link regular files",
+        )
+    if entry.st_nlink != 1:
+        raise RunError(
+            "invalid_repo",
+            "approved repository metadata file has more than one hard link; "
+            "clone the repository with git clone --no-hardlinks or from a "
+            "file:// URL",
         )
     try:
         file_fd = os.open(
