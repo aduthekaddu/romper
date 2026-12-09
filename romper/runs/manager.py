@@ -24,7 +24,11 @@ from romper.runs import (
 )
 from romper.runs._local_owner import OWNER_LOCK_FILE, check_private_lock_file
 from romper.runs.audit import digest_text
-from romper.runs.codex import ensure_codex_fixture_available, run_codex_fixture
+from romper.runs.codex import (
+    GROUP_TERM_GRACE_SECONDS,
+    ensure_codex_fixture_available,
+    run_codex_fixture,
+)
 from romper.runs.store import (
     EXECUTION_MODE_BACKGROUND,
     EXECUTION_MODE_FOREGROUND,
@@ -43,6 +47,7 @@ from romper.runs.worktree import (
 RUNS_SUBDIR = "runs"
 LAUNCH_LOCK_FILE = "launch.lock"
 OWNER_STARTUP_TIMEOUT_SECONDS = 15.0
+OWNER_TERM_GRACE_SECONDS = GROUP_TERM_GRACE_SECONDS + 3.0
 MISSING_OWNER_GRACE_SECONDS = 3.0
 UNHELD_LOCK_GRACE_SECONDS = 0.25
 STOP_WAIT_TIMEOUT_SECONDS = 25.0
@@ -136,7 +141,7 @@ def _reap_owner_process(proc: subprocess.Popen[bytes]) -> None:
         except OSError:
             pass
         try:
-            proc.wait(timeout=2.0)
+            proc.wait(timeout=OWNER_TERM_GRACE_SECONDS)
         except subprocess.TimeoutExpired:
             pass
     if proc.poll() is None:

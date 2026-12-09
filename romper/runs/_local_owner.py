@@ -9,6 +9,7 @@ import argparse
 import fcntl
 import json
 import os
+import signal
 import stat
 from datetime import UTC, datetime
 from pathlib import Path
@@ -159,7 +160,14 @@ def main(argv: list[str] | None = None) -> int:
     session: CodexFixtureSession | None = None
     store: RunStore | None = None
     clock: _MonotonicClock | None = None
+    failure: RunError | None = None
+    settled = False
 
+    def _on_sigterm(_signum: int, _frame: object) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise RunError("owner_terminated", "local run owner was terminated")
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         run_id: str = parsed.run_id
         turn_id: int = parsed.turn_id
@@ -234,7 +242,6 @@ def main(argv: list[str] | None = None) -> int:
             resolved_root,
         )
         refs_staged = False
-        settled = False
 
         def _publish_candidate_refs() -> None:
             nonlocal refs_staged
@@ -271,48 +278,29 @@ def main(argv: list[str] | None = None) -> int:
                     pass
         return 0
     except RunError as error:
-        if session is not None:
-            session.close()
-            session = None
-        if store is not None and clock is not None:
-            try:
-                store.fail_run(
-                    run_id=parsed.run_id,
-                    turn_id=parsed.turn_id,
-                    reason=error.code,
-                    finished_at=clock.now(),
-                    snapshot_status="failed",
-                )
-            except (RunError, OSError):
-                pass
-        _notify_ready({"ok": False, "code": error.code, "message": error.message})
-        return 1
-    except (OSError, ValueError):
-        if session is not None:
-            session.close()
-            session = None
-        if store is not None and clock is not None:
-            try:
-                store.fail_run(
-                    run_id=parsed.run_id,
-                    turn_id=parsed.turn_id,
-                    reason="run_failed",
-                    finished_at=clock.now(),
-                    snapshot_status="failed",
-                )
-            except (RunError, OSError):
-                pass
-        _notify_ready(
-            {
-                "ok": False,
-                "code": "run_failed",
-                "message": "local run owner execution failed",
-            }
-        )
+        failure = error
         return 1
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if session is not None:
             session.close()
+        if not settled:
+            if failure is None:
+                failure = RunError("run_failed", "local run owner execution failed")
+            if store is not None and clock is not None:
+                try:
+                    store.fail_run(
+                        run_id=parsed.run_id,
+                        turn_id=parsed.turn_id,
+                        reason=failure.code,
+                        finished_at=clock.now(),
+                        snapshot_status="failed",
+                    )
+                except (RunError, OSError):
+                    pass
+            _notify_ready(
+                {"ok": False, "code": failure.code, "message": failure.message}
+            )
         if ready_fd is not None:
             try:
                 os.close(ready_fd)

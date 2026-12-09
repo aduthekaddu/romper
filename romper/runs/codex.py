@@ -270,9 +270,9 @@ class CodexFixtureSession:
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
         self.reader.close()
         _reap_process_group(self.proc)
+        self._closed = True
 
     def verify_exited(self) -> None:
         if not self._verified_exit or self.proc.poll() != 0:
