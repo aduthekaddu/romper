@@ -3070,9 +3070,9 @@ FIXTURE_HOLD_EXITED_MARKER = "fixture-hold-exited.txt"
 LAUNCH_GATE_SCRIPT = Path(__file__).resolve().with_name("_runs_cli_launch_gate.py")
 
 
-def _seed_hold_scratch_repo(runs_env: LocalRunsEnv) -> str:
+def _seed_hold_scratch_repo(runs_env: LocalRunsEnv, content: str = "hold\n") -> str:
     hold_marker = runs_env.scratch_repo / FIXTURE_HOLD_MARKER
-    hold_marker.write_text("hold\n", encoding="utf-8")
+    hold_marker.write_text(content, encoding="utf-8")
     _run_git(
         runs_env.scratch_repo,
         "add",
@@ -4437,3 +4437,53 @@ def test_stop_unknown_or_invalid_run_id_creates_no_database(
 
     assert not (runs_env.state_dir / "runs.sqlite3").exists()
     assert not (runs_env.state_dir / "runs").exists()
+
+
+STUBBORN_HOLD = "stubborn\n"
+
+
+def test_stop_kills_held_fixture_group_that_ignores_cancel(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-STUBBORN-STOP")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+
+        stop_result, stop_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 1, _cli_output(stop_result)
+        assert stop_payload.get("error") == "worker_timeout", stop_payload
+        assert stop_payload.get("state") == "failed", stop_payload
+        assert _wait_group_gone(pids) == [], (
+            f"fixture group {pids} survived stop of run {run_id}"
+        )
+    finally:
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
+
+
+def test_wait_timeout_kills_held_fixture_group_that_ignores_cancel(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
+    pids: dict[str, int] | None = None
+    try:
+        result, payload = _cli_payload(
+            runs_env, _create_args(runs_env, "SYNTHETIC-STUBBORN-WAIT", "--wait")
+        )
+        assert result.returncode == 1, _cli_output(result)
+        assert payload.get("error") == "worker_timeout", payload
+        run_id = payload.get("run_id")
+        assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), payload
+        pids = _wait_for_hold_ready(runs_env, run_id, timeout=0.0)
+        assert _wait_group_gone(pids) == [], (
+            f"fixture group {pids} survived the --wait timeout of run {run_id}"
+        )
+        _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+        assert shown.get("state") == "failed", shown
+    finally:
+        _kill_leftover_group(pids)

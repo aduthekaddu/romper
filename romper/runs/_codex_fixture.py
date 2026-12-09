@@ -33,6 +33,8 @@ HOLD_CHILD_EXITED_FILE = "fixture-hold-child-exited.txt"
 HOLD_EXITED_FILE = "fixture-hold-exited.txt"
 PARTIAL_FILE = "fixture-partial.txt"
 HOLD_CHILD_ARG = "--hold-child"
+STUBBORN_ARG = "--stubborn"
+STUBBORN_MARKER_CONTENT = b"stubborn\n"
 HOLD_CHILD_READY_LINE = b"ready\n"
 README_APPEND = b"Updated by romper codex fixture.\n"
 OUTPUT_CONTENT = b"romper codex fixture output\n"
@@ -84,14 +86,14 @@ def _write_safe_file(filename: str, content: bytes) -> None:
         os.close(out_fd)
 
 
-def _is_hold_mode() -> bool:
+def _hold_mode() -> str | None:
     try:
         marker_fd = os.open(
             HOLD_MARKER_FILE,
             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
         )
     except FileNotFoundError:
-        return False
+        return None
     try:
         info = os.fstat(marker_fd)
         if (
@@ -100,9 +102,10 @@ def _is_hold_mode() -> bool:
             or info.st_size > MAX_HOLD_MARKER_BYTES
         ):
             raise OSError("fixture-hold.txt is not a safe regular file")
+        content = os.read(marker_fd, MAX_HOLD_MARKER_BYTES + 1)
     finally:
         os.close(marker_fd)
-    return True
+    return "stubborn" if content == STUBBORN_MARKER_CONTENT else "hold"
 
 
 def _apply_deterministic_edits() -> None:
@@ -301,9 +304,10 @@ def _reap_child_unclean(child: subprocess.Popen[bytes]) -> None:
         pass
 
 
-def _start_hold_child() -> subprocess.Popen[bytes]:
+def _start_hold_child(*, stubborn: bool) -> subprocess.Popen[bytes]:
+    child_args = [HOLD_CHILD_ARG, STUBBORN_ARG] if stubborn else [HOLD_CHILD_ARG]
     child = subprocess.Popen(
-        [sys.executable, "-I", "-B", os.path.abspath(__file__), HOLD_CHILD_ARG],
+        [sys.executable, "-I", "-B", os.path.abspath(__file__), *child_args],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -342,11 +346,16 @@ def _drain_hold_child(child: subprocess.Popen[bytes]) -> int | None:
         return None
 
 
-def _run_hold_child() -> int:
+def _run_hold_child(*, stubborn: bool) -> int:
+    if stubborn:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     try:
         sys.stdout.buffer.write(HOLD_CHILD_READY_LINE)
         sys.stdout.buffer.flush()
     except OSError:
+        return 1
+    if stubborn:
+        time.sleep(HOLD_CHILD_LIFETIME_SECONDS)
         return 1
 
     stdin_fd = sys.stdin.fileno()
@@ -400,6 +409,8 @@ def _run_held_turn(
     reader: _StdinReader,
     req_id: object,
     stop_state: list[bool],
+    *,
+    stubborn: bool,
 ) -> int:
     child: subprocess.Popen[bytes] | None = None
     try:
@@ -418,7 +429,7 @@ def _run_held_turn(
                     },
                 }
             )
-            child = _start_hold_child()
+            child = _start_hold_child(stubborn=stubborn)
             worker_pid = os.getpid()
             pgid = os.getpgid(0)
             _write_safe_file(
@@ -434,6 +445,12 @@ def _run_held_turn(
             )
         except (OSError, TimeoutError):
             _send_error(req_id, -32000, "fixture partial workspace edit failed")
+            return 1
+
+        if stubborn:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            time.sleep(HOLD_TIMEOUT_SECONDS)
+            _send_error(req_id, -32001, "fixture hold timed out")
             return 1
 
         hold_deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
@@ -497,7 +514,9 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv:
         if raw_argv == [HOLD_CHILD_ARG]:
-            return _run_hold_child()
+            return _run_hold_child(stubborn=False)
+        if raw_argv == [HOLD_CHILD_ARG, STUBBORN_ARG]:
+            return _run_hold_child(stubborn=True)
         return 1
 
     stop_state = [False]
@@ -584,12 +603,17 @@ def main(argv: list[str] | None = None) -> int:
                     }
                 )
                 try:
-                    hold_mode = _is_hold_mode()
+                    hold_mode = _hold_mode()
                 except OSError:
                     _send_error(req_id, -32000, "fixture hold marker check failed")
                     return 1
-                if hold_mode:
-                    return _run_held_turn(reader, req_id, stop_state)
+                if hold_mode is not None:
+                    return _run_held_turn(
+                        reader,
+                        req_id,
+                        stop_state,
+                        stubborn=hold_mode == "stubborn",
+                    )
                 try:
                     _apply_deterministic_edits()
                 except OSError:
