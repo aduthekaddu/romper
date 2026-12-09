@@ -93,6 +93,28 @@ def _install_settle_then_raise(observer_path: Path) -> None:
     driver.drive_claimed_run = wrapped_drive
 
 
+def _install_sigterm_after_settle(observer_path: Path) -> None:
+    """Stop the daemon between a run's settle commit and the run thread's
+    cleanup, so the cleanup must decide from the committed row (#51)."""
+    import signal
+
+    from romper.runs import RunError
+    from romper.runs.store import RunStore
+
+    original_settle = RunStore.settle_background_run
+
+    def wrapped_settle(self: object, *args: object, **kwargs: object) -> object:
+        original_settle(self, *args, **kwargs)
+        _append_observer_line(
+            observer_path,
+            {"fault": "sigterm_after_settle", "run_id": kwargs.get("run_id")},
+        )
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise RunError(SYNTHETIC_STORE_ERROR_CODE, "synthetic error after the settle")
+
+    RunStore.settle_background_run = wrapped_settle  # type: ignore[method-assign]
+
+
 def _install_record_claims(observer_path: Path, release: Path | None) -> None:
     """Record each claim. With release, hold each claim until that file exists."""
     import time
@@ -449,6 +471,7 @@ def main(argv: list[str] | None = None) -> int:
             "settle_store_error",
             "capture_create_fifo",
             "settle_then_raise",
+            "sigterm_after_settle",
             "record_claims",
             "hold_claims",
             "hold_after_claim",
@@ -480,6 +503,8 @@ def main(argv: list[str] | None = None) -> int:
         _install_capture_create_fifo(parsed.observer)
     elif parsed.fault == "settle_then_raise":
         _install_settle_then_raise(parsed.observer)
+    elif parsed.fault == "sigterm_after_settle":
+        _install_sigterm_after_settle(parsed.observer)
     elif parsed.fault == "record_claims":
         _install_record_claims(parsed.observer, None)
     elif parsed.fault == "hold_claims":

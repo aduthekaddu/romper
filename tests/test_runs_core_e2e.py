@@ -3731,7 +3731,7 @@ def test_list_reports_runs_newest_first_with_filters_and_writes_nothing(
         run_ids.append(json.loads(created.stdout)["run_id"])
     first_id, second_id = run_ids
     # The daemon polls the database, so stop it before reading the file tree.
-    # One read after that lets SQLite drain the WAL the kill left behind.
+    # One read after that lets SQLite drain the WAL its last write left.
     daemon.stop()
     assert _list_runs(runs_env, "--json").returncode == 0
     before = _file_tree_state(runs_env.local_root)
@@ -3958,7 +3958,7 @@ def test_list_refuses_unsafe_database_files_without_printing_runs(
     assert created.returncode == 0, _cli_output(created)
     run_id = json.loads(created.stdout)["run_id"]
     # The daemon polls the database, so stop it before touching the files it
-    # reads. One read after that lets SQLite drain the WAL the kill left.
+    # reads. One read after that lets SQLite drain the WAL its last write left.
     daemon.stop()
     assert _list_runs(runs_env, "--json").returncode == 0
     path = runs_env.state_dir / name
