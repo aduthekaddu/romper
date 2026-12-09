@@ -113,9 +113,12 @@ def drive_claimed_run(
     """Build a claimed run's workspace, then drive its turn. Any error
     settles the run failed."""
     runs = store.RunStore(layout)
-    clock = MonotonicClock(claim.created_at)
+    clock = MonotonicClock()
     run_dir_fd: int | None = None
     try:
+        # Stored values are parsed here, inside the handler, so a bad one
+        # settles the run failed instead of ending the thread.
+        clock = MonotonicClock(claim.created_at)
         if repo is None:
             raise RunError(
                 "repo_not_allowed", "repository is not in the run daemon's config"
