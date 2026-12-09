@@ -4713,3 +4713,56 @@ def test_stop_lock_probe_never_fails_an_exclusive_lock(
         gate.close()
         if creator.poll() is None:
             _cleanup_test_popen(creator)
+
+
+def test_stop_waits_for_owner_that_starts_between_probe_and_row_read(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    launch_gate, owner_gate, stop_gate = _GatePipes(), _GatePipes(), _GatePipes()
+    creator = _spawn_gated_cli(
+        runs_env,
+        _create_args(runs_env, "SYNTHETIC-STOP-STALE-PROBE"),
+        gate=launch_gate,
+        pause_at="owner-launch",
+        owner_gate=owner_gate,
+        owner_pause_at="owner-running",
+    )
+    stopper: subprocess.Popen[str] | None = None
+    run_id: str | None = None
+    try:
+        run_id = launch_gate.wait()
+        stopper = _spawn_gated_cli(
+            runs_env,
+            _run_id_args(runs_env, "stop", run_id),
+            gate=stop_gate,
+            pause_at="stop-row-read",
+        )
+        stop_gate.wait()
+        launch_gate.release()
+        owner_gate.wait()
+        stop_gate.release()
+        try:
+            stopper.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        assert stopper.poll() is None, (
+            "stop gave up on a run whose owner started after its lock probe:\n"
+            f"{_cli_output(_finish_cli(stopper))}"
+        )
+        owner_gate.release()
+
+        stop_result = _finish_cli(stopper)
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+        stop_payload = _json_payload(stop_result)
+        assert stop_payload.get("state") == "stopped", stop_payload
+        assert stop_payload.get("snapshot_status") == "verified", stop_payload
+        create_result = _finish_cli(creator)
+        assert create_result.returncode == 0, _cli_output(create_result)
+    finally:
+        for pipes in (launch_gate, owner_gate, stop_gate):
+            pipes.close()
+        for proc in (creator, stopper):
+            if proc is not None and proc.poll() is None:
+                _cleanup_test_popen(proc)
+        _settle_for_cleanup(runs_env, run_id)
