@@ -43,7 +43,7 @@ if args[0] == "show":
     if populated.exists():
         cgroup.mkdir(exist_ok=True)
         (cgroup / "cgroup.events").write_text(f"populated {populated.read_text()}\\nfrozen 0\\n")
-    delay = state / "show-delay"
+    delay = reply.with_suffix(".delay")
     if delay.exists():
         time.sleep(float(delay.read_text()))
     sys.stdout.write(reply.read_text())
@@ -404,7 +404,7 @@ def test_stop_reads_cgroup_again_when_it_appears_after_a_failed_read(
 
 @pytest.mark.parametrize(
     "fault,value",
-    [("show-exit", "1"), ("show-delay", "30")],
+    [("show-exit", "1"), ("show.0.delay", "30")],
     ids=["exits_nonzero", "hangs"],
 )
 def test_stop_refuses_when_systemctl_show_fails(host, fault, value):
@@ -506,12 +506,35 @@ def test_stop_counts_cgroup_removed_during_its_read_as_gone(host, on_missing_eve
     assert host.calls() == [SHOW, kill("SIGTERM"), SHOW]
 
 
-def test_stop_refuses_vanished_cgroup_while_unit_is_loaded(host):
-    host.shows(show())
+@pytest.mark.parametrize(
+    "later,calls,graces",
+    [
+        (show(), [SHOW, kill("SIGTERM"), SHOW, SHOW, kill("SIGKILL"), SHOW], 2),
+        (show(invocation="f" * 32), [SHOW, kill("SIGTERM"), SHOW, SHOW], 1),
+    ],
+    ids=["owned_unit", "foreign_unit"],
+)
+def test_stop_refuses_vanished_cgroup_while_unit_is_loaded(host, later, calls, graces):
+    host.shows(show(), later)
     host.populate(1)
     host.on_kill("SIGTERM", "vanish")
 
+    started = time.monotonic()
     assert isinstance(host.stop(), Refused)
+    assert time.monotonic() - started >= graces * GRACE
+    assert host.calls() == calls
+
+
+def test_stop_ends_a_hung_unit_read_with_the_grace(host):
+    host.shows(show(), show(), NOT_FOUND)
+    (host.state / "show.1.delay").write_text("30")
+    host.populate(1)
+    host.on_kill("SIGTERM", "vanish")
+
+    started = time.monotonic()
+    assert host.stop() == Drained()
+    assert time.monotonic() - started < scopes.SYSTEMCTL_TIMEOUT_SECONDS
+    assert host.calls() == [SHOW, kill("SIGTERM"), SHOW, SHOW]
 
 
 @pytest.mark.parametrize("active", ["inactive", "failed"])
