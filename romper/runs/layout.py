@@ -1,6 +1,7 @@
 """Where run data lives on disk, and who must own it."""
 
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
@@ -20,9 +21,28 @@ HOME = "home"
 SNAPSHOTS = "snapshots.git"
 
 _STATE_DIR = "state"
+_DAEMON_LOCK = "daemon.lock"
 _RUNS_DIR = "runs"
 _LOGS_DIR = "logs"
 _RESERVED_DIRS = frozenset({_LOGS_DIR, _STATE_DIR})
+
+
+def check_private_lock_file(fd: int, dir_fd: int, filename: str) -> None:
+    """Refuse a lock that is not a private single-link file at filename."""
+    info = os.fstat(fd)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != 0o600
+        or info.st_nlink != 1
+    ):
+        raise OSError("lock must be a private single-link regular file")
+    entry = os.lstat(filename, dir_fd=dir_fd)
+    if not stat.S_ISREG(entry.st_mode) or (entry.st_dev, entry.st_ino) != (
+        info.st_dev,
+        info.st_ino,
+    ):
+        raise OSError("lock path changed while opening")
 
 
 @dataclass(frozen=True)
@@ -62,6 +82,28 @@ class RunsLayout:
 
     def open_state_dir(self, *, create: bool) -> int:
         return open_private_subdir(self.root_fd, _STATE_DIR, create=create)
+
+    def open_daemon_lock(self, *, create: bool) -> int:
+        """Open the file the run daemon holds locked while it serves this root."""
+        state_fd = self.open_state_dir(create=create)
+        try:
+            fd = os.open(
+                _DAEMON_LOCK,
+                os.O_RDWR
+                | os.O_NOFOLLOW
+                | os.O_NONBLOCK
+                | (os.O_CREAT if create else 0),
+                0o600,
+                dir_fd=state_fd,
+            )
+            try:
+                check_private_lock_file(fd, state_fd, _DAEMON_LOCK)
+            except BaseException:
+                os.close(fd)
+                raise
+            return fd
+        finally:
+            os.close(state_fd)
 
     def open_run_dir(self, run_id: str, *, create: bool) -> int:
         """Open a run's directory. With create, the run directory must be new."""

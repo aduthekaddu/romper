@@ -133,9 +133,9 @@ def _assert_trusted_snapshot(runs_env: LocalRunsEnv, run: dict[str, object]) -> 
         return _git_store(runs_env, snapshots_git, "rev-parse", "--verify", name)
 
     revision = str(run["revision_sha"])
-    assert rev("refs/romper/base^{commit}").strip() == runs_env.base_sha
+    assert rev("refs/romper/base^{commit}").strip() == run["base_sha"], run
     assert rev("refs/romper/latest^{commit}").strip() == revision, run
-    assert rev(f"{revision}^").strip() == run["base_sha"] == runs_env.base_sha
+    assert rev(f"{revision}^").strip() == run["base_sha"], run
     assert rev(f"{revision}^{{tree}}").strip() == run["tree_sha"]
     return snapshots_git
 
@@ -157,6 +157,7 @@ def test_daemon_signals_ready_and_runs_a_queued_run(
     assert shown["state"] == "completed", shown
     assert shown["snapshot_status"] == "verified", shown
     assert shown["worker"] == "fixture", shown
+    assert shown["base_sha"] == runs_env.base_sha, shown
     events = shown["events"]
     assert [event["type"] for event in events[:3]] == [
         "run.queued",
@@ -195,7 +196,7 @@ def test_second_daemon_refuses_same_root(runs_env: LocalRunsEnv, run_daemon) -> 
 
 
 def test_stop_reaches_a_daemon_owned_run(runs_env: LocalRunsEnv, run_daemon) -> None:
-    _seed_hold_scratch_repo(runs_env)
+    hold_base = _seed_hold_scratch_repo(runs_env)
     daemon = _start(run_daemon, runs_env)
     assert daemon.notify == "READY=1", daemon.output()
     pids: dict[str, int] | None = None
@@ -210,6 +211,7 @@ def test_stop_reaches_a_daemon_owned_run(runs_env: LocalRunsEnv, run_daemon) -> 
         assert stop_result.returncode == 0, _cli_output(stop_result)
         assert stopped["state"] == "stopped", stopped
         assert stopped["snapshot_status"] == "verified", stopped
+        assert stopped["base_sha"] == hold_base, stopped
         _assert_process_exited(pids["worker_pid"], label="fixture worker")
         _assert_process_exited(pids["child_pid"], label="fixture child")
 

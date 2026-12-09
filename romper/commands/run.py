@@ -10,6 +10,7 @@ from pathlib import Path
 from romper.runs import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     RunError,
+    daemon,
     load_local_config,
     valid_idempotency_key,
     valid_repo_slug,
@@ -185,6 +186,33 @@ def register(subparsers) -> None:
     diff.add_argument("--json", action="store_true", help="print JSON")
     diff.set_defaults(run=run)
 
+    daemon_parser = actions.add_parser(
+        "daemon",
+        help="[host] Run the local fixture runs that create queues.",
+        description=(
+            "[host] Own the local fixture runs under one local root until killed. "
+            "While it runs, create queues each run for it, and it starts queued "
+            "runs oldest first. It sends READY=1 to NOTIFY_SOCKET when set. A "
+            "second daemon on the same root is refused."
+        ),
+    )
+    daemon_parser.add_argument(
+        "--config",
+        type=Path,
+        required=True,
+        help="local-root TOML config naming the approved repositories",
+    )
+    daemon_parser.add_argument(
+        "--local-root",
+        type=Path,
+        required=True,
+        help="private temporary local root directory",
+    )
+    daemon_parser.add_argument(
+        "--json", action="store_true", help="print a refusal as JSON"
+    )
+    daemon_parser.set_defaults(run=run)
+
 
 def _emit_error(error: RunError, *, as_json: bool) -> int:
     if as_json:
@@ -315,6 +343,12 @@ def run(args: argparse.Namespace) -> int:
                 sys.stdout.buffer.write(str(result["patch"]).encode("utf-8"))
             return 0
 
+        if args.action == "daemon":
+            layout = RunsLayout.local(args.local_root)
+            daemon.serve(
+                layout, load_local_config(layout, args.local_root, args.config)
+            )
+
         if args.action != "create":
             raise RunError("unsupported_action", "unsupported run action")
 
@@ -367,23 +401,14 @@ def run(args: argparse.Namespace) -> int:
                 "printable non-whitespace ASCII characters",
             )
 
-        manager = LocalRunManager(layout)
-        if args.wait:
-            result = manager.create_and_wait(
-                repo=repo,
-                agent=args.agent,
-                prompt=args.prompt,
-                audit_time=audit_time,
-                idempotency_key=args.idempotency_key,
-            )
-        else:
-            result = manager.create_background(
-                repo=repo,
-                agent=args.agent,
-                prompt=args.prompt,
-                audit_time=audit_time,
-                idempotency_key=args.idempotency_key,
-            )
+        result = LocalRunManager(layout).create(
+            repo=repo,
+            agent=args.agent,
+            prompt=args.prompt,
+            audit_time=audit_time,
+            idempotency_key=args.idempotency_key,
+            wait=args.wait,
+        )
         return _emit_result(result, as_json=args.json)
     except RunError as error:
         return _emit_error(error, as_json=args.json)
