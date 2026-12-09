@@ -17,6 +17,7 @@ PROPERTIES = ("LoadState", "ActiveState", "ControlGroup", "BindsTo", "Invocation
 SYSTEMCTL_TIMEOUT_SECONDS = 5
 POLL_SECONDS = 0.05
 LAUNCHER_ALIVE = "systemd-run did not exit after SIGKILL"
+UNREADABLE = "scope cgroup could not be read"
 
 
 @dataclass(frozen=True)
@@ -119,13 +120,15 @@ def _show(unit: str) -> dict[str, str] | None:
 
 def _cgroup(cgroup_root: Path, unit: str) -> Cgroup:
     directory = cgroup_root / "system.slice" / unit
-    try:
-        events = (directory / "cgroup.events").read_text().splitlines()
-    except FileNotFoundError:
-        if directory.exists(follow_symlinks=False):
-            raise
-        return "absent"
-    return "empty" if "populated 0" in events else "populated"
+    for attempt in range(2):
+        try:
+            events = (directory / "cgroup.events").read_text().splitlines()
+            return "empty" if "populated 0" in events else "populated"
+        except OSError:
+            if not directory.exists(follow_symlinks=False):
+                return "absent"
+            if attempt:
+                raise
 
 
 def _foreign_reason(record: ScopeRecord, properties: dict[str, str]) -> str | None:
@@ -152,7 +155,10 @@ def _read_unit(record: ScopeRecord, cgroup_root: Path) -> UnitState:
         properties = _show(record.unit)
         if properties is None:
             return Foreign("systemctl show failed")
-        absent = _cgroup(cgroup_root, record.unit) == "absent"
+        try:
+            absent = _cgroup(cgroup_root, record.unit) == "absent"
+        except OSError as error:
+            return Foreign(f"{UNREADABLE}: {error}")
         if properties["LoadState"] != "not-found" or absent:
             break
     load = properties["LoadState"]
@@ -239,22 +245,22 @@ def stop(
     cgroup_root: Path,
 ) -> StopResult:
     deadline = time.monotonic() + grace
-    try:
+    state = _read_unit(record, cgroup_root)
+    if isinstance(state, Gone) and handle is not None and handle.poll() is None:
+        if not _kill(handle, grace):
+            return Refused(LAUNCHER_ALIVE)
         state = _read_unit(record, cgroup_root)
-        if isinstance(state, Gone) and handle is not None and handle.poll() is None:
-            if not _kill(handle, grace):
-                return Refused(LAUNCHER_ALIVE)
-            state = _read_unit(record, cgroup_root)
-        match state:
-            case Owned(invocation_id=invocation_id):
-                pinned = ScopeRecord(record.unit, invocation_id)
+    match state:
+        case Owned(invocation_id=invocation_id):
+            pinned = ScopeRecord(record.unit, invocation_id)
+            try:
                 result = _signal(pinned, cgroup_root, grace)
-            case Gone():
-                result = Drained()
-            case Foreign(reason=reason):
-                result = Refused(reason)
-    except OSError as error:
-        result = Refused(f"scope cgroup could not be read: {error}")
+            except OSError as error:
+                result = Refused(f"{UNREADABLE}: {error}")
+        case Gone():
+            result = Drained()
+        case Foreign(reason=reason):
+            result = Refused(reason)
     if handle is not None:
         if isinstance(result, Refused):
             deadline = time.monotonic()
