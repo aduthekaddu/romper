@@ -57,12 +57,24 @@ def serve(layout: RunsLayout, repos: dict[str, RepoConfig]) -> NoReturn:
         while True:
             for run_id in runs.queued_run_ids():
                 claim = runs.claim_run(run_id)
-                if claim is not None:
+                if claim is None:
+                    continue
+                try:
                     threading.Thread(
                         target=driver.drive_claimed_run,
                         args=(layout, repos.get(claim.repo), claim),
                         daemon=True,
                     ).start()
+                except RuntimeError:
+                    # The thread could not start, so no thread owns the claimed
+                    # run. Settle it here and keep serving.
+                    driver.fail_run(
+                        runs,
+                        claim.run_id,
+                        claim.turn_id,
+                        "run_failed",
+                        driver.MonotonicClock(),
+                    )
             time.sleep(POLL_INTERVAL_SECONDS)
     finally:
         os.close(lock_fd)
