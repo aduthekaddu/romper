@@ -77,7 +77,11 @@ def _run_git(
 
 
 def _seed_scratch_repo(repo_dir: Path, *, ceiling: Path) -> str:
-    repo_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    previous_umask = os.umask(0o022)
+    try:
+        repo_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    finally:
+        os.umask(previous_umask)
     _run_git(
         repo_dir, "-c", "init.defaultBranch=main", "init", "--quiet", ceiling=ceiling
     )
@@ -1046,6 +1050,7 @@ def _create_scratch_run_with_fault(
     prompt: str,
     fault: str,
     observer_path: Path,
+    target: Path | None = None,
     timeout: float = CLI_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
     assert FAULT_DRIVER_SCRIPT.is_file() and not FAULT_DRIVER_SCRIPT.is_symlink()
@@ -1060,6 +1065,7 @@ def _create_scratch_run_with_fault(
             str(observer_path),
             "--romper-bin",
             str(_romper_executable()),
+            *(["--target", str(target)] if target is not None else []),
             "--",
             "run",
             "create",

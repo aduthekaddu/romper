@@ -1,7 +1,9 @@
 """Runs read from operator bare mirrors and refuse metadata others could change."""
 
+import json
 import os
 import stat
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -14,8 +16,12 @@ from test_runs_config_e2e import (
     _write_config,
 )
 from test_runs_core_e2e import (
+    CLI_TIMEOUT_SECONDS,
+    LocalRunsEnv,
     _assert_no_run_state,
     _cli_output,
+    _create_scratch_run_with_fault,
+    _git_env,
     _run_git,
     _seed_scratch_repo,
 )
@@ -214,6 +220,7 @@ def test_repo_refuses_group_writable_git_metadata(local_root: Path) -> None:
         {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
     )
     targets = {
+        "parent directory in the local root": (repo.parent, stat.S_IWGRP),
         "repository directory": (repo, stat.S_IWGRP),
         "git directory": (git_dir, stat.S_IWGRP),
         "loose object": (loose_object, stat.S_IWGRP),
@@ -249,3 +256,84 @@ def test_repo_refuses_group_writable_git_metadata(local_root: Path) -> None:
     assert _outcome(result, payload) == _completed("scratch", main_sha), _cli_output(
         result
     )
+
+
+def _run_store_holds(local_root: Path, run_id: object, sha: str) -> bool:
+    store = local_root / "state" / "runs" / str(run_id) / "snapshots.git"
+    if not store.is_dir():
+        return False
+    probe = subprocess.run(
+        ["git", "--git-dir", str(store), "cat-file", "-e", f"{sha}^{{commit}}"],
+        env=_git_env(local_root),
+        capture_output=True,
+        check=False,
+        timeout=CLI_TIMEOUT_SECONDS,
+    )
+    return probe.returncode == 0
+
+
+GROUP_WRITE_FAULTS = ("group_write_after_resolve", "group_write_after_tree_check")
+
+
+def test_repo_made_group_writable_after_resolve_is_never_fetched(
+    local_root: Path, tmp_path: Path
+) -> None:
+    repo = local_root / "repos" / "scratch"
+    main_sha = _seed_scratch_repo(repo, ceiling=local_root)
+    config = _write_config(
+        local_root,
+        {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
+    )
+    env = LocalRunsEnv(
+        local_root=local_root,
+        config_path=config,
+        scratch_repo=repo,
+        base_sha=main_sha,
+    )
+    mode = stat.S_IMODE(repo.lstat().st_mode)
+    assert not mode & (stat.S_IWGRP | stat.S_IWOTH)
+
+    outcomes = {}
+    for fault in GROUP_WRITE_FAULTS:
+        observer = tmp_path / f"{fault}.json"
+        try:
+            result = _create_scratch_run_with_fault(
+                env,
+                prompt="SYNTHETIC-GROUP-WRITE-AFTER-RESOLVE",
+                fault=fault,
+                observer_path=observer,
+                target=repo,
+            )
+        finally:
+            repo.chmod(mode)
+        payload = json.loads(result.stdout)
+        message = payload.get("message")
+        outcomes[fault] = {
+            "repo made group-writable": json.loads(observer.read_text())["target_mode"]
+            == mode | stat.S_IWGRP,
+            "returncode": result.returncode,
+            "error": payload.get("error"),
+            "names the fix": isinstance(message, str) and "chmod -R go-w" in message,
+            "run store holds the source commit": _run_store_holds(
+                local_root, payload.get("run_id"), main_sha
+            ),
+        }
+
+    assert outcomes == {
+        fault: {
+            "repo made group-writable": True,
+            "returncode": 1,
+            "error": "invalid_repo",
+            "names the fix": True,
+            "run store holds the source commit": False,
+        }
+        for fault in GROUP_WRITE_FAULTS
+    }
+
+    # Control: the same repository, left without the bit, starts a run whose
+    # store holds the source commit.
+    result, payload = _create(local_root, config, "scratch")
+    assert _outcome(result, payload) == _completed("scratch", main_sha), _cli_output(
+        result
+    )
+    assert _run_store_holds(local_root, payload.get("run_id"), main_sha)
