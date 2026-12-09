@@ -32,6 +32,7 @@ MAX_GIT_META_ENTRIES = 50_000
 SAFE_TREE_MODES = frozenset({"100644", "100755"})
 SNAPSHOT_AUTHOR_NAME = "Romper Snapshot"
 SNAPSHOT_AUTHOR_EMAIL = "you@example.com"
+SNAPSHOT_REF_BASE = "refs/romper/base"
 SNAPSHOT_REF_FIRST = "refs/romper/snapshots/1"
 SNAPSHOT_REF_LATEST = "refs/romper/latest"
 SNAPSHOT_PUBLISHED_REFS = (SNAPSHOT_REF_FIRST, SNAPSHOT_REF_LATEST)
@@ -2196,6 +2197,42 @@ def _parse_diff_files(raw: bytes) -> list[dict[str, str]]:
     return files
 
 
+def _verified_snapshots_git(
+    layout: RunsLayout, run_id: str, base_sha: str, revision_sha: str, tree_sha: str
+) -> Path | None:
+    """Return the run's snapshots.git if its refs and tree match the row."""
+    run_dir = layout.run_dir(run_id)
+    run_dir_fd = layout.open_run_dir(run_id, create=False)
+    try:
+        snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, layout)
+    finally:
+        os.close(run_dir_fd)
+    git_dir = ("--git-dir", str(snapshots_git))
+    refs = _run_git_text(
+        *git_dir,
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        SNAPSHOT_REF_BASE,
+        SNAPSHOT_REF_LATEST,
+        cwd=run_dir,
+        ceiling=layout.root,
+    )
+    revision_tree = _run_git_text(
+        *git_dir,
+        "rev-parse",
+        "--verify",
+        f"{revision_sha}^{{tree}}",
+        cwd=run_dir,
+        ceiling=layout.root,
+    ).strip()
+    expected_refs = (
+        f"{SNAPSHOT_REF_BASE} {base_sha}\n{SNAPSHOT_REF_LATEST} {revision_sha}\n"
+    )
+    if refs != expected_refs or revision_tree != tree_sha:
+        return None
+    return snapshots_git
+
+
 def read_snapshot_diff(layout: RunsLayout, run: dict[str, object]) -> dict[str, object]:
     """Diff a settled run's base and revision in snapshots.git.
 
@@ -2232,59 +2269,47 @@ def read_snapshot_diff(layout: RunsLayout, run: dict[str, object]) -> dict[str, 
             run_id=run_id,
             state=state,
         )
-    unverified = RunError(
-        "snapshot_unverified",
-        "trusted snapshot store does not match the run",
-        run_id=run_id,
-        state=state,
-    )
-    run_dir = layout.run_dir(run_id)
-    run_dir_fd = layout.open_run_dir(run_id, create=False)
     try:
-        snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, layout)
-        git_dir = ("--git-dir", str(snapshots_git))
-        latest = _run_git_text(
-            *git_dir,
-            "for-each-ref",
-            "--format=%(refname) %(objectname)",
-            SNAPSHOT_REF_LATEST,
-            cwd=run_dir,
-            ceiling=layout.root,
+        snapshots_git = _verified_snapshots_git(
+            layout, run_id, base_sha, revision_sha, tree_sha
         )
-        if latest != f"{SNAPSHOT_REF_LATEST} {revision_sha}\n":
-            raise unverified
-        revision_tree = _run_git_text(
-            *git_dir,
-            "rev-parse",
-            "--verify",
-            f"{revision_sha}^{{tree}}",
-            cwd=run_dir,
-            ceiling=layout.root,
-        ).strip()
-        if revision_tree != tree_sha:
-            raise unverified
-        diff = (*git_dir, "diff", "--no-ext-diff", "--no-textconv", "--no-renames")
-        files = _parse_diff_files(
-            _run_git_bytes(
-                *diff,
-                "--name-status",
-                "-z",
-                base_sha,
-                revision_sha,
-                cwd=run_dir,
-                ceiling=layout.root,
-            )
+    except (OSError, RunError):
+        snapshots_git = None
+    if snapshots_git is None:
+        raise RunError(
+            "snapshot_unverified",
+            "trusted snapshot store does not match the run",
+            run_id=run_id,
+            state=state,
         )
-        patch = _run_git_bytes_limited(
+    run_dir = layout.run_dir(run_id)
+    diff = (
+        "--git-dir",
+        str(snapshots_git),
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+    )
+    files = _parse_diff_files(
+        _run_git_bytes(
             *diff,
+            "--name-status",
+            "-z",
             base_sha,
             revision_sha,
             cwd=run_dir,
             ceiling=layout.root,
-            limit=MAX_DIFF_PATCH_BYTES,
         )
-    finally:
-        os.close(run_dir_fd)
+    )
+    patch = _run_git_bytes_limited(
+        *diff,
+        base_sha,
+        revision_sha,
+        cwd=run_dir,
+        ceiling=layout.root,
+        limit=MAX_DIFF_PATCH_BYTES,
+    )
     if patch is None:
         raise DiffTooLargeError(files, run_id=run_id, state=state)
     return {
