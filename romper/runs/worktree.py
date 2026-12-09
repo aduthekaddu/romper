@@ -59,7 +59,7 @@ NON_BARE_TOP_FILES = frozenset(
         "AUTO_MERGE",
     }
 )
-BARE_TOP_FILES = frozenset({"description", "packed-refs"})
+BARE_TOP_FILES = frozenset({"description", "packed-refs", "FETCH_HEAD"})
 ALLOWED_NO_SUBSECTION_CONFIG_SECTIONS = frozenset(
     {"core", "user", "init", "commit", "tag", "gc"}
 )
@@ -322,6 +322,15 @@ def _verify_run_dir_under_root(
         raise RunError("invalid_local_root", "run directory path changed since opening")
 
 
+def _refuse_shared_write(info: os.stat_result) -> None:
+    if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise RunError(
+            "invalid_repo",
+            "approved repository has an entry that group or others can write; "
+            "run chmod -R go-w on the repository",
+        )
+
+
 def _bump_meta_counter(counter: list[int]) -> None:
     counter[0] += 1
     if counter[0] > MAX_GIT_META_ENTRIES:
@@ -392,6 +401,7 @@ def _open_verified_meta_dir(
                 "invalid_repo",
                 "approved repository metadata directory changed during validation",
             )
+        _refuse_shared_write(info)
         visited_dirs.add(dir_key)
         return dir_fd
     except BaseException:
@@ -448,6 +458,7 @@ def _open_verified_meta_file(
                 "invalid_repo",
                 "approved repository metadata file changed or failed validation",
             )
+        _refuse_shared_write(info)
         return file_fd
     except BaseException:
         os.close(file_fd)
@@ -566,6 +577,23 @@ def _safe_config_text(value: str, *, allow_newlines: bool = False) -> bool:
     return True
 
 
+def _valid_remote_name(name: str | None) -> bool:
+    return name is not None and valid_git_ref_name(f"refs/remotes/{name}/HEAD")
+
+
+def _valid_fetch_refspec(value: str | None) -> bool:
+    if value is None:
+        return False
+    src, _, dst = value.removeprefix("+").partition(":")
+    wildcards = src.count("*")
+    return (
+        wildcards <= 1
+        and dst.count("*") == wildcards
+        and valid_git_ref_name(src.replace("*", "x"))
+        and valid_git_ref_name(dst.replace("*", "x"))
+    )
+
+
 def _validate_git_config_section(section: str, subsection: str | None) -> None:
     if subsection is None:
         if section not in ALLOWED_NO_SUBSECTION_CONFIG_SECTIONS:
@@ -575,6 +603,8 @@ def _validate_git_config_section(section: str, subsection: str | None) -> None:
             )
         return
     if section == "branch" and valid_git_ref_name(f"refs/heads/{subsection}"):
+        return
+    if section == "remote" and _valid_remote_name(subsection):
         return
     raise RunError(
         "invalid_repo",
@@ -954,10 +984,56 @@ def _validate_git_config_bytes(raw: bytes, *, is_bare: bool) -> None:
                         "invalid_repo",
                         "approved repository git config has invalid branch description",
                     )
+            elif key == "remote":
+                if not _valid_remote_name(value):
+                    raise RunError(
+                        "invalid_repo",
+                        "approved repository git config has invalid branch remote",
+                    )
+            elif key == "merge":
+                if (
+                    value is None
+                    or not value.startswith("refs/heads/")
+                    or not valid_git_ref_name(value)
+                ):
+                    raise RunError(
+                        "invalid_repo",
+                        "approved repository git config has invalid branch merge",
+                    )
             else:
                 raise RunError(
                     "invalid_repo",
                     "approved repository git config contains an unsupported branch key",
+                )
+        elif section == "remote" and subsection is not None:
+            if key == "url":
+                if not value or value.startswith("-") or not _safe_config_text(value):
+                    raise RunError(
+                        "invalid_repo",
+                        "approved repository git config has invalid remote url",
+                    )
+            elif key == "fetch":
+                if not _valid_fetch_refspec(value):
+                    raise RunError(
+                        "invalid_repo",
+                        "approved repository git config has invalid remote fetch refspec",
+                    )
+            elif key in ("mirror", "prune", "prunetags"):
+                if _parse_git_bool(value) is None:
+                    raise RunError(
+                        "invalid_repo",
+                        "approved repository git config has invalid boolean value",
+                    )
+            elif key == "tagopt":
+                if value not in ("--tags", "--no-tags"):
+                    raise RunError(
+                        "invalid_repo",
+                        "approved repository git config has invalid remote tagOpt",
+                    )
+            else:
+                raise RunError(
+                    "invalid_repo",
+                    "approved repository git config contains an unsupported remote key",
                 )
         else:
             raise RunError(
@@ -1192,6 +1268,7 @@ def _validate_source_git_dir_fd(git_dir_fd: int, *, is_bare: bool) -> None:
             "invalid_repo",
             "approved repository git directory must be owned by this user",
         )
+    _refuse_shared_write(git_info)
     try:
         top_names = set(os.listdir(git_dir_fd))
     except OSError:
@@ -1371,6 +1448,7 @@ def resolve_source_repo(
             "invalid_repo", "approved repository directory is not accessible"
         ) from None
     try:
+        _refuse_shared_write(os.fstat(repo_fd))
         git_dir_fd: int | None = None
         is_bare = False
         try:
