@@ -224,11 +224,7 @@ def wait_invocation_id(
     deadline = time.monotonic() + timeout
     while True:
         properties = _show(record.unit)
-        if (
-            properties is not None
-            and properties["LoadState"] == "loaded"
-            and INVOCATION_ID_RE.fullmatch(properties["InvocationID"])
-        ):
+        if properties is not None and _foreign_reason(record, properties) is None:
             return properties["InvocationID"]
         if handle.poll() is not None or time.monotonic() >= deadline:
             return None
