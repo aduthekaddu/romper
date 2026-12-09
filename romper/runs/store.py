@@ -436,11 +436,18 @@ def _failure_reason(conn: sqlite3.Connection, run_id: str) -> str:
 
 
 def _schema_is_new(conn: sqlite3.Connection) -> bool:
-    """True for an empty database. Refuse any schema version but ours."""
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    """True for an empty database. Refuse any schema version but ours.
+
+    One statement reads the version and whether any table exists, so a writer
+    that creates the schema cannot commit between the two reads.
+    """
+    version, has_tables = conn.execute(
+        "SELECT user_version, EXISTS (SELECT 1 FROM sqlite_master) "
+        "FROM pragma_user_version"
+    ).fetchone()
     if version == SCHEMA_VERSION:
         return False
-    if version == 0 and conn.execute("SELECT 1 FROM sqlite_master").fetchone() is None:
+    if version == 0 and not has_tables:
         return True
     raise RunError(
         "store_unavailable",
@@ -449,8 +456,10 @@ def _schema_is_new(conn: sqlite3.Connection) -> bool:
     )
 
 
-def _ensure_schema(conn: sqlite3.Connection, *, new: bool) -> None:
-    if new:
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    # Decide inside the write transaction: another writer may have created
+    # the schema since this connection first checked it.
+    if _schema_is_new(conn):
         for stmt in SCHEMA_STATEMENTS:
             conn.execute(stmt)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -533,10 +542,10 @@ class RunStore:
         conn.row_factory = sqlite3.Row
         committed = False
         try:
-            # Read the version before WAL changes the header of a refused file.
-            new = _schema_is_new(conn)
+            # Refuse another version before WAL changes the header of the file.
+            _schema_is_new(conn)
             _begin_write_tx(conn)
-            _ensure_schema(conn, new=new)
+            _ensure_schema(conn)
             yield conn
             conn.execute("COMMIT")
             committed = True
