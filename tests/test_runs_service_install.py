@@ -19,11 +19,21 @@ VERSIONS = ROOT / "remote/versions.env"
 # and group, the unit, the service and the daemon's own readiness answer.
 STUBS = r"""
 OWNED=$T/owned
+APPARMOR_DIR=$T/apparmor.d
 die() { printf 'romper: %s\n' "$*" >&2; exit 1; }
 log() { printf '%s\n' "$*" >> "$T/log"; }
 owned() { grep -qxF "$1" "$OWNED" 2>/dev/null; }
-own() { owned "$1" || printf '%s\n' "$1" >> "$OWNED"; }
+own() {
+  printf 'own %s\n' "$1" >> "$T/calls"
+  owned "$1" || printf '%s\n' "$1" >> "$OWNED"
+}
 unit() { printf 'unit %s\n' "$*" >> "$T/calls"; }
+apt_install() { printf 'apt_install %s\n' "$*" >> "$T/calls"; }
+put() {
+  printf 'put %s %s %s\n' "${1##*/}" "$2" "$3" >> "$T/calls"
+  command install -D -m "$3" "$1" "$2"
+}
+apparmor_parser() { printf 'apparmor_parser %s\n' "$*" >> "$T/calls"; }
 # install -o and -g need root. The test records what the step asked for and
 # lets the real install create the path with the real mode.
 install() {
@@ -51,11 +61,30 @@ sleep() { printf 'sleep\n' >> "$T/calls"; }
 
 
 def run_installer(
-    tmp_path: Path, *, active: bool = True, listing: bool = True
+    tmp_path: Path,
+    *,
+    active: bool = True,
+    listing: bool = True,
+    bind_fd: bool = True,
+    ship_profile: bool = True,
 ) -> subprocess.CompletedProcess:
     remote = tmp_path / "remote"
     remote.mkdir(exist_ok=True)
     (remote / "lib.sh").write_text(STUBS)
+    if ship_profile:
+        (remote / "apparmor").mkdir(exist_ok=True)
+        (remote / "apparmor" / "romper-run-bwrap").write_text(
+            "profile romper-run-bwrap /opt/romper/libexec/romper-run-bwrap "
+            "flags=(unconfined) {\n  userns,\n}\n"
+        )
+    bwrap = tmp_path / "bwrap"
+    option = "--bind-fd FD DEST" if bind_fd else "--bind SRC DEST"
+    bwrap.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "bwrap %s\\n" "$*" >> "{tmp_path}/calls"\n'
+        f'printf "    %-28s Bind a directory\\n" "{option}"\n'
+    )
+    bwrap.chmod(0o755)
     romper = tmp_path / "romper"
     romper.write_text(
         "#!/usr/bin/env bash\n"
@@ -70,7 +99,7 @@ def run_installer(
     # The MCP step creates /var/log/romper before this one runs.
     (tmp_path / "varlog").mkdir(exist_ok=True)
     # No flag or environment variable moves a host path, so the test rewrites
-    # the three the step names and leaves the rest of it alone.
+    # the paths the step names and leaves the rest of it alone.
     assert INSTALLER.is_file(), f"{INSTALLER} does not exist"
     program = (
         INSTALLER.read_text()
@@ -80,7 +109,18 @@ def run_installer(
             f"audit={tmp_path}/varlog/runs-audit.jsonl",
         )
         .replace("romper=/opt/romper/bin/romper", f"romper={romper}")
+        .replace("bwrap=/usr/bin/bwrap", f"bwrap={bwrap}")
+        .replace(
+            "sandbox=/opt/romper/libexec/romper-run-bwrap",
+            f"sandbox={tmp_path}/libexec/romper-run-bwrap",
+        )
     )
+    # A path the rewrite missed would reach for the real host.
+    code = "\n".join(
+        line for line in program.splitlines() if not line.lstrip().startswith("#")
+    )
+    for outside in ("/opt/romper", "/usr/bin/bwrap", "/var/lib/romper", "/var/log"):
+        assert outside not in code, f"the step still names {outside}"
     return subprocess.run(
         ["bash", "-c", program],
         env=os.environ | {"T": str(tmp_path), "ROMPER_REMOTE": str(remote)},
