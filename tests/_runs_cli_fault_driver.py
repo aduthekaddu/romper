@@ -12,6 +12,7 @@ from pathlib import Path
 FIFO_FILENAME = "fixture-post-worker.fifo"
 SYNTHETIC_STORE_ERROR_CODE = "store_unavailable"
 SYNTHETIC_STORE_ERROR_MESSAGE = "synthetic storage error before settlement"
+HOLD_TIMEOUT_SECONDS = 60.0
 GROUP_WRITE_HOOKS = {
     "group_write_after_resolve": "resolve_source_repo",
     "group_write_after_tree_check": "validate_base_tree",
@@ -58,6 +59,176 @@ def _install_complete_run_store_error(observer_path: Path) -> None:
         return original_complete_run(self, *args, **kwargs)
 
     RunStore.complete_run = wrapped_complete_run  # type: ignore[method-assign]
+
+
+def _append_observer_line(observer_path: Path, payload: dict[str, object]) -> None:
+    """Append one JSON line and sync it, so a later SIGKILL keeps the record."""
+    with observer_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _install_settle_then_raise(observer_path: Path) -> None:
+    from romper.runs import RunError, driver
+    from romper.runs.store import RunStore
+
+    original_settle = RunStore.settle_background_run
+    original_drive = driver.drive_claimed_run
+
+    def wrapped_settle(self: object, *args: object, **kwargs: object) -> object:
+        settled = original_settle(self, *args, **kwargs)
+        _append_observer_line(
+            observer_path,
+            {"fault": "settle_then_raise", "run": settled},
+        )
+        raise RunError(SYNTHETIC_STORE_ERROR_CODE, "synthetic error after settle")
+
+    def wrapped_drive(layout: object, repo: object, claim: object) -> None:
+        # Written after the run thread's error handlers have finished.
+        try:
+            original_drive(layout, repo, claim)
+        finally:
+            _append_observer_line(
+                observer_path,
+                {"fault": "run_thread_done", "run_id": claim.run_id},  # type: ignore[attr-defined]
+            )
+
+    RunStore.settle_background_run = wrapped_settle  # type: ignore[method-assign]
+    driver.drive_claimed_run = wrapped_drive
+
+
+def _install_record_claims(observer_path: Path, release: Path | None) -> None:
+    """Record each claim. With release, hold each claim until that file exists."""
+    import time
+
+    from romper.runs.store import RunStore
+
+    original_claim = RunStore.claim_run
+
+    def wrapped_claim(self: object, run_id: str) -> object:
+        if release is not None:
+            _append_observer_line(
+                observer_path, {"fault": "hold_claims", "run_id": run_id}
+            )
+            deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+            while not release.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+        claim = original_claim(self, run_id)
+        _append_observer_line(
+            observer_path,
+            {"fault": "record_claims", "run_id": run_id, "claimed": claim is not None},
+        )
+        return claim
+
+    RunStore.claim_run = wrapped_claim  # type: ignore[attr-defined]
+
+
+def _install_kill_after_insert(observer_path: Path) -> None:
+    """SIGKILL this create right after its run row commits."""
+    import signal
+
+    from romper.runs.store import RunStore
+
+    original_create = RunStore.create_run
+
+    def wrapped_create(self: object, *args: object, **kwargs: object) -> object:
+        original_create(self, *args, **kwargs)
+        _append_observer_line(
+            observer_path, {"fault": "kill_after_insert", "run_id": kwargs["run_id"]}
+        )
+        os.kill(os.getpid(), signal.SIGKILL)
+        raise AssertionError("SIGKILL returned")
+
+    RunStore.create_run = wrapped_create  # type: ignore[method-assign]
+
+
+def _install_settle_before_create_returns(observer_path: Path) -> None:
+    """Hold create after its run row commits until the run settles."""
+    import time
+
+    from romper.runs.store import ACTIVE_RUN_STATES, RunStore
+
+    original_create = RunStore.create_run
+
+    def wrapped_create(self: RunStore, *args: object, **kwargs: object) -> object:
+        result = original_create(self, *args, **kwargs)
+        run_id = str(kwargs["run_id"])
+        deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+        while True:
+            state = self.show_run(run_id)["state"]
+            if state not in ACTIVE_RUN_STATES or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        _append_observer_line(
+            observer_path,
+            {"fault": "settle_before_create_returns", "run_id": run_id, "state": state},
+        )
+        return result
+
+    RunStore.create_run = wrapped_create  # type: ignore[method-assign]
+
+
+def _install_thread_start_fails(observer_path: Path) -> None:
+    """Make the daemon's first run thread fail to start, as when the process
+    is out of threads."""
+    import threading
+    import types
+
+    from romper.runs import daemon
+
+    failed = False
+
+    class FailOnceThread(threading.Thread):
+        def start(self) -> None:
+            nonlocal failed
+            if not failed:
+                failed = True
+                _append_observer_line(observer_path, {"fault": "thread_start_fails"})
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    daemon.threading = types.SimpleNamespace(Thread=FailOnceThread)  # type: ignore[assignment]
+
+
+def _install_schema_race(observer_path: Path, local_root: Path) -> None:
+    """Right after this process first reads user_version, let a second writer
+    create the schema and commit before this process runs its next statement."""
+    import sqlite3
+
+    from romper.runs.layout import RunsLayout
+    from romper.runs.store import RunStore
+
+    original_connect = sqlite3.connect
+    phase = "waiting"
+
+    class RacingConnection(sqlite3.Connection):
+        def execute(self, sql: str, *args: object) -> sqlite3.Cursor:
+            nonlocal phase
+            if phase == "armed":
+                phase = "fired"
+                layout = RunsLayout.local(local_root)
+                RunStore(layout).check_schema()
+                other = original_connect(
+                    f"{layout.database.as_uri()}?mode=ro", uri=True
+                )
+                try:
+                    version = other.execute("PRAGMA user_version").fetchone()[0]
+                finally:
+                    other.close()
+                _append_observer_line(
+                    observer_path,
+                    {"fault": "schema_race", "committed_version": version},
+                )
+            cursor = super().execute(sql, *args)
+            if phase == "waiting" and "user_version" in sql:
+                phase = "armed"
+            return cursor
+
+    def racing_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        return original_connect(*args, factory=RacingConnection, **kwargs)  # type: ignore[arg-type]
+
+    sqlite3.connect = racing_connect  # type: ignore[assignment]
 
 
 def _install_capture_create_fifo(observer_path: Path) -> None:
@@ -147,6 +318,13 @@ def main(argv: list[str] | None = None) -> int:
         choices=(
             "complete_run_store_error",
             "capture_create_fifo",
+            "settle_then_raise",
+            "record_claims",
+            "hold_claims",
+            "kill_after_insert",
+            "settle_before_create_returns",
+            "thread_start_fails",
+            "schema_race",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -164,6 +342,24 @@ def main(argv: list[str] | None = None) -> int:
         _install_complete_run_store_error(parsed.observer)
     elif parsed.fault == "capture_create_fifo":
         _install_capture_create_fifo(parsed.observer)
+    elif parsed.fault == "settle_then_raise":
+        _install_settle_then_raise(parsed.observer)
+    elif parsed.fault == "record_claims":
+        _install_record_claims(parsed.observer, None)
+    elif parsed.fault == "hold_claims":
+        if parsed.target is None:
+            raise SystemExit("--fault hold_claims requires --target RELEASE_FILE")
+        _install_record_claims(parsed.observer, parsed.target)
+    elif parsed.fault == "kill_after_insert":
+        _install_kill_after_insert(parsed.observer)
+    elif parsed.fault == "settle_before_create_returns":
+        _install_settle_before_create_returns(parsed.observer)
+    elif parsed.fault == "thread_start_fails":
+        _install_thread_start_fails(parsed.observer)
+    elif parsed.fault == "schema_race":
+        if parsed.target is None:
+            raise SystemExit("--fault schema_race requires --target LOCAL_ROOT")
+        _install_schema_race(parsed.observer, parsed.target)
     else:
         if parsed.target is None:
             raise SystemExit(f"--fault {parsed.fault} requires --target")

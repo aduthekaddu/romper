@@ -10,62 +10,19 @@ import fcntl
 import json
 import os
 import signal
-import stat
-from datetime import UTC, datetime
 from pathlib import Path
 
 from romper.runs import (
     RunError,
+    driver,
     open_private_subdir,
     valid_run_id,
     valid_sha40,
 )
-from romper.runs.codex import (
-    BACKGROUND_FIXTURE_TIMEOUT_SECONDS,
-    CodexFixtureSession,
-)
-from romper.runs.layout import HOME, WORKTREE, RunsLayout
+from romper.runs.layout import HOME, WORKTREE, RunsLayout, check_private_lock_file
 from romper.runs.store import SHA256_HEX_RE, RunStore
-from romper.runs.worktree import (
-    capture_snapshot,
-    clear_snapshot_refs,
-    publish_snapshot_refs,
-)
 
 OWNER_LOCK_FILE = "owner.lock"
-
-
-class _MonotonicClock:
-    def __init__(self, floor: str | None = None) -> None:
-        self._last = datetime.fromisoformat(floor).astimezone(UTC) if floor else None
-
-    def now(self) -> str:
-        current = datetime.now(UTC)
-        if self._last is not None and current < self._last:
-            current = self._last
-        self._last = current
-        return current.isoformat()
-
-
-def check_private_lock_file(
-    fd: int,
-    run_dir_fd: int,
-    filename: str = OWNER_LOCK_FILE,
-) -> None:
-    info = os.fstat(fd)
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_uid != os.geteuid()
-        or stat.S_IMODE(info.st_mode) != 0o600
-        or info.st_nlink != 1
-    ):
-        raise OSError("owner lock must be a private single-link regular file")
-    entry = os.lstat(filename, dir_fd=run_dir_fd)
-    if not stat.S_ISREG(entry.st_mode) or (entry.st_dev, entry.st_ino) != (
-        info.st_dev,
-        info.st_ino,
-    ):
-        raise OSError("owner lock path changed while opening")
 
 
 def acquire_private_lock(run_dir_fd: int, filename: str, busy_message: str) -> int:
@@ -153,9 +110,8 @@ def main(argv: list[str] | None = None) -> int:
     layout: RunsLayout | None = None
     run_dir_fd: int | None = None
     lock_fd: int | None = None
-    session: CodexFixtureSession | None = None
     store: RunStore | None = None
-    clock: _MonotonicClock | None = None
+    clock: driver.MonotonicClock | None = None
     failure: RunError | None = None
     settled = False
 
@@ -179,7 +135,7 @@ def main(argv: list[str] | None = None) -> int:
         ):
             raise RunError("run_failed", "local run owner arguments are invalid")
 
-        clock = _MonotonicClock(parsed.audit_time)
+        clock = driver.MonotonicClock(parsed.audit_time)
         prompt_digest: dict[str, int | str] = {
             "length": prompt_length,
             "sha256": prompt_sha256,
@@ -187,117 +143,40 @@ def main(argv: list[str] | None = None) -> int:
 
         layout = RunsLayout.local(parsed.local_root)
         run_dir_fd = layout.open_run_dir(run_id, create=False)
-        run_dir = layout.run_dir(run_id)
         worktree_fd = open_private_subdir(run_dir_fd, WORKTREE, create=False)
         os.close(worktree_fd)
         home_fd = open_private_subdir(run_dir_fd, HOME, create=False)
         os.close(home_fd)
-        worktree = run_dir / WORKTREE
-        home_dir = run_dir / HOME
 
         lock_fd = acquire_private_lock(
             run_dir_fd, OWNER_LOCK_FILE, "run already has an active local owner"
         )
         store = RunStore(layout)
-        session = CodexFixtureSession.start(worktree=worktree, home_dir=home_dir)
-
-        started_at = clock.now()
-        message_at = clock.now()
-        running_run = store.mark_running(
+        driver.drive_turn(
+            layout,
+            store,
+            run_dir_fd,
             run_id=run_id,
             turn_id=turn_id,
-            started_at=started_at,
             base_sha=base_sha,
-            message_at=message_at,
             prompt_digest=prompt_digest,
+            clock=clock,
+            on_running=lambda run: _notify_ready({"ok": True, "run": run}),
         )
-        _notify_ready({"ok": True, "run": running_run})
-
-        def _record_event(event_type: str, payload: dict[str, object]) -> None:
-            assert store is not None and clock is not None
-            store.append_event(
-                run_id=run_id,
-                turn_id=turn_id,
-                event_type=event_type,
-                created_at=clock.now(),
-                payload=payload,
-            )
-
-        outcome = session.run_turn(
-            prompt_digest=prompt_digest,
-            on_event=_record_event,
-            should_stop=lambda: store.is_stop_requested(run_id),
-            timeout=BACKGROUND_FIXTURE_TIMEOUT_SECONDS,
-        )
-        session.verify_exited()
-        session.close()
-        session = None
-
-        snapshot = capture_snapshot(
-            run_dir_fd,
-            run_dir,
-            base_sha,
-            layout,
-        )
-        refs_staged = False
-
-        def _publish_candidate_refs() -> None:
-            nonlocal refs_staged
-            refs_staged = True
-            assert run_dir_fd is not None
-            publish_snapshot_refs(
-                run_dir_fd,
-                run_dir,
-                snapshot.revision_sha,
-                layout,
-            )
-
-        try:
-            store.settle_background_run(
-                run_id=run_id,
-                turn_id=turn_id,
-                revision_sha=snapshot.revision_sha,
-                tree_sha=snapshot.tree_sha,
-                finished_at=clock.now(),
-                force_stopped=(outcome == "stopped"),
-                before_commit=_publish_candidate_refs,
-            )
-            settled = True
-        finally:
-            if not settled and refs_staged:
-                try:
-                    stored = store.show_run(run_id)
-                    if stored["revision_sha"] != snapshot.revision_sha:
-                        clear_snapshot_refs(
-                            run_dir_fd,
-                            run_dir,
-                            snapshot.revision_sha,
-                            layout,
-                        )
-                except (RunError, OSError):
-                    pass
+        settled = True
         return 0
     except RunError as error:
         failure = error
         return 1
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        if session is not None:
-            session.close()
         if not settled:
             if failure is None:
                 failure = RunError("run_failed", "local run owner execution failed")
             if store is not None and clock is not None:
-                try:
-                    store.fail_run(
-                        run_id=parsed.run_id,
-                        turn_id=parsed.turn_id,
-                        reason=failure.code,
-                        finished_at=clock.now(),
-                        snapshot_status="failed",
-                    )
-                except (RunError, OSError):
-                    pass
+                driver.fail_run(
+                    store, parsed.run_id, parsed.turn_id, failure.code, clock
+                )
             _notify_ready(
                 {"ok": False, "code": failure.code, "message": failure.message}
             )

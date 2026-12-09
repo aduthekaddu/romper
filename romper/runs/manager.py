@@ -21,20 +21,17 @@ from romper.runs import (
     valid_run_id,
     valid_sha40,
 )
-from romper.runs._local_owner import (
-    OWNER_LOCK_FILE,
-    acquire_private_lock,
-    check_private_lock_file,
-)
+from romper.runs._local_owner import OWNER_LOCK_FILE, acquire_private_lock
 from romper.runs.audit import digest_text
 from romper.runs.codex import (
     GROUP_TERM_GRACE_SECONDS,
     ensure_codex_fixture_available,
     run_codex_fixture,
 )
-from romper.runs.layout import WORKTREE, RunsLayout
+from romper.runs.layout import WORKTREE, RunsLayout, check_private_lock_file
 from romper.runs.store import (
     EXECUTION_MODE_BACKGROUND,
+    EXECUTION_MODE_DAEMON,
     EXECUTION_MODE_FOREGROUND,
     RunStore,
 )
@@ -54,6 +51,9 @@ MISSING_OWNER_GRACE_SECONDS = 3.0
 STOP_WAIT_TIMEOUT_SECONDS = 25.0
 STOP_POLL_INTERVAL_SECONDS = 0.02
 MAX_READY_BYTES = 16 * 1024
+CREATE_WAIT_TIMEOUT_SECONDS = 120.0
+CREATE_WAIT_POLL_SECONDS = 0.1
+SETTLED_RUN_ERRORS = {"stopped": "run_stopped", "interrupted": "run_interrupted"}
 
 
 def _create_request_digest(
@@ -162,6 +162,16 @@ class LockState(Enum):
     RELEASED = "released"
 
 
+def _probe_lock(lock_fd: int) -> LockState:
+    """A shared probe: it never takes a lock an exclusive holder has."""
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return LockState.HELD
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    return LockState.RELEASED
+
+
 class _MonotonicClock:
     def __init__(self, floor: str | None = None) -> None:
         self._last = datetime.fromisoformat(floor).astimezone(UTC) if floor else None
@@ -196,16 +206,22 @@ class LocalRunManager:
                 return LockState.ABSENT
             try:
                 check_private_lock_file(lock_fd, run_dir_fd, filename)
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return LockState.HELD
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                return LockState.RELEASED
+                return _probe_lock(lock_fd)
             finally:
                 os.close(lock_fd)
         finally:
             os.close(run_dir_fd)
+
+    def _inspect_daemon_lock(self) -> LockState:
+        self.layout.verify_root()
+        try:
+            lock_fd = self.layout.open_daemon_lock(create=False)
+        except FileNotFoundError:
+            return LockState.ABSENT
+        try:
+            return _probe_lock(lock_fd)
+        finally:
+            os.close(lock_fd)
 
     def _reserve_run(
         self,
@@ -224,6 +240,7 @@ class LocalRunManager:
         str,
         dict[str, int | str],
         _MonotonicClock,
+        dict[str, object] | None,
     ]:
         if agent != "codex":
             raise RunError("unsupported_agent", "only the codex fixture is supported")
@@ -261,6 +278,7 @@ class LocalRunManager:
                     "",
                     prompt_digest,
                     clock,
+                    None,
                 )
         src_git_dir, base_sha = resolve_source_repo(
             self.layout, repo.path, repo.base_ref
@@ -276,6 +294,7 @@ class LocalRunManager:
             worktree=str(expected_worktree),
             base_sha=base_sha,
             created_at=clock.now(),
+            prompt_digest=prompt_digest,
             execution_mode=execution_mode,
             idempotency_key=idempotency_key,
             request_sha256=request_sha256,
@@ -294,6 +313,7 @@ class LocalRunManager:
                 base_sha,
                 prompt_digest,
                 clock,
+                None,
             )
         if reservation.turn_id is None:
             raise RunError(
@@ -308,7 +328,87 @@ class LocalRunManager:
             base_sha,
             prompt_digest,
             clock,
+            reservation.created_run,
         )
+
+    def create(
+        self,
+        *,
+        repo: RepoConfig,
+        agent: str,
+        prompt: str,
+        audit_time: str,
+        idempotency_key: str | None,
+        wait: bool,
+    ) -> dict[str, object]:
+        """Queue the run for the run daemon when one serves this root. With no
+        daemon, run it in this process (wait) or in a per-run owner."""
+        if self._inspect_daemon_lock() is not LockState.HELD:
+            create = self.create_and_wait if wait else self.create_background
+            return create(
+                repo=repo,
+                agent=agent,
+                prompt=prompt,
+                audit_time=audit_time,
+                idempotency_key=idempotency_key,
+            )
+        replayed_run, *_, created_run = self._reserve_run(
+            repo=repo,
+            agent=agent,
+            prompt=prompt,
+            audit_time=audit_time,
+            execution_mode=EXECUTION_MODE_DAEMON,
+            idempotency_key=idempotency_key,
+        )
+        # The run as committed or replayed, never a later read: the daemon
+        # may already have moved it on.
+        run = replayed_run if replayed_run is not None else created_run
+        if run is None:
+            raise RunError("store_unavailable", "run reservation returned no run")
+        if wait:
+            return self._wait_for_settle(str(run["run_id"]))
+        return run
+
+    def _wait_for_settle(self, run_id: str) -> dict[str, object]:
+        """Poll a daemon run until it settles. Only completed is a result."""
+        deadline = time.monotonic() + CREATE_WAIT_TIMEOUT_SECONDS
+        while True:
+            # Probe before the row read: a daemon that settles the run and
+            # exits in between is not reported lost.
+            daemon = self._inspect_daemon_lock()
+            run, failure_reason = self.store.read_run_for_stop(run_id)
+            state = str(run["state"])
+            if state == "completed":
+                return run
+            if state == "failed":
+                raise RunError(
+                    failure_reason or "run_failed",
+                    f"run {run_id} failed",
+                    run_id=run_id,
+                    state=state,
+                )
+            if state in SETTLED_RUN_ERRORS:
+                raise RunError(
+                    SETTLED_RUN_ERRORS[state],
+                    f"run {run_id} is {state}",
+                    run_id=run_id,
+                    state=state,
+                )
+            if daemon is not LockState.HELD:
+                raise RunError(
+                    "daemon_unavailable",
+                    f"the run daemon stopped before run {run_id} settled",
+                    run_id=run_id,
+                    state=state,
+                )
+            if time.monotonic() >= deadline:
+                raise RunError(
+                    "wait_timeout",
+                    f"run {run_id} did not settle in time",
+                    run_id=run_id,
+                    state=state,
+                )
+            time.sleep(CREATE_WAIT_POLL_SECONDS)
 
     def create_and_wait(
         self,
@@ -327,6 +427,7 @@ class LocalRunManager:
             base_sha,
             prompt_digest,
             clock,
+            _,
         ) = self._reserve_run(
             repo=repo,
             agent=agent,
@@ -467,6 +568,7 @@ class LocalRunManager:
             base_sha,
             prompt_digest,
             clock,
+            _,
         ) = self._reserve_run(
             repo=repo,
             agent=agent,
@@ -605,7 +707,9 @@ class LocalRunManager:
     def stop(self, run_id: str) -> dict[str, object]:
         if not valid_run_id(run_id):
             raise RunError("invalid_run_id", "run id is invalid")
-        request = self.store.request_stop(run_id=run_id)
+        request = self.store.request_stop(
+            run_id=run_id, requested_at=_MonotonicClock().now()
+        )
         if not request.needs_wait:
             if request.settled_run is None:
                 raise RunError(
@@ -629,6 +733,7 @@ class LocalRunManager:
             try:
                 launch = self._inspect_lock(run_id, LAUNCH_LOCK_FILE)
                 owner = self._inspect_lock(run_id, OWNER_LOCK_FILE)
+                daemon = self._inspect_daemon_lock()
             except OSError:
                 raise RunError(
                     "run_failed",
@@ -681,7 +786,16 @@ class LocalRunManager:
                 )
 
             now = time.monotonic()
-            if owner is LockState.HELD:
+            if request.daemon_run:
+                # The run daemon owns this run, not a per-run owner.
+                if daemon is not LockState.HELD:
+                    raise RunError(
+                        "worker_unavailable",
+                        f"the run daemon for {run_id} is unavailable",
+                        run_id=run_id,
+                        state=state,
+                    )
+            elif owner is LockState.HELD:
                 pass
             elif (
                 owner is LockState.RELEASED

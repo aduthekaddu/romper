@@ -37,7 +37,13 @@ RUN_STATES = (
 ACTIVE_RUN_STATES = frozenset({"queued", "starting", "running", "stopping"})
 EXECUTION_MODE_FOREGROUND = "foreground"
 EXECUTION_MODE_BACKGROUND = "background"
-EXECUTION_MODES = frozenset({EXECUTION_MODE_FOREGROUND, EXECUTION_MODE_BACKGROUND})
+EXECUTION_MODE_DAEMON = "daemon"
+EXECUTION_MODES = frozenset(
+    {EXECUTION_MODE_FOREGROUND, EXECUTION_MODE_BACKGROUND, EXECUTION_MODE_DAEMON}
+)
+SCHEMA_VERSION = 1
+# The only worker 3B runs. runs.worker has no CHECK, so 3C can add one.
+FIXTURE_WORKER = "fixture"
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 EVENTS_DEFAULT_LIMIT = 100
 EVENTS_MAX_LIMIT = 1000
@@ -78,7 +84,8 @@ SCHEMA_STATEMENTS = (
         created_at TEXT NOT NULL,
         started_at TEXT,
         finished_at TEXT,
-        execution_mode TEXT NOT NULL DEFAULT 'foreground'
+        execution_mode TEXT NOT NULL DEFAULT 'foreground',
+        worker TEXT NOT NULL
     )
     """,
     """
@@ -90,6 +97,10 @@ SCHEMA_STATEMENTS = (
         created_at TEXT NOT NULL,
         started_at TEXT,
         finished_at TEXT,
+        prompt_length INTEGER NOT NULL,
+        prompt_sha256 TEXT NOT NULL,
+        scope_unit TEXT,
+        scope_invocation_id TEXT,
         UNIQUE(run_id, seq)
     )
     """,
@@ -128,12 +139,29 @@ class CreateRunResult:
     claimed: bool
     turn_id: int | None = None
     replayed_run: dict[str, object] | None = None
+    # The new run as this transaction committed it.
+    created_run: dict[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class RunClaim:
+    """A run the daemon moved from queued to starting, and what driving it needs."""
+
+    run_id: str
+    turn_id: int
+    repo: str
+    worker: str
+    base_sha: str
+    created_at: str
+    prompt_digest: dict[str, int | str]
 
 
 @dataclass(frozen=True)
 class StopRequestResult:
     settled_run: dict[str, object] | None = None
     needs_wait: bool = False
+    # The run daemon owns the run; otherwise a per-run owner does.
+    daemon_run: bool = False
 
 
 def _whole_number_in(value: object, low: int, high: int) -> bool:
@@ -215,7 +243,7 @@ def _resolve_replayed_run(
             "store_unavailable",
             "idempotency record does not match the persisted run repository",
         )
-    if execution_mode == EXECUTION_MODE_BACKGROUND:
+    if execution_mode != EXECUTION_MODE_FOREGROUND:
         return _serialize_run(row)
     state = str(row["state"])
     snapshot_status = str(row["snapshot_status"])
@@ -331,11 +359,21 @@ def _lookup_existing_claim(
     )
 
 
+def check_worker(worker: object) -> None:
+    """Refuse a stored worker this romper does not run."""
+    if worker != FIXTURE_WORKER:
+        raise RunError(
+            "store_unavailable", "run names a worker this romper does not run"
+        )
+
+
 def _serialize_run(row: sqlite3.Row) -> dict[str, object]:
+    check_worker(row["worker"])
     return {
         "run_id": row["run_id"],
         "repo": row["repo"],
         "agent": row["agent"],
+        "worker": row["worker"],
         "state": row["state"],
         "snapshot_status": row["snapshot_status"],
         "resumable": bool(row["resumable"]),
@@ -411,9 +449,64 @@ def _failure_reason(conn: sqlite3.Connection, run_id: str) -> str:
     return reason if isinstance(reason, str) and reason else "run_failed"
 
 
+def _stop_queued_run(
+    conn: sqlite3.Connection, run_id: str, requested_at: str
+) -> dict[str, object]:
+    """Settle a queued run as stopped. It never started, so it has no worktree,
+    no snapshot, and cannot resume."""
+    finished_at = _monotonic_timestamp(conn, run_id, requested_at)
+    conn.execute(
+        "UPDATE runs SET state = 'stopped', resumable = 0, finished_at = ? "
+        "WHERE run_id = ?",
+        (finished_at, run_id),
+    )
+    turn_id = conn.execute(
+        "SELECT turn_id FROM turns WHERE run_id = ? AND seq = 1", (run_id,)
+    ).fetchone()["turn_id"]
+    conn.execute(
+        "UPDATE turns SET state = 'stopped', finished_at = ? WHERE turn_id = ?",
+        (finished_at, turn_id),
+    )
+    row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    _insert_event(
+        conn,
+        run_id=run_id,
+        turn_id=turn_id,
+        event_type="run.finished",
+        created_at=finished_at,
+        payload={"status": "stopped", "snapshot_status": row["snapshot_status"]},
+    )
+    return _serialize_run(row)
+
+
+def _schema_is_new(conn: sqlite3.Connection) -> bool:
+    """True for an empty database. Refuse any schema version but ours.
+
+    One statement reads the version and whether any table exists, so a writer
+    that creates the schema cannot commit between the two reads.
+    """
+    version, has_tables = conn.execute(
+        "SELECT user_version, EXISTS (SELECT 1 FROM sqlite_master) "
+        "FROM pragma_user_version"
+    ).fetchone()
+    if version == SCHEMA_VERSION:
+        return False
+    if version == 0 and not has_tables:
+        return True
+    raise RunError(
+        "store_unavailable",
+        f"runs database has schema version {version}; this romper reads "
+        f"version {SCHEMA_VERSION}",
+    )
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
-    for stmt in SCHEMA_STATEMENTS:
-        conn.execute(stmt)
+    # Decide inside the write transaction: another writer may have created
+    # the schema since this connection first checked it.
+    if _schema_is_new(conn):
+        for stmt in SCHEMA_STATEMENTS:
+            conn.execute(stmt)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     columns = {
         str(col["name"]) for col in conn.execute("PRAGMA table_info(runs)").fetchall()
     }
@@ -493,6 +586,8 @@ class RunStore:
         conn.row_factory = sqlite3.Row
         committed = False
         try:
+            # Refuse another version before WAL changes the header of the file.
+            _schema_is_new(conn)
             _begin_write_tx(conn)
             _ensure_schema(conn)
             yield conn
@@ -572,6 +667,7 @@ class RunStore:
             conn.execute("PRAGMA busy_timeout = 10000")
             conn.execute("BEGIN DEFERRED")
             try:
+                _schema_is_new(conn)
                 yield conn
                 if conn.in_transaction:
                     conn.execute("COMMIT")
@@ -640,6 +736,7 @@ class RunStore:
         worktree: str,
         base_sha: str,
         created_at: str,
+        prompt_digest: dict[str, int | str],
         execution_mode: str = EXECUTION_MODE_FOREGROUND,
         idempotency_key: str | None = None,
         request_sha256: str | None = None,
@@ -673,20 +770,38 @@ class RunStore:
                     run_id, repo, agent, state, snapshot_status,
                     resumable, worktree_ready, worktree, base_sha,
                     revision_sha, tree_sha, created_at, started_at, finished_at,
-                    execution_mode
+                    execution_mode, worker
                 )
                 VALUES (
-                    ?, ?, ?, 'queued', 'pending', 0, 0, ?, ?, NULL, NULL, ?, NULL, NULL, ?
+                    ?, ?, ?, 'queued', 'pending', 0, 0, ?, ?, NULL, NULL, ?, NULL, NULL,
+                    ?, ?
                 )
                 """,
-                (run_id, repo, agent, worktree, base_sha, created_at, execution_mode),
+                (
+                    run_id,
+                    repo,
+                    agent,
+                    worktree,
+                    base_sha,
+                    created_at,
+                    execution_mode,
+                    FIXTURE_WORKER,
+                ),
             )
             cursor = conn.execute(
                 """
-                INSERT INTO turns (run_id, seq, state, created_at, started_at, finished_at)
-                VALUES (?, 1, 'queued', ?, NULL, NULL)
+                INSERT INTO turns (
+                    run_id, seq, state, created_at, started_at, finished_at,
+                    prompt_length, prompt_sha256
+                )
+                VALUES (?, 1, 'queued', ?, NULL, NULL, ?, ?)
                 """,
-                (run_id, created_at),
+                (
+                    run_id,
+                    created_at,
+                    prompt_digest["length"],
+                    prompt_digest["sha256"],
+                ),
             )
             turn_id = int(cursor.lastrowid)
             _insert_event(
@@ -714,7 +829,80 @@ class RunStore:
                         created_at,
                     ),
                 )
-            return CreateRunResult(claimed=True, turn_id=turn_id)
+            created = conn.execute(
+                "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            return CreateRunResult(
+                claimed=True, turn_id=turn_id, created_run=_serialize_run(created)
+            )
+
+    def check_schema(self) -> None:
+        """Create the schema in a new database; refuse another version."""
+        with self._write_tx():
+            pass
+
+    def queued_run_ids(self) -> list[str]:
+        """Daemon runs waiting to start, oldest first."""
+        try:
+            with self._maybe_read_conn() as conn:
+                if conn is None:
+                    return []
+                rows = conn.execute(
+                    "SELECT run_id FROM runs WHERE state = 'queued' "
+                    "AND execution_mode = ? ORDER BY rowid",
+                    (EXECUTION_MODE_DAEMON,),
+                ).fetchall()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        return [str(row["run_id"]) for row in rows]
+
+    def claim_run(self, run_id: str) -> RunClaim | None:
+        """Move a queued daemon run to starting. None if it is no longer queued."""
+        with self._write_tx() as conn:
+            cursor = conn.execute(
+                "UPDATE runs SET state = 'starting' WHERE run_id = ? "
+                "AND state = 'queued' AND execution_mode = ?",
+                (run_id, EXECUTION_MODE_DAEMON),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = conn.execute(
+                """
+                SELECT runs.repo, runs.worker, runs.base_sha, runs.created_at,
+                       turns.turn_id,
+                       turns.prompt_length, turns.prompt_sha256
+                FROM runs JOIN turns ON turns.run_id = runs.run_id AND turns.seq = 1
+                WHERE runs.run_id = ?
+                """,
+                (run_id,),
+            ).fetchone()
+            return RunClaim(
+                run_id=run_id,
+                turn_id=int(row["turn_id"]),
+                repo=str(row["repo"]),
+                worker=str(row["worker"]),
+                base_sha=str(row["base_sha"]),
+                created_at=str(row["created_at"]),
+                prompt_digest={
+                    "length": int(row["prompt_length"]),
+                    "sha256": str(row["prompt_sha256"]),
+                },
+            )
+
+    def mark_worktree_ready(self, run_id: str) -> None:
+        with self._write_tx() as conn:
+            cursor = conn.execute(
+                "UPDATE runs SET worktree_ready = 1 WHERE run_id = ? "
+                "AND state IN ('starting', 'stopping')",
+                (run_id,),
+            )
+            if cursor.rowcount != 1:
+                raise RunError(
+                    "store_unavailable",
+                    "run state changed before its worktree was ready",
+                )
 
     def mark_running(
         self,
@@ -733,7 +921,7 @@ class RunStore:
             if existing is None:
                 raise RunError("run_not_found", "run was not found")
             current_state = str(existing["state"])
-            if current_state not in ("queued", "stopping"):
+            if current_state not in ("queued", "starting", "stopping"):
                 raise RunError("store_unavailable", "run state changed before start")
             next_state = "stopping" if current_state == "stopping" else "running"
             effective_started_at = _monotonic_timestamp(conn, run_id, started_at)
@@ -792,7 +980,7 @@ class RunStore:
                 "store_unavailable", "runs database could not be read"
             ) from None
 
-    def request_stop(self, *, run_id: str) -> StopRequestResult:
+    def request_stop(self, *, run_id: str, requested_at: str) -> StopRequestResult:
         if not self._has_verified_read_db():
             raise RunError("run_not_found", "run was not found")
         with self._write_tx() as conn:
@@ -804,7 +992,8 @@ class RunStore:
                 raise RunError("run_not_found", "run was not found")
             state = str(row["state"])
             if state == "stopped":
-                if (
+                # A run stopped before it started has no worktree to snapshot.
+                if int(row["worktree_ready"]) == 1 and (
                     str(row["snapshot_status"]) != "verified"
                     or not valid_sha40(row["base_sha"])
                     or not valid_sha40(row["revision_sha"])
@@ -848,6 +1037,13 @@ class RunStore:
                     run_id=run_id,
                     state=state,
                 )
+            daemon_run = row["execution_mode"] == EXECUTION_MODE_DAEMON
+            if state == "queued" and daemon_run:
+                # No daemon thread holds a queued run, so stop settles it here.
+                return StopRequestResult(
+                    settled_run=_stop_queued_run(conn, run_id, requested_at),
+                    needs_wait=False,
+                )
             if state in ("queued", "starting", "running"):
                 conn.execute(
                     """
@@ -857,9 +1053,9 @@ class RunStore:
                     """,
                     (run_id,),
                 )
-                return StopRequestResult(needs_wait=True)
+                return StopRequestResult(needs_wait=True, daemon_run=daemon_run)
             if state == "stopping":
-                return StopRequestResult(needs_wait=True)
+                return StopRequestResult(needs_wait=True, daemon_run=daemon_run)
             raise RunError(
                 "store_unavailable",
                 "run has an unsupported state",
