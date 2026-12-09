@@ -2,10 +2,11 @@
 
 import os
 import re
+import selectors
 import stat
 import subprocess
 import tempfile
-import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -264,6 +265,7 @@ def _run_git_bytes_limited(
     *args: str, cwd: Path, ceiling: Path, limit: int
 ) -> bytes | None:
     """Return git's output, or None once it passes limit bytes."""
+    deadline = time.monotonic() + GIT_TIMEOUT_SECONDS
     try:
         proc = subprocess.Popen(
             _git_cmd(*args),
@@ -275,22 +277,30 @@ def _run_git_bytes_limited(
         )
     except OSError:
         raise RunError("git_failed", "local git operation failed") from None
-    timer = threading.Timer(GIT_TIMEOUT_SECONDS, proc.kill)
-    timer.start()
-    with proc:
-        try:
-            output = proc.stdout.read(limit + 1)
-            if len(output) > limit:
-                proc.kill()
-                return None
-            if proc.wait() != 0:
-                raise RunError("git_failed", "local git operation failed")
-            return output
-        except OSError:
-            proc.kill()
-            raise RunError("git_failed", "local git operation failed") from None
-        finally:
-            timer.cancel()
+    try:
+        output = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while len(output) <= limit:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(timeout=remaining):
+                    raise RunError("git_failed", "local git operation failed")
+                chunk = os.read(proc.stdout.fileno(), limit + 1 - len(output))
+                if not chunk:
+                    break
+                output += chunk
+        if len(output) > limit:
+            return None
+        if proc.wait(timeout=max(deadline - time.monotonic(), 0)) != 0:
+            raise RunError("git_failed", "local git operation failed")
+        return bytes(output)
+    except (OSError, subprocess.TimeoutExpired):
+        raise RunError("git_failed", "local git operation failed") from None
+    finally:
+        # Only this thread waits on proc, so kill() skips a reaped child.
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
 
 
 def _open_dir_chain(start_fd: int, parts: tuple[str, ...]) -> int:
