@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,11 +18,13 @@ from test_runs_config_e2e import (
 )
 from test_runs_core_e2e import (
     CLI_TIMEOUT_SECONDS,
+    FAULT_DRIVER_SCRIPT,
     LocalRunsEnv,
     _assert_no_run_state,
     _cli_output,
-    _create_scratch_run_with_fault,
     _git_env,
+    _observer_lines,
+    _romper_executable,
     _run_git,
     _seed_scratch_repo,
 )
@@ -79,7 +82,9 @@ def _refusal(local_root: Path, config: Path, repo: str) -> dict[str, object]:
 REFUSED = {"returncode": 1, "error": "invalid_repo", "run_id": None}
 
 
-def test_create_accepts_real_mirror_and_bare_clones(local_root: Path) -> None:
+def test_create_accepts_real_mirror_and_bare_clones(
+    local_root: Path, run_daemon
+) -> None:
     upstream = _seed_upstream(local_root)
     mirror = _clone(local_root, "--mirror", upstream, "mirror.git")
     main_sha = _commit_file(upstream, upstream.parent, "second.txt")
@@ -96,6 +101,8 @@ def test_create_accepts_real_mirror_and_bare_clones(local_root: Path) -> None:
             for slug, path in repos.items()
         },
     )
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
 
     outcomes = {}
     for slug in repos:
@@ -135,6 +142,7 @@ def test_create_accepts_real_mirror_and_bare_clones(local_root: Path) -> None:
 
 def test_create_names_hard_links_and_the_fix_for_a_plain_path_clone(
     local_root: Path,
+    run_daemon,
 ) -> None:
     upstream = _seed_upstream(local_root)
     main_sha = _git(upstream, upstream.parent, "rev-parse", "refs/heads/main")
@@ -181,7 +189,10 @@ def test_create_names_hard_links_and_the_fix_for_a_plain_path_clone(
     }, _cli_output(result)
     _assert_no_run_state(local_root)
 
-    # Control: the same upstream cloned with the named fix starts a run.
+    # Control: the same upstream cloned with the named fix starts a run. The
+    # daemon starts only here, because the refusal above leaves no state.
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
     result, payload = _create(local_root, config, "unlinked")
     assert _outcome(result, payload) == _completed("unlinked", main_sha), _cli_output(
         result
@@ -331,6 +342,56 @@ def _run_store_holds(local_root: Path, run_id: object, sha: str) -> bool:
 GROUP_WRITE_FAULTS = ("group_write_after_resolve", "group_write_after_tree_check")
 
 
+def _create_scratch_run_with_fault(
+    runs_env: LocalRunsEnv,
+    *,
+    prompt: str,
+    fault: str,
+    observer_path: Path,
+    target: Path,
+) -> subprocess.CompletedProcess[str]:
+    """Create one run with the fault inside the create process itself: the
+    repository turns group-writable between create's own checks, so create
+    refuses before it stores a run. The 3A path, which B8 replaces."""
+    assert FAULT_DRIVER_SCRIPT.is_file() and not FAULT_DRIVER_SCRIPT.is_symlink()
+    return subprocess.run(
+        [
+            sys.executable,
+            "-P",
+            str(FAULT_DRIVER_SCRIPT),
+            "--fault",
+            fault,
+            "--observer",
+            str(observer_path),
+            "--romper-bin",
+            str(_romper_executable()),
+            "--target",
+            str(target),
+            "--",
+            "run",
+            "create",
+            "--repo",
+            "scratch",
+            "--agent",
+            "codex",
+            "--prompt",
+            prompt,
+            "--wait",
+            "--config",
+            str(runs_env.config_path),
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=CLI_TIMEOUT_SECONDS,
+    )
+
+
 def test_repo_made_group_writable_after_resolve_is_never_fetched(
     local_root: Path, tmp_path: Path
 ) -> None:
@@ -365,7 +426,7 @@ def test_repo_made_group_writable_after_resolve_is_never_fetched(
         payload = json.loads(result.stdout)
         message = payload.get("message")
         outcomes[fault] = {
-            "repo made group-writable": json.loads(observer.read_text())["target_mode"]
+            "repo made group-writable": _observer_lines(observer)[0]["target_mode"]
             == mode | stat.S_IWGRP,
             "returncode": result.returncode,
             "error": payload.get("error"),

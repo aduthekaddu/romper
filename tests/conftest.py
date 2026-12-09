@@ -45,6 +45,24 @@ class RunDaemon:
         stderr = self.stderr_path.read_text(encoding="utf-8")
         return f"rc={self.proc.poll()}\nstdout:\n{self.stdout()}\nstderr:\n{stderr}"
 
+    def stop(self) -> None:
+        """End this daemon now, so its local root stops changing. This is a
+        kill, as every teardown is until B10, so settle the runs it owns
+        before calling it."""
+        self.proc.kill()
+        self.proc.wait(timeout=CLI_TIMEOUT_SECONDS)
+
+
+def assert_no_per_run_lock(local_root: Path) -> None:
+    """A daemon run takes no per-run lock: only the per-run owner path creates
+    launch.lock and owner.lock, in the run directory."""
+    locks = sorted(
+        str(path)
+        for name in ("launch.lock", "owner.lock")
+        for path in local_root.rglob(name)
+    )
+    assert locks == [], locks
+
 
 def _stop_active_runs(local_root: Path) -> None:
     root = ["--local-root", str(local_root), "--json"]
@@ -73,8 +91,10 @@ def _stop_active_runs(local_root: Path) -> None:
 def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
     """Start `romper run daemon` for a local root and wait for its first
     NOTIFY_SOCKET message. A launcher, such as a test driver, can run the
-    daemon. Teardown stops the runs still active under each root, then
-    SIGKILLs its daemon."""
+    daemon. Teardown stops the runs still active under each root, SIGKILLs its
+    daemon, then asserts that no per-run lock was left under the root: only the
+    per-run owner path makes those, so their absence shows the runs of this
+    test went through the daemon."""
     work = Path(tempfile.mkdtemp(prefix="romper-daemon-"))
     started: list[tuple[RunDaemon, Path]] = []
 
@@ -130,5 +150,7 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
         try:
             for daemon, _ in started:
                 daemon.proc.wait(timeout=CLI_TIMEOUT_SECONDS)
+            for _, local_root in started:
+                assert_no_per_run_lock(local_root)
         finally:
             shutil.rmtree(work)

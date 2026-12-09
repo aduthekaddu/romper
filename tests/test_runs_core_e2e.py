@@ -168,7 +168,13 @@ class LocalRunsEnv:
 
 
 @pytest.fixture
-def runs_env(tmp_path: Path) -> LocalRunsEnv:
+def unserved_runs_env(tmp_path: Path) -> LocalRunsEnv:
+    """A local root with one approved scratch repository and no run daemon.
+
+    Used by a test that starts its own daemon, by a test whose contract is
+    that a refusal leaves no run state at all, and by the tests of the 3A
+    per-run owner that B8 rewrites.
+    """
     local_root = tmp_path.resolve() / "local-root"
     local_root.mkdir(mode=0o700)
     local_root.chmod(0o700)
@@ -186,7 +192,19 @@ def runs_env(tmp_path: Path) -> LocalRunsEnv:
     )
 
 
-def test_create_rejects_unapproved_repo(runs_env: LocalRunsEnv) -> None:
+@pytest.fixture
+def runs_env(unserved_runs_env: LocalRunsEnv, run_daemon) -> LocalRunsEnv:
+    """The same root with a `romper run daemon` serving it, ready. Every run a
+    test creates here is owned by that daemon, never by a per-run owner."""
+    daemon = run_daemon(unserved_runs_env.local_root, unserved_runs_env.config_path)
+    assert daemon.notify == "READY=1", daemon.output()
+    return unserved_runs_env
+
+
+def test_create_rejects_unapproved_repo(unserved_runs_env: LocalRunsEnv) -> None:
+    # A run daemon serving this root would create the state this test
+    # checks is absent, so no daemon runs here.
+    runs_env = unserved_runs_env
     prompt_marker = "SYNTHETIC-UNAPPROVED-REPO-MARKER"
     prompt = f"{prompt_marker}-café"
 
@@ -234,9 +252,12 @@ def test_create_rejects_unapproved_repo(runs_env: LocalRunsEnv) -> None:
 
 
 def test_create_refuses_when_audit_unwritable(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
     tmp_path: Path,
 ) -> None:
+    # A run daemon serving this root would create the state this test
+    # checks is absent, so no daemon runs here.
+    runs_env = unserved_runs_env
     sentinel_dir = tmp_path.resolve() / "sentinel"
     sentinel_dir.mkdir(mode=0o700)
     sentinel_dir.chmod(0o700)
@@ -949,9 +970,12 @@ def test_create_refuses_group_writable_scratch_ancestor(tmp_path: Path) -> None:
 
 
 def test_create_refuses_linked_scratch_checkout(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
     tmp_path: Path,
 ) -> None:
+    # A run daemon serving this root would create the state this test
+    # checks is absent, so no daemon runs here.
+    runs_env = unserved_runs_env
     linked_checkout = runs_env.local_root / "repos" / "linked-scratch"
     _run_git(
         runs_env.scratch_repo,
@@ -1058,51 +1082,47 @@ FAULT_DRIVER_SCRIPT = Path(__file__).resolve().with_name("_runs_cli_fault_driver
 POST_WORKER_FIFO_NAME = "fixture-post-worker.fifo"
 
 
-def _create_scratch_run_with_fault(
-    runs_env: LocalRunsEnv,
-    *,
-    prompt: str,
-    fault: str,
-    observer_path: Path,
-    target: Path | None = None,
-    timeout: float = CLI_TIMEOUT_SECONDS,
-) -> subprocess.CompletedProcess[str]:
+def _fault_launcher(
+    fault: str, observer: Path, target: Path | None = None
+) -> list[str]:
+    """Run the romper entry point under the fault driver, which patches one
+    function in the process it launches. Hand it to `run_daemon` to put the
+    fault inside the daemon that drives the run."""
     assert FAULT_DRIVER_SCRIPT.is_file() and not FAULT_DRIVER_SCRIPT.is_symlink()
-    return subprocess.run(
-        [
-            sys.executable,
-            "-P",
-            str(FAULT_DRIVER_SCRIPT),
-            "--fault",
-            fault,
-            "--observer",
-            str(observer_path),
-            "--romper-bin",
-            str(_romper_executable()),
-            *(["--target", str(target)] if target is not None else []),
-            "--",
-            "run",
-            "create",
-            "--repo",
-            "scratch",
-            "--agent",
-            "codex",
-            "--prompt",
-            prompt,
-            "--wait",
-            "--config",
-            str(runs_env.config_path),
-            "--local-root",
-            str(runs_env.local_root),
-            "--json",
-        ],
-        cwd=runs_env.local_root,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-        timeout=timeout,
+    return [
+        sys.executable,
+        "-P",
+        str(FAULT_DRIVER_SCRIPT),
+        "--fault",
+        fault,
+        "--observer",
+        str(observer),
+        "--romper-bin",
+        str(_romper_executable()),
+        *(["--target", str(target)] if target is not None else []),
+        "--",
+    ]
+
+
+def _observer_lines(observer: Path) -> list[dict[str, object]]:
+    """Every line a test driver has written and synced so far."""
+    assert observer.is_file() and not observer.is_symlink(), (
+        f"test driver wrote no observer line to {observer}"
     )
+    return [json.loads(line) for line in observer.read_text("utf-8").splitlines()]
+
+
+def _wait_for_observer_line(
+    observer: Path, expected: dict[str, object], *, timeout: float = 30.0
+) -> list[dict[str, object]]:
+    """Wait until the observer holds a line with every expected field."""
+    deadline = time.monotonic() + timeout
+    while True:
+        lines = _observer_lines(observer) if observer.exists() else []
+        if any(expected.items() <= line.items() for line in lines):
+            return lines
+        assert time.monotonic() < deadline, (expected, lines)
+        time.sleep(0.05)
 
 
 def _read_turns_for_run(db_path: Path, run_id: str) -> list[dict[str, object]]:
@@ -1279,17 +1299,20 @@ def _assert_failed_run_readbacks(
 
 
 def test_failed_settlement_does_not_publish_snapshot(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
+    run_daemon,
     tmp_path: Path,
 ) -> None:
-    observer_path = tmp_path.resolve() / "settlement-fault-observer.json"
-    prompt = "SYNTHETIC-SETTLEMENT-FAILURE-PROOF"
-    result = _create_scratch_run_with_fault(
-        runs_env,
-        prompt=prompt,
-        fault="complete_run_store_error",
-        observer_path=observer_path,
+    runs_env = unserved_runs_env
+    observer_path = tmp_path.resolve() / "settlement-fault-observer.jsonl"
+    daemon = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fault_launcher("settle_store_error", observer_path),
     )
+    assert daemon.notify == "READY=1", daemon.output()
+    prompt = "SYNTHETIC-SETTLEMENT-FAILURE-PROOF"
+    result = runs_env.run_cli(*_create_args(runs_env, prompt, "--wait"))
     assert result.returncode == 1, _cli_output(result)
 
     payload = json.loads(result.stdout)
@@ -1301,12 +1324,8 @@ def test_failed_settlement_does_not_publish_snapshot(
     assert prompt not in result.stdout
     assert prompt not in result.stderr
 
-    assert observer_path.is_file() and not observer_path.is_symlink(), (
-        f"RunStore.complete_run wrapper was never reached:\n{_cli_output(result)}"
-    )
-    observer = json.loads(observer_path.read_text(encoding="utf-8"))
-    assert observer.get("fault") == "complete_run_store_error"
-    assert observer.get("calls") == 1
+    [observer] = _observer_lines(observer_path)
+    assert observer.get("fault") == "settle_store_error"
     assert observer.get("run_id") == run_id
     captured_revision_sha = observer.get("revision_sha")
     captured_tree_sha = observer.get("tree_sha")
@@ -1449,17 +1468,20 @@ def test_failed_settlement_does_not_publish_snapshot(
 
 
 def test_capture_refuses_fixture_fifo_after_worker(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
+    run_daemon,
     tmp_path: Path,
 ) -> None:
-    observer_path = tmp_path.resolve() / "capture-fifo-observer.json"
-    prompt = "SYNTHETIC-POST-WORKER-FIFO-PROOF"
-    result = _create_scratch_run_with_fault(
-        runs_env,
-        prompt=prompt,
-        fault="capture_create_fifo",
-        observer_path=observer_path,
+    runs_env = unserved_runs_env
+    observer_path = tmp_path.resolve() / "capture-fifo-observer.jsonl"
+    daemon = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fault_launcher("capture_create_fifo", observer_path),
     )
+    assert daemon.notify == "READY=1", daemon.output()
+    prompt = "SYNTHETIC-POST-WORKER-FIFO-PROOF"
+    result = runs_env.run_cli(*_create_args(runs_env, prompt, "--wait"))
     assert result.returncode == 1, _cli_output(result)
 
     payload = json.loads(result.stdout)
@@ -1477,12 +1499,8 @@ def test_capture_refuses_fixture_fifo_after_worker(
     assert expected_worktree.is_dir() and not expected_worktree.is_symlink()
     expected_fifo = expected_worktree / POST_WORKER_FIFO_NAME
 
-    assert observer_path.is_file() and not observer_path.is_symlink(), (
-        f"capture_snapshot wrapper was never reached:\n{_cli_output(result)}"
-    )
-    observer = json.loads(observer_path.read_text(encoding="utf-8"))
+    [observer] = _observer_lines(observer_path)
     assert observer.get("fault") == "capture_create_fifo"
-    assert observer.get("calls") == 1
     assert observer.get("run_dir") == str(run_dir)
     assert observer.get("worktree") == str(expected_worktree)
     assert observer.get("fifo_path") == str(expected_fifo)
@@ -1646,11 +1664,7 @@ def _show_run_observed(
         check=False,
         timeout=timeout,
     )
-    assert observer_path.is_file() and not observer_path.is_symlink(), (
-        f"show SQLite observer did not write trace output:\n{_cli_output(result)}"
-    )
-    raw_trace = json.loads(observer_path.read_text(encoding="utf-8"))
-    assert isinstance(raw_trace, dict)
+    [raw_trace] = _observer_lines(observer_path)
     assert all(
         isinstance(key, str) and isinstance(value, bool)
         for key, value in raw_trace.items()
@@ -1658,124 +1672,83 @@ def _show_run_observed(
     return result, raw_trace
 
 
+def _settle_pause_launcher(observer: Path, release: Path) -> list[str]:
+    """Run the romper entry point under the show observer, which holds the
+    first settle of a run until the release file exists. Hand it to
+    `run_daemon`, whose run thread then pauses with the worker finished."""
+    assert SHOW_OBSERVER_SCRIPT.is_file() and not SHOW_OBSERVER_SCRIPT.is_symlink()
+    return [
+        sys.executable,
+        "-P",
+        str(SHOW_OBSERVER_SCRIPT),
+        "--mode",
+        "pause-before-settlement",
+        "--observer",
+        str(observer),
+        "--release",
+        str(release),
+        "--timeout",
+        str(CLI_TIMEOUT_SECONDS),
+        "--romper-bin",
+        str(_romper_executable()),
+        "--",
+    ]
+
+
 def test_show_uses_coherent_read_snapshot(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
+    run_daemon,
     tmp_path: Path,
 ) -> None:
-    assert SHOW_OBSERVER_SCRIPT.is_file() and not SHOW_OBSERVER_SCRIPT.is_symlink()
+    runs_env = unserved_runs_env
     prompt = "SYNTHETIC-COHERENT-SHOW-PROOF"
     running_observer_path = tmp_path.resolve() / "show-running-trace.json"
     completed_observer_path = tmp_path.resolve() / "show-completed-trace.json"
+    settle_observer_path = tmp_path.resolve() / "settle-pause.jsonl"
+    release_path = tmp_path.resolve() / "release-settle"
 
-    ready_r, ready_w = os.pipe()
-    release_r, release_w = os.pipe()
-    creator: subprocess.Popen[str] | None = None
+    daemon = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_settle_pause_launcher(settle_observer_path, release_path),
+    )
+    assert daemon.notify == "READY=1", daemon.output()
     try:
-        creator = subprocess.Popen(
-            [
-                sys.executable,
-                "-P",
-                str(SHOW_OBSERVER_SCRIPT),
-                "--mode",
-                "pause-before-settlement",
-                "--ready-fd",
-                str(ready_w),
-                "--release-fd",
-                str(release_r),
-                "--timeout",
-                str(CLI_TIMEOUT_SECONDS),
-                "--romper-bin",
-                str(_romper_executable()),
-                "--",
-                "run",
-                "create",
-                "--repo",
-                "scratch",
-                "--agent",
-                "codex",
-                "--prompt",
-                prompt,
-                "--wait",
-                "--config",
-                str(runs_env.config_path),
-                "--local-root",
-                str(runs_env.local_root),
-                "--json",
-            ],
-            cwd=runs_env.local_root,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            pass_fds=(ready_w, release_r),
+        create_result, create_payload = _cli_payload(
+            runs_env, _create_args(runs_env, prompt)
         )
-        os.close(ready_w)
-        ready_w = -1
-        os.close(release_r)
-        release_r = -1
+        assert create_result.returncode == 0, _cli_output(create_result)
+        assert prompt not in create_result.stdout
+        assert prompt not in create_result.stderr
+        run_id = create_payload.get("run_id")
+        assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), create_payload
+        assert create_payload.get("state") == "queued", create_payload
 
-        ready_line = _read_pipe_line(ready_r, timeout=CLI_TIMEOUT_SECONDS)
-        os.close(ready_r)
-        ready_r = -1
+        run_dir = runs_env.state_dir / "runs" / run_id
+        expected_worktree = run_dir / "worktree"
 
-        if not ready_line.endswith("\n"):
-            stdout, stderr = creator.communicate(timeout=CLI_TIMEOUT_SECONDS)
-            early = subprocess.CompletedProcess(
-                creator.args, creator.returncode, stdout, stderr
-            )
-            raise AssertionError(
-                f"creator exited before pre-settlement boundary:\n{_cli_output(early)}"
-            )
-
-        run_id = ready_line.strip()
-        assert RUN_ID_RE.fullmatch(run_id), f"unexpected paused run_id: {run_id!r}"
+        # The daemon's run thread holds the settle, so the worker has finished
+        # and the run is still running: show must read one coherent snapshot.
+        assert _wait_for_observer_line(
+            settle_observer_path,
+            {"call": "settle_background_run", "run_id": run_id},
+        ) == [{"call": "settle_background_run", "run_id": run_id}]
 
         running_show, running_trace = _show_run_observed(
             runs_env,
             run_id=run_id,
             observer_path=running_observer_path,
         )
-
-        _write_pipe_all(release_w, b"go\n")
-        os.close(release_w)
-        release_w = -1
-
-        create_stdout, create_stderr = creator.communicate(timeout=CLI_TIMEOUT_SECONDS)
-        create_result = subprocess.CompletedProcess(
-            creator.args,
-            creator.returncode,
-            create_stdout,
-            create_stderr,
-        )
     finally:
-        for fd in (ready_r, ready_w, release_r, release_w):
-            if fd >= 0:
-                os.close(fd)
-        if creator is not None and creator.poll() is None:
-            creator.kill()
-            creator.wait(timeout=5.0)
+        release_path.touch()
 
-    assert create_result.returncode == 0, _cli_output(create_result)
-    assert prompt not in create_result.stdout
-    assert prompt not in create_result.stderr
-    create_payload = json.loads(create_result.stdout)
-    assert isinstance(create_payload, dict)
-    assert create_payload.get("run_id") == run_id
-    assert create_payload.get("repo") == "scratch"
-    assert create_payload.get("agent") == "codex"
-    assert create_payload.get("state") == "completed"
-    assert create_payload.get("snapshot_status") == "verified"
-    assert create_payload.get("resumable") is True
-    assert create_payload.get("base_sha") == runs_env.base_sha
-    revision_sha = create_payload.get("revision_sha")
-    tree_sha = create_payload.get("tree_sha")
+    settled = _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES)
+    assert settled.get("state") == "completed", settled
+    revision_sha = settled.get("revision_sha")
+    tree_sha = settled.get("tree_sha")
     assert isinstance(revision_sha, str) and SHA40_RE.fullmatch(revision_sha)
     assert isinstance(tree_sha, str) and SHA40_RE.fullmatch(tree_sha)
     assert revision_sha != runs_env.base_sha
-
-    run_dir = runs_env.state_dir / "runs" / run_id
-    expected_worktree = run_dir / "worktree"
-    assert create_payload.get("worktree") == str(expected_worktree)
 
     completed_show, completed_trace = _show_run_observed(
         runs_env,
@@ -1853,7 +1826,7 @@ def test_show_uses_coherent_read_snapshot(
     assert completed_payload.get("started_at") == running_payload.get("started_at")
     finished_time = _parse_utc(completed_payload.get("finished_at"))
     assert running_started <= finished_time
-    assert _parse_utc(create_payload.get("finished_at")) == finished_time
+    assert completed_payload == settled
 
     completed_events = completed_payload.get("events")
     assert isinstance(completed_events, list) and len(completed_events) == 7
@@ -2027,63 +2000,50 @@ FIXTURE_OBSERVER_SCRIPT = (
 )
 
 
+def _fixture_observer_launcher(observer: Path) -> list[str]:
+    """Run the romper entry point under the codex fixture observer, which
+    records one line per worker launch. Hand it to `run_daemon`, which drives
+    every worker of that root."""
+    assert (
+        FIXTURE_OBSERVER_SCRIPT.is_file() and not FIXTURE_OBSERVER_SCRIPT.is_symlink()
+    )
+    return [
+        sys.executable,
+        "-P",
+        str(FIXTURE_OBSERVER_SCRIPT),
+        "--observer",
+        str(observer),
+        "--romper-bin",
+        str(_romper_executable()),
+        "--",
+    ]
+
+
 def _create_scratch_run_idempotent(
     runs_env: LocalRunsEnv,
     *,
     prompt: str,
     idempotency_key: str,
-    observer_path: Path,
     timeout: float = CLI_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
-    assert (
-        FIXTURE_OBSERVER_SCRIPT.is_file() and not FIXTURE_OBSERVER_SCRIPT.is_symlink()
-    )
-    return subprocess.run(
-        [
-            sys.executable,
-            "-P",
-            str(FIXTURE_OBSERVER_SCRIPT),
-            "--observer",
-            str(observer_path),
-            "--romper-bin",
-            str(_romper_executable()),
-            "--",
-            "run",
-            "create",
-            "--repo",
-            "scratch",
-            "--agent",
-            "codex",
-            "--prompt",
-            prompt,
-            "--idempotency-key",
-            idempotency_key,
-            "--wait",
-            "--config",
-            str(runs_env.config_path),
-            "--local-root",
-            str(runs_env.local_root),
-            "--json",
-        ],
-        cwd=runs_env.local_root,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
+    return runs_env.run_cli(
+        *_create_args(runs_env, prompt, "--idempotency-key", idempotency_key, "--wait"),
         timeout=timeout,
     )
 
 
-def _read_fixture_observer(
-    observer_path: Path,
-    result: subprocess.CompletedProcess[str],
-) -> dict[str, object]:
-    assert observer_path.is_file() and not observer_path.is_symlink(), (
-        f"codex fixture observer did not write output:\n{_cli_output(result)}"
-    )
-    payload = json.loads(observer_path.read_text(encoding="utf-8"))
-    assert isinstance(payload, dict), payload
-    return payload
+def _assert_one_fixture_launch(observer_path: Path, *, run_dir: Path) -> None:
+    """The observer holds exactly one worker launch, for this run's worktree
+    and home. A replay or a refusal adds no line."""
+    [launch] = _observer_lines(observer_path)
+    assert launch.get("call") == "fixture.start", launch
+    assert (launch.get("worktree"), launch.get("home")) == (
+        str(run_dir / "worktree"),
+        str(run_dir / "home"),
+    ), launch
+    argv = launch.get("argv")
+    assert isinstance(argv, list) and argv[:3] == [sys.executable, "-I", "-B"], launch
+    assert str(argv[3]).endswith("/_codex_fixture.py"), launch
 
 
 def _read_table_count(db_path: Path, table: str) -> int:
@@ -2149,23 +2109,28 @@ def _capture_replay_state(
 
 
 def test_create_idempotency_replay_and_conflict(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
+    run_daemon,
     tmp_path: Path,
 ) -> None:
+    runs_env = unserved_runs_env
     idempotency_key = "key-1"
     first_prompt = "idempotent-a"
     conflict_prompt = "different-b"
     first_digest = _prompt_digest(first_prompt)
     conflict_digest = _prompt_digest(conflict_prompt)
-    first_observer_path = tmp_path.resolve() / "idempotent-first-observer.json"
-    replay_observer_path = tmp_path.resolve() / "idempotent-replay-observer.json"
-    conflict_observer_path = tmp_path.resolve() / "idempotent-conflict-observer.json"
+    observer_path = tmp_path.resolve() / "idempotent-launches.jsonl"
+    daemon = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fixture_observer_launcher(observer_path),
+    )
+    assert daemon.notify == "READY=1", daemon.output()
 
     first_result = _create_scratch_run_idempotent(
         runs_env,
         prompt=first_prompt,
         idempotency_key=idempotency_key,
-        observer_path=first_observer_path,
     )
     assert first_result.returncode == 0, _cli_output(first_result)
     assert first_prompt not in first_result.stdout
@@ -2210,16 +2175,7 @@ def test_create_idempotency_replay_and_conflict(
     assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
     assert not snapshots_git.is_relative_to(expected_worktree)
 
-    first_observer = _read_fixture_observer(first_observer_path, first_result)
-    assert first_observer == {
-        "calls": 1,
-        "launches": [
-            {
-                "worktree": str(expected_worktree),
-                "prompt_digest": first_digest,
-            }
-        ],
-    }
+    _assert_one_fixture_launch(observer_path, run_dir=run_dir)
 
     db_path = runs_env.state_dir / "runs.sqlite3"
     assert db_path.is_file() and not db_path.is_symlink()
@@ -2364,7 +2320,6 @@ def test_create_idempotency_replay_and_conflict(
         runs_env,
         prompt=first_prompt,
         idempotency_key=idempotency_key,
-        observer_path=replay_observer_path,
     )
     assert replay_result.returncode == 0, _cli_output(replay_result)
     assert first_prompt not in replay_result.stdout
@@ -2376,8 +2331,7 @@ def test_create_idempotency_replay_and_conflict(
         key: replay_payload.get(key) for key in expected_run_fields
     } == expected_run_fields
 
-    replay_observer = _read_fixture_observer(replay_observer_path, replay_result)
-    assert replay_observer == {"calls": 0, "launches": []}
+    _assert_one_fixture_launch(observer_path, run_dir=run_dir)
     assert (
         _capture_replay_state(
             runs_env,
@@ -2398,7 +2352,6 @@ def test_create_idempotency_replay_and_conflict(
         runs_env,
         prompt=conflict_prompt,
         idempotency_key=idempotency_key,
-        observer_path=conflict_observer_path,
     )
     assert conflict_result.returncode == 1, _cli_output(conflict_result)
     assert first_prompt not in conflict_result.stdout
@@ -2414,13 +2367,7 @@ def test_create_idempotency_replay_and_conflict(
     )
     assert conflict_payload.get("run_id") in (None, run_id), conflict_payload
 
-    conflict_observer = _read_fixture_observer(conflict_observer_path, conflict_result)
-    assert conflict_observer == {"calls": 0, "launches": []}
-    assert [
-        first_observer["calls"],
-        replay_observer["calls"],
-        conflict_observer["calls"],
-    ] == [1, 0, 0]
+    _assert_one_fixture_launch(observer_path, run_dir=run_dir)
 
     assert (
         _capture_replay_state(
@@ -2459,9 +2406,11 @@ def test_create_idempotency_replay_and_conflict(
 
 
 def test_create_replays_settled_claim_without_base_ref(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
+    run_daemon,
     tmp_path: Path,
 ) -> None:
+    runs_env = unserved_runs_env
     idempotency_key = "deleted-base-ref-replay-key"
     new_key = "deleted-base-ref-new-key"
     first_prompt = "idempotent-before-deleted-ref-a"
@@ -2470,16 +2419,18 @@ def test_create_replays_settled_claim_without_base_ref(
     first_digest = _prompt_digest(first_prompt)
     conflict_digest = _prompt_digest(conflict_prompt)
     new_digest = _prompt_digest(new_prompt)
-    first_observer_path = tmp_path.resolve() / "deleted-ref-first-observer.json"
-    replay_observer_path = tmp_path.resolve() / "deleted-ref-replay-observer.json"
-    conflict_observer_path = tmp_path.resolve() / "deleted-ref-conflict-observer.json"
-    new_key_observer_path = tmp_path.resolve() / "deleted-ref-new-key-observer.json"
+    observer_path = tmp_path.resolve() / "deleted-ref-launches.jsonl"
+    daemon = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fixture_observer_launcher(observer_path),
+    )
+    assert daemon.notify == "READY=1", daemon.output()
 
     first_result = _create_scratch_run_idempotent(
         runs_env,
         prompt=first_prompt,
         idempotency_key=idempotency_key,
-        observer_path=first_observer_path,
     )
     assert first_result.returncode == 0, _cli_output(first_result)
     assert first_prompt not in first_result.stdout
@@ -2520,15 +2471,7 @@ def test_create_replays_settled_claim_without_base_ref(
     assert {
         key: first_payload.get(key) for key in expected_run_fields
     } == expected_run_fields
-    assert _read_fixture_observer(first_observer_path, first_result) == {
-        "calls": 1,
-        "launches": [
-            {
-                "worktree": str(expected_worktree),
-                "prompt_digest": first_digest,
-            }
-        ],
-    }
+    _assert_one_fixture_launch(observer_path, run_dir=run_dir)
 
     db_path = runs_env.state_dir / "runs.sqlite3"
     assert db_path.is_file() and not db_path.is_symlink()
@@ -2605,13 +2548,11 @@ def test_create_replays_settled_claim_without_base_ref(
         runs_env,
         prompt=first_prompt,
         idempotency_key=idempotency_key,
-        observer_path=replay_observer_path,
     )
     conflict_result = _create_scratch_run_idempotent(
         runs_env,
         prompt=conflict_prompt,
         idempotency_key=idempotency_key,
-        observer_path=conflict_observer_path,
     )
     replay_payload = json.loads(replay_result.stdout)
     conflict_payload = json.loads(conflict_result.stdout)
@@ -2663,14 +2604,8 @@ def test_create_replays_settled_claim_without_base_ref(
     )
     assert conflict_payload.get("run_id") in (None, run_id), conflict_payload
 
-    assert _read_fixture_observer(replay_observer_path, replay_result) == {
-        "calls": 0,
-        "launches": [],
-    }
-    assert _read_fixture_observer(conflict_observer_path, conflict_result) == {
-        "calls": 0,
-        "launches": [],
-    }
+    _assert_one_fixture_launch(observer_path, run_dir=run_dir)
+    _assert_one_fixture_launch(observer_path, run_dir=run_dir)
     assert (
         _capture_replay_state(
             runs_env,
@@ -2687,7 +2622,6 @@ def test_create_replays_settled_claim_without_base_ref(
         runs_env,
         prompt=new_prompt,
         idempotency_key=new_key,
-        observer_path=new_key_observer_path,
     )
     assert new_key_result.returncode == 1, _cli_output(new_key_result)
     assert new_prompt not in new_key_result.stdout
@@ -2699,10 +2633,7 @@ def test_create_replays_settled_claim_without_base_ref(
     assert (
         isinstance(new_key_payload.get("message"), str) and new_key_payload["message"]
     )
-    assert _read_fixture_observer(new_key_observer_path, new_key_result) == {
-        "calls": 0,
-        "launches": [],
-    }
+    _assert_one_fixture_launch(observer_path, run_dir=run_dir)
     assert (
         _capture_replay_state(
             runs_env,
@@ -3557,8 +3488,11 @@ def test_local_lifecycle_review_stop_drains_fixture_and_child_before_snapshot(
 
 
 def test_local_lifecycle_review_stop_rejects_active_foreground_wait_without_mutation(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
 ) -> None:
+    # The 3A per-run owner path, which B8 deletes. No daemon serves this
+    # root, so create takes that path.
+    runs_env = unserved_runs_env
     seeded_head = _seed_hold_scratch_repo(runs_env)
     prompt = "SYNTHETIC-REVIEW-FOREGROUND-STOP-PROOF"
     db_path = runs_env.state_dir / "runs.sqlite3"
@@ -3800,8 +3734,11 @@ def test_local_lifecycle_review_stop_rejects_active_foreground_wait_without_muta
 
 
 def test_local_lifecycle_review_stop_during_background_launch_settles_consistently(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
 ) -> None:
+    # The 3A per-run owner path, which B8 deletes. No daemon serves this
+    # root, so create takes that path.
+    runs_env = unserved_runs_env
     assert LAUNCH_GATE_SCRIPT.is_file() and not LAUNCH_GATE_SCRIPT.is_symlink()
     seeded_head = _seed_hold_scratch_repo(runs_env)
     prompt = "SYNTHETIC-REVIEW-LAUNCH-STOP-PROOF"
@@ -4220,20 +4157,28 @@ def _shown_without_events(runs_env: LocalRunsEnv, run_id: str) -> dict[str, obje
 
 
 def test_list_reports_runs_newest_first_with_filters_and_writes_nothing(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
+    run_daemon,
 ) -> None:
+    runs_env = unserved_runs_env
     # Contract: `list --json` prints {"runs": [...]}, newest created_at first
     # (run_id breaks ties). Each entry has show's fields without "events".
     # --state and --repo filter exactly. Like show, list reads one read-only
     # SQLite snapshot. That may leave SQLite's -shm index and an empty -wal
     # beside the database, but list changes no other file, including the
     # database and the audit log.
+    daemon = run_daemon(runs_env.local_root, runs_env.config_path)
+    assert daemon.notify == "READY=1", daemon.output()
     run_ids: list[str] = []
     for prompt in ("SYNTHETIC-LIST-FIRST", "SYNTHETIC-LIST-SECOND"):
         created = _create_scratch_run(runs_env, prompt)
         assert created.returncode == 0, _cli_output(created)
         run_ids.append(json.loads(created.stdout)["run_id"])
     first_id, second_id = run_ids
+    # The daemon polls the database, so stop it before reading the file tree.
+    # One read after that lets SQLite drain the WAL the kill left behind.
+    daemon.stop()
+    assert _list_runs(runs_env, "--json").returncode == 0
     before = _file_tree_state(runs_env.local_root)
 
     listed = _list_runs(runs_env, "--json")
@@ -4270,8 +4215,11 @@ def test_list_reports_runs_newest_first_with_filters_and_writes_nothing(
 
 
 def test_list_on_empty_root_and_refusals_create_no_state(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
 ) -> None:
+    # A run daemon serving this root would create the state this test
+    # checks is absent, so no daemon runs here.
+    runs_env = unserved_runs_env
     # Contract: with no database yet, list prints {"runs": []} and creates no
     # state, database, or audit log. An unknown --state is an argparse usage
     # error (exit 2). --repo needs --config, and a slug the config does not
@@ -4309,9 +4257,11 @@ def test_list_on_empty_root_and_refusals_create_no_state(
 
 
 def test_list_filters_by_repo_and_state_together(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
+    run_daemon,
     tmp_path: Path,
 ) -> None:
+    runs_env = unserved_runs_env
     # Contract: --repo keeps only that repository's runs, --state keeps only
     # runs in that state, and both together keep only runs that match both.
     # Two configs, each approving one repository, share the local root.
@@ -4322,6 +4272,16 @@ def test_list_filters_by_repo_and_state_together(
     )
     scratch_args = ("--repo", "scratch", "--config", str(runs_env.config_path))
     other_args = ("--repo", "other", "--config", str(other_config))
+    # One daemon serves the root, so its own config approves both
+    # repositories, while each create names the config that approves one.
+    daemon = run_daemon(
+        runs_env.local_root,
+        _write_runs_config(
+            runs_env.local_root / "daemon.toml",
+            {"scratch": runs_env.scratch_repo, "other": other_repo},
+        ),
+    )
+    assert daemon.notify == "READY=1", daemon.output()
 
     scratch_completed = _create_scratch_run(runs_env, "SYNTHETIC-LIST-SCRATCH")
     other_completed = runs_env.run_cli(
@@ -4392,8 +4352,11 @@ def test_list_filters_by_repo_and_state_together(
 
 
 def test_list_on_database_without_tables_lists_nothing(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
 ) -> None:
+    # A run daemon serving this root would create the state this test
+    # checks is absent, so no daemon runs here.
+    runs_env = unserved_runs_env
     # Contract: a writer creates the database file before its first schema
     # transaction. If it stops in between, list on that empty file prints no
     # runs, exits 0, and changes no file.
@@ -4426,10 +4389,13 @@ def test_list_on_database_without_tables_lists_nothing(
     ],
 )
 def test_list_refuses_unsafe_database_files_without_printing_runs(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
     name: str,
     unsafe: str,
 ) -> None:
+    # A run daemon serving this root would create the state this test
+    # checks is absent, so no daemon runs here.
+    runs_env = unserved_runs_env
     # Contract: list refuses a database or SQLite sidecar that is not a private
     # single-link regular file. It exits 1, prints no run, and changes no file.
     created = _create_scratch_run(runs_env, "SYNTHETIC-LIST-UNSAFE-STORE")
@@ -4736,8 +4702,11 @@ def test_stop_fails_closed_on_unsafe_worktree_entry(
 
 
 def test_stop_unknown_or_invalid_run_id_creates_no_database(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
 ) -> None:
+    # A run daemon serving this root would create the state this test
+    # checks is absent, so no daemon runs here.
+    runs_env = unserved_runs_env
     unknown, unknown_payload = _cli_payload(
         runs_env, _run_id_args(runs_env, "stop", "0123456789abcdef")
     )
@@ -4782,8 +4751,11 @@ def test_stop_kills_held_fixture_group_that_ignores_cancel(
 
 
 def test_wait_timeout_kills_held_fixture_group_that_ignores_cancel(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
 ) -> None:
+    # The 3A in-process --wait path, which B8 deletes: its fixture timeout is
+    # 10 s, where the daemon's background timeout is 50 s.
+    runs_env = unserved_runs_env
     _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
     pids: dict[str, int] | None = None
     try:
@@ -4900,8 +4872,11 @@ def _json_payload(result: subprocess.CompletedProcess[str]) -> dict[str, object]
 
 
 def test_owner_sigterm_kills_fixture_group_and_fails_run(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
 ) -> None:
+    # The 3A per-run owner path, which B8 deletes. No daemon serves this
+    # root, so create takes that path.
+    runs_env = unserved_runs_env
     _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
     run_id: str | None = None
     pids: dict[str, int] | None = None
@@ -4931,8 +4906,11 @@ def test_owner_sigterm_kills_fixture_group_and_fails_run(
 
 
 def test_owner_unexpected_error_fails_run_and_kills_fixture_group(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
 ) -> None:
+    # The 3A per-run owner path, which B8 deletes. No daemon serves this
+    # root, so create takes that path.
+    runs_env = unserved_runs_env
     _seed_hold_scratch_repo(runs_env)
     creator = _spawn_gated_cli(
         runs_env,
@@ -4972,8 +4950,11 @@ def test_owner_unexpected_error_fails_run_and_kills_fixture_group(
 
 
 def test_owner_sigterm_after_settle_keeps_the_verified_snapshot(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
 ) -> None:
+    # The 3A per-run owner path, which B8 deletes. No daemon serves this
+    # root, so create takes that path.
+    runs_env = unserved_runs_env
     _seed_hold_scratch_repo(runs_env)
     creator = _spawn_gated_cli(
         runs_env,
@@ -5015,8 +4996,11 @@ def test_owner_sigterm_after_settle_keeps_the_verified_snapshot(
 
 
 def test_owner_sigterm_before_settle_commit_clears_staged_refs(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
 ) -> None:
+    # The 3A per-run owner path, which B8 deletes. No daemon serves this
+    # root, so create takes that path.
+    runs_env = unserved_runs_env
     _seed_hold_scratch_repo(runs_env)
     creator = _spawn_gated_cli(
         runs_env,
@@ -5070,9 +5054,12 @@ def _paused_run_id(runs_env: LocalRunsEnv) -> str:
 
 @pytest.mark.parametrize("lock_name", ["launch.lock", "owner.lock"])
 def test_stop_lock_probe_never_fails_an_exclusive_lock(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
     lock_name: str,
 ) -> None:
+    # The 3A per-run owner path, which B8 deletes. No daemon serves this
+    # root, so create takes that path.
+    runs_env = unserved_runs_env
     gate = _GatePipes()
     if lock_name == "launch.lock":
         hooks: dict[str, object] = {"gate": gate, "pause_at": "exclusive-lock"}
@@ -5116,8 +5103,11 @@ def test_stop_lock_probe_never_fails_an_exclusive_lock(
 
 
 def test_stop_waits_for_owner_that_starts_between_probe_and_row_read(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
 ) -> None:
+    # The 3A per-run owner path, which B8 deletes. No daemon serves this
+    # root, so create takes that path.
+    runs_env = unserved_runs_env
     _seed_hold_scratch_repo(runs_env)
     launch_gate, owner_gate, stop_gate = _GatePipes(), _GatePipes(), _GatePipes()
     creator = _spawn_gated_cli(
@@ -5180,8 +5170,11 @@ def _spawn_cli(runs_env: LocalRunsEnv, cli_args: list[str]) -> subprocess.Popen[
 
 
 def test_stop_waits_through_a_slow_create_preflight(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
 ) -> None:
+    # The 3A per-run owner path, which B8 deletes. No daemon serves this
+    # root, so create takes that path.
+    runs_env = unserved_runs_env
     _seed_hold_scratch_repo(runs_env)
     gate = _GatePipes()
     creator = _spawn_gated_cli(
@@ -5221,8 +5214,11 @@ def test_stop_waits_through_a_slow_create_preflight(
 
 
 def test_background_replay_returns_the_existing_run_and_state(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
 ) -> None:
+    # The 3A per-run owner path, which B8 deletes. No daemon serves this
+    # root, so create takes that path.
+    runs_env = unserved_runs_env
     _seed_hold_scratch_repo(runs_env)
     prompt = "SYNTHETIC-BACKGROUND-REPLAY"
     key_args = ("--idempotency-key", "replay-key-1")
@@ -5275,7 +5271,12 @@ def test_background_replay_returns_the_existing_run_and_state(
         _kill_leftover_group(pids)
 
 
-def test_completed_replay_ignores_the_claiming_mode(runs_env: LocalRunsEnv) -> None:
+def test_completed_replay_ignores_the_claiming_mode(
+    unserved_runs_env: LocalRunsEnv,
+) -> None:
+    # The 3A per-run owner path, which B8 deletes. No daemon serves this
+    # root, so create takes that path.
+    runs_env = unserved_runs_env
     background_args = ("--idempotency-key", "claimed-in-background")
     background_id = _start_background_run(
         runs_env, "SYNTHETIC-CROSS-MODE-A", *background_args
@@ -5306,8 +5307,11 @@ def test_completed_replay_ignores_the_claiming_mode(runs_env: LocalRunsEnv) -> N
 
 
 def test_stop_refuses_an_active_run_stored_before_execution_mode(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
 ) -> None:
+    # The 3A per-run owner path, which B8 deletes. No daemon serves this
+    # root, so create takes that path.
+    runs_env = unserved_runs_env
     _seed_hold_scratch_repo(runs_env)
     db_path = runs_env.state_dir / "runs.sqlite3"
     creator = _spawn_cli(

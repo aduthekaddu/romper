@@ -19,30 +19,32 @@ GROUP_WRITE_HOOKS = {
 }
 
 
-def _write_observer(observer_path: Path, payload: dict[str, object]) -> None:
-    observer_path.write_text(
-        json.dumps(payload, sort_keys=True),
-        encoding="utf-8",
-    )
+def _append_observer_line(observer_path: Path, payload: dict[str, object]) -> None:
+    """Append one JSON line and sync it, so a later SIGKILL keeps the record."""
+    with observer_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
-def _install_complete_run_store_error(observer_path: Path) -> None:
+def _install_settle_store_error(observer_path: Path) -> None:
+    """Fail the first settle of a run, as a storage error would."""
     from romper.runs import RunError
     from romper.runs.store import RunStore
 
-    original_complete_run = RunStore.complete_run
-    signature = inspect.signature(original_complete_run)
+    original_settle = RunStore.settle_background_run
+    signature = inspect.signature(original_settle)
     calls = 0
 
-    def wrapped_complete_run(self: object, *args: object, **kwargs: object) -> object:
+    def wrapped_settle(self: object, *args: object, **kwargs: object) -> object:
         nonlocal calls
         calls += 1
         bound = signature.bind(self, *args, **kwargs)
         bound.apply_defaults()
-        _write_observer(
+        _append_observer_line(
             observer_path,
             {
-                "fault": "complete_run_store_error",
+                "fault": "settle_store_error",
                 "calls": calls,
                 "run_id": bound.arguments.get("run_id"),
                 "turn_id": bound.arguments.get("turn_id"),
@@ -56,17 +58,9 @@ def _install_complete_run_store_error(observer_path: Path) -> None:
                 SYNTHETIC_STORE_ERROR_CODE,
                 SYNTHETIC_STORE_ERROR_MESSAGE,
             )
-        return original_complete_run(self, *args, **kwargs)
+        return original_settle(self, *args, **kwargs)
 
-    RunStore.complete_run = wrapped_complete_run  # type: ignore[method-assign]
-
-
-def _append_observer_line(observer_path: Path, payload: dict[str, object]) -> None:
-    """Append one JSON line and sync it, so a later SIGKILL keeps the record."""
-    with observer_path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(payload, sort_keys=True) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+    RunStore.settle_background_run = wrapped_settle  # type: ignore[method-assign]
 
 
 def _install_settle_then_raise(observer_path: Path) -> None:
@@ -253,7 +247,7 @@ def _install_capture_create_fifo(observer_path: Path) -> None:
         if calls == 1:
             os.mkfifo(fifo_path, 0o600)
         fifo_info = fifo_path.lstat()
-        _write_observer(
+        _append_observer_line(
             observer_path,
             {
                 "fault": "capture_create_fifo",
@@ -287,7 +281,7 @@ def _install_group_write_after(observer_path: Path, fault: str, target: Path) ->
         if not fired:
             fired = True
             target.chmod(stat.S_IMODE(target.lstat().st_mode) | stat.S_IWGRP)
-            _write_observer(
+            _append_observer_line(
                 observer_path,
                 {
                     "fault": fault,
@@ -316,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
         "--fault",
         required=True,
         choices=(
-            "complete_run_store_error",
+            "settle_store_error",
             "capture_create_fifo",
             "settle_then_raise",
             "record_claims",
@@ -338,8 +332,8 @@ def main(argv: list[str] | None = None) -> int:
             f"installed romper console script not found: {parsed.romper_bin}"
         )
 
-    if parsed.fault == "complete_run_store_error":
-        _install_complete_run_store_error(parsed.observer)
+    if parsed.fault == "settle_store_error":
+        _install_settle_store_error(parsed.observer)
     elif parsed.fault == "capture_create_fifo":
         _install_capture_create_fifo(parsed.observer)
     elif parsed.fault == "settle_then_raise":

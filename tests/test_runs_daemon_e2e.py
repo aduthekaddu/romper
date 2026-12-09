@@ -6,13 +6,12 @@ import os
 import sqlite3
 import stat
 import subprocess
-import sys
 import time
 from pathlib import Path
 
 import pytest
+from conftest import assert_no_per_run_lock
 from test_runs_core_e2e import (
-    FAULT_DRIVER_SCRIPT,
     FIXTURE_PARTIAL_FILE,
     STUBBORN_HOLD,
     TERMINAL_RUN_STATES,
@@ -21,16 +20,18 @@ from test_runs_core_e2e import (
     _cli_output,
     _cli_payload,
     _create_args,
+    _fault_launcher,
     _git_store,
     _kill_leftover_group,
+    _observer_lines,
     _prompt_digest,
     _ref_exists,
-    _romper_executable,
     _run_git_bytes,
     _run_id_args,
     _seed_hold_scratch_repo,
     _start_background_run,
     _wait_for_hold_ready,
+    _wait_for_observer_line,
     _wait_for_run_state,
     _wait_group_gone,
 )
@@ -97,43 +98,15 @@ STORE_V0_STATEMENTS = (
 )
 
 
+@pytest.fixture
+def runs_env(unserved_runs_env: LocalRunsEnv) -> LocalRunsEnv:
+    """Each test here starts its own daemon, with its own launcher, or checks
+    what happens with none."""
+    return unserved_runs_env
+
+
 def _start(run_daemon, runs_env: LocalRunsEnv, **kwargs: object):
     return run_daemon(runs_env.local_root, runs_env.config_path, **kwargs)
-
-
-def _fault_launcher(
-    fault: str, observer: Path, target: Path | None = None
-) -> list[str]:
-    return [
-        sys.executable,
-        "-P",
-        str(FAULT_DRIVER_SCRIPT),
-        "--fault",
-        fault,
-        "--observer",
-        str(observer),
-        "--romper-bin",
-        str(_romper_executable()),
-        *(["--target", str(target)] if target is not None else []),
-        "--",
-    ]
-
-
-def _observer_lines(observer: Path) -> list[dict[str, object]]:
-    return [json.loads(line) for line in observer.read_text("utf-8").splitlines()]
-
-
-def _wait_for_observer_line(
-    observer: Path, expected: dict[str, object], *, timeout: float = 30.0
-) -> list[dict[str, object]]:
-    """Wait until the observer holds a line with every expected field."""
-    deadline = time.monotonic() + timeout
-    while True:
-        lines = _observer_lines(observer) if observer.exists() else []
-        if any(expected.items() <= line.items() for line in lines):
-            return lines
-        assert time.monotonic() < deadline, (expected, lines)
-        time.sleep(0.05)
 
 
 def _error_code(result: subprocess.CompletedProcess[str]) -> object:
@@ -210,17 +183,6 @@ def _assert_no_raw_prompt_on_disk(
     )
 
 
-def _assert_no_per_run_lock(runs_env: LocalRunsEnv) -> None:
-    """A daemon run takes no per-run lock: only the per-run owner path creates
-    launch.lock and owner.lock, in the run directory."""
-    locks = sorted(
-        str(path)
-        for name in ("launch.lock", "owner.lock")
-        for path in runs_env.local_root.rglob(name)
-    )
-    assert locks == [], locks
-
-
 def _assert_trusted_snapshot(runs_env: LocalRunsEnv, run: dict[str, object]) -> Path:
     snapshots_git = _run_dir(runs_env, str(run["run_id"])) / "snapshots.git"
 
@@ -269,7 +231,7 @@ def test_daemon_signals_ready_and_runs_a_queued_run(
     ).splitlines() == ["README.md", "fixture-output.txt"]
     run_dir = _run_dir(runs_env, run_id)
     assert sorted(path.name for path in run_dir.iterdir()) == DAEMON_RUN_ENTRIES
-    _assert_no_per_run_lock(runs_env)
+    assert_no_per_run_lock(runs_env.local_root)
     _assert_no_raw_prompt_on_disk(runs_env, prompt, snapshots_git)
     assert daemon.proc.poll() is None, daemon.output()
 

@@ -135,7 +135,9 @@ def _run_files(local_root: Path, run_id: object) -> dict[str, object]:
     }
 
 
-def test_create_pins_configured_base_ref_not_source_head(local_root: Path) -> None:
+def test_create_pins_configured_base_ref_not_source_head(
+    local_root: Path, run_daemon
+) -> None:
     repo = local_root / "repos" / "scratch"
     main_sha = _seed_scratch_repo(repo, ceiling=local_root)
     _git(repo, local_root, "switch", "--quiet", "-c", "wip")
@@ -150,6 +152,8 @@ def test_create_pins_configured_base_ref_not_source_head(local_root: Path) -> No
         local_root,
         {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
     )
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
 
     result, payload = _create(local_root, config, "scratch")
 
@@ -167,6 +171,7 @@ def test_create_pins_configured_base_ref_not_source_head(local_root: Path) -> No
 
 def test_background_create_pins_configured_base_ref_not_source_head(
     local_root: Path,
+    run_daemon,
 ) -> None:
     repo = local_root / "repos" / "scratch"
     main_sha = _seed_scratch_repo(repo, ceiling=local_root)
@@ -177,6 +182,8 @@ def test_background_create_pins_configured_base_ref_not_source_head(
         local_root,
         {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
     )
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
 
     result, payload = _create(local_root, config, "scratch", wait=False)
 
@@ -274,7 +281,9 @@ def test_create_refuses_base_ref_missing_from_repo(local_root: Path) -> None:
     )
 
 
-def test_create_selects_among_several_configured_repos(local_root: Path) -> None:
+def test_create_selects_among_several_configured_repos(
+    local_root: Path, run_daemon
+) -> None:
     alpha = local_root / "repos" / "alpha"
     alpha_sha = _seed_scratch_repo(alpha, ceiling=local_root)
     beta = local_root / "repos" / "beta"
@@ -289,6 +298,8 @@ def test_create_selects_among_several_configured_repos(local_root: Path) -> None
             "beta": {"path": str(beta), "base_ref": "refs/tags/v1"},
         },
     )
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
 
     alpha_result, alpha_run = _create(local_root, config, "alpha")
     beta_result, beta_run = _create(local_root, config, "beta")
@@ -332,7 +343,9 @@ def test_create_selects_among_several_configured_repos(local_root: Path) -> None
     ]
 
 
-def test_idempotency_key_conflicts_when_base_ref_changes(local_root: Path) -> None:
+def test_idempotency_key_conflicts_when_base_ref_changes(
+    local_root: Path, run_daemon
+) -> None:
     repo = local_root / "repos" / "scratch"
     main_sha = _seed_scratch_repo(repo, ceiling=local_root)
     _git(repo, local_root, "branch", "release")
@@ -341,6 +354,8 @@ def test_idempotency_key_conflicts_when_base_ref_changes(local_root: Path) -> No
         local_root,
         {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
     )
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
     first_result, first = _create(local_root, config, "scratch", *key)
     assert _outcome(first_result, first) == _completed("scratch", main_sha), (
         _cli_output(first_result)

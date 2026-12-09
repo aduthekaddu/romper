@@ -2,7 +2,6 @@ import json
 import os
 import sqlite3
 import subprocess
-from pathlib import Path
 
 import pytest
 from test_runs_core_e2e import (
@@ -11,34 +10,16 @@ from test_runs_core_e2e import (
     _create_scratch_run,
     _file_tree_state,
     _run_id_args,
-    _seed_scratch_repo,
-    _write_runs_config,
 )
 
 from romper.runs import RunError
 from romper.runs.layout import RunsLayout
 from romper.runs.store import RunStore
 
+pytest_plugins = ["test_runs_core_e2e"]
+
 MAX_CURSOR = 2**63 - 1
 SQLITE_INDEX_FILES = {"state", "state/runs.sqlite3-shm", "state/runs.sqlite3-wal"}
-
-
-@pytest.fixture
-def runs_env(tmp_path: Path) -> LocalRunsEnv:
-    local_root = tmp_path.resolve() / "local-root"
-    local_root.mkdir(mode=0o700)
-    local_root.chmod(0o700)
-    scratch_repo = local_root / "repos" / "scratch"
-    base_sha = _seed_scratch_repo(scratch_repo, ceiling=local_root)
-    config_path = _write_runs_config(
-        local_root / "romper.toml", {"scratch": scratch_repo}
-    )
-    return LocalRunsEnv(
-        local_root=local_root,
-        config_path=config_path,
-        scratch_repo=scratch_repo,
-        base_sha=base_sha,
-    )
 
 
 def _events(
@@ -77,6 +58,18 @@ def _append_synthetic_events(runs_env: LocalRunsEnv, run_id: str, total: int) ->
         conn.close()
 
 
+def _quiet_completed_run(runs_env: LocalRunsEnv, run_daemon, prompt: str) -> str:
+    """One completed daemon run, with its daemon stopped afterwards, so the
+    local root stops changing before a read-only check. One read after the
+    kill lets SQLite drain the WAL the daemon left behind."""
+    daemon = run_daemon(runs_env.local_root, runs_env.config_path)
+    assert daemon.notify == "READY=1", daemon.output()
+    run_id = _completed_run(runs_env, prompt)
+    daemon.stop()
+    assert _events(runs_env, run_id).returncode == 0
+    return run_id
+
+
 def _read_only_state(runs_env: LocalRunsEnv) -> dict[str, tuple[object, ...]]:
     """The local root's files, minus the index a SQLite reader may leave."""
     return {
@@ -86,14 +79,17 @@ def _read_only_state(runs_env: LocalRunsEnv) -> dict[str, tuple[object, ...]]:
     }
 
 
-def test_events_pages_in_seq_order_with_cursor(runs_env: LocalRunsEnv) -> None:
+def test_events_pages_in_seq_order_with_cursor(
+    unserved_runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    runs_env = unserved_runs_env
     # Contract: `events --json` prints {"run_id", "events", "next_cursor",
     # "has_more"}. events holds show's events with seq > --after-seq, in seq
     # order, at most --limit of them. next_cursor is the last seq on the page,
     # or --after-seq when the page is empty. has_more says whether a later
     # event exists. events reads only, so it writes no audit record and
     # changes no file.
-    run_id = _completed_run(runs_env, "SYNTHETIC-EVENTS-PAGES")
+    run_id = _quiet_completed_run(runs_env, run_daemon, "SYNTHETIC-EVENTS-PAGES")
     shown = _shown_events(runs_env, run_id)
     total = len(shown)
     assert [event["seq"] for event in shown] == list(range(1, total + 1)), shown
@@ -183,8 +179,10 @@ def test_events_pages_in_seq_order_with_cursor(runs_env: LocalRunsEnv) -> None:
 
 
 def test_events_refuses_bad_cursor_limit_and_unknown_run(
-    runs_env: LocalRunsEnv,
+    unserved_runs_env: LocalRunsEnv,
+    run_daemon,
 ) -> None:
+    runs_env = unserved_runs_env
     # Contract: a bad --after-seq exits 1 with invalid_cursor, a --limit
     # outside 1 to 1000 with invalid_limit, and an unknown run with
     # run_not_found. No refusal prints events or writes a file: an empty root
@@ -195,7 +193,7 @@ def test_events_refuses_bad_cursor_limit_and_unknown_run(
     assert json.loads(empty.stdout)["error"] == "run_not_found", empty.stdout
     assert not runs_env.state_dir.exists()
 
-    run_id = _completed_run(runs_env, "SYNTHETIC-EVENTS-REFUSALS")
+    run_id = _quiet_completed_run(runs_env, run_daemon, "SYNTHETIC-EVENTS-REFUSALS")
     audit_before = runs_env.audit_log.read_bytes()
     files_before = _read_only_state(runs_env)
 
