@@ -7,11 +7,13 @@ reaped child process. Provides no configurable program or production sandbox.
 import json
 import os
 import selectors
+import signal
 import subprocess
 import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import IO
 
 from romper.runs import RunError
 
@@ -19,6 +21,8 @@ _FIXTURE_SCRIPT = Path(__file__).resolve().with_name("_codex_fixture.py")
 FIXTURE_TIMEOUT_SECONDS = 10.0
 BACKGROUND_FIXTURE_TIMEOUT_SECONDS = 50.0
 CANCEL_GRACE_SECONDS = 8.0
+GROUP_TERM_GRACE_SECONDS = 2.0
+GROUP_REAP_TIMEOUT_SECONDS = 3.0
 STOP_POLL_INTERVAL_SECONDS = 0.05
 MAX_FRAME_BYTES = 64 * 1024
 MAX_FRAMES = 64
@@ -105,29 +109,53 @@ def _send_frame(proc: subprocess.Popen[bytes], payload: dict[str, object]) -> No
         raise RunError("worker_failed", "failed writing to codex fixture") from None
 
 
-def _reap_process(proc: subprocess.Popen[bytes]) -> None:
-    for stream in (proc.stdin, proc.stdout, proc.stderr):
-        if stream is not None:
-            try:
-                stream.close()
-            except OSError:
-                pass
-    if proc.poll() is None:
+def _close_stream(stream: IO[bytes] | None) -> None:
+    if stream is not None:
         try:
-            proc.terminate()
+            stream.close()
         except OSError:
             pass
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            pass
-    if proc.poll() is None:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+
+
+def _signal_group(proc: subprocess.Popen[bytes], signum: int) -> None:
+    # Popen sets returncode only when it reaps the leader. An unreaped leader
+    # keeps its PID, and so the group ID, from reuse by another process.
+    if proc.returncode is not None:
+        return
     try:
-        proc.wait(timeout=3.0)
+        os.killpg(proc.pid, signum)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _await_leader_exit(proc: subprocess.Popen[bytes], timeout: float) -> None:
+    # The fixture's stdout pipe is open only in the fixture itself, so EOF
+    # marks its exit without reaping it.
+    if proc.stdout is None or proc.stdout.closed:
+        return
+    fd = proc.stdout.fileno()
+    deadline = time.monotonic() + timeout
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while (remaining := deadline - time.monotonic()) > 0:
+            if selector.select(timeout=remaining):
+                try:
+                    if not os.read(fd, 4096):
+                        return
+                except OSError:
+                    return
+
+
+def _reap_process_group(proc: subprocess.Popen[bytes]) -> None:
+    _close_stream(proc.stdin)
+    _signal_group(proc, signal.SIGTERM)
+    if proc.returncode is None:
+        _await_leader_exit(proc, GROUP_TERM_GRACE_SECONDS)
+    _signal_group(proc, signal.SIGKILL)
+    _close_stream(proc.stdout)
+    _close_stream(proc.stderr)
+    try:
+        proc.wait(timeout=GROUP_REAP_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         pass
 
@@ -236,7 +264,7 @@ class CodexFixtureSession:
         except BaseException:
             if reader is not None:
                 reader.close()
-            _reap_process(proc)
+            _reap_process_group(proc)
             raise
 
     def close(self) -> None:
@@ -244,7 +272,7 @@ class CodexFixtureSession:
             return
         self._closed = True
         self.reader.close()
-        _reap_process(self.proc)
+        _reap_process_group(self.proc)
 
     def verify_exited(self) -> None:
         if not self._verified_exit or self.proc.poll() != 0:
