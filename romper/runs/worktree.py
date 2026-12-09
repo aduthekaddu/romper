@@ -1621,6 +1621,15 @@ def prepare_run_workspace(
             "invalid_repo",
             f"source repository {base_ref} moved while seeding snapshot store",
         )
+    _run_git_bytes(
+        "--git-dir",
+        str(snapshots_git),
+        "update-ref",
+        "refs/romper/base",
+        base_sha,
+        cwd=run_dir,
+        ceiling=ceiling,
+    )
     validate_base_tree(snapshots_git, base_sha, layout, preflight_source=False)
 
     worktree = run_dir / WORKTREE
