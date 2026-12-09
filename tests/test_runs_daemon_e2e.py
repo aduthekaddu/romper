@@ -141,6 +141,42 @@ def _error_code(result: subprocess.CompletedProcess[str]) -> object:
         return None
 
 
+def _queue_runs_for_no_daemon(runs_env: LocalRunsEnv, prompts: list[str]) -> list[str]:
+    """Queue daemon runs that no daemon claims yet: hold the daemon lock, as a
+    busy daemon would, while create runs."""
+    runs_env.state_dir.mkdir(mode=0o700, exist_ok=True)
+    lock_fd = os.open(
+        runs_env.state_dir / "daemon.lock",
+        os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        run_ids = []
+        for prompt in prompts:
+            result, created = _cli_payload(runs_env, _create_args(runs_env, prompt))
+            assert result.returncode == 0, _cli_output(result)
+            assert created["state"] == "queued", created
+            run_ids.append(str(created["run_id"]))
+        return run_ids
+    finally:
+        os.close(lock_fd)
+
+
+def _set_run_column(
+    runs_env: LocalRunsEnv, run_id: str, column: str, value: str
+) -> None:
+    """Write one stored value the CLI never writes, as a damaged store would."""
+    conn = sqlite3.connect(runs_env.state_dir / "runs.sqlite3")
+    try:
+        with conn:
+            conn.execute(
+                f"UPDATE runs SET {column} = ? WHERE run_id = ?", (value, run_id)
+            )
+    finally:
+        conn.close()
+
+
 def _run_dir(runs_env: LocalRunsEnv, run_id: str) -> Path:
     return runs_env.state_dir / "runs" / run_id
 
@@ -246,6 +282,21 @@ def test_daemon_fails_a_claimed_run_whose_thread_cannot_start(
     )
     assert result.returncode == 0, _cli_output(result)
     assert completed["state"] == "completed", completed
+
+
+def test_daemon_fails_a_run_with_an_invalid_stored_timestamp(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    [run_id] = _queue_runs_for_no_daemon(runs_env, ["SYNTHETIC-DAEMON-BAD-TIME"])
+    _set_run_column(runs_env, run_id, "created_at", "not-a-timestamp")
+    daemon = _start(run_daemon, runs_env)
+    assert daemon.notify == "READY=1", daemon.output()
+
+    shown = _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES, timeout=15)
+    assert shown["state"] == "failed", shown
+    assert shown["events"][-1]["type"] == "run.finished", shown
+    assert shown["events"][-1]["payload"]["reason"] == "run_failed", shown
+    assert daemon.proc.poll() is None, daemon.output()
 
 
 def test_second_daemon_refuses_same_root(runs_env: LocalRunsEnv, run_daemon) -> None:
@@ -500,27 +551,9 @@ def test_daemon_keeps_verified_refs_when_an_error_follows_the_settle_commit(
 def test_daemon_claims_queued_runs_oldest_first(
     runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:
-    # Hold the daemon lock, as a busy daemon would, so create queues runs
-    # that no daemon has claimed yet.
-    runs_env.state_dir.mkdir(mode=0o700)
-    lock_fd = os.open(
-        runs_env.state_dir / "daemon.lock",
-        os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
-        0o600,
+    run_ids = _queue_runs_for_no_daemon(
+        runs_env, [f"SYNTHETIC-DAEMON-FIFO-{n}" for n in range(3)]
     )
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        run_ids = []
-        for n in range(3):
-            result, created = _cli_payload(
-                runs_env, _create_args(runs_env, f"SYNTHETIC-DAEMON-FIFO-{n}")
-            )
-            assert result.returncode == 0, _cli_output(result)
-            assert created["state"] == "queued", created
-            run_ids.append(str(created["run_id"]))
-    finally:
-        os.close(lock_fd)
-
     observer = tmp_path / "claims.jsonl"
     daemon = _start(
         run_daemon, runs_env, launcher=_fault_launcher("record_claims", observer)
