@@ -54,8 +54,9 @@ class RunDaemon:
 
 
 def assert_no_per_run_lock(local_root: Path) -> None:
-    """A run takes no per-run lock. The daemon lock alone says who owns a run,
-    so nothing may bring back launch.lock or owner.lock in a run directory."""
+    """No run takes an owner lock. The daemon lock alone says who owns a run,
+    and a run's worker.lock only says whether its worker can still write, so
+    nothing may bring back launch.lock or owner.lock in a run directory."""
     locks = sorted(
         str(path)
         for name in ("launch.lock", "owner.lock")

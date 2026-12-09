@@ -1,6 +1,5 @@
 """Local-root fixture run manager: the CLI side of a daemon-owned run."""
 
-import fcntl
 import hashlib
 import json
 import os
@@ -18,7 +17,7 @@ from romper.runs import (
     valid_sha40,
 )
 from romper.runs.audit import digest_text
-from romper.runs.layout import WORKTREE, RunsLayout
+from romper.runs.layout import WORKTREE, RunsLayout, lock_is_held
 from romper.runs.store import RunStore
 from romper.runs.worktree import resolve_source_repo
 
@@ -58,13 +57,7 @@ class LockState(Enum):
 
 
 def _probe_lock(lock_fd: int) -> LockState:
-    """A shared probe: it never takes a lock an exclusive holder has."""
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return LockState.HELD
-    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-    return LockState.RELEASED
+    return LockState.HELD if lock_is_held(lock_fd) else LockState.RELEASED
 
 
 class _MonotonicClock:

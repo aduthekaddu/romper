@@ -160,6 +160,25 @@ class RunsAudit:
             record["idempotency_key"] = _digest_key(idempotency_key)
         self.append(record)
 
+    def record_recovery(
+        self, *, run_id: str, repo: str, outcome: str, reason: str | None
+    ) -> str:
+        """Record how the daemon settled a run an earlier daemon left active.
+        It is written before the row changes, so nothing settles unrecorded."""
+        timestamp = datetime.now(UTC).isoformat()
+        record: dict[str, object] = {
+            "time": timestamp,
+            "actor": "daemon",
+            "action": "recover",
+            "outcome": outcome,
+            "run_id": run_id,
+            "repo": repo,
+        }
+        if reason is not None:
+            record["reason"] = reason
+        self.append(record)
+        return timestamp
+
     def record_stop(self, *, run_id: str, repo: str) -> str:
         timestamp = datetime.now(UTC).isoformat()
         self.append(

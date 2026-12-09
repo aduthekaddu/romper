@@ -1,4 +1,4 @@
-"""`romper run daemon` owns queued local runs beside the per-run owner."""
+"""`romper run daemon` owns every local fixture run under its root."""
 
 import fcntl
 import json
@@ -47,7 +47,8 @@ from test_runs_core_e2e import (
 
 pytest_plugins = ["test_runs_core_e2e"]
 
-DAEMON_RUN_ENTRIES = ["home", "snapshots.git", "worktree"]
+# A settled run keeps the lock file its worker held while it could write.
+DAEMON_RUN_ENTRIES = ["home", "snapshots.git", "worker.lock", "worktree"]
 
 # The schema 3A and #39 leave behind, at user_version 0.
 STORE_V0_STATEMENTS = (

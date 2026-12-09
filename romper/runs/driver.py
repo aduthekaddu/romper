@@ -5,6 +5,7 @@ snapshot and the settle through their modules, so a test can patch one
 attribute for each.
 """
 
+import fcntl
 import os
 from datetime import UTC, datetime
 
@@ -24,6 +25,24 @@ class MonotonicClock:
         return current.isoformat()
 
 
+def take_worker_lock(layout: RunsLayout, run_dir_fd: int) -> int:
+    """Take the run's worker lock before its first worker starts. The worker
+    inherits this descriptor, so the lock stays held until every process that
+    can still write to the run directory is gone."""
+    lock_fd = layout.open_worker_lock(run_dir_fd, create=True)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock_fd)
+        raise RunError(
+            "worker_unavailable", "another worker still holds this run"
+        ) from None
+    except BaseException:
+        os.close(lock_fd)
+        raise
+    return lock_fd
+
+
 def drive_turn(
     layout: RunsLayout,
     runs: store.RunStore,
@@ -34,11 +53,12 @@ def drive_turn(
     base_sha: str,
     prompt_digest: dict[str, int | str],
     clock: MonotonicClock,
+    lock_fd: int,
 ) -> None:
     """Run the fixture turn, polling for stop, then snapshot and settle."""
     run_dir = layout.run_dir(run_id)
     session = codex.CodexFixtureSession.start(
-        worktree=run_dir / WORKTREE, home_dir=run_dir / HOME
+        worktree=run_dir / WORKTREE, home_dir=run_dir / HOME, lock_fd=lock_fd
     )
     try:
         runs.mark_running(
@@ -111,6 +131,7 @@ def drive_claimed_run(
     runs = store.RunStore(layout)
     clock = MonotonicClock()
     run_dir_fd: int | None = None
+    lock_fd: int | None = None
     try:
         # Stored values are parsed here, inside the handler, so a bad one
         # settles the run failed instead of ending the thread.
@@ -129,6 +150,7 @@ def drive_claimed_run(
             run_dir_fd, run_dir, src_git_dir, repo.base_ref, claim.base_sha, layout
         )
         runs.mark_worktree_ready(claim.run_id)
+        lock_fd = take_worker_lock(layout, run_dir_fd)
         drive_turn(
             layout,
             runs,
@@ -138,6 +160,7 @@ def drive_claimed_run(
             base_sha=claim.base_sha,
             prompt_digest=claim.prompt_digest,
             clock=clock,
+            lock_fd=lock_fd,
         )
     except RunError as error:
         fail_run(runs, claim.run_id, claim.turn_id, error.code, clock)
@@ -145,6 +168,8 @@ def drive_claimed_run(
         fail_run(runs, claim.run_id, claim.turn_id, "run_failed", clock)
         raise
     finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
         if run_dir_fd is not None:
             os.close(run_dir_fd)
 

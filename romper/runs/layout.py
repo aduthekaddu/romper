@@ -1,5 +1,6 @@
 """Where run data lives on disk, and who must own it."""
 
+import fcntl
 import os
 import stat
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ SNAPSHOTS = "snapshots.git"
 
 _STATE_DIR = "state"
 _DAEMON_LOCK = "daemon.lock"
+_WORKER_LOCK = "worker.lock"
 _RUNS_DIR = "runs"
 _LOGS_DIR = "logs"
 _RESERVED_DIRS = frozenset({_LOGS_DIR, _STATE_DIR})
@@ -43,6 +45,32 @@ def check_private_lock_file(fd: int, dir_fd: int, filename: str) -> None:
         info.st_ino,
     ):
         raise OSError("lock path changed while opening")
+
+
+def lock_is_held(fd: int) -> bool:
+    """Whether another descriptor holds this lock. The probe is shared, so it
+    never takes a lock an exclusive holder has."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    return False
+
+
+def _open_lock_file(dir_fd: int, name: str, *, create: bool) -> int:
+    fd = os.open(
+        name,
+        os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_CREAT if create else 0),
+        0o600,
+        dir_fd=dir_fd,
+    )
+    try:
+        check_private_lock_file(fd, dir_fd, name)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 @dataclass(frozen=True)
@@ -87,23 +115,15 @@ class RunsLayout:
         """Open the file the run daemon holds locked while it serves this root."""
         state_fd = self.open_state_dir(create=create)
         try:
-            fd = os.open(
-                _DAEMON_LOCK,
-                os.O_RDWR
-                | os.O_NOFOLLOW
-                | os.O_NONBLOCK
-                | (os.O_CREAT if create else 0),
-                0o600,
-                dir_fd=state_fd,
-            )
-            try:
-                check_private_lock_file(fd, state_fd, _DAEMON_LOCK)
-            except BaseException:
-                os.close(fd)
-                raise
-            return fd
+            return _open_lock_file(state_fd, _DAEMON_LOCK, create=create)
         finally:
             os.close(state_fd)
+
+    def open_worker_lock(self, run_dir_fd: int, *, create: bool) -> int:
+        """Open the file a run's worker holds locked, through a descriptor it
+        inherits, while any worker process can still write to the run
+        directory. A free lock is the proof that the worker is gone."""
+        return _open_lock_file(run_dir_fd, _WORKER_LOCK, create=create)
 
     def open_run_dir(self, run_id: str, *, create: bool) -> int:
         """Open a run's directory. With create, the run directory must be new."""

@@ -186,8 +186,12 @@ class CodexFixtureSession:
         *,
         worktree: Path,
         home_dir: Path,
+        lock_fd: int,
         startup_timeout: float = FIXTURE_TIMEOUT_SECONDS,
     ) -> "CodexFixtureSession":
+        """Launch the fixture in its own process group, holding the run's
+        worker lock through an inherited descriptor, so the lock stays taken
+        while any process of that group can still write to the run."""
         script_path = ensure_codex_fixture_available()
         env = {
             "HOME": str(home_dir),
@@ -204,6 +208,7 @@ class CodexFixtureSession:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
+                pass_fds=(lock_fd,),
             )
         except OSError:
             raise RunError("worker_failed", "could not launch codex fixture") from None

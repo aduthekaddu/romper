@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 
 from romper.runs import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -150,6 +151,18 @@ class RunClaim:
 
 
 @dataclass(frozen=True)
+class ActiveRun:
+    """A run left active in the store, as crash recovery reads it."""
+
+    run_id: str
+    turn_id: int
+    repo: str
+    state: str
+    worktree_ready: bool
+    base_sha: str
+
+
+@dataclass(frozen=True)
 class StopRequestResult:
     settled_run: dict[str, object] | None = None
     needs_wait: bool = False
@@ -190,6 +203,43 @@ def _check_sidecar(state_fd: int, name: str) -> None:
         or info.st_mode & 0o077
     ):
         raise OSError("runs database sidecar must be a private single-link file")
+
+
+def _needs_wal_recovery(error: sqlite3.OperationalError) -> bool:
+    """Whether SQLite refused this read because the WAL index needs rebuilding
+    and the connection is read-only."""
+    return getattr(error, "sqlite_errorname", "") == "SQLITE_READONLY_RECOVERY"
+
+
+def _open_read_tx(database: Path) -> sqlite3.Connection:
+    """Open one read-only transaction on the runs database."""
+    conn = sqlite3.connect(
+        f"{database.as_uri()}?mode=ro", uri=True, timeout=10, isolation_level=None
+    )
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        conn.execute("BEGIN DEFERRED")
+        _schema_is_new(conn)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _recover_wal(database: Path) -> None:
+    """Let one read-write connection rebuild the WAL index a killed writer
+    left behind, which a read-only connection may not do (#45). It opens an
+    existing database and writes nothing itself."""
+    conn = sqlite3.connect(
+        f"{database.as_uri()}?mode=rw", uri=True, timeout=10, isolation_level=None
+    )
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+    finally:
+        conn.close()
 
 
 def _is_sqlite_busy(error: sqlite3.OperationalError) -> bool:
@@ -571,33 +621,28 @@ class RunStore:
 
         self.layout.verify_root()
         try:
-            conn = sqlite3.connect(
-                f"{self.layout.database.as_uri()}?mode=ro",
-                uri=True,
-                timeout=10,
-                isolation_level=None,
-            )
+            try:
+                conn = _open_read_tx(self.layout.database)
+            except sqlite3.OperationalError as error:
+                if not _needs_wal_recovery(error):
+                    raise
+                _recover_wal(self.layout.database)
+                conn = _open_read_tx(self.layout.database)
         except sqlite3.Error:
             raise RunError(
                 "store_unavailable", "runs database could not be opened"
             ) from None
-        conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA query_only = ON")
-            conn.execute("PRAGMA busy_timeout = 10000")
-            conn.execute("BEGIN DEFERRED")
-            try:
-                _schema_is_new(conn)
-                yield conn
-                if conn.in_transaction:
-                    conn.execute("COMMIT")
-            except BaseException:
-                if conn.in_transaction:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
-                raise
+            yield conn
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
         finally:
             conn.close()
 
@@ -768,6 +813,38 @@ class RunStore:
                 "store_unavailable", "runs database could not be read"
             ) from None
         return [str(row["run_id"]) for row in rows]
+
+    def active_runs(self) -> list[ActiveRun]:
+        """Every run still active, oldest first, for crash recovery."""
+        try:
+            with self._maybe_read_conn() as conn:
+                if conn is None:
+                    return []
+                rows = conn.execute(
+                    """
+                    SELECT runs.run_id, runs.repo, runs.state, runs.worktree_ready,
+                           runs.base_sha, turns.turn_id
+                    FROM runs JOIN turns
+                        ON turns.run_id = runs.run_id AND turns.seq = 1
+                    WHERE runs.state IN ('queued', 'starting', 'running', 'stopping')
+                    ORDER BY runs.rowid
+                    """
+                ).fetchall()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        return [
+            ActiveRun(
+                run_id=str(row["run_id"]),
+                turn_id=int(row["turn_id"]),
+                repo=str(row["repo"]),
+                state=str(row["state"]),
+                worktree_ready=bool(row["worktree_ready"]),
+                base_sha=str(row["base_sha"]),
+            )
+            for row in rows
+        ]
 
     def claim_run(self, run_id: str) -> RunClaim | None:
         """Move a queued daemon run to starting. None if it is no longer queued."""
@@ -1146,6 +1223,93 @@ class RunStore:
                     "snapshot_status": snapshot_status,
                 },
             )
+
+    def settle_recovered_run(
+        self,
+        *,
+        run_id: str,
+        turn_id: int,
+        state: str,
+        snapshot_status: str,
+        resumable: int,
+        finished_at: str,
+        revision_sha: str | None = None,
+        tree_sha: str | None = None,
+        reason: str | None = None,
+        before_commit: Callable[[], None] | None = None,
+    ) -> None:
+        """Write what crash recovery decided for one active run."""
+        if revision_sha is not None and (
+            not valid_sha40(revision_sha) or not valid_sha40(tree_sha)
+        ):
+            raise RunError("git_failed", "snapshot identifiers are invalid")
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                "SELECT state FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if existing is None:
+                raise RunError("store_unavailable", "run disappeared before recovery")
+            current_state = str(existing["state"])
+            if current_state not in ACTIVE_RUN_STATES:
+                raise RunError("store_unavailable", "run settled before recovery")
+            effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
+            cursor = conn.execute(
+                """
+                UPDATE runs
+                SET state = ?,
+                    snapshot_status = ?,
+                    resumable = ?,
+                    revision_sha = ?,
+                    tree_sha = ?,
+                    finished_at = ?
+                WHERE run_id = ? AND state = ?
+                """,
+                (
+                    state,
+                    snapshot_status,
+                    resumable,
+                    revision_sha,
+                    tree_sha,
+                    effective_finished_at,
+                    run_id,
+                    current_state,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise RunError("store_unavailable", "run state changed during recovery")
+            turn_cursor = conn.execute(
+                """
+                UPDATE turns
+                SET state = ?, finished_at = ?
+                WHERE turn_id = ?
+                  AND run_id = ?
+                  AND state IN ('queued', 'running', 'interrupting')
+                """,
+                (state, effective_finished_at, turn_id, run_id),
+            )
+            if turn_cursor.rowcount != 1:
+                raise RunError(
+                    "store_unavailable", "turn state changed during recovery"
+                )
+            payload: dict[str, object] = {
+                "status": state,
+                "snapshot_status": snapshot_status,
+            }
+            if reason is not None:
+                payload["reason"] = reason
+            if revision_sha is not None:
+                payload["revision_sha"] = revision_sha
+                payload["tree_sha"] = tree_sha
+            _insert_event(
+                conn,
+                run_id=run_id,
+                turn_id=turn_id,
+                event_type="run.finished",
+                created_at=effective_finished_at,
+                payload=payload,
+            )
+            if before_commit is not None:
+                before_commit()
 
     def list_runs(
         self, *, repo: str | None, state: str | None
