@@ -18,7 +18,7 @@ from test_runs_core_e2e import (
     _wait_for_run_state,
 )
 
-from romper.runs import RunError
+from romper.runs import RunError, worktree
 from romper.runs.layout import RunsLayout
 from romper.runs.worktree import prepare_run_workspace, resolve_source_repo
 
@@ -407,6 +407,34 @@ def test_workspace_refuses_base_ref_the_config_would_refuse(
         "prepare control": "accepted",
         "upload-pack ran": False,
     }
+
+
+def test_fetch_takes_an_unchecked_option_shaped_base_ref_as_a_refspec(
+    local_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = local_root / "repos" / "scratch"
+    main_sha = _seed_scratch_repo(repo, ceiling=local_root)
+    marker = tmp_path / "upload-pack-ran"
+    monkeypatch.setattr(worktree, "valid_base_ref", lambda _: True)
+    layout = RunsLayout.local(local_root)
+    try:
+        run_dir_fd = layout.open_run_dir("option-ref", create=True)
+        try:
+            outcome = _outcome_of(
+                prepare_run_workspace,
+                run_dir_fd,
+                layout.run_dir("option-ref"),
+                repo / ".git",
+                f"--upload-pack=touch {marker} #",
+                main_sha,
+                layout,
+            )
+        finally:
+            os.close(run_dir_fd)
+    finally:
+        os.close(layout.root_fd)
+
+    assert (outcome, marker.exists()) == ("git_failed", False)
 
 
 def _outcome_of(call: Callable[..., object], *args: object) -> str:
