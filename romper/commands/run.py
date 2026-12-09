@@ -68,7 +68,10 @@ def register(subparsers) -> None:
         "--config",
         type=Path,
         required=True,
-        help="local-root TOML config file",
+        help=(
+            "local-root TOML config; each [runs.repos.SLUG] table sets path and "
+            "base_ref, a full refs/heads/ or refs/tags/ name that runs start from"
+        ),
     )
     create.add_argument(
         "--local-root",
@@ -251,8 +254,8 @@ def run(args: argparse.Namespace) -> int:
                 raise RunError("config_required", "--repo needs --config")
             layout = RunsLayout.local(args.local_root)
             if args.config is not None:
-                settings = load_local_config(layout, args.local_root, args.config)
-                if args.repo is not None and args.repo != settings.slug:
+                repos = load_local_config(layout, args.local_root, args.config)
+                if args.repo is not None and args.repo not in repos:
                     raise RunError("repo_not_allowed", "repository is not allowed")
             runs = LocalRunManager(layout).list_runs(repo=args.repo, state=args.state)
             if args.json:
@@ -282,14 +285,13 @@ def run(args: argparse.Namespace) -> int:
             raise RunError("unsupported_action", "unsupported run action")
 
         layout = RunsLayout.local(args.local_root)
-        settings = load_local_config(layout, args.local_root, args.config)
+        repo = load_local_config(layout, args.local_root, args.config).get(args.repo)
         audit = RunsAudit(layout)
-        approved = args.repo == settings.slug
         key_valid = args.idempotency_key is None or valid_idempotency_key(
             args.idempotency_key
         )
         try:
-            if not approved:
+            if repo is None:
                 audit_repo = (
                     args.repo if valid_repo_slug(args.repo) else digest_text(args.repo)
                 )
@@ -303,7 +305,7 @@ def run(args: argparse.Namespace) -> int:
                 audit_time = ""
             elif not key_valid:
                 audit.record_denied_create(
-                    repo=settings.slug,
+                    repo=repo.slug,
                     agent=args.agent,
                     prompt=args.prompt,
                     reason="invalid_idempotency_key",
@@ -312,7 +314,7 @@ def run(args: argparse.Namespace) -> int:
                 audit_time = ""
             else:
                 audit_time = audit.record_create(
-                    repo=settings.slug,
+                    repo=repo.slug,
                     agent=args.agent,
                     prompt=args.prompt,
                     idempotency_key=args.idempotency_key,
@@ -322,7 +324,7 @@ def run(args: argparse.Namespace) -> int:
                 "audit_unavailable",
                 "audit log could not be written safely",
             ) from None
-        if not approved:
+        if repo is None:
             raise RunError("repo_not_allowed", "repository is not allowed")
         if not key_valid:
             raise RunError(
@@ -334,7 +336,7 @@ def run(args: argparse.Namespace) -> int:
         manager = LocalRunManager(layout)
         if args.wait:
             result = manager.create_and_wait(
-                settings=settings,
+                repo=repo,
                 agent=args.agent,
                 prompt=args.prompt,
                 audit_time=audit_time,
@@ -342,7 +344,7 @@ def run(args: argparse.Namespace) -> int:
             )
         else:
             result = manager.create_background(
-                settings=settings,
+                repo=repo,
                 agent=args.agent,
                 prompt=args.prompt,
                 audit_time=audit_time,

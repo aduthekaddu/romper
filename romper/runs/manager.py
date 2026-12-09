@@ -15,7 +15,7 @@ from pathlib import Path
 
 from romper.runs import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
-    LocalRunsConfig,
+    RepoConfig,
     RunError,
     valid_idempotency_key,
     valid_run_id,
@@ -58,16 +58,16 @@ MAX_READY_BYTES = 16 * 1024
 
 def _create_request_digest(
     *,
-    repo: str,
-    repo_path: Path,
+    repo: RepoConfig,
     agent: str,
     prompt: str,
 ) -> str:
     canonical = json.dumps(
         {
-            "version": 1,
-            "repo": repo,
-            "repo_path": str(repo_path),
+            "version": 2,
+            "repo": repo.slug,
+            "repo_path": str(repo.path),
+            "base_ref": repo.base_ref,
             "agent": agent,
             "prompt": prompt,
         },
@@ -210,7 +210,7 @@ class LocalRunManager:
     def _reserve_run(
         self,
         *,
-        settings: LocalRunsConfig,
+        repo: RepoConfig,
         agent: str,
         prompt: str,
         audit_time: str,
@@ -238,8 +238,7 @@ class LocalRunManager:
         prompt_digest = digest_text(prompt)
         request_sha256 = (
             _create_request_digest(
-                repo=settings.slug,
-                repo_path=settings.repo_path,
+                repo=repo,
                 agent=agent,
                 prompt=prompt,
             )
@@ -248,7 +247,7 @@ class LocalRunManager:
         )
         if idempotency_key is not None and request_sha256 is not None:
             replayed_run = self.store.lookup_idempotency_claim(
-                repo=settings.slug,
+                repo=repo.slug,
                 idempotency_key=idempotency_key,
                 request_sha256=request_sha256,
                 execution_mode=execution_mode,
@@ -258,19 +257,21 @@ class LocalRunManager:
                     replayed_run,
                     "",
                     0,
-                    settings.repo_path,
+                    repo.path,
                     "",
                     prompt_digest,
                     clock,
                 )
-        src_git_dir, base_sha = resolve_source_repo(self.layout, settings.repo_path)
+        src_git_dir, base_sha = resolve_source_repo(
+            self.layout, repo.path, repo.base_ref
+        )
 
         run_id = secrets.token_hex(8)
         expected_worktree = self.layout.run_dir(run_id) / WORKTREE
 
         reservation = self.store.create_run(
             run_id=run_id,
-            repo=settings.slug,
+            repo=repo.slug,
             agent=agent,
             worktree=str(expected_worktree),
             base_sha=base_sha,
@@ -312,7 +313,7 @@ class LocalRunManager:
     def create_and_wait(
         self,
         *,
-        settings: LocalRunsConfig,
+        repo: RepoConfig,
         agent: str,
         prompt: str,
         audit_time: str,
@@ -327,7 +328,7 @@ class LocalRunManager:
             prompt_digest,
             clock,
         ) = self._reserve_run(
-            settings=settings,
+            repo=repo,
             agent=agent,
             prompt=prompt,
             audit_time=audit_time,
@@ -346,6 +347,7 @@ class LocalRunManager:
                 run_dir_fd,
                 created_run_dir,
                 src_git_dir,
+                repo.base_ref,
                 base_sha,
                 self.layout,
             )
@@ -451,7 +453,7 @@ class LocalRunManager:
     def create_background(
         self,
         *,
-        settings: LocalRunsConfig,
+        repo: RepoConfig,
         agent: str,
         prompt: str,
         audit_time: str,
@@ -466,7 +468,7 @@ class LocalRunManager:
             prompt_digest,
             clock,
         ) = self._reserve_run(
-            settings=settings,
+            repo=repo,
             agent=agent,
             prompt=prompt,
             audit_time=audit_time,
@@ -494,6 +496,7 @@ class LocalRunManager:
                 run_dir_fd,
                 created_run_dir,
                 src_git_dir,
+                repo.base_ref,
                 base_sha,
                 self.layout,
             )
