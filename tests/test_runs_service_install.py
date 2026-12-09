@@ -202,6 +202,31 @@ def test_runs_install_refuses_unowned_or_linked_state(tmp_path, kind):
     assert list(elsewhere.iterdir()) == []
 
 
+@pytest.mark.parametrize("kind", ["unowned", "unowned-link", "link", "directory"])
+def test_runs_install_refuses_an_unowned_or_linked_audit_log(tmp_path, kind):
+    audit = tmp_path / "varlog" / "runs-audit.jsonl"
+    audit.parent.mkdir()
+    elsewhere = tmp_path / "elsewhere.jsonl"
+    elsewhere.write_text("someone else's log\n")
+    elsewhere.chmod(0o644)
+    if kind == "directory":
+        audit.mkdir()
+    elif kind.endswith("link"):
+        audit.symlink_to(elsewhere)
+    else:
+        audit.write_text("earlier log\n")
+    if kind in ("link", "directory"):
+        (tmp_path / "owned").write_text(f"{audit}\n")
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 1
+    assert str(audit) in result.stderr
+    assert elsewhere.read_text() == "someone else's log\n"
+    assert oct(elsewhere.stat().st_mode & 0o777) == "0o644"
+    assert not any(line.startswith(("unit ", "systemctl ")) for line in calls(tmp_path))
+
+
 @pytest.mark.parametrize("stage", ["active", "listing"])
 def test_runs_install_fails_when_daemon_never_ready(tmp_path, stage):
     result = run_installer(tmp_path, **{stage: False})
