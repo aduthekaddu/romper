@@ -437,6 +437,7 @@ def _run_held_turn(
                 _encode_json_line(
                     {
                         "child_pid": child.pid,
+                        "parent_pid": os.getppid(),
                         "pgid": pgid,
                         "status": "ready",
                         "worker_pid": worker_pid,

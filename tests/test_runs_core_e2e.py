@@ -4259,6 +4259,9 @@ def _wait_for_hold_ready(
                 ),
                 "child_pid": _parse_positive_pid(ready.get("child_pid"), label="child"),
                 "pgid": _parse_positive_pid(ready.get("pgid"), label="pgid"),
+                "parent_pid": _parse_positive_pid(
+                    ready.get("parent_pid"), label="parent"
+                ),
             }
         assert time.monotonic() < deadline, f"fixture for {run_id} never held"
         time.sleep(0.05)
@@ -4487,3 +4490,170 @@ def test_wait_timeout_kills_held_fixture_group_that_ignores_cancel(
         assert shown.get("state") == "failed", shown
     finally:
         _kill_leftover_group(pids)
+
+
+class _GatePipes:
+    def __init__(self) -> None:
+        self.ready_r, self.ready_w = os.pipe()
+        self.release_r, self.release_w = os.pipe()
+
+    def close_child_ends(self) -> None:
+        os.close(self.ready_w)
+        os.close(self.release_r)
+        self.ready_w = self.release_r = -1
+
+    def wait(self, *, timeout: float = CLI_TIMEOUT_SECONDS) -> str:
+        line = _read_pipe_line(self.ready_r, timeout=timeout)
+        assert line.endswith("\n"), "gated process exited before its pause point"
+        return line.strip()
+
+    def release(self) -> None:
+        if self.release_w >= 0:
+            _write_pipe_all(self.release_w, b"go\n")
+            os.close(self.release_w)
+            self.release_w = -1
+
+    def close(self) -> None:
+        for name in ("ready_r", "ready_w", "release_r", "release_w"):
+            fd = getattr(self, name)
+            if fd >= 0:
+                os.close(fd)
+                setattr(self, name, -1)
+
+
+def _spawn_gated_cli(
+    runs_env: LocalRunsEnv,
+    cli_args: list[str],
+    *,
+    gate: _GatePipes | None = None,
+    pause_at: str | None = None,
+    owner_gate: _GatePipes | None = None,
+    owner_pause_at: str | None = None,
+    owner_raise_at: str | None = None,
+) -> subprocess.Popen[str]:
+    driver = [
+        sys.executable,
+        "-P",
+        str(LAUNCH_GATE_SCRIPT),
+        "--romper-bin",
+        str(_romper_executable()),
+        "--timeout",
+        str(CLI_TIMEOUT_SECONDS),
+    ]
+    pass_fds: list[int] = []
+    if gate is not None:
+        driver += ["--ready-fd", str(gate.ready_w), "--release-fd", str(gate.release_r)]
+        pass_fds += [gate.ready_w, gate.release_r]
+    if pause_at is not None:
+        driver += ["--pause-at", pause_at]
+    if owner_gate is not None:
+        driver += [
+            "--owner-ready-fd",
+            str(owner_gate.ready_w),
+            "--owner-release-fd",
+            str(owner_gate.release_r),
+        ]
+        pass_fds += [owner_gate.ready_w, owner_gate.release_r]
+    if owner_pause_at is not None:
+        driver += ["--owner-pause-at", owner_pause_at]
+    if owner_raise_at is not None:
+        driver += ["--owner-raise-at", owner_raise_at]
+    proc = subprocess.Popen(
+        [*driver, "--", *cli_args],
+        cwd=runs_env.local_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        pass_fds=tuple(pass_fds),
+    )
+    for pipes in (gate, owner_gate):
+        if pipes is not None:
+            pipes.close_child_ends()
+    return proc
+
+
+def _finish_cli(proc: subprocess.Popen[str]) -> subprocess.CompletedProcess[str]:
+    stdout, stderr = proc.communicate(timeout=CLI_TIMEOUT_SECONDS)
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+
+
+def _json_payload(result: subprocess.CompletedProcess[str]) -> dict[str, object]:
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        raise AssertionError(_cli_output(result)) from None
+    assert isinstance(payload, dict), _cli_output(result)
+    return payload
+
+
+def test_owner_sigterm_kills_fixture_group_and_fails_run(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-OWNER-SIGTERM")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        owner_pid = pids["parent_pid"]
+        assert os.getpgid(owner_pid) == owner_pid, "owner is not a session leader"
+        os.kill(owner_pid, signal.SIGTERM)
+
+        failed = _wait_for_run_state(
+            runs_env, run_id, TERMINAL_RUN_STATES, timeout=15.0
+        )
+        assert failed.get("state") == "failed", failed
+        assert failed.get("snapshot_status") == "failed", failed
+        assert _wait_group_gone(pids) == [], (
+            f"fixture group {pids} survived SIGTERM of owner {owner_pid}"
+        )
+        stop_result, stop_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 1, _cli_output(stop_result)
+        assert stop_payload.get("error") == "owner_terminated", stop_payload
+    finally:
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
+
+
+def test_owner_unexpected_error_fails_run_and_kills_fixture_group(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    creator = _spawn_gated_cli(
+        runs_env,
+        _create_args(runs_env, "SYNTHETIC-OWNER-FAULT"),
+        owner_raise_at="append-event",
+    )
+    run_id: str | None = None
+    try:
+        create_result = _finish_cli(creator)
+        assert create_result.returncode == 0, _cli_output(create_result)
+        run_id = str(_json_payload(create_result)["run_id"])
+
+        failed = _wait_for_run_state(
+            runs_env, run_id, TERMINAL_RUN_STATES, timeout=15.0
+        )
+        assert failed.get("state") == "failed", failed
+        assert failed.get("snapshot_status") == "failed", failed
+        stop_result, stop_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 1, _cli_output(stop_result)
+        assert stop_payload.get("error") == "run_failed", stop_payload
+        ready_marker = (
+            runs_env.state_dir
+            / "runs"
+            / run_id
+            / "worktree"
+            / FIXTURE_HOLD_READY_MARKER
+        )
+        if ready_marker.exists():
+            pids = _wait_for_hold_ready(runs_env, run_id)
+            assert _wait_group_gone(pids) == []
+    finally:
+        if creator.poll() is None:
+            _cleanup_test_popen(creator)
+        _settle_for_cleanup(runs_env, run_id)
