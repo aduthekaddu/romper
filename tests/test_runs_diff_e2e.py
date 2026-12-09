@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -231,8 +232,14 @@ def test_diff_refuses_patch_over_8_mib(runs_env: LocalRunsEnv, file_lines: int) 
     [
         ("latest_moved", "snapshot_unverified"),
         ("latest_deleted", "snapshot_unverified"),
+        ("base_moved", "snapshot_unverified"),
+        ("base_deleted", "snapshot_unverified"),
+        ("row_base_changed", "snapshot_unverified"),
         ("row_tree_changed", "snapshot_unverified"),
         ("row_revision_missing", "snapshot_unavailable"),
+        ("revision_object_missing", "snapshot_unverified"),
+        ("store_missing", "snapshot_unverified"),
+        ("run_dir_missing", "snapshot_unverified"),
     ],
 )
 def test_diff_refuses_when_snapshot_store_disagrees_with_the_row(
@@ -240,42 +247,50 @@ def test_diff_refuses_when_snapshot_store_disagrees_with_the_row(
 ) -> None:
     run = _completed_run(runs_env, "SYNTHETIC-DIFF-DISAGREE")
     run_id = str(run["run_id"])
-    snapshots_git = runs_env.state_dir / "runs" / run_id / "snapshots.git"
+    revision_sha = str(run["revision_sha"])
+    run_dir = runs_env.state_dir / "runs" / run_id
+    snapshots_git = run_dir / "snapshots.git"
     db_path = runs_env.state_dir / "runs.sqlite3"
     agreed = _diff(runs_env, run_id)
     assert agreed.returncode == 0, _cli_output(agreed)
 
+    def store(*args: str) -> str:
+        return _git_store(runs_env, snapshots_git, *args)
+
     if tamper == "latest_moved":
-        _git_store(
-            runs_env,
-            snapshots_git,
-            "update-ref",
-            "refs/romper/latest",
-            runs_env.base_sha,
-        )
+        store("update-ref", "refs/romper/latest", runs_env.base_sha)
     elif tamper == "latest_deleted":
-        _git_store(runs_env, snapshots_git, "update-ref", "-d", "refs/romper/latest")
+        store("update-ref", "-d", "refs/romper/latest")
+    elif tamper == "base_moved":
+        store("update-ref", "refs/romper/base", revision_sha)
+    elif tamper == "base_deleted":
+        store("update-ref", "-d", "refs/romper/base")
+    elif tamper == "row_base_changed":
+        _set_run_column(db_path, run_id, "base_sha", revision_sha)
+    elif tamper == "row_tree_changed":
+        base_tree = store("rev-parse", f"{runs_env.base_sha}^{{tree}}").strip()
+        _set_run_column(db_path, run_id, "tree_sha", base_tree)
+    elif tamper == "row_revision_missing":
+        _set_run_column(db_path, run_id, "revision_sha", None)
+    elif tamper == "revision_object_missing":
+        (snapshots_git / "objects" / revision_sha[:2] / revision_sha[2:]).unlink()
+    elif tamper == "store_missing":
+        shutil.rmtree(snapshots_git)
     else:
-        base_tree = _git_store(
-            runs_env, snapshots_git, "rev-parse", f"{runs_env.base_sha}^{{tree}}"
-        ).strip()
-        column, value = (
-            ("tree_sha", base_tree)
-            if tamper == "row_tree_changed"
-            else ("revision_sha", None)
-        )
-        _set_run_column(db_path, run_id, column, value)
+        assert tamper == "run_dir_missing", tamper
+        shutil.rmtree(run_dir)
 
     refused = _diff(runs_env, run_id)
     assert refused.returncode == 1, _cli_output(refused)
     payload = json.loads(refused.stdout)
     assert payload["error"] == code, payload
+    assert payload["run_id"] == run_id, payload
     assert payload["state"] == "completed", payload
     assert "patch" not in payload and "files" not in payload, payload
 
 
 def _set_run_column(db_path: Path, run_id: str, column: str, value: object) -> None:
-    assert column in {"tree_sha", "revision_sha"}, column
+    assert column in {"base_sha", "tree_sha", "revision_sha"}, column
     conn = sqlite3.connect(db_path)
     try:
         with conn:
