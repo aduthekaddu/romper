@@ -16,6 +16,7 @@ INVOCATION_ID_RE = re.compile(r"[0-9a-f]{32}")
 PROPERTIES = ("LoadState", "ActiveState", "ControlGroup", "BindsTo", "InvocationID")
 SYSTEMCTL_TIMEOUT_SECONDS = 5
 POLL_SECONDS = 0.05
+LAUNCHER_ALIVE = "systemd-run did not exit after SIGKILL"
 
 
 @dataclass(frozen=True)
@@ -204,9 +205,13 @@ def _signal(record: ScopeRecord, cgroup_root: Path, grace: float) -> StopResult:
     return Refused("scope still has processes after SIGKILL")
 
 
-def _kill(handle: subprocess.Popen) -> None:
+def _kill(handle: subprocess.Popen, timeout: float) -> bool:
     handle.kill()
-    handle.wait()
+    try:
+        handle.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
 
 
 def wait_invocation_id(
@@ -237,7 +242,8 @@ def stop(
     try:
         state = _read_unit(record, cgroup_root)
         if isinstance(state, Gone) and handle is not None and handle.poll() is None:
-            _kill(handle)
+            if not _kill(handle, grace):
+                return Refused(LAUNCHER_ALIVE)
             state = _read_unit(record, cgroup_root)
         match state:
             case Owned(invocation_id=invocation_id):
@@ -253,5 +259,6 @@ def stop(
         try:
             handle.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
-            _kill(handle)
+            if not _kill(handle, grace):
+                return Refused(LAUNCHER_ALIVE)
     return result
