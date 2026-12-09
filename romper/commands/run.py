@@ -142,14 +142,16 @@ def run(args: argparse.Namespace) -> int:
             if not valid_run_id(args.run_id):
                 raise RunError("invalid_run_id", "run id is invalid")
             root_fd, resolved_root = open_local_root(args.local_root)
+            manager = LocalRunManager(root_fd, resolved_root)
+            repo = str(manager.show(args.run_id)["repo"])
             try:
-                RunsAudit(root_fd).record_stop(run_id=args.run_id)
+                RunsAudit(root_fd).record_stop(run_id=args.run_id, repo=repo)
             except (OSError, ValueError):
                 raise RunError(
                     "audit_unavailable",
                     "audit log could not be written safely",
                 ) from None
-            result = LocalRunManager(root_fd, resolved_root).stop(args.run_id)
+            result = manager.stop(args.run_id)
             return _emit_result(result, as_json=args.json)
 
         if args.action != "create":

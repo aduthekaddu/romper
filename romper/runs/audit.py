@@ -189,7 +189,7 @@ class RunsAudit:
             record["idempotency_key"] = _digest_key(idempotency_key)
         self.append(record)
 
-    def record_stop(self, *, run_id: str) -> str:
+    def record_stop(self, *, run_id: str, repo: str) -> str:
         timestamp = datetime.now(UTC).isoformat()
         self.append(
             {
@@ -198,6 +198,7 @@ class RunsAudit:
                 "action": "stop",
                 "outcome": "requested",
                 "run_id": run_id,
+                "repo": repo,
             }
         )
         return timestamp
