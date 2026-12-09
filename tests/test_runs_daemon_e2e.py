@@ -12,6 +12,7 @@ import pytest
 from test_runs_core_e2e import (
     FAULT_DRIVER_SCRIPT,
     FIXTURE_PARTIAL_FILE,
+    STUBBORN_HOLD,
     TERMINAL_RUN_STATES,
     LocalRunsEnv,
     _assert_process_exited,
@@ -28,6 +29,7 @@ from test_runs_core_e2e import (
     _start_background_run,
     _wait_for_hold_ready,
     _wait_for_run_state,
+    _wait_group_gone,
 )
 
 pytest_plugins = ["test_runs_core_e2e"]
@@ -227,6 +229,31 @@ def test_stop_reaches_a_daemon_owned_run(runs_env: LocalRunsEnv, run_daemon) -> 
         assert FIXTURE_PARTIAL_FILE in snapshot_files, snapshot_files
         run_dir = _run_dir(runs_env, run_id)
         assert sorted(path.name for path in run_dir.iterdir()) == DAEMON_RUN_ENTRIES
+        assert daemon.proc.poll() is None, daemon.output()
+    finally:
+        _kill_leftover_group(pids)
+
+
+def test_stop_waits_for_a_daemon_run_that_ignores_cancel(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    # The fixture ignores cancel, so the daemon settles the run only after its
+    # cancel grace, which outlasts stop's grace for a run with no owner.
+    _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
+    daemon = _start(run_daemon, runs_env)
+    assert daemon.notify == "READY=1", daemon.output()
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-DAEMON-STUBBORN-STOP")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+
+        stop_result, payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 1, _cli_output(stop_result)
+        assert payload["error"] == "worker_timeout", payload
+        assert payload["state"] == "failed", payload
+        assert _wait_group_gone(pids) == [], pids
         assert daemon.proc.poll() is None, daemon.output()
     finally:
         _kill_leftover_group(pids)
