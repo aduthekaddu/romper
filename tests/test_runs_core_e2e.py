@@ -101,6 +101,7 @@ def _write_runs_config(config_path: Path, repos: dict[str, Path]) -> Path:
     for slug, repo_path in repos.items():
         lines.append(f"[runs.repos.{slug}]")
         lines.append(f"path = {json.dumps(str(repo_path))}")
+        lines.append('base_ref = "refs/heads/main"')
         lines.append("")
     config_path.write_text("\n".join(lines), encoding="utf-8")
     return config_path
@@ -429,6 +430,20 @@ def _run_git_bytes(
         check=True,
         timeout=CLI_TIMEOUT_SECONDS,
     ).stdout
+
+
+def _has_runs_table(db_path: Path) -> bool:
+    if not db_path.exists():
+        return False
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        found = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'"
+        ).fetchone()
+        return found is not None
+    finally:
+        conn.close()
 
 
 def _read_runs_table(db_path: Path) -> list[dict[str, object]]:
@@ -2436,22 +2451,22 @@ def test_create_idempotency_replay_and_conflict(
     assert _parse_utc(audit_records[0].get("time")) <= event_times[0]
 
 
-def test_create_replays_settled_claim_without_current_head(
+def test_create_replays_settled_claim_without_base_ref(
     runs_env: LocalRunsEnv,
     tmp_path: Path,
 ) -> None:
-    idempotency_key = "unborn-head-replay-key"
-    new_key = "unborn-head-new-key"
-    first_prompt = "idempotent-before-unborn-a"
-    conflict_prompt = "different-while-unborn-b"
-    new_prompt = "new-key-while-unborn-c"
+    idempotency_key = "deleted-base-ref-replay-key"
+    new_key = "deleted-base-ref-new-key"
+    first_prompt = "idempotent-before-deleted-ref-a"
+    conflict_prompt = "different-while-deleted-ref-b"
+    new_prompt = "new-key-while-deleted-ref-c"
     first_digest = _prompt_digest(first_prompt)
     conflict_digest = _prompt_digest(conflict_prompt)
     new_digest = _prompt_digest(new_prompt)
-    first_observer_path = tmp_path.resolve() / "unborn-first-observer.json"
-    replay_observer_path = tmp_path.resolve() / "unborn-replay-observer.json"
-    conflict_observer_path = tmp_path.resolve() / "unborn-conflict-observer.json"
-    new_key_observer_path = tmp_path.resolve() / "unborn-new-key-observer.json"
+    first_observer_path = tmp_path.resolve() / "deleted-ref-first-observer.json"
+    replay_observer_path = tmp_path.resolve() / "deleted-ref-replay-observer.json"
+    conflict_observer_path = tmp_path.resolve() / "deleted-ref-conflict-observer.json"
+    new_key_observer_path = tmp_path.resolve() / "deleted-ref-new-key-observer.json"
 
     first_result = _create_scratch_run_idempotent(
         runs_env,
@@ -2527,11 +2542,21 @@ def test_create_replays_settled_claim_without_current_head(
         f"refs/romper/snapshots/1 {revision_sha}",
     ]
 
+    # The configured base_ref goes away while HEAD still names the same
+    # commit: replay needs neither, and a new create needs the base_ref.
     _run_git(
         runs_env.scratch_repo,
         "switch",
-        "--orphan",
-        "fixture-unborn",
+        "--quiet",
+        "-c",
+        "fixture-keep",
+        ceiling=runs_env.local_root,
+    )
+    _run_git(
+        runs_env.scratch_repo,
+        "update-ref",
+        "-d",
+        "refs/heads/main",
         ceiling=runs_env.local_root,
     )
     assert (
@@ -2541,37 +2566,24 @@ def test_create_replays_settled_claim_without_current_head(
             "HEAD",
             ceiling=runs_env.local_root,
         ).stdout.strip()
-        == "refs/heads/fixture-unborn"
+        == "refs/heads/fixture-keep"
     )
-    head_check = subprocess.run(
-        [
-            "git",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.excludesFile=/dev/null",
+    assert (
+        _run_git(
+            runs_env.scratch_repo,
             "rev-parse",
             "--verify",
             "HEAD^{commit}",
-        ],
-        cwd=runs_env.scratch_repo,
-        env=_git_env(runs_env.local_root),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-        timeout=CLI_TIMEOUT_SECONDS,
-    )
-    assert head_check.returncode != 0, (
-        "expected unborn branch to have no resolvable HEAD: "
-        f"stdout={head_check.stdout!r} stderr={head_check.stderr!r}"
+            ceiling=runs_env.local_root,
+        ).stdout.strip()
+        == runs_env.base_sha
     )
     assert _run_git(
         runs_env.scratch_repo,
         "for-each-ref",
         "--format=%(refname) %(objectname)",
         ceiling=runs_env.local_root,
-    ).stdout.splitlines() == [f"refs/heads/main {runs_env.base_sha}"]
+    ).stdout.splitlines() == [f"refs/heads/fixture-keep {runs_env.base_sha}"]
     assert (
         _run_git(
             runs_env.scratch_repo,
@@ -2703,14 +2715,14 @@ def test_create_replays_settled_claim_without_current_head(
             "HEAD",
             ceiling=runs_env.local_root,
         ).stdout.strip()
-        == "refs/heads/fixture-unborn"
+        == "refs/heads/fixture-keep"
     )
     assert _run_git(
         runs_env.scratch_repo,
         "for-each-ref",
         "--format=%(refname) %(objectname)",
         ceiling=runs_env.local_root,
-    ).stdout.splitlines() == [f"refs/heads/main {runs_env.base_sha}"]
+    ).stdout.splitlines() == [f"refs/heads/fixture-keep {runs_env.base_sha}"]
     assert (
         _run_git(
             runs_env.scratch_repo,
@@ -5297,7 +5309,7 @@ def test_stop_refuses_an_active_run_stored_before_execution_mode(
     pids: dict[str, int] | None = None
     try:
         deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
-        while not db_path.exists() or not _read_runs_table(db_path):
+        while not _has_runs_table(db_path) or not _read_runs_table(db_path):
             assert creator.poll() is None, _cli_output(_finish_cli(creator))
             assert time.monotonic() < deadline, "create --wait stored no run"
             time.sleep(0.05)
