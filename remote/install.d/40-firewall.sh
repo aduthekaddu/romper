@@ -5,7 +5,10 @@ set -euo pipefail
 # romper-tunnel accounts connect to romper's ports on the loopback addresses,
 # where romper's services listen. Every other local account, root included,
 # gets a TCP reset. It touches no other table, and other services that use the
-# same port numbers on other addresses are not affected.
+# same port numbers on other addresses are not affected. The same table rejects
+# traffic from the romper-run account, which runs coding agents, to every local
+# and broadcast address of this host, to link-local and cloud metadata
+# addresses, and to the tailnet.
 
 # shellcheck source=remote/lib.sh
 source "$ROMPER_REMOTE/lib.sh"
@@ -30,6 +33,16 @@ RULES
 fi
 romper_uid=$(id -u romper)
 tunnel_uid=$(id -u romper-tunnel)
+run_uid=$(id -u romper-run 2>/dev/null) ||
+  die 'the romper-run account is missing, so the firewall cannot block coding runs from local, metadata and tailnet addresses. Run setup again to create it.'
+run_guards=$(
+  for destination in 'fib daddr type { local, broadcast }' 'ip daddr 169.254.0.0/16' \
+    'ip6 daddr fe80::/10' 'ip6 daddr fd00:ec2::254' 'oifname "tailscale0"' \
+    'ip daddr 100.64.0.0/10' 'ip6 daddr fd7a:115c:a1e0::/48'; do
+    printf '    meta skuid %s %s meta l4proto tcp counter reject with tcp reset\n' "$run_uid" "$destination"
+    printf '    meta skuid %s %s counter reject\n' "$run_uid" "$destination"
+  done
+)
 rules=$ROMPER_RUN/nftables.nft
 cat >"$rules" <<RULES
 # romper: only romper ($romper_uid) and romper-tunnel ($tunnel_uid) may connect
@@ -49,6 +62,8 @@ $fast_rule
     tcp dport @ports ip6 daddr ::1 meta skuid != { $romper_uid, $tunnel_uid } counter reject with tcp reset
     tcp dport @display_ports ip daddr 127.0.0.0/8 meta skuid != { $romper_uid, $tunnel_uid } counter reject with tcp reset
     tcp dport @display_ports ip6 daddr ::1 meta skuid != { $romper_uid, $tunnel_uid } counter reject with tcp reset
+    # romper-run ($run_uid) may not reach this host, link-local or metadata addresses, or the tailnet.
+$run_guards
   }
 }
 RULES
