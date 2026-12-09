@@ -144,6 +144,31 @@ def _install_walker_dies_mid_stream(observer_path: Path) -> None:
     worktree_mod._start_snapshot_walker = wrapped_start
 
 
+def _install_walker_sends_file(observer_path: Path, stream: Path) -> None:
+    """Replace the snapshot walker with one that writes, byte for byte, a
+    stream the test wrote, and exits 0."""
+    import subprocess
+
+    from romper.runs import worktree as worktree_mod
+
+    def wrapped_start(*args: object, **kwargs: object) -> object:
+        _append_observer_line(observer_path, {"fault": "walker_sends_file"})
+        return subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                "import sys;sys.stdout.buffer.write(open(sys.argv[1],'rb').read())",
+                str(stream),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    worktree_mod._start_snapshot_walker = wrapped_start
+
+
 def _install_record_claims(observer_path: Path, release: Path | None) -> None:
     """Record each claim. With release, hold each claim until that file exists."""
     import time
@@ -502,6 +527,7 @@ def main(argv: list[str] | None = None) -> int:
             "settle_then_raise",
             "sigterm_after_settle",
             "walker_dies_mid_stream",
+            "walker_sends_file",
             "record_claims",
             "hold_claims",
             "hold_after_claim",
@@ -537,6 +563,10 @@ def main(argv: list[str] | None = None) -> int:
         _install_sigterm_after_settle(parsed.observer)
     elif parsed.fault == "walker_dies_mid_stream":
         _install_walker_dies_mid_stream(parsed.observer)
+    elif parsed.fault == "walker_sends_file":
+        if parsed.target is None:
+            raise SystemExit("--fault walker_sends_file requires --target STREAM_FILE")
+        _install_walker_sends_file(parsed.observer, parsed.target)
     elif parsed.fault == "record_claims":
         _install_record_claims(parsed.observer, None)
     elif parsed.fault == "hold_claims":

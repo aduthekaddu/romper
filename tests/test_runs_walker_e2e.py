@@ -191,6 +191,73 @@ def test_walker_refuses_an_unsafe_checkout_entry(tmp_path: Path, unsafe: str) ->
     assert b"SYNTHETIC-WALKER-OUTSIDE" not in result.stdout
 
 
+def _entry(
+    path: str, content: bytes, *, mode: str = "100644", size: int | None = None
+) -> bytes:
+    header = {
+        "mode": mode,
+        "path": path,
+        "size": len(content) if size is None else size,
+    }
+    return json.dumps(header, sort_keys=True).encode("utf-8") + b"\n" + content
+
+
+def _end(**frame: object) -> bytes:
+    return json.dumps(frame, sort_keys=True).encode("utf-8") + b"\n"
+
+
+GOOD_ENTRY = _entry("README.md", b"top\n")
+UNSAFE_STREAMS = {
+    "escaping_path": _entry("../escape.txt", b"out\n") + _end(end="complete", files=1),
+    "dot_git_path": _entry(".git/config", b"[core]\n") + _end(end="complete", files=1),
+    "symlink_mode": _entry("link", b"target", mode="120000")
+    + _end(end="complete", files=1),
+    "short_content": _entry("README.md", b"top\n", size=99)
+    + _end(end="complete", files=1),
+    "oversized_file": _entry("big.bin", b"", size=64 * 1024 * 1024 + 1)
+    + _end(end="complete", files=1),
+    "repeated_path": GOOD_ENTRY + GOOD_ENTRY + _end(end="complete", files=2),
+    "wrong_count": GOOD_ENTRY + _end(end="complete", files=2),
+    "no_end_frame": GOOD_ENTRY,
+    "refused": GOOD_ENTRY + _end(end="refused", reason="max_files"),
+}
+
+
+@pytest.mark.parametrize("unsafe", sorted(UNSAFE_STREAMS))
+def test_snapshot_refuses_a_stream_its_walker_should_not_send(
+    unserved_runs_env: LocalRunsEnv, run_daemon, tmp_path: Path, unsafe: str
+) -> None:
+    """The reader is the trust boundary: on the host the walk runs as the
+    worker, so every frame is checked here against this side's own limits. A
+    stream that breaks one of them fails the run closed and publishes nothing,
+    whatever the walker said about it."""
+    runs_env = unserved_runs_env
+    stream = tmp_path / "walker-stream"
+    stream.write_bytes(UNSAFE_STREAMS[unsafe])
+    observer = tmp_path / "walker-stream.jsonl"
+    daemon = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fault_launcher("walker_sends_file", observer, stream),
+    )
+    assert daemon.notify == "READY=1", daemon.output()
+
+    result, payload = _cli_payload(
+        runs_env, _create_args(runs_env, f"SYNTHETIC-WALKER-{unsafe}", "--wait")
+    )
+    assert result.returncode == 1, _cli_output(result)
+    assert payload["error"] == "snapshot_unsafe", payload
+    assert _observer_lines(observer) == [{"fault": "walker_sends_file"}]
+
+    run_id = str(payload["run_id"])
+    _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+    assert shown["state"] == "failed", shown
+    assert shown["snapshot_status"] == "failed", shown
+    assert shown["revision_sha"] is None, shown
+    snapshots_git = runs_env.state_dir / "runs" / run_id / "snapshots.git"
+    assert not _ref_exists(runs_env, snapshots_git, LATEST_REF)
+
+
 def test_snapshot_fails_closed_when_walker_dies(
     unserved_runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:
