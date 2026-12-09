@@ -11,6 +11,7 @@ from pathlib import Path
 from romper.runs import (
     RunError,
     open_private_subdir,
+    valid_base_ref,
     valid_git_ref_name,
     valid_sha40,
 )
@@ -1344,11 +1345,19 @@ def _preflight_source_git_dir_from_root(
         os.close(git_dir_fd)
 
 
+def _require_base_ref(base_ref: str) -> None:
+    if not valid_base_ref(base_ref):
+        raise RunError(
+            "invalid_config", "base_ref must be a full refs/heads/ or refs/tags/ name"
+        )
+
+
 def resolve_source_repo(
     layout: RunsLayout,
     repo_path: Path,
     base_ref: str,
 ) -> tuple[Path, str]:
+    _require_base_ref(base_ref)
     layout.verify_root()
     if not repo_path.is_absolute() or ".." in repo_path.parts:
         raise RunError(
@@ -1546,6 +1555,7 @@ def prepare_run_workspace(
     base_sha: str,
     layout: RunsLayout,
 ) -> tuple[Path, Path, Path]:
+    _require_base_ref(base_ref)
     ceiling = layout.root
     ceiling_fd = layout.reopen_root()
     try:
