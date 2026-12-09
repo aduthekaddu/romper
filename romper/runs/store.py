@@ -28,6 +28,16 @@ DB_SIDECARS = (f"{DB_FILE}-wal", f"{DB_FILE}-shm", f"{DB_FILE}-journal")
 LOCAL_CLI_ACTOR = "local-cli"
 BUSY_TIMEOUT_MS = 10_000
 BUSY_RETRY_SECONDS = 10.0
+RUN_STATES = (
+    "queued",
+    "starting",
+    "running",
+    "stopping",
+    "completed",
+    "interrupted",
+    "stopped",
+    "failed",
+)
 ACTIVE_RUN_STATES = frozenset({"queued", "starting", "running", "stopping"})
 EXECUTION_MODE_FOREGROUND = "foreground"
 EXECUTION_MODE_BACKGROUND = "background"
@@ -1083,6 +1093,34 @@ class RunStore:
                     "snapshot_status": snapshot_status,
                 },
             )
+
+    def list_runs(
+        self, *, repo: str | None, state: str | None
+    ) -> list[dict[str, object]]:
+        try:
+            with self._maybe_read_conn() as conn:
+                if conn is None:
+                    return []
+                rows = conn.execute(
+                    """
+                    SELECT * FROM runs
+                    WHERE (:repo IS NULL OR repo = :repo)
+                      AND (:state IS NULL OR state = :state)
+                    ORDER BY created_at DESC, run_id DESC
+                    """,
+                    {"repo": repo, "state": state},
+                ).fetchall()
+        except sqlite3.OperationalError as error:
+            if "no such table" in str(error).lower():
+                return []
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        return [_serialize_run(row) for row in rows]
 
     def show_run(self, run_id: str) -> dict[str, object]:
         try:
