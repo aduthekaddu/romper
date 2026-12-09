@@ -4903,3 +4903,43 @@ def test_completed_replay_ignores_the_claiming_mode(runs_env: LocalRunsEnv) -> N
     assert replayed_payload == claimed_payload
 
     assert len(_read_runs_table(runs_env.state_dir / "runs.sqlite3")) == 2
+
+
+def test_stop_refuses_an_active_run_stored_before_execution_mode(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    creator = _spawn_cli(
+        runs_env, _create_args(runs_env, "SYNTHETIC-LEGACY-FOREGROUND", "--wait")
+    )
+    pids: dict[str, int] | None = None
+    try:
+        deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
+        while not db_path.exists() or not _read_runs_table(db_path):
+            assert creator.poll() is None, _cli_output(_finish_cli(creator))
+            assert time.monotonic() < deadline, "create --wait stored no run"
+            time.sleep(0.05)
+        run_id = _paused_run_id(runs_env)
+        pids = _wait_for_hold_ready(runs_env, run_id)
+
+        # Runs written before #39 had no execution_mode column and were all
+        # foreground --wait runs.
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("ALTER TABLE runs DROP COLUMN execution_mode")
+            conn.commit()
+        finally:
+            conn.close()
+
+        stop_result, stop_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 1, _cli_output(stop_result)
+        assert stop_payload.get("error") == "stop_unsupported", stop_payload
+        rows = _read_runs_table(db_path)
+        assert [row["state"] for row in rows] == ["running"], rows
+    finally:
+        if creator.poll() is None:
+            _cleanup_test_popen(creator)
+        _kill_leftover_group(pids)
