@@ -17,8 +17,10 @@ def _append_observer_line(observer_path: Path, payload: dict[str, object]) -> No
 
 
 def _install_fixture_observer(observer_path: Path) -> None:
-    """Record one line per worker launch: its worktree, its home and the argv
-    the session really ran."""
+    """Record one line per worker launch: its worktree, its home, the argv the
+    session really ran, and the PID it started. In the sandbox that PID is the
+    only one this host can see, because the worker's own PIDs belong to the
+    sandbox PID namespace."""
     from romper.runs import codex as codex_mod
 
     original_start = codex_mod.CodexFixtureSession.start
@@ -32,6 +34,7 @@ def _install_fixture_observer(observer_path: Path) -> None:
                 "worktree": str(kwargs["worktree"]),
                 "home": str(kwargs["home_dir"]),
                 "argv": [str(part) for part in session.proc.args],
+                "pid": session.proc.pid,
             },
         )
         return session

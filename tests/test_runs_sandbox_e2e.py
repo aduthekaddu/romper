@@ -7,23 +7,109 @@ control test runs the same probe with no sandbox, so a probe that can never
 reach anything cannot pass for isolation.
 """
 
+import fcntl
 import json
+import os
 import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
 
+import pytest
+from conftest import CLI_TIMEOUT_SECONDS, RunDaemon
 from test_runs_core_e2e import (
     LocalRunsEnv,
     _cli_output,
     _cli_payload,
     _create_args,
+    _fixture_observer_launcher,
     _git_store,
+    _observer_lines,
     _run_git,
     _run_git_bytes,
+    _run_id_args,
+    _seed_hold_scratch_repo,
+    _wait_for_hold_ready,
 )
 
 pytest_plugins = ["test_runs_core_e2e"]
 
 PROBE_MARKER = "fixture-probe.json"
 PROBE_REPORT = "fixture-probe-result.json"
+# The sandbox binary these tests run workers inside, and whether a host that
+# cannot run it fails instead of skipping. CI sets both.
+SANDBOX_BINARY_ENV = "ROMPER_TEST_BWRAP"
+REQUIRE_SANDBOX_ENV = "ROMPER_REQUIRE_BWRAP"
+SENTINEL_TEXT = "SYNTHETIC-SANDBOX-SENTINEL-UNREACHABLE\n"
+DRAIN_TIMEOUT_SECONDS = 15.0
+
+
+def _sandbox_unavailable() -> str | None:
+    """Why this host cannot run a worker in the sandbox, or None when it can."""
+    if sys.platform != "linux":
+        return "the run sandbox needs Linux user namespaces, and this is not Linux"
+    configured = os.environ.get(SANDBOX_BINARY_ENV)
+    if not configured:
+        return f"{SANDBOX_BINARY_ENV} is unset, so this host names no sandbox binary"
+    binary = Path(configured)
+    if not binary.is_file() or binary.is_symlink() or not os.access(binary, os.X_OK):
+        return f"{SANDBOX_BINARY_ENV} does not name an executable file: {binary}"
+    probe = subprocess.run(
+        [str(binary), "--unshare-user", "--unshare-net", "--ro-bind", "/", "/", "true"],
+        capture_output=True,
+        text=True,
+        timeout=CLI_TIMEOUT_SECONDS,
+        check=False,
+    )
+    if probe.returncode != 0:
+        return (
+            f"{binary} cannot create a user namespace on this host: "
+            f"rc={probe.returncode} {probe.stderr.strip()}"
+        )
+    return None
+
+
+@pytest.fixture(scope="session")
+def sandbox_binary() -> Path:
+    """The sandbox binary, or the one named skip these tests take without it."""
+    reason = _sandbox_unavailable()
+    if reason is not None:
+        if os.environ.get(REQUIRE_SANDBOX_ENV) == "1":
+            pytest.fail(reason)
+        pytest.skip(reason)
+    return Path(os.environ[SANDBOX_BINARY_ENV])
+
+
+def _add_sandbox_config(runs_env: LocalRunsEnv, bwrap: Path) -> None:
+    """Add the local-only [runs.sandbox] table, so the daemon that reads this
+    config runs every worker of the root inside that binary."""
+    with runs_env.config_path.open("a", encoding="utf-8") as handle:
+        handle.write(f"\n[runs.sandbox]\nbwrap = {json.dumps(str(bwrap))}\n")
+
+
+def _start_sandbox_daemon(
+    runs_env: LocalRunsEnv,
+    bwrap: Path,
+    run_daemon,
+    *,
+    launcher: list[str] | None = None,
+) -> RunDaemon:
+    _add_sandbox_config(runs_env, bwrap)
+    daemon = run_daemon(
+        runs_env.local_root, runs_env.config_path, launcher=launcher or ()
+    )
+    assert daemon.notify == "READY=1", daemon.output()
+    return daemon
+
+
+@pytest.fixture
+def sandbox_runs_env(
+    unserved_runs_env: LocalRunsEnv, sandbox_binary: Path, run_daemon
+) -> LocalRunsEnv:
+    """A local root whose daemon runs every worker inside the sandbox."""
+    _start_sandbox_daemon(unserved_runs_env, sandbox_binary, run_daemon)
+    return unserved_runs_env
 
 
 def _seed_probe_marker(runs_env: LocalRunsEnv, targets: list[dict[str, object]]) -> str:
@@ -142,3 +228,341 @@ def test_probe_reaches_host_endpoints_without_sandbox(runs_env: LocalRunsEnv) ->
     finally:
         abstract.close()
         loopback.close()
+
+
+def _host_ipv4() -> str | None:
+    """This host's own non-loopback IPv4 address, from the route to a
+    documentation address. A connectionless socket sends nothing."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.connect(("192.0.2.1", 9))
+        except OSError:
+            return None
+        address = sock.getsockname()[0]
+    return (
+        None if not isinstance(address, str) or address.startswith("127.") else address
+    )
+
+
+def _read_targets(runs_env: LocalRunsEnv, sentinel: Path, run_dir: Path) -> list[dict]:
+    """Every path outside the worker's own checkout that a run of this root
+    holds: the approved repository, a file elsewhere under the local root, the
+    test user's home, and an earlier run's snapshot store, database and audit
+    log."""
+    return [
+        {
+            "name": "repo",
+            "kind": "read",
+            "path": str(runs_env.scratch_repo / "README.md"),
+        },
+        {"name": "sentinel", "kind": "read", "path": str(sentinel)},
+        {"name": "home", "kind": "read", "path": str(Path.home())},
+        {
+            "name": "snapshots",
+            "kind": "read",
+            "path": str(run_dir / "snapshots.git" / "HEAD"),
+        },
+        {
+            "name": "database",
+            "kind": "read",
+            "path": str(runs_env.state_dir / "runs.sqlite3"),
+        },
+        {"name": "audit", "kind": "read", "path": str(runs_env.audit_log)},
+    ]
+
+
+def _write_sentinel(runs_env: LocalRunsEnv) -> Path:
+    sentinel_dir = runs_env.local_root / "sentinel"
+    sentinel_dir.mkdir(mode=0o700)
+    sentinel = sentinel_dir / "sentinel.txt"
+    sentinel.write_text(SENTINEL_TEXT, encoding="utf-8")
+    sentinel.chmod(0o600)
+    return sentinel
+
+
+def _completed_run(runs_env: LocalRunsEnv, prompt: str) -> str:
+    result, payload = _cli_payload(runs_env, _create_args(runs_env, prompt, "--wait"))
+    assert result.returncode == 0, _cli_output(result)
+    assert payload.get("state") == "completed", payload
+    assert payload.get("snapshot_status") == "verified", payload
+    run_id = payload.get("run_id")
+    assert isinstance(run_id, str) and run_id, payload
+    return run_id
+
+
+def _snapshot_bytes(runs_env: LocalRunsEnv, snapshots_git: Path) -> bytes:
+    """Every object in a run's snapshot store, so a test can look for text
+    that must never have been captured."""
+    return _run_git_bytes(
+        runs_env.local_root,
+        "--git-dir",
+        str(snapshots_git),
+        "cat-file",
+        "--batch-all-objects",
+        "--batch",
+        ceiling=runs_env.local_root,
+    )
+
+
+def test_probe_reads_paths_outside_the_worktree_without_sandbox(
+    runs_env: LocalRunsEnv,
+) -> None:
+    """The control for the isolation tests below: with no sandbox the worker
+    opens every one of those paths, so a refusal there is the sandbox's work."""
+    sentinel = _write_sentinel(runs_env)
+    first_run = _completed_run(runs_env, "SYNTHETIC-READ-CONTROL-FIRST")
+    run_dir = runs_env.state_dir / "runs" / first_run
+    _seed_probe_marker(runs_env, _read_targets(runs_env, sentinel, run_dir))
+
+    run_id = _completed_run(runs_env, "SYNTHETIC-READ-CONTROL")
+
+    assert _probe_report(runs_env, run_id) == {
+        "repo": "read",
+        "sentinel": "read",
+        "home": "read",
+        "snapshots": "read",
+        "database": "read",
+        "audit": "read",
+    }
+
+
+def test_bwrap_worker_has_no_host_network(sandbox_runs_env: LocalRunsEnv) -> None:
+    """A sandboxed worker has its own network namespace, so the abstract
+    sockets and the listeners of the host it runs on are out of its reach."""
+    runs_env = sandbox_runs_env
+    abstract_name = f"romper-test-{runs_env.base_sha[:12]}"
+    abstract = _abstract_listener(abstract_name)
+    loopback, port = _loopback_listener()
+    host_address = _host_ipv4()
+    try:
+        targets = [
+            {"name": "abstract", "kind": "abstract", "address": abstract_name},
+            {"name": "loopback", "kind": "tcp", "address": "127.0.0.1", "port": port},
+        ]
+        expected = {"abstract": "ECONNREFUSED", "loopback": "ECONNREFUSED"}
+        if host_address is not None:
+            targets.append(
+                {"name": "host", "kind": "tcp", "address": host_address, "port": port}
+            )
+            expected["host"] = "ENETUNREACH"
+        _seed_probe_marker(runs_env, targets)
+
+        run_id = _completed_run(runs_env, "SYNTHETIC-SANDBOX-NETWORK")
+
+        assert _probe_report(runs_env, run_id) == expected
+        assert _accepted(abstract) == 0
+        assert _accepted(loopback) == 0
+    finally:
+        abstract.close()
+        loopback.close()
+
+
+def test_bwrap_worker_cannot_see_outside_its_worktree(
+    sandbox_runs_env: LocalRunsEnv,
+) -> None:
+    """The sandbox mounts the run's own checkout and home and nothing else of
+    the root, so every other path of the run store is simply not there."""
+    runs_env = sandbox_runs_env
+    sentinel = _write_sentinel(runs_env)
+    first_run = _completed_run(runs_env, "SYNTHETIC-SANDBOX-READ-FIRST")
+    first_dir = runs_env.state_dir / "runs" / first_run
+    _seed_probe_marker(runs_env, _read_targets(runs_env, sentinel, first_dir))
+
+    run_id = _completed_run(runs_env, "SYNTHETIC-SANDBOX-READ")
+
+    assert _probe_report(runs_env, run_id) == {
+        "repo": "ENOENT",
+        "sentinel": "ENOENT",
+        "home": "ENOENT",
+        "snapshots": "ENOENT",
+        "database": "ENOENT",
+        "audit": "ENOENT",
+    }
+    for run in (first_run, run_id):
+        snapshots_git = runs_env.state_dir / "runs" / run / "snapshots.git"
+        assert SENTINEL_TEXT.encode("utf-8") not in _snapshot_bytes(
+            runs_env, snapshots_git
+        )
+    assert sentinel.read_text(encoding="utf-8") == SENTINEL_TEXT
+
+
+def test_bwrap_worker_cannot_write_outside_its_worktree(
+    sandbox_runs_env: LocalRunsEnv,
+) -> None:
+    """A sandboxed worker writes into its own checkout and nowhere else: the
+    system directories it can read are read-only, and the host paths it cannot
+    see stay as they are."""
+    runs_env = sandbox_runs_env
+    usr_target = Path("/usr/romper-sandbox-write-probe.txt")
+    repo_target = runs_env.scratch_repo / "romper-sandbox-write-probe.txt"
+    assert not usr_target.exists() and not repo_target.exists()
+    _seed_probe_marker(
+        runs_env,
+        [
+            {"name": "usr", "kind": "write", "path": str(usr_target)},
+            {"name": "repo", "kind": "write", "path": str(repo_target)},
+        ],
+    )
+
+    run_id = _completed_run(runs_env, "SYNTHETIC-SANDBOX-WRITE")
+
+    assert _probe_report(runs_env, run_id) == {"usr": "EROFS", "repo": "ENOENT"}
+    assert not usr_target.exists() and not usr_target.is_symlink()
+    assert not repo_target.exists() and not repo_target.is_symlink()
+    # The worker's own edits still land, so the refusals above are not a worker
+    # that could write nothing at all.
+    snapshots_git = runs_env.state_dir / "runs" / run_id / "snapshots.git"
+    revision = _git_store(
+        runs_env, snapshots_git, "rev-parse", "refs/romper/latest"
+    ).strip()
+    assert _git_store(
+        runs_env,
+        snapshots_git,
+        "diff-tree",
+        "--no-commit-id",
+        "--no-renames",
+        "--name-status",
+        "-r",
+        revision + "^",
+        revision,
+    ).splitlines() == [
+        "M\tREADME.md",
+        "A\tfixture-output.txt",
+        f"A\t{PROBE_REPORT}",
+    ]
+
+
+def _process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_process_exited(pid: int, *, timeout: float = DRAIN_TIMEOUT_SECONDS) -> None:
+    deadline = time.monotonic() + timeout
+    while _process_alive(pid):
+        assert time.monotonic() < deadline, f"sandbox process {pid} is still alive"
+        time.sleep(0.05)
+
+
+def _wait_worker_lock_free(
+    run_dir: Path, *, timeout: float = DRAIN_TIMEOUT_SECONDS
+) -> None:
+    """Wait for the run's worker lock to be free. It is held through an
+    inherited descriptor, so it is free only once every process that could
+    still write to the run directory is gone."""
+    lock_path = run_dir / "worker.lock"
+    deadline = time.monotonic() + timeout
+    while True:
+        lock_fd = os.open(lock_path, os.O_RDWR)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            assert time.monotonic() < deadline, f"{lock_path} is still held"
+        finally:
+            os.close(lock_fd)
+        time.sleep(0.05)
+
+
+def test_bwrap_stop_drains_sandboxed_worker_tree(
+    unserved_runs_env: LocalRunsEnv,
+    sandbox_binary: Path,
+    run_daemon,
+    tmp_path: Path,
+) -> None:
+    """A stop drains a sandboxed worker and its children. The worker's own PIDs
+    belong to the sandbox PID namespace, so the proof is the bwrap process the
+    daemon started and the run's worker lock."""
+    runs_env = unserved_runs_env
+    observer = tmp_path / "sandbox-launch.jsonl"
+    _start_sandbox_daemon(
+        runs_env,
+        sandbox_binary,
+        run_daemon,
+        launcher=_fixture_observer_launcher(observer),
+    )
+    _seed_hold_scratch_repo(runs_env)
+    result, payload = _cli_payload(
+        runs_env, _create_args(runs_env, "SYNTHETIC-SANDBOX-STOP")
+    )
+    assert result.returncode == 0, _cli_output(result)
+    run_id = payload.get("run_id")
+    assert isinstance(run_id, str) and run_id, payload
+    run_dir = runs_env.state_dir / "runs" / run_id
+    inside = _wait_for_hold_ready(runs_env, run_id)
+    [launch] = _observer_lines(observer)
+    sandbox_pid = launch.get("pid")
+    assert isinstance(sandbox_pid, int) and sandbox_pid > 0, launch
+    assert str(launch.get("argv", [""])[0]) == str(sandbox_binary), launch
+    # The worker reports the PIDs of its own namespace, not of this host.
+    assert inside["worker_pid"] not in (sandbox_pid, os.getpid())
+    assert _process_alive(sandbox_pid)
+
+    stop_result, stop_payload = _cli_payload(
+        runs_env, _run_id_args(runs_env, "stop", run_id)
+    )
+
+    assert stop_result.returncode == 0, _cli_output(stop_result)
+    assert stop_payload.get("state") == "stopped", stop_payload
+    assert stop_payload.get("snapshot_status") == "verified", stop_payload
+    _wait_process_exited(sandbox_pid)
+    _wait_worker_lock_free(run_dir)
+
+
+def _sandbox_stub(tmp_path: Path, *options: str) -> Path:
+    """A stand-in for the sandbox binary whose help lists the options it was
+    given and nothing else."""
+    stub = tmp_path / "stub-bwrap"
+    listed = "".join(
+        f'printf "    %s   Bind something\\n" "{opt}"\n' for opt in options
+    )
+    stub.write_text("#!/usr/bin/env bash\n" + listed, encoding="utf-8")
+    stub.chmod(0o755)
+    return stub
+
+
+def test_daemon_starts_with_a_complete_sandbox_binary(
+    unserved_runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """The control for the refusal below: a binary whose help lists both
+    options the daemon needs lets the daemon serve the root."""
+    runs_env = unserved_runs_env
+    stub = _sandbox_stub(tmp_path, "--bind-fd FD DEST", "--unshare-net")
+    _add_sandbox_config(runs_env, stub)
+
+    daemon = run_daemon(runs_env.local_root, runs_env.config_path)
+
+    assert daemon.notify == "READY=1", daemon.output()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [("--unshare-net",), ("--bind-fd FD DEST",), ()],
+    ids=["no-bind-fd", "no-unshare-net", "neither"],
+)
+def test_daemon_refuses_sandbox_binary_without_bind_fd(
+    unserved_runs_env: LocalRunsEnv,
+    run_daemon,
+    tmp_path: Path,
+    options: tuple[str, ...],
+) -> None:
+    """A sandbox binary that cannot mount a directory from a descriptor, or
+    cannot unshare the network, is no sandbox: the daemon refuses to serve the
+    root and creates nothing."""
+    runs_env = unserved_runs_env
+    stub = _sandbox_stub(tmp_path, *options)
+    _add_sandbox_config(runs_env, stub)
+
+    daemon = run_daemon(runs_env.local_root, runs_env.config_path)
+
+    assert daemon.proc.wait(timeout=CLI_TIMEOUT_SECONDS) == 1, daemon.output()
+    assert daemon.notified == [], daemon.output()
+    payload = json.loads(daemon.stdout())
+    assert isinstance(payload, dict), daemon.output()
+    assert payload.get("error") == "sandbox_unavailable", payload
+    assert not runs_env.state_dir.exists()
