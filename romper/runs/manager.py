@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from datetime import UTC, datetime
+from enum import Enum
 from pathlib import Path
 
 from romper.runs import (
@@ -22,9 +23,17 @@ from romper.runs import (
     valid_sha40,
     verify_local_root_path,
 )
-from romper.runs._local_owner import OWNER_LOCK_FILE, check_private_lock_file
+from romper.runs._local_owner import (
+    OWNER_LOCK_FILE,
+    acquire_private_lock,
+    check_private_lock_file,
+)
 from romper.runs.audit import digest_text
-from romper.runs.codex import ensure_codex_fixture_available, run_codex_fixture
+from romper.runs.codex import (
+    GROUP_TERM_GRACE_SECONDS,
+    ensure_codex_fixture_available,
+    run_codex_fixture,
+)
 from romper.runs.store import (
     EXECUTION_MODE_BACKGROUND,
     EXECUTION_MODE_FOREGROUND,
@@ -43,8 +52,8 @@ from romper.runs.worktree import (
 RUNS_SUBDIR = "runs"
 LAUNCH_LOCK_FILE = "launch.lock"
 OWNER_STARTUP_TIMEOUT_SECONDS = 15.0
+OWNER_TERM_GRACE_SECONDS = GROUP_TERM_GRACE_SECONDS + 3.0
 MISSING_OWNER_GRACE_SECONDS = 3.0
-UNHELD_LOCK_GRACE_SECONDS = 0.25
 STOP_WAIT_TIMEOUT_SECONDS = 25.0
 STOP_POLL_INTERVAL_SECONDS = 0.02
 MAX_READY_BYTES = 16 * 1024
@@ -136,7 +145,7 @@ def _reap_owner_process(proc: subprocess.Popen[bytes]) -> None:
         except OSError:
             pass
         try:
-            proc.wait(timeout=2.0)
+            proc.wait(timeout=OWNER_TERM_GRACE_SECONDS)
         except subprocess.TimeoutExpired:
             pass
     if proc.poll() is None:
@@ -148,6 +157,12 @@ def _reap_owner_process(proc: subprocess.Popen[bytes]) -> None:
         proc.wait(timeout=3.0)
     except subprocess.TimeoutExpired:
         pass
+
+
+class LockState(Enum):
+    ABSENT = "absent"
+    HELD = "held"
+    RELEASED = "released"
 
 
 class _MonotonicClock:
@@ -182,44 +197,22 @@ class LocalRunManager:
             os.close(runs_fd)
         return run_dir_fd, self.resolved_root / STATE_DIR / RUNS_SUBDIR / run_id
 
-    def _acquire_launch_lock(self, run_dir_fd: int) -> int:
-        lock_fd = os.open(
-            LAUNCH_LOCK_FILE,
-            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
-            0o600,
-            dir_fd=run_dir_fd,
-        )
-        try:
-            os.set_inheritable(lock_fd, False)
-            check_private_lock_file(lock_fd, run_dir_fd, LAUNCH_LOCK_FILE)
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RunError(
-                    "run_in_progress",
-                    "run already has an active local launch",
-                ) from None
-            return lock_fd
-        except BaseException:
-            os.close(lock_fd)
-            raise
-
-    def _inspect_lock(self, run_id: str, filename: str) -> tuple[bool, bool]:
+    def _inspect_lock(self, run_id: str, filename: str) -> LockState:
         verify_local_root_path(self.root_fd, self.resolved_root)
         try:
             state_fd = open_private_subdir(self.root_fd, STATE_DIR, create=False)
         except FileNotFoundError:
-            return False, False
+            return LockState.ABSENT
         try:
             try:
                 runs_fd = open_private_subdir(state_fd, RUNS_SUBDIR, create=False)
             except FileNotFoundError:
-                return False, False
+                return LockState.ABSENT
             try:
                 try:
                     run_dir_fd = open_private_subdir(runs_fd, run_id, create=False)
                 except FileNotFoundError:
-                    return False, False
+                    return LockState.ABSENT
                 try:
                     try:
                         lock_fd = os.open(
@@ -228,15 +221,15 @@ class LocalRunManager:
                             dir_fd=run_dir_fd,
                         )
                     except FileNotFoundError:
-                        return False, False
+                        return LockState.ABSENT
                     try:
                         check_private_lock_file(lock_fd, run_dir_fd, filename)
                         try:
                             fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                         except BlockingIOError:
-                            return True, True
+                            return LockState.HELD
                         fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                        return True, False
+                        return LockState.RELEASED
                     finally:
                         os.close(lock_fd)
                 finally:
@@ -290,6 +283,7 @@ class LocalRunManager:
                 repo=settings.slug,
                 idempotency_key=idempotency_key,
                 request_sha256=request_sha256,
+                execution_mode=execution_mode,
             )
             if replayed_run is not None:
                 return (
@@ -525,10 +519,12 @@ class LocalRunManager:
         owner_proc: subprocess.Popen[bytes] | None = None
         handed_off = False
         try:
+            run_dir_fd, created_run_dir = self._create_run_dir(run_id)
+            launch_lock_fd = acquire_private_lock(
+                run_dir_fd, LAUNCH_LOCK_FILE, "run already has an active local launch"
+            )
             validate_base_tree(src_git_dir, base_sha, self.resolved_root)
             ensure_codex_fixture_available()
-            run_dir_fd, created_run_dir = self._create_run_dir(run_id)
-            launch_lock_fd = self._acquire_launch_lock(run_dir_fd)
             prepare_run_workspace(
                 run_dir_fd,
                 created_run_dir,
@@ -658,27 +654,19 @@ class LocalRunManager:
         missing_owner_deadline = min(
             startup_deadline, time.monotonic() + MISSING_OWNER_GRACE_SECONDS
         )
-        owner_seen = False
-        launch_seen = False
-        unheld_lock_deadline: float | None = None
         while True:
+            # Probe before reading the row: each lock holder settles or fails
+            # the run before it releases its lock, and publishes the lock only
+            # once held, so this row read already shows why a lock is free.
             try:
-                launch_exists, launch_alive = self._inspect_lock(
-                    run_id, LAUNCH_LOCK_FILE
-                )
-                owner_exists, owner_alive = self._inspect_lock(run_id, OWNER_LOCK_FILE)
+                launch = self._inspect_lock(run_id, LAUNCH_LOCK_FILE)
+                owner = self._inspect_lock(run_id, OWNER_LOCK_FILE)
             except OSError:
                 raise RunError(
                     "run_failed",
                     "local run owner lock could not be verified",
                     run_id=run_id,
                 ) from None
-            if launch_alive:
-                launch_seen = True
-                unheld_lock_deadline = None
-            if owner_alive:
-                owner_seen = True
-                unheld_lock_deadline = None
 
             run_payload, failure_reason = self.store.read_run_for_stop(run_id)
             state = str(run_payload["state"])
@@ -695,10 +683,10 @@ class LocalRunManager:
                         run_id=run_id,
                         state=state,
                     )
-                while owner_alive and time.monotonic() < deadline:
+                while owner is LockState.HELD and time.monotonic() < deadline:
                     time.sleep(STOP_POLL_INTERVAL_SECONDS)
                     try:
-                        _, owner_alive = self._inspect_lock(run_id, OWNER_LOCK_FILE)
+                        owner = self._inspect_lock(run_id, OWNER_LOCK_FILE)
                     except OSError:
                         break
                 return run_payload
@@ -725,50 +713,26 @@ class LocalRunManager:
                 )
 
             now = time.monotonic()
-            if not owner_alive:
-                started = run_payload.get("started_at") is not None
-                if owner_seen or started:
-                    raise RunError(
-                        "worker_unavailable",
-                        f"local run owner for {run_id} is unavailable",
-                        run_id=run_id,
-                        state=state,
-                    )
-                if launch_alive:
-                    if now >= startup_deadline:
-                        raise RunError(
-                            "stop_timeout",
-                            f"timed out waiting for run {run_id} owner startup",
-                            run_id=run_id,
-                            state=state,
-                        )
-                elif launch_seen:
-                    raise RunError(
-                        "worker_unavailable",
-                        f"local run owner for {run_id} is unavailable",
-                        run_id=run_id,
-                        state=state,
-                    )
-                elif launch_exists or owner_exists:
-                    if unheld_lock_deadline is None:
-                        unheld_lock_deadline = min(
-                            startup_deadline,
-                            now + UNHELD_LOCK_GRACE_SECONDS,
-                        )
-                    elif now >= unheld_lock_deadline:
-                        raise RunError(
-                            "worker_unavailable",
-                            f"local run owner for {run_id} is unavailable",
-                            run_id=run_id,
-                            state=state,
-                        )
-                elif now >= missing_owner_deadline:
-                    raise RunError(
-                        "worker_unavailable",
-                        f"local run owner for {run_id} is unavailable",
-                        run_id=run_id,
-                        state=state,
-                    )
+            if owner is LockState.HELD:
+                pass
+            elif (
+                owner is LockState.RELEASED
+                or launch is LockState.RELEASED
+                or (launch is LockState.ABSENT and now >= missing_owner_deadline)
+            ):
+                raise RunError(
+                    "worker_unavailable",
+                    f"local run owner for {run_id} is unavailable",
+                    run_id=run_id,
+                    state=state,
+                )
+            elif launch is LockState.HELD and now >= startup_deadline:
+                raise RunError(
+                    "stop_timeout",
+                    f"timed out waiting for run {run_id} owner startup",
+                    run_id=run_id,
+                    state=state,
+                )
 
             if now >= deadline:
                 raise RunError(

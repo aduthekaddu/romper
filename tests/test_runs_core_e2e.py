@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import json
 import os
@@ -3070,9 +3071,9 @@ FIXTURE_HOLD_EXITED_MARKER = "fixture-hold-exited.txt"
 LAUNCH_GATE_SCRIPT = Path(__file__).resolve().with_name("_runs_cli_launch_gate.py")
 
 
-def _seed_hold_scratch_repo(runs_env: LocalRunsEnv) -> str:
+def _seed_hold_scratch_repo(runs_env: LocalRunsEnv, content: str = "hold\n") -> str:
     hold_marker = runs_env.scratch_repo / FIXTURE_HOLD_MARKER
-    hold_marker.write_text("hold\n", encoding="utf-8")
+    hold_marker.write_text(content, encoding="utf-8")
     _run_git(
         runs_env.scratch_repo,
         "add",
@@ -4268,3 +4269,819 @@ def test_list_on_empty_root_and_refusals_create_no_state(
     assert _file_tree_state(runs_env.local_root) == before
     _assert_no_run_state(runs_env.local_root)
     assert not (runs_env.local_root / "logs").exists()
+
+
+TERMINAL_RUN_STATES = frozenset({"completed", "interrupted", "stopped", "failed"})
+ACTIVE_RUN_STATES = frozenset({"queued", "starting", "running", "stopping"})
+
+
+def _is_sha40(value: object) -> bool:
+    return isinstance(value, str) and SHA40_RE.fullmatch(value) is not None
+
+
+def _read_table_rows(db_path: Path, table: str) -> list[dict[str, object]]:
+    assert table in {"runs", "turns", "events"}, table
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        return [dict(row) for row in conn.execute(f"SELECT * FROM {table}")]
+    finally:
+        conn.close()
+
+
+def _create_args(runs_env: LocalRunsEnv, prompt: str, *extra: str) -> list[str]:
+    return [
+        "run",
+        "create",
+        "--repo",
+        "scratch",
+        "--agent",
+        "codex",
+        "--prompt",
+        prompt,
+        *extra,
+        "--config",
+        str(runs_env.config_path),
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    ]
+
+
+def _run_id_args(runs_env: LocalRunsEnv, action: str, run_id: str) -> list[str]:
+    return ["run", action, run_id, "--local-root", str(runs_env.local_root), "--json"]
+
+
+def _cli_payload(
+    runs_env: LocalRunsEnv,
+    args: list[str],
+    *,
+    timeout: float = CLI_TIMEOUT_SECONDS,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
+    result = runs_env.run_cli(*args, timeout=timeout)
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        raise AssertionError(_cli_output(result)) from None
+    assert isinstance(payload, dict), _cli_output(result)
+    return result, payload
+
+
+def _start_background_run(runs_env: LocalRunsEnv, prompt: str, *extra: str) -> str:
+    result, payload = _cli_payload(runs_env, _create_args(runs_env, prompt, *extra))
+    assert result.returncode == 0, _cli_output(result)
+    run_id = payload.get("run_id")
+    assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), payload
+    return run_id
+
+
+def _wait_for_run_state(
+    runs_env: LocalRunsEnv,
+    run_id: str,
+    states: frozenset[str],
+    *,
+    timeout: float = CLI_TIMEOUT_SECONDS,
+) -> dict[str, object]:
+    deadline = time.monotonic() + timeout
+    while True:
+        result, payload = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+        assert result.returncode == 0, _cli_output(result)
+        if payload.get("state") in states:
+            return payload
+        assert time.monotonic() < deadline, (
+            f"run {run_id} stayed {payload.get('state')!r}, expected one of "
+            f"{sorted(states)}"
+        )
+        time.sleep(0.1)
+
+
+def _wait_for_hold_ready(
+    runs_env: LocalRunsEnv,
+    run_id: str,
+    *,
+    timeout: float = CLI_TIMEOUT_SECONDS,
+) -> dict[str, int]:
+    marker = runs_env.state_dir / "runs" / run_id / "worktree"
+    marker = marker / FIXTURE_HOLD_READY_MARKER
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            ready = json.loads(marker.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            ready = None
+        if isinstance(ready, dict):
+            return {
+                "worker_pid": _parse_positive_pid(
+                    ready.get("worker_pid"), label="worker"
+                ),
+                "child_pid": _parse_positive_pid(ready.get("child_pid"), label="child"),
+                "pgid": _parse_positive_pid(ready.get("pgid"), label="pgid"),
+                "parent_pid": _parse_positive_pid(
+                    ready.get("parent_pid"), label="parent"
+                ),
+            }
+        assert time.monotonic() < deadline, f"fixture for {run_id} never held"
+        time.sleep(0.05)
+
+
+def _in_group(pid: int, pgid: int) -> bool:
+    try:
+        return os.getpgid(pid) == pgid
+    except ProcessLookupError:
+        return False
+
+
+def _wait_group_gone(pids: dict[str, int], *, timeout: float = 5.0) -> list[str]:
+    deadline = time.monotonic() + timeout
+    while True:
+        alive = [
+            label
+            for label in ("worker_pid", "child_pid")
+            if _in_group(pids[label], pids["pgid"])
+        ]
+        if not alive or time.monotonic() >= deadline:
+            return alive
+        time.sleep(0.05)
+
+
+def _kill_leftover_group(pids: dict[str, int] | None) -> None:
+    if pids is None:
+        return
+    for label in ("worker_pid", "child_pid"):
+        if _in_group(pids[label], pids["pgid"]):
+            os.kill(pids[label], signal.SIGKILL)
+
+
+def _settle_for_cleanup(runs_env: LocalRunsEnv, run_id: str | None) -> None:
+    if run_id is None:
+        return
+    try:
+        runs_env.run_cli(*_run_id_args(runs_env, "stop", run_id))
+    except subprocess.SubprocessError:
+        pass
+
+
+def test_background_create_completes_and_stop_reports_completed(
+    runs_env: LocalRunsEnv,
+) -> None:
+    run_id = _start_background_run(runs_env, "SYNTHETIC-NATURAL-COMPLETION")
+
+    completed = _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES)
+    assert completed.get("state") == "completed", completed
+    assert completed.get("snapshot_status") == "verified", completed
+    assert _is_sha40(completed.get("revision_sha")), completed
+    assert _is_sha40(completed.get("tree_sha")), completed
+
+    stop_result, stop_payload = _cli_payload(
+        runs_env, _run_id_args(runs_env, "stop", run_id)
+    )
+    assert stop_result.returncode == 1, _cli_output(stop_result)
+    assert stop_payload.get("error") == "run_already_completed", stop_payload
+    assert stop_payload.get("state") == "completed", stop_payload
+
+    _, after = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+    assert after == completed
+    _assert_source_repo_unchanged(
+        runs_env, expected_head=runs_env.base_sha, expected_entries=["README.md"]
+    )
+
+
+def test_stop_refuses_without_mutation_when_audit_unwritable(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    real_audit = runs_env.audit_log.with_name("runs-audit.real")
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-AUDIT-REFUSAL")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+        before = {
+            table: _read_table_rows(db_path, table)
+            for table in ("runs", "turns", "events")
+        }
+
+        runs_env.audit_log.rename(real_audit)
+        runs_env.audit_log.symlink_to(real_audit)
+        refused, refused_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        runs_env.audit_log.unlink()
+        real_audit.rename(runs_env.audit_log)
+
+        assert refused.returncode == 1, _cli_output(refused)
+        assert refused_payload.get("error") == "audit_unavailable", refused_payload
+        after = {
+            table: _read_table_rows(db_path, table)
+            for table in ("runs", "turns", "events")
+        }
+        assert after == before
+        assert _in_group(pids["worker_pid"], pids["pgid"])
+        assert _in_group(pids["child_pid"], pids["pgid"])
+        _, audit_records = _read_audit_records(runs_env.audit_log)
+        assert not any(record.get("action") == "stop" for record in audit_records)
+
+        stopped, stopped_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stopped.returncode == 0, _cli_output(stopped)
+        assert stopped_payload.get("state") == "stopped", stopped_payload
+    finally:
+        if real_audit.exists() and not runs_env.audit_log.exists():
+            real_audit.rename(runs_env.audit_log)
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
+
+
+def test_stop_fails_closed_on_unsafe_worktree_entry(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    sentinel = runs_env.local_root / "outside-sentinel.txt"
+    sentinel.write_text("OUTSIDE-SENTINEL\n", encoding="utf-8")
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-UNSAFE-AT-STOP")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        run_dir = runs_env.state_dir / "runs" / run_id
+        (run_dir / "worktree" / "escape-link").symlink_to(sentinel)
+
+        stop_result, stop_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 1, _cli_output(stop_result)
+        assert stop_payload.get("error") == "snapshot_unsafe", stop_payload
+        assert stop_payload.get("state") == "failed", stop_payload
+
+        _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+        assert shown.get("state") == "failed", shown
+        assert shown.get("snapshot_status") == "failed", shown
+        assert shown.get("resumable") is False, shown
+        assert shown.get("revision_sha") is None, shown
+        assert shown.get("tree_sha") is None, shown
+        snapshots_git = run_dir / "snapshots.git"
+        assert not _ref_exists(runs_env, snapshots_git, "refs/romper/latest")
+        objects = _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(snapshots_git),
+            "cat-file",
+            "--batch-all-objects",
+            "--batch",
+            ceiling=runs_env.local_root,
+        )
+        assert b"OUTSIDE-SENTINEL" not in objects
+        assert _wait_group_gone(pids) == []
+    finally:
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
+
+
+def test_stop_unknown_or_invalid_run_id_creates_no_database(
+    runs_env: LocalRunsEnv,
+) -> None:
+    unknown, unknown_payload = _cli_payload(
+        runs_env, _run_id_args(runs_env, "stop", "0123456789abcdef")
+    )
+    assert unknown.returncode == 1, _cli_output(unknown)
+    assert unknown_payload.get("error") == "run_not_found", unknown_payload
+
+    invalid, invalid_payload = _cli_payload(
+        runs_env, _run_id_args(runs_env, "stop", "../escape")
+    )
+    assert invalid.returncode == 1, _cli_output(invalid)
+    assert invalid_payload.get("error") == "invalid_run_id", invalid_payload
+
+    assert not (runs_env.state_dir / "runs.sqlite3").exists()
+    assert not (runs_env.state_dir / "runs").exists()
+
+
+STUBBORN_HOLD = "stubborn\n"
+
+
+def test_stop_kills_held_fixture_group_that_ignores_cancel(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-STUBBORN-STOP")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+
+        stop_result, stop_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 1, _cli_output(stop_result)
+        assert stop_payload.get("error") == "worker_timeout", stop_payload
+        assert stop_payload.get("state") == "failed", stop_payload
+        assert _wait_group_gone(pids) == [], (
+            f"fixture group {pids} survived stop of run {run_id}"
+        )
+    finally:
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
+
+
+def test_wait_timeout_kills_held_fixture_group_that_ignores_cancel(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
+    pids: dict[str, int] | None = None
+    try:
+        result, payload = _cli_payload(
+            runs_env, _create_args(runs_env, "SYNTHETIC-STUBBORN-WAIT", "--wait")
+        )
+        assert result.returncode == 1, _cli_output(result)
+        assert payload.get("error") == "worker_timeout", payload
+        run_id = payload.get("run_id")
+        assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), payload
+        pids = _wait_for_hold_ready(runs_env, run_id, timeout=0.0)
+        assert _wait_group_gone(pids) == [], (
+            f"fixture group {pids} survived the --wait timeout of run {run_id}"
+        )
+        _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+        assert shown.get("state") == "failed", shown
+    finally:
+        _kill_leftover_group(pids)
+
+
+class _GatePipes:
+    def __init__(self) -> None:
+        self.ready_r, self.ready_w = os.pipe()
+        self.release_r, self.release_w = os.pipe()
+
+    def close_child_ends(self) -> None:
+        os.close(self.ready_w)
+        os.close(self.release_r)
+        self.ready_w = self.release_r = -1
+
+    def wait(self, *, timeout: float = CLI_TIMEOUT_SECONDS) -> str:
+        line = _read_pipe_line(self.ready_r, timeout=timeout)
+        assert line.endswith("\n"), "gated process exited before its pause point"
+        return line.strip()
+
+    def release(self) -> None:
+        if self.release_w >= 0:
+            _write_pipe_all(self.release_w, b"go\n")
+            os.close(self.release_w)
+            self.release_w = -1
+
+    def close(self) -> None:
+        for name in ("ready_r", "ready_w", "release_r", "release_w"):
+            fd = getattr(self, name)
+            if fd >= 0:
+                os.close(fd)
+                setattr(self, name, -1)
+
+
+def _spawn_gated_cli(
+    runs_env: LocalRunsEnv,
+    cli_args: list[str],
+    *,
+    gate: _GatePipes | None = None,
+    pause_at: str | None = None,
+    owner_gate: _GatePipes | None = None,
+    owner_pause_at: str | None = None,
+    owner_raise_at: str | None = None,
+) -> subprocess.Popen[str]:
+    driver = [
+        sys.executable,
+        "-P",
+        str(LAUNCH_GATE_SCRIPT),
+        "--romper-bin",
+        str(_romper_executable()),
+        "--timeout",
+        str(CLI_TIMEOUT_SECONDS),
+    ]
+    pass_fds: list[int] = []
+    if gate is not None:
+        driver += ["--ready-fd", str(gate.ready_w), "--release-fd", str(gate.release_r)]
+        pass_fds += [gate.ready_w, gate.release_r]
+    if pause_at is not None:
+        driver += ["--pause-at", pause_at]
+    if owner_gate is not None:
+        driver += [
+            "--owner-ready-fd",
+            str(owner_gate.ready_w),
+            "--owner-release-fd",
+            str(owner_gate.release_r),
+        ]
+        pass_fds += [owner_gate.ready_w, owner_gate.release_r]
+    if owner_pause_at is not None:
+        driver += ["--owner-pause-at", owner_pause_at]
+    if owner_raise_at is not None:
+        driver += ["--owner-raise-at", owner_raise_at]
+    proc = subprocess.Popen(
+        [*driver, "--", *cli_args],
+        cwd=runs_env.local_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        pass_fds=tuple(pass_fds),
+    )
+    for pipes in (gate, owner_gate):
+        if pipes is not None:
+            pipes.close_child_ends()
+    return proc
+
+
+def _finish_cli(proc: subprocess.Popen[str]) -> subprocess.CompletedProcess[str]:
+    stdout, stderr = proc.communicate(timeout=CLI_TIMEOUT_SECONDS)
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+
+
+def _json_payload(result: subprocess.CompletedProcess[str]) -> dict[str, object]:
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        raise AssertionError(_cli_output(result)) from None
+    assert isinstance(payload, dict), _cli_output(result)
+    return payload
+
+
+def test_owner_sigterm_kills_fixture_group_and_fails_run(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-OWNER-SIGTERM")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        owner_pid = pids["parent_pid"]
+        assert os.getpgid(owner_pid) == owner_pid, "owner is not a session leader"
+        os.kill(owner_pid, signal.SIGTERM)
+
+        failed = _wait_for_run_state(
+            runs_env, run_id, TERMINAL_RUN_STATES, timeout=15.0
+        )
+        assert failed.get("state") == "failed", failed
+        assert failed.get("snapshot_status") == "failed", failed
+        assert _wait_group_gone(pids) == [], (
+            f"fixture group {pids} survived SIGTERM of owner {owner_pid}"
+        )
+        stop_result, stop_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 1, _cli_output(stop_result)
+        assert stop_payload.get("error") == "owner_terminated", stop_payload
+    finally:
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
+
+
+def test_owner_unexpected_error_fails_run_and_kills_fixture_group(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    creator = _spawn_gated_cli(
+        runs_env,
+        _create_args(runs_env, "SYNTHETIC-OWNER-FAULT"),
+        owner_raise_at="append-event",
+    )
+    run_id: str | None = None
+    try:
+        create_result = _finish_cli(creator)
+        assert create_result.returncode == 0, _cli_output(create_result)
+        run_id = str(_json_payload(create_result)["run_id"])
+
+        failed = _wait_for_run_state(
+            runs_env, run_id, TERMINAL_RUN_STATES, timeout=15.0
+        )
+        assert failed.get("state") == "failed", failed
+        assert failed.get("snapshot_status") == "failed", failed
+        stop_result, stop_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 1, _cli_output(stop_result)
+        assert stop_payload.get("error") == "run_failed", stop_payload
+        ready_marker = (
+            runs_env.state_dir
+            / "runs"
+            / run_id
+            / "worktree"
+            / FIXTURE_HOLD_READY_MARKER
+        )
+        if ready_marker.exists():
+            pids = _wait_for_hold_ready(runs_env, run_id)
+            assert _wait_group_gone(pids) == []
+    finally:
+        if creator.poll() is None:
+            _cleanup_test_popen(creator)
+        _settle_for_cleanup(runs_env, run_id)
+
+
+def _paused_run_id(runs_env: LocalRunsEnv) -> str:
+    rows = _read_runs_table(runs_env.state_dir / "runs.sqlite3")
+    assert len(rows) == 1, rows
+    run_id = _row_run_id(rows[0])
+    assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), rows
+    return run_id
+
+
+@pytest.mark.parametrize("lock_name", ["launch.lock", "owner.lock"])
+def test_stop_lock_probe_never_fails_an_exclusive_lock(
+    runs_env: LocalRunsEnv,
+    lock_name: str,
+) -> None:
+    gate = _GatePipes()
+    if lock_name == "launch.lock":
+        hooks: dict[str, object] = {"gate": gate, "pause_at": "exclusive-lock"}
+    else:
+        hooks = {"owner_gate": gate, "owner_pause_at": "exclusive-lock"}
+    creator = _spawn_gated_cli(
+        runs_env,
+        _create_args(runs_env, "SYNTHETIC-LOCK-PROBE"),
+        **hooks,  # type: ignore[arg-type]
+    )
+    run_id: str | None = None
+    probe_fd = -1
+    try:
+        gate.wait()
+        run_id = _paused_run_id(runs_env)
+        lock_path = runs_env.state_dir / "runs" / run_id / lock_name
+        # Probe the way stop inspects a lock: open it and take a shared lock.
+        try:
+            probe_fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            probe_fd = -1
+        if probe_fd >= 0:
+            fcntl.flock(probe_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        gate.release()
+        time.sleep(0.3)
+        if probe_fd >= 0:
+            os.close(probe_fd)
+            probe_fd = -1
+
+        create_result = _finish_cli(creator)
+        assert create_result.returncode == 0, _cli_output(create_result)
+        assert _json_payload(create_result).get("run_id") == run_id
+        settled = _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES)
+        assert settled.get("state") == "completed", settled
+    finally:
+        if probe_fd >= 0:
+            os.close(probe_fd)
+        gate.close()
+        if creator.poll() is None:
+            _cleanup_test_popen(creator)
+
+
+def test_stop_waits_for_owner_that_starts_between_probe_and_row_read(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    launch_gate, owner_gate, stop_gate = _GatePipes(), _GatePipes(), _GatePipes()
+    creator = _spawn_gated_cli(
+        runs_env,
+        _create_args(runs_env, "SYNTHETIC-STOP-STALE-PROBE"),
+        gate=launch_gate,
+        pause_at="owner-launch",
+        owner_gate=owner_gate,
+        owner_pause_at="owner-running",
+    )
+    stopper: subprocess.Popen[str] | None = None
+    run_id: str | None = None
+    try:
+        run_id = launch_gate.wait()
+        stopper = _spawn_gated_cli(
+            runs_env,
+            _run_id_args(runs_env, "stop", run_id),
+            gate=stop_gate,
+            pause_at="stop-row-read",
+        )
+        stop_gate.wait()
+        launch_gate.release()
+        owner_gate.wait()
+        stop_gate.release()
+        try:
+            stopper.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        assert stopper.poll() is None, (
+            "stop gave up on a run whose owner started after its lock probe:\n"
+            f"{_cli_output(_finish_cli(stopper))}"
+        )
+        owner_gate.release()
+
+        stop_result = _finish_cli(stopper)
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+        stop_payload = _json_payload(stop_result)
+        assert stop_payload.get("state") == "stopped", stop_payload
+        assert stop_payload.get("snapshot_status") == "verified", stop_payload
+        create_result = _finish_cli(creator)
+        assert create_result.returncode == 0, _cli_output(create_result)
+    finally:
+        for pipes in (launch_gate, owner_gate, stop_gate):
+            pipes.close()
+        for proc in (creator, stopper):
+            if proc is not None and proc.poll() is None:
+                _cleanup_test_popen(proc)
+        _settle_for_cleanup(runs_env, run_id)
+
+
+def _spawn_cli(runs_env: LocalRunsEnv, cli_args: list[str]) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [str(_romper_executable()), *cli_args],
+        cwd=runs_env.local_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+
+
+def test_stop_waits_through_a_slow_create_preflight(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    gate = _GatePipes()
+    creator = _spawn_gated_cli(
+        runs_env,
+        _create_args(runs_env, "SYNTHETIC-SLOW-PREFLIGHT"),
+        gate=gate,
+        pause_at="validate-base-tree",
+    )
+    stopper: subprocess.Popen[str] | None = None
+    run_id: str | None = None
+    try:
+        gate.wait()
+        run_id = _paused_run_id(runs_env)
+        stopper = _spawn_cli(runs_env, _run_id_args(runs_env, "stop", run_id))
+        # Longer than stop's 3 s grace for a run with no launch lock yet.
+        try:
+            stopper.wait(timeout=4.0)
+        except subprocess.TimeoutExpired:
+            pass
+        assert stopper.poll() is None, (
+            "stop gave up while create was still in its preflight:\n"
+            f"{_cli_output(_finish_cli(stopper))}"
+        )
+        gate.release()
+
+        stop_result = _finish_cli(stopper)
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+        assert _json_payload(stop_result).get("state") == "stopped"
+        create_result = _finish_cli(creator)
+        assert create_result.returncode == 0, _cli_output(create_result)
+    finally:
+        gate.close()
+        for proc in (creator, stopper):
+            if proc is not None and proc.poll() is None:
+                _cleanup_test_popen(proc)
+        _settle_for_cleanup(runs_env, run_id)
+
+
+def test_background_replay_returns_the_existing_run_and_state(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    prompt = "SYNTHETIC-BACKGROUND-REPLAY"
+    key_args = ("--idempotency-key", "replay-key-1")
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, prompt, *key_args)
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+
+        replay, replay_payload = _cli_payload(
+            runs_env, _create_args(runs_env, prompt, *key_args)
+        )
+        assert replay.returncode == 0, _cli_output(replay)
+        assert replay_payload.get("run_id") == run_id, replay_payload
+        assert replay_payload.get("state") == "running", replay_payload
+        assert "--wait" not in replay.stdout + replay.stderr
+
+        wait_replay, wait_payload = _cli_payload(
+            runs_env, _create_args(runs_env, prompt, *key_args, "--wait")
+        )
+        assert wait_replay.returncode == 1, _cli_output(wait_replay)
+        assert wait_payload.get("error") == "run_in_progress", wait_payload
+        assert wait_payload.get("run_id") == run_id, wait_payload
+
+        stop_result, stopped = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+
+        settled, settled_payload = _cli_payload(
+            runs_env, _create_args(runs_env, prompt, *key_args)
+        )
+        assert settled.returncode == 0, _cli_output(settled)
+        assert settled_payload == stopped
+        assert "--wait" not in settled.stdout + settled.stderr
+
+        wait_settled, wait_settled_payload = _cli_payload(
+            runs_env, _create_args(runs_env, prompt, *key_args, "--wait")
+        )
+        assert wait_settled.returncode == 1, _cli_output(wait_settled)
+        assert wait_settled_payload.get("error") == "run_stopped", wait_settled_payload
+
+        assert len(_read_runs_table(runs_env.state_dir / "runs.sqlite3")) == 1
+        assert [path.name for path in (runs_env.state_dir / "runs").iterdir()] == [
+            run_id
+        ]
+    finally:
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
+
+
+def test_completed_replay_ignores_the_claiming_mode(runs_env: LocalRunsEnv) -> None:
+    background_args = ("--idempotency-key", "claimed-in-background")
+    background_id = _start_background_run(
+        runs_env, "SYNTHETIC-CROSS-MODE-A", *background_args
+    )
+    background_run = _wait_for_run_state(runs_env, background_id, TERMINAL_RUN_STATES)
+    assert background_run.get("state") == "completed", background_run
+    waited, waited_payload = _cli_payload(
+        runs_env,
+        _create_args(runs_env, "SYNTHETIC-CROSS-MODE-A", *background_args, "--wait"),
+    )
+    assert waited.returncode == 0, _cli_output(waited)
+    assert waited_payload.get("run_id") == background_id, waited_payload
+    assert waited_payload.get("revision_sha") == background_run.get("revision_sha")
+
+    foreground_args = ("--idempotency-key", "claimed-with-wait", "--wait")
+    claimed, claimed_payload = _cli_payload(
+        runs_env, _create_args(runs_env, "SYNTHETIC-CROSS-MODE-B", *foreground_args)
+    )
+    assert claimed.returncode == 0, _cli_output(claimed)
+    replayed, replayed_payload = _cli_payload(
+        runs_env,
+        _create_args(runs_env, "SYNTHETIC-CROSS-MODE-B", *foreground_args[:2]),
+    )
+    assert replayed.returncode == 0, _cli_output(replayed)
+    assert replayed_payload == claimed_payload
+
+    assert len(_read_runs_table(runs_env.state_dir / "runs.sqlite3")) == 2
+
+
+def test_stop_refuses_an_active_run_stored_before_execution_mode(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    creator = _spawn_cli(
+        runs_env, _create_args(runs_env, "SYNTHETIC-LEGACY-FOREGROUND", "--wait")
+    )
+    pids: dict[str, int] | None = None
+    try:
+        deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
+        while not db_path.exists() or not _read_runs_table(db_path):
+            assert creator.poll() is None, _cli_output(_finish_cli(creator))
+            assert time.monotonic() < deadline, "create --wait stored no run"
+            time.sleep(0.05)
+        run_id = _paused_run_id(runs_env)
+        pids = _wait_for_hold_ready(runs_env, run_id)
+
+        # Runs written before #39 had no execution_mode column and were all
+        # foreground --wait runs.
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("ALTER TABLE runs DROP COLUMN execution_mode")
+            conn.commit()
+        finally:
+            conn.close()
+
+        stop_result, stop_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 1, _cli_output(stop_result)
+        assert stop_payload.get("error") == "stop_unsupported", stop_payload
+        rows = _read_runs_table(db_path)
+        assert [row["state"] for row in rows] == ["running"], rows
+    finally:
+        if creator.poll() is None:
+            _cleanup_test_popen(creator)
+        _kill_leftover_group(pids)
+
+
+def test_stop_audit_record_names_the_run_repo(runs_env: LocalRunsEnv) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-STOP-AUDIT-REPO")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        stop_result, stopped = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+
+        _, records = _read_audit_records(runs_env.audit_log)
+        stop_records = [record for record in records if record.get("action") == "stop"]
+        assert len(stop_records) == 1, records
+        assert stop_records[0].get("run_id") == run_id, stop_records
+        assert stop_records[0].get("repo") == "scratch", stop_records
+        assert _parse_utc(stop_records[0].get("time")) <= _parse_utc(
+            stopped.get("finished_at")
+        )
+    finally:
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
