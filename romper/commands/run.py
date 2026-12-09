@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -17,7 +18,13 @@ from romper.runs import (
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.layout import RunsLayout
 from romper.runs.manager import LocalRunManager
-from romper.runs.store import RUN_STATES
+from romper.runs.store import (
+    EVENTS_DEFAULT_LIMIT,
+    EVENTS_MAX_CURSOR,
+    EVENTS_MAX_LIMIT,
+    RUN_STATES,
+    RunStore,
+)
 from romper.runs.worktree import DiffTooLargeError, read_snapshot_diff
 
 
@@ -87,6 +94,36 @@ def register(subparsers) -> None:
     )
     show.add_argument("--json", action="store_true", help="print JSON")
     show.set_defaults(run=run)
+
+    events = actions.add_parser(
+        "events",
+        help="[host] Page through a local fixture run's events.",
+        description="[host] Print one page of a local fixture run's events in seq order.",
+    )
+    events.add_argument("run_id", metavar="RUN_ID", help="run identifier")
+    events.add_argument(
+        "--after-seq",
+        metavar="N",
+        default="0",
+        help="only events after this seq; pass the last page's next_cursor (default 0)",
+    )
+    events.add_argument(
+        "--limit",
+        metavar="N",
+        default=str(EVENTS_DEFAULT_LIMIT),
+        help=(
+            f"at most N events, 1 to {EVENTS_MAX_LIMIT} "
+            f"(default {EVENTS_DEFAULT_LIMIT})"
+        ),
+    )
+    events.add_argument(
+        "--local-root",
+        type=Path,
+        required=True,
+        help="private temporary local root directory",
+    )
+    events.add_argument("--json", action="store_true", help="print JSON")
+    events.set_defaults(run=run)
 
     list_parser = actions.add_parser(
         "list",
@@ -175,6 +212,31 @@ def _emit_result(result: dict[str, object], *, as_json: bool) -> int:
     return 0
 
 
+def _parse_count(text: str) -> int | None:
+    """Parse ASCII digits only. RunStore.events_page holds the range rules;
+    19 digits reach past both of its bounds."""
+    if re.fullmatch(r"[0-9]{1,19}", text) is None:
+        return None
+    return int(text)
+
+
+def _emit_events(page: dict[str, object], *, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(page))
+        return 0
+    for event in page["events"]:
+        print(
+            f"{event['seq']} {event['created_at']} {event['type']} "
+            f"{json.dumps(event['payload'])}"
+        )
+    if page["has_more"]:
+        print(
+            f"romper: more events follow; pass --after-seq {page['next_cursor']}",
+            file=sys.stderr,
+        )
+    return 0
+
+
 def run(args: argparse.Namespace) -> int:
     layout: RunsLayout | None = None
     try:
@@ -184,6 +246,27 @@ def run(args: argparse.Namespace) -> int:
             layout = RunsLayout.local(args.local_root)
             result = LocalRunManager(layout).show(args.run_id)
             return _emit_result(result, as_json=args.json)
+
+        if args.action == "events":
+            if not valid_run_id(args.run_id):
+                raise RunError("invalid_run_id", "run id is invalid")
+            after_seq = _parse_count(args.after_seq)
+            if after_seq is None:
+                raise RunError(
+                    "invalid_cursor",
+                    f"--after-seq must be a whole number from 0 to {EVENTS_MAX_CURSOR}",
+                )
+            limit = _parse_count(args.limit)
+            if limit is None:
+                raise RunError(
+                    "invalid_limit",
+                    f"--limit must be a whole number from 1 to {EVENTS_MAX_LIMIT}",
+                )
+            layout = RunsLayout.local(args.local_root)
+            page = RunStore(layout).events_page(
+                args.run_id, after_seq=after_seq, limit=limit
+            )
+            return _emit_events(page, as_json=args.json)
 
         if args.action == "list":
             if args.repo is not None and args.config is None:
