@@ -518,12 +518,12 @@ class LocalRunManager:
         owner_proc: subprocess.Popen[bytes] | None = None
         handed_off = False
         try:
-            validate_base_tree(src_git_dir, base_sha, self.resolved_root)
-            ensure_codex_fixture_available()
             run_dir_fd, created_run_dir = self._create_run_dir(run_id)
             launch_lock_fd = acquire_private_lock(
                 run_dir_fd, LAUNCH_LOCK_FILE, "run already has an active local launch"
             )
+            validate_base_tree(src_git_dir, base_sha, self.resolved_root)
+            ensure_codex_fixture_available()
             prepare_run_workspace(
                 run_dir_fd,
                 created_run_dir,
