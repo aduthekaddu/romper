@@ -2367,6 +2367,10 @@ def test_create_idempotency_replay_and_conflict(
         )
         == state_before
     )
+    assert [
+        {key: run.get(key) for key in expected_run_fields}
+        for run in _list_json(runs_env)["runs"]
+    ] == [expected_run_fields]
 
     conflict_result = _create_scratch_run_idempotent(
         runs_env,
@@ -2407,6 +2411,10 @@ def test_create_idempotency_replay_and_conflict(
         )
         == state_before
     )
+    assert [
+        {key: run.get(key) for key in expected_run_fields}
+        for run in _list_json(runs_env)["runs"]
+    ] == [expected_run_fields]
 
     _assert_source_repo_unchanged(
         runs_env,
@@ -4176,6 +4184,22 @@ def _list_runs(runs_env: LocalRunsEnv, *args: str) -> subprocess.CompletedProces
     )
 
 
+def _list_json(runs_env: LocalRunsEnv, *args: str) -> dict[str, object]:
+    listed = _list_runs(runs_env, *args, "--json")
+    assert listed.returncode == 0, _cli_output(listed)
+    return json.loads(listed.stdout)
+
+
+def _shown_without_events(runs_env: LocalRunsEnv, run_id: str) -> dict[str, object]:
+    shown = runs_env.run_cli(
+        "run", "show", run_id, "--local-root", str(runs_env.local_root), "--json"
+    )
+    assert shown.returncode == 0, _cli_output(shown)
+    payload = json.loads(shown.stdout)
+    del payload["events"]
+    return payload
+
+
 def test_list_reports_runs_newest_first_with_filters_and_writes_nothing(
     runs_env: LocalRunsEnv,
 ) -> None:
@@ -4211,15 +4235,9 @@ def test_list_reports_runs_newest_first_with_filters_and_writes_nothing(
     for result in (listed, by_state, other_state, by_repo, as_text):
         assert result.returncode == 0, _cli_output(result)
 
-    expected: list[dict[str, object]] = []
-    for run_id in (second_id, first_id):
-        shown = runs_env.run_cli(
-            "run", "show", run_id, "--local-root", str(runs_env.local_root), "--json"
-        )
-        assert shown.returncode == 0, _cli_output(shown)
-        payload = json.loads(shown.stdout)
-        del payload["events"]
-        expected.append(payload)
+    expected = [
+        _shown_without_events(runs_env, run_id) for run_id in (second_id, first_id)
+    ]
     assert expected[0]["created_at"] > expected[1]["created_at"]
 
     assert json.loads(listed.stdout) == {"runs": expected}
@@ -4269,6 +4287,163 @@ def test_list_on_empty_root_and_refusals_create_no_state(
     assert _file_tree_state(runs_env.local_root) == before
     _assert_no_run_state(runs_env.local_root)
     assert not (runs_env.local_root / "logs").exists()
+
+
+def test_list_filters_by_repo_and_state_together(
+    runs_env: LocalRunsEnv,
+    tmp_path: Path,
+) -> None:
+    # Contract: --repo keeps only that repository's runs, --state keeps only
+    # runs in that state, and both together keep only runs that match both.
+    # Two configs, each approving one repository, share the local root.
+    other_repo = runs_env.local_root / "repos" / "other"
+    _seed_scratch_repo(other_repo, ceiling=runs_env.local_root)
+    other_config = _write_runs_config(
+        runs_env.local_root / "other.toml", {"other": other_repo}
+    )
+    scratch_args = ("--repo", "scratch", "--config", str(runs_env.config_path))
+    other_args = ("--repo", "other", "--config", str(other_config))
+
+    scratch_completed = _create_scratch_run(runs_env, "SYNTHETIC-LIST-SCRATCH")
+    other_completed = runs_env.run_cli(
+        "run",
+        "create",
+        *other_args,
+        "--agent",
+        "codex",
+        "--prompt",
+        "SYNTHETIC-LIST-OTHER",
+        "--wait",
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    )
+    outside_file = tmp_path.resolve() / "list-outside.txt"
+    outside_file.write_text("synthetic outside target\n", encoding="utf-8")
+    (runs_env.scratch_repo / "escape-link.txt").symlink_to(outside_file)
+    _run_git(
+        runs_env.scratch_repo, "add", "escape-link.txt", ceiling=runs_env.local_root
+    )
+    _run_git(
+        runs_env.scratch_repo,
+        "commit",
+        "--quiet",
+        "-m",
+        "Seed tracked escaping symlink",
+        ceiling=runs_env.local_root,
+    )
+    scratch_failed = _create_scratch_run(runs_env, "SYNTHETIC-LIST-SCRATCH-FAILED")
+
+    assert scratch_completed.returncode == 0, _cli_output(scratch_completed)
+    assert other_completed.returncode == 0, _cli_output(other_completed)
+    assert scratch_failed.returncode == 1, _cli_output(scratch_failed)
+    s_done, o_done, s_failed = (
+        json.loads(result.stdout)["run_id"]
+        for result in (scratch_completed, other_completed, scratch_failed)
+    )
+    entries = {
+        run_id: _shown_without_events(runs_env, run_id)
+        for run_id in (s_done, o_done, s_failed)
+    }
+    assert [
+        (entries[run_id]["repo"], entries[run_id]["state"])
+        for run_id in (s_done, o_done, s_failed)
+    ] == [("scratch", "completed"), ("other", "completed"), ("scratch", "failed")]
+    assert (
+        entries[s_done]["created_at"]
+        < entries[o_done]["created_at"]
+        < entries[s_failed]["created_at"]
+    )
+
+    expected_run_ids = {
+        (): [s_failed, o_done, s_done],
+        scratch_args: [s_failed, s_done],
+        other_args: [o_done],
+        ("--state", "completed"): [o_done, s_done],
+        ("--state", "failed"): [s_failed],
+        (*scratch_args, "--state", "completed"): [s_done],
+        (*scratch_args, "--state", "failed"): [s_failed],
+        (*other_args, "--state", "completed"): [o_done],
+        (*other_args, "--state", "failed"): [],
+    }
+    for args, run_ids in expected_run_ids.items():
+        assert _list_json(runs_env, *args) == {
+            "runs": [entries[run_id] for run_id in run_ids]
+        }, args
+
+
+def test_list_on_database_without_tables_lists_nothing(
+    runs_env: LocalRunsEnv,
+) -> None:
+    # Contract: a writer creates the database file before its first schema
+    # transaction. If it stops in between, list on that empty file prints no
+    # runs, exits 0, and changes no file.
+    runs_env.state_dir.mkdir(mode=0o700)
+    runs_env.state_dir.chmod(0o700)
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    db_path.touch(mode=0o600)
+    db_path.chmod(0o600)
+    before = _file_tree_state(runs_env.local_root)
+
+    as_json = _list_runs(runs_env, "--json")
+    as_text = _list_runs(runs_env)
+
+    assert as_json.returncode == 0, _cli_output(as_json)
+    assert json.loads(as_json.stdout) == {"runs": []}
+    assert as_text.returncode == 0, _cli_output(as_text)
+    assert (as_text.stdout, as_text.stderr) == ("", "")
+    assert _file_tree_state(runs_env.local_root) == before
+
+
+@pytest.mark.parametrize(
+    ("name", "unsafe"),
+    [
+        ("runs.sqlite3", "group-readable"),
+        ("runs.sqlite3", "symlink"),
+        ("runs.sqlite3", "hard-link"),
+        ("runs.sqlite3-wal", "group-readable"),
+        ("runs.sqlite3-shm", "hard-link"),
+        ("runs.sqlite3-journal", "symlink"),
+    ],
+)
+def test_list_refuses_unsafe_database_files_without_printing_runs(
+    runs_env: LocalRunsEnv,
+    name: str,
+    unsafe: str,
+) -> None:
+    # Contract: list refuses a database or SQLite sidecar that is not a private
+    # single-link regular file. It exits 1, prints no run, and changes no file.
+    created = _create_scratch_run(runs_env, "SYNTHETIC-LIST-UNSAFE-STORE")
+    assert created.returncode == 0, _cli_output(created)
+    run_id = json.loads(created.stdout)["run_id"]
+    path = runs_env.state_dir / name
+    if not path.exists():
+        path.touch(mode=0o600)
+        path.chmod(0o600)
+    if unsafe == "group-readable":
+        path.chmod(0o640)
+    elif unsafe == "symlink":
+        target = path.with_name(f"{name}-target")
+        path.rename(target)
+        path.symlink_to(target.name)
+    else:
+        os.link(path, path.with_name(f"{name}-link"))
+    before = _file_tree_state(runs_env.local_root)
+
+    as_json = _list_runs(runs_env, "--json")
+    as_text = _list_runs(runs_env)
+
+    assert _file_tree_state(runs_env.local_root) == before
+    assert as_json.returncode == 1, _cli_output(as_json)
+    payload = json.loads(as_json.stdout)
+    # Accepts run_failed until https://github.com/aduthekaddu/romper/issues/44
+    # maps these refusals to store_unavailable.
+    assert payload.get("error") in {"run_failed", "store_unavailable"}, payload
+    assert "runs" not in payload
+    assert as_text.returncode == 1, _cli_output(as_text)
+    assert as_text.stdout == ""
+    for result in (as_json, as_text):
+        assert run_id not in result.stdout + result.stderr
 
 
 TERMINAL_RUN_STATES = frozenset({"completed", "interrupted", "stopped", "failed"})
