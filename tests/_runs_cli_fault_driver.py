@@ -169,6 +169,28 @@ def _install_settle_before_create_returns(observer_path: Path) -> None:
     RunStore.create_run = wrapped_create  # type: ignore[method-assign]
 
 
+def _install_thread_start_fails(observer_path: Path) -> None:
+    """Make the daemon's first run thread fail to start, as when the process
+    is out of threads."""
+    import threading
+    import types
+
+    from romper.runs import daemon
+
+    failed = False
+
+    class FailOnceThread(threading.Thread):
+        def start(self) -> None:
+            nonlocal failed
+            if not failed:
+                failed = True
+                _append_observer_line(observer_path, {"fault": "thread_start_fails"})
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    daemon.threading = types.SimpleNamespace(Thread=FailOnceThread)  # type: ignore[assignment]
+
+
 def _install_schema_race(observer_path: Path, local_root: Path) -> None:
     """Right after this process first reads user_version, let a second writer
     create the schema and commit before this process runs its next statement."""
@@ -301,6 +323,7 @@ def main(argv: list[str] | None = None) -> int:
             "hold_claims",
             "kill_after_insert",
             "settle_before_create_returns",
+            "thread_start_fails",
             "schema_race",
             *GROUP_WRITE_HOOKS,
         ),
@@ -331,6 +354,8 @@ def main(argv: list[str] | None = None) -> int:
         _install_kill_after_insert(parsed.observer)
     elif parsed.fault == "settle_before_create_returns":
         _install_settle_before_create_returns(parsed.observer)
+    elif parsed.fault == "thread_start_fails":
+        _install_thread_start_fails(parsed.observer)
     elif parsed.fault == "schema_race":
         if parsed.target is None:
             raise SystemExit("--fault schema_race requires --target LOCAL_ROOT")

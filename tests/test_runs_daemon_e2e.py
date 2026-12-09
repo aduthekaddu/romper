@@ -224,6 +224,30 @@ def test_create_returns_the_queued_run_when_the_daemon_settles_it_first(
     assert created["started_at"] is None, created
 
 
+def test_daemon_fails_a_claimed_run_whose_thread_cannot_start(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    observer = tmp_path / "thread-start.jsonl"
+    daemon = _start(
+        run_daemon, runs_env, launcher=_fault_launcher("thread_start_fails", observer)
+    )
+    assert daemon.notify == "READY=1", daemon.output()
+
+    result, failed = _cli_payload(
+        runs_env, _create_args(runs_env, "SYNTHETIC-DAEMON-NO-THREAD", "--wait")
+    )
+    assert _observer_lines(observer) == [{"fault": "thread_start_fails"}]
+    assert result.returncode == 1, _cli_output(result)
+    assert (failed["error"], failed["state"]) == ("run_failed", "failed"), failed
+    assert daemon.proc.poll() is None, daemon.output()
+
+    result, completed = _cli_payload(
+        runs_env, _create_args(runs_env, "SYNTHETIC-DAEMON-NEXT-THREAD", "--wait")
+    )
+    assert result.returncode == 0, _cli_output(result)
+    assert completed["state"] == "completed", completed
+
+
 def test_second_daemon_refuses_same_root(runs_env: LocalRunsEnv, run_daemon) -> None:
     first = _start(run_daemon, runs_env)
     assert first.notify == "READY=1", first.output()
