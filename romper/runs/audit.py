@@ -7,10 +7,10 @@ import os
 import stat
 from datetime import UTC, datetime
 
+from romper.runs.layout import AUDIT_FILE, RunsLayout
+
 MAX_BYTES = 10 * 1024 * 1024
-LOGS_DIR = "logs"
-AUDIT_FILE = "runs-audit.jsonl"
-PREVIOUS_FILE = "runs-audit.jsonl.1"
+PREVIOUS_FILE = f"{AUDIT_FILE}.1"
 
 
 def digest_text(value: str) -> dict[str, int | str]:
@@ -27,35 +27,6 @@ def _digest_key(value: str) -> dict[str, int | str]:
         "length": len(raw),
         "sha256": hashlib.sha256(raw).hexdigest(),
     }
-
-
-def _check_private_dir(fd: int) -> None:
-    info = os.fstat(fd)
-    if (
-        not stat.S_ISDIR(info.st_mode)
-        or info.st_uid != os.geteuid()
-        or info.st_mode & 0o077
-    ):
-        raise OSError("audit directory must be private and owned by this user")
-
-
-def _open_logs_dir(root_fd: int) -> int:
-    _check_private_dir(root_fd)
-    try:
-        os.mkdir(LOGS_DIR, 0o700, dir_fd=root_fd)
-    except FileExistsError:
-        pass
-    logs_fd = os.open(
-        LOGS_DIR,
-        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-        dir_fd=root_fd,
-    )
-    try:
-        _check_private_dir(logs_fd)
-        return logs_fd
-    except BaseException:
-        os.close(logs_fd)
-        raise
 
 
 def _check_private_file(fd: int, logs_fd: int, name: str) -> None:
@@ -106,14 +77,14 @@ def _tail(fd: int) -> bytes:
 
 
 class RunsAudit:
-    def __init__(self, root_fd: int) -> None:
-        self.root_fd = root_fd
+    def __init__(self, layout: RunsLayout) -> None:
+        self.layout = layout
 
     def append(self, event: dict[str, object]) -> None:
         data = (json.dumps(event, separators=(",", ":")) + "\n").encode("utf-8")
         if len(data) > MAX_BYTES:
             raise OSError("audit record exceeds the storage limit")
-        logs_fd = _open_logs_dir(self.root_fd)
+        logs_fd = self.layout.open_logs_dir()
         try:
             fd = _open_private_file(logs_fd, AUDIT_FILE)
             try:
