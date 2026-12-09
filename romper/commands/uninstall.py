@@ -13,7 +13,8 @@ def register(subparsers) -> None:
         help="[mac] Remove romper's units, firewall table, files and root access "
         "from HOST.",
         description="Remove romper's units, nftables table, /opt/romper, and the "
-        "sudoers and polkit files from HOST. The romper account, its home and "
+        "sudoers and polkit files from HOST. The romper, romper-tunnel and "
+        "romper-run accounts, the romper home, the packages romper installed and "
         "Tailscale stay as they are.",
     )
     parser.add_argument("host", metavar="HOST", help="SSH destination, as user@host")
