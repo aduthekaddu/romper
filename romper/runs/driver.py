@@ -1,12 +1,11 @@
 """Drive one run: its workspace, the fixture turn, a trusted snapshot, the settle.
 
-The run daemon and the per-run owner both drive runs through here. It reaches
-the fixture, the snapshot and the settle through their modules, so a test
-can patch one attribute for each.
+The run daemon drives every run through here. It reaches the fixture, the
+snapshot and the settle through their modules, so a test can patch one
+attribute for each.
 """
 
 import os
-from collections.abc import Callable
 from datetime import UTC, datetime
 
 from romper.runs import RepoConfig, RunError, codex, store, worktree
@@ -35,7 +34,6 @@ def drive_turn(
     base_sha: str,
     prompt_digest: dict[str, int | str],
     clock: MonotonicClock,
-    on_running: Callable[[dict[str, object]], None] = lambda _run: None,
 ) -> None:
     """Run the fixture turn, polling for stop, then snapshot and settle."""
     run_dir = layout.run_dir(run_id)
@@ -43,15 +41,13 @@ def drive_turn(
         worktree=run_dir / WORKTREE, home_dir=run_dir / HOME
     )
     try:
-        on_running(
-            runs.mark_running(
-                run_id=run_id,
-                turn_id=turn_id,
-                started_at=clock.now(),
-                base_sha=base_sha,
-                message_at=clock.now(),
-                prompt_digest=prompt_digest,
-            )
+        runs.mark_running(
+            run_id=run_id,
+            turn_id=turn_id,
+            started_at=clock.now(),
+            base_sha=base_sha,
+            message_at=clock.now(),
+            prompt_digest=prompt_digest,
         )
 
         def record_event(event_type: str, payload: dict[str, object]) -> None:

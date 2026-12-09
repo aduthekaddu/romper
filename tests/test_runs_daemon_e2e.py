@@ -7,6 +7,8 @@ import sqlite3
 import stat
 import subprocess
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -123,9 +125,10 @@ def _error_code(result: subprocess.CompletedProcess[str]) -> object:
         return None
 
 
-def _queue_runs_for_no_daemon(runs_env: LocalRunsEnv, prompts: list[str]) -> list[str]:
-    """Queue daemon runs that no daemon claims yet: hold the daemon lock, as a
-    busy daemon would, while create runs."""
+@contextmanager
+def _held_daemon_lock(runs_env: LocalRunsEnv) -> Iterator[None]:
+    """Hold the daemon lock the way a busy daemon does, so create passes its
+    daemon probe without a daemon claiming anything."""
     runs_env.state_dir.mkdir(mode=0o700, exist_ok=True)
     lock_fd = os.open(
         runs_env.state_dir / "daemon.lock",
@@ -134,6 +137,14 @@ def _queue_runs_for_no_daemon(runs_env: LocalRunsEnv, prompts: list[str]) -> lis
     )
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(lock_fd)
+
+
+def _queue_runs_for_no_daemon(runs_env: LocalRunsEnv, prompts: list[str]) -> list[str]:
+    """Queue runs that no daemon claims yet."""
+    with _held_daemon_lock(runs_env):
         run_ids = []
         for prompt in prompts:
             result, created = _cli_payload(runs_env, _create_args(runs_env, prompt))
@@ -141,8 +152,6 @@ def _queue_runs_for_no_daemon(runs_env: LocalRunsEnv, prompts: list[str]) -> lis
             assert created["state"] == "queued", created
             run_ids.append(str(created["run_id"]))
         return run_ids
-    finally:
-        os.close(lock_fd)
 
 
 def _set_run_column(
@@ -589,7 +598,9 @@ def test_store_refuses_unknown_schema_version(
     assert (listed.returncode, _error_code(listed)) == (1, "store_unavailable"), (
         _cli_output(listed)
     )
-    created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-SCHEMA-VERSION"))
+    # A create that passes its daemon probe still refuses this store.
+    with _held_daemon_lock(runs_env):
+        created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-SCHEMA-VERSION"))
     assert (created.returncode, _error_code(created)) == (1, "store_unavailable"), (
         _cli_output(created)
     )

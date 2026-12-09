@@ -54,8 +54,8 @@ class RunDaemon:
 
 
 def assert_no_per_run_lock(local_root: Path) -> None:
-    """A daemon run takes no per-run lock: only the per-run owner path creates
-    launch.lock and owner.lock, in the run directory."""
+    """A run takes no per-run lock. The daemon lock alone says who owns a run,
+    so nothing may bring back launch.lock or owner.lock in a run directory."""
     locks = sorted(
         str(path)
         for name in ("launch.lock", "owner.lock")
@@ -92,9 +92,7 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
     """Start `romper run daemon` for a local root and wait for its first
     NOTIFY_SOCKET message. A launcher, such as a test driver, can run the
     daemon. Teardown stops the runs still active under each root, SIGKILLs its
-    daemon, then asserts that no per-run lock was left under the root: only the
-    per-run owner path makes those, so their absence shows the runs of this
-    test went through the daemon."""
+    daemon, then asserts that no per-run lock was left under the root."""
     work = Path(tempfile.mkdtemp(prefix="romper-daemon-"))
     started: list[tuple[RunDaemon, Path]] = []
 

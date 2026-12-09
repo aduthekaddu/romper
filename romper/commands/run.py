@@ -38,7 +38,11 @@ def register(subparsers) -> None:
     create = actions.add_parser(
         "create",
         help="[host] Create a local fixture run.",
-        description="[host] Create a local fixture run.",
+        description=(
+            "[host] Queue a local fixture run for the daemon that serves this "
+            "local root. With no daemon the run is refused and nothing is "
+            "stored, so start 'romper run daemon' for the root first."
+        ),
     )
     create.add_argument(
         "--repo", required=True, metavar="SLUG", help="approved repository slug"
@@ -64,7 +68,10 @@ def register(subparsers) -> None:
     create.add_argument(
         "--wait",
         action="store_true",
-        help="wait for the local fixture run to complete",
+        help=(
+            "wait for the run to settle; exits 0 only for a completed run, "
+            "and otherwise prints the run with the code that ended it"
+        ),
     )
     create.add_argument(
         "--config",
@@ -220,6 +227,10 @@ def _emit_error(error: RunError, *, as_json: bool) -> int:
             "error": error.code,
             "message": error.message,
         }
+        if error.run is not None:
+            # Q12: a refusal that knows the run prints all of it, so the
+            # caller needs no second command.
+            payload.update(error.run)
         if error.run_id is not None:
             payload["run_id"] = error.run_id
         if error.state is not None:

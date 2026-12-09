@@ -983,10 +983,9 @@ def test_create_refuses_group_writable_scratch_ancestor(tmp_path: Path) -> None:
 
 def test_create_refuses_linked_scratch_checkout(
     unserved_runs_env: LocalRunsEnv,
+    run_daemon,
     tmp_path: Path,
 ) -> None:
-    # A run daemon serving this root would create the state this test
-    # checks is absent, so no daemon runs here.
     runs_env = unserved_runs_env
     linked_checkout = runs_env.local_root / "repos" / "linked-scratch"
     _run_git(
@@ -1018,6 +1017,10 @@ def test_create_refuses_linked_scratch_checkout(
         scratch_repo=linked_checkout,
         base_sha=runs_env.base_sha,
     )
+    # create reaches its own repository checks only while a daemon serves the
+    # root, and the daemon owns the state directory from here on.
+    daemon = run_daemon(linked_env.local_root, linked_env.config_path)
+    assert daemon.notify == "READY=1", daemon.output()
 
     tmp_entries_before = sorted(path.name for path in tmp_path.resolve().iterdir())
     root_entries_before = sorted(path.name for path in linked_env.local_root.iterdir())
@@ -1035,7 +1038,7 @@ def test_create_refuses_linked_scratch_checkout(
     assert prompt not in result.stdout
     assert prompt not in result.stderr
 
-    _assert_no_run_state(linked_env.local_root)
+    _assert_no_stored_runs(linked_env.local_root)
     assert (
         sorted(path.name for path in tmp_path.resolve().iterdir()) == tmp_entries_before
     )
@@ -3942,17 +3945,22 @@ def test_list_on_database_without_tables_lists_nothing(
 )
 def test_list_refuses_unsafe_database_files_without_printing_runs(
     unserved_runs_env: LocalRunsEnv,
+    run_daemon,
     name: str,
     unsafe: str,
 ) -> None:
-    # A run daemon serving this root would create the state this test
-    # checks is absent, so no daemon runs here.
     runs_env = unserved_runs_env
     # Contract: list refuses a database or SQLite sidecar that is not a private
     # single-link regular file. It exits 1, prints no run, and changes no file.
+    daemon = run_daemon(runs_env.local_root, runs_env.config_path)
+    assert daemon.notify == "READY=1", daemon.output()
     created = _create_scratch_run(runs_env, "SYNTHETIC-LIST-UNSAFE-STORE")
     assert created.returncode == 0, _cli_output(created)
     run_id = json.loads(created.stdout)["run_id"]
+    # The daemon polls the database, so stop it before touching the files it
+    # reads. One read after that lets SQLite drain the WAL the kill left.
+    daemon.stop()
+    assert _list_runs(runs_env, "--json").returncode == 0
     path = runs_env.state_dir / name
     if not path.exists():
         path.touch(mode=0o600)

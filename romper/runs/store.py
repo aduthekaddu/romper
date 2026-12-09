@@ -35,12 +35,6 @@ RUN_STATES = (
     "failed",
 )
 ACTIVE_RUN_STATES = frozenset({"queued", "starting", "running", "stopping"})
-EXECUTION_MODE_FOREGROUND = "foreground"
-EXECUTION_MODE_BACKGROUND = "background"
-EXECUTION_MODE_DAEMON = "daemon"
-EXECUTION_MODES = frozenset(
-    {EXECUTION_MODE_FOREGROUND, EXECUTION_MODE_BACKGROUND, EXECUTION_MODE_DAEMON}
-)
 SCHEMA_VERSION = 1
 # The only worker 3B runs. runs.worker has no CHECK, so 3C can add one.
 FIXTURE_WORKER = "fixture"
@@ -84,7 +78,6 @@ SCHEMA_STATEMENTS = (
         created_at TEXT NOT NULL,
         started_at TEXT,
         finished_at TEXT,
-        execution_mode TEXT NOT NULL DEFAULT 'foreground',
         worker TEXT NOT NULL
     )
     """,
@@ -160,8 +153,6 @@ class RunClaim:
 class StopRequestResult:
     settled_run: dict[str, object] | None = None
     needs_wait: bool = False
-    # The run daemon owns the run; otherwise a per-run owner does.
-    daemon_run: bool = False
 
 
 def _whole_number_in(value: object, low: int, high: int) -> bool:
@@ -231,73 +222,13 @@ def _begin_write_tx(conn: sqlite3.Connection) -> None:
             delay = min(delay * 1.5, 0.05)
 
 
-def _resolve_replayed_run(
-    row: sqlite3.Row,
-    *,
-    expected_repo: str,
-    execution_mode: str,
-) -> dict[str, object]:
-    existing_run_id = str(row["run_id"])
+def _resolve_replayed_run(row: sqlite3.Row, *, expected_repo: str) -> dict[str, object]:
     if str(row["repo"]) != expected_repo:
         raise RunError(
             "store_unavailable",
             "idempotency record does not match the persisted run repository",
         )
-    if execution_mode != EXECUTION_MODE_FOREGROUND:
-        return _serialize_run(row)
-    state = str(row["state"])
-    snapshot_status = str(row["snapshot_status"])
-    if state == "completed":
-        if (
-            snapshot_status != "verified"
-            or not valid_sha40(row["base_sha"])
-            or not valid_sha40(row["revision_sha"])
-            or not valid_sha40(row["tree_sha"])
-        ):
-            raise RunError(
-                "run_failed",
-                f"existing run {existing_run_id} does not have a verified snapshot; "
-                "bounded --wait never auto-relaunches existing claims "
-                "(inspect with 'romper run show')",
-                run_id=existing_run_id,
-                state=state,
-            )
-        return _serialize_run(row)
-    if state in ACTIVE_RUN_STATES:
-        raise RunError(
-            "run_in_progress",
-            f"idempotency key is already claimed by {state} run {existing_run_id}; "
-            "bounded --wait does not attach to or relaunch existing claims "
-            "(inspect with 'romper run show' or replay after completion)",
-            run_id=existing_run_id,
-            state=state,
-        )
-    if state == "interrupted":
-        raise RunError(
-            "run_interrupted",
-            f"idempotency key is already bound to interrupted run {existing_run_id}; "
-            "bounded --wait never auto-relaunches interrupted claims "
-            "(inspect with 'romper run show')",
-            run_id=existing_run_id,
-            state=state,
-        )
-    if state == "stopped":
-        raise RunError(
-            "run_stopped",
-            f"idempotency key is already bound to stopped run {existing_run_id}; "
-            "bounded --wait never auto-relaunches stopped claims "
-            "(inspect with 'romper run show')",
-            run_id=existing_run_id,
-            state=state,
-        )
-    raise RunError(
-        "run_failed",
-        f"idempotency key is already bound to failed run {existing_run_id}; "
-        "bounded --wait never auto-relaunches failed claims "
-        "(inspect with 'romper run show')",
-        run_id=existing_run_id,
-        state=state,
-    )
+    return _serialize_run(row)
 
 
 def _validate_idempotency_claim(
@@ -324,7 +255,6 @@ def _lookup_existing_claim(
     repo: str,
     idempotency_key: str,
     request_sha256: str,
-    execution_mode: str,
 ) -> dict[str, object] | None:
     existing_key = conn.execute(
         """
@@ -354,9 +284,7 @@ def _lookup_existing_claim(
             "store_unavailable",
             "idempotency record references a missing run",
         )
-    return _resolve_replayed_run(
-        existing_run, expected_repo=repo, execution_mode=execution_mode
-    )
+    return _resolve_replayed_run(existing_run, expected_repo=repo)
 
 
 def check_worker(worker: object) -> None:
@@ -507,14 +435,6 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         for stmt in SCHEMA_STATEMENTS:
             conn.execute(stmt)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-    columns = {
-        str(col["name"]) for col in conn.execute("PRAGMA table_info(runs)").fetchall()
-    }
-    if "execution_mode" not in columns:
-        conn.execute(
-            "ALTER TABLE runs "
-            f"ADD COLUMN execution_mode TEXT NOT NULL DEFAULT '{EXECUTION_MODE_FOREGROUND}'"
-        )
 
 
 def _insert_event(
@@ -694,7 +614,6 @@ class RunStore:
         repo: str,
         idempotency_key: str,
         request_sha256: str,
-        execution_mode: str,
         actor: str = LOCAL_CLI_ACTOR,
     ) -> dict[str, object] | None:
         validated_digest = _validate_idempotency_claim(
@@ -720,7 +639,6 @@ class RunStore:
                     repo=repo,
                     idempotency_key=idempotency_key,
                     request_sha256=validated_digest,
-                    execution_mode=execution_mode,
                 )
         except sqlite3.Error:
             raise RunError(
@@ -737,13 +655,10 @@ class RunStore:
         base_sha: str,
         created_at: str,
         prompt_digest: dict[str, int | str],
-        execution_mode: str = EXECUTION_MODE_FOREGROUND,
         idempotency_key: str | None = None,
         request_sha256: str | None = None,
         actor: str = LOCAL_CLI_ACTOR,
     ) -> CreateRunResult:
-        if execution_mode not in EXECUTION_MODES:
-            raise ValueError(f"unsupported execution mode: {execution_mode}")
         validated_digest = (
             _validate_idempotency_claim(idempotency_key, request_sha256)
             if idempotency_key is not None
@@ -757,7 +672,6 @@ class RunStore:
                     repo=repo,
                     idempotency_key=idempotency_key,
                     request_sha256=validated_digest,
-                    execution_mode=execution_mode,
                 )
                 if replayed_run is not None:
                     return CreateRunResult(
@@ -770,11 +684,11 @@ class RunStore:
                     run_id, repo, agent, state, snapshot_status,
                     resumable, worktree_ready, worktree, base_sha,
                     revision_sha, tree_sha, created_at, started_at, finished_at,
-                    execution_mode, worker
+                    worker
                 )
                 VALUES (
                     ?, ?, ?, 'queued', 'pending', 0, 0, ?, ?, NULL, NULL, ?, NULL, NULL,
-                    ?, ?
+                    ?
                 )
                 """,
                 (
@@ -784,7 +698,6 @@ class RunStore:
                     worktree,
                     base_sha,
                     created_at,
-                    execution_mode,
                     FIXTURE_WORKER,
                 ),
             )
@@ -848,9 +761,7 @@ class RunStore:
                 if conn is None:
                     return []
                 rows = conn.execute(
-                    "SELECT run_id FROM runs WHERE state = 'queued' "
-                    "AND execution_mode = ? ORDER BY rowid",
-                    (EXECUTION_MODE_DAEMON,),
+                    "SELECT run_id FROM runs WHERE state = 'queued' ORDER BY rowid"
                 ).fetchall()
         except sqlite3.Error:
             raise RunError(
@@ -863,8 +774,8 @@ class RunStore:
         with self._write_tx() as conn:
             cursor = conn.execute(
                 "UPDATE runs SET state = 'starting' WHERE run_id = ? "
-                "AND state = 'queued' AND execution_mode = ?",
-                (run_id, EXECUTION_MODE_DAEMON),
+                "AND state = 'queued'",
+                (run_id,),
             )
             if cursor.rowcount != 1:
                 return None
@@ -1030,32 +941,24 @@ class RunStore:
                     run_id=run_id,
                     state=state,
                 )
-            if str(row["execution_mode"]) == EXECUTION_MODE_FOREGROUND:
-                raise RunError(
-                    "stop_unsupported",
-                    f"stop is not supported for active foreground --wait run {run_id}",
-                    run_id=run_id,
-                    state=state,
-                )
-            daemon_run = row["execution_mode"] == EXECUTION_MODE_DAEMON
-            if state == "queued" and daemon_run:
+            if state == "queued":
                 # No daemon thread holds a queued run, so stop settles it here.
                 return StopRequestResult(
                     settled_run=_stop_queued_run(conn, run_id, requested_at),
                     needs_wait=False,
                 )
-            if state in ("queued", "starting", "running"):
+            if state in ("starting", "running"):
                 conn.execute(
                     """
                     UPDATE runs
                     SET state = 'stopping'
-                    WHERE run_id = ? AND state IN ('queued', 'starting', 'running')
+                    WHERE run_id = ? AND state IN ('starting', 'running')
                     """,
                     (run_id,),
                 )
-                return StopRequestResult(needs_wait=True, daemon_run=daemon_run)
+                return StopRequestResult(needs_wait=True)
             if state == "stopping":
-                return StopRequestResult(needs_wait=True, daemon_run=daemon_run)
+                return StopRequestResult(needs_wait=True)
             raise RunError(
                 "store_unavailable",
                 "run has an unsupported state",
@@ -1107,69 +1010,6 @@ class RunStore:
                 created_at=created_at,
                 payload=payload,
             )
-
-    def complete_run(
-        self,
-        *,
-        run_id: str,
-        turn_id: int,
-        revision_sha: str,
-        tree_sha: str,
-        finished_at: str,
-        before_commit: Callable[[], None] | None = None,
-    ) -> dict[str, object]:
-        if not valid_sha40(revision_sha) or not valid_sha40(tree_sha):
-            raise RunError("git_failed", "snapshot identifiers are invalid")
-        with self._write_tx() as conn:
-            cursor = conn.execute(
-                """
-                UPDATE runs
-                SET state = 'completed',
-                    snapshot_status = 'verified',
-                    resumable = 1,
-                    revision_sha = ?,
-                    tree_sha = ?,
-                    finished_at = ?
-                WHERE run_id = ? AND state = 'running'
-                """,
-                (revision_sha, tree_sha, finished_at, run_id),
-            )
-            if cursor.rowcount != 1:
-                raise RunError(
-                    "store_unavailable", "run state changed before settlement"
-                )
-            turn_cursor = conn.execute(
-                """
-                UPDATE turns
-                SET state = 'completed', finished_at = ?
-                WHERE turn_id = ? AND run_id = ? AND state = 'running'
-                """,
-                (finished_at, turn_id, run_id),
-            )
-            if turn_cursor.rowcount != 1:
-                raise RunError(
-                    "store_unavailable", "turn state changed before settlement"
-                )
-            _insert_event(
-                conn,
-                run_id=run_id,
-                turn_id=turn_id,
-                event_type="run.finished",
-                created_at=finished_at,
-                payload={
-                    "status": "completed",
-                    "snapshot_status": "verified",
-                    "revision_sha": revision_sha,
-                    "tree_sha": tree_sha,
-                },
-            )
-            row = conn.execute(
-                "SELECT * FROM runs WHERE run_id = ?", (run_id,)
-            ).fetchone()
-            result = _serialize_run(row)
-            if before_commit is not None:
-                before_commit()
-            return result
 
     def settle_background_run(
         self,

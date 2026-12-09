@@ -28,12 +28,15 @@ class RunError(RuntimeError):
         *,
         run_id: str | None = None,
         state: str | None = None,
+        run: dict[str, object] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.run_id = run_id
         self.state = state
+        # The whole run, for a refusal that has one to report (Q12).
+        self.run = run
 
 
 @dataclass(frozen=True)

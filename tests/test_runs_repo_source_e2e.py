@@ -16,7 +16,6 @@ from test_runs_config_e2e import (
 )
 from test_runs_core_e2e import (
     CLI_TIMEOUT_SECONDS,
-    _assert_no_run_state,
     _assert_no_stored_runs,
     _cli_output,
     _fault_launcher,
@@ -171,6 +170,11 @@ def test_create_names_hard_links_and_the_fix_for_a_plain_path_clone(
         },
     )
 
+    # create reaches its own repository checks only while a daemon serves the
+    # root, so the daemon runs for the refusal as well as for the control.
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
+
     result, payload = _create(local_root, config, "linked")
     message = payload.get("message")
     assert {
@@ -184,12 +188,9 @@ def test_create_names_hard_links_and_the_fix_for_a_plain_path_clone(
         "names hard links": True,
         "names the fix": True,
     }, _cli_output(result)
-    _assert_no_run_state(local_root)
+    _assert_no_stored_runs(local_root)
 
-    # Control: the same upstream cloned with the named fix starts a run. The
-    # daemon starts only here, because the refusal above leaves no state.
-    daemon = run_daemon(local_root, config)
-    assert daemon.notify == "READY=1", daemon.output()
+    # Control: the same upstream cloned with the named fix starts a run.
     result, payload = _create(local_root, config, "unlinked")
     assert _outcome(result, payload) == _completed("unlinked", main_sha), _cli_output(
         result

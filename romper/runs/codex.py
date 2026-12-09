@@ -435,24 +435,3 @@ class CodexFixtureSession:
             raise RunError("worker_failed", "codex fixture turn status mismatched")
         self._finish_process(active_deadline)
         return completed_status
-
-
-def run_codex_fixture(
-    *,
-    worktree: Path,
-    home_dir: Path,
-    prompt_digest: dict[str, int | str],
-    on_event: Callable[[str, dict[str, object]], None],
-    should_stop: Callable[[], bool] | None = None,
-    timeout: float = FIXTURE_TIMEOUT_SECONDS,
-) -> str:
-    session = CodexFixtureSession.start(worktree=worktree, home_dir=home_dir)
-    try:
-        return session.run_turn(
-            prompt_digest=prompt_digest,
-            on_event=on_event,
-            should_stop=should_stop,
-            timeout=timeout,
-        )
-    finally:
-        session.close()
