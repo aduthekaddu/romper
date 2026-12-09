@@ -54,8 +54,10 @@ def test_preflight_refuses_a_romper_run_account_romper_did_not_create(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("groups", ["romper-run romper", "romper"])
-def test_preflight_refuses_romper_run_in_the_romper_group(tmp_path, groups):
+@pytest.mark.parametrize(
+    "groups", ["romper-run romper", "romper", "romper-run sudo", "romper-run docker"]
+)
+def test_preflight_refuses_romper_run_in_any_group_but_its_own(tmp_path, groups):
     (tmp_path / "exists-romper-run").touch()
     (tmp_path / "accounts").write_text("romper-run 1500\n")
     (tmp_path / "groups-romper-run").write_text(f"{groups}\n")
