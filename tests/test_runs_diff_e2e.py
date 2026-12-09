@@ -20,6 +20,7 @@ from test_runs_core_e2e import (
     _kill_leftover_group,
     _read_table_rows,
     _run_git,
+    _run_git_bytes,
     _run_id_args,
     _seed_hold_scratch_repo,
     _settle_for_cleanup,
@@ -181,6 +182,84 @@ def test_diff_refuses_until_a_revision_exists(runs_env: LocalRunsEnv) -> None:
             assert changed in result["files"], result["files"]
         assert FIXTURE_PARTIAL_LINE in result["patch"]
         assert "rename from" not in result["patch"]
+    finally:
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
+
+
+def test_diff_shows_an_empty_patch_when_the_revision_keeps_the_base_tree(
+    runs_env: LocalRunsEnv,
+) -> None:
+    run = _completed_run(runs_env, "SYNTHETIC-DIFF-EMPTY")
+    run_id = str(run["run_id"])
+    snapshots_git = runs_env.state_dir / "runs" / run_id / "snapshots.git"
+    db_path = runs_env.state_dir / "runs.sqlite3"
+
+    # Store the snapshot of a worker that changed nothing: the base tree.
+    base_tree = _git_store(
+        runs_env, snapshots_git, "rev-parse", f"{runs_env.base_sha}^{{tree}}"
+    ).strip()
+    unchanged = _git_store(
+        runs_env,
+        snapshots_git,
+        "commit-tree",
+        base_tree,
+        "-p",
+        runs_env.base_sha,
+        "-m",
+        "SYNTHETIC-DIFF-EMPTY",
+    ).strip()
+    _git_store(runs_env, snapshots_git, "update-ref", "refs/romper/latest", unchanged)
+    _set_run_column(db_path, run_id, "revision_sha", unchanged)
+    _set_run_column(db_path, run_id, "tree_sha", base_tree)
+
+    diffed = _diff(runs_env, run_id)
+    assert diffed.returncode == 0, _cli_output(diffed)
+    assert json.loads(diffed.stdout) == {
+        "run_id": run_id,
+        "base_sha": runs_env.base_sha,
+        "revision_sha": unchanged,
+        "tree_sha": base_tree,
+        "files": [],
+        "patch": "",
+    }
+    text = _diff(runs_env, run_id, as_json=False)
+    assert text.returncode == 0, _cli_output(text)
+    assert text.stdout == ""
+
+
+def test_diff_replaces_bytes_that_are_not_utf8(runs_env: LocalRunsEnv) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-DIFF-LATIN1")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        run_dir = runs_env.state_dir / "runs" / run_id
+        (run_dir / "worktree" / "latin1.txt").write_bytes(b"caf\xe9 au lait\n")
+        stopped = _stop(runs_env, run_id)
+        raw_patch = _run_git_bytes(
+            runs_env.local_root,
+            "--git-dir",
+            str(run_dir / "snapshots.git"),
+            "diff",
+            str(stopped["base_sha"]),
+            str(stopped["revision_sha"]),
+            ceiling=runs_env.local_root,
+        )
+        assert b"+caf\xe9 au lait\n" in raw_patch
+        expected_patch = raw_patch.decode("utf-8", errors="replace")
+
+        diffed = _diff(runs_env, run_id)
+        assert diffed.returncode == 0, _cli_output(diffed)
+        result = json.loads(diffed.stdout)
+        assert {"path": "latin1.txt", "status": "added"} in result["files"]
+        assert result["patch"] == expected_patch
+        assert "+caf\ufffd au lait\n" in result["patch"]
+
+        text = _diff(runs_env, run_id, as_json=False)
+        assert text.returncode == 0, _cli_output(text)
+        assert text.stdout == expected_patch
     finally:
         _settle_for_cleanup(runs_env, run_id)
         _kill_leftover_group(pids)
