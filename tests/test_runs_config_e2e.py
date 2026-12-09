@@ -1,7 +1,9 @@
 """Each configured repository pins its runs to its base_ref, not the source HEAD."""
 
 import json
+import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,10 @@ from test_runs_core_e2e import (
     _seed_scratch_repo,
     _wait_for_run_state,
 )
+
+from romper.runs import RunError
+from romper.runs.layout import RunsLayout
+from romper.runs.worktree import prepare_run_workspace, resolve_source_repo
 
 FIXTURE_OUTPUT = "fixture-output.txt"
 
@@ -354,3 +360,58 @@ def test_idempotency_key_conflicts_when_base_ref_changes(local_root: Path) -> No
         1,
         "idempotency_conflict",
     ), _cli_output(moved_result)
+
+
+def test_workspace_refuses_base_ref_the_config_would_refuse(
+    local_root: Path, tmp_path: Path
+) -> None:
+    repo = local_root / "repos" / "scratch"
+    main_sha = _seed_scratch_repo(repo, ceiling=local_root)
+    marker = tmp_path / "upload-pack-ran"
+    refs = {
+        "HEAD": "HEAD",
+        "option": f"--upload-pack=touch {marker} #",
+        "control": "refs/heads/main",
+    }
+    outcomes: dict[str, object] = {}
+    layout = RunsLayout.local(local_root)
+    try:
+        src_git_dir = repo / ".git"
+        for index, (label, base_ref) in enumerate(refs.items()):
+            outcomes[f"resolve {label}"] = _outcome_of(
+                resolve_source_repo, layout, repo, base_ref
+            )
+            run_id = f"base-ref-check-{index}"
+            run_dir_fd = layout.open_run_dir(run_id, create=True)
+            try:
+                outcomes[f"prepare {label}"] = _outcome_of(
+                    prepare_run_workspace,
+                    run_dir_fd,
+                    layout.run_dir(run_id),
+                    src_git_dir,
+                    base_ref,
+                    main_sha,
+                    layout,
+                )
+            finally:
+                os.close(run_dir_fd)
+    finally:
+        os.close(layout.root_fd)
+
+    assert {**outcomes, "upload-pack ran": marker.exists()} == {
+        "resolve HEAD": "invalid_config",
+        "prepare HEAD": "invalid_config",
+        "resolve option": "invalid_config",
+        "prepare option": "invalid_config",
+        "resolve control": "accepted",
+        "prepare control": "accepted",
+        "upload-pack ran": False,
+    }
+
+
+def _outcome_of(call: Callable[..., object], *args: object) -> str:
+    try:
+        call(*args)
+    except RunError as error:
+        return error.code
+    return "accepted"
