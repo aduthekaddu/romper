@@ -6,12 +6,31 @@ import pytest
 
 LIB = Path(__file__).resolve().parent.parent / "remote" / "lib.sh"
 
-# Stand-ins for id, useradd and stat: an account exists when its marker file does.
+# Stand-ins for id, useradd and stat: an account exists when its marker file does,
+# and id -nG prints its groups file.
 STUBS = """
 id() {
-  if [[ $1 == -u ]]; then echo 1500; else [[ -e $T/exists-$1 ]]; fi
+  if [[ $1 == -u ]]; then echo 1500
+  elif [[ $1 == -nG ]]; then
+    [[ -e $T/exists-$2 ]] || return 1
+    cat "$T/groups-$2" 2>/dev/null || echo "$2"
+  else [[ -e $T/exists-$1 ]]; fi
 }
-useradd() { touch "$T/exists-${*: -1}"; mkdir -p "$T/home"; }
+useradd() {
+  local name=${*: -1} primary=${*: -1} others=
+  while (($# > 1)); do
+    case $1 in
+      -g | --gid) primary=$2 ;;
+      --gid=*) primary=${1#*=} ;;
+      -G | --groups) others=,$2 ;;
+      --groups=*) others=,${1#*=} ;;
+    esac
+    shift
+  done
+  touch "$T/exists-$name"
+  mkdir -p "$T/home"
+  printf '%s\\n' "$primary${others//,/ }" >"$T/groups-$name"
+}
 table_exists() { [[ -e $T/table ]]; }
 systemctl() {
   [[ ! -e $T/systemd-down ]] || return 1
