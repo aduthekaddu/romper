@@ -7,13 +7,16 @@ import tempfile
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from romper.runs.layout import RunsLayout
 
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_IDEMPOTENCY_KEY_LENGTH = 128
 REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 SHA40_RE = re.compile(r"[0-9a-f]{40}")
-RESERVED_LOCAL_DIRS = frozenset({"logs", "state"})
 
 
 class RunError(RuntimeError):
@@ -377,14 +380,12 @@ def open_local_root(local_root: Path) -> tuple[int, Path]:
     return root_fd, canonical_root
 
 
-def _read_local_toml(
-    root_fd: int, local_root: Path, resolved_root: Path, config_path: Path
-) -> dict:
-    rel_parts = _relative_under_root(config_path, local_root, resolved_root)
+def _read_local_toml(layout: "RunsLayout", local_root: Path, config_path: Path) -> dict:
+    rel_parts = _relative_under_root(config_path, local_root, layout.root)
     if rel_parts is None:
         raise RunError("invalid_config", "config must be inside the local root")
     try:
-        parent_fd = _open_dir_chain(root_fd, rel_parts[:-1])
+        parent_fd = _open_dir_chain(layout.root_fd, rel_parts[:-1])
         try:
             cfg_fd = os.open(
                 rel_parts[-1],
@@ -433,9 +434,9 @@ def _read_local_toml(
 
 
 def load_local_config(
-    root_fd: int, local_root: Path, resolved_root: Path, config_path: Path
+    layout: "RunsLayout", local_root: Path, config_path: Path
 ) -> LocalRunsConfig:
-    data = _read_local_toml(root_fd, local_root, resolved_root, config_path)
+    data = _read_local_toml(layout, local_root, config_path)
     if set(data.keys()) != {"runs"}:
         raise RunError(
             "invalid_config", "local runs config may contain only the [runs] section"
@@ -470,14 +471,14 @@ def load_local_config(
             "invalid_config",
             "approved repository path must be a local absolute directory path",
         )
-    repo_rel = _relative_under_root(Path(raw_path), local_root, resolved_root)
-    if repo_rel is None or repo_rel[0] in RESERVED_LOCAL_DIRS:
+    repo_rel = _relative_under_root(Path(raw_path), local_root, layout.root)
+    if repo_rel is None or repo_rel[0] in layout.reserved_dirs:
         raise RunError(
             "invalid_config",
             "approved repository path must live inside the local root outside logs/ and state/",
         )
     try:
-        repo_fd = _open_dir_chain(root_fd, repo_rel)
+        repo_fd = _open_dir_chain(layout.root_fd, repo_rel)
     except OSError:
         raise RunError(
             "invalid_config",
@@ -492,4 +493,4 @@ def load_local_config(
             )
     finally:
         os.close(repo_fd)
-    return LocalRunsConfig(slug=slug, repo_path=resolved_root.joinpath(*repo_rel))
+    return LocalRunsConfig(slug=slug, repo_path=layout.root.joinpath(*repo_rel))
