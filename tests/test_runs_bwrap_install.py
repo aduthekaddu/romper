@@ -11,7 +11,7 @@ def test_runs_install_copies_bwrap_for_romper_run_only(tmp_path):
     assert oct(copy.stat().st_mode & 0o777) == "0o750"
     recorded = calls(tmp_path)
     assert "apt_install bubblewrap" in recorded
-    assert f"install root:romper-run -m 0750 {tmp_path}/bwrap {copy}" in recorded
+    assert f"install root:romper-run -D -m 0750 {tmp_path}/bwrap {copy}" in recorded
 
 
 def test_runs_install_refuses_bwrap_without_bind_fd(tmp_path):

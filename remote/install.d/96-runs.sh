@@ -15,6 +15,8 @@ source "$ROMPER_REMOTE/lib.sh"
 state=/var/lib/romper/runs
 audit=/var/log/romper/runs-audit.jsonl
 romper=/opt/romper/bin/romper
+bwrap=/usr/bin/bwrap
+sandbox=/opt/romper/libexec/romper-run-bwrap
 
 id -u romper-run >/dev/null 2>&1 ||
   die 'the romper-run account is missing, so coding runs have no account to run as. Run setup again to create it.'
@@ -35,6 +37,25 @@ else
   own "$audit"
 fi
 chmod 0600 "$audit"
+
+apt_install bubblewrap
+# The daemon hands a worker its two directories as open file descriptors, and
+# bubblewrap checks each mount against the descriptor's device and inode.
+# Ubuntu backported --bind-fd into 0.9.0; without it there is no safe mount.
+help=$("$bwrap" --help 2>&1) || true
+[[ $help == *--bind-fd* ]] ||
+  die "$bwrap does not support --bind-fd, so a run's directories cannot be mounted safely. Update bubblewrap, then run setup again."
+# This copy alone carries the AppArmor profile that lets it create user
+# namespaces, and only root and romper-run may run it.
+install -D -o root -g romper-run -m 0750 "$bwrap" "$sandbox"
+
+profile=$APPARMOR_DIR/romper-run-bwrap
+if [[ -e $profile || -L $profile ]]; then
+  owned "$profile" || die "$profile exists but romper did not create it."
+fi
+put "$ROMPER_REMOTE/apparmor/romper-run-bwrap" "$profile" 0644 || true
+own "$profile"
+apparmor_parser -r -W "$profile"
 
 unit romper-runs.service
 systemctl enable --quiet romper-runs.service
