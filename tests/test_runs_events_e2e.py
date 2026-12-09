@@ -120,9 +120,10 @@ def test_events_pages_in_seq_order_with_cursor(runs_env: LocalRunsEnv) -> None:
     }
 
     one = _events(runs_env, run_id, "--limit", "1")
+    exact = _events(runs_env, run_id, "--limit", str(total))
     largest = _events(runs_env, run_id, "--limit", "1000")
     default = _events(runs_env, run_id)
-    for result in (one, largest, default):
+    for result in (one, exact, largest, default):
         assert result.returncode == 0, _cli_output(result)
     assert json.loads(one.stdout) == {
         "run_id": run_id,
@@ -136,6 +137,7 @@ def test_events_pages_in_seq_order_with_cursor(runs_env: LocalRunsEnv) -> None:
         "next_cursor": total,
         "has_more": False,
     }
+    assert json.loads(exact.stdout) == everything
     assert json.loads(largest.stdout) == everything
     assert json.loads(default.stdout) == everything
 
