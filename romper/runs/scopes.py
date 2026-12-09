@@ -6,6 +6,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from romper.runs import RUN_ID_RE, valid_run_id
 
@@ -47,6 +48,7 @@ class Foreign:
 
 
 UnitState = Gone | Owned | Foreign
+Cgroup = Literal["absent", "empty", "populated"]
 
 
 @dataclass(frozen=True)
@@ -114,17 +116,26 @@ def _show(unit: str) -> dict[str, str] | None:
     return properties
 
 
-def _cgroup(cgroup_root: Path, unit: str) -> Path:
-    return cgroup_root / "system.slice" / unit
+def _cgroup(cgroup_root: Path, unit: str) -> Cgroup:
+    directory = cgroup_root / "system.slice" / unit
+    try:
+        events = (directory / "cgroup.events").read_text().splitlines()
+    except FileNotFoundError:
+        if directory.exists(follow_symlinks=False):
+            raise
+        return "absent"
+    return "empty" if "populated 0" in events else "populated"
 
 
 def _read_unit(record: ScopeRecord, cgroup_root: Path) -> UnitState:
+    if not (cgroup_root / "system.slice" / "cgroup.events").is_file():
+        return Foreign("cgroup root has no cgroup v2 system.slice")
     properties = _show(record.unit)
     if properties is None:
         return Foreign("systemctl show failed")
     load = properties["LoadState"]
     dead = properties["ActiveState"] in {"inactive", "failed"}
-    if not _cgroup(cgroup_root, record.unit).exists(follow_symlinks=False) and (
+    if _cgroup(cgroup_root, record.unit) == "absent" and (
         load == "not-found"
         or (load == "loaded" and dead and properties["ControlGroup"] == "")
     ):
@@ -143,18 +154,19 @@ def _read_unit(record: ScopeRecord, cgroup_root: Path) -> UnitState:
     return Owned()
 
 
-def _empty(cgroup_root: Path, unit: str) -> bool:
-    directory = _cgroup(cgroup_root, unit)
-    try:
-        events = (directory / "cgroup.events").read_text()
-    except FileNotFoundError:
-        return not directory.exists(follow_symlinks=False)
-    return "populated 0" in events.splitlines()
+def _drained(record: ScopeRecord, cgroup_root: Path) -> bool:
+    match _cgroup(cgroup_root, record.unit):
+        case "empty":
+            return True
+        case "absent":
+            return isinstance(_read_unit(record, cgroup_root), Gone)
+        case "populated":
+            return False
 
 
-def _wait_empty(cgroup_root: Path, unit: str, seconds: float) -> bool:
+def _wait_drained(record: ScopeRecord, cgroup_root: Path, seconds: float) -> bool:
     deadline = time.monotonic() + seconds
-    while not _empty(cgroup_root, unit):
+    while not _drained(record, cgroup_root):
         if time.monotonic() >= deadline:
             return False
         time.sleep(POLL_SECONDS)
@@ -167,11 +179,12 @@ def _signal(record: ScopeRecord, cgroup_root: Path, grace: float) -> StopResult:
         if killed is None or killed.returncode:
             state = _read_unit(record, cgroup_root)
             if isinstance(state, Gone) or (
-                isinstance(state, Owned) and _empty(cgroup_root, record.unit)
+                isinstance(state, Owned)
+                and _cgroup(cgroup_root, record.unit) == "empty"
             ):
                 return Drained()
             return Refused(f"systemctl kill {name} failed and the scope is not empty")
-        if _wait_empty(cgroup_root, record.unit, grace):
+        if _wait_drained(record, cgroup_root, grace):
             return Drained()
     return Refused("scope still has processes after SIGKILL")
 
@@ -205,18 +218,21 @@ def stop(
     grace: float,
     cgroup_root: Path,
 ) -> StopResult:
-    state = _read_unit(record, cgroup_root)
-    if isinstance(state, Gone) and handle is not None and handle.poll() is None:
-        _kill(handle)
-        state = _read_unit(record, cgroup_root)
     deadline = time.monotonic() + grace
-    match state:
-        case Owned():
-            result = _signal(record, cgroup_root, grace)
-        case Gone():
-            result = Drained()
-        case Foreign(reason=reason):
-            result = Refused(reason)
+    try:
+        state = _read_unit(record, cgroup_root)
+        if isinstance(state, Gone) and handle is not None and handle.poll() is None:
+            _kill(handle)
+            state = _read_unit(record, cgroup_root)
+        match state:
+            case Owned():
+                result = _signal(record, cgroup_root, grace)
+            case Gone():
+                result = Drained()
+            case Foreign(reason=reason):
+                result = Refused(reason)
+    except OSError as error:
+        result = Refused(f"scope cgroup could not be read: {error}")
     if handle is not None:
         try:
             handle.wait(timeout=max(0.0, deadline - time.monotonic()))
