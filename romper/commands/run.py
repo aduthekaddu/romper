@@ -18,12 +18,13 @@ from romper.runs import (
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.layout import RunsLayout
 from romper.runs.manager import LocalRunManager
-from romper.runs.store import RUN_STATES, RunStore
-
-EVENTS_DEFAULT_LIMIT = 100
-EVENTS_MAX_LIMIT = 1000
-# SQLite's largest INTEGER, so every accepted cursor binds as a query value.
-EVENTS_MAX_CURSOR = 2**63 - 1
+from romper.runs.store import (
+    EVENTS_DEFAULT_LIMIT,
+    EVENTS_MAX_CURSOR,
+    EVENTS_MAX_LIMIT,
+    RUN_STATES,
+    RunStore,
+)
 
 
 def register(subparsers) -> None:
@@ -189,11 +190,12 @@ def _emit_result(result: dict[str, object], *, as_json: bool) -> int:
     return 0
 
 
-def _parse_count(text: str, *, low: int, high: int) -> int | None:
+def _parse_count(text: str) -> int | None:
+    """Parse ASCII digits only. RunStore.events_page holds the range rules;
+    19 digits reach past both of its bounds."""
     if re.fullmatch(r"[0-9]{1,19}", text) is None:
         return None
-    value = int(text)
-    return value if low <= value <= high else None
+    return int(text)
 
 
 def _emit_events(page: dict[str, object], *, as_json: bool) -> int:
@@ -226,13 +228,13 @@ def run(args: argparse.Namespace) -> int:
         if args.action == "events":
             if not valid_run_id(args.run_id):
                 raise RunError("invalid_run_id", "run id is invalid")
-            after_seq = _parse_count(args.after_seq, low=0, high=EVENTS_MAX_CURSOR)
+            after_seq = _parse_count(args.after_seq)
             if after_seq is None:
                 raise RunError(
                     "invalid_cursor",
                     f"--after-seq must be a whole number from 0 to {EVENTS_MAX_CURSOR}",
                 )
-            limit = _parse_count(args.limit, low=1, high=EVENTS_MAX_LIMIT)
+            limit = _parse_count(args.limit)
             if limit is None:
                 raise RunError(
                     "invalid_limit",

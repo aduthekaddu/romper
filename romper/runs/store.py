@@ -39,6 +39,10 @@ EXECUTION_MODE_FOREGROUND = "foreground"
 EXECUTION_MODE_BACKGROUND = "background"
 EXECUTION_MODES = frozenset({EXECUTION_MODE_FOREGROUND, EXECUTION_MODE_BACKGROUND})
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+EVENTS_DEFAULT_LIMIT = 100
+EVENTS_MAX_LIMIT = 1000
+# SQLite's largest INTEGER, so every accepted cursor binds as a query value.
+EVENTS_MAX_CURSOR = 2**63 - 1
 
 CANONICAL_EVENT_TYPES = frozenset(
     {
@@ -130,6 +134,10 @@ class CreateRunResult:
 class StopRequestResult:
     settled_run: dict[str, object] | None = None
     needs_wait: bool = False
+
+
+def _whole_number_in(value: object, low: int, high: int) -> bool:
+    return type(value) is int and low <= value <= high
 
 
 def _check_private_db_file(fd: int, state_fd: int, name: str) -> None:
@@ -1136,8 +1144,22 @@ class RunStore:
         return {**_serialize_run(row), "events": events}
 
     def events_page(
-        self, run_id: str, *, after_seq: int, limit: int
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = EVENTS_DEFAULT_LIMIT,
     ) -> dict[str, object]:
+        if not _whole_number_in(after_seq, 0, EVENTS_MAX_CURSOR):
+            raise RunError(
+                "invalid_cursor",
+                f"after_seq must be a whole number from 0 to {EVENTS_MAX_CURSOR}",
+            )
+        if not _whole_number_in(limit, 1, EVENTS_MAX_LIMIT):
+            raise RunError(
+                "invalid_limit",
+                f"limit must be a whole number from 1 to {EVENTS_MAX_LIMIT}",
+            )
         _, events = self._read_run(run_id, after_seq=after_seq, limit=limit + 1)
         page = events[:limit]
         return {
