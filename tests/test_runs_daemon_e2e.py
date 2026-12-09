@@ -99,7 +99,9 @@ def _start(run_daemon, runs_env: LocalRunsEnv, **kwargs: object):
     return run_daemon(runs_env.local_root, runs_env.config_path, **kwargs)
 
 
-def _fault_launcher(fault: str, observer: Path) -> list[str]:
+def _fault_launcher(
+    fault: str, observer: Path, target: Path | None = None
+) -> list[str]:
     return [
         sys.executable,
         "-P",
@@ -110,6 +112,7 @@ def _fault_launcher(fault: str, observer: Path) -> list[str]:
         str(observer),
         "--romper-bin",
         str(_romper_executable()),
+        *(["--target", str(target)] if target is not None else []),
         "--",
     ]
 
@@ -307,6 +310,29 @@ def test_store_refuses_unknown_schema_version(
     assert daemon.proc.wait(timeout=30) == 1, daemon.output()
     assert json.loads(daemon.stdout())["error"] == "store_unavailable", daemon.output()
     assert db_path.read_bytes() == before
+
+
+def test_daemon_starts_when_another_writer_creates_the_schema_first(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    observer = tmp_path / "schema-race.jsonl"
+    daemon = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("schema_race", observer, runs_env.local_root),
+    )
+    # The other writer committed schema version 1 right after this daemon
+    # read the version of the new, empty store.
+    assert _observer_lines(observer) == [
+        {"fault": "schema_race", "committed_version": 1}
+    ], daemon.output()
+    assert daemon.notify == "READY=1", daemon.output()
+
+    result, completed = _cli_payload(
+        runs_env, _create_args(runs_env, "SYNTHETIC-DAEMON-SCHEMA-RACE", "--wait")
+    )
+    assert result.returncode == 0, _cli_output(result)
+    assert completed["state"] == "completed", completed
 
 
 def test_daemon_keeps_verified_refs_when_an_error_follows_the_settle_commit(

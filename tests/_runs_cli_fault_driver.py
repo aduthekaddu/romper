@@ -113,6 +113,46 @@ def _install_record_claims(observer_path: Path) -> None:
     RunStore.claim_run = wrapped_claim  # type: ignore[attr-defined]
 
 
+def _install_schema_race(observer_path: Path, local_root: Path) -> None:
+    """Right after this process first reads user_version, let a second writer
+    create the schema and commit before this process runs its next statement."""
+    import sqlite3
+
+    from romper.runs.layout import RunsLayout
+    from romper.runs.store import RunStore
+
+    original_connect = sqlite3.connect
+    phase = "waiting"
+
+    class RacingConnection(sqlite3.Connection):
+        def execute(self, sql: str, *args: object) -> sqlite3.Cursor:
+            nonlocal phase
+            if phase == "armed":
+                phase = "fired"
+                layout = RunsLayout.local(local_root)
+                RunStore(layout).check_schema()
+                other = original_connect(
+                    f"{layout.database.as_uri()}?mode=ro", uri=True
+                )
+                try:
+                    version = other.execute("PRAGMA user_version").fetchone()[0]
+                finally:
+                    other.close()
+                _append_observer_line(
+                    observer_path,
+                    {"fault": "schema_race", "committed_version": version},
+                )
+            cursor = super().execute(sql, *args)
+            if phase == "waiting" and "user_version" in sql:
+                phase = "armed"
+            return cursor
+
+    def racing_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        return original_connect(*args, factory=RacingConnection, **kwargs)  # type: ignore[arg-type]
+
+    sqlite3.connect = racing_connect  # type: ignore[assignment]
+
+
 def _install_capture_create_fifo(observer_path: Path) -> None:
     from romper.runs import worktree as worktree_mod
 
@@ -202,6 +242,7 @@ def main(argv: list[str] | None = None) -> int:
             "capture_create_fifo",
             "settle_then_raise",
             "record_claims",
+            "schema_race",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -223,6 +264,10 @@ def main(argv: list[str] | None = None) -> int:
         _install_settle_then_raise(parsed.observer)
     elif parsed.fault == "record_claims":
         _install_record_claims(parsed.observer)
+    elif parsed.fault == "schema_race":
+        if parsed.target is None:
+            raise SystemExit("--fault schema_race requires --target LOCAL_ROOT")
+        _install_schema_race(parsed.observer, parsed.target)
     else:
         if parsed.target is None:
             raise SystemExit(f"--fault {parsed.fault} requires --target")
