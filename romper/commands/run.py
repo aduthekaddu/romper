@@ -17,6 +17,7 @@ from romper.runs import (
 )
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.manager import LocalRunManager
+from romper.runs.store import RUN_STATES
 
 
 def register(subparsers) -> None:
@@ -86,6 +87,29 @@ def register(subparsers) -> None:
     show.add_argument("--json", action="store_true", help="print JSON")
     show.set_defaults(run=run)
 
+    list_parser = actions.add_parser(
+        "list",
+        help="[host] List local fixture runs.",
+        description="[host] List local fixture runs, newest first.",
+    )
+    list_parser.add_argument(
+        "--repo", metavar="SLUG", help="only runs of this approved repository"
+    )
+    list_parser.add_argument(
+        "--state", choices=RUN_STATES, help="only runs in this state"
+    )
+    list_parser.add_argument(
+        "--config", type=Path, help="local-root TOML config file, needed with --repo"
+    )
+    list_parser.add_argument(
+        "--local-root",
+        type=Path,
+        required=True,
+        help="private temporary local root directory",
+    )
+    list_parser.add_argument("--json", action="store_true", help="print JSON")
+    list_parser.set_defaults(run=run)
+
     stop = actions.add_parser(
         "stop",
         help="[host] Stop a local fixture run.",
@@ -118,14 +142,14 @@ def _emit_error(error: RunError, *, as_json: bool) -> int:
     return 1
 
 
+def _summary(result: dict[str, object]) -> str:
+    return (
+        f"{result['run_id']} {result['state']} (snapshot={result['snapshot_status']})"
+    )
+
+
 def _emit_result(result: dict[str, object], *, as_json: bool) -> int:
-    if as_json:
-        print(json.dumps(result))
-    else:
-        print(
-            f"{result['run_id']} {result['state']} "
-            f"(snapshot={result['snapshot_status']})"
-        )
+    print(json.dumps(result) if as_json else _summary(result))
     return 0
 
 
@@ -138,6 +162,26 @@ def run(args: argparse.Namespace) -> int:
             root_fd, resolved_root = open_local_root(args.local_root)
             result = LocalRunManager(root_fd, resolved_root).show(args.run_id)
             return _emit_result(result, as_json=args.json)
+
+        if args.action == "list":
+            if args.repo is not None and args.config is None:
+                raise RunError("config_required", "--repo needs --config")
+            root_fd, resolved_root = open_local_root(args.local_root)
+            if args.config is not None:
+                settings = load_local_config(
+                    root_fd, args.local_root, resolved_root, args.config
+                )
+                if args.repo is not None and args.repo != settings.slug:
+                    raise RunError("repo_not_allowed", "repository is not allowed")
+            runs = LocalRunManager(root_fd, resolved_root).list_runs(
+                repo=args.repo, state=args.state
+            )
+            if args.json:
+                print(json.dumps({"runs": runs}))
+            else:
+                for listed in runs:
+                    print(_summary(listed))
+            return 0
 
         if args.action == "stop":
             if not valid_run_id(args.run_id):
