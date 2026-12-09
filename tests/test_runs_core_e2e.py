@@ -4766,3 +4766,55 @@ def test_stop_waits_for_owner_that_starts_between_probe_and_row_read(
             if proc is not None and proc.poll() is None:
                 _cleanup_test_popen(proc)
         _settle_for_cleanup(runs_env, run_id)
+
+
+def _spawn_cli(runs_env: LocalRunsEnv, cli_args: list[str]) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [str(_romper_executable()), *cli_args],
+        cwd=runs_env.local_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+
+
+def test_stop_waits_through_a_slow_create_preflight(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    gate = _GatePipes()
+    creator = _spawn_gated_cli(
+        runs_env,
+        _create_args(runs_env, "SYNTHETIC-SLOW-PREFLIGHT"),
+        gate=gate,
+        pause_at="validate-base-tree",
+    )
+    stopper: subprocess.Popen[str] | None = None
+    run_id: str | None = None
+    try:
+        gate.wait()
+        run_id = _paused_run_id(runs_env)
+        stopper = _spawn_cli(runs_env, _run_id_args(runs_env, "stop", run_id))
+        # Longer than stop's 3 s grace for a run with no launch lock yet.
+        try:
+            stopper.wait(timeout=4.0)
+        except subprocess.TimeoutExpired:
+            pass
+        assert stopper.poll() is None, (
+            "stop gave up while create was still in its preflight:\n"
+            f"{_cli_output(_finish_cli(stopper))}"
+        )
+        gate.release()
+
+        stop_result = _finish_cli(stopper)
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+        assert _json_payload(stop_result).get("state") == "stopped"
+        create_result = _finish_cli(creator)
+        assert create_result.returncode == 0, _cli_output(create_result)
+    finally:
+        gate.close()
+        for proc in (creator, stopper):
+            if proc is not None and proc.poll() is None:
+                _cleanup_test_popen(proc)
+        _settle_for_cleanup(runs_env, run_id)
