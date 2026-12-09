@@ -267,7 +267,7 @@ stateDiagram-v2
      - (c) all tailnet destinations: `oifname "tailscale0"` (blocking IPv4, IPv6, and any subnet-routed tailnet destinations) PLUS explicit destination drops for Tailscale IPv4 CGNAT (`100.64.0.0/10`) and Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`).
    - Daemon outgoing webhooks have their own destination policy (separate from worker egress): require `https://` URLs matching an operator-configured host allowlist, disable HTTP redirects, enforce strict connect/read timeouts and exponential backoff with capped retries, sign payloads (`X-Romper-Timestamp`, `X-Romper-Delivery`, `X-Romper-Signature-256: sha256=<hmac>`) with a root-owned key in `/etc/romper/secrets/`, and verify resolved IPv4/IPv6 addresses at DNS-pinned socket connect time — allowing ONLY globally routable addresses (`is_global`, rejecting loopback, link-local, RFC1918, IPv6 ULA `fc00::/7`, CGNAT `100.64.0.0/10`, non-global IPv4-mapped IPv6, IMDS, multicast, and reserved ranges) unless an explicit operator-configured destination exception authorizes a specific target (never overridable by clients or workers).
 
-## Phased delivery sequence (all unshipped)
+## Phased delivery sequence
 
 **Review and merge in small PRs.** The rows below are milestone boundaries, not a
 requirement to ship everything in one PR. Within 3A, keep the first PR to the
