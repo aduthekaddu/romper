@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import json
 import os
@@ -4657,3 +4658,58 @@ def test_owner_unexpected_error_fails_run_and_kills_fixture_group(
         if creator.poll() is None:
             _cleanup_test_popen(creator)
         _settle_for_cleanup(runs_env, run_id)
+
+
+def _paused_run_id(runs_env: LocalRunsEnv) -> str:
+    rows = _read_runs_table(runs_env.state_dir / "runs.sqlite3")
+    assert len(rows) == 1, rows
+    run_id = _row_run_id(rows[0])
+    assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), rows
+    return run_id
+
+
+@pytest.mark.parametrize("lock_name", ["launch.lock", "owner.lock"])
+def test_stop_lock_probe_never_fails_an_exclusive_lock(
+    runs_env: LocalRunsEnv,
+    lock_name: str,
+) -> None:
+    gate = _GatePipes()
+    if lock_name == "launch.lock":
+        hooks: dict[str, object] = {"gate": gate, "pause_at": "exclusive-lock"}
+    else:
+        hooks = {"owner_gate": gate, "owner_pause_at": "exclusive-lock"}
+    creator = _spawn_gated_cli(
+        runs_env,
+        _create_args(runs_env, "SYNTHETIC-LOCK-PROBE"),
+        **hooks,  # type: ignore[arg-type]
+    )
+    run_id: str | None = None
+    probe_fd = -1
+    try:
+        gate.wait()
+        run_id = _paused_run_id(runs_env)
+        lock_path = runs_env.state_dir / "runs" / run_id / lock_name
+        # Probe the way stop inspects a lock: open it and take a shared lock.
+        try:
+            probe_fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            probe_fd = -1
+        if probe_fd >= 0:
+            fcntl.flock(probe_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        gate.release()
+        time.sleep(0.3)
+        if probe_fd >= 0:
+            os.close(probe_fd)
+            probe_fd = -1
+
+        create_result = _finish_cli(creator)
+        assert create_result.returncode == 0, _cli_output(create_result)
+        assert _json_payload(create_result).get("run_id") == run_id
+        settled = _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES)
+        assert settled.get("state") == "completed", settled
+    finally:
+        if probe_fd >= 0:
+            os.close(probe_fd)
+        gate.close()
+        if creator.poll() is None:
+            _cleanup_test_popen(creator)
