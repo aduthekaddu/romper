@@ -563,6 +563,15 @@ def test_stop_ends_a_hung_unit_read_with_the_grace(host):
     assert host.calls() == [SHOW, kill("SIGTERM"), SHOW, SHOW]
 
 
+def test_stop_counts_scope_first_seen_gone_after_the_grace_as_drained(host):
+    host.shows(show(), show(), NOT_FOUND)
+    host.populate(1)
+    host.on_kill("SIGKILL", "vanish")
+
+    assert host.stop(grace=0) == Drained()
+    assert host.calls() == [SHOW, kill("SIGTERM"), SHOW, kill("SIGKILL"), SHOW]
+
+
 @pytest.mark.parametrize("active", ["inactive", "failed"])
 def test_stop_counts_dead_scope_before_collection_as_drained(host, active):
     host.shows(show(active=active, group=""))
