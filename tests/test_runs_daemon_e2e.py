@@ -168,7 +168,7 @@ def test_daemon_signals_ready_and_runs_a_queued_run(
     prompt = "SYNTHETIC-DAEMON-QUEUED-RUN"
     created_result, created = _cli_payload(runs_env, _create_args(runs_env, prompt))
     assert created_result.returncode == 0, _cli_output(created_result)
-    assert created["state"] in {"queued", "starting"}, created
+    assert created["state"] == "queued", created
     assert created["worker"] == "fixture", created
     run_id = str(created["run_id"])
 
@@ -194,6 +194,34 @@ def test_daemon_signals_ready_and_runs_a_queued_run(
     run_dir = _run_dir(runs_env, run_id)
     assert sorted(path.name for path in run_dir.iterdir()) == DAEMON_RUN_ENTRIES
     assert daemon.proc.poll() is None, daemon.output()
+
+
+def test_create_returns_the_queued_run_when_the_daemon_settles_it_first(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    daemon = _start(run_daemon, runs_env)
+    assert daemon.notify == "READY=1", daemon.output()
+    observer = tmp_path / "settle-before-return.jsonl"
+    result = subprocess.run(
+        [
+            *_fault_launcher("settle_before_create_returns", observer),
+            *_create_args(runs_env, "SYNTHETIC-DAEMON-ENQUEUE-RESULT"),
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    # The daemon settled the run before create printed its result.
+    [seen] = _observer_lines(observer)
+    assert seen["state"] == "completed", seen
+
+    assert result.returncode == 0, _cli_output(result)
+    created = json.loads(result.stdout)
+    assert created["run_id"] == seen["run_id"], (created, seen)
+    assert created["state"] == "queued", created
+    assert created["started_at"] is None, created
 
 
 def test_second_daemon_refuses_same_root(runs_env: LocalRunsEnv, run_daemon) -> None:

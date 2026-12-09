@@ -143,6 +143,32 @@ def _install_kill_after_insert(observer_path: Path) -> None:
     RunStore.create_run = wrapped_create  # type: ignore[method-assign]
 
 
+def _install_settle_before_create_returns(observer_path: Path) -> None:
+    """Hold create after its run row commits until the run settles."""
+    import time
+
+    from romper.runs.store import ACTIVE_RUN_STATES, RunStore
+
+    original_create = RunStore.create_run
+
+    def wrapped_create(self: RunStore, *args: object, **kwargs: object) -> object:
+        result = original_create(self, *args, **kwargs)
+        run_id = str(kwargs["run_id"])
+        deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+        while True:
+            state = self.show_run(run_id)["state"]
+            if state not in ACTIVE_RUN_STATES or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        _append_observer_line(
+            observer_path,
+            {"fault": "settle_before_create_returns", "run_id": run_id, "state": state},
+        )
+        return result
+
+    RunStore.create_run = wrapped_create  # type: ignore[method-assign]
+
+
 def _install_schema_race(observer_path: Path, local_root: Path) -> None:
     """Right after this process first reads user_version, let a second writer
     create the schema and commit before this process runs its next statement."""
@@ -274,6 +300,7 @@ def main(argv: list[str] | None = None) -> int:
             "record_claims",
             "hold_claims",
             "kill_after_insert",
+            "settle_before_create_returns",
             "schema_race",
             *GROUP_WRITE_HOOKS,
         ),
@@ -302,6 +329,8 @@ def main(argv: list[str] | None = None) -> int:
         _install_record_claims(parsed.observer, parsed.target)
     elif parsed.fault == "kill_after_insert":
         _install_kill_after_insert(parsed.observer)
+    elif parsed.fault == "settle_before_create_returns":
+        _install_settle_before_create_returns(parsed.observer)
     elif parsed.fault == "schema_race":
         if parsed.target is None:
             raise SystemExit("--fault schema_race requires --target LOCAL_ROOT")
