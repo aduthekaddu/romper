@@ -4818,3 +4818,58 @@ def test_stop_waits_through_a_slow_create_preflight(
             if proc is not None and proc.poll() is None:
                 _cleanup_test_popen(proc)
         _settle_for_cleanup(runs_env, run_id)
+
+
+def test_background_replay_returns_the_existing_run_and_state(
+    runs_env: LocalRunsEnv,
+) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    prompt = "SYNTHETIC-BACKGROUND-REPLAY"
+    key_args = ("--idempotency-key", "replay-key-1")
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, prompt, *key_args)
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+
+        replay, replay_payload = _cli_payload(
+            runs_env, _create_args(runs_env, prompt, *key_args)
+        )
+        assert replay.returncode == 0, _cli_output(replay)
+        assert replay_payload.get("run_id") == run_id, replay_payload
+        assert replay_payload.get("state") == "running", replay_payload
+        assert "--wait" not in replay.stdout + replay.stderr
+
+        wait_replay, wait_payload = _cli_payload(
+            runs_env, _create_args(runs_env, prompt, *key_args, "--wait")
+        )
+        assert wait_replay.returncode == 1, _cli_output(wait_replay)
+        assert wait_payload.get("error") == "run_in_progress", wait_payload
+        assert wait_payload.get("run_id") == run_id, wait_payload
+
+        stop_result, stopped = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+
+        settled, settled_payload = _cli_payload(
+            runs_env, _create_args(runs_env, prompt, *key_args)
+        )
+        assert settled.returncode == 0, _cli_output(settled)
+        assert settled_payload == stopped
+        assert "--wait" not in settled.stdout + settled.stderr
+
+        wait_settled, wait_settled_payload = _cli_payload(
+            runs_env, _create_args(runs_env, prompt, *key_args, "--wait")
+        )
+        assert wait_settled.returncode == 1, _cli_output(wait_settled)
+        assert wait_settled_payload.get("error") == "run_stopped", wait_settled_payload
+
+        assert len(_read_runs_table(runs_env.state_dir / "runs.sqlite3")) == 1
+        assert [path.name for path in (runs_env.state_dir / "runs").iterdir()] == [
+            run_id
+        ]
+    finally:
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
