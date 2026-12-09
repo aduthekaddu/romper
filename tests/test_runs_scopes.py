@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import shutil
@@ -152,11 +153,47 @@ def host(tmp_path, monkeypatch):
     return host
 
 
+@pytest.fixture
+def on_missing_events(host, monkeypatch):
+    """Run an action when a read of the scope's cgroup.events finds no file.
+
+    A temp tree cannot race a read: Linux kernfs fails it with ENODEV when the
+    cgroup goes after open(), and a scope can create its cgroup between a
+    failed read and the next check. So these tests patch the read.
+    """
+    read_text = Path.read_text
+
+    def install(action):
+        def read(path, *args, **kwargs):
+            try:
+                return read_text(path, *args, **kwargs)
+            except FileNotFoundError:
+                if path == host.cgroup / "cgroup.events":
+                    action()
+                raise
+
+        monkeypatch.setattr(Path, "read_text", read)
+
+    return install
+
+
 class Unkillable(subprocess.Popen):
     """A launcher that SIGKILL does not end, as in uninterruptible sleep."""
 
     def send_signal(self, sig):
         pass
+
+
+class SignalFailsOnce(subprocess.Popen):
+    """A launcher whose first signal fails, as with EPERM."""
+
+    failed = False
+
+    def send_signal(self, sig):
+        if not self.failed:
+            self.failed = True
+            raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+        super().send_signal(sig)
 
 
 @pytest.fixture
@@ -353,6 +390,18 @@ def test_stop_reads_again_when_unit_appears_during_the_read(host):
     assert host.populated() == "populated 0"
 
 
+def test_stop_reads_cgroup_again_when_it_appears_after_a_failed_read(
+    host, on_missing_events
+):
+    on_missing_events(lambda: host.populate(1))
+    host.shows(NOT_FOUND, show())
+    host.on_kill("SIGTERM", "drain")
+
+    assert host.stop() == Drained()
+    assert host.calls() == [SHOW, SHOW, kill("SIGTERM")]
+    assert host.populated() == "populated 0"
+
+
 @pytest.mark.parametrize(
     "fault,value",
     [("show-exit", "1"), ("show-delay", "30")],
@@ -437,6 +486,23 @@ def test_stop_counts_vanished_cgroup_as_drained_once_unit_is_gone(host):
     host.on_kill("SIGTERM", "vanish")
 
     assert host.stop() == Drained()
+    assert host.calls() == [SHOW, kill("SIGTERM"), SHOW]
+
+
+def test_stop_counts_cgroup_removed_during_its_read_as_gone(host, on_missing_events):
+    raced = []
+
+    def removed_after_open():
+        raced.append(True)
+        raise OSError(errno.ENODEV, os.strerror(errno.ENODEV))
+
+    on_missing_events(removed_after_open)
+    host.shows(show(), NOT_FOUND)
+    host.populate(1)
+    host.on_kill("SIGTERM", "vanish")
+
+    assert host.stop() == Drained()
+    assert raced
     assert host.calls() == [SHOW, kill("SIGTERM"), SHOW]
 
 
@@ -561,6 +627,15 @@ def test_stop_reaps_its_own_launcher_when_it_refuses_the_unit(host, spawn):
     assert process.returncode == -signal.SIGKILL
     assert host.calls() == [SHOW]
     assert host.populated() == "populated 1"
+
+
+def test_stop_lets_a_launcher_kill_error_surface(host, spawn):
+    host.shows(NOT_FOUND)
+    process = spawn(["sleep", "60"], SignalFailsOnce)
+
+    with pytest.raises(PermissionError):
+        host.stop(process)
+    assert host.calls() == [SHOW]
 
 
 def test_wait_invocation_id_polls_until_loaded(host, spawn):
