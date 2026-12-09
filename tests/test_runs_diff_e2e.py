@@ -443,10 +443,17 @@ def test_git_reader_never_signals_a_reaped_child(
     assert signalled_after_reap == []
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param("exec sleep 30", id="silent"),
+        pytest.param("exec 1>&-\nexec sleep 30", id="closed-stdout"),
+    ],
+)
 def test_git_reader_kills_and_reaps_git_past_the_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str
 ) -> None:
-    pid_file = _fake_git(tmp_path, monkeypatch, "exec sleep 30")
+    pid_file = _fake_git(tmp_path, monkeypatch, body)
     monkeypatch.setattr(worktree, "GIT_TIMEOUT_SECONDS", 1.0)
 
     started = time.monotonic()
