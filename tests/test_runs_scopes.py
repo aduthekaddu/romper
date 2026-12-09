@@ -1,0 +1,439 @@
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from romper.runs import scopes
+from romper.runs.scopes import Drained, Refused, ScopeRecord
+
+SERVICE = "romper-runs.service"
+UNIT = "romper-run-0123abcd-1.scope"
+INVOCATION = "0123456789abcdef0123456789abcdef"
+RECORD = ScopeRecord(UNIT, INVOCATION)
+GRACE = 0.5
+SHOW = ["show", "-p", "LoadState,ActiveState,ControlGroup,BindsTo,InvocationID", UNIT]
+
+STUB_SYSTEMCTL = """
+import json
+import shutil
+import sys
+from pathlib import Path
+
+root = Path(__file__).resolve().parent.parent
+state = root / "state"
+args = sys.argv[1:]
+with open(state / "systemctl.log", "a") as log:
+    print(json.dumps(args), file=log)
+cgroup = root / "cgroup" / "system.slice" / args[-1]
+if args[0] == "show":
+    count = state / "show-count"
+    index = int(count.read_text()) if count.exists() else 0
+    count.write_text(str(index + 1))
+    replies = sorted(state.glob("show.*.reply"), key=lambda p: int(p.name.split(".")[1]))
+    reply = replies[min(index, len(replies) - 1)]
+    populated = reply.with_suffix(".populated")
+    if populated.exists():
+        cgroup.mkdir(exist_ok=True)
+        (cgroup / "cgroup.events").write_text(f"populated {populated.read_text()}\\nfrozen 0\\n")
+    sys.stdout.write(reply.read_text())
+elif args[0] == "kill":
+    action = state / ("on-" + args[2].removeprefix("--signal="))
+    action = action.read_text() if action.exists() else ""
+    if action == "drain":
+        (cgroup / "cgroup.events").write_text("populated 0\\nfrozen 0\\n")
+    elif action == "vanish":
+        shutil.rmtree(cgroup)
+    code = state / "kill-exit"
+    sys.exit(int(code.read_text()) if code.exists() else 0)
+"""
+
+STUB_SYSTEMD_RUN = """
+import json
+import sys
+import time
+from pathlib import Path
+
+state = Path(__file__).resolve().parent.parent / "state"
+with open(state / "systemd-run.log", "a") as log:
+    print(json.dumps(sys.argv[1:]), file=log)
+time.sleep(float((state / "launch-delay").read_text()))
+(state / "launched").write_text("worker started\\n")
+"""
+
+
+def show(
+    load="loaded",
+    active="active",
+    group=f"/system.slice/{UNIT}",
+    binds=SERVICE,
+    invocation=INVOCATION,
+):
+    return (
+        f"BindsTo={binds}\nLoadState={load}\nActiveState={active}\n"
+        f"InvocationID={invocation}\nControlGroup={group}\n"
+    )
+
+
+NOT_FOUND = show(load="not-found", active="inactive", group="", binds="", invocation="")
+
+
+def kill(name):
+    return ["kill", "--kill-whom=all", f"--signal={name}", UNIT]
+
+
+class Host:
+    def __init__(self, root: Path):
+        self.state = root / "state"
+        self.cgroup_root = root / "cgroup"
+        self.cgroup = self.cgroup_root / "system.slice" / UNIT
+        self.bin = root / "bin"
+        for directory in (self.bin, self.state, self.cgroup.parent):
+            directory.mkdir(parents=True)
+        for name, body in (
+            ("systemctl", STUB_SYSTEMCTL),
+            ("systemd-run", STUB_SYSTEMD_RUN),
+        ):
+            path = self.bin / name
+            path.write_text(f"#!{sys.executable}\n{body}")
+            path.chmod(0o755)
+
+    def shows(self, *replies):
+        for index, reply in enumerate(replies):
+            text, populated = reply if isinstance(reply, tuple) else (reply, None)
+            (self.state / f"show.{index}.reply").write_text(text)
+            if populated is not None:
+                (self.state / f"show.{index}.populated").write_text(str(populated))
+
+    def populate(self, populated):
+        self.cgroup.mkdir(exist_ok=True)
+        (self.cgroup / "cgroup.events").write_text(f"populated {populated}\nfrozen 0\n")
+
+    def on_kill(self, name, action):
+        (self.state / f"on-{name}").write_text(action)
+
+    def kill_exits(self, code):
+        (self.state / "kill-exit").write_text(str(code))
+
+    def populated(self):
+        return (self.cgroup / "cgroup.events").read_text().splitlines()[0]
+
+    def calls(self, name="systemctl"):
+        log = self.state / f"{name}.log"
+        return (
+            [json.loads(line) for line in log.read_text().splitlines()]
+            if log.exists()
+            else []
+        )
+
+    def stop(self, handle=None, record=RECORD, grace=GRACE):
+        return scopes.stop(handle, record, grace=grace, cgroup_root=self.cgroup_root)
+
+
+@pytest.fixture
+def host(tmp_path, monkeypatch):
+    host = Host(tmp_path)
+    monkeypatch.setenv("PATH", f"{host.bin}{os.pathsep}{os.environ['PATH']}")
+    return host
+
+
+@pytest.fixture
+def spawn():
+    processes = []
+
+    def start(argv):
+        process = subprocess.Popen(argv)
+        processes.append(process)
+        return process
+
+    yield start
+    for process in processes:
+        process.kill()
+        process.wait()
+
+
+@pytest.fixture
+def launcher(host, spawn):
+    def start(delay):
+        (host.state / "launch-delay").write_text(str(delay))
+        process = spawn(["systemd-run", "--scope", f"--unit={UNIT}", "--", "true"])
+        deadline = time.monotonic() + 10
+        while not host.calls("systemd-run") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert host.calls("systemd-run"), "stub systemd-run never started"
+        return process
+
+    return start
+
+
+def test_scope_names_are_exact_run_scopes():
+    assert scopes.unit_name("0123abcd", 1) == UNIT
+    assert ScopeRecord(UNIT, INVOCATION).unit == UNIT
+    for run_id, seq in (
+        ("../x", 1),
+        ("a b", 1),
+        ("", 1),
+        ("abc", 0),
+        ("abc", -1),
+        ("abc", True),
+    ):
+        with pytest.raises(ValueError):
+            scopes.unit_name(run_id, seq)
+    for unit, invocation in (
+        ("romper-exec-0123abcd.scope", None),
+        ("romper-run-0123abcd-1.scope/../x", None),
+        ("romper-run-0123abcd-1.service", None),
+        (UNIT, "not-an-id"),
+        (UNIT, ""),
+    ):
+        with pytest.raises(ValueError):
+            ScopeRecord(unit, invocation)
+
+
+def test_launch_argv_runs_the_worker_in_its_recorded_scope():
+    assert scopes.launch_argv(
+        ScopeRecord(UNIT), ["/usr/bin/setpriv", "--", "worker"]
+    ) == [
+        "systemd-run",
+        "--system",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--no-ask-password",
+        "--expand-environment=no",
+        "--slice=system.slice",
+        f"--unit={UNIT}",
+        "--property=KillMode=control-group",
+        "--property=KillSignal=SIGKILL",
+        "--property=TimeoutStopSec=5",
+        f"--property=BindsTo={SERVICE}",
+        f"--property=Before={SERVICE}",
+        "--",
+        "/usr/bin/setpriv",
+        "--",
+        "worker",
+    ]
+
+
+def test_stop_signals_owned_scope_then_waits_for_drain(host):
+    host.shows(show())
+    host.populate(1)
+    host.on_kill("SIGTERM", "drain")
+
+    assert host.stop() == Drained()
+    assert host.calls() == [SHOW, kill("SIGTERM")]
+    assert host.populated() == "populated 0"
+
+
+def test_stop_escalates_to_sigkill_after_grace(host):
+    host.shows(show())
+    host.populate(1)
+    host.on_kill("SIGKILL", "drain")
+
+    started = time.monotonic()
+    assert host.stop() == Drained()
+    assert time.monotonic() - started >= GRACE
+    assert host.calls() == [SHOW, kill("SIGTERM"), kill("SIGKILL")]
+
+
+def test_stop_refuses_scope_that_never_drains(host):
+    host.shows(show())
+    host.populate(1)
+
+    assert isinstance(host.stop(), Refused)
+    assert host.calls() == [SHOW, kill("SIGTERM"), kill("SIGKILL")]
+    assert host.populated() == "populated 1"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        show(binds="romper-mcp.service"),
+        show(group="/system.slice/romper-run-0123abcd-2.scope"),
+        show(invocation="f" * 32),
+    ],
+    ids=["binds_to", "control_group", "invocation_id"],
+)
+def test_stop_refuses_scope_with_wrong_identity(host, reply):
+    host.shows(reply)
+    host.populate(1)
+    host.on_kill("SIGTERM", "drain")
+
+    assert isinstance(host.stop(), Refused)
+    assert host.calls() == [SHOW]
+    assert host.populated() == "populated 1"
+
+
+def test_stop_skips_invocation_check_when_none_was_recorded(host):
+    host.shows(show(invocation="f" * 32))
+    host.populate(1)
+    host.on_kill("SIGTERM", "drain")
+
+    assert host.stop(record=ScopeRecord(UNIT)) == Drained()
+    assert host.calls() == [SHOW, kill("SIGTERM")]
+
+
+def test_stop_counts_unloaded_unit_without_cgroup_as_drained(host):
+    host.shows(NOT_FOUND)
+
+    assert host.stop() == Drained()
+    assert host.calls() == [SHOW]
+
+
+def test_stop_refuses_unloaded_unit_with_live_cgroup(host):
+    host.shows(NOT_FOUND)
+    host.populate(1)
+    host.on_kill("SIGTERM", "drain")
+
+    assert isinstance(host.stop(), Refused)
+    assert host.calls() == [SHOW]
+    assert host.populated() == "populated 1"
+
+
+@pytest.mark.parametrize("active", ["inactive", "failed"])
+def test_stop_counts_dead_scope_before_collection_as_drained(host, active):
+    host.shows(show(active=active, group=""))
+
+    assert host.stop() == Drained()
+    assert host.calls() == [SHOW]
+
+
+def test_stop_refuses_dead_scope_with_live_cgroup(host):
+    host.shows(show(active="inactive", group=""))
+    host.populate(1)
+    host.on_kill("SIGTERM", "drain")
+
+    assert isinstance(host.stop(), Refused)
+    assert host.calls() == [SHOW]
+    assert host.populated() == "populated 1"
+
+
+@pytest.mark.parametrize(
+    "replies,populated,vanish,verdict",
+    [
+        ((show(), NOT_FOUND), 1, True, Drained),
+        ((show(),), 0, False, Drained),
+        ((show(),), 1, False, Refused),
+    ],
+    ids=["vanished_unit", "empty_owned_scope", "live_owned_scope"],
+)
+def test_stop_reads_unit_again_after_kill_error(
+    host, replies, populated, vanish, verdict
+):
+    host.shows(*replies)
+    host.populate(populated)
+    host.kill_exits(1)
+    if vanish:
+        host.on_kill("SIGTERM", "vanish")
+
+    assert isinstance(host.stop(), verdict)
+    assert host.calls() == [SHOW, kill("SIGTERM"), SHOW]
+
+
+def test_stop_kills_and_reaps_live_launcher_when_unit_not_found(host, launcher):
+    host.shows(NOT_FOUND)
+    process = launcher(1.0)
+
+    assert host.stop(process, grace=5) == Drained()
+    assert process.returncode == -signal.SIGKILL
+    assert not (host.state / "launched").exists()
+    assert host.calls() == [SHOW, SHOW]
+
+
+def test_stop_without_launcher_handle_misses_a_late_start(host, launcher):
+    host.shows(NOT_FOUND)
+    process = launcher(1.0)
+
+    assert host.stop() == Drained()
+    assert process.wait(timeout=10) == 0
+    assert (host.state / "launched").exists()
+
+
+def test_stop_signals_unit_that_appears_after_launcher_is_killed(host, launcher):
+    host.shows(NOT_FOUND, (show(), 1))
+    host.on_kill("SIGTERM", "drain")
+    process = launcher(30)
+
+    assert host.stop(process) == Drained()
+    assert process.returncode == -signal.SIGKILL
+    assert host.calls() == [SHOW, SHOW, kill("SIGTERM")]
+
+
+@pytest.mark.parametrize(
+    "argv,returncode",
+    [(["sleep", "60"], -signal.SIGKILL), (["sleep", "0.1"], 0)],
+    ids=["lingers", "exits"],
+)
+def test_stop_kills_launcher_still_alive_after_grace(host, spawn, argv, returncode):
+    host.shows(show())
+    host.populate(1)
+    host.on_kill("SIGTERM", "drain")
+    process = spawn(argv)
+
+    assert host.stop(process) == Drained()
+    assert process.returncode == returncode
+    assert host.calls() == [SHOW, kill("SIGTERM")]
+
+
+def test_stop_reaps_its_own_launcher_when_it_refuses_the_unit(host, spawn):
+    host.shows(show(invocation="f" * 32))
+    host.populate(1)
+    process = spawn(["sleep", "60"])
+
+    assert isinstance(host.stop(process), Refused)
+    assert process.returncode == -signal.SIGKILL
+    assert host.calls() == [SHOW]
+    assert host.populated() == "populated 1"
+
+
+def test_wait_invocation_id_polls_until_loaded(host, spawn):
+    host.shows(NOT_FOUND, NOT_FOUND, show())
+    process = spawn(["sleep", "60"])
+
+    assert (
+        scopes.wait_invocation_id(process, ScopeRecord(UNIT), timeout=10) == INVOCATION
+    )
+    assert host.calls() == [SHOW, SHOW, SHOW]
+
+
+def test_wait_invocation_id_returns_none_when_launcher_exits_first(host, spawn):
+    host.shows(NOT_FOUND)
+    process = spawn(["true"])
+    process.wait()
+
+    started = time.monotonic()
+    assert scopes.wait_invocation_id(process, ScopeRecord(UNIT), timeout=30) is None
+    assert time.monotonic() - started < 10
+    assert host.calls() == [SHOW]
+
+
+def test_wait_invocation_id_returns_none_after_timeout(host, spawn):
+    host.shows(NOT_FOUND)
+    process = spawn(["sleep", "60"])
+
+    started = time.monotonic()
+    assert scopes.wait_invocation_id(process, ScopeRecord(UNIT), timeout=GRACE) is None
+    assert time.monotonic() - started >= GRACE
+    assert process.poll() is None
+
+
+def test_helper_never_lists_globs_or_stops_units(host, spawn):
+    host.shows(NOT_FOUND, show())
+    host.populate(1)
+    host.on_kill("SIGKILL", "drain")
+    process = spawn(["sleep", "60"])
+
+    assert (
+        scopes.wait_invocation_id(process, ScopeRecord(UNIT), timeout=10) == INVOCATION
+    )
+    assert host.stop(process) == Drained()
+
+    calls = host.calls()
+    assert {call[0] for call in calls} == {"show", "kill"}
+    for call in calls:
+        assert call[-1] == UNIT
+        assert not any("*" in arg or arg in {"list-units", "stop"} for arg in call)
