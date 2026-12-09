@@ -20,7 +20,7 @@ UNITS=(romper-firewall.service romper-desktop.service romper-stream.service romp
   romper-backup.service romper-backup.timer romper-restore-check.service romper-restore-check.timer
   romper-mcp.service romper-web.service romper-usage.service romper-usage.timer
   romper-notify.service romper-stream-fast.service romper-fast-proxy.socket romper-fast-proxy.service
-  romper-display@.service romper-display-stream@.service)
+  romper-display@.service romper-display-stream@.service romper-runs.service)
 TABLE='nft inet romper'
 # One line per path or nftables table romper created.
 OWNED=/var/lib/romper/owned

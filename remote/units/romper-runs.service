@@ -1,0 +1,25 @@
+[Unit]
+Description=romper coding run daemon
+Requires=romper-firewall.service
+After=romper-firewall.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=root
+Group=root
+UMask=0077
+EnvironmentFile=/etc/romper/romper.env
+RuntimeDirectory=romper-runs
+RuntimeDirectoryMode=0700
+ExecStart=/opt/romper/bin/romper run daemon
+# Each run gets its own scope, bound to this service and ordered before it, so
+# a stop reaches the daemon first and its workers die with their scopes.
+KillMode=mixed
+TimeoutStartSec=120
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
