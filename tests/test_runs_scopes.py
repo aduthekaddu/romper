@@ -515,6 +515,18 @@ def test_stop_reads_unit_when_cgroup_goes_later_in_the_grace(host):
     assert host.calls() == [SHOW, kill("SIGTERM"), SHOW]
 
 
+def test_stop_reads_unit_again_while_its_cgroup_is_gone(host):
+    host.shows(show(), show(), NOT_FOUND)
+    host.populate(1)
+    host.on_kill("SIGTERM", "vanish")
+    grace = 6
+
+    started = time.monotonic()
+    assert host.stop(grace=grace) == Drained()
+    assert time.monotonic() - started < grace / 2
+    assert host.calls() == [SHOW, kill("SIGTERM"), SHOW, SHOW]
+
+
 def test_stop_counts_cgroup_removed_during_its_read_as_gone(host, on_missing_events):
     raced = []
 
@@ -535,8 +547,12 @@ def test_stop_counts_cgroup_removed_during_its_read_as_gone(host, on_missing_eve
 @pytest.mark.parametrize(
     "later,calls,graces",
     [
-        (show(), [SHOW, kill("SIGTERM"), SHOW, SHOW, kill("SIGKILL"), SHOW], 2),
-        (show(invocation="f" * 32), [SHOW, kill("SIGTERM"), SHOW, SHOW], 1),
+        (
+            show(),
+            [SHOW, kill("SIGTERM"), SHOW, SHOW, SHOW, kill("SIGKILL"), SHOW, SHOW],
+            2,
+        ),
+        (show(invocation="f" * 32), [SHOW, kill("SIGTERM"), SHOW, SHOW, SHOW], 1),
     ],
     ids=["owned_unit", "foreign_unit"],
 )
@@ -570,6 +586,27 @@ def test_stop_counts_scope_first_seen_gone_after_the_grace_as_drained(host):
 
     assert host.stop(grace=0) == Drained()
     assert host.calls() == [SHOW, kill("SIGTERM"), SHOW, kill("SIGKILL"), SHOW]
+
+
+@pytest.mark.parametrize("delay", [None, "30"], ids=["unit_still_loaded", "read_hangs"])
+def test_stop_reads_unit_again_at_the_end_of_the_sigkill_grace(host, delay):
+    host.shows(show(), show(), show(), NOT_FOUND)
+    if delay is not None:
+        (host.state / "show.2.delay").write_text(delay)
+    host.populate(1)
+    host.on_kill("SIGKILL", "vanish")
+
+    started = time.monotonic()
+    assert host.stop() == Drained()
+    assert time.monotonic() - started < scopes.SYSTEMCTL_TIMEOUT_SECONDS
+    assert host.calls() == [
+        SHOW,
+        kill("SIGTERM"),
+        SHOW,
+        kill("SIGKILL"),
+        SHOW,
+        SHOW,
+    ]
 
 
 @pytest.mark.parametrize("active", ["inactive", "failed"])
