@@ -1,5 +1,6 @@
 """Exact-unit transient scopes for host run workers."""
 
+import math
 import re
 import subprocess
 import time
@@ -93,22 +94,25 @@ def launch_argv(record: ScopeRecord, inner_argv: Sequence[str]) -> list[str]:
     ]
 
 
-def _systemctl(*args: str) -> subprocess.CompletedProcess[str] | None:
+def _systemctl(
+    *args: str, timeout: float = SYSTEMCTL_TIMEOUT_SECONDS
+) -> subprocess.CompletedProcess[str] | None:
     try:
         return subprocess.run(
             ["systemctl", *args],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=SYSTEMCTL_TIMEOUT_SECONDS,
+            timeout=timeout,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
 
 
-def _show(unit: str) -> dict[str, str] | None:
-    shown = _systemctl("show", "-p", ",".join(PROPERTIES), unit)
+def _show(unit: str, deadline: float = math.inf) -> dict[str, str] | None:
+    timeout = min(SYSTEMCTL_TIMEOUT_SECONDS, deadline - time.monotonic())
+    shown = _systemctl("show", "-p", ",".join(PROPERTIES), unit, timeout=timeout)
     if shown is None or shown.returncode:
         return None
     lines = shown.stdout.splitlines()
@@ -148,11 +152,13 @@ def _foreign_reason(record: ScopeRecord, properties: dict[str, str]) -> str | No
     return None
 
 
-def _read_unit(record: ScopeRecord, cgroup_root: Path) -> UnitState:
+def _read_unit(
+    record: ScopeRecord, cgroup_root: Path, deadline: float = math.inf
+) -> UnitState:
     if not (cgroup_root / "system.slice" / "cgroup.events").is_file():
         return Foreign("cgroup root has no cgroup v2 system.slice")
     for _ in range(2):
-        properties = _show(record.unit)
+        properties = _show(record.unit, deadline)
         if properties is None:
             return Foreign("systemctl show failed")
         try:
@@ -174,23 +180,31 @@ def _read_unit(record: ScopeRecord, cgroup_root: Path) -> UnitState:
     return Owned(properties["InvocationID"])
 
 
-def _drained(record: ScopeRecord, cgroup_root: Path) -> bool:
+def _drained(
+    record: ScopeRecord, cgroup_root: Path, deadline: float = math.inf
+) -> bool:
     match _cgroup(cgroup_root, record.unit):
         case "empty":
             return True
         case "absent":
-            return isinstance(_read_unit(record, cgroup_root), Gone)
+            return isinstance(_read_unit(record, cgroup_root, deadline), Gone)
         case "populated":
             return False
 
 
 def _wait_drained(record: ScopeRecord, cgroup_root: Path, seconds: float) -> bool:
     deadline = time.monotonic() + seconds
-    while not _drained(record, cgroup_root):
+    while _cgroup(cgroup_root, record.unit) == "populated":
         if time.monotonic() >= deadline:
             return False
         time.sleep(POLL_SECONDS)
-    return True
+    if _drained(record, cgroup_root, deadline):
+        return True
+    while time.monotonic() < deadline:
+        time.sleep(POLL_SECONDS)
+        if _cgroup(cgroup_root, record.unit) == "empty":
+            return True
+    return False
 
 
 def _signal(record: ScopeRecord, cgroup_root: Path, grace: float) -> StopResult:
