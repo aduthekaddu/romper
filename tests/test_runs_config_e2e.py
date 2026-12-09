@@ -1,0 +1,319 @@
+"""Each configured repository pins its runs to its base_ref, not the source HEAD."""
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+from test_runs_core_e2e import (
+    _assert_no_run_state,
+    _cli_output,
+    _run_git,
+    _run_romper_cli,
+    _seed_scratch_repo,
+)
+
+FIXTURE_OUTPUT = "fixture-output.txt"
+
+
+@pytest.fixture
+def local_root(tmp_path: Path) -> Path:
+    root = tmp_path.resolve() / "local-root"
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    return root
+
+
+def _write_config(local_root: Path, repos: dict[str, dict[str, object]]) -> Path:
+    lines: list[str] = []
+    for slug, keys in repos.items():
+        lines.append(f"[runs.repos.{slug}]")
+        lines.extend(f"{key} = {json.dumps(value)}" for key, value in keys.items())
+        lines.append("")
+    config = local_root / "romper.toml"
+    config.write_text("\n".join(lines), encoding="utf-8")
+    return config
+
+
+def _create(
+    local_root: Path, config: Path, repo: str, *extra: str
+) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
+    result = _run_romper_cli(
+        "run",
+        "create",
+        "--repo",
+        repo,
+        "--agent",
+        "codex",
+        "--prompt",
+        "SYNTHETIC-BASE-REF-RUN",
+        "--wait",
+        *extra,
+        "--config",
+        str(config),
+        "--local-root",
+        str(local_root),
+        "--json",
+        cwd=local_root,
+    )
+    payload = json.loads(result.stdout)
+    assert isinstance(payload, dict), _cli_output(result)
+    return result, payload
+
+
+def _outcome(
+    result: subprocess.CompletedProcess[str], payload: dict[str, object]
+) -> dict[str, object]:
+    return {
+        "returncode": result.returncode,
+        "error": payload.get("error"),
+        "repo": payload.get("repo"),
+        "state": payload.get("state"),
+        "base_sha": payload.get("base_sha"),
+    }
+
+
+def _completed(repo: str, base_sha: str) -> dict[str, object]:
+    return {
+        "returncode": 0,
+        "error": None,
+        "repo": repo,
+        "state": "completed",
+        "base_sha": base_sha,
+    }
+
+
+def _git(cwd: Path, local_root: Path, *args: str) -> str:
+    return _run_git(cwd, *args, ceiling=local_root).stdout.strip()
+
+
+def _commit_file(repo: Path, local_root: Path, name: str) -> str:
+    (repo / name).write_text(f"synthetic {name}\n", encoding="utf-8")
+    _git(repo, local_root, "add", name)
+    _git(repo, local_root, "commit", "--quiet", "-m", f"Add {name}")
+    return _git(repo, local_root, "rev-parse", "HEAD")
+
+
+def _source_state(repo: Path, local_root: Path) -> dict[str, object]:
+    return {
+        "head": _git(repo, local_root, "symbolic-ref", "HEAD"),
+        "refs": _git(
+            repo, local_root, "for-each-ref", "--format=%(refname) %(objectname)"
+        ).splitlines(),
+        "status": _git(repo, local_root, "status", "--porcelain"),
+        "entries": sorted(path.name for path in repo.iterdir()),
+    }
+
+
+def _run_files(local_root: Path, run_id: object) -> dict[str, object]:
+    assert isinstance(run_id, str)
+    run_dir = local_root / "state" / "runs" / run_id
+    snapshots = run_dir / "snapshots.git"
+    worktree = run_dir / "worktree"
+    store = ("--git-dir", str(snapshots))
+    latest = _git(local_root, local_root, *store, "rev-parse", "refs/romper/latest")
+    return {
+        "snapshot_base": _git(
+            local_root, local_root, *store, "rev-parse", "refs/romper/base^{commit}"
+        ),
+        "revision_parent": _git(
+            local_root, local_root, *store, "rev-parse", f"{latest}^"
+        ),
+        "worktree_head": _git(worktree, local_root, "rev-parse", "HEAD"),
+        "worktree_entries": sorted(
+            path.name for path in worktree.iterdir() if path.name != ".git"
+        ),
+    }
+
+
+def test_create_pins_configured_base_ref_not_source_head(local_root: Path) -> None:
+    repo = local_root / "repos" / "scratch"
+    main_sha = _seed_scratch_repo(repo, ceiling=local_root)
+    _git(repo, local_root, "switch", "--quiet", "-c", "wip")
+    wip_sha = _commit_file(repo, local_root, "wip.txt")
+    source_before = _source_state(repo, local_root)
+    assert source_before["head"] == "refs/heads/wip"
+    assert source_before["refs"] == [
+        f"refs/heads/main {main_sha}",
+        f"refs/heads/wip {wip_sha}",
+    ]
+    config = _write_config(
+        local_root,
+        {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
+    )
+
+    result, payload = _create(local_root, config, "scratch")
+
+    assert _outcome(result, payload) == _completed("scratch", main_sha), _cli_output(
+        result
+    )
+    assert _run_files(local_root, payload["run_id"]) == {
+        "snapshot_base": main_sha,
+        "revision_parent": main_sha,
+        "worktree_head": main_sha,
+        "worktree_entries": ["README.md", FIXTURE_OUTPUT],
+    }
+    assert _source_state(repo, local_root) == source_before
+
+
+def test_config_refuses_missing_short_or_head_base_ref(local_root: Path) -> None:
+    repo = local_root / "repos" / "scratch"
+    main_sha = _seed_scratch_repo(repo, ceiling=local_root)
+    source_before = _source_state(repo, local_root)
+    refused: dict[str, object] = {
+        "missing": None,
+        "short branch name": "main",
+        "HEAD": "HEAD",
+        "prefix only": "refs/heads/",
+        "remote-tracking ref": "refs/remotes/origin/main",
+        "revision expression": "refs/heads/main^{commit}",
+        "not a string": 7,
+    }
+
+    outcomes: dict[str, object] = {}
+    for label, base_ref in refused.items():
+        keys: dict[str, object] = {"path": str(repo)}
+        if base_ref is not None:
+            keys["base_ref"] = base_ref
+        config = _write_config(local_root, {"scratch": keys})
+        result, payload = _create(local_root, config, "scratch")
+        message = payload.get("message")
+        outcomes[label] = {
+            "returncode": result.returncode,
+            "error": payload.get("error"),
+            "names the key": isinstance(message, str)
+            and "runs.repos.scratch.base_ref" in message,
+        }
+
+    assert outcomes == {
+        label: {"returncode": 1, "error": "invalid_config", "names the key": True}
+        for label in refused
+    }
+    _assert_no_run_state(local_root)
+    assert not (local_root / "logs").exists()
+    assert _source_state(repo, local_root) == source_before
+
+    # Control: the full branch name is accepted.
+    config = _write_config(
+        local_root,
+        {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
+    )
+    result, payload = _create(local_root, config, "scratch")
+    assert _outcome(result, payload) == _completed("scratch", main_sha), _cli_output(
+        result
+    )
+
+
+def test_create_refuses_base_ref_missing_from_repo(local_root: Path) -> None:
+    repo = local_root / "repos" / "scratch"
+    main_sha = _seed_scratch_repo(repo, ceiling=local_root)
+    source_before = _source_state(repo, local_root)
+    config = _write_config(
+        local_root,
+        {"scratch": {"path": str(repo), "base_ref": "refs/heads/release"}},
+    )
+
+    result, payload = _create(local_root, config, "scratch")
+
+    assert {
+        "returncode": result.returncode,
+        "error": payload.get("error"),
+        "run_id": payload.get("run_id"),
+    } == {"returncode": 1, "error": "invalid_repo", "run_id": None}, _cli_output(result)
+    _assert_no_run_state(local_root)
+    assert _source_state(repo, local_root) == source_before
+
+    # Control: once the branch exists, the same config starts a run from it.
+    _git(repo, local_root, "branch", "release")
+    result, payload = _create(local_root, config, "scratch")
+    assert _outcome(result, payload) == _completed("scratch", main_sha), _cli_output(
+        result
+    )
+
+
+def test_create_selects_among_several_configured_repos(local_root: Path) -> None:
+    alpha = local_root / "repos" / "alpha"
+    alpha_sha = _seed_scratch_repo(alpha, ceiling=local_root)
+    beta = local_root / "repos" / "beta"
+    _seed_scratch_repo(beta, ceiling=local_root)
+    tagged_sha = _commit_file(beta, local_root, "beta.txt")
+    _git(beta, local_root, "tag", "-a", "v1", "-m", "Synthetic release")
+    _commit_file(beta, local_root, "after-tag.txt")
+    config = _write_config(
+        local_root,
+        {
+            "alpha": {"path": str(alpha), "base_ref": "refs/heads/main"},
+            "beta": {"path": str(beta), "base_ref": "refs/tags/v1"},
+        },
+    )
+
+    alpha_result, alpha_run = _create(local_root, config, "alpha")
+    beta_result, beta_run = _create(local_root, config, "beta")
+    gamma_result, gamma = _create(local_root, config, "gamma")
+
+    assert {
+        "alpha": _outcome(alpha_result, alpha_run),
+        "beta": _outcome(beta_result, beta_run),
+        "gamma": _outcome(gamma_result, gamma)["error"],
+    } == {
+        "alpha": _completed("alpha", alpha_sha),
+        "beta": _completed("beta", tagged_sha),
+        "gamma": "repo_not_allowed",
+    }, "\n".join(map(_cli_output, (alpha_result, beta_result, gamma_result)))
+    assert _run_files(local_root, alpha_run["run_id"])["worktree_entries"] == [
+        "README.md",
+        FIXTURE_OUTPUT,
+    ]
+    assert _run_files(local_root, beta_run["run_id"]) == {
+        "snapshot_base": tagged_sha,
+        "revision_parent": tagged_sha,
+        "worktree_head": tagged_sha,
+        "worktree_entries": ["README.md", "beta.txt", FIXTURE_OUTPUT],
+    }
+
+    listed = _run_romper_cli(
+        "run",
+        "list",
+        "--repo",
+        "beta",
+        "--config",
+        str(config),
+        "--local-root",
+        str(local_root),
+        "--json",
+        cwd=local_root,
+    )
+    assert listed.returncode == 0, _cli_output(listed)
+    assert [run["run_id"] for run in json.loads(listed.stdout)["runs"]] == [
+        beta_run["run_id"]
+    ]
+
+
+def test_idempotency_key_conflicts_when_base_ref_changes(local_root: Path) -> None:
+    repo = local_root / "repos" / "scratch"
+    main_sha = _seed_scratch_repo(repo, ceiling=local_root)
+    _git(repo, local_root, "branch", "release")
+    key = ("--idempotency-key", "synthetic-base-ref-key")
+    config = _write_config(
+        local_root,
+        {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
+    )
+    first_result, first = _create(local_root, config, "scratch", *key)
+    assert _outcome(first_result, first) == _completed("scratch", main_sha), (
+        _cli_output(first_result)
+    )
+
+    # Control: the same request replays the run.
+    replay_result, replay = _create(local_root, config, "scratch", *key)
+    assert (replay_result.returncode, replay.get("run_id")) == (0, first["run_id"])
+
+    # Both refs name the same commit, so only base_ref differs.
+    _write_config(
+        local_root,
+        {"scratch": {"path": str(repo), "base_ref": "refs/heads/release"}},
+    )
+    moved_result, moved = _create(local_root, config, "scratch", *key)
+    assert (moved_result.returncode, moved.get("error")) == (
+        1,
+        "idempotency_conflict",
+    ), _cli_output(moved_result)

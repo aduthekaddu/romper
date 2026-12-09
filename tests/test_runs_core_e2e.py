@@ -2436,22 +2436,22 @@ def test_create_idempotency_replay_and_conflict(
     assert _parse_utc(audit_records[0].get("time")) <= event_times[0]
 
 
-def test_create_replays_settled_claim_without_current_head(
+def test_create_replays_settled_claim_without_base_ref(
     runs_env: LocalRunsEnv,
     tmp_path: Path,
 ) -> None:
-    idempotency_key = "unborn-head-replay-key"
-    new_key = "unborn-head-new-key"
-    first_prompt = "idempotent-before-unborn-a"
-    conflict_prompt = "different-while-unborn-b"
-    new_prompt = "new-key-while-unborn-c"
+    idempotency_key = "deleted-base-ref-replay-key"
+    new_key = "deleted-base-ref-new-key"
+    first_prompt = "idempotent-before-deleted-ref-a"
+    conflict_prompt = "different-while-deleted-ref-b"
+    new_prompt = "new-key-while-deleted-ref-c"
     first_digest = _prompt_digest(first_prompt)
     conflict_digest = _prompt_digest(conflict_prompt)
     new_digest = _prompt_digest(new_prompt)
-    first_observer_path = tmp_path.resolve() / "unborn-first-observer.json"
-    replay_observer_path = tmp_path.resolve() / "unborn-replay-observer.json"
-    conflict_observer_path = tmp_path.resolve() / "unborn-conflict-observer.json"
-    new_key_observer_path = tmp_path.resolve() / "unborn-new-key-observer.json"
+    first_observer_path = tmp_path.resolve() / "deleted-ref-first-observer.json"
+    replay_observer_path = tmp_path.resolve() / "deleted-ref-replay-observer.json"
+    conflict_observer_path = tmp_path.resolve() / "deleted-ref-conflict-observer.json"
+    new_key_observer_path = tmp_path.resolve() / "deleted-ref-new-key-observer.json"
 
     first_result = _create_scratch_run_idempotent(
         runs_env,
@@ -2527,11 +2527,21 @@ def test_create_replays_settled_claim_without_current_head(
         f"refs/romper/snapshots/1 {revision_sha}",
     ]
 
+    # The configured base_ref goes away while HEAD still names the same
+    # commit: replay needs neither, and a new create needs the base_ref.
     _run_git(
         runs_env.scratch_repo,
         "switch",
-        "--orphan",
-        "fixture-unborn",
+        "--quiet",
+        "-c",
+        "fixture-keep",
+        ceiling=runs_env.local_root,
+    )
+    _run_git(
+        runs_env.scratch_repo,
+        "update-ref",
+        "-d",
+        "refs/heads/main",
         ceiling=runs_env.local_root,
     )
     assert (
@@ -2541,37 +2551,24 @@ def test_create_replays_settled_claim_without_current_head(
             "HEAD",
             ceiling=runs_env.local_root,
         ).stdout.strip()
-        == "refs/heads/fixture-unborn"
+        == "refs/heads/fixture-keep"
     )
-    head_check = subprocess.run(
-        [
-            "git",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.excludesFile=/dev/null",
+    assert (
+        _run_git(
+            runs_env.scratch_repo,
             "rev-parse",
             "--verify",
             "HEAD^{commit}",
-        ],
-        cwd=runs_env.scratch_repo,
-        env=_git_env(runs_env.local_root),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-        timeout=CLI_TIMEOUT_SECONDS,
-    )
-    assert head_check.returncode != 0, (
-        "expected unborn branch to have no resolvable HEAD: "
-        f"stdout={head_check.stdout!r} stderr={head_check.stderr!r}"
+            ceiling=runs_env.local_root,
+        ).stdout.strip()
+        == runs_env.base_sha
     )
     assert _run_git(
         runs_env.scratch_repo,
         "for-each-ref",
         "--format=%(refname) %(objectname)",
         ceiling=runs_env.local_root,
-    ).stdout.splitlines() == [f"refs/heads/main {runs_env.base_sha}"]
+    ).stdout.splitlines() == [f"refs/heads/fixture-keep {runs_env.base_sha}"]
     assert (
         _run_git(
             runs_env.scratch_repo,
@@ -2703,14 +2700,14 @@ def test_create_replays_settled_claim_without_current_head(
             "HEAD",
             ceiling=runs_env.local_root,
         ).stdout.strip()
-        == "refs/heads/fixture-unborn"
+        == "refs/heads/fixture-keep"
     )
     assert _run_git(
         runs_env.scratch_repo,
         "for-each-ref",
         "--format=%(refname) %(objectname)",
         ceiling=runs_env.local_root,
-    ).stdout.splitlines() == [f"refs/heads/main {runs_env.base_sha}"]
+    ).stdout.splitlines() == [f"refs/heads/fixture-keep {runs_env.base_sha}"]
     assert (
         _run_git(
             runs_env.scratch_repo,
