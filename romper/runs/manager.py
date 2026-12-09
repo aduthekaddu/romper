@@ -777,13 +777,16 @@ class LocalRunManager:
                 )
 
             now = time.monotonic()
-            # A daemon run has no per-run lock. The daemon lock is its owner.
-            daemon_owned = (
-                launch is LockState.ABSENT
-                and owner is LockState.ABSENT
-                and daemon is LockState.HELD
-            )
-            if owner is LockState.HELD or daemon_owned:
+            if request.daemon_run:
+                # The run daemon owns this run, not a per-run owner.
+                if daemon is not LockState.HELD:
+                    raise RunError(
+                        "worker_unavailable",
+                        f"the run daemon for {run_id} is unavailable",
+                        run_id=run_id,
+                        state=state,
+                    )
+            elif owner is LockState.HELD:
                 pass
             elif (
                 owner is LockState.RELEASED

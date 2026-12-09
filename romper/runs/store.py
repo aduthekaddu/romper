@@ -157,6 +157,8 @@ class RunClaim:
 class StopRequestResult:
     settled_run: dict[str, object] | None = None
     needs_wait: bool = False
+    # The run daemon owns the run; otherwise a per-run owner does.
+    daemon_run: bool = False
 
 
 def _whole_number_in(value: object, low: int, high: int) -> bool:
@@ -1016,7 +1018,8 @@ class RunStore:
                     run_id=run_id,
                     state=state,
                 )
-            if state == "queued" and row["execution_mode"] == EXECUTION_MODE_DAEMON:
+            daemon_run = row["execution_mode"] == EXECUTION_MODE_DAEMON
+            if state == "queued" and daemon_run:
                 # No daemon thread holds a queued run, so stop settles it here.
                 return StopRequestResult(
                     settled_run=_stop_queued_run(conn, run_id, requested_at),
@@ -1031,9 +1034,9 @@ class RunStore:
                     """,
                     (run_id,),
                 )
-                return StopRequestResult(needs_wait=True)
+                return StopRequestResult(needs_wait=True, daemon_run=daemon_run)
             if state == "stopping":
-                return StopRequestResult(needs_wait=True)
+                return StopRequestResult(needs_wait=True, daemon_run=daemon_run)
             raise RunError(
                 "store_unavailable",
                 "run has an unsupported state",
