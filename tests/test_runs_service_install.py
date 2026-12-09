@@ -8,6 +8,8 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 INSTALLER = ROOT / "remote/install.d/96-runs.sh"
 UNIT = ROOT / "remote/units/romper-runs.service"
+INSTALL = ROOT / "remote/install.sh"
+VERSIONS = ROOT / "remote/versions.env"
 
 # Stand-ins for the lib.sh helpers 96-runs.sh calls. The ownership ledger, the
 # modes and the paths are real, so each test reads back what the step wrote.
@@ -178,6 +180,88 @@ def test_runs_install_stops_when_the_romper_run_account_is_missing(tmp_path):
     assert "romper-run" in result.stderr
     assert not (tmp_path / "lib").exists()
     assert calls(tmp_path) == []
+
+
+def run_wheel_install(
+    tmp_path: Path, *, ours: bool = True, load: str = "loaded", stop_fails: bool = False
+) -> subprocess.CompletedProcess:
+    """Run install.sh's wheel step, from the uv check to the romper link."""
+    uv_version = next(
+        line.split("=", 1)[1]
+        for line in VERSIONS.read_text().splitlines()
+        if line.startswith("UV_VERSION=")
+    )
+    opt = tmp_path / "opt"
+    (opt / "bin").mkdir(parents=True)
+    uv = opt / "bin" / "uv"
+    uv.write_text(
+        "#!/usr/bin/env bash\n"
+        f'[[ $1 != --version ]] || {{ echo "uv {uv_version}"; exit 0; }}\n'
+        f'printf "uv %s\\n" "$*" >> "{tmp_path}/calls"\n'
+    )
+    uv.chmod(0o755)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "romper-2.0.0-py3-none-any.whl").write_text("wheel\n")
+    source = INSTALL.read_text()
+    start = source.index("if [[ $(/opt/romper/bin/uv --version")
+    fragment = source[start : source.index("ln -sfn ")].replace("/opt/romper", str(opt))
+    program = (
+        "set -euo pipefail\n"
+        f"T={tmp_path}\nstage={stage}\nUV_VERSION={uv_version}\nLOAD={load}\n"
+        f"STOP_FAILS={int(stop_fails)}\n"
+        'log() { printf "%s\\n" "$*" >> "$T/log"; }\n'
+        'die() { printf "romper: %s\\n" "$*" >&2; exit 1; }\n'
+        f"ours_unit() {{ [[ $1 == romper-runs.service && {int(ours)} == 1 ]]; }}\n"
+        "systemctl() {\n"
+        '  printf "systemctl %s\\n" "$*" >> "$T/calls"\n'
+        '  if [[ $* == "show -P LoadState romper-runs.service" ]]; then\n'
+        '    printf "%s\\n" "$LOAD"\n'
+        "    return 0\n"
+        "  fi\n"
+        "  [[ $1 != stop ]] || ((!STOP_FAILS))\n"
+        "}\n" + fragment
+    )
+    return subprocess.run(
+        ["bash", "-c", program], capture_output=True, text=True, check=False
+    )
+
+
+def test_install_stops_owned_runs_service_before_replacing_the_wheel(tmp_path):
+    result = run_wheel_install(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    recorded = calls(tmp_path)
+    assert recorded[:2] == [
+        "systemctl show -P LoadState romper-runs.service",
+        "systemctl stop romper-runs.service",
+    ]
+    assert any(line.startswith("uv tool install") for line in recorded)
+    assert "interrupted" in (tmp_path / "log").read_text()
+
+
+@pytest.mark.parametrize(
+    ("ours", "load"),
+    [(False, "loaded"), (True, "not-found")],
+    ids=["foreign", "absent"],
+)
+def test_install_replaces_the_wheel_when_no_run_daemon_is_romper_s(
+    tmp_path, ours, load
+):
+    result = run_wheel_install(tmp_path, ours=ours, load=load)
+
+    assert result.returncode == 0, result.stderr
+    recorded = calls(tmp_path)
+    assert "systemctl stop romper-runs.service" not in recorded
+    assert any(line.startswith("uv tool install") for line in recorded)
+
+
+def test_install_keeps_the_wheel_when_the_run_daemon_will_not_stop(tmp_path):
+    result = run_wheel_install(tmp_path, stop_fails=True)
+
+    assert result.returncode == 1
+    assert "run daemon" in result.stderr
+    assert not any(line.startswith("uv tool install") for line in calls(tmp_path))
 
 
 def test_runs_service_waits_for_the_daemon_and_outlives_its_workers():
