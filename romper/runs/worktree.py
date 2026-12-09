@@ -1,10 +1,12 @@
 """Local Git workspace isolation and trusted snapshot capture."""
 
+import json
 import os
 import re
 import selectors
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -26,6 +28,13 @@ DIFF_FILE_STATUSES = {"A": "added", "M": "modified", "D": "deleted"}
 MAX_SNAPSHOT_FILES = 10_000
 MAX_SNAPSHOT_FILE_BYTES = 64 * 1024 * 1024
 MAX_WALK_DEPTH = 64
+# The walker that reads a worker checkout, and the stream it writes.
+_WALKER_SCRIPT = Path(__file__).resolve().with_name("_snapshot_walker.py")
+MAX_WALKER_FRAME_BYTES = 64 * 1024
+WALKER_CHUNK_BYTES = 1024 * 1024
+WALKER_COMPLETE = "complete"
+WALKER_EXIT_TIMEOUT_SECONDS = 5.0
+MAX_GIT_OBJECT_ID_BYTES = 64
 MAX_GIT_CONFIG_BYTES = 64 * 1024
 MAX_GIT_REF_BYTES = 4096
 MAX_PACKED_REFS_BYTES = 4 * 1024 * 1024
@@ -1882,153 +1891,189 @@ def prepare_run_workspace(
     return snapshots_git, worktree, home_dir
 
 
-def _walk_worktree_validate(
-    dir_fd: int,
-    prefix: tuple[str, ...],
-    visited_dirs: set[tuple[int, int]],
-    counter: list[int],
-) -> None:
-    if len(prefix) > MAX_WALK_DEPTH:
-        raise SnapshotUnsafeError("worktree directory depth exceeds snapshot limit")
-    for name in sorted(os.listdir(dir_fd)):
-        if not prefix and name == ".git":
-            continue
-        _validate_entry_name(name, allow_root_dot_git=False)
-        info = os.lstat(name, dir_fd=dir_fd)
-        if info.st_uid != os.geteuid():
-            raise SnapshotUnsafeError("worktree contains an unowned entry")
-        if stat.S_ISLNK(info.st_mode):
-            raise SnapshotUnsafeError("worktree contains an unsafe symbolic link")
-        if stat.S_ISDIR(info.st_mode):
-            dir_key = (info.st_dev, info.st_ino)
-            if dir_key in visited_dirs:
-                raise SnapshotUnsafeError("worktree contains a directory loop")
-            child_fd = os.open(
-                name,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=dir_fd,
-            )
-            try:
-                child_info = os.fstat(child_fd)
-                if (
-                    not stat.S_ISDIR(child_info.st_mode)
-                    or child_info.st_uid != os.geteuid()
-                    or (child_info.st_dev, child_info.st_ino) != dir_key
-                ):
-                    raise SnapshotUnsafeError("worktree directory changed during walk")
-                visited_dirs.add(dir_key)
-                _walk_worktree_validate(
-                    child_fd, (*prefix, name), visited_dirs, counter
-                )
-            finally:
-                os.close(child_fd)
-        elif stat.S_ISREG(info.st_mode):
-            if info.st_nlink != 1:
-                raise SnapshotUnsafeError("worktree contains a hardlinked file")
-            if info.st_size > MAX_SNAPSHOT_FILE_BYTES:
-                raise SnapshotUnsafeError("worktree file exceeds snapshot size limit")
-            counter[0] += 1
-            if counter[0] > MAX_SNAPSHOT_FILES:
-                raise SnapshotUnsafeError("worktree exceeds snapshot file count limit")
-        else:
-            raise SnapshotUnsafeError("worktree contains an unsupported special file")
+def ensure_snapshot_walker_available() -> Path:
+    """The bundled walker script. B19 mounts a copy of this file read-only
+    inside the sandbox and runs it there."""
+    if not _WALKER_SCRIPT.is_file() or _WALKER_SCRIPT.is_symlink():
+        raise SnapshotUnsafeError("bundled snapshot walker is unavailable")
+    return _WALKER_SCRIPT
 
 
-def _walk_worktree_hash(
-    dir_fd: int,
-    prefix: tuple[str, ...],
-    visited_dirs: set[tuple[int, int]],
-    entries: list[tuple[str, str, str]],
+def _start_snapshot_walker(root: Path, cwd: Path) -> subprocess.Popen[bytes]:
+    """Launch the walker on one checkout, with this module's limits in its
+    argv. Locally it runs on this interpreter as the same user; on the host it
+    runs inside the sandbox as the worker (B19)."""
+    script = ensure_snapshot_walker_available()
+    try:
+        return subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(script),
+                "--root",
+                str(root),
+                "--max-files",
+                str(MAX_SNAPSHOT_FILES),
+                "--max-file-bytes",
+                str(MAX_SNAPSHOT_FILE_BYTES),
+                "--max-depth",
+                str(MAX_WALK_DEPTH),
+            ],
+            cwd=cwd,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        raise SnapshotUnsafeError("snapshot walker could not be started") from None
+
+
+def _read_walker_frame(proc: subprocess.Popen[bytes]) -> dict[str, object]:
+    """One JSON line from the walker. A line that is missing, too long or not
+    an object ends the snapshot."""
+    assert proc.stdout is not None
+    try:
+        line = proc.stdout.readline(MAX_WALKER_FRAME_BYTES + 1)
+    except OSError:
+        raise SnapshotUnsafeError("snapshot walker could not be read") from None
+    if not line.endswith(b"\n") or len(line) > MAX_WALKER_FRAME_BYTES:
+        raise SnapshotUnsafeError("snapshot walker stream ended early")
+    try:
+        frame = json.loads(line)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise SnapshotUnsafeError("snapshot walker sent an unreadable frame") from None
+    if not isinstance(frame, dict):
+        raise SnapshotUnsafeError("snapshot walker sent an unreadable frame")
+    return frame
+
+
+def _checked_walker_entry(frame: dict[str, object]) -> tuple[str, str, int]:
+    """One entry header, checked against this module's own limits. The walker
+    applies the same rules; this is the copy that decides."""
+    if set(frame) != {"mode", "path", "size"}:
+        raise SnapshotUnsafeError("snapshot walker sent an unexpected entry")
+    mode, path, size = frame["mode"], frame["path"], frame["size"]
+    if mode not in SAFE_TREE_MODES or not isinstance(path, str):
+        raise SnapshotUnsafeError("snapshot walker sent an unsafe entry")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise SnapshotUnsafeError("snapshot walker sent an unsafe entry size")
+    if size > MAX_SNAPSHOT_FILE_BYTES:
+        raise SnapshotUnsafeError("worktree file exceeds snapshot size limit")
+    _validate_rel_path(path)
+    return str(mode), path, size
+
+
+def _hash_walker_blob(
+    proc: subprocess.Popen[bytes],
+    size: int,
     *,
     snapshots_git: Path,
     run_dir: Path,
     ceiling: Path,
-) -> None:
-    if len(prefix) > MAX_WALK_DEPTH:
-        raise SnapshotUnsafeError("worktree directory depth exceeds snapshot limit")
-    for name in sorted(os.listdir(dir_fd)):
-        if not prefix and name == ".git":
-            continue
-        _validate_entry_name(name, allow_root_dot_git=False)
-        info = os.lstat(name, dir_fd=dir_fd)
-        if info.st_uid != os.geteuid():
-            raise SnapshotUnsafeError("worktree contains an unowned entry")
-        if stat.S_ISLNK(info.st_mode):
-            raise SnapshotUnsafeError("worktree contains an unsafe symbolic link")
-        if stat.S_ISDIR(info.st_mode):
-            dir_key = (info.st_dev, info.st_ino)
-            if dir_key in visited_dirs:
-                raise SnapshotUnsafeError("worktree contains a directory loop")
-            child_fd = os.open(
-                name,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=dir_fd,
+) -> str:
+    """Copy exactly size bytes from the walker into one snapshot blob, without
+    holding the whole file in memory."""
+    assert proc.stdout is not None
+    deadline = time.monotonic() + GIT_TIMEOUT_SECONDS
+    try:
+        git = subprocess.Popen(
+            _git_cmd("--git-dir", str(snapshots_git), "hash-object", "-w", "--stdin"),
+            cwd=run_dir,
+            env=_git_env(ceiling),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        raise RunError(
+            "git_failed", "could not hash worktree file into snapshot store"
+        ) from None
+    try:
+        assert git.stdin is not None and git.stdout is not None
+        left = size
+        while left > 0:
+            chunk = proc.stdout.read(min(WALKER_CHUNK_BYTES, left))
+            if not chunk:
+                raise SnapshotUnsafeError("snapshot walker stream ended early")
+            git.stdin.write(chunk)
+            left -= len(chunk)
+        git.stdin.close()
+        blob_sha = git.stdout.read(MAX_GIT_OBJECT_ID_BYTES).decode("ascii").strip()
+        if git.wait(timeout=max(deadline - time.monotonic(), 0)) != 0:
+            raise RunError(
+                "git_failed", "could not hash worktree file into snapshot store"
             )
-            try:
-                child_info = os.fstat(child_fd)
-                if (
-                    not stat.S_ISDIR(child_info.st_mode)
-                    or child_info.st_uid != os.geteuid()
-                    or (child_info.st_dev, child_info.st_ino) != dir_key
-                ):
-                    raise SnapshotUnsafeError("worktree directory changed during walk")
-                visited_dirs.add(dir_key)
-                _walk_worktree_hash(
-                    child_fd,
-                    (*prefix, name),
-                    visited_dirs,
-                    entries,
-                    snapshots_git=snapshots_git,
-                    run_dir=run_dir,
-                    ceiling=ceiling,
-                )
-            finally:
-                os.close(child_fd)
-        elif stat.S_ISREG(info.st_mode):
-            file_fd = os.open(
-                name,
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                dir_fd=dir_fd,
-            )
-            try:
-                finfo = os.fstat(file_fd)
-                if (
-                    not stat.S_ISREG(finfo.st_mode)
-                    or finfo.st_uid != os.geteuid()
-                    or finfo.st_nlink != 1
-                    or (finfo.st_dev, finfo.st_ino) != (info.st_dev, info.st_ino)
-                    or finfo.st_size > MAX_SNAPSHOT_FILE_BYTES
-                ):
-                    raise SnapshotUnsafeError("worktree file is unsafe to snapshot")
-                mode = "100755" if finfo.st_mode & 0o111 else "100644"
-                blob_sha = (
-                    _run_git_bytes(
-                        "--git-dir",
-                        str(snapshots_git),
-                        "hash-object",
-                        "-w",
-                        "--stdin",
-                        cwd=run_dir,
+    except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
+        raise RunError(
+            "git_failed", "could not hash worktree file into snapshot store"
+        ) from None
+    finally:
+        # Only this thread waits on git, so kill() skips a reaped child.
+        git.kill()
+        git.wait()
+    if not valid_sha40(blob_sha):
+        raise RunError("git_failed", "snapshot blob object id is invalid")
+    return blob_sha
+
+
+def _walk_worktree(
+    worktree_path: Path,
+    *,
+    snapshots_git: Path,
+    run_dir: Path,
+    ceiling: Path,
+) -> list[tuple[str, str, str]]:
+    """Read one checkout through the walker subprocess, into snapshot blobs.
+
+    The walk itself is unprivileged and reaches no path but the checkout. This
+    reader trusts only the walker's end frame and its exit status: a stream
+    that ends early, repeats a path, breaks a limit or ends any other way
+    fails the snapshot closed.
+    """
+    proc = _start_snapshot_walker(worktree_path, run_dir)
+    try:
+        entries: list[tuple[str, str, str]] = []
+        seen: set[str] = set()
+        while True:
+            frame = _read_walker_frame(proc)
+            if "end" in frame:
+                if frame != {"end": WALKER_COMPLETE, "files": len(entries)}:
+                    raise SnapshotUnsafeError("snapshot walker refused the checkout")
+                break
+            mode, path, size = _checked_walker_entry(frame)
+            if path in seen:
+                raise SnapshotUnsafeError("snapshot walker repeated a path")
+            seen.add(path)
+            if len(entries) >= MAX_SNAPSHOT_FILES:
+                raise SnapshotUnsafeError("worktree exceeds snapshot file count limit")
+            entries.append(
+                (
+                    mode,
+                    _hash_walker_blob(
+                        proc,
+                        size,
+                        snapshots_git=snapshots_git,
+                        run_dir=run_dir,
                         ceiling=ceiling,
-                        stdin_fd=file_fd,
-                        error_message="could not hash worktree file into snapshot store",
-                    )
-                    .decode("ascii")
-                    .strip()
+                    ),
+                    path,
                 )
-                if not valid_sha40(blob_sha):
-                    raise RunError("git_failed", "snapshot blob object id is invalid")
-                rel_path = "/".join((*prefix, name))
-                _validate_rel_path(rel_path)
-                entries.append((mode, blob_sha, rel_path))
-                if len(entries) > MAX_SNAPSHOT_FILES:
-                    raise SnapshotUnsafeError(
-                        "worktree exceeds snapshot file count limit"
-                    )
-            finally:
-                os.close(file_fd)
-        else:
-            raise SnapshotUnsafeError("worktree contains an unsupported special file")
+            )
+        try:
+            finished = proc.wait(timeout=WALKER_EXIT_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            raise SnapshotUnsafeError("snapshot walker did not exit") from None
+        if finished != 0:
+            raise SnapshotUnsafeError("snapshot walker refused the checkout")
+        return entries
+    finally:
+        # Only this thread waits on the walker, so kill() skips a reaped child.
+        proc.kill()
+        proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()
 
 
 def _verify_snapshots_store(
@@ -2098,22 +2143,17 @@ def capture_snapshot(
         wt_info = os.fstat(wt_fd)
         if not stat.S_ISDIR(wt_info.st_mode) or wt_info.st_uid != layout.worker_uid:
             raise SnapshotUnsafeError("worker checkout ownership is invalid")
-        wt_key = (wt_info.st_dev, wt_info.st_ino)
-        _walk_worktree_validate(wt_fd, (), {wt_key}, [0])
-        entries: list[tuple[str, str, str]] = []
-        _walk_worktree_hash(
-            wt_fd,
-            (),
-            {wt_key},
-            entries,
-            snapshots_git=snapshots_git,
-            run_dir=run_dir,
-            ceiling=ceiling,
-        )
     except OSError:
         raise SnapshotUnsafeError("worker checkout could not be read safely") from None
     finally:
         os.close(wt_fd)
+
+    entries = _walk_worktree(
+        run_dir / WORKTREE,
+        snapshots_git=snapshots_git,
+        run_dir=run_dir,
+        ceiling=ceiling,
+    )
 
     with tempfile.TemporaryDirectory(dir=run_dir, prefix=".index-") as tmp_dir:
         index_path = Path(tmp_dir) / "index"
