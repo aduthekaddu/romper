@@ -269,6 +269,7 @@ def _open_dir_chain(start_fd: int, parts: tuple[str, ...]) -> int:
                     or (entry.st_dev, entry.st_ino) != (info.st_dev, info.st_ino)
                 ):
                     raise OSError("directory must be owned by this user")
+                _refuse_shared_write(info)
             except BaseException:
                 os.close(next_fd)
                 raise
@@ -327,8 +328,9 @@ def _refuse_shared_write(info: os.stat_result) -> None:
     if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise RunError(
             "invalid_repo",
-            "approved repository has an entry that group or others can write; "
-            "run chmod -R go-w on the repository",
+            "approved repository has an entry, or a parent directory in the local "
+            "root, that group or others can write; run chmod -R go-w on the "
+            "repository and chmod go-w on its parent directories",
         )
 
 
@@ -1457,7 +1459,6 @@ def resolve_source_repo(
             "invalid_repo", "approved repository directory is not accessible"
         ) from None
     try:
-        _refuse_shared_write(os.fstat(repo_fd))
         git_dir_fd: int | None = None
         is_bare = False
         try:
