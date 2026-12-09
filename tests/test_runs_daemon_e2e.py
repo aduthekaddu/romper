@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -25,6 +26,7 @@ from test_runs_core_e2e import (
     _prompt_digest,
     _ref_exists,
     _romper_executable,
+    _run_git_bytes,
     _run_id_args,
     _seed_hold_scratch_repo,
     _start_background_run,
@@ -181,6 +183,44 @@ def _run_dir(runs_env: LocalRunsEnv, run_id: str) -> Path:
     return runs_env.state_dir / "runs" / run_id
 
 
+def _assert_no_raw_prompt_on_disk(
+    runs_env: LocalRunsEnv, prompt: str, snapshots_git: Path
+) -> None:
+    """No regular file under the local root holds the raw prompt bytes, and no
+    snapshot object does either. The store keeps only the prompt digest, and
+    the worker is handed that digest, so nothing a daemon run writes, in the
+    worktree or anywhere else, can carry the prompt."""
+    prompt_bytes = prompt.encode("utf-8")
+    scanned = 0
+    for path in runs_env.local_root.rglob("*"):
+        if not stat.S_ISREG(path.lstat().st_mode):
+            continue
+        scanned += 1
+        assert prompt_bytes not in path.read_bytes(), f"raw prompt leaked into {path}"
+    assert scanned, f"expected regular files under {runs_env.local_root}"
+    # Objects on disk are compressed, so read them back decompressed.
+    assert prompt_bytes not in _run_git_bytes(
+        runs_env.local_root,
+        "--git-dir",
+        str(snapshots_git),
+        "cat-file",
+        "--batch-all-objects",
+        "--batch",
+        ceiling=runs_env.local_root,
+    )
+
+
+def _assert_no_per_run_lock(runs_env: LocalRunsEnv) -> None:
+    """A daemon run takes no per-run lock: only the per-run owner path creates
+    launch.lock and owner.lock, in the run directory."""
+    locks = sorted(
+        str(path)
+        for name in ("launch.lock", "owner.lock")
+        for path in runs_env.local_root.rglob(name)
+    )
+    assert locks == [], locks
+
+
 def _assert_trusted_snapshot(runs_env: LocalRunsEnv, run: dict[str, object]) -> Path:
     snapshots_git = _run_dir(runs_env, str(run["run_id"])) / "snapshots.git"
 
@@ -229,6 +269,8 @@ def test_daemon_signals_ready_and_runs_a_queued_run(
     ).splitlines() == ["README.md", "fixture-output.txt"]
     run_dir = _run_dir(runs_env, run_id)
     assert sorted(path.name for path in run_dir.iterdir()) == DAEMON_RUN_ENTRIES
+    _assert_no_per_run_lock(runs_env)
+    _assert_no_raw_prompt_on_disk(runs_env, prompt, snapshots_git)
     assert daemon.proc.poll() is None, daemon.output()
 
 
