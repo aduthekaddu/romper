@@ -12,6 +12,10 @@ from pathlib import Path
 FIFO_FILENAME = "fixture-post-worker.fifo"
 SYNTHETIC_STORE_ERROR_CODE = "store_unavailable"
 SYNTHETIC_STORE_ERROR_MESSAGE = "synthetic storage error before settlement"
+GROUP_WRITE_HOOKS = {
+    "group_write_after_resolve": "resolve_source_repo",
+    "group_write_after_tree_check": "validate_base_tree",
+}
 
 
 def _write_observer(observer_path: Path, payload: dict[str, object]) -> None:
@@ -99,6 +103,35 @@ def _install_capture_create_fifo(observer_path: Path) -> None:
         manager_mod.capture_snapshot = wrapped_capture
 
 
+def _install_group_write_after(observer_path: Path, fault: str, target: Path) -> None:
+    from romper.runs import worktree as worktree_mod
+
+    hook = GROUP_WRITE_HOOKS[fault]
+    original = getattr(worktree_mod, hook)
+    fired = False
+
+    def wrapped(*args: object, **kwargs: object) -> object:
+        nonlocal fired
+        result = original(*args, **kwargs)
+        if not fired:
+            fired = True
+            target.chmod(stat.S_IMODE(target.lstat().st_mode) | stat.S_IWGRP)
+            _write_observer(
+                observer_path,
+                {
+                    "fault": fault,
+                    "target": str(target),
+                    "target_mode": stat.S_IMODE(target.lstat().st_mode),
+                },
+            )
+        return result
+
+    setattr(worktree_mod, hook, wrapped)
+    manager_mod = sys.modules.get("romper.runs.manager")
+    if manager_mod is not None and hasattr(manager_mod, hook):
+        setattr(manager_mod, hook, wrapped)
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in raw_argv:
@@ -111,10 +144,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--fault",
         required=True,
-        choices=("complete_run_store_error", "capture_create_fifo"),
+        choices=(
+            "complete_run_store_error",
+            "capture_create_fifo",
+            *GROUP_WRITE_HOOKS,
+        ),
     )
     parser.add_argument("--observer", type=Path, required=True)
     parser.add_argument("--romper-bin", type=Path, required=True)
+    parser.add_argument("--target", type=Path)
     parsed = parser.parse_args(driver_argv)
 
     if not parsed.romper_bin.is_file() or not os.access(parsed.romper_bin, os.X_OK):
@@ -124,8 +162,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if parsed.fault == "complete_run_store_error":
         _install_complete_run_store_error(parsed.observer)
-    else:
+    elif parsed.fault == "capture_create_fifo":
         _install_capture_create_fifo(parsed.observer)
+    else:
+        if parsed.target is None:
+            raise SystemExit(f"--fault {parsed.fault} requires --target")
+        _install_group_write_after(parsed.observer, parsed.fault, parsed.target)
 
     sys.argv = [str(parsed.romper_bin), *cli_argv]
     runpy.run_path(str(parsed.romper_bin), run_name="__main__")
