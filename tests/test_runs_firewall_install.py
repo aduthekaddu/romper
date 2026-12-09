@@ -48,10 +48,10 @@ table inet romper {
 }
 """
 
-# Every address of this host, link-local and cloud metadata addresses, and
+# Every local and broadcast address of this host, link-local and cloud metadata addresses, and
 # the tailnet.
 RUN_DESTINATIONS = [
-    "fib daddr type local",
+    "fib daddr type { local, broadcast }",
     "ip daddr 169.254.0.0/16",
     "ip6 daddr fe80::/10",
     "ip6 daddr fd00:ec2::254",
