@@ -148,12 +148,16 @@ def _foreign_reason(record: ScopeRecord, properties: dict[str, str]) -> str | No
 def _read_unit(record: ScopeRecord, cgroup_root: Path) -> UnitState:
     if not (cgroup_root / "system.slice" / "cgroup.events").is_file():
         return Foreign("cgroup root has no cgroup v2 system.slice")
-    properties = _show(record.unit)
-    if properties is None:
-        return Foreign("systemctl show failed")
+    for _ in range(2):
+        properties = _show(record.unit)
+        if properties is None:
+            return Foreign("systemctl show failed")
+        absent = _cgroup(cgroup_root, record.unit) == "absent"
+        if properties["LoadState"] != "not-found" or absent:
+            break
     load = properties["LoadState"]
     dead = properties["ActiveState"] in {"inactive", "failed"}
-    if _cgroup(cgroup_root, record.unit) == "absent" and (
+    if absent and (
         load == "not-found"
         or (load == "loaded" and dead and properties["ControlGroup"] == "")
     ):
@@ -256,6 +260,8 @@ def stop(
     except OSError as error:
         result = Refused(f"scope cgroup could not be read: {error}")
     if handle is not None:
+        if isinstance(result, Refused):
+            deadline = time.monotonic()
         try:
             handle.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
