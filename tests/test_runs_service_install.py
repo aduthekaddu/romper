@@ -4,11 +4,13 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from test_install_lib import run as run_lib
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTALLER = ROOT / "remote/install.d/96-runs.sh"
 UNIT = ROOT / "remote/units/romper-runs.service"
 INSTALL = ROOT / "remote/install.sh"
+UNINSTALL = ROOT / "remote/uninstall.sh"
 VERSIONS = ROOT / "remote/versions.env"
 
 # Stand-ins for the lib.sh helpers 96-runs.sh calls. The ownership ledger, the
@@ -66,7 +68,7 @@ def run_installer(
     if listing:
         (tmp_path / "listing").touch()
     # The MCP step creates /var/log/romper before this one runs.
-    (tmp_path / "log").mkdir(exist_ok=True)
+    (tmp_path / "varlog").mkdir(exist_ok=True)
     # No flag or environment variable moves a host path, so the test rewrites
     # the three the step names and leaves the rest of it alone.
     assert INSTALLER.is_file(), f"{INSTALLER} does not exist"
@@ -75,7 +77,7 @@ def run_installer(
         .replace("state=/var/lib/romper/runs", f"state={tmp_path}/lib/runs")
         .replace(
             "audit=/var/log/romper/runs-audit.jsonl",
-            f"audit={tmp_path}/log/runs-audit.jsonl",
+            f"audit={tmp_path}/varlog/runs-audit.jsonl",
         )
         .replace("romper=/opt/romper/bin/romper", f"romper={romper}")
     )
@@ -98,7 +100,7 @@ def test_runs_install_creates_traverse_only_owned_state_and_waits_for_ready(tmp_
 
     assert result.returncode == 0, result.stderr
     state = tmp_path / "lib" / "runs"
-    audit = tmp_path / "log" / "runs-audit.jsonl"
+    audit = tmp_path / "varlog" / "runs-audit.jsonl"
     assert state.is_dir() and not state.is_symlink()
     assert oct(state.stat().st_mode & 0o777) == "0o710"
     assert audit.is_file() and oct(audit.stat().st_mode & 0o777) == "0o600"
@@ -125,7 +127,7 @@ def test_runs_install_creates_traverse_only_owned_state_and_waits_for_ready(tmp_
 def test_runs_install_is_safe_to_run_again(tmp_path):
     first = run_installer(tmp_path)
     assert first.returncode == 0, first.stderr
-    audit = tmp_path / "log" / "runs-audit.jsonl"
+    audit = tmp_path / "varlog" / "runs-audit.jsonl"
     audit.write_text('{"event": "earlier run"}\n')
 
     second = run_installer(tmp_path)
@@ -155,7 +157,7 @@ def test_runs_install_refuses_unowned_or_linked_state(tmp_path, kind):
 
     assert result.returncode == 1
     assert str(state) in result.stderr
-    assert not (tmp_path / "log" / "runs-audit.jsonl").exists()
+    assert not (tmp_path / "varlog" / "runs-audit.jsonl").exists()
     assert not any(line.startswith(("unit ", "systemctl ")) for line in calls(tmp_path))
     assert list(elsewhere.iterdir()) == []
 
@@ -262,6 +264,70 @@ def test_install_keeps_the_wheel_when_the_run_daemon_will_not_stop(tmp_path):
     assert result.returncode == 1
     assert "run daemon" in result.stderr
     assert not any(line.startswith("uv tool install") for line in calls(tmp_path))
+
+
+def run_uninstall(
+    tmp_path: Path, *, stop_fails: bool = False
+) -> subprocess.CompletedProcess:
+    """Run uninstall.sh's removal phase, which starts after its ownership gate."""
+    state = tmp_path / "lib" / "runs"
+    state.mkdir(parents=True)
+    (state / "runs.sqlite3").write_text("database\n")
+    audit = tmp_path / "varlog" / "runs-audit.jsonl"
+    audit.parent.mkdir()
+    audit.write_text('{"event": "run.queued"}\n')
+    units = tmp_path / "units"
+    units.mkdir()
+    (units / "romper-runs.service").write_text("[Unit]\n")
+    (tmp_path / "owned").write_text(
+        f"{units}/romper-runs.service\n{state}\n{audit}\n",
+    )
+    body = UNINSTALL.read_text().split("found=$(unowned)\n", 1)[1].split("\nfi\n", 1)[1]
+    return run_lib(
+        tmp_path,
+        "cloudflare=0\n"
+        f"STOP_FAILS={int(stop_fails)}\n"
+        "systemctl() {\n"
+        '  printf "systemctl %s\\n" "$*" >> "$T/calls"\n'
+        '  if [[ ${3:-} == LoadState ]]; then printf "loaded\\n"; return 0; fi\n'
+        "  [[ $1 != stop ]] || ((!STOP_FAILS))\n"
+        "}\n"
+        'nft() { printf "nft %s\\n" "$*" >> "$T/calls"; }\n'
+        'apparmor_parser() { printf "apparmor_parser %s\\n" "$*" >> "$T/calls"; }\n'
+        + body,
+    )
+
+
+def test_uninstall_stops_runs_service_first_and_keeps_run_state(tmp_path):
+    result = run_uninstall(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    recorded = calls(tmp_path)
+    assert recorded[0] == "systemctl show -P LoadState romper-runs.service"
+    assert recorded[1] == "systemctl stop romper-runs.service"
+    # The unit goes; the runs, the database inside them and the audit log stay,
+    # and uninstall still records them as romper's for the next setup.
+    assert not (tmp_path / "units" / "romper-runs.service").exists()
+    state = tmp_path / "lib" / "runs"
+    audit = tmp_path / "varlog" / "runs-audit.jsonl"
+    assert (state / "runs.sqlite3").read_text() == "database\n"
+    assert audit.read_text() == '{"event": "run.queued"}\n'
+    ledger = (tmp_path / "owned").read_text().splitlines()
+    assert ledger == [str(state), str(audit)]
+    assert "/var/lib/romper/runs" in result.stdout
+    assert "/var/log/romper/runs-audit.jsonl" in result.stdout
+
+
+def test_uninstall_removes_nothing_when_the_run_daemon_will_not_stop(tmp_path):
+    result = run_uninstall(tmp_path, stop_fails=True)
+
+    assert result.returncode == 1
+    assert "run daemon" in result.stderr
+    assert (tmp_path / "units" / "romper-runs.service").exists()
+    assert calls(tmp_path) == [
+        "systemctl show -P LoadState romper-runs.service",
+        "systemctl stop romper-runs.service",
+    ]
 
 
 def test_runs_service_waits_for_the_daemon_and_outlives_its_workers():
