@@ -22,7 +22,11 @@ from romper.runs import (
     valid_sha40,
     verify_local_root_path,
 )
-from romper.runs._local_owner import OWNER_LOCK_FILE, check_private_lock_file
+from romper.runs._local_owner import (
+    OWNER_LOCK_FILE,
+    acquire_private_lock,
+    check_private_lock_file,
+)
 from romper.runs.audit import digest_text
 from romper.runs.codex import (
     GROUP_TERM_GRACE_SECONDS,
@@ -186,28 +190,6 @@ class LocalRunManager:
         finally:
             os.close(runs_fd)
         return run_dir_fd, self.resolved_root / STATE_DIR / RUNS_SUBDIR / run_id
-
-    def _acquire_launch_lock(self, run_dir_fd: int) -> int:
-        lock_fd = os.open(
-            LAUNCH_LOCK_FILE,
-            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
-            0o600,
-            dir_fd=run_dir_fd,
-        )
-        try:
-            os.set_inheritable(lock_fd, False)
-            check_private_lock_file(lock_fd, run_dir_fd, LAUNCH_LOCK_FILE)
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RunError(
-                    "run_in_progress",
-                    "run already has an active local launch",
-                ) from None
-            return lock_fd
-        except BaseException:
-            os.close(lock_fd)
-            raise
 
     def _inspect_lock(self, run_id: str, filename: str) -> tuple[bool, bool]:
         verify_local_root_path(self.root_fd, self.resolved_root)
@@ -533,7 +515,9 @@ class LocalRunManager:
             validate_base_tree(src_git_dir, base_sha, self.resolved_root)
             ensure_codex_fixture_available()
             run_dir_fd, created_run_dir = self._create_run_dir(run_id)
-            launch_lock_fd = self._acquire_launch_lock(run_dir_fd)
+            launch_lock_fd = acquire_private_lock(
+                run_dir_fd, LAUNCH_LOCK_FILE, "run already has an active local launch"
+            )
             prepare_run_workspace(
                 run_dir_fd,
                 created_run_dir,
