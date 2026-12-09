@@ -4873,3 +4873,33 @@ def test_background_replay_returns_the_existing_run_and_state(
     finally:
         _settle_for_cleanup(runs_env, run_id)
         _kill_leftover_group(pids)
+
+
+def test_completed_replay_ignores_the_claiming_mode(runs_env: LocalRunsEnv) -> None:
+    background_args = ("--idempotency-key", "claimed-in-background")
+    background_id = _start_background_run(
+        runs_env, "SYNTHETIC-CROSS-MODE-A", *background_args
+    )
+    background_run = _wait_for_run_state(runs_env, background_id, TERMINAL_RUN_STATES)
+    assert background_run.get("state") == "completed", background_run
+    waited, waited_payload = _cli_payload(
+        runs_env,
+        _create_args(runs_env, "SYNTHETIC-CROSS-MODE-A", *background_args, "--wait"),
+    )
+    assert waited.returncode == 0, _cli_output(waited)
+    assert waited_payload.get("run_id") == background_id, waited_payload
+    assert waited_payload.get("revision_sha") == background_run.get("revision_sha")
+
+    foreground_args = ("--idempotency-key", "claimed-with-wait", "--wait")
+    claimed, claimed_payload = _cli_payload(
+        runs_env, _create_args(runs_env, "SYNTHETIC-CROSS-MODE-B", *foreground_args)
+    )
+    assert claimed.returncode == 0, _cli_output(claimed)
+    replayed, replayed_payload = _cli_payload(
+        runs_env,
+        _create_args(runs_env, "SYNTHETIC-CROSS-MODE-B", *foreground_args[:2]),
+    )
+    assert replayed.returncode == 0, _cli_output(replayed)
+    assert replayed_payload == claimed_payload
+
+    assert len(_read_runs_table(runs_env.state_dir / "runs.sqlite3")) == 2
