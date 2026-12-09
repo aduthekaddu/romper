@@ -23,6 +23,7 @@ STUB_SYSTEMCTL = """
 import json
 import shutil
 import sys
+import time
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
@@ -41,7 +42,12 @@ if args[0] == "show":
     if populated.exists():
         cgroup.mkdir(exist_ok=True)
         (cgroup / "cgroup.events").write_text(f"populated {populated.read_text()}\\nfrozen 0\\n")
+    delay = state / "show-delay"
+    if delay.exists():
+        time.sleep(float(delay.read_text()))
     sys.stdout.write(reply.read_text())
+    code = state / "show-exit"
+    sys.exit(int(code.read_text()) if code.exists() else 0)
 elif args[0] == "kill":
     action = state / ("on-" + args[2].removeprefix("--signal="))
     action = action.read_text() if action.exists() else ""
@@ -345,6 +351,51 @@ def test_stop_reads_again_when_unit_appears_during_the_read(host):
     assert host.stop() == Drained()
     assert host.calls() == [SHOW, SHOW, kill("SIGTERM")]
     assert host.populated() == "populated 0"
+
+
+@pytest.mark.parametrize(
+    "fault,value",
+    [("show-exit", "1"), ("show-delay", "30")],
+    ids=["exits_nonzero", "hangs"],
+)
+def test_stop_refuses_when_systemctl_show_fails(host, fault, value):
+    host.shows(show())
+    host.populate(1)
+    host.on_kill("SIGTERM", "drain")
+    (host.state / fault).write_text(value)
+
+    started = time.monotonic()
+    assert isinstance(host.stop(), Refused)
+    assert time.monotonic() - started < scopes.SYSTEMCTL_TIMEOUT_SECONDS + 5
+    assert host.calls() == [SHOW]
+    assert host.populated() == "populated 1"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        show().replace(f"InvocationID={INVOCATION}\n", ""),
+        show() + "warning: extra line\n",
+        "ControlGroup=\n" + show(),
+    ],
+    ids=["missing_property", "extra_line", "repeated_property"],
+)
+def test_stop_refuses_malformed_show_output(host, reply):
+    host.shows(reply)
+    host.populate(1)
+    host.on_kill("SIGTERM", "drain")
+
+    assert isinstance(host.stop(), Refused)
+    assert host.calls() == [SHOW]
+    assert host.populated() == "populated 1"
+
+
+@pytest.mark.parametrize("load", ["masked", "error", "bad-setting"])
+def test_stop_refuses_unit_in_another_unloaded_state(host, load):
+    host.shows(show(load=load, active="inactive", group="", binds="", invocation=""))
+
+    assert isinstance(host.stop(), Refused)
+    assert host.calls() == [SHOW]
 
 
 @pytest.mark.parametrize("damage", ["no_system_slice", "no_cgroup_v2_events"])
