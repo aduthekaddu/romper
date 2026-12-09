@@ -1,0 +1,282 @@
+"""`romper run diff` reads a settled run's patch from its trusted snapshot store."""
+
+import json
+import os
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import pytest
+from test_runs_core_e2e import (
+    FIXTURE_PARTIAL_FILE,
+    LocalRunsEnv,
+    _cli_output,
+    _cli_payload,
+    _create_scratch_run,
+    _git_store,
+    _kill_leftover_group,
+    _read_table_rows,
+    _run_git,
+    _run_id_args,
+    _seed_hold_scratch_repo,
+    _settle_for_cleanup,
+    _start_background_run,
+    _wait_for_hold_ready,
+    _wait_for_run_state,
+)
+
+pytest_plugins = ["test_runs_core_e2e"]
+
+MAX_PATCH_BYTES = 8 * 1024 * 1024
+FIXTURE_PARTIAL_LINE = "+romper codex fixture partial output\n"
+LARGE_FILE = "large.txt"
+LARGE_LINE = "SYNTHETIC-LARGE-DIFF-LINE " + "x" * 37 + "\n"
+
+
+def _diff(
+    runs_env: LocalRunsEnv, run_id: str, *, as_json: bool = True
+) -> subprocess.CompletedProcess[str]:
+    args = ["run", "diff", run_id, "--local-root", str(runs_env.local_root)]
+    return runs_env.run_cli(*args, *(["--json"] if as_json else []))
+
+
+def _completed_run(runs_env: LocalRunsEnv, prompt: str) -> dict[str, object]:
+    created = _create_scratch_run(runs_env, prompt)
+    assert created.returncode == 0, _cli_output(created)
+    run = json.loads(created.stdout)
+    assert run["state"] == "completed", run
+    return run
+
+
+def _stop(runs_env: LocalRunsEnv, run_id: str) -> dict[str, object]:
+    stopped, payload = _cli_payload(runs_env, _run_id_args(runs_env, "stop", run_id))
+    assert stopped.returncode == 0, _cli_output(stopped)
+    assert payload["state"] == "stopped", payload
+    return payload
+
+
+def test_diff_reads_trusted_snapshot_not_worker_checkout(
+    runs_env: LocalRunsEnv,
+) -> None:
+    run = _completed_run(runs_env, "SYNTHETIC-DIFF-TRUSTED")
+    run_id = str(run["run_id"])
+    run_dir = runs_env.state_dir / "runs" / run_id
+    snapshots_git = run_dir / "snapshots.git"
+    worktree = run_dir / "worktree"
+    expected_patch = _git_store(
+        runs_env, snapshots_git, "diff", str(run["base_sha"]), str(run["revision_sha"])
+    )
+    assert "+Updated by romper codex fixture.\n" in expected_patch
+
+    # The worker owns its checkout: edit, add and move files and refs there.
+    (worktree / "README.md").write_text("WORKTREE-TAMPER-EDIT\n", encoding="utf-8")
+    (worktree / "tamper-added.txt").write_text("WORKTREE-TAMPER-ADD\n", "utf-8")
+    (worktree / "fixture-output.txt").rename(worktree / "tamper-moved.txt")
+    ceiling = runs_env.local_root
+    _run_git(worktree, "add", "--all", ceiling=ceiling)
+    _run_git(worktree, "commit", "--quiet", "-m", "WORKTREE-TAMPER", ceiling=ceiling)
+    for ref in ("refs/romper/latest", "refs/romper/base"):
+        _run_git(worktree, "update-ref", ref, "HEAD", ceiling=ceiling)
+
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    audit_before = runs_env.audit_log.read_bytes()
+    rows_before = {
+        table: _read_table_rows(db_path, table) for table in ("runs", "events")
+    }
+    refs_before = _git_store(runs_env, snapshots_git, "show-ref")
+
+    diffed = _diff(runs_env, run_id)
+    assert diffed.returncode == 0, _cli_output(diffed)
+    assert json.loads(diffed.stdout) == {
+        "run_id": run_id,
+        "base_sha": run["base_sha"],
+        "revision_sha": run["revision_sha"],
+        "tree_sha": run["tree_sha"],
+        "files": [
+            {"path": "README.md", "status": "modified"},
+            {"path": "fixture-output.txt", "status": "added"},
+        ],
+        "patch": expected_patch,
+    }
+    assert "TAMPER" not in diffed.stdout + diffed.stderr
+
+    text = _diff(runs_env, run_id, as_json=False)
+    assert text.returncode == 0, _cli_output(text)
+    assert text.stdout == expected_patch
+    assert text.stderr == ""
+
+    assert runs_env.audit_log.read_bytes() == audit_before
+    assert {
+        table: _read_table_rows(db_path, table) for table in ("runs", "events")
+    } == rows_before
+    assert _git_store(runs_env, snapshots_git, "show-ref") == refs_before
+
+
+def test_diff_refuses_failed_snapshot(runs_env: LocalRunsEnv) -> None:
+    _seed_hold_scratch_repo(runs_env)
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-DIFF-FAILED")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        os.mkfifo(runs_env.state_dir / "runs" / run_id / "worktree" / "unsafe.fifo")
+        stopped, stop_payload = _cli_payload(
+            runs_env, _run_id_args(runs_env, "stop", run_id)
+        )
+        assert stopped.returncode == 1, _cli_output(stopped)
+        assert stop_payload["error"] == "snapshot_unsafe", stop_payload
+        assert stop_payload["state"] == "failed", stop_payload
+
+        refused = _diff(runs_env, run_id)
+        assert refused.returncode == 1, _cli_output(refused)
+        payload = json.loads(refused.stdout)
+        assert payload["error"] == "snapshot_unverified", payload
+        assert payload["run_id"] == run_id, payload
+        assert payload["state"] == "failed", payload
+        assert "patch" not in payload and "files" not in payload, payload
+
+        text = _diff(runs_env, run_id, as_json=False)
+        assert text.returncode == 1, _cli_output(text)
+        assert text.stdout == ""
+    finally:
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
+
+
+def test_diff_refuses_until_a_revision_exists(runs_env: LocalRunsEnv) -> None:
+    base_sha = _seed_hold_scratch_repo(runs_env)
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-DIFF-EARLY")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+
+        early = _diff(runs_env, run_id)
+        assert early.returncode == 1, _cli_output(early)
+        payload = json.loads(early.stdout)
+        assert payload["error"] == "snapshot_unavailable", payload
+        assert payload["state"] == "running", payload
+        assert "patch" not in payload and "files" not in payload, payload
+
+        worktree = runs_env.state_dir / "runs" / run_id / "worktree"
+        (worktree / "README.md").rename(worktree / "README-moved.md")
+        stopped = _stop(runs_env, run_id)
+        diffed = _diff(runs_env, run_id)
+        assert diffed.returncode == 0, _cli_output(diffed)
+        result = json.loads(diffed.stdout)
+        assert result["base_sha"] == base_sha
+        assert result["revision_sha"] == stopped["revision_sha"]
+        assert result["tree_sha"] == stopped["tree_sha"]
+        for changed in (
+            {"path": FIXTURE_PARTIAL_FILE, "status": "added"},
+            {"path": "README-moved.md", "status": "added"},
+            {"path": "README.md", "status": "deleted"},
+        ):
+            assert changed in result["files"], result["files"]
+        assert FIXTURE_PARTIAL_LINE in result["patch"]
+        assert "rename from" not in result["patch"]
+    finally:
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
+
+
+@pytest.mark.parametrize(
+    "file_lines",
+    [
+        pytest.param(9 * 1024 * 1024 // len(LARGE_LINE), id="over-limit"),
+        pytest.param(
+            (MAX_PATCH_BYTES - 4096) // (len(LARGE_LINE) + 1), id="under-limit-control"
+        ),
+    ],
+)
+def test_diff_refuses_patch_over_8_mib(runs_env: LocalRunsEnv, file_lines: int) -> None:
+    # Each added line costs its bytes plus the "+" git puts in front.
+    over_limit = file_lines * (len(LARGE_LINE) + 1) > MAX_PATCH_BYTES
+    _seed_hold_scratch_repo(runs_env)
+    run_id: str | None = None
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _start_background_run(runs_env, "SYNTHETIC-DIFF-LARGE")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        large = runs_env.state_dir / "runs" / run_id / "worktree" / LARGE_FILE
+        large.write_text(LARGE_LINE * file_lines, encoding="utf-8")
+        _stop(runs_env, run_id)
+
+        diffed = _diff(runs_env, run_id)
+        assert diffed.returncode == (1 if over_limit else 0), _cli_output(diffed)[:4096]
+        payload = json.loads(diffed.stdout)
+        files = payload.get("files", [])
+        assert {"path": LARGE_FILE, "status": "added"} in files, sorted(payload)
+        if over_limit:
+            assert payload["error"] == "diff_too_large", payload
+            assert payload["state"] == "stopped", payload
+            assert "patch" not in payload, sorted(payload)
+            assert len(diffed.stdout) < 64 * 1024
+        else:
+            patch = payload["patch"]
+            assert MAX_PATCH_BYTES - 8192 < len(patch.encode()) <= MAX_PATCH_BYTES
+            assert patch.count("\n+" + LARGE_LINE[:-1]) == file_lines
+    finally:
+        _settle_for_cleanup(runs_env, run_id)
+        _kill_leftover_group(pids)
+
+
+@pytest.mark.parametrize(
+    ("tamper", "code"),
+    [
+        ("latest_moved", "snapshot_unverified"),
+        ("latest_deleted", "snapshot_unverified"),
+        ("row_tree_changed", "snapshot_unverified"),
+        ("row_revision_missing", "snapshot_unavailable"),
+    ],
+)
+def test_diff_refuses_when_snapshot_store_disagrees_with_the_row(
+    runs_env: LocalRunsEnv, tamper: str, code: str
+) -> None:
+    run = _completed_run(runs_env, "SYNTHETIC-DIFF-DISAGREE")
+    run_id = str(run["run_id"])
+    snapshots_git = runs_env.state_dir / "runs" / run_id / "snapshots.git"
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    agreed = _diff(runs_env, run_id)
+    assert agreed.returncode == 0, _cli_output(agreed)
+
+    if tamper == "latest_moved":
+        _git_store(
+            runs_env,
+            snapshots_git,
+            "update-ref",
+            "refs/romper/latest",
+            runs_env.base_sha,
+        )
+    elif tamper == "latest_deleted":
+        _git_store(runs_env, snapshots_git, "update-ref", "-d", "refs/romper/latest")
+    else:
+        base_tree = _git_store(
+            runs_env, snapshots_git, "rev-parse", f"{runs_env.base_sha}^{{tree}}"
+        ).strip()
+        column, value = (
+            ("tree_sha", base_tree)
+            if tamper == "row_tree_changed"
+            else ("revision_sha", None)
+        )
+        _set_run_column(db_path, run_id, column, value)
+
+    refused = _diff(runs_env, run_id)
+    assert refused.returncode == 1, _cli_output(refused)
+    payload = json.loads(refused.stdout)
+    assert payload["error"] == code, payload
+    assert payload["state"] == "completed", payload
+    assert "patch" not in payload and "files" not in payload, payload
+
+
+def _set_run_column(db_path: Path, run_id: str, column: str, value: object) -> None:
+    assert column in {"tree_sha", "revision_sha"}, column
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            conn.execute(
+                f"UPDATE runs SET {column} = ? WHERE run_id = ?", (value, run_id)
+            )
+    finally:
+        conn.close()
