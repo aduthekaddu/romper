@@ -1,6 +1,8 @@
-# Decisions for v0.1
+# Decisions
 
-Settled before any v0.1 code was written. Each line gives the decision and the reason. The [v1 slice record](archive/v1-plan.md) shows what shipped in v1. The [v2 plan](plan.md) records the v2 release that completes the project.
+Each entry gives the decision and the reason. The [v1 slice record](archive/v1-plan.md) shows what shipped in v1. The [v2 plan](plan.md) records the v2 release that completes the project.
+
+## Settled before any v0.1 code was written
 
 1. **A new project with no inherited code.** An earlier terminal-first gateway proved the features below, but its code grew too large to carry. romper keeps its features and none of its code.
 2. **A desktop workspace with its own login.** It must be useful on its own, and a larger workspace product can consume it later over HTTP and MCP.
@@ -26,3 +28,10 @@ Settled before any v0.1 code was written. Each line gives the decision and the r
     - Restores go to a separate folder, and a monthly check restores a sample.
 14. **Deferred from v0.1 to v2.** v0.1 deferred one display per agent and session recording to [v2 Slice 2](slices/v2-02-desktop.md). Filesystem rewind is dropped, because the target host's root filesystem is ext4, not btrfs.
 15. **A bash installer and one Python package.** The bash installer sets up the host. One Python package (`uv`, the MCP SDK) provides the `romper` CLI on both the Mac and the host, plus the web pages and the MCP server. `./setup HOST` runs from the Mac, deploys the package to the host, and is safe to re-run.
+
+## v2 Slice 3, settled on 2026-12-09
+
+Sub-slices 3B and 3C of [v2 Slice 3](slices/v2-03-runs.md) build on these two entries.
+
+16. **Slice 3 answers `approval.requested` with a bounded fail-closed denial.** The run records each approval request, redacted, and denies it, so a run never hangs and the sandbox boundary stays intact. Slice 3 ships no interactive approval-response command, tool, or route. Auto-approve and approval-bypass flags stay ruled out.
+17. **Slice 3 reads each repository from a local copy that the operator provisions.** The operator declares a local bare mirror or local repository path under `[runs.repos.<slug>]` in `/etc/romper/romper.toml`. `create` resolves the configured `base_ref`, or an allowed `base_sha` already in that mirror, to a 40-hex `base_sha`. Slice 3 then needs no network fetch and no host credential. Whether `create` accepts a per-run `base_ref` or `base_sha` override is still open. Until it is decided, 3B uses only the configured `base_ref`.
