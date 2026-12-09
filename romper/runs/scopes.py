@@ -39,7 +39,7 @@ class Gone:
 
 @dataclass(frozen=True)
 class Owned:
-    pass
+    invocation_id: str
 
 
 @dataclass(frozen=True)
@@ -127,6 +127,23 @@ def _cgroup(cgroup_root: Path, unit: str) -> Cgroup:
     return "empty" if "populated 0" in events else "populated"
 
 
+def _foreign_reason(record: ScopeRecord, properties: dict[str, str]) -> str | None:
+    if properties["LoadState"] != "loaded":
+        return "unit is not loaded"
+    if properties["ControlGroup"] != f"/system.slice/{record.unit}":
+        return "unit ControlGroup is not its own scope cgroup"
+    if SERVICE not in properties["BindsTo"].split():
+        return f"unit is not bound to {SERVICE}"
+    if not INVOCATION_ID_RE.fullmatch(properties["InvocationID"]):
+        return "unit has no InvocationID"
+    if (
+        record.invocation_id is not None
+        and properties["InvocationID"] != record.invocation_id
+    ):
+        return "unit InvocationID differs from the recorded one"
+    return None
+
+
 def _read_unit(record: ScopeRecord, cgroup_root: Path) -> UnitState:
     if not (cgroup_root / "system.slice" / "cgroup.events").is_file():
         return Foreign("cgroup root has no cgroup v2 system.slice")
@@ -140,18 +157,10 @@ def _read_unit(record: ScopeRecord, cgroup_root: Path) -> UnitState:
         or (load == "loaded" and dead and properties["ControlGroup"] == "")
     ):
         return Gone()
-    if load != "loaded":
-        return Foreign("unit is not loaded")
-    if properties["ControlGroup"] != f"/system.slice/{record.unit}":
-        return Foreign("unit ControlGroup is not its own scope cgroup")
-    if SERVICE not in properties["BindsTo"].split():
-        return Foreign(f"unit is not bound to {SERVICE}")
-    if (
-        record.invocation_id is not None
-        and properties["InvocationID"] != record.invocation_id
-    ):
-        return Foreign("unit InvocationID differs from the recorded one")
-    return Owned()
+    reason = _foreign_reason(record, properties)
+    if reason is not None:
+        return Foreign(reason)
+    return Owned(properties["InvocationID"])
 
 
 def _drained(record: ScopeRecord, cgroup_root: Path) -> bool:
@@ -186,6 +195,12 @@ def _signal(record: ScopeRecord, cgroup_root: Path, grace: float) -> StopResult:
             return Refused(f"systemctl kill {name} failed and the scope is not empty")
         if _wait_drained(record, cgroup_root, grace):
             return Drained()
+        if name == "SIGTERM":
+            match _read_unit(record, cgroup_root):
+                case Gone():
+                    return Drained()
+                case Foreign(reason=reason):
+                    return Refused(reason)
     return Refused("scope still has processes after SIGKILL")
 
 
@@ -225,8 +240,9 @@ def stop(
             _kill(handle)
             state = _read_unit(record, cgroup_root)
         match state:
-            case Owned():
-                result = _signal(record, cgroup_root, grace)
+            case Owned(invocation_id=invocation_id):
+                pinned = ScopeRecord(record.unit, invocation_id)
+                result = _signal(pinned, cgroup_root, grace)
             case Gone():
                 result = Drained()
             case Foreign(reason=reason):
