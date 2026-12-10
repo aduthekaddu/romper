@@ -8,6 +8,7 @@ do this, and nothing here touches /etc/romper or /var/lib/romper. The real
 modes are read back on the host at B16.
 """
 
+import json
 import os
 import pwd
 import secrets
@@ -18,7 +19,7 @@ import pytest
 from test_runs_core_e2e import _seed_scratch_repo
 
 from romper.runs import RepoConfig, RunError, driver, load_host_config
-from romper.runs.audit import digest_text
+from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.layout import HOME, SNAPSHOTS, WORKTREE, RunsLayout
 from romper.runs.store import RunStore
 from romper.runs.worktree import (
@@ -184,6 +185,53 @@ def test_host_layout_reports_missing_run_account(tmp_path: Path) -> None:
     assert refusal.value.code == "sandbox_unavailable", refusal.value.message
     assert missing in refusal.value.message
     assert _tree(root) == before
+
+
+def _host_logs_dir(root: Path, *, log_mode: int) -> Path:
+    """The audit directory as a host has it: `/var/log` belongs to the
+    distribution, which gives its own log group write permission there, and
+    `/var/log/romper` is root-owned and private."""
+    logs = _mkdir(_mkdir(_mkdir(root / "var", 0o755) / "log", log_mode) / "romper", 0o700)
+    logs.parent.chmod(log_mode)
+    return logs
+
+
+def test_host_audit_log_writes_under_a_group_writable_log_dir(tmp_path: Path) -> None:
+    root = _host_root(tmp_path)
+    logs = _host_logs_dir(root, log_mode=0o775)
+    layout = _host_layout(root)
+    try:
+        RunsAudit(layout).record_stop(run_id="hostaudit1", repo="scratch")
+    finally:
+        layout.close()
+
+    audit = logs / "runs-audit.jsonl"
+    assert _owner_and_mode(audit) == (TRUSTED_UID, RUN_GID, 0o600)
+    record = json.loads(audit.read_text(encoding="utf-8").splitlines()[-1])
+    assert (record["action"], record["run_id"]) == ("stop", "hostaudit1")
+
+
+@pytest.mark.parametrize("label", ["audit dir is group readable", "another owner"])
+def test_host_audit_log_refuses_an_audit_dir_others_may_reach(
+    tmp_path: Path, label: str
+) -> None:
+    root = _host_root(tmp_path)
+    logs = _host_logs_dir(root, log_mode=0o775)
+    if label == "another owner":
+        changes: dict[str, object] = {"trusted_uid": TRUSTED_UID + 1}
+    else:
+        changes = {}
+        logs.chmod(0o750)
+
+    before = _tree(root)
+    with pytest.raises((RunError, OSError)):
+        layout = _host_layout(root, **changes)
+        try:
+            RunsAudit(layout).record_stop(run_id="hostaudit2", repo="scratch")
+        finally:
+            layout.close()
+
+    assert _tree(root) == before, "a refused audit write changed the root"
 
 
 def _write_host_settings(root: Path, repo_path: str) -> None:
