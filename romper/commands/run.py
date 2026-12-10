@@ -13,6 +13,7 @@ from romper.runs import (
     RunsConfig,
     credentials,
     daemon,
+    egress,
     load_host_config,
     load_local_config,
     valid_idempotency_key,
@@ -21,7 +22,7 @@ from romper.runs import (
 )
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.credentials import AGENTS
-from romper.runs.layout import HOST_SECRETS_DIR, RunsLayout
+from romper.runs.layout import HOST_SECRETS_DIR, HOST_SETTINGS, RunsLayout
 from romper.runs.manager import LocalRunManager
 from romper.runs.store import (
     EVENTS_DEFAULT_LIMIT,
@@ -206,6 +207,30 @@ def register(subparsers) -> None:
     # A credential belongs to the host alone, so there is no local-root mode.
     credential.set_defaults(run=run, local_root=None)
 
+    egress_plan = actions.add_parser(
+        "egress-plan",
+        help="[host] Print the worker egress plan this host has.",
+        description=(
+            "[host] Print, as JSON, what the firewall opens and refuses for a "
+            "coding run worker on this host: the resolvers whose port 53 is "
+            "open inside the refused ranges, this host's own on-link "
+            "prefixes, the host resolvers a worker may use when none is "
+            "listed, and the digest of the four lists the firewall enforces. "
+            "The installer calls it with --nft while it builds romper's "
+            "table. Nothing is stored: the loaded ruleset is the only record "
+            "of the plan it enforces."
+        ),
+    )
+    egress_plan.add_argument(
+        "--nft",
+        action="store_true",
+        help=(
+            "print the nftables block the installer loads instead of the JSON: "
+            "the digest, the four named sets, and the rules that follow them"
+        ),
+    )
+    egress_plan.set_defaults(run=run, local_root=None, json=False)
+
     daemon_parser = actions.add_parser(
         "daemon",
         help="[host] Run the fixture runs that create queues.",
@@ -379,6 +404,16 @@ def run(args: argparse.Namespace) -> int:
             credentials.check_agent(args.agent)
             layout = _open_layout(args)
             return _run_credential(args, layout)
+
+        if args.action == "egress-plan":
+            # No run layout: the firewall step loads the plan before the host
+            # has a run state directory, and the plan reads neither.
+            plan = egress.host_plan(HOST_SETTINGS)
+            if args.nft:
+                print(egress.render_nft(plan, run_uid=egress.run_account_uid()))
+            else:
+                print(json.dumps(plan.as_json()))
+            return 0
 
         if args.action == "show":
             if not valid_run_id(args.run_id):

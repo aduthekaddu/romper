@@ -66,9 +66,11 @@ _HOST_LOGS_PARTS = ("var", "log", "romper")
 _HOST_RUNTIME_PARTS = ("run", "romper-runs")
 _HOST_SETTINGS_PARTS = ("etc", "romper", "romper.toml")
 _HOST_SECRETS_PARTS = ("etc", "romper", "secrets")
-# The credential directory of a real host, for help text and documentation. A
-# command always reads the path it uses from its own layout.
+# A real host's own two paths, for help text, documentation, and the installer
+# helpers that run before the host has a run state directory. Every other
+# caller reads the path it uses from its own layout.
 HOST_SECRETS_DIR = Path("/").joinpath(*_HOST_SECRETS_PARTS, RUNS_SECRETS_DIR)
+HOST_SETTINGS = Path("/").joinpath(*_HOST_SETTINGS_PARTS)
 
 
 class RunsMode(Enum):

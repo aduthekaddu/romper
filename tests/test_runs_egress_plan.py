@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from romper import config
 from romper.runs import RunError
 from romper.runs.egress import (
     DIGEST_MARKER,
@@ -372,3 +373,30 @@ def test_the_plan_reads_only_a_private_settings_file(tmp_path: Path) -> None:
 
     assert refusal.value.code == "invalid_config"
     assert stat.S_IMODE(settings.lstat().st_mode) == 0o644
+
+
+EXAMPLE_CONFIG = Path(__file__).resolve().parent.parent / "config/romper.example.toml"
+
+
+def test_the_owner_s_mac_refuses_a_resolver_it_could_never_reach(
+    tmp_path: Path,
+) -> None:
+    """config.load runs on the owner's Mac, before setup copies anything, so a
+    resolver inside a guarded range never reaches a rule (decision 22)."""
+    settings = tmp_path / "romper.toml"
+    good = f'{REPO_SECTION}\n[runs.egress]\ndns = ["{PUBLIC_RESOLVER}"]\n'
+    settings.write_text(
+        f"{EXAMPLE_CONFIG.read_text(encoding='utf-8')}\n{good}", encoding="utf-8"
+    )
+
+    assert config.load(settings).hostname
+
+    settings.write_text(
+        f"{EXAMPLE_CONFIG.read_text(encoding='utf-8')}\n{REPO_SECTION}\n"
+        '[runs.egress]\ndns = ["127.0.0.53"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(config.ConfigError) as refusal:
+        config.load(settings)
+
+    assert "runs.egress.dns" in str(refusal.value)

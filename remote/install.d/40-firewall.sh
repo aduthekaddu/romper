@@ -8,10 +8,15 @@ set -euo pipefail
 # same port numbers on other addresses are not affected. The same table rejects
 # traffic from the romper-run account, which runs coding agents, to every local
 # and broadcast address of this host, to link-local and cloud metadata
-# addresses, and to the tailnet.
+# addresses, and to the tailnet. It then carries the worker egress plan: the
+# resolvers whose port 53 is open, the private and reserved ranges, this
+# host's own on-link prefixes, and the digest of the plan it enforces.
 
 # shellcheck source=remote/lib.sh
 source "$ROMPER_REMOTE/lib.sh"
+
+romper=/opt/romper/bin/romper
+loaded=/etc/romper/nftables.nft
 
 port_free "$ROMPER_STREAM_PORT"
 port_free "$ROMPER_TUNNEL_METRICS_PORT"
@@ -43,6 +48,17 @@ run_guards=$(
     printf '    meta skuid %s %s counter reject\n' "$run_uid" "$destination"
   done
 )
+
+# One call, so the sets, the rules and the digest all describe one plan. It
+# prints the part the table holds, then this marker, then the chain's rules.
+marker='  # romper-egress-plan rules'
+plan=$("$romper" run egress-plan --nft) ||
+  die 'the worker egress plan could not be read, so the firewall keeps the rules this host has. Fix the error above, then run setup again.'
+[[ $plan == *$'\n'"$marker"$'\n'* ]] ||
+  die 'the worker egress plan did not arrive in two parts, so the firewall keeps the rules this host has.'
+egress_sets=${plan%%$'\n'"$marker"$'\n'*}
+egress_rules=${plan#*$'\n'"$marker"$'\n'}
+
 rules=$ROMPER_RUN/nftables.nft
 cat >"$rules" <<RULES
 # romper: only romper ($romper_uid) and romper-tunnel ($tunnel_uid) may connect
@@ -50,6 +66,7 @@ cat >"$rules" <<RULES
 table inet romper
 delete table inet romper
 table inet romper {
+$egress_sets
   include "/run/romper-displays/ports.nft"
   set ports {
     type inet_service
@@ -64,6 +81,8 @@ $fast_rule
     tcp dport @display_ports ip6 daddr ::1 meta skuid != { $romper_uid, $tunnel_uid } counter reject with tcp reset
     # romper-run ($run_uid) may not reach this host, link-local or metadata addresses, or the tailnet.
 $run_guards
+    # romper-run ($run_uid) reaches the public internet and nothing else.
+$egress_rules
   }
 }
 RULES
@@ -71,11 +90,27 @@ nft -c -f "$rules" || die 'the romper nftables rules did not validate'
 
 changed=0
 own "$TABLE"
-put "$rules" /etc/romper/nftables.nft 0600 && changed=1
+# Keep the bytes this host loads now, so a load that fails can go back to them.
+previous=
+if [[ -f $loaded ]]; then
+  previous=$ROMPER_RUN/nftables.nft.previous
+  cp "$loaded" "$previous"
+fi
+put "$rules" "$loaded" 0600 && changed=1
 [[ -n $(unit romper-firewall.service) ]] && changed=1
 systemctl enable --quiet romper-firewall.service
-if ! systemctl is-active --quiet romper-firewall.service; then
-  systemctl start romper-firewall.service
-elif ((changed)); then
-  systemctl reload romper-firewall.service
+load_rules() {
+  if ! systemctl is-active --quiet romper-firewall.service; then
+    systemctl start romper-firewall.service
+  elif ((changed)); then
+    systemctl reload romper-firewall.service
+  fi
+}
+if ! load_rules; then
+  if [[ -n $previous ]]; then
+    install -m 0600 "$previous" "$loaded"
+  else
+    rm -f "$loaded"
+  fi
+  die 'the romper nftables rules did not load, so the rules this host had are back in place. Fix the error above, then run setup again.'
 fi

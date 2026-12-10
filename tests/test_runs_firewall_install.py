@@ -14,7 +14,12 @@ from pathlib import Path
 
 import pytest
 
-from romper.runs.egress import DIGEST_MARKER, build_plan, render_nft
+from romper.runs.egress import (
+    DIGEST_MARKER,
+    RULES_MARKER,
+    build_plan,
+    render_nft,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 FIREWALL = ROOT / "remote/install.d/40-firewall.sh"
@@ -203,17 +208,17 @@ def test_firewall_adds_run_egress_guards_for_the_romper_run_uid(tmp_path):
         assert other in rules
         assert output_start < rules.index(tcp) < rules.index(other) < output_end
         guards |= {tcp, other}
-    plan_lines = {
-        line.strip()
-        for line in render_nft(plan, run_uid=RUN_UID).splitlines()
-        if not line.lstrip().startswith("#")
-    }
+    # The plan arrives as two whole blocks, and what is left is Slice 3B's
+    # own rules, byte for byte.
+    saved = (tmp_path / "saved.nft").read_text()
+    sets, _, rules = render_nft(plan, run_uid=RUN_UID).partition(f"\n{RULES_MARKER}\n")
+    assert f"{sets}\n" in saved
+    assert f"{rules}\n" in saved
+    remainder = saved.replace(f"{sets}\n", "", 1).replace(f"{rules}\n", "", 1)
     previous = [
         line
-        for line in (tmp_path / "saved.nft").read_text().splitlines()
-        if not line.lstrip().startswith("#")
-        and line.strip() not in guards
-        and line.strip() not in plan_lines
+        for line in remainder.splitlines()
+        if not line.lstrip().startswith("#") and line.strip() not in guards
     ]
     assert "\n".join(previous) + "\n" == PREVIOUS_RULES
     assert "reload romper-firewall.service" in (tmp_path / "systemctl").read_text()
@@ -239,7 +244,9 @@ def test_first_install_writes_sets_rules_and_digest_together(tmp_path):
 
     assert result.returncode == 0, result.stderr
     # One call, so the sets, the rules and the digest all describe one plan.
-    assert _calls(tmp_path) == ["romper run egress-plan --nft"]
+    assert [line for line in _calls(tmp_path) if line.startswith("romper ")] == [
+        "romper run egress-plan --nft"
+    ]
     loaded = _loaded(tmp_path)
     assert f'comment "{DIGEST_MARKER}{plan.digest}"' in loaded
     for name in ("run_resolvers4", "run_resolvers6", "run_onlink4", "run_onlink6"):
