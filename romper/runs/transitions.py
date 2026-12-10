@@ -57,6 +57,21 @@ class SnapshotStatus(StrEnum):
     FAILED = "failed"
 
 
+class Delivery(StrEnum):
+    """How a turn's input reached the run."""
+
+    INITIAL = "initial"
+    QUEUE = "queue"
+    RESUME = "resume"
+
+
+class Action(StrEnum):
+    """What a command asked for when it queued a turn."""
+
+    MESSAGE = "message"
+    RESUME = "resume"
+
+
 ACTIVE_RUN_STATES = frozenset(
     {RunState.QUEUED, RunState.STARTING, RunState.RUNNING, RunState.STOPPING}
 )
@@ -112,6 +127,8 @@ class RunView:
     worktree_ready: bool = False
     # A revision this run can resume from: a verified snapshot with valid ids.
     has_verified_revision: bool = False
+    # The stored flag W4 wrote when this run settled.
+    resumable: bool = False
     # The turn in running or interrupting. At most one (turns_one_active).
     active_turn: TurnView | None = None
     # Every queued turn, lowest seq first.
@@ -135,6 +152,14 @@ class RunView:
     def settling_turn(self) -> TurnView | None:
         """The turn a settle of this run ends."""
         return self.active_turn or self.launching_turn
+
+
+@dataclass(frozen=True)
+class NewTurn:
+    """A turn this outcome appends to the run, and how its input arrived."""
+
+    state: TurnState
+    delivery: Delivery
 
 
 @dataclass(frozen=True)
@@ -168,8 +193,9 @@ class Outcome:
     clears_revision: bool = False
     # The run reason a settled run reports.
     reason: str | None = None
-    # The state a run this outcome creates gives its first turn.
-    new_turn: TurnState | None = None
+    # A turn this outcome appends: the first turn of a new run, or a turn a
+    # command queued.
+    new_turn: NewTurn | None = None
     turns: tuple[TurnChange, ...] = ()
     steers: tuple[SteerChange, ...] = ()
     # The canonical event types this outcome is written with, in order.
@@ -219,6 +245,22 @@ class TurnStarted:
 
 
 @dataclass(frozen=True)
+class TurnQueued:
+    """A command asked for another turn of this run."""
+
+    action: Action
+
+
+@dataclass(frozen=True)
+class StartFailed:
+    """The launch of a turn failed before the worker accepted its input."""
+
+    turn_id: int
+    code: str
+    snapshot: Snapshot
+
+
+@dataclass(frozen=True)
 class StopRequested:
     """An operator asked the run to stop."""
 
@@ -251,7 +293,9 @@ Event = (
     RunCreated
     | RunClaimed
     | WorktreeVerified
+    | TurnQueued
     | TurnStarted
+    | StartFailed
     | StopRequested
     | TurnReported
     | DriverFailed
@@ -457,7 +501,7 @@ def apply(view: RunView, event: Event) -> Outcome | Refusal:
                 snapshot_status=SnapshotStatus.PENDING,
                 resumable=0,
                 worktree_ready=0,
-                new_turn=TurnState.QUEUED,
+                new_turn=NewTurn(state=TurnState.QUEUED, delivery=Delivery.INITIAL),
                 events=("run.queued",),
             )
         return NO_RUN
@@ -473,6 +517,9 @@ def apply(view: RunView, event: Event) -> Outcome | Refusal:
                 "store_unavailable", "run state changed before its worktree was ready"
             )
         return Outcome(worktree_ready=1)
+    if isinstance(event, TurnQueued | StartFailed):
+        # C5 answers these. Until then nothing may act on them.
+        return Refusal("invalid_transition", "event is not supported yet")
     if isinstance(event, TurnStarted):
         return _start_turn(view, event)
     if isinstance(event, StopRequested):

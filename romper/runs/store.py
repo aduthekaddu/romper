@@ -1150,16 +1150,17 @@ class RunStore:
                 """
                 INSERT INTO turns (
                     run_id, seq, state, created_at, started_at, finished_at,
-                    prompt_length, prompt_sha256
+                    prompt_length, prompt_sha256, delivery
                 )
-                VALUES (?, 1, ?, ?, NULL, NULL, ?, ?)
+                VALUES (?, 1, ?, ?, NULL, NULL, ?, ?, ?)
                 """,
                 (
                     run_id,
-                    created.new_turn.value,
+                    created.new_turn.state.value,
                     created_at,
                     prompt_digest["length"],
                     prompt_digest["sha256"],
+                    created.new_turn.delivery.value,
                 ),
             )
             turn_id = int(cursor.lastrowid)

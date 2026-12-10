@@ -21,8 +21,11 @@ from romper.runs.layout import WORKTREE, RunsLayout
 from romper.runs.store import RunStore
 from romper.runs.transitions import (
     ACTIVE_TURN_STATES,
+    Action,
+    Delivery,
     Drain,
     DriverFailed,
+    NewTurn,
     Outcome,
     RecoveryObserved,
     Refusal,
@@ -32,10 +35,12 @@ from romper.runs.transitions import (
     RunView,
     Snapshot,
     SnapshotStatus,
+    StartFailed,
     SteerState,
     SteerView,
     StopRequested,
     TurnChange,
+    TurnQueued,
     TurnReported,
     TurnStarted,
     TurnState,
@@ -164,18 +169,21 @@ VIEWS: dict[str, RunView] = {
         snapshot_status=SnapshotStatus.VERIFIED,
         worktree_ready=True,
         has_verified_revision=True,
+        resumable=True,
     ),
     "interrupted": RunView(
         state=RunState.INTERRUPTED,
         snapshot_status=SnapshotStatus.VERIFIED,
         worktree_ready=True,
         has_verified_revision=True,
+        resumable=True,
     ),
     "stopped": RunView(
         state=RunState.STOPPED,
         snapshot_status=SnapshotStatus.VERIFIED,
         worktree_ready=True,
         has_verified_revision=True,
+        resumable=True,
     ),
     "failed": RunView(
         state=RunState.FAILED,
@@ -194,6 +202,11 @@ EVENTS = {
     "turn_reported": TurnReported(turn_id=10),
     "driver_failed": DriverFailed(turn_id=10, code="worker_failed"),
     "recovery_observed": RecoveryObserved(drain=Drain.FREE, snapshot=Snapshot.VERIFIED),
+    "turn_queued_message": TurnQueued(action=Action.MESSAGE),
+    "turn_queued_resume": TurnQueued(action=Action.RESUME),
+    "start_failed": StartFailed(
+        turn_id=10, code="thread_missing", snapshot=Snapshot.VERIFIED
+    ),
 }
 
 
@@ -210,6 +223,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_reported": "refuse:run_not_found",
         "driver_failed": "refuse:run_not_found",
         "recovery_observed": "refuse:run_not_found",
+        "turn_queued_message": "refuse:run_not_found",
+        "turn_queued_resume": "refuse:run_not_found",
+        "start_failed": "refuse:run_not_found",
     },
     "queued": {
         "created": "refuse:run_exists",
@@ -220,6 +236,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_reported": "refuse:store_unavailable",
         "driver_failed": "run:failed",
         "recovery_observed": "unchanged",
+        "turn_queued_message": "refuse:run_active",
+        "turn_queued_resume": "refuse:run_active",
+        "start_failed": "refuse:invalid_transition",
     },
     "starting": {
         "created": "refuse:run_exists",
@@ -230,6 +249,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_reported": "refuse:store_unavailable",
         "driver_failed": "run:failed",
         "recovery_observed": "run:interrupted",
+        "turn_queued_message": "refuse:run_active",
+        "turn_queued_resume": "refuse:run_active",
+        "start_failed": "run:failed",
     },
     "running": {
         "created": "refuse:run_exists",
@@ -240,6 +262,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_reported": "run:completed",
         "driver_failed": "run:failed",
         "recovery_observed": "run:interrupted",
+        "turn_queued_message": "refuse:run_active",
+        "turn_queued_resume": "refuse:run_active",
+        "start_failed": "refuse:invalid_transition",
     },
     "stopping": {
         "created": "refuse:run_exists",
@@ -250,6 +275,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_reported": "run:stopped",
         "driver_failed": "run:failed",
         "recovery_observed": "run:stopped",
+        "turn_queued_message": "refuse:run_stopping",
+        "turn_queued_resume": "refuse:run_stopping",
+        "start_failed": "refuse:invalid_transition",
     },
     "completed": {
         "created": "refuse:run_exists",
@@ -260,6 +288,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_reported": "refuse:store_unavailable",
         "driver_failed": "refuse:store_unavailable",
         "recovery_observed": "refuse:store_unavailable",
+        "turn_queued_message": "run:queued",
+        "turn_queued_resume": "run:queued",
+        "start_failed": "refuse:store_unavailable",
     },
     "interrupted": {
         "created": "refuse:run_exists",
@@ -270,6 +301,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_reported": "refuse:store_unavailable",
         "driver_failed": "refuse:store_unavailable",
         "recovery_observed": "refuse:store_unavailable",
+        "turn_queued_message": "run:queued",
+        "turn_queued_resume": "run:queued",
+        "start_failed": "refuse:store_unavailable",
     },
     "stopped": {
         "created": "refuse:run_exists",
@@ -280,6 +314,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_reported": "refuse:store_unavailable",
         "driver_failed": "refuse:store_unavailable",
         "recovery_observed": "refuse:store_unavailable",
+        "turn_queued_message": "run:queued",
+        "turn_queued_resume": "run:queued",
+        "start_failed": "refuse:store_unavailable",
     },
     "failed": {
         "created": "refuse:run_exists",
@@ -290,6 +327,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_reported": "refuse:store_unavailable",
         "driver_failed": "refuse:store_unavailable",
         "recovery_observed": "refuse:store_unavailable",
+        "turn_queued_message": "refuse:run_not_resumable",
+        "turn_queued_resume": "refuse:run_not_resumable",
+        "start_failed": "refuse:store_unavailable",
     },
 }
 
@@ -346,6 +386,140 @@ def test_turn_started_refuses_an_unverified_worktree(state: str) -> None:
     assert result.code == "invalid_transition"
 
 
+def test_resume_queues_one_turn_and_clears_the_worktree_flag() -> None:
+    """A settled run that is resumable goes back to queued with one new turn,
+    and its worktree flag is cleared, so the next claim checks the checkout
+    before any worker writes to it."""
+    for name in ("completed", "interrupted", "stopped"):
+        for action in Action:
+            result = apply(VIEWS[name], TurnQueued(action=action))
+            assert isinstance(result, Outcome), (name, action)
+            assert result.run_state is RunState.QUEUED, (name, action)
+            assert result.worktree_ready == 0, (name, action)
+            assert result.new_turn == NewTurn(
+                state=TurnState.QUEUED, delivery=Delivery.RESUME
+            ), (name, action)
+            assert result.events == ("run.queued",), (name, action)
+            # The run keeps the revision it was resumed from.
+            assert not result.clears_revision, (name, action)
+            assert result.snapshot_status is None, (name, action)
+
+
+def test_resume_refuses_a_settled_run_that_is_not_resumable() -> None:
+    """The stored flag decides, not the snapshot status: a run that settled
+    without a revision it can resume from refuses both commands."""
+    view = RunView(
+        state=RunState.COMPLETED,
+        snapshot_status=SnapshotStatus.VERIFIED,
+        has_verified_revision=True,
+        resumable=False,
+    )
+    for action in Action:
+        result = apply(view, TurnQueued(action=action))
+        assert isinstance(result, Refusal), action
+        assert result.code == "run_not_resumable", action
+
+
+def test_worktree_verified_only_moves_the_flag_once() -> None:
+    """The check writes the flag only while it is 0 (plan D2), so a second
+    report cannot mark a worktree ready that a resume has since cleared."""
+    view = RunView(
+        state=RunState.STARTING,
+        worktree_ready=True,
+        queued_turns=(_turn(TurnState.QUEUED),),
+    )
+    result = apply(view, WorktreeVerified())
+    assert isinstance(result, Refusal)
+    assert result.code == "invalid_transition"
+
+
+def test_start_failed_keeps_a_verified_snapshot_resumable() -> None:
+    """A launch that failed after its snapshot was captured leaves the run
+    failed with that code, and resumable: the work is safe to resume from."""
+    view = RunView(
+        state=RunState.STARTING,
+        worktree_ready=True,
+        queued_turns=(_turn(TurnState.QUEUED),),
+    )
+    result = apply(
+        view,
+        StartFailed(turn_id=10, code="thread_missing", snapshot=Snapshot.VERIFIED),
+    )
+    assert isinstance(result, Outcome)
+    assert result.run_state is RunState.FAILED
+    assert result.reason == "thread_missing"
+    assert result.snapshot_status is SnapshotStatus.VERIFIED
+    assert result.resumable == 1
+    assert not result.clears_revision
+    assert result.turns == (
+        TurnChange(turn_id=10, seq=1, state=TurnState.FAILED, reason="thread_missing"),
+    )
+
+
+def test_start_failed_without_a_snapshot_is_not_resumable() -> None:
+    """A launch whose snapshot could not be captured fails closed: nothing
+    says what the worktree holds, so the run is not resumable."""
+    view = RunView(
+        state=RunState.STARTING,
+        worktree_ready=True,
+        has_verified_revision=True,
+        queued_turns=(_turn(TurnState.QUEUED),),
+    )
+    result = apply(
+        view,
+        StartFailed(turn_id=10, code="handshake_failed", snapshot=Snapshot.FAILED),
+    )
+    assert isinstance(result, Outcome)
+    assert result.run_state is RunState.FAILED
+    assert result.snapshot_status is SnapshotStatus.FAILED
+    assert result.resumable == 0
+    # An earlier turn's revision is still what the run has: a failure here
+    # never erases work that was verified before it.
+    assert not result.clears_revision
+
+
+def test_start_failed_outranks_a_stop_that_arrived_first() -> None:
+    """A failure the driver detected ranks above a committed stop, so the run
+    reports why the launch failed rather than that it was stopped."""
+    view = RunView(
+        state=RunState.STOPPING,
+        worktree_ready=True,
+        queued_turns=(_turn(TurnState.QUEUED),),
+    )
+    result = apply(
+        view,
+        StartFailed(turn_id=10, code="egress_stale", snapshot=Snapshot.VERIFIED),
+    )
+    assert isinstance(result, Outcome)
+    assert result.run_state is RunState.FAILED
+    assert result.reason == "egress_stale"
+
+
+def test_a_failure_keeps_a_revision_an_earlier_turn_verified() -> None:
+    """A run whose second turn fails keeps the revision its first turn
+    verified: only a run that never had one ends with none."""
+    verified = RunView(
+        state=RunState.RUNNING,
+        snapshot_status=SnapshotStatus.VERIFIED,
+        worktree_ready=True,
+        has_verified_revision=True,
+        active_turn=_turn(TurnState.RUNNING),
+    )
+    kept = apply(verified, DriverFailed(turn_id=10, code="worker_failed"))
+    assert isinstance(kept, Outcome)
+    assert not kept.clears_revision
+    assert kept.resumable == 0
+
+    first = RunView(
+        state=RunState.RUNNING,
+        worktree_ready=True,
+        active_turn=_turn(TurnState.RUNNING),
+    )
+    cleared = apply(first, DriverFailed(turn_id=10, code="worker_failed"))
+    assert isinstance(cleared, Outcome)
+    assert cleared.clears_revision
+
+
 def _fold(view: RunView, outcome: Outcome) -> RunView:
     """The view a store would read back after writing this outcome. This is
     the test's own model of the write function, which is what lets a random
@@ -354,7 +528,11 @@ def _fold(view: RunView, outcome: Outcome) -> RunView:
     if view.active_turn is not None:
         turns[view.active_turn.turn_id] = view.active_turn
     if outcome.new_turn is not None:
-        turns[1] = TurnView(turn_id=1, seq=1, state=outcome.new_turn)
+        turn_id = max(turns, default=0) + 1
+        seq = max((turn.seq for turn in turns.values()), default=0) + 1
+        turns[turn_id] = TurnView(
+            turn_id=turn_id, seq=seq, state=outcome.new_turn.state
+        )
     for change in outcome.turns:
         turns[change.turn_id] = TurnView(
             turn_id=change.turn_id, seq=change.seq, state=change.state
@@ -379,6 +557,9 @@ def _fold(view: RunView, outcome: Outcome) -> RunView:
     return RunView(
         state=view.state if outcome.run_state is None else outcome.run_state,
         snapshot_status=snapshot_status,
+        resumable=(
+            view.resumable if outcome.resumable is None else bool(outcome.resumable)
+        ),
         worktree_ready=(
             view.worktree_ready
             if outcome.worktree_ready is None
@@ -401,7 +582,7 @@ def _fold(view: RunView, outcome: Outcome) -> RunView:
     )
 
 
-def _check_invariants(view: RunView, resumable: int | None) -> None:
+def _check_invariants(view: RunView) -> None:
     """The invariant table of the plan, for the facts a view carries. Prompt
     text and the steers of an inactive turn arrive with schema v2."""
     open_steers = [
@@ -430,7 +611,7 @@ def _check_invariants(view: RunView, resumable: int | None) -> None:
         assert view.active_turn is None
         assert not view.queued_turns
         assert not open_steers
-        if resumable == 1:
+        if view.resumable:
             assert view.has_verified_revision
 
 
@@ -442,6 +623,9 @@ SEQUENCE_EVENTS = (
     "turn_reported",
     "driver_failed",
     "recovery_observed",
+    "turn_queued_message",
+    "turn_queued_resume",
+    "start_failed",
 )
 
 
@@ -454,17 +638,14 @@ def test_invariants_hold_after_every_outcome(seed: int) -> None:
     created = apply(view, RunCreated())
     assert isinstance(created, Outcome)
     view = _fold(view, created)
-    resumable: int | None = created.resumable
-    _check_invariants(view, resumable)
+    _check_invariants(view)
     for _ in range(12):
         name = rng.choice(SEQUENCE_EVENTS)
         result = apply(view, EVENTS[name])
         if isinstance(result, Refusal):
             continue
         view = _fold(view, result)
-        if result.resumable is not None:
-            resumable = result.resumable
-        _check_invariants(view, resumable)
+        _check_invariants(view)
         assert not (view.state is RunState.RUNNING and not view.worktree_ready), (
             "no sequence of events reaches running without a verified worktree"
         )
