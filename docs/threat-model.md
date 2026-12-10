@@ -61,6 +61,16 @@ Each coding agent's run credential is typed at a prompt on the host and stored i
 
 romper changes only what it created, so it leaves the host's swap alone. On a host with swap in use, pages of a process that holds a credential, and of a worker's private in-memory home, can be written to swap, and freed swap is not wiped, so a credential can outlive the process that held it. Use no swap, or encrypted swap, on a host that runs real coding agents.
 
+## Codex home of a run worker
+
+Each sandboxed run worker gets its own Codex home at `/run/codex`, a tmpfs with mode 0700 that exists only inside its sandbox. Everything Codex writes there, such as `auth.json`, a refreshed copy of it and `installation_id`, stays in memory and is gone when the sandbox ends. A worker runs one turn, so this home lasts one turn. Two things outlive it, in the run's home directory: the thread rollouts in `codex-sessions`, which appear inside the sandbox at `/run/codex/sessions`, and Codex's databases in `codex-state`. They hold the run's conversation in plain text, prompts included, and the run store's prompt clearing does not reach them. bubblewrap makes the sessions directory and its link inside the sandbox, as the account the worker runs as, so a link a worker leaves in its run home points only within its own sandbox. The run daemon names no path inside a run's home when it starts a worker.
+
+A credential reaches a worker only as `/run/codex/auth.json`, mode 0600, which bubblewrap copies from a memfd the daemon filled. It never passes through a file on disk, an argument or an environment variable, and a worker without the sandbox gets none. A worker can still copy the credential it holds while its turn runs, and no cleanup undoes that.
+
+The kernel can write pages of `/run/codex`, and of any romper process that holds a credential, to swap, and it does not wipe freed swap, so a credential can outlive the sandbox on a host that swaps. romper leaves the host's swap alone. On a host that runs real adapters, turn swap off or encrypt it.
+
+The run daemon refuses to start unless its bubblewrap lists `--bind-fd`, `--unshare-net`, `--file`, `--perms`, `--symlink` and `--ro-bind-data` in its help.
+
 ## Display and recording access
 
 Each extra display has its own Xauthority cookie, session bus, clipboard, pointer, focused window, and accessibility state. The server serializes actions within a display. A sequence of calls can still interleave with another client on that display or your browser session on `:77`. Use one driver per display for tasks that depend on focus. Accessibility references become stale when the active window or tree changes.
