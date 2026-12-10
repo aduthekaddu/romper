@@ -111,8 +111,13 @@ print(json.dumps(out))
 """
 
 ACCOUNTS = """
-import json, pwd
-print(json.dumps({name: pwd.getpwnam(name).pw_uid for name in ("romper-run", "root")}))
+import grp, json, pwd
+print(json.dumps({
+    "run_uid": pwd.getpwnam("romper-run").pw_uid,
+    "run_gid": grp.getgrnam("romper-run").gr_gid,
+    "root_uid": pwd.getpwnam("root").pw_uid,
+    "root_gid": grp.getgrnam("root").gr_gid,
+}))
 """
 
 TURN_ROW = """
@@ -159,7 +164,9 @@ def snapshot_refs(host: Host, label: str, run_id: str) -> dict[str, object]:
         f"{git} rev-parse --verify refs/romper/base\n"
         f"{git} rev-parse --verify refs/romper/latest\n"
         f'{git} rev-parse --verify "refs/romper/latest^{{tree}}"\n'
+        # tr eats the last newline, so the file list needs its own.
         f"{git} ls-tree --name-only -r refs/romper/latest | sort | tr '\\n' ' '\n"
+        f"echo\n"
         f"{git} fsck --no-progress >/dev/null && echo fsck-clean\n",
     )
     base, latest, tree, files, fsck = text.strip().split("\n")
@@ -269,7 +276,10 @@ def check_completed_run(proof: Proof, accounts: dict[str, int]) -> str:
             f"{RUNS_DIR}/{run_id}/worker.lock",
         ],
     )
-    worker, root = accounts["romper-run"], accounts["root"]
+    # The account's user id and its group id are different numbers, so each
+    # readback is compared with the one it belongs to.
+    worker, worker_group = accounts["run_uid"], accounts["run_gid"]
+    root, root_group = accounts["root_uid"], accounts["root_gid"]
     proof.check(
         "1c the run tree keeps D8's owners and modes",
         all(
@@ -277,7 +287,7 @@ def check_completed_run(proof: Proof, accounts: dict[str, int]) -> str:
                 tree[RUNS_DIR]
                 == {
                     "uid": root,
-                    "gid": worker,
+                    "gid": worker_group,
                     "mode": "0o710",
                     "dir": True,
                     "link": False,
@@ -285,7 +295,7 @@ def check_completed_run(proof: Proof, accounts: dict[str, int]) -> str:
                 tree[f"{RUNS_DIR}/{run_id}"]
                 == {
                     "uid": root,
-                    "gid": worker,
+                    "gid": worker_group,
                     "mode": "0o710",
                     "dir": True,
                     "link": False,
@@ -293,7 +303,7 @@ def check_completed_run(proof: Proof, accounts: dict[str, int]) -> str:
                 tree[f"{RUNS_DIR}/{run_id}/worktree"]
                 == {
                     "uid": worker,
-                    "gid": worker,
+                    "gid": worker_group,
                     "mode": "0o700",
                     "dir": True,
                     "link": False,
@@ -301,7 +311,7 @@ def check_completed_run(proof: Proof, accounts: dict[str, int]) -> str:
                 tree[f"{RUNS_DIR}/{run_id}/home"]
                 == {
                     "uid": worker,
-                    "gid": worker,
+                    "gid": worker_group,
                     "mode": "0o700",
                     "dir": True,
                     "link": False,
@@ -309,7 +319,7 @@ def check_completed_run(proof: Proof, accounts: dict[str, int]) -> str:
                 tree[f"{RUNS_DIR}/{run_id}/snapshots.git"]
                 == {
                     "uid": root,
-                    "gid": root,
+                    "gid": root_group,
                     "mode": "0o700",
                     "dir": True,
                     "link": False,
@@ -360,8 +370,8 @@ def check_live_worker(proof: Proof, accounts: dict[str, int]) -> None:
         "2a the sandbox runs as the run account with no groups and no new privs",
         bool(sandboxes)
         and all(
-            entry["uid"] == [accounts["romper-run"]] * 4
-            and entry["gid"] == [entry["gid"][0]] * 4
+            entry["uid"] == [accounts["run_uid"]] * 4
+            and entry["gid"] == [accounts["run_gid"]] * 4
             and entry["groups"] == []
             and entry["no_new_privs"] == "1"
             and entry["label"] == "romper-run-bwrap (unconfined)"
