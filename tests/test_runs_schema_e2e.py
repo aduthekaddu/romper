@@ -21,6 +21,7 @@ from test_runs_core_e2e import (
     _wait_for_run_state,
     _write_runs_config,
 )
+from test_runs_daemon_e2e import _held_daemon_lock
 
 pytest_plugins = ["test_runs_core_e2e"]
 
@@ -621,6 +622,28 @@ def test_cli_never_creates_the_store(unserved_runs_env: LocalRunsEnv) -> None:
     assert listed.returncode == 1, _cli_output(listed)
     assert json.loads(listed.stdout)["error"] == "store_unavailable", listed.stdout
     assert not runs_env.state_dir.exists()
+
+    # A writer gets no further than a reader. The daemon lock is held here, so
+    # create passes its daemon probe and reaches the store it may not build.
+    with _held_daemon_lock(runs_env):
+        created = runs_env.run_cli(
+            "run",
+            "create",
+            "--repo",
+            "scratch",
+            "--agent",
+            "codex",
+            "--prompt",
+            "SYNTHETIC-NO-STORE",
+            "--config",
+            str(runs_env.config_path),
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        )
+    assert created.returncode == 1, _cli_output(created)
+    assert json.loads(created.stdout)["error"] == "store_unavailable", created.stdout
+    assert not (runs_env.state_dir / DATABASE).exists()
 
 
 def test_interrupted_upgrade_leaves_v1_and_retries(
