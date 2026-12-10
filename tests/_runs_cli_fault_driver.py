@@ -839,6 +839,42 @@ def _install_kill_before_turn_start(observer_path: Path) -> None:
     codex_mod._send_frame = wrapped_send
 
 
+def _install_move_latest_before_publish(observer_path: Path) -> None:
+    """Before a later turn publishes, move `latest` to the run's base, as a
+    writer that is not this turn would, so the publish meets a `latest` other
+    than the revision the turn read."""
+    import subprocess
+
+    from romper.runs import worktree as worktree_mod
+
+    original_publish = worktree_mod.publish_snapshot_refs
+    signature = inspect.signature(original_publish)
+
+    def git(snapshots_git: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", "--git-dir", str(snapshots_git), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+
+    def wrapped_publish(*args: object, **kwargs: object) -> None:
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        if int(bound.arguments["turn_seq"]) > 1:
+            snapshots_git = Path(bound.arguments["run_dir"]) / "snapshots.git"
+            base = git(snapshots_git, "rev-parse", "--verify", "refs/romper/base")
+            git(snapshots_git, "update-ref", "refs/romper/latest", base)
+            _append_observer_line(
+                observer_path,
+                {"fault": "move_latest_before_publish", "latest": base},
+            )
+        original_publish(*args, **kwargs)
+
+    worktree_mod.publish_snapshot_refs = wrapped_publish
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in raw_argv:
@@ -882,6 +918,7 @@ def main(argv: list[str] | None = None) -> int:
             "hold_before_migrate",
             "hold_resume_check",
             "kill_before_turn_start",
+            "move_latest_before_publish",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -981,6 +1018,8 @@ def main(argv: list[str] | None = None) -> int:
         _install_hold_resume_check(parsed.observer, parsed.target)
     elif parsed.fault == "kill_before_turn_start":
         _install_kill_before_turn_start(parsed.observer)
+    elif parsed.fault == "move_latest_before_publish":
+        _install_move_latest_before_publish(parsed.observer)
     else:
         if parsed.target is None:
             raise SystemExit(f"--fault {parsed.fault} requires --target")
