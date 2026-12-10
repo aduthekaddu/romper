@@ -362,6 +362,11 @@ def drive_claimed_run(
         # No worker starts once the daemon is stopping: the run then has a
         # ready worktree and no worker, which the table settles interrupted.
         abandon_if_stopping(stopping)
+        if runs.is_stop_requested(claim.run_id):
+            # A stop committed before this turn's worker was spawned, so none
+            # is: the run settles stopped with what its checkout holds.
+            abort_launch(layout, runs, run_dir_fd, claim=claim, clock=clock)
+            return
         lock_fd = take_worker_lock(layout, run_dir_fd)
         drive_turn(
             layout,
@@ -468,6 +473,54 @@ def fail_launch(
             )
     except (RunError, OSError):
         pass
+
+
+def abort_launch(
+    layout: RunsLayout,
+    runs: store.RunStore,
+    run_dir_fd: int,
+    *,
+    claim: store.RunClaim,
+    clock: MonotonicClock,
+) -> None:
+    """Settle a launch a stop ended before its worker was spawned, with a
+    snapshot of the checkout it had marked ready."""
+    run_dir = layout.run_dir(claim.run_id)
+    try:
+        snapshot = worktree.capture_snapshot(
+            run_dir_fd,
+            run_dir,
+            claim.revision_sha or claim.base_sha,
+            layout,
+            turn_seq=claim.turn_seq,
+        )
+    except (RunError, OSError) as error:
+        runs.abort_launch(
+            run_id=claim.run_id,
+            turn_id=claim.turn_id,
+            snapshot=Snapshot.FAILED,
+            code=error.code if isinstance(error, RunError) else "snapshot_unsafe",
+            finished_at=clock.now(),
+        )
+        return
+    with staged_snapshot_refs(
+        runs,
+        layout,
+        run_dir_fd,
+        run_dir,
+        run_id=claim.run_id,
+        revision_sha=snapshot.revision_sha,
+        turn_seq=claim.turn_seq,
+        previous_revision=claim.revision_sha if claim.turn_seq > 1 else None,
+    ) as publish_refs:
+        runs.abort_launch(
+            run_id=claim.run_id,
+            turn_id=claim.turn_id,
+            snapshot=Snapshot.VERIFIED,
+            finished_at=clock.now(),
+            revision=(snapshot.revision_sha, snapshot.tree_sha),
+            before_commit=publish_refs,
+        )
 
 
 def fail_run(

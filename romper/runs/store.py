@@ -2039,6 +2039,56 @@ class RunStore:
             if before_commit is not None:
                 before_commit()
 
+    def abort_launch(
+        self,
+        *,
+        run_id: str,
+        turn_id: int,
+        snapshot: transitions.Snapshot,
+        finished_at: str,
+        code: str | None = None,
+        revision: tuple[str, str] | None = None,
+        before_commit: Callable[[], None] | None = None,
+    ) -> None:
+        """Write a launch a stop ended before its worker was spawned."""
+        if revision is not None and not (
+            valid_sha40(revision[0]) and valid_sha40(revision[1])
+        ):
+            raise RunError("git_failed", "snapshot identifiers are invalid")
+        with self._write_tx() as conn:
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(
+                view,
+                transitions.LaunchAborted(
+                    turn_id=turn_id, snapshot=snapshot, code=code
+                ),
+            )
+            if isinstance(outcome, Refusal):
+                raise _refuse(outcome)
+            assert outcome.run_state is not None
+            assert outcome.snapshot_status is not None
+            effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
+            payload: dict[str, object] = {"status": outcome.run_state.value}
+            if outcome.run_state is RunState.FAILED:
+                payload["reason"] = outcome.reason
+            payload["snapshot_status"] = outcome.snapshot_status.value
+            if revision is not None and outcome.run_state is RunState.STOPPED:
+                payload["revision_sha"] = revision[0]
+                payload["tree_sha"] = revision[1]
+            else:
+                revision = None
+            _write_outcome(
+                conn,
+                run_id=run_id,
+                view=view,
+                outcome=outcome,
+                at=effective_finished_at,
+                revision=revision,
+                events=(("run.finished", effective_finished_at, payload),),
+            )
+            if before_commit is not None:
+                before_commit()
+
     def settle_recovered_run(
         self,
         *,

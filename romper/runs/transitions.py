@@ -84,6 +84,9 @@ TURN_ENDED = "turn_ended"
 NO_REPLY = "no_reply"
 # Why a queued turn was cancelled when its run settled stopped (W3).
 RUN_STOPPED = "run_stopped"
+# Why a daemon start or shutdown left a run interrupted. One code for both, so
+# a restart and a stop write the same rows.
+DAEMON_RESTART = "daemon_restart"
 
 
 class Drain(Enum):
@@ -268,6 +271,19 @@ class StartFailed:
 
 
 @dataclass(frozen=True)
+class LaunchAborted:
+    """The driver read a stop before it spawned the launching turn's worker.
+
+    `snapshot` is what capturing a ready checkout produced, and `code` why it
+    failed; a checkout that was never marked ready is not captured.
+    """
+
+    turn_id: int
+    snapshot: Snapshot
+    code: str | None = None
+
+
+@dataclass(frozen=True)
 class StopRequested:
     """An operator asked the run to stop."""
 
@@ -304,6 +320,7 @@ Event = (
     | TurnQueued
     | TurnStarted
     | StartFailed
+    | LaunchAborted
     | StopRequested
     | TurnReported
     | DriverFailed
@@ -345,6 +362,7 @@ def _settled(
     """
     turn_state = TurnState(run_state.value)
     settling = view.settling_turn
+    run_reason = reason if reason is not None else _run_reason(run_state)
     turns = (
         ()
         if settling is None
@@ -353,11 +371,11 @@ def _settled(
                 turn_id=settling.turn_id,
                 seq=settling.seq,
                 state=turn_state,
-                reason=reason,
+                # A stopped turn says why, as the turns a stop cancels do.
+                reason=RUN_STOPPED if run_state is RunState.STOPPED else reason,
             ),
         )
     )
-    run_reason = reason if reason is not None else _run_reason(run_state)
     # W3: every queued turn the driver does not own is cancelled.
     cancelled = tuple(
         TurnChange(
@@ -426,21 +444,72 @@ def _recover(view: RunView, event: RecoveryObserved) -> Outcome | Refusal:
         # captured safely, are never reported as resumable.
         return failed
     if not view.worktree_ready:
-        # Nothing durable was built, so there is nothing to capture or resume.
-        # A requested stop still happened.
+        # No worker wrote to a checkout the run has not verified, so nothing
+        # is captured. A run resumed from a verified revision keeps it, with
+        # its checkout still unchecked for the next resume to check; a fresh
+        # run has nothing durable. A requested stop still happened.
         if state is RunState.STOPPING:
             return _settled(
-                view, run_state=RunState.STOPPED, snapshot_status=SnapshotStatus.PENDING
+                view, run_state=RunState.STOPPED, snapshot_status=_kept_status(view)
+            )
+        if view.has_verified_revision:
+            return _settled(
+                view,
+                run_state=RunState.INTERRUPTED,
+                snapshot_status=SnapshotStatus.VERIFIED,
+                reason=DAEMON_RESTART,
             )
         return failed
     if event.snapshot is not Snapshot.VERIFIED:
         return failed
+    if state is RunState.STOPPING:
+        return _settled(
+            view, run_state=RunState.STOPPED, snapshot_status=SnapshotStatus.VERIFIED
+        )
     return _settled(
         view,
-        run_state=(
-            RunState.STOPPED if state is RunState.STOPPING else RunState.INTERRUPTED
-        ),
+        run_state=RunState.INTERRUPTED,
         snapshot_status=SnapshotStatus.VERIFIED,
+        reason=DAEMON_RESTART,
+    )
+
+
+def _kept_status(view: RunView) -> SnapshotStatus:
+    """The snapshot status of a run that settles without a capture: the
+    revision it already had, if any."""
+    return (
+        SnapshotStatus.VERIFIED
+        if view.has_verified_revision
+        else SnapshotStatus.PENDING
+    )
+
+
+def _abort_launch(view: RunView, event: LaunchAborted) -> Outcome | Refusal:
+    """A stop the driver read after the checkout check and before it spawned
+    a worker: no worker starts, and the run settles stopped with what its
+    checkout holds."""
+    if view.state not in ACTIVE_RUN_STATES:
+        return Refusal("store_unavailable", "run settled before its launch ended")
+    turn = view.launching_turn
+    if (
+        view.state is not RunState.STOPPING
+        or turn is None
+        or turn.turn_id != event.turn_id
+    ):
+        return Refusal("invalid_transition", "run has no launch a stop can end")
+    if not view.worktree_ready:
+        return _settled(
+            view, run_state=RunState.STOPPED, snapshot_status=_kept_status(view)
+        )
+    if event.snapshot is not Snapshot.VERIFIED:
+        return _settled(
+            view,
+            run_state=RunState.FAILED,
+            snapshot_status=SnapshotStatus.FAILED,
+            reason=event.code or "snapshot_unsafe",
+        )
+    return _settled(
+        view, run_state=RunState.STOPPED, snapshot_status=SnapshotStatus.VERIFIED
     )
 
 
@@ -586,6 +655,8 @@ def apply(view: RunView, event: Event) -> Outcome | Refusal:
         return _queue_turn(view)
     if isinstance(event, StartFailed):
         return _fail_launch(view, event)
+    if isinstance(event, LaunchAborted):
+        return _abort_launch(view, event)
     if isinstance(event, TurnStarted):
         return _start_turn(view, event)
     if isinstance(event, StopRequested):
