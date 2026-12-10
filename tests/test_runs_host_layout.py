@@ -22,11 +22,7 @@ from romper.runs import RepoConfig, RunError, driver, load_host_config
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.layout import HOME, SNAPSHOTS, WORKTREE, RunsLayout
 from romper.runs.store import RunStore
-from romper.runs.worktree import (
-    capture_snapshot,
-    prepare_run_workspace,
-    resolve_source_repo,
-)
+from romper.runs.worktree import prepare_run_workspace, resolve_source_repo
 
 RUN_USER = pwd.getpwuid(os.getuid()).pw_name
 RUN_GID = pwd.getpwuid(os.getuid()).pw_gid
@@ -111,7 +107,7 @@ def test_host_layout_accepts_traverse_only_runs_dir(tmp_path: Path) -> None:
 
         # The run's own directories, built by the real workspace code on this
         # layout: only worktree and home are ever mounted into a sandbox, and
-        # B19 hands those two to the run account.
+        # the launch hands those two to the run account.
         src_git_dir, resolved_sha = resolve_source_repo(layout, repo, BASE_REF)
         assert resolved_sha == base_sha
         prepare_run_workspace(
@@ -122,9 +118,13 @@ def test_host_layout_accepts_traverse_only_runs_dir(tmp_path: Path) -> None:
             for name in (SNAPSHOTS, WORKTREE, HOME)
         } == {SNAPSHOTS: 0o700, WORKTREE: 0o700, HOME: 0o700}
 
-        snapshot = capture_snapshot(run_dir_fd, run_dir, base_sha, layout)
-        assert len(snapshot.revision_sha) == 40
-        assert len(snapshot.tree_sha) == 40
+        # A host snapshot reads the checkout through the sandbox as the run
+        # account (B19), which needs root and a loaded AppArmor profile, so
+        # Tier 1 stops here: the host proof reads the snapshot back instead.
+        layout.give_worker_dirs(run_dir_fd, run_dir)
+        assert {_owner_and_mode(run_dir / name)[:2] for name in (WORKTREE, HOME)} == {
+            (layout.worker_uid, RUN_GID)
+        }
     finally:
         os.umask(previous_umask)
         if run_dir_fd is not None:

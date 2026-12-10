@@ -143,6 +143,7 @@ class RunClaim:
 
     run_id: str
     turn_id: int
+    turn_seq: int
     repo: str
     worker: str
     base_sha: str
@@ -160,6 +161,10 @@ class ActiveRun:
     state: str
     worktree_ready: bool
     base_sha: str
+    # The scope a host worker ran in, as the launch recorded it. A local run
+    # has none, and a host run has none before its launch.
+    scope_unit: str | None = None
+    scope_invocation_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -335,6 +340,11 @@ def _lookup_existing_claim(
             "idempotency record references a missing run",
         )
     return _resolve_replayed_run(existing_run, expected_repo=repo)
+
+
+def _optional_text(value: object) -> str | None:
+    """One nullable text column, as the row holds it."""
+    return None if value is None else str(value)
 
 
 def check_worker(worker: object) -> None:
@@ -823,7 +833,8 @@ class RunStore:
                 rows = conn.execute(
                     """
                     SELECT runs.run_id, runs.repo, runs.state, runs.worktree_ready,
-                           runs.base_sha, turns.turn_id
+                           runs.base_sha, turns.turn_id, turns.scope_unit,
+                           turns.scope_invocation_id
                     FROM runs JOIN turns
                         ON turns.run_id = runs.run_id AND turns.seq = 1
                     WHERE runs.state IN ('queued', 'starting', 'running', 'stopping')
@@ -842,6 +853,8 @@ class RunStore:
                 state=str(row["state"]),
                 worktree_ready=bool(row["worktree_ready"]),
                 base_sha=str(row["base_sha"]),
+                scope_unit=_optional_text(row["scope_unit"]),
+                scope_invocation_id=_optional_text(row["scope_invocation_id"]),
             )
             for row in rows
         ]
@@ -859,7 +872,7 @@ class RunStore:
             row = conn.execute(
                 """
                 SELECT runs.repo, runs.worker, runs.base_sha, runs.created_at,
-                       turns.turn_id,
+                       turns.turn_id, turns.seq,
                        turns.prompt_length, turns.prompt_sha256
                 FROM runs JOIN turns ON turns.run_id = runs.run_id AND turns.seq = 1
                 WHERE runs.run_id = ?
@@ -869,6 +882,7 @@ class RunStore:
             return RunClaim(
                 run_id=run_id,
                 turn_id=int(row["turn_id"]),
+                turn_seq=int(row["seq"]),
                 repo=str(row["repo"]),
                 worker=str(row["worker"]),
                 base_sha=str(row["base_sha"]),
@@ -890,6 +904,63 @@ class RunStore:
                 raise RunError(
                     "store_unavailable",
                     "run state changed before its worktree was ready",
+                )
+
+    def record_scope_unit(self, *, run_id: str, turn_id: int, unit: str) -> None:
+        """Name the scope this run's worker is about to run in.
+
+        It is written before the launch and only once: a run whose worktree is
+        ready and whose turns name no scope yet is a run no worker has started.
+        A second scope on any turn of the run is refused, so a stop can never
+        reach a unit another launch owns.
+        """
+        with self._write_tx() as conn:
+            ready = conn.execute(
+                "SELECT worktree_ready, state FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if ready is None:
+                raise RunError("run_not_found", "run was not found")
+            if int(ready["worktree_ready"]) != 1 or str(ready["state"]) not in (
+                "starting",
+                "stopping",
+            ):
+                raise RunError(
+                    "store_unavailable", "run is not ready for a worker to start"
+                )
+            recorded = conn.execute(
+                "SELECT COUNT(*) AS taken FROM turns "
+                "WHERE run_id = ? AND scope_unit IS NOT NULL",
+                (run_id,),
+            ).fetchone()
+            if int(recorded["taken"]):
+                raise RunError(
+                    "store_unavailable", "run already recorded a worker scope"
+                )
+            cursor = conn.execute(
+                "UPDATE turns SET scope_unit = ? WHERE turn_id = ? AND run_id = ? "
+                "AND scope_unit IS NULL",
+                (unit, turn_id, run_id),
+            )
+            if cursor.rowcount != 1:
+                raise RunError(
+                    "store_unavailable", "turn changed before its scope was recorded"
+                )
+
+    def record_scope_invocation_id(
+        self, *, run_id: str, turn_id: int, invocation_id: str
+    ) -> None:
+        """Pin the scope systemd really started, so a stop can tell it from a
+        later unit of the same name."""
+        with self._write_tx() as conn:
+            cursor = conn.execute(
+                "UPDATE turns SET scope_invocation_id = ? "
+                "WHERE turn_id = ? AND run_id = ? AND scope_unit IS NOT NULL",
+                (invocation_id, turn_id, run_id),
+            )
+            if cursor.rowcount != 1:
+                raise RunError(
+                    "store_unavailable",
+                    "turn changed before its scope invocation was recorded",
                 )
 
     def mark_running(

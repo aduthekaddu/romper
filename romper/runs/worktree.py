@@ -6,7 +6,6 @@ import re
 import selectors
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from pathlib import Path
 
 from romper.runs import (
     RunError,
+    launcher,
     valid_base_ref,
     valid_git_ref_name,
     valid_sha40,
@@ -24,6 +24,7 @@ from romper.runs.layout import (
     SNAPSHOTS,
     WORKTREE,
     RunsLayout,
+    RunsMode,
 )
 from romper.runs.store import ACTIVE_RUN_STATES
 
@@ -1794,35 +1795,54 @@ def ensure_snapshot_walker_available() -> Path:
     return _WALKER_SCRIPT
 
 
-def _start_snapshot_walker(root: Path, cwd: Path) -> subprocess.Popen[bytes]:
-    """Launch the walker on one checkout, with this module's limits in its
-    argv. Locally it runs on this interpreter as the same user; on the host it
-    runs inside the sandbox as the worker (B19)."""
-    script = ensure_snapshot_walker_available()
+def _open_worktree(root: Path) -> int:
     try:
-        return subprocess.Popen(
-            [
-                sys.executable,
-                "-I",
-                "-B",
-                str(script),
-                "--root",
-                str(root),
-                "--max-files",
-                str(MAX_SNAPSHOT_FILES),
-                "--max-file-bytes",
-                str(MAX_SNAPSHOT_FILE_BYTES),
-                "--max-depth",
-                str(MAX_WALK_DEPTH),
-            ],
-            cwd=cwd,
-            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
+        return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
-        raise SnapshotUnsafeError("snapshot walker could not be started") from None
+        raise SnapshotUnsafeError("worker checkout could not be opened") from None
+
+
+def _start_snapshot_walker(
+    layout: RunsLayout, root: Path, cwd: Path
+) -> subprocess.Popen[bytes]:
+    """Launch the walker on one checkout, with this module's limits in its
+    argv. Locally it runs on this interpreter as the same user. On a host it
+    runs inside the same sandbox as the worker, as the run account, with the
+    checkout mounted read-only from a descriptor this process holds."""
+    script = ensure_snapshot_walker_available()
+    limits = [
+        "--max-files",
+        str(MAX_SNAPSHOT_FILES),
+        "--max-file-bytes",
+        str(MAX_SNAPSHOT_FILE_BYTES),
+        "--max-depth",
+        str(MAX_WALK_DEPTH),
+    ]
+    host = layout.mode is RunsMode.HOST
+    root_fd = _open_worktree(root) if host else -1
+    try:
+        argv = launcher.walker_argv(
+            layout,
+            script=script,
+            worktree=root,
+            worktree_fd=root_fd,
+            limits=limits,
+        )
+        try:
+            return subprocess.Popen(
+                argv,
+                cwd=cwd,
+                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(root_fd,) if host else (),
+            )
+        except OSError:
+            raise SnapshotUnsafeError("snapshot walker could not be started") from None
+    finally:
+        if host:
+            os.close(root_fd)
 
 
 def _read_walker_frame(proc: subprocess.Popen[bytes]) -> dict[str, object]:
@@ -1914,6 +1934,7 @@ def _hash_walker_blob(
 
 
 def _walk_worktree(
+    layout: RunsLayout,
     worktree_path: Path,
     *,
     snapshots_git: Path,
@@ -1927,7 +1948,7 @@ def _walk_worktree(
     that ends early, repeats a path, breaks a limit or ends any other way
     fails the snapshot closed.
     """
-    proc = _start_snapshot_walker(worktree_path, run_dir)
+    proc = _start_snapshot_walker(layout, worktree_path, run_dir)
     try:
         entries: list[tuple[str, str, str]] = []
         seen: set[str] = set()
@@ -2040,6 +2061,7 @@ def capture_snapshot(
         os.close(wt_fd)
 
     entries = _walk_worktree(
+        layout,
         run_dir / WORKTREE,
         snapshots_git=snapshots_git,
         run_dir=run_dir,

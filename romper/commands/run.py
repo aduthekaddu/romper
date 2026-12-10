@@ -185,8 +185,8 @@ def register(subparsers) -> None:
             "for it, and it starts queued runs oldest first. It sends READY=1 "
             "to NOTIFY_SOCKET when set, and on SIGTERM it sends STOPPING=1, "
             "settles the runs it owns and exits 0. A second daemon on the same "
-            "runs is refused. A host run is taken and then failed with "
-            "sandbox_unavailable until the host launcher lands."
+            "runs is refused. A host run's worker runs as the romper-run "
+            "account, inside the installed sandbox, in its own systemd scope."
         ),
     )
     daemon_parser.add_argument("--config", type=Path, help=CONFIG_HELP)
