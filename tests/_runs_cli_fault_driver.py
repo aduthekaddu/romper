@@ -445,6 +445,36 @@ def _install_hold_each_capture(observer_path: Path, release: Path) -> None:
     worktree_mod.capture_snapshot = wrapped_capture
 
 
+def _install_hold_capture_until_stop(observer_path: Path) -> None:
+    """Hold every worktree capture this daemon starts before it is asked to
+    stop, until its stop flag is set. A run whose turn has finished is then
+    in its final capture when the stop arrives, and leaves it only after."""
+    import time
+
+    from romper.runs import daemon
+    from romper.runs import worktree as worktree_mod
+
+    original_capture = worktree_mod.capture_snapshot
+    original_request = daemon.Shutdown.request
+    stopped = False
+
+    def wrapped_request(self: object, *args: object) -> None:
+        nonlocal stopped
+        original_request(self, *args)  # type: ignore[arg-type]
+        stopped = True
+
+    def wrapped_capture(*args: object, **kwargs: object) -> object:
+        if not stopped:
+            _append_observer_line(observer_path, {"fault": "hold_capture_until_stop"})
+            deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+            while not stopped and time.monotonic() < deadline:
+                time.sleep(0.02)
+        return original_capture(*args, **kwargs)
+
+    daemon.Shutdown.request = wrapped_request  # type: ignore[method-assign]
+    worktree_mod.capture_snapshot = wrapped_capture
+
+
 def _install_hold_capture_and_exit(observer_path: Path, release: Path) -> None:
     """Hold a run thread inside its capture, and hold this process after the
     serve loop returns, until `<release>.exit` exists.
@@ -824,6 +854,7 @@ def main(argv: list[str] | None = None) -> int:
             "sigkill_after_publish",
             "hold_each_capture",
             "hold_capture_and_exit",
+            "hold_capture_until_stop",
             "hold_capture_past_budget",
             "hold_after_recovery_audit",
             "expire_after_recovery_audit",
@@ -892,6 +923,8 @@ def main(argv: list[str] | None = None) -> int:
                 "--fault hold_capture_and_exit requires --target RELEASE_FILE"
             )
         _install_hold_capture_and_exit(parsed.observer, parsed.target)
+    elif parsed.fault == "hold_capture_until_stop":
+        _install_hold_capture_until_stop(parsed.observer)
     elif parsed.fault == "hold_capture_past_budget":
         _install_hold_capture_past_budget(parsed.observer)
     elif parsed.fault == "hold_after_recovery_audit":
