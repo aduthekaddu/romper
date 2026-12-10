@@ -20,12 +20,19 @@ import socket
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
-from enum import Enum
 
-from romper.runs import RunError, RunsConfig, driver, launcher, store, worktree
+from romper.runs import (
+    RunError,
+    RunsConfig,
+    driver,
+    launcher,
+    store,
+    transitions,
+    worktree,
+)
 from romper.runs.audit import RunsAudit
 from romper.runs.layout import RunsLayout, lock_is_held
+from romper.runs.transitions import Drain, Settle, Snapshot, needs_snapshot
 
 POLL_INTERVAL_SECONDS = 0.1
 # A CLI probe holds a shared lock for a moment. Outwait it before refusing.
@@ -41,7 +48,6 @@ CRASH_REASON = "daemon_crashed"
 # Why a run its own daemon could not finish before it stopped.
 SHUTDOWN_REASON = "daemon_stopping"
 WORKER_HELD_REASON = "worker_unavailable"
-SNAPSHOT_STATES = frozenset({"starting", "running", "stopping"})
 
 
 class Shutdown:
@@ -59,65 +65,35 @@ class Shutdown:
         self.requested = True
 
 
-class Drain(Enum):
-    """Whether a run's worker can still write to its run directory."""
-
-    NOT_NEEDED = "not_needed"
-    FREE = "free"
-    HELD = "held"
-
-
-class Snapshot(Enum):
-    """What capturing the worker's unfinished work produced."""
-
-    NOT_NEEDED = "not_needed"
-    VERIFIED = "verified"
-    FAILED = "failed"
-
-
-@dataclass(frozen=True)
-class Settle:
-    """The row recovery writes for one run."""
-
-    state: str
-    snapshot_status: str
-    resumable: int
-
-
-FAILED_SETTLE = Settle("failed", "failed", 0)
-
-
-def needs_snapshot(state: str, worktree_ready: bool) -> bool:
-    """Whether this run's worktree must be captured before it settles."""
-    return worktree_ready and state in SNAPSHOT_STATES
-
-
 def decide(
     *, state: str, worktree_ready: bool, drain: Drain, snapshot: Snapshot
 ) -> Settle | None:
-    """The recovery rule table. None leaves the run as it is.
+    """What a daemon start or shutdown writes for one active run. None leaves
+    the run as it is.
 
-    It reads no disk and writes nothing, so a shutdown can apply the same
-    rules as a restart.
+    The rule table itself lives in `transitions.apply`, with every other run
+    and turn transition, so recovery, shutdown and the commands cannot drift
+    apart. This reads no disk and writes nothing, so the caller can record the
+    decision before the store writes it.
     """
-    if state not in store.ACTIVE_RUN_STATES:
+    if state not in transitions.ACTIVE_RUN_STATES:
         raise ValueError(f"{state} is not an active run state")
-    if state == "queued":
-        # It never started, so it is simply claimed again.
+    outcome = transitions.apply(
+        transitions.RunView(
+            state=transitions.RunState(state), worktree_ready=worktree_ready
+        ),
+        transitions.RecoveryObserved(drain=drain, snapshot=snapshot),
+    )
+    assert isinstance(outcome, transitions.Outcome)
+    if outcome.run_state is None:
         return None
-    if drain is Drain.HELD or snapshot is Snapshot.FAILED:
-        # Fail closed: a worker that may still write, and work that cannot be
-        # captured safely, are never reported as resumable.
-        return FAILED_SETTLE
-    if not worktree_ready:
-        # Nothing durable was built, so there is nothing to capture or resume.
-        # A requested stop still happened.
-        return Settle("stopped", "pending", 0) if state == "stopping" else FAILED_SETTLE
-    if snapshot is not Snapshot.VERIFIED:
-        return FAILED_SETTLE
-    if state == "stopping":
-        return Settle("stopped", "verified", 1)
-    return Settle("interrupted", "verified", 1)
+    assert outcome.snapshot_status is not None
+    assert outcome.resumable is not None
+    return Settle(
+        state=outcome.run_state.value,
+        snapshot_status=outcome.snapshot_status.value,
+        resumable=outcome.resumable,
+    )
 
 
 def _take_lock(lock_fd: int) -> None:
@@ -177,6 +153,8 @@ def _apply(
     settle: Settle | None,
     *,
     reason: str,
+    drain: Drain,
+    observed: Snapshot,
     snapshot: worktree.SnapshotResult | None = None,
     before_commit: Callable[[], None] | None = None,
 ) -> None:
@@ -199,9 +177,8 @@ def _apply(
     runs.settle_recovered_run(
         run_id=run.run_id,
         turn_id=run.turn_id,
-        state=settle.state,
-        snapshot_status=settle.snapshot_status,
-        resumable=settle.resumable,
+        drain=drain,
+        snapshot=observed,
         finished_at=driver.MonotonicClock().now(),
         revision_sha=None if snapshot is None else snapshot.revision_sha,
         tree_sha=None if snapshot is None else snapshot.tree_sha,
@@ -234,6 +211,8 @@ def _settle_run(
                 snapshot=Snapshot.NOT_NEEDED,
             ),
             reason=WORKER_HELD_REASON if drain is Drain.HELD else reason,
+            drain=drain,
+            observed=Snapshot.NOT_NEEDED,
         )
         return
 
@@ -256,6 +235,8 @@ def _settle_run(
                     snapshot=Snapshot.FAILED,
                 ),
                 reason=error.code if isinstance(error, RunError) else "snapshot_unsafe",
+                drain=drain,
+                observed=Snapshot.FAILED,
             )
             return
         with driver.staged_snapshot_refs(
@@ -277,6 +258,8 @@ def _settle_run(
                     snapshot=Snapshot.VERIFIED,
                 ),
                 reason=reason,
+                drain=drain,
+                observed=Snapshot.VERIFIED,
                 snapshot=snapshot,
                 before_commit=publish_refs,
             )

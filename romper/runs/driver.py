@@ -251,7 +251,6 @@ def fail_run(
             turn_id=turn_id,
             reason=reason,
             finished_at=clock.now(),
-            snapshot_status="failed",
         )
     except (RunError, OSError):
         pass

@@ -1,0 +1,491 @@
+"""The one map from a run's state to what the next event changes.
+
+`apply(view, event)` is pure: it reads a `RunView` the store took inside its
+write transaction, and answers with an `Outcome` the store writes or a
+`Refusal` the caller turns into its own error. It opens no file, takes no clock
+and raises nothing, so crash recovery, a shutdown and every command can ask it
+the same question and get the same answer.
+
+Four rules hold for every outcome, so no cell of the table can forget one:
+
+* W1. A turn that leaves `queued`, and a steer that leaves `pending`, lose
+  their raw prompt text. The store's write function reads the old state from
+  the view and applies this to every change. The columns arrive with schema
+  v2, so there is nothing to clear yet.
+* W2. A turn that leaves `running` or `interrupting` settles its steers:
+  `pending` ones `rejected(turn_ended)`, `sent` ones `rejected(no_reply)`.
+* W3. A run that enters a settled state turns every remaining `queued` turn
+  into `stopped(<run reason>)`.
+* W4. `resumable` is 1 exactly when the run then has a verified revision.
+"""
+
+from dataclasses import dataclass
+from enum import Enum, StrEnum
+
+
+class RunState(StrEnum):
+    QUEUED = "queued"
+    STARTING = "starting"
+    RUNNING = "running"
+    STOPPING = "stopping"
+    COMPLETED = "completed"
+    INTERRUPTED = "interrupted"
+    STOPPED = "stopped"
+    FAILED = "failed"
+
+
+class TurnState(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    INTERRUPTING = "interrupting"
+    COMPLETED = "completed"
+    INTERRUPTED = "interrupted"
+    STOPPED = "stopped"
+    FAILED = "failed"
+
+
+class SteerState(StrEnum):
+    PENDING = "pending"
+    SENT = "sent"
+    DELIVERED = "delivered"
+    REJECTED = "rejected"
+
+
+class SnapshotStatus(StrEnum):
+    PENDING = "pending"
+    VERIFIED = "verified"
+    FAILED = "failed"
+
+
+ACTIVE_RUN_STATES = frozenset(
+    {RunState.QUEUED, RunState.STARTING, RunState.RUNNING, RunState.STOPPING}
+)
+SETTLED_RUN_STATES = frozenset(RunState) - ACTIVE_RUN_STATES
+# The states the partial index turns_one_active covers.
+ACTIVE_TURN_STATES = frozenset({TurnState.RUNNING, TurnState.INTERRUPTING})
+# Why a steer that never reached the worker was settled (W2).
+TURN_ENDED = "turn_ended"
+NO_REPLY = "no_reply"
+# Why a queued turn was cancelled when its run settled stopped (W3).
+RUN_STOPPED = "run_stopped"
+
+
+class Drain(Enum):
+    """Whether a run's worker can still write to its run directory."""
+
+    NOT_NEEDED = "not_needed"
+    FREE = "free"
+    HELD = "held"
+
+
+class Snapshot(Enum):
+    """What capturing the worker's unfinished work produced."""
+
+    NOT_NEEDED = "not_needed"
+    VERIFIED = "verified"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class TurnView:
+    """One turn of the run, as the store read it."""
+
+    turn_id: int
+    seq: int
+    state: TurnState
+
+
+@dataclass(frozen=True)
+class SteerView:
+    """One steer of the active turn, as the store read it."""
+
+    seq: int
+    state: SteerState
+
+
+@dataclass(frozen=True)
+class RunView:
+    """What one event is judged against. `state` is None for no such run."""
+
+    state: RunState | None
+    snapshot_status: SnapshotStatus = SnapshotStatus.PENDING
+    worktree_ready: bool = False
+    # A revision this run can resume from: a verified snapshot with valid ids.
+    has_verified_revision: bool = False
+    # The turn in running or interrupting. At most one (turns_one_active).
+    active_turn: TurnView | None = None
+    # Every queued turn, lowest seq first.
+    queued_turns: tuple[TurnView, ...] = ()
+    steers: tuple[SteerView, ...] = ()
+    # The reason a settled run gives for its failure.
+    failure_reason: str | None = None
+
+    @property
+    def launching_turn(self) -> TurnView | None:
+        """The queued turn the driver is launching: the lowest-seq queued turn
+        while the run is starting, or while it is stopping after a stop that
+        arrived in starting. The driver owns it, so no command cancels it."""
+        if self.active_turn is not None:
+            return None
+        if self.state not in (RunState.STARTING, RunState.STOPPING):
+            return None
+        return self.queued_turns[0] if self.queued_turns else None
+
+    @property
+    def settling_turn(self) -> TurnView | None:
+        """The turn a settle of this run ends."""
+        return self.active_turn or self.launching_turn
+
+
+@dataclass(frozen=True)
+class TurnChange:
+    """One turn this outcome moves."""
+
+    turn_id: int
+    seq: int
+    state: TurnState
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class SteerChange:
+    """One steer this outcome settles."""
+
+    seq: int
+    state: SteerState
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """What the store writes for one event. A None field is left unchanged."""
+
+    run_state: RunState | None = None
+    worktree_ready: int | None = None
+    snapshot_status: SnapshotStatus | None = None
+    resumable: int | None = None
+    # True when this outcome ends the run without a revision to keep.
+    clears_revision: bool = False
+    # The run reason a settled run reports.
+    reason: str | None = None
+    # The state a run this outcome creates gives its first turn.
+    new_turn: TurnState | None = None
+    turns: tuple[TurnChange, ...] = ()
+    steers: tuple[SteerChange, ...] = ()
+    # The canonical event types this outcome is written with, in order.
+    events: tuple[str, ...] = ()
+
+    @property
+    def starts_turn(self) -> bool:
+        return any(change.state is TurnState.RUNNING for change in self.turns)
+
+    @property
+    def settles_run(self) -> bool:
+        return self.run_state in SETTLED_RUN_STATES
+
+    @property
+    def changes_nothing(self) -> bool:
+        return self == Outcome()
+
+
+@dataclass(frozen=True)
+class Refusal:
+    """Why this event cannot be applied. The caller owns what it does next."""
+
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class RunCreated:
+    """A command created the run with its first turn queued."""
+
+
+@dataclass(frozen=True)
+class RunClaimed:
+    """The daemon took a queued run to drive."""
+
+
+@dataclass(frozen=True)
+class WorktreeVerified:
+    """The run's checkout was built and verified."""
+
+
+@dataclass(frozen=True)
+class TurnStarted:
+    """The worker accepted the turn's input."""
+
+    turn_id: int
+
+
+@dataclass(frozen=True)
+class StopRequested:
+    """An operator asked the run to stop."""
+
+
+@dataclass(frozen=True)
+class TurnReported:
+    """The worker reported its own turn ended."""
+
+    turn_id: int
+    stopped: bool = False
+
+
+@dataclass(frozen=True)
+class DriverFailed:
+    """The driver ended the turn itself, with the reason it found."""
+
+    turn_id: int
+    code: str
+
+
+@dataclass(frozen=True)
+class RecoveryObserved:
+    """A daemon start or shutdown read what an earlier owner left behind."""
+
+    drain: Drain
+    snapshot: Snapshot
+
+
+Event = (
+    RunCreated
+    | RunClaimed
+    | WorktreeVerified
+    | TurnStarted
+    | StopRequested
+    | TurnReported
+    | DriverFailed
+    | RecoveryObserved
+)
+
+NO_RUN = Refusal("run_not_found", "run was not found")
+
+
+@dataclass(frozen=True)
+class Settle:
+    """The row a recovery or shutdown writes for one run."""
+
+    state: str
+    snapshot_status: str
+    resumable: int
+
+
+def needs_snapshot(state: str, worktree_ready: bool) -> bool:
+    """Whether this run's worktree must be captured before it settles."""
+    return worktree_ready and state in (
+        RunState.STARTING,
+        RunState.RUNNING,
+        RunState.STOPPING,
+    )
+
+
+def _settled(
+    view: RunView,
+    *,
+    run_state: RunState,
+    snapshot_status: SnapshotStatus | None,
+    reason: str | None = None,
+) -> Outcome:
+    """One settled outcome, with W2, W3 and W4 applied to it.
+
+    Every settle of a run goes through here, so no caller can write a settled
+    row that forgets a leftover turn, a leftover steer or the resumable rule.
+    """
+    turn_state = TurnState(run_state.value)
+    settling = view.settling_turn
+    turns = (
+        ()
+        if settling is None
+        else (
+            TurnChange(
+                turn_id=settling.turn_id,
+                seq=settling.seq,
+                state=turn_state,
+                reason=reason,
+            ),
+        )
+    )
+    run_reason = reason if reason is not None else _run_reason(run_state)
+    # W3: every queued turn the driver does not own is cancelled.
+    cancelled = tuple(
+        TurnChange(
+            turn_id=turn.turn_id,
+            seq=turn.seq,
+            state=TurnState.STOPPED,
+            reason=run_reason,
+        )
+        for turn in view.queued_turns
+        if settling is None or turn.turn_id != settling.turn_id
+    )
+    # W2: a turn that ends settles the steers that never got a reply.
+    steers = tuple(
+        SteerChange(
+            seq=steer.seq,
+            state=SteerState.REJECTED,
+            reason=TURN_ENDED if steer.state is SteerState.PENDING else NO_REPLY,
+        )
+        for steer in view.steers
+        if steer.state in (SteerState.PENDING, SteerState.SENT)
+    )
+    # W4: a run is resumable exactly when it then has a verified revision.
+    verified = (
+        view.has_verified_revision
+        if snapshot_status is None
+        else snapshot_status is SnapshotStatus.VERIFIED
+    )
+    return Outcome(
+        run_state=run_state,
+        snapshot_status=snapshot_status,
+        resumable=1 if verified else 0,
+        clears_revision=run_state is RunState.FAILED,
+        reason=reason,
+        turns=turns + cancelled,
+        steers=steers,
+        events=("run.finished",),
+    )
+
+
+def _run_reason(run_state: RunState) -> str:
+    """What a settled run gives as its reason, for the turns it cancels."""
+    return RUN_STOPPED if run_state is RunState.STOPPED else run_state.value
+
+
+def _recover(view: RunView, event: RecoveryObserved) -> Outcome | Refusal:
+    """The rule table a daemon start and a daemon shutdown share.
+
+    A `queued` run never started, so it is simply claimed again and this
+    changes nothing.
+    """
+    state = view.state
+    if state not in ACTIVE_RUN_STATES:
+        return Refusal("store_unavailable", f"{state} is not an active run state")
+    if state is RunState.QUEUED:
+        return Outcome()
+    failed = _settled(
+        view,
+        run_state=RunState.FAILED,
+        snapshot_status=SnapshotStatus.FAILED,
+        reason=None,
+    )
+    if event.drain is Drain.HELD or event.snapshot is Snapshot.FAILED:
+        # Fail closed: a worker that may still write, and work that cannot be
+        # captured safely, are never reported as resumable.
+        return failed
+    if not view.worktree_ready:
+        # Nothing durable was built, so there is nothing to capture or resume.
+        # A requested stop still happened.
+        if state is RunState.STOPPING:
+            return _settled(
+                view, run_state=RunState.STOPPED, snapshot_status=SnapshotStatus.PENDING
+            )
+        return failed
+    if event.snapshot is not Snapshot.VERIFIED:
+        return failed
+    return _settled(
+        view,
+        run_state=(
+            RunState.STOPPED if state is RunState.STOPPING else RunState.INTERRUPTED
+        ),
+        snapshot_status=SnapshotStatus.VERIFIED,
+    )
+
+
+def _start_turn(view: RunView, event: TurnStarted) -> Outcome | Refusal:
+    if view.state not in (RunState.STARTING, RunState.STOPPING):
+        return Refusal("store_unavailable", "run state changed before start")
+    if not view.worktree_ready:
+        # The checkout is what a snapshot captures and what the worker edits,
+        # so no turn runs before the worktree check verified it.
+        return Refusal("invalid_transition", "run has no verified worktree")
+    turn = view.launching_turn
+    if turn is None or turn.turn_id != event.turn_id:
+        return Refusal("invalid_transition", "run has no turn to start")
+    # A stop that arrived first keeps the run stopping: the driver stops the
+    # worker it just started.
+    stopping = view.state is RunState.STOPPING
+    return Outcome(
+        run_state=RunState.STOPPING if stopping else RunState.RUNNING,
+        turns=(
+            TurnChange(turn_id=turn.turn_id, seq=turn.seq, state=TurnState.RUNNING),
+        ),
+        events=("run.started", "message.user"),
+    )
+
+
+def _request_stop(view: RunView) -> Outcome | Refusal:
+    state = view.state
+    if state is RunState.QUEUED:
+        # No daemon thread holds a queued run, so the stop settles it here.
+        return _settled(view, run_state=RunState.STOPPED, snapshot_status=None)
+    if state in (RunState.STARTING, RunState.RUNNING):
+        return Outcome(run_state=RunState.STOPPING)
+    if state is RunState.STOPPING:
+        # The driver already has it; the caller waits for the settle.
+        return Outcome()
+    if state is RunState.STOPPED:
+        if view.worktree_ready and not view.has_verified_revision:
+            return Refusal(
+                "run_failed", "stopped run does not have a verified snapshot"
+            )
+        return Outcome()
+    if state is RunState.COMPLETED:
+        return Refusal("run_already_completed", "run already completed")
+    if state is RunState.INTERRUPTED:
+        return Refusal("run_interrupted", "run is already interrupted")
+    return Refusal(view.failure_reason or "run_failed", "run already failed")
+
+
+def _report_turn(view: RunView, event: TurnReported) -> Outcome | Refusal:
+    turn = view.settling_turn
+    if turn is None or turn.turn_id != event.turn_id:
+        return Refusal("store_unavailable", "turn state changed before settlement")
+    if view.state is RunState.STOPPING:
+        run_state = RunState.STOPPED
+    elif view.state is RunState.RUNNING and not event.stopped:
+        run_state = RunState.COMPLETED
+    else:
+        return Refusal("store_unavailable", "run state changed before settlement")
+    return _settled(view, run_state=run_state, snapshot_status=SnapshotStatus.VERIFIED)
+
+
+def apply(view: RunView, event: Event) -> Outcome | Refusal:
+    """What this event changes about this run, or why it cannot."""
+    if view.state is None:
+        if isinstance(event, RunCreated):
+            return Outcome(
+                run_state=RunState.QUEUED,
+                snapshot_status=SnapshotStatus.PENDING,
+                resumable=0,
+                worktree_ready=0,
+                new_turn=TurnState.QUEUED,
+                events=("run.queued",),
+            )
+        return NO_RUN
+    if isinstance(event, RunCreated):
+        return Refusal("run_exists", "run already exists")
+    if isinstance(event, RunClaimed):
+        if view.state is not RunState.QUEUED:
+            return Refusal("not_queued", "run is no longer queued")
+        return Outcome(run_state=RunState.STARTING)
+    if isinstance(event, WorktreeVerified):
+        if view.state not in (RunState.STARTING, RunState.STOPPING):
+            return Refusal(
+                "store_unavailable", "run state changed before its worktree was ready"
+            )
+        return Outcome(worktree_ready=1)
+    if isinstance(event, TurnStarted):
+        return _start_turn(view, event)
+    if isinstance(event, StopRequested):
+        return _request_stop(view)
+    if isinstance(event, TurnReported):
+        return _report_turn(view, event)
+    if isinstance(event, DriverFailed):
+        if view.state not in ACTIVE_RUN_STATES:
+            return Refusal("store_unavailable", "run settled before it failed")
+        return _settled(
+            view,
+            run_state=RunState.FAILED,
+            snapshot_status=SnapshotStatus.FAILED,
+            reason=event.code,
+        )
+    return _recover(view, event)

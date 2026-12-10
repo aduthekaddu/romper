@@ -16,26 +16,27 @@ from pathlib import Path
 from romper.runs import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     RunError,
+    transitions,
     valid_idempotency_key,
     valid_sha40,
 )
 from romper.runs.layout import DATABASE, RunsLayout
+from romper.runs.transitions import (
+    Outcome,
+    Refusal,
+    RunState,
+    RunView,
+    SnapshotStatus,
+    TurnState,
+    TurnView,
+)
 
 DB_SIDECARS = (f"{DATABASE}-wal", f"{DATABASE}-shm", f"{DATABASE}-journal")
 LOCAL_CLI_ACTOR = "local-cli"
 BUSY_TIMEOUT_MS = 10_000
 BUSY_RETRY_SECONDS = 10.0
-RUN_STATES = (
-    "queued",
-    "starting",
-    "running",
-    "stopping",
-    "completed",
-    "interrupted",
-    "stopped",
-    "failed",
-)
-ACTIVE_RUN_STATES = frozenset({"queued", "starting", "running", "stopping"})
+RUN_STATES = tuple(state.value for state in RunState)
+ACTIVE_RUN_STATES = frozenset(transitions.ACTIVE_RUN_STATES)
 SCHEMA_VERSION = 1
 # The only worker 3B runs. runs.worker has no CHECK, so 3C can add one.
 FIXTURE_WORKER = "fixture"
@@ -406,6 +407,15 @@ def _monotonic_timestamp(
     return candidate if floor_dt == candidate_dt else floor_dt.isoformat()
 
 
+def _later(candidate: str, floor: str) -> str:
+    """The later of two timestamps this store wrote."""
+    candidate_dt = _parse_utc_timestamp(candidate)
+    floor_dt = _parse_utc_timestamp(floor)
+    if candidate_dt is None or floor_dt is None:
+        return candidate
+    return candidate if candidate_dt >= floor_dt else floor
+
+
 def _failure_reason(conn: sqlite3.Connection, run_id: str) -> str:
     row = conn.execute(
         """
@@ -427,34 +437,178 @@ def _failure_reason(conn: sqlite3.Connection, run_id: str) -> str:
     return reason if isinstance(reason, str) and reason else "run_failed"
 
 
-def _stop_queued_run(
-    conn: sqlite3.Connection, run_id: str, requested_at: str
-) -> dict[str, object]:
-    """Settle a queued run as stopped. It never started, so it has no worktree,
-    no snapshot, and cannot resume."""
-    finished_at = _monotonic_timestamp(conn, run_id, requested_at)
-    conn.execute(
-        "UPDATE runs SET state = 'stopped', resumable = 0, finished_at = ? "
-        "WHERE run_id = ?",
-        (finished_at, run_id),
-    )
-    turn_id = conn.execute(
-        "SELECT turn_id FROM turns WHERE run_id = ? AND seq = 1", (run_id,)
-    ).fetchone()["turn_id"]
-    conn.execute(
-        "UPDATE turns SET state = 'stopped', finished_at = ? WHERE turn_id = ?",
-        (finished_at, turn_id),
-    )
-    row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-    _insert_event(
-        conn,
+def _unsupported(run_id: str, state: object) -> RunError:
+    return RunError(
+        "store_unavailable",
+        "run has an unsupported state",
         run_id=run_id,
-        turn_id=turn_id,
-        event_type="run.finished",
-        created_at=finished_at,
-        payload={"status": "stopped", "snapshot_status": row["snapshot_status"]},
+        state=str(state),
     )
-    return _serialize_run(row)
+
+
+def _read_view(conn: sqlite3.Connection, run_id: str) -> RunView:
+    """What the transition table judges this run's next event against, read
+    inside the write transaction that will apply it."""
+    row = conn.execute(
+        """
+        SELECT state, snapshot_status, worktree_ready, base_sha, revision_sha,
+               tree_sha
+        FROM runs WHERE run_id = ?
+        """,
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        return RunView(state=None)
+    try:
+        state = RunState(str(row["state"]))
+        snapshot_status = SnapshotStatus(str(row["snapshot_status"]))
+    except ValueError:
+        raise _unsupported(run_id, row["state"]) from None
+    turns = []
+    for turn_row in conn.execute(
+        "SELECT turn_id, seq, state FROM turns WHERE run_id = ? ORDER BY seq",
+        (run_id,),
+    ).fetchall():
+        try:
+            turn_state = TurnState(str(turn_row["state"]))
+        except ValueError:
+            raise _unsupported(run_id, turn_row["state"]) from None
+        turns.append(
+            TurnView(
+                turn_id=int(turn_row["turn_id"]),
+                seq=int(turn_row["seq"]),
+                state=turn_state,
+            )
+        )
+    active = [turn for turn in turns if turn.state in transitions.ACTIVE_TURN_STATES]
+    if len(active) > 1:
+        raise _unsupported(run_id, row["state"])
+    return RunView(
+        state=state,
+        snapshot_status=snapshot_status,
+        worktree_ready=bool(row["worktree_ready"]),
+        has_verified_revision=(
+            snapshot_status is SnapshotStatus.VERIFIED
+            and valid_sha40(row["base_sha"])
+            and valid_sha40(row["revision_sha"])
+            and valid_sha40(row["tree_sha"])
+        ),
+        active_turn=active[0] if active else None,
+        queued_turns=tuple(turn for turn in turns if turn.state is TurnState.QUEUED),
+        failure_reason=(
+            _failure_reason(conn, run_id) if state is RunState.FAILED else None
+        ),
+    )
+
+
+def _write_outcome(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    view: RunView,
+    outcome: Outcome,
+    at: str | None = None,
+    revision: tuple[str, str] | None = None,
+    events: tuple[tuple[str, str, dict[str, object]], ...] = (),
+) -> None:
+    """Write one outcome of the transition table. The only place a run's or a
+    turn's state changes.
+
+    Every update is guarded on the state the view read, so a writer that lost
+    its race writes nothing. The events the outcome names are written in the
+    same transaction, so no settled run is left without its `run.finished`.
+
+    W1 belongs here too: a turn that leaves `queued`, or a steer that leaves
+    `pending`, loses its raw prompt text. Those columns arrive with schema v2,
+    so there is nothing to clear yet.
+    """
+    if tuple(event[0] for event in events) != outcome.events:
+        raise ValueError(
+            f"outcome needs events {outcome.events}, "
+            f"not {tuple(event[0] for event in events)}"
+        )
+    columns: list[str] = []
+    params: list[object] = []
+    if outcome.run_state is not None:
+        columns.append("state = ?")
+        params.append(outcome.run_state.value)
+    if outcome.worktree_ready is not None:
+        columns.append("worktree_ready = ?")
+        params.append(outcome.worktree_ready)
+    if outcome.snapshot_status is not None:
+        columns.append("snapshot_status = ?")
+        params.append(outcome.snapshot_status.value)
+    if outcome.resumable is not None:
+        columns.append("resumable = ?")
+        params.append(outcome.resumable)
+    if revision is not None:
+        columns += ["revision_sha = ?", "tree_sha = ?"]
+        params += [revision[0], revision[1]]
+    elif outcome.clears_revision:
+        columns += ["revision_sha = NULL", "tree_sha = NULL"]
+    if at is not None:
+        if outcome.settles_run:
+            columns.append("finished_at = ?")
+            params.append(at)
+        elif outcome.starts_turn:
+            columns.append("started_at = ?")
+            params.append(at)
+    if columns:
+        cursor = conn.execute(
+            f"UPDATE runs SET {', '.join(columns)} WHERE run_id = ? AND state = ?",
+            (*params, run_id, str(view.state)),
+        )
+        if cursor.rowcount != 1:
+            raise RunError(
+                "store_unavailable", "run state changed before its outcome was written"
+            )
+    known = {turn.turn_id: turn for turn in view.queued_turns}
+    if view.active_turn is not None:
+        known[view.active_turn.turn_id] = view.active_turn
+    for change in outcome.turns:
+        turn = known.get(change.turn_id)
+        if turn is None:
+            raise RunError("store_unavailable", "run has no such turn")
+        turn_columns = ["state = ?"]
+        turn_params: list[object] = [change.state.value]
+        if at is not None:
+            turn_columns.append(
+                "started_at = ?"
+                if change.state is TurnState.RUNNING
+                else "finished_at = ?"
+            )
+            turn_params.append(at)
+        cursor = conn.execute(
+            f"UPDATE turns SET {', '.join(turn_columns)} "
+            "WHERE turn_id = ? AND run_id = ? AND state = ?",
+            (*turn_params, change.turn_id, run_id, turn.state.value),
+        )
+        if cursor.rowcount != 1:
+            raise RunError(
+                "store_unavailable", "turn state changed before its outcome was written"
+            )
+    settling = view.settling_turn
+    event_turn: int | None = None
+    if settling is not None:
+        event_turn = settling.turn_id
+    elif outcome.turns:
+        event_turn = outcome.turns[0].turn_id
+    for event_type, created_at, payload in events:
+        _insert_event(
+            conn,
+            run_id=run_id,
+            turn_id=event_turn,
+            event_type=event_type,
+            created_at=created_at,
+            payload=payload,
+        )
+
+
+def _refuse(refusal: Refusal) -> RunError:
+    """The error a caller the daemon owns raises for a refusal. A run it holds
+    cannot disappear, so a missing run is a broken store, not a bad request."""
+    code = "store_unavailable" if refusal.code == "run_not_found" else refusal.code
+    return RunError(code, refusal.message)
 
 
 def _schema_is_new(conn: sqlite3.Connection) -> bool:
@@ -723,6 +877,14 @@ class RunStore:
                         claimed=False,
                         replayed_run=replayed_run,
                     )
+            created = transitions.apply(
+                _read_view(conn, run_id), transitions.RunCreated()
+            )
+            if isinstance(created, Refusal):
+                raise _refuse(created)
+            assert created.run_state is not None
+            assert created.snapshot_status is not None
+            assert created.new_turn is not None
             conn.execute(
                 """
                 INSERT INTO runs (
@@ -732,7 +894,7 @@ class RunStore:
                     worker
                 )
                 VALUES (
-                    ?, ?, ?, 'queued', 'pending', 0, 0, ?, ?, NULL, NULL, ?, NULL, NULL,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL,
                     ?
                 )
                 """,
@@ -740,6 +902,10 @@ class RunStore:
                     run_id,
                     repo,
                     agent,
+                    created.run_state.value,
+                    created.snapshot_status.value,
+                    created.resumable,
+                    created.worktree_ready,
                     worktree,
                     base_sha,
                     created_at,
@@ -752,10 +918,11 @@ class RunStore:
                     run_id, seq, state, created_at, started_at, finished_at,
                     prompt_length, prompt_sha256
                 )
-                VALUES (?, 1, 'queued', ?, NULL, NULL, ?, ?)
+                VALUES (?, 1, ?, ?, NULL, NULL, ?, ?)
                 """,
                 (
                     run_id,
+                    created.new_turn.value,
                     created_at,
                     prompt_digest["length"],
                     prompt_digest["sha256"],
@@ -849,13 +1016,11 @@ class RunStore:
     def claim_run(self, run_id: str) -> RunClaim | None:
         """Move a queued daemon run to starting. None if it is no longer queued."""
         with self._write_tx() as conn:
-            cursor = conn.execute(
-                "UPDATE runs SET state = 'starting' WHERE run_id = ? "
-                "AND state = 'queued'",
-                (run_id,),
-            )
-            if cursor.rowcount != 1:
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(view, transitions.RunClaimed())
+            if isinstance(outcome, Refusal):
                 return None
+            _write_outcome(conn, run_id=run_id, view=view, outcome=outcome)
             row = conn.execute(
                 """
                 SELECT runs.repo, runs.worker, runs.base_sha, runs.created_at,
@@ -881,16 +1046,11 @@ class RunStore:
 
     def mark_worktree_ready(self, run_id: str) -> None:
         with self._write_tx() as conn:
-            cursor = conn.execute(
-                "UPDATE runs SET worktree_ready = 1 WHERE run_id = ? "
-                "AND state IN ('starting', 'stopping')",
-                (run_id,),
-            )
-            if cursor.rowcount != 1:
-                raise RunError(
-                    "store_unavailable",
-                    "run state changed before its worktree was ready",
-                )
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(view, transitions.WorktreeVerified())
+            if isinstance(outcome, Refusal):
+                raise _refuse(outcome)
+            _write_outcome(conn, run_id=run_id, view=view, outcome=outcome)
 
     def mark_running(
         self,
@@ -903,50 +1063,33 @@ class RunStore:
         prompt_digest: dict[str, int | str],
     ) -> dict[str, object]:
         with self._write_tx() as conn:
-            existing = conn.execute(
-                "SELECT state FROM runs WHERE run_id = ?", (run_id,)
-            ).fetchone()
-            if existing is None:
-                raise RunError("run_not_found", "run was not found")
-            current_state = str(existing["state"])
-            if current_state not in ("queued", "starting", "stopping"):
-                raise RunError("store_unavailable", "run state changed before start")
-            next_state = "stopping" if current_state == "stopping" else "running"
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(view, transitions.TurnStarted(turn_id=turn_id))
+            if isinstance(outcome, Refusal):
+                raise _refuse(outcome)
             effective_started_at = _monotonic_timestamp(conn, run_id, started_at)
-            cursor = conn.execute(
-                """
-                UPDATE runs
-                SET state = ?, worktree_ready = 1, started_at = ?
-                WHERE run_id = ? AND state = ?
-                """,
-                (next_state, effective_started_at, run_id, current_state),
+            # The user message follows the start, so it never predates it.
+            effective_message_at = _later(
+                _monotonic_timestamp(conn, run_id, message_at), effective_started_at
             )
-            if cursor.rowcount != 1:
-                raise RunError("store_unavailable", "run state changed before start")
-            conn.execute(
-                """
-                UPDATE turns
-                SET state = 'running', started_at = ?
-                WHERE turn_id = ? AND run_id = ?
-                """,
-                (effective_started_at, turn_id, run_id),
-            )
-            _insert_event(
+            _write_outcome(
                 conn,
                 run_id=run_id,
-                turn_id=turn_id,
-                event_type="run.started",
-                created_at=effective_started_at,
-                payload={"base_sha": base_sha},
-            )
-            effective_message_at = _monotonic_timestamp(conn, run_id, message_at)
-            _insert_event(
-                conn,
-                run_id=run_id,
-                turn_id=turn_id,
-                event_type="message.user",
-                created_at=effective_message_at,
-                payload={"delivery": "initial", "prompt": prompt_digest},
+                view=view,
+                outcome=outcome,
+                at=effective_started_at,
+                events=(
+                    (
+                        "run.started",
+                        effective_started_at,
+                        {"base_sha": base_sha},
+                    ),
+                    (
+                        "message.user",
+                        effective_message_at,
+                        {"delivery": "initial", "prompt": prompt_digest},
+                    ),
+                ),
             )
             row = conn.execute(
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
@@ -972,76 +1115,53 @@ class RunStore:
         if not self._has_verified_read_db():
             raise RunError("run_not_found", "run was not found")
         with self._write_tx() as conn:
-            row = conn.execute(
-                "SELECT * FROM runs WHERE run_id = ?",
-                (run_id,),
-            ).fetchone()
-            if row is None:
+            view = _read_view(conn, run_id)
+            if view.state is None:
                 raise RunError("run_not_found", "run was not found")
-            state = str(row["state"])
-            if state == "stopped":
-                # A run stopped before it started has no worktree to snapshot.
-                if int(row["worktree_ready"]) == 1 and (
-                    str(row["snapshot_status"]) != "verified"
-                    or not valid_sha40(row["base_sha"])
-                    or not valid_sha40(row["revision_sha"])
-                    or not valid_sha40(row["tree_sha"])
-                ):
-                    raise RunError(
-                        "run_failed",
-                        f"stopped run {run_id} does not have a verified snapshot",
-                        run_id=run_id,
-                        state=state,
+            outcome = transitions.apply(view, transitions.StopRequested())
+            if isinstance(outcome, Refusal):
+                raise RunError(
+                    outcome.code,
+                    f"run {run_id}: {outcome.message}",
+                    run_id=run_id,
+                    state=view.state.value,
+                )
+            if outcome.changes_nothing:
+                # Already stopped, or already stopping with the driver on it.
+                if view.state is RunState.STOPPED:
+                    row = conn.execute(
+                        "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+                    ).fetchone()
+                    return StopRequestResult(
+                        settled_run=_serialize_run(row), needs_wait=False
                     )
-                return StopRequestResult(
-                    settled_run=_serialize_run(row),
-                    needs_wait=False,
-                )
-            if state == "completed":
-                raise RunError(
-                    "run_already_completed",
-                    f"run {run_id} already completed",
-                    run_id=run_id,
-                    state=state,
-                )
-            if state == "interrupted":
-                raise RunError(
-                    "run_interrupted",
-                    f"run {run_id} is already interrupted",
-                    run_id=run_id,
-                    state=state,
-                )
-            if state == "failed":
-                raise RunError(
-                    _failure_reason(conn, run_id),
-                    f"run {run_id} already failed",
-                    run_id=run_id,
-                    state=state,
-                )
-            if state == "queued":
-                # No daemon thread holds a queued run, so stop settles it here.
-                return StopRequestResult(
-                    settled_run=_stop_queued_run(conn, run_id, requested_at),
-                    needs_wait=False,
-                )
-            if state in ("starting", "running"):
-                conn.execute(
-                    """
-                    UPDATE runs
-                    SET state = 'stopping'
-                    WHERE run_id = ? AND state IN ('starting', 'running')
-                    """,
-                    (run_id,),
-                )
                 return StopRequestResult(needs_wait=True)
-            if state == "stopping":
+            if not outcome.settles_run:
+                _write_outcome(conn, run_id=run_id, view=view, outcome=outcome)
                 return StopRequestResult(needs_wait=True)
-            raise RunError(
-                "store_unavailable",
-                "run has an unsupported state",
+            # No daemon thread holds a queued run, so the stop settles it here.
+            finished_at = _monotonic_timestamp(conn, run_id, requested_at)
+            _write_outcome(
+                conn,
                 run_id=run_id,
-                state=state,
+                view=view,
+                outcome=outcome,
+                at=finished_at,
+                events=(
+                    (
+                        "run.finished",
+                        finished_at,
+                        {
+                            "status": outcome.run_state.value,
+                            "snapshot_status": view.snapshot_status.value,
+                        },
+                    ),
+                ),
             )
+            row = conn.execute(
+                "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            return StopRequestResult(settled_run=_serialize_run(row), needs_wait=False)
 
     def read_run_for_stop(self, run_id: str) -> tuple[dict[str, object], str | None]:
         try:
@@ -1102,72 +1222,34 @@ class RunStore:
         if not valid_sha40(revision_sha) or not valid_sha40(tree_sha):
             raise RunError("git_failed", "snapshot identifiers are invalid")
         with self._write_tx() as conn:
-            existing = conn.execute(
-                "SELECT state FROM runs WHERE run_id = ?",
-                (run_id,),
-            ).fetchone()
-            if existing is None:
-                raise RunError("store_unavailable", "run disappeared before settlement")
-            current_state = str(existing["state"])
-            if current_state == "stopping":
-                target_state = "stopped"
-            elif current_state == "running" and not force_stopped:
-                target_state = "completed"
-            else:
-                raise RunError(
-                    "store_unavailable", "run state changed before settlement"
-                )
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(
+                view,
+                transitions.TurnReported(turn_id=turn_id, stopped=force_stopped),
+            )
+            if isinstance(outcome, Refusal):
+                raise _refuse(outcome)
+            assert outcome.run_state is not None
             effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
-            cursor = conn.execute(
-                """
-                UPDATE runs
-                SET state = ?,
-                    snapshot_status = 'verified',
-                    resumable = 1,
-                    revision_sha = ?,
-                    tree_sha = ?,
-                    finished_at = ?
-                WHERE run_id = ? AND state = ?
-                """,
-                (
-                    target_state,
-                    revision_sha,
-                    tree_sha,
-                    effective_finished_at,
-                    run_id,
-                    current_state,
-                ),
-            )
-            if cursor.rowcount != 1:
-                raise RunError(
-                    "store_unavailable", "run state changed before settlement"
-                )
-            turn_cursor = conn.execute(
-                """
-                UPDATE turns
-                SET state = ?, finished_at = ?
-                WHERE turn_id = ?
-                  AND run_id = ?
-                  AND state IN ('queued', 'running', 'interrupting')
-                """,
-                (target_state, effective_finished_at, turn_id, run_id),
-            )
-            if turn_cursor.rowcount != 1:
-                raise RunError(
-                    "store_unavailable", "turn state changed before settlement"
-                )
-            _insert_event(
+            _write_outcome(
                 conn,
                 run_id=run_id,
-                turn_id=turn_id,
-                event_type="run.finished",
-                created_at=effective_finished_at,
-                payload={
-                    "status": target_state,
-                    "snapshot_status": "verified",
-                    "revision_sha": revision_sha,
-                    "tree_sha": tree_sha,
-                },
+                view=view,
+                outcome=outcome,
+                at=effective_finished_at,
+                revision=(revision_sha, tree_sha),
+                events=(
+                    (
+                        "run.finished",
+                        effective_finished_at,
+                        {
+                            "status": outcome.run_state.value,
+                            "snapshot_status": "verified",
+                            "revision_sha": revision_sha,
+                            "tree_sha": tree_sha,
+                        },
+                    ),
+                ),
             )
             row = conn.execute(
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
@@ -1184,44 +1266,34 @@ class RunStore:
         turn_id: int,
         reason: str,
         finished_at: str,
-        snapshot_status: str = "failed",
     ) -> None:
         with self._write_tx() as conn:
-            effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
-            cursor = conn.execute(
-                """
-                UPDATE runs
-                SET state = 'failed',
-                    snapshot_status = ?,
-                    resumable = 0,
-                    revision_sha = NULL,
-                    tree_sha = NULL,
-                    finished_at = ?
-                WHERE run_id = ? AND state IN ('queued', 'starting', 'running', 'stopping')
-                """,
-                (snapshot_status, effective_finished_at, run_id),
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(
+                view, transitions.DriverFailed(turn_id=turn_id, code=reason)
             )
-            if cursor.rowcount != 1:
+            if isinstance(outcome, Refusal):
+                # A run that settled already keeps its committed row.
                 return
-            conn.execute(
-                """
-                UPDATE turns
-                SET state = 'failed', finished_at = ?
-                WHERE turn_id = ? AND run_id = ?
-                """,
-                (effective_finished_at, turn_id, run_id),
-            )
-            _insert_event(
+            assert outcome.snapshot_status is not None
+            effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
+            _write_outcome(
                 conn,
                 run_id=run_id,
-                turn_id=turn_id,
-                event_type="run.finished",
-                created_at=effective_finished_at,
-                payload={
-                    "status": "failed",
-                    "reason": reason,
-                    "snapshot_status": snapshot_status,
-                },
+                view=view,
+                outcome=outcome,
+                at=effective_finished_at,
+                events=(
+                    (
+                        "run.finished",
+                        effective_finished_at,
+                        {
+                            "status": "failed",
+                            "reason": reason,
+                            "snapshot_status": outcome.snapshot_status.value,
+                        },
+                    ),
+                ),
             )
 
     def settle_recovered_run(
@@ -1229,84 +1301,62 @@ class RunStore:
         *,
         run_id: str,
         turn_id: int,
-        state: str,
-        snapshot_status: str,
-        resumable: int,
+        drain: transitions.Drain,
+        snapshot: transitions.Snapshot,
         finished_at: str,
         revision_sha: str | None = None,
         tree_sha: str | None = None,
         reason: str | None = None,
         before_commit: Callable[[], None] | None = None,
     ) -> None:
-        """Write what crash recovery decided for one active run."""
+        """Write what a daemon start or shutdown decided for one active run.
+
+        The caller already asked the transition table what this means, so that
+        it could record the decision first. The table is asked again here,
+        inside the write transaction, so the row is written against the state
+        it really has.
+        """
         if revision_sha is not None and (
             not valid_sha40(revision_sha) or not valid_sha40(tree_sha)
         ):
             raise RunError("git_failed", "snapshot identifiers are invalid")
         with self._write_tx() as conn:
-            existing = conn.execute(
-                "SELECT state FROM runs WHERE run_id = ?", (run_id,)
-            ).fetchone()
-            if existing is None:
-                raise RunError("store_unavailable", "run disappeared before recovery")
-            current_state = str(existing["state"])
-            if current_state not in ACTIVE_RUN_STATES:
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(
+                view,
+                transitions.RecoveryObserved(drain=drain, snapshot=snapshot),
+            )
+            if isinstance(outcome, Refusal):
                 raise RunError("store_unavailable", "run settled before recovery")
+            if outcome.changes_nothing:
+                return
+            assert outcome.run_state is not None
+            assert outcome.snapshot_status is not None
+            keeps_revision = (
+                outcome.snapshot_status is SnapshotStatus.VERIFIED
+                and revision_sha is not None
+                and tree_sha is not None
+            )
             effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
-            cursor = conn.execute(
-                """
-                UPDATE runs
-                SET state = ?,
-                    snapshot_status = ?,
-                    resumable = ?,
-                    revision_sha = ?,
-                    tree_sha = ?,
-                    finished_at = ?
-                WHERE run_id = ? AND state = ?
-                """,
-                (
-                    state,
-                    snapshot_status,
-                    resumable,
-                    revision_sha,
-                    tree_sha,
-                    effective_finished_at,
-                    run_id,
-                    current_state,
-                ),
-            )
-            if cursor.rowcount != 1:
-                raise RunError("store_unavailable", "run state changed during recovery")
-            turn_cursor = conn.execute(
-                """
-                UPDATE turns
-                SET state = ?, finished_at = ?
-                WHERE turn_id = ?
-                  AND run_id = ?
-                  AND state IN ('queued', 'running', 'interrupting')
-                """,
-                (state, effective_finished_at, turn_id, run_id),
-            )
-            if turn_cursor.rowcount != 1:
-                raise RunError(
-                    "store_unavailable", "turn state changed during recovery"
-                )
             payload: dict[str, object] = {
-                "status": state,
-                "snapshot_status": snapshot_status,
+                "status": outcome.run_state.value,
+                "snapshot_status": outcome.snapshot_status.value,
             }
             if reason is not None:
                 payload["reason"] = reason
-            if revision_sha is not None:
+            if keeps_revision:
                 payload["revision_sha"] = revision_sha
                 payload["tree_sha"] = tree_sha
-            _insert_event(
+            _write_outcome(
                 conn,
                 run_id=run_id,
-                turn_id=turn_id,
-                event_type="run.finished",
-                created_at=effective_finished_at,
-                payload=payload,
+                view=view,
+                outcome=outcome,
+                at=effective_finished_at,
+                revision=(
+                    (str(revision_sha), str(tree_sha)) if keeps_revision else None
+                ),
+                events=(("run.finished", effective_finished_at, payload),),
             )
             if before_commit is not None:
                 before_commit()
