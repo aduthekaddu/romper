@@ -77,16 +77,16 @@ class ShutdownExpired(BaseException):
 class Shutdown:
     """Whether this daemon has been asked to stop, and what time it has left.
 
-    The handler reports STOPPING=1 and starts the budget itself, because the
+    The handler starts the budget and reports STOPPING=1 itself, because the
     unit's stop timeout runs from the signal: a daemon that reported when it
-    next came up for air would report by whatever it was doing. It then sets
-    the budget's timer, which is the only bound a stop has. Every reader polls
-    the flag; nothing waits on it.
+    next came up for air would report by whatever it was doing. The budget's
+    timer is the only bound a stop has. Every reader polls the flag; nothing
+    waits on it.
 
     A run thread commits a finished turn under `lock`, and the flag is set
-    under it too. So a turn either committed before the stop, and stays
-    completed, or leaves its run to the stop, which settles it by the table
-    a restart applies (invariant 5).
+    under it too, before STOPPING=1 goes out. So a turn either committed
+    before the stop, and stays completed, or leaves its run to the stop,
+    which settles it by the table a restart applies (invariant 5).
 
     The timer never ends a settle between its audit record and its commit:
     that would leave a record of an ending the row never took, and the next
@@ -107,10 +107,12 @@ class Shutdown:
         if self.deadline:
             return
         self.deadline = time.monotonic() + self.budget
-        _notify("STOPPING=1")
         signal.setitimer(signal.ITIMER_REAL, self.budget)
+        # The stop takes effect here, before anyone can see STOPPING=1, so no
+        # turn commits after the daemon reported that it is stopping.
         with self.lock:
             self.requested = True
+        _notify("STOPPING=1")
 
     def expire(self, *_unused: object) -> None:
         if self.spent:
