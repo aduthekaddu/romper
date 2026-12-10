@@ -794,6 +794,125 @@ def test_store_refuses_a_schema_version_its_wal_alone_carries(
     assert wal_path.read_bytes() == wal_before
 
 
+def _append_page_one_frame(
+    wal: Path, database: Path, *, version: int, commit: bool
+) -> None:
+    """Append to a write-ahead log one well-formed frame of page one that
+    names `version`. Without `commit` no commit mark is set, as a writer that
+    died inside its transaction leaves one. Its salts and checksum chain
+    continue the log's own, so only the commit mark tells SQLite whether the
+    frame counts."""
+    log = wal.read_bytes()
+    order = "big" if int.from_bytes(log[:4], "big") & 1 else "little"
+    page_size = int.from_bytes(log[8:12], "big")
+    frames = (len(log) - 32) // (24 + page_size)
+    chain = (
+        log[24:32]
+        if frames == 0
+        else log[32 + frames * (24 + page_size) - page_size - 8 :][:8]
+    )
+    first, second = int.from_bytes(chain[:4], "big"), int.from_bytes(chain[4:], "big")
+    page = bytearray(database.read_bytes()[:page_size])
+    page[60:64] = version.to_bytes(4, "big")
+    pages = len(database.read_bytes()) // page_size if commit else 0
+    head = (1).to_bytes(4, "big") + pages.to_bytes(4, "big")
+    body = head + bytes(page)
+    for offset in range(0, len(body), 8):
+        first = (
+            first + int.from_bytes(body[offset : offset + 4], order) + second
+        ) % 2**32
+        second = (
+            second + int.from_bytes(body[offset + 4 : offset + 8], order) + first
+        ) % 2**32
+    checksum = first.to_bytes(4, "big") + second.to_bytes(4, "big")
+    wal.write_bytes(log + head + log[16:24] + checksum + bytes(page))
+
+
+def _plant_v1_store_whose_log_names_v2(
+    runs_env: LocalRunsEnv, seed_dir: Path, shape: str
+) -> None:
+    """A version 1 runs database romper made, whose write-ahead log carries
+    a page one naming version 2 that no committed transaction holds: written
+    and never committed, or committed and then overwritten by a later commit
+    of version 1."""
+    with _held_daemon_lock(runs_env):
+        created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-WAL-SHAPE"))
+    assert created.returncode == 0, _cli_output(created)
+    database = runs_env.state_dir / "runs.sqlite3"
+    seed_dir.mkdir(parents=True)
+    seed = seed_dir / database.name
+    seed.write_bytes(database.read_bytes())
+    reader = sqlite3.connect(seed)
+    writer = sqlite3.connect(seed, isolation_level=None)
+    try:
+        reader.execute("SELECT COUNT(*) FROM runs").fetchone()
+        if shape == "superseded":
+            writer.execute("PRAGMA user_version = 2")
+        writer.execute("PRAGMA user_version = 1")
+        writer.close()
+        if shape == "uncommitted":
+            # The same frame with a commit mark is a committed version 2, so
+            # the frame is one SQLite reads, not one it discards as damaged.
+            control = seed_dir / "control"
+            control.mkdir()
+            for suffix in ("", "-wal"):
+                (control / f"{seed.name}{suffix}").write_bytes(
+                    seed.with_name(f"{seed.name}{suffix}").read_bytes()
+                )
+            control_db = control / seed.name
+            _append_page_one_frame(
+                control.joinpath(f"{seed.name}-wal"), control_db, version=2, commit=True
+            )
+            check = sqlite3.connect(f"{control_db.as_uri()}?mode=ro", uri=True)
+            try:
+                assert check.execute("PRAGMA user_version").fetchone()[0] == 2
+            finally:
+                check.close()
+            _append_page_one_frame(
+                seed.with_name(f"{seed.name}-wal"), seed, version=2, commit=False
+            )
+        # The reader holds the log open, so the writer's close left it there.
+        for suffix in ("", "-wal"):
+            target = database.with_name(f"{database.name}{suffix}")
+            target.write_bytes(seed.with_name(f"{seed.name}{suffix}").read_bytes())
+            target.chmod(0o600)
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("shape", ["uncommitted", "superseded"])
+def test_store_opens_a_v1_store_whose_log_names_v2_in_no_commit(
+    runs_env: LocalRunsEnv, tmp_path: Path, shape: str
+) -> None:
+    """Q7 refuses the version the last committed transaction holds, not a
+    page the log carries. A version 2 page one that no commit holds leaves a
+    version 1 store, which a read that must rebuild the log index first, and
+    a create, both open."""
+    _plant_v1_store_whose_log_names_v2(runs_env, tmp_path / "seed", shape)
+
+    observer = tmp_path / "readonly-recovery.jsonl"
+    listed = subprocess.run(
+        [
+            *_fault_launcher("readonly_recovery", observer),
+            "run",
+            "list",
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert listed.returncode == 0, _cli_output(listed)
+    assert len(json.loads(listed.stdout)["runs"]) == 1, listed.stdout
+    with _held_daemon_lock(runs_env):
+        created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-WAL-V1-OPENS"))
+    assert created.returncode == 0, _cli_output(created)
+
+
 def test_daemon_settles_a_run_its_own_thread_left_active(
     runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:
