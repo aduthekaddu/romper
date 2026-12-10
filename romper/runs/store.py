@@ -38,9 +38,6 @@ RUN_STATES = (
 )
 ACTIVE_RUN_STATES = frozenset({"queued", "starting", "running", "stopping"})
 SCHEMA_VERSION = 1
-# SQLite's file header, and where it keeps user_version inside it.
-SQLITE_HEADER_BYTES = 100
-SQLITE_USER_VERSION_OFFSET = 60
 # The only worker 3B runs. runs.worker has no CHECK, so 3C can add one.
 FIXTURE_WORKER = "fixture"
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
@@ -220,33 +217,6 @@ def _needs_wal_recovery(error: sqlite3.OperationalError) -> bool:
     return getattr(error, "sqlite_errorname", "") == "SQLITE_READONLY_RECOVERY"
 
 
-def _check_header_schema_version(database: Path) -> None:
-    """Refuse a database whose header names another schema version.
-
-    SQLite keeps `user_version` at a fixed offset in the file header, so this
-    reads it without opening the database. It is the check that is left when
-    SQLite will not read the database read-only until a writer rebuilds the
-    WAL index. A header too short to hold a version belongs to a database with
-    no schema.
-    """
-    try:
-        with open(database, "rb") as handle:
-            header = handle.read(SQLITE_HEADER_BYTES)
-    except OSError:
-        raise RunError("store_unavailable", "runs database could not be read") from None
-    if len(header) < SQLITE_HEADER_BYTES:
-        return
-    version = int.from_bytes(
-        header[SQLITE_USER_VERSION_OFFSET : SQLITE_USER_VERSION_OFFSET + 4], "big"
-    )
-    if version != SCHEMA_VERSION:
-        raise RunError(
-            "store_unavailable",
-            f"runs database has schema version {version}; this romper reads "
-            f"version {SCHEMA_VERSION}",
-        )
-
-
 def _open_read_tx(database: Path) -> sqlite3.Connection:
     """Open one read-only transaction on the runs database."""
     conn = sqlite3.connect(
@@ -287,15 +257,14 @@ def _open_committed_read_tx(database: Path) -> sqlite3.Connection:
 
     SQLite reads the version from the file or its log by its own rules,
     without writing either (B6). Where it will not read until a writer
-    rebuilds the log index, the file header is checked first, and the index
-    is rebuilt by an open that does not checkpoint.
+    rebuilds the log index, an open that does not checkpoint rebuilds it
+    first, so the version read is still the last commit's, never the header's.
     """
     try:
         return _open_read_tx(database)
     except sqlite3.OperationalError as error:
         if not _needs_wal_recovery(error):
             raise
-    _check_header_schema_version(database)
     _recover_wal(database)
     return _open_read_tx(database)
 

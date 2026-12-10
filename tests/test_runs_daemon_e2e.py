@@ -705,12 +705,12 @@ def _plant_store_with_hot_wal(
         reader.close()
 
 
-def test_store_refuses_an_unknown_schema_version_before_recovering_its_wal(
+def test_store_refuses_an_unknown_schema_version_after_recovering_its_wal(
     runs_env: LocalRunsEnv, tmp_path: Path
 ) -> None:
     """A read that SQLite refuses until a writer rebuilds the write-ahead log
-    index checks the schema version first: that rebuild writes to a database
-    this romper has to leave exactly as it found it (B6)."""
+    index rebuilds it without a checkpoint, then refuses the version SQLite
+    reads. The database and its log keep every byte (B6)."""
     runs_env.state_dir.mkdir(mode=0o700)
     db_path = runs_env.state_dir / "runs.sqlite3"
     wal_path = db_path.with_name(f"{db_path.name}-wal")
@@ -737,8 +737,10 @@ def test_store_refuses_an_unknown_schema_version_before_recovering_its_wal(
         _cli_output(listed)
     )
     assert _observer_lines(observer) == [
-        {"fault": "readonly_recovery", "open_calls": 1}
-    ], "a store of an unknown version was opened for writing"
+        {"fault": "readonly_recovery", "open_calls": 1},
+        {"fault": "readonly_recovery", "recovered": True},
+        {"fault": "readonly_recovery", "open_calls": 2},
+    ]
     assert db_path.read_bytes() == before
     assert wal_path.read_bytes() == wal_before
 
