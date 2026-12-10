@@ -454,6 +454,20 @@ def _check_schema_version_on_disk(
     _check_logged_schema_version(database, accepted)
 
 
+def _truncate_wal(database: Path) -> bool:
+    """Checkpoint every frame of the WAL into the database and truncate it.
+    True only when nothing blocked it and no frame was left behind."""
+    conn = sqlite3.connect(database, timeout=10, isolation_level=None)
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {SCRUB_BUSY_TIMEOUT_MS}")
+        result = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+    return tuple(result) == (0, 0, 0)
+
+
 def _open_read_tx(database: Path) -> sqlite3.Connection:
     """Open one read-only transaction on the runs database."""
     conn = sqlite3.connect(
@@ -1536,16 +1550,7 @@ class RunStore:
             pending = 0 if row is None else int(row["pending"])
         if not pending:
             return False
-        conn = sqlite3.connect(self.layout.database, timeout=10, isolation_level=None)
-        try:
-            conn.row_factory = sqlite3.Row
-            conn.execute(f"PRAGMA busy_timeout = {SCRUB_BUSY_TIMEOUT_MS}")
-            result = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-        except sqlite3.Error:
-            return True
-        finally:
-            conn.close()
-        if tuple(result) != (0, 0, 0):
+        if not _truncate_wal(self.layout.database):
             # Busy, or frames were left behind: the bytes may still be there.
             return True
         with self._write_tx() as conn:

@@ -876,6 +876,70 @@ def _install_move_latest_before_publish(observer_path: Path) -> None:
     worktree_mod.publish_snapshot_refs = wrapped_publish
 
 
+def _install_hold_after_checkpoint(observer_path: Path, release: Path) -> None:
+    """Hold the scrub step once, after its first checkpoint that passed every
+    frame and before it resets the flag, until the release file exists."""
+    import time
+
+    from romper.runs import store as store_mod
+
+    original_truncate = store_mod._truncate_wal
+    held = False
+
+    def wrapped_truncate(database: Path) -> bool:
+        nonlocal held
+        passed = original_truncate(database)
+        if not passed or held:
+            return passed
+        held = True
+        _append_observer_line(observer_path, {"fault": "hold_after_checkpoint"})
+        deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return passed
+
+    store_mod._truncate_wal = wrapped_truncate
+
+
+def _install_kill_after_mark_running(observer_path: Path) -> None:
+    """Kill this process once a turn's start, and the prompt clear that goes
+    with it, has committed: before any checkpoint can follow it."""
+    import signal
+
+    from romper.runs.store import RunStore
+
+    original_mark = RunStore.mark_running
+
+    def wrapped_mark(self: RunStore, **kwargs: object) -> object:
+        result = original_mark(self, **kwargs)
+        _append_observer_line(observer_path, {"fault": "kill_after_mark_running"})
+        os.kill(os.getpid(), signal.SIGKILL)
+        return result
+
+    RunStore.mark_running = wrapped_mark  # type: ignore[method-assign]
+
+
+def _install_hold_after_ready(observer_path: Path, release: Path) -> None:
+    """Hold the daemon right after it reports READY=1, before its loop polls,
+    until the release file exists."""
+    import time
+
+    from romper.runs import daemon as daemon_mod
+
+    original_notify = daemon_mod._notify
+
+    def wrapped_notify(message: str) -> None:
+        original_notify(message)
+        if message != "READY=1":
+            return
+        _append_observer_line(observer_path, {"fault": "hold_after_ready"})
+        deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    daemon_mod._notify = wrapped_notify
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in raw_argv:
@@ -920,6 +984,9 @@ def main(argv: list[str] | None = None) -> int:
             "hold_resume_check",
             "kill_before_turn_start",
             "move_latest_before_publish",
+            "hold_after_checkpoint",
+            "kill_after_mark_running",
+            "hold_after_ready",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -1021,6 +1088,16 @@ def main(argv: list[str] | None = None) -> int:
         _install_kill_before_turn_start(parsed.observer)
     elif parsed.fault == "move_latest_before_publish":
         _install_move_latest_before_publish(parsed.observer)
+    elif parsed.fault == "hold_after_checkpoint":
+        if parsed.target is None:
+            raise SystemExit("--fault hold_after_checkpoint requires --target RELEASE")
+        _install_hold_after_checkpoint(parsed.observer, parsed.target)
+    elif parsed.fault == "kill_after_mark_running":
+        _install_kill_after_mark_running(parsed.observer)
+    elif parsed.fault == "hold_after_ready":
+        if parsed.target is None:
+            raise SystemExit("--fault hold_after_ready requires --target RELEASE")
+        _install_hold_after_ready(parsed.observer, parsed.target)
     else:
         if parsed.target is None:
             raise SystemExit(f"--fault {parsed.fault} requires --target")
