@@ -61,6 +61,16 @@ TURN_START_REFUSED_STATE = ".fixture-turn-start-refused"
 # The thread this run opened, kept in the run's own private home so the
 # next turn's process can resume it.
 THREAD_STATE_FILE = ".fixture-thread.json"
+# With this marker each turn writes what Codex keeps in its home: a credential
+# file, a copy renamed into place, an installation id, a session rollout and a
+# database. The first three hold CODEX_HOME_SENTINEL. The report in the
+# checkout names the home and the rollout lines earlier turns left.
+CODEX_HOME_MARKER_FILE = "fixture-codex-home.txt"
+CODEX_HOME_REPORT_FILE = "fixture-codex-home.json"
+CODEX_HOME_SENTINEL = b"SYNTHETIC-CODEX-HOME-SENTINEL\n"
+CODEX_STATE_FILE = "state.sqlite"
+CODEX_STATE_CONTENT = b"romper codex fixture database\n"
+MAX_ROLLOUT_BYTES = 64 * 1024
 MAX_THREAD_FILE_BYTES = 1024
 MAX_TURNS_LOG_BYTES = 64 * 1024
 # What the pinned app-server answers when a thread id names no rollout.
@@ -189,7 +199,8 @@ def _write_safe_file(path: str, content: bytes) -> None:
 
 
 def _read_marker(filename: str, max_bytes: int) -> bytes | None:
-    """One marker file from the checkout, or None when it is not there."""
+    """One small regular file, a marker in the checkout or a file the fixture
+    keeps, or None when it is not there."""
     try:
         marker_fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -301,6 +312,40 @@ def _log_turn(input_text: object) -> None:
         os.fsync(log_fd)
     finally:
         os.close(log_fd)
+
+
+def _codex_home() -> str:
+    """Where Codex keeps its home: `$CODEX_HOME`, or `$HOME/.codex`."""
+    return os.environ.get("CODEX_HOME") or os.path.join(
+        os.environ.get("HOME", "/"), ".codex"
+    )
+
+
+def _write_codex_home() -> None:
+    """Write what Codex keeps in its home when the marker asks for it. The
+    databases go to `$CODEX_SQLITE_HOME`, or the home itself, and each turn
+    appends one line to its thread's rollout after reading the earlier ones."""
+    if _read_marker(CODEX_HOME_MARKER_FILE, MAX_HOLD_MARKER_BYTES) is None:
+        return
+    codex_home = _codex_home()
+    sqlite_home = os.environ.get("CODEX_SQLITE_HOME") or codex_home
+    sessions = os.path.join(codex_home, "sessions")
+    for directory in (codex_home, sessions, sqlite_home):
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    _write_safe_file(os.path.join(codex_home, "auth.json"), CODEX_HOME_SENTINEL)
+    copy = os.path.join(codex_home, "x.tmp")
+    _write_safe_file(copy, CODEX_HOME_SENTINEL)
+    os.rename(copy, os.path.join(codex_home, "x"))
+    _write_safe_file(os.path.join(codex_home, "installation_id"), CODEX_HOME_SENTINEL)
+    rollout = os.path.join(sessions, f"rollout-{_thread_id()}.jsonl")
+    earlier = _read_marker(rollout, MAX_ROLLOUT_BYTES) or b""
+    read = [json.loads(line) for line in earlier.splitlines() if line.strip()]
+    _write_safe_file(rollout, earlier + _encode_json_line({"turn": len(read) + 1}))
+    _write_safe_file(os.path.join(sqlite_home, CODEX_STATE_FILE), CODEX_STATE_CONTENT)
+    _write_safe_file(
+        CODEX_HOME_REPORT_FILE,
+        _encode_json_line({"codex_home": codex_home, "sessions_read": read}),
+    )
 
 
 def _hold_mode() -> str | None:
@@ -860,10 +905,7 @@ def main(argv: list[str] | None = None) -> int:
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": {
-                            "codexHome": os.environ.get(
-                                "CODEX_HOME",
-                                os.path.join(os.environ.get("HOME", "/"), ".codex"),
-                            ),
+                            "codexHome": _codex_home(),
                             "platformFamily": "unix",
                             "platformOs": "linux",
                             "userAgent": f"romper-codex-fixture/{CLI_VERSION}",
@@ -986,6 +1028,11 @@ def main(argv: list[str] | None = None) -> int:
                     _item_completed(
                         _file_change("fixture-item-probe", PROBE_RESULT_FILE, "add")
                     )
+                try:
+                    _write_codex_home()
+                except (OSError, ValueError):
+                    _send_error(req_id, -32000, "fixture codex home failed")
+                    return 1
                 try:
                     hold_mode = _hold_mode()
                 except OSError:
