@@ -128,6 +128,7 @@ def test_sigterm_interrupts_running_run_and_exits_zero(
     assert _finished_event(payload) == {
         "status": "interrupted",
         "turn_seq": 1,
+        "cancelled_turns": [],
         "snapshot_status": "verified",
         "revision_sha": revision,
         "tree_sha": payload["tree_sha"],
@@ -520,6 +521,7 @@ def test_sigterm_and_crash_settle_runs_the_same_way(
         assert event == {
             "status": "interrupted",
             "turn_seq": 1,
+            "cancelled_turns": [],
             "snapshot_status": "verified",
         }
     assert _latest_ref(runs_env, stopped_id) == stopped["revision_sha"]

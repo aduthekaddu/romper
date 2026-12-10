@@ -290,11 +290,13 @@ def test_run_finished_lists_turns_the_stop_cancelled(
         stop = _spawn_stop(runs_env, run_id)
         try:
             _crash(daemon)
-            _start(run_daemon, runs_env)
-            stopped = _finish_cli(stop)
+            lost = _finish_cli(stop)
         finally:
             _end_cli_if_running(stop)
-        assert stopped.returncode == 0, _cli_output(stopped)
+        # The stop committed; its daemon died before the settle it waited for.
+        assert lost.returncode == 1, _cli_output(lost)
+        assert json.loads(lost.stdout)["error"] == "worker_unavailable", lost.stdout
+        _start(run_daemon, runs_env)
         expected = (1, [2, 3])
 
     assert _settled(runs_env, run_id)["state"] == "stopped"

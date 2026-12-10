@@ -365,6 +365,7 @@ def test_store_refuses_a_run_with_a_worker_it_does_not_run(
     assert last["payload"] == {
         "status": "failed",
         "turn_seq": 1,
+        "cancelled_turns": [],
         "reason": "store_unavailable",
         "snapshot_status": "failed",
     }, page

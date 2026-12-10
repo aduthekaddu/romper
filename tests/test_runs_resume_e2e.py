@@ -245,10 +245,11 @@ def test_resume_refuses_active_unknown_and_invalid_runs(
     run_id = _start_background_run(runs_env, "SYNTHETIC-RESUME-ACTIVE")
     try:
         _wait_for_hold_ready(runs_env, run_id)
-        for action in ("resume", "message"):
-            refused = _resume(runs_env, run_id, P2, action=action)
-            assert refused.returncode == 1, (action, _cli_output(refused))
-            assert json.loads(refused.stdout)["error"] == "run_active", refused.stdout
+        # A message would queue behind the running turn (C6); a resume of a
+        # run that is still active is refused.
+        refused = _resume(runs_env, run_id, P2)
+        assert refused.returncode == 1, _cli_output(refused)
+        assert json.loads(refused.stdout)["error"] == "run_active", refused.stdout
         assert [row["seq"] for row in _turn_rows(runs_env, run_id)] == [1]
     finally:
         _settle_for_cleanup(runs_env, run_id)

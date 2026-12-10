@@ -190,7 +190,8 @@ def register(subparsers) -> None:
             "message",
             "[host] Send a prompt to a fixture run as one more turn.",
             (
-                "Send a prompt to a fixture run as one more turn. A settled "
+                "Send a prompt to a fixture run as one more turn. An active "
+                "run queues it behind the turns it already has. A settled "
                 "run resumes from the snapshot its last verified turn left."
             ),
         ),

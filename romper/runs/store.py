@@ -747,6 +747,7 @@ def _read_view(conn: sqlite3.Connection, run_id: str) -> RunView:
         ),
         active_turn=active[0] if active else None,
         queued_turns=tuple(turn for turn in turns if turn.state is TurnState.QUEUED),
+        turns=tuple(turns),
         failure_reason=(
             _failure_reason(conn, run_id) if state is RunState.FAILED else None
         ),
@@ -777,6 +778,41 @@ def _active_run(row: sqlite3.Row) -> ActiveRun:
         revision_sha=_optional_text(row["revision_sha"]),
         scope_unit=_optional_text(row["scope_unit"]),
         scope_invocation_id=_optional_text(row["scope_invocation_id"]),
+    )
+
+
+def _launch(conn: sqlite3.Connection, run_id: str) -> RunClaim:
+    """What driving the run's next turn needs, read with its run."""
+    row = conn.execute(
+        f"""
+        SELECT runs.repo, runs.worker, runs.base_sha, runs.created_at,
+               runs.adapter_thread_id, runs.revision_sha, runs.tree_sha,
+               turns.turn_id, turns.seq, turns.delivery, turns.prompt,
+               turns.prompt_length, turns.prompt_sha256
+        FROM runs JOIN turns
+            ON turns.run_id = runs.run_id
+            AND turns.turn_id = ({DRIVEN_TURN_SQL})
+        WHERE runs.run_id = ?
+        """,
+        (run_id,),
+    ).fetchone()
+    return RunClaim(
+        run_id=run_id,
+        turn_id=int(row["turn_id"]),
+        turn_seq=int(row["seq"]),
+        repo=str(row["repo"]),
+        worker=str(row["worker"]),
+        base_sha=str(row["base_sha"]),
+        created_at=str(row["created_at"]),
+        prompt_digest={
+            "length": int(row["prompt_length"]),
+            "sha256": str(row["prompt_sha256"]),
+        },
+        delivery=str(row["delivery"]),
+        prompt=_optional_text(row["prompt"]),
+        thread_id=_parsed_thread_id(row["adapter_thread_id"]),
+        revision_sha=_optional_text(row["revision_sha"]),
+        tree_sha=_optional_text(row["tree_sha"]),
     )
 
 
@@ -951,10 +987,14 @@ def _write_outcome(
     elif new_turn_id is not None:
         event_turn = new_turn_id
     for event_type, created_at, payload in events:
-        if event_type == "run.finished" and event_seq is not None:
-            # Every settle says which turn the run ended on, whichever path
-            # settled it.
-            payload = {**payload, "turn_seq": event_seq}
+        if event_type == "run.finished":
+            # Every settle says which turn the run ended on and which turns
+            # behind it never ran, whichever path settled it.
+            payload = {
+                **payload,
+                **({} if event_seq is None else {"turn_seq": event_seq}),
+                "cancelled_turns": list(outcome.cancelled_turns),
+            }
         _insert_event(
             conn,
             run_id=run_id,
@@ -1407,6 +1447,8 @@ class RunStore:
             if isinstance(outcome, Refusal):
                 raise RunError(outcome.code, outcome.message, run_id=run_id)
             effective_created_at = _monotonic_timestamp(conn, run_id, created_at)
+            # A settled run goes back in the queue and says so; a turn queued
+            # behind an active run is reported when it starts.
             turn_id = _write_outcome(
                 conn,
                 run_id=run_id,
@@ -1414,12 +1456,13 @@ class RunStore:
                 outcome=outcome,
                 at=effective_created_at,
                 prompt=QueuedPrompt(text=prompt, digest=prompt_digest),
-                events=(
+                events=tuple(
                     (
-                        "run.queued",
+                        event_type,
                         effective_created_at,
                         {"action": str(action), "prompt": prompt_digest},
-                    ),
+                    )
+                    for event_type in outcome.events
                 ),
             )
             row = conn.execute(
@@ -1529,37 +1572,16 @@ class RunStore:
             if isinstance(outcome, Refusal):
                 return None
             _write_outcome(conn, run_id=run_id, view=view, outcome=outcome)
-            row = conn.execute(
-                f"""
-                SELECT runs.repo, runs.worker, runs.base_sha, runs.created_at,
-                       runs.adapter_thread_id, runs.revision_sha, runs.tree_sha,
-                       turns.turn_id, turns.seq, turns.delivery, turns.prompt,
-                       turns.prompt_length, turns.prompt_sha256
-                FROM runs JOIN turns
-                    ON turns.run_id = runs.run_id
-                    AND turns.turn_id = ({DRIVEN_TURN_SQL})
-                WHERE runs.run_id = ?
-                """,
-                (run_id,),
-            ).fetchone()
-            return RunClaim(
-                run_id=run_id,
-                turn_id=int(row["turn_id"]),
-                turn_seq=int(row["seq"]),
-                repo=str(row["repo"]),
-                worker=str(row["worker"]),
-                base_sha=str(row["base_sha"]),
-                created_at=str(row["created_at"]),
-                prompt_digest={
-                    "length": int(row["prompt_length"]),
-                    "sha256": str(row["prompt_sha256"]),
-                },
-                delivery=str(row["delivery"]),
-                prompt=_optional_text(row["prompt"]),
-                thread_id=_parsed_thread_id(row["adapter_thread_id"]),
-                revision_sha=_optional_text(row["revision_sha"]),
-                tree_sha=_optional_text(row["tree_sha"]),
-            )
+            return _launch(conn, run_id)
+
+    def read_launch(self, run_id: str) -> RunClaim | None:
+        """The turn the driver launches next under its claim, once the turn
+        before it settled the run back to starting. None when the run has no
+        launching turn."""
+        with self._read_conn() as conn:
+            if _read_view(conn, run_id).launching_turn is None:
+                return None
+            return _launch(conn, run_id)
 
     def release_claim(self, run_id: str) -> bool:
         """Put a claim back in the queue, when nothing was built for it.
@@ -1837,6 +1859,8 @@ class RunStore:
                 raise _refuse(outcome)
             assert outcome.run_state is not None
             effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
+            # A turn with another queued behind it sends the run back to
+            # starting, which settles nothing and so finishes nothing.
             _write_outcome(
                 conn,
                 run_id=run_id,
@@ -1844,9 +1868,9 @@ class RunStore:
                 outcome=outcome,
                 at=effective_finished_at,
                 revision=(revision_sha, tree_sha),
-                events=(
+                events=tuple(
                     (
-                        "run.finished",
+                        event_type,
                         effective_finished_at,
                         {
                             "status": outcome.run_state.value,
@@ -1854,7 +1878,8 @@ class RunStore:
                             "revision_sha": revision_sha,
                             "tree_sha": tree_sha,
                         },
-                    ),
+                    )
+                    for event_type in outcome.events
                 ),
             )
             row = conn.execute(
@@ -2042,11 +2067,24 @@ class RunStore:
                 return
             outcome = transitions.apply(
                 view,
-                transitions.RecoveryObserved(drain=drain, snapshot=snapshot),
+                transitions.RecoveryObserved(
+                    drain=drain, snapshot=snapshot, code=reason
+                ),
             )
             if isinstance(outcome, Refusal):
                 raise _refuse(outcome)
             if outcome.changes_nothing:
+                return
+            if outcome.run_state is None:
+                # A queued run stays queued for its next turn; only the turns
+                # behind that one are cancelled, and the run settles nothing.
+                _write_outcome(
+                    conn,
+                    run_id=run_id,
+                    view=view,
+                    outcome=outcome,
+                    at=_monotonic_timestamp(conn, run_id, finished_at),
+                )
                 return
             assert outcome.run_state is not None
             assert outcome.snapshot_status is not None

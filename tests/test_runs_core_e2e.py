@@ -1842,6 +1842,7 @@ def test_show_uses_coherent_read_snapshot(
     assert completed_events[-1].get("payload") == {
         "status": "completed",
         "turn_seq": 1,
+        "cancelled_turns": [],
         "snapshot_status": "verified",
         "revision_sha": revision_sha,
         "tree_sha": tree_sha,
@@ -2258,6 +2259,7 @@ def test_create_idempotency_replay_and_conflict(
     assert json.loads(str(event_rows[-1]["payload_json"])) == {
         "status": "completed",
         "turn_seq": 1,
+        "cancelled_turns": [],
         "snapshot_status": "verified",
         "revision_sha": revision_sha,
         "tree_sha": tree_sha,
@@ -3481,6 +3483,7 @@ def test_local_lifecycle_review_stop_drains_fixture_and_child_before_snapshot(
     assert events[-1].get("payload") == {
         "status": "stopped",
         "turn_seq": 1,
+        "cancelled_turns": [],
         "snapshot_status": "verified",
         "revision_sha": revision_sha,
         "tree_sha": tree_sha,
@@ -3714,6 +3717,7 @@ def test_stop_during_starting_settles_the_run_and_its_create(
     assert events[-1].get("payload") == {
         "status": "stopped",
         "turn_seq": 1,
+        "cancelled_turns": [],
         "snapshot_status": "verified",
         "revision_sha": revision_sha,
         "tree_sha": tree_sha,

@@ -24,7 +24,7 @@ from romper.runs import (
     worktree,
 )
 from romper.runs.layout import HOME, WORKTREE, RunsLayout, RunsMode
-from romper.runs.transitions import Snapshot
+from romper.runs.transitions import RunState, Snapshot
 
 # The scope's own TimeoutStopSec, so a stop here never outlasts systemd's.
 SCOPE_GRACE_SECONDS = 5.0
@@ -192,13 +192,15 @@ def drive_turn(
     sandbox: SandboxConfig | None = None,
     stopping: Callable[[], bool] | None = None,
     stop_lock: AbstractContextManager[bool] | None = None,
-) -> None:
+) -> str:
     """Run the fixture turn, polling for stop, then snapshot and settle.
 
     `parent_sha` is the revision this turn builds on: the run's base commit
     for its first turn, and the revision the last verified turn left for a
-    resumed one. A failure before the worker accepts the input raises
-    `LaunchFailed`, because the turn never started.
+    later one. A failure before the worker accepts the input raises
+    `LaunchFailed`, because the turn never started. Returns the state the
+    settle left the run in: `starting` when another turn is queued behind
+    this one.
     """
     run_dir = layout.run_dir(run_id)
     scope = start_scope(layout, runs, run_id=run_id, turn_id=turn_id, turn_seq=turn_seq)
@@ -300,7 +302,7 @@ def drive_turn(
             turn_seq=turn_seq,
             previous_revision=previous_revision,
         ) as publish_refs:
-            runs.settle_background_run(
+            settled = runs.settle_background_run(
                 run_id=run_id,
                 turn_id=turn_id,
                 revision_sha=snapshot.revision_sha,
@@ -309,6 +311,7 @@ def drive_turn(
                 force_stopped=(outcome == "stopped"),
                 before_commit=publish_refs,
             )
+    return str(settled["state"])
 
 
 def drive_claimed_run(
@@ -320,9 +323,10 @@ def drive_claimed_run(
     stopping: Callable[[], bool] | None = None,
     stop_lock: AbstractContextManager[bool] | None = None,
 ) -> None:
-    """Build a claimed run's workspace, then drive its turn. Any error
-    settles the run failed. A shutdown instead leaves the run as it is, for
-    the daemon to settle with the recovery table."""
+    """Build a claimed run's workspace, then drive its turns: the claimed
+    one, and each turn queued behind it, on the checkout the turn before it
+    left. Any error settles the run failed. A shutdown instead leaves the run
+    as it is, for the daemon to settle with the recovery table."""
     runs = store.RunStore(layout)
     clock = MonotonicClock()
     run_dir_fd: int | None = None
@@ -372,41 +376,55 @@ def drive_claimed_run(
             # read (A3).
             layout.give_worker_dirs(run_dir_fd, run_dir)
         runs.mark_worktree_ready(claim.run_id)
-        # No worker starts once the daemon is stopping: the run then has a
-        # ready worktree and no worker, which the table settles interrupted.
-        abandon_if_stopping(stopping)
-        if runs.is_stop_requested(claim.run_id):
-            # A stop committed before this turn's worker was spawned, so none
-            # is: the run settles stopped with what its checkout holds.
-            abort_launch(
+        while True:
+            # No worker starts once the daemon is stopping: the run then has a
+            # ready worktree and no worker, which the table settles
+            # interrupted.
+            abandon_if_stopping(stopping)
+            # D3: the one read of the run before each launch.
+            if runs.is_stop_requested(claim.run_id):
+                # A stop committed before this turn's worker was spawned, so
+                # none is: the run settles stopped with what its checkout
+                # holds.
+                abort_launch(
+                    layout,
+                    runs,
+                    run_dir_fd,
+                    claim=claim,
+                    clock=clock,
+                    stopping=stopping,
+                    stop_lock=stop_lock,
+                )
+                return
+            if lock_fd is None:
+                lock_fd = take_worker_lock(layout, run_dir_fd)
+            settled = drive_turn(
                 layout,
                 runs,
                 run_dir_fd,
-                claim=claim,
+                run_id=claim.run_id,
+                turn_id=claim.turn_id,
+                turn_seq=claim.turn_seq,
+                delivery=claim.delivery,
+                base_sha=claim.base_sha,
+                parent_sha=claim.revision_sha,
+                thread_id=claim.thread_id,
+                prompt_digest=claim.prompt_digest,
                 clock=clock,
+                lock_fd=lock_fd,
+                sandbox=sandbox,
                 stopping=stopping,
                 stop_lock=stop_lock,
             )
-            return
-        lock_fd = take_worker_lock(layout, run_dir_fd)
-        drive_turn(
-            layout,
-            runs,
-            run_dir_fd,
-            run_id=claim.run_id,
-            turn_id=claim.turn_id,
-            turn_seq=claim.turn_seq,
-            delivery=claim.delivery,
-            base_sha=claim.base_sha,
-            parent_sha=claim.revision_sha,
-            thread_id=claim.thread_id,
-            prompt_digest=claim.prompt_digest,
-            clock=clock,
-            lock_fd=lock_fd,
-            sandbox=sandbox,
-            stopping=stopping,
-            stop_lock=stop_lock,
-        )
+            if settled != RunState.STARTING:
+                return
+            # The turn settled with another queued behind it, which launches
+            # under this claim with no new check: the checkout is the one the
+            # turn just captured.
+            following = runs.read_launch(claim.run_id)
+            if following is None:
+                return
+            claim = following
     except codex.WorkerAbandoned:
         # The daemon settles this run before it exits, so the row is left
         # exactly as it is and no event is appended here.

@@ -158,6 +158,7 @@ def test_restart_interrupts_running_run_with_verified_snapshot(
     assert _finished_event(payload) == {
         "status": "interrupted",
         "turn_seq": 1,
+        "cancelled_turns": [],
         "snapshot_status": "verified",
         "revision_sha": revision,
         "tree_sha": payload["tree_sha"],
@@ -200,6 +201,7 @@ def test_restart_fails_run_that_died_before_worktree_ready(
     assert _finished_event(payload) == {
         "status": "failed",
         "turn_seq": 1,
+        "cancelled_turns": [],
         "reason": "daemon_crashed",
         "snapshot_status": "failed",
     }
@@ -279,6 +281,7 @@ def test_restart_fails_closed_on_unsafe_recovery_snapshot(
     assert _finished_event(payload) == {
         "status": "failed",
         "turn_seq": 1,
+        "cancelled_turns": [],
         "reason": "snapshot_unsafe",
         "snapshot_status": "failed",
     }
@@ -316,6 +319,7 @@ def test_restart_fails_a_run_whose_worker_is_still_alive(
         assert _finished_event(payload) == {
             "status": "failed",
             "turn_seq": 1,
+            "cancelled_turns": [],
             "reason": "worker_unavailable",
             "snapshot_status": "failed",
         }
@@ -354,6 +358,7 @@ def test_restart_fails_a_run_whose_run_directory_is_gone(
     assert _finished_event(payload) == {
         "status": "failed",
         "turn_seq": 1,
+        "cancelled_turns": [],
         "reason": "snapshot_unsafe",
         "snapshot_status": "failed",
     }
@@ -530,6 +535,7 @@ def test_restart_fails_a_run_whose_stale_refs_it_cannot_clear(
     assert _finished_event(payload) == {
         "status": "failed",
         "turn_seq": 1,
+        "cancelled_turns": [],
         "reason": "snapshot_refs_stale",
         "snapshot_status": "failed",
     }

@@ -222,8 +222,9 @@ EVENTS = {
 
 
 # What apply answers for each pair: `refuse:<code>`, `run:<state>` for an
-# outcome that moves the run, `worktree` for the worktree flag alone, or
-# `unchanged` for an outcome that writes nothing.
+# outcome that moves the run, `worktree` for the worktree flag alone,
+# `turn:<delivery>` for a turn queued behind an active run, or `unchanged`
+# for an outcome that writes nothing.
 MATRIX: dict[str, dict[str, str]] = {
     "none": {
         "created": "run:queued",
@@ -250,7 +251,7 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_reported": "refuse:store_unavailable",
         "driver_failed": "run:failed",
         "recovery_observed": "unchanged",
-        "turn_queued_message": "refuse:run_active",
+        "turn_queued_message": "turn:queue",
         "turn_queued_resume": "refuse:run_active",
         "start_failed": "refuse:invalid_transition",
         "launch_aborted": "refuse:invalid_transition",
@@ -265,7 +266,7 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_reported": "refuse:store_unavailable",
         "driver_failed": "run:failed",
         "recovery_observed": "run:interrupted",
-        "turn_queued_message": "refuse:run_active",
+        "turn_queued_message": "turn:queue",
         "turn_queued_resume": "refuse:run_active",
         "start_failed": "run:failed",
         "launch_aborted": "refuse:invalid_transition",
@@ -280,7 +281,7 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_reported": "run:completed",
         "driver_failed": "run:failed",
         "recovery_observed": "run:interrupted",
-        "turn_queued_message": "refuse:run_active",
+        "turn_queued_message": "turn:queue",
         "turn_queued_resume": "refuse:run_active",
         "start_failed": "refuse:invalid_transition",
         "launch_aborted": "refuse:invalid_transition",
@@ -372,6 +373,8 @@ def _answer(result: Outcome | Refusal) -> str:
         return f"run:{result.run_state.value}"
     if result.worktree_ready == 1:
         return "worktree"
+    if result.new_turn is not None:
+        return f"turn:{result.new_turn.delivery.value}"
     return f"other:{result}"
 
 
@@ -664,7 +667,8 @@ def _fold(view: RunView, outcome: Outcome) -> RunView:
     """The view a store would read back after writing this outcome. This is
     the test's own model of the write function, which is what lets a random
     sequence of events be checked against the invariant table."""
-    turns = {turn.turn_id: turn for turn in view.queued_turns}
+    turns = {turn.turn_id: turn for turn in view.turns}
+    turns.update({turn.turn_id: turn for turn in view.queued_turns})
     if view.active_turn is not None:
         turns[view.active_turn.turn_id] = view.active_turn
     if outcome.new_turn is not None:
@@ -714,6 +718,7 @@ def _fold(view: RunView, outcome: Outcome) -> RunView:
             )
         ),
         steers=tuple(sorted(steers.values(), key=lambda steer: steer.seq)),
+        turns=tuple(sorted(turns.values(), key=lambda turn: turn.seq)),
         failure_reason=(
             outcome.reason
             if outcome.run_state is RunState.FAILED
@@ -844,3 +849,80 @@ def test_state_and_prompt_columns_change_only_in_the_write_function() -> None:
     assert {name: sorted(funcs) for name, funcs in writers.items()} == {
         str(STORE_MODULE.relative_to(ROMPER_ROOT.parent)): [WRITE_FUNCTION]
     }
+
+
+def _queued(turn_id: int, seq: int) -> TurnView:
+    return TurnView(turn_id=turn_id, seq=seq, state=TurnState.QUEUED)
+
+
+def test_a_turn_with_one_queued_behind_it_sends_the_run_to_starting() -> None:
+    """A completed turn with another queued behind it does not settle the
+    run: the run goes back to starting with that turn launching, on the
+    checkout this turn verified, and finishes nothing."""
+    running = TurnView(turn_id=10, seq=1, state=TurnState.RUNNING)
+    view = RunView(
+        state=RunState.RUNNING,
+        worktree_ready=True,
+        active_turn=running,
+        queued_turns=(_queued(11, 2),),
+        turns=(running, _queued(11, 2)),
+    )
+    result = apply(view, TurnReported(turn_id=10))
+    assert isinstance(result, Outcome)
+    assert (result.run_state, result.snapshot_status) == (
+        RunState.STARTING,
+        SnapshotStatus.VERIFIED,
+    )
+    assert result.turns == (TurnChange(10, 1, TurnState.COMPLETED),)
+    assert result.events == () and result.worktree_ready is None
+    assert _fold(view, result).launching_turn == _queued(11, 2)
+
+
+def test_stop_keeps_the_launching_turn_and_cancels_the_rest() -> None:
+    """The driver owns the launching turn, so a stop in starting cancels only
+    the turns behind it; in running it cancels every queued turn."""
+    queued = (_queued(11, 2), _queued(12, 3))
+    starting = RunView(
+        state=RunState.STARTING, worktree_ready=True, queued_turns=queued
+    )
+    result = apply(starting, StopRequested())
+    assert isinstance(result, Outcome)
+    assert result.turns == (TurnChange(12, 3, TurnState.STOPPED, "run_stopped"),)
+    running = RunView(
+        state=RunState.RUNNING,
+        worktree_ready=True,
+        active_turn=_turn(TurnState.RUNNING),
+        queued_turns=queued,
+    )
+    result = apply(running, StopRequested())
+    assert isinstance(result, Outcome)
+    assert [change.seq for change in result.turns] == [2, 3]
+
+
+def test_a_settle_lists_the_turns_an_earlier_stop_cancelled() -> None:
+    """`run.finished` lists every turn behind the one the run settles on,
+    including turns the stop already cancelled, which W3 no longer sees."""
+    running = TurnView(turn_id=10, seq=1, state=TurnState.RUNNING)
+    cancelled = TurnView(turn_id=11, seq=2, state=TurnState.STOPPED)
+    view = RunView(
+        state=RunState.STOPPING,
+        worktree_ready=True,
+        active_turn=running,
+        queued_turns=(_queued(12, 3),),
+        turns=(running, cancelled, _queued(12, 3)),
+    )
+    result = apply(view, TurnReported(turn_id=10, stopped=True))
+    assert isinstance(result, Outcome)
+    assert result.cancelled_turns == (2, 3)
+
+
+def test_recovery_keeps_a_queued_runs_next_turn() -> None:
+    """A queued run never started: recovery keeps its next turn for the next
+    claim and cancels the ones behind it, without settling the run."""
+    view = RunView(state=RunState.QUEUED, queued_turns=(_queued(11, 2), _queued(12, 3)))
+    result = apply(
+        view, RecoveryObserved(drain=Drain.FREE, snapshot=Snapshot.NOT_NEEDED)
+    )
+    assert isinstance(result, Outcome)
+    assert result.run_state is None
+    assert result.turns == (TurnChange(12, 3, TurnState.STOPPED, "daemon_restart"),)

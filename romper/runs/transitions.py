@@ -15,7 +15,8 @@ Four rules hold for every outcome, so no cell of the table can forget one:
 * W2. A turn that leaves `running` or `interrupting` settles its steers:
   `pending` ones `rejected(turn_ended)`, `sent` ones `rejected(no_reply)`.
 * W3. A run that enters a settled state turns every remaining `queued` turn
-  into `stopped(<run reason>)`.
+  into `stopped(<run reason>)`. Its `run.finished` lists every turn behind the
+  one it settles on, whether this settle or an earlier stop cancelled it.
 * W4. `resumable` is 1 exactly when the run then has a verified revision and
   the settle was neither a drain nor a snapshot failure.
 """
@@ -138,6 +139,8 @@ class RunView:
     # Every queued turn, lowest seq first.
     queued_turns: tuple[TurnView, ...] = ()
     steers: tuple[SteerView, ...] = ()
+    # Every turn of the run, lowest seq first.
+    turns: tuple[TurnView, ...] = ()
     # The reason a settled run gives for its failure.
     failure_reason: str | None = None
 
@@ -204,6 +207,8 @@ class Outcome:
     steers: tuple[SteerChange, ...] = ()
     # The canonical event types this outcome is written with, in order.
     events: tuple[str, ...] = ()
+    # The turns behind the settling turn that never ran, for `run.finished`.
+    cancelled_turns: tuple[int, ...] = ()
 
     @property
     def starts_turn(self) -> bool:
@@ -306,10 +311,12 @@ class DriverFailed:
 
 @dataclass(frozen=True)
 class RecoveryObserved:
-    """A daemon start or shutdown read what an earlier owner left behind."""
+    """A daemon start or shutdown read what an earlier owner left behind.
+    `code` is the reason a run it fails gives, and the turns it cancels."""
 
     drain: Drain
     snapshot: Snapshot
+    code: str | None = None
 
 
 Event = (
@@ -377,15 +384,13 @@ def _settled(
         )
     )
     # W3: every queued turn the driver does not own is cancelled.
-    cancelled = tuple(
-        TurnChange(
-            turn_id=turn.turn_id,
-            seq=turn.seq,
-            state=TurnState.STOPPED,
-            reason=run_reason,
-        )
-        for turn in view.queued_turns
-        if settling is None or turn.turn_id != settling.turn_id
+    cancelled = _cancel(
+        tuple(
+            turn
+            for turn in view.queued_turns
+            if settling is None or turn.turn_id != settling.turn_id
+        ),
+        run_reason,
     )
     # W2: a turn that ends settles the steers that never got a reply.
     steers = tuple(
@@ -405,6 +410,13 @@ def _settled(
         view.has_verified_revision or snapshot_status is SnapshotStatus.VERIFIED
     )
     resumable = keeps_revision and snapshot_status is not SnapshotStatus.FAILED
+    # Turns run in seq order, so every turn behind the settling one never ran:
+    # W3 cancels it here, or a stop cancelled it before.
+    behind = (
+        tuple(turn.seq for turn in view.turns if turn.seq > settling.seq)
+        if settling is not None
+        else tuple(change.seq for change in cancelled)
+    )
     return Outcome(
         run_state=run_state,
         snapshot_status=snapshot_status,
@@ -414,6 +426,17 @@ def _settled(
         turns=turns + cancelled,
         steers=steers,
         events=("run.finished",),
+        cancelled_turns=behind,
+    )
+
+
+def _cancel(turns: tuple[TurnView, ...], reason: str) -> tuple[TurnChange, ...]:
+    """Queued turns that will never run, each stopped with this reason."""
+    return tuple(
+        TurnChange(
+            turn_id=turn.turn_id, seq=turn.seq, state=TurnState.STOPPED, reason=reason
+        )
+        for turn in turns
     )
 
 
@@ -425,19 +448,19 @@ def _run_reason(run_state: RunState) -> str:
 def _recover(view: RunView, event: RecoveryObserved) -> Outcome | Refusal:
     """The rule table a daemon start and a daemon shutdown share.
 
-    A `queued` run never started, so it is simply claimed again and this
-    changes nothing.
+    A `queued` run never started, so its next turn is claimed again; the
+    turns queued behind that one are cancelled.
     """
     state = view.state
     if state not in ACTIVE_RUN_STATES:
         return Refusal("store_unavailable", f"{state} is not an active run state")
     if state is RunState.QUEUED:
-        return Outcome()
+        return Outcome(turns=_cancel(view.queued_turns[1:], DAEMON_RESTART))
     failed = _settled(
         view,
         run_state=RunState.FAILED,
         snapshot_status=SnapshotStatus.FAILED,
-        reason=None,
+        reason=event.code,
     )
     if event.drain is Drain.HELD or event.snapshot is Snapshot.FAILED:
         # Fail closed: a worker that may still write, and work that cannot be
@@ -535,18 +558,23 @@ def _start_turn(view: RunView, event: TurnStarted) -> Outcome | Refusal:
     )
 
 
-def _queue_turn(view: RunView) -> Outcome | Refusal:
+def _queue_turn(view: RunView, event: TurnQueued) -> Outcome | Refusal:
     """Another turn of this run, asked for by `message` or `resume`.
 
     On a settled run both mean the same thing: the run goes back to queued
     with one more turn, and its worktree flag is cleared so the next claim
-    checks the checkout before a worker writes to it. C6 adds the cell that
-    queues a turn behind one that is already running.
+    checks the checkout before a worker writes to it. On an active run a
+    `message` queues the turn behind the ones it already has, and the driver
+    launches it under the same claim.
     """
     if view.state is RunState.STOPPING:
         return Refusal("run_stopping", "run is stopping")
     if view.state in ACTIVE_RUN_STATES:
-        return Refusal("run_active", "run is still active")
+        if event.action is Action.RESUME:
+            return Refusal("run_active", "run is still active")
+        return Outcome(
+            new_turn=NewTurn(state=TurnState.QUEUED, delivery=Delivery.QUEUE)
+        )
     if not view.resumable:
         return Refusal("run_not_resumable", "run cannot be resumed")
     return Outcome(
@@ -586,7 +614,15 @@ def _request_stop(view: RunView) -> Outcome | Refusal:
         # No daemon thread holds a queued run, so the stop settles it here.
         return _settled(view, run_state=RunState.STOPPED, snapshot_status=None)
     if state in (RunState.STARTING, RunState.RUNNING):
-        return Outcome(run_state=RunState.STOPPING)
+        # The driver keeps the launching or active turn and stops it; every
+        # turn queued behind it is cancelled now.
+        launching = view.launching_turn
+        behind = tuple(
+            turn
+            for turn in view.queued_turns
+            if launching is None or turn.turn_id != launching.turn_id
+        )
+        return Outcome(run_state=RunState.STOPPING, turns=_cancel(behind, RUN_STOPPED))
     if state is RunState.STOPPING:
         # The driver already has it; the caller waits for the settle.
         return Outcome()
@@ -613,6 +649,18 @@ def _report_turn(view: RunView, event: TurnReported) -> Outcome | Refusal:
         run_state = RunState.COMPLETED
     else:
         return Refusal("store_unavailable", "run state changed before settlement")
+    if run_state is RunState.COMPLETED and view.queued_turns:
+        # The next queued turn launches under the same claim, on the checkout
+        # this turn left, so the run goes back to starting without settling.
+        return Outcome(
+            run_state=RunState.STARTING,
+            snapshot_status=SnapshotStatus.VERIFIED,
+            turns=(
+                TurnChange(
+                    turn_id=turn.turn_id, seq=turn.seq, state=TurnState.COMPLETED
+                ),
+            ),
+        )
     return _settled(view, run_state=run_state, snapshot_status=SnapshotStatus.VERIFIED)
 
 
@@ -652,7 +700,7 @@ def apply(view: RunView, event: Event) -> Outcome | Refusal:
             return Refusal("invalid_transition", "run worktree is already ready")
         return Outcome(worktree_ready=1)
     if isinstance(event, TurnQueued):
-        return _queue_turn(view)
+        return _queue_turn(view, event)
     if isinstance(event, StartFailed):
         return _fail_launch(view, event)
     if isinstance(event, LaunchAborted):
