@@ -292,11 +292,20 @@ class RunsLayout:
             return _open_host_root(self.root, self.trusted_uid)
         return open_validated_local_root(self.root)
 
-    def open_dir_chain(self, start_fd: int, parts: tuple[str, ...]) -> int:
+    def open_dir_chain(
+        self, start_fd: int, parts: tuple[str, ...], *, allow_shared_write: bool = False
+    ) -> int:
         """Open each directory under the root in turn, refusing a symlink, a
         directory another user owns, and one that group or others can write.
         A refusal names the first directory that broke the rule and keeps the
-        errno, so a missing directory still reads as missing."""
+        errno, so a missing directory still reads as missing.
+
+        With allow_shared_write the write bits are not read. Only the audit
+        directory's ancestors ask for that, because the distribution owns
+        `/var/log` and gives its own log group write permission there. The
+        audit directory itself must still be owned by the trusted user and
+        private, which no other account can forge.
+        """
         current_fd = os.dup(start_fd)
         current = self.root
         try:
@@ -323,7 +332,9 @@ class RunsLayout:
                             f"{current} must be a directory owned by uid "
                             f"{self.trusted_uid} and no symlink",
                         )
-                    if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                    if not allow_shared_write and info.st_mode & (
+                        stat.S_IWGRP | stat.S_IWOTH
+                    ):
                         raise OSError(
                             errno.EPERM,
                             f"{current} is writable by group or others; "
@@ -412,7 +423,9 @@ class RunsLayout:
         """Open the directory that holds the audit log. It is private to its
         owner in both modes, and outside the run tree on a host."""
         if self.mode is RunsMode.HOST:
-            logs_fd = self.open_dir_chain(self.root_fd, _HOST_LOGS_PARTS)
+            logs_fd = self.open_dir_chain(
+                self.root_fd, _HOST_LOGS_PARTS, allow_shared_write=True
+            )
         else:
             check_private_dir(self.root_fd, "audit directory")
             try:

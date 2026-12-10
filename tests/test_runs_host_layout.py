@@ -191,7 +191,9 @@ def _host_logs_dir(root: Path, *, log_mode: int) -> Path:
     """The audit directory as a host has it: `/var/log` belongs to the
     distribution, which gives its own log group write permission there, and
     `/var/log/romper` is root-owned and private."""
-    logs = _mkdir(_mkdir(_mkdir(root / "var", 0o755) / "log", log_mode) / "romper", 0o700)
+    logs = _mkdir(
+        _mkdir(_mkdir(root / "var", 0o755) / "log", log_mode) / "romper", 0o700
+    )
     logs.parent.chmod(log_mode)
     return logs
 
