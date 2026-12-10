@@ -730,6 +730,29 @@ def _install_hold_before_reservation(observer_path: Path, release: Path) -> None
     LocalRunManager._reserve_run = wrapped_reserve  # type: ignore[method-assign]
 
 
+def _install_hold_after_reprobe(observer_path: Path, release: Path) -> None:
+    """Hold create after the probe it makes inside the write that reserves the
+    run, and before that write commits, until the release file exists."""
+    import time
+
+    from romper.runs.manager import LocalRunManager
+
+    original_require = LocalRunManager._require_daemon
+    calls = 0
+
+    def wrapped_require(self: object) -> None:
+        nonlocal calls
+        calls += 1
+        original_require(self)  # type: ignore[arg-type]
+        if calls == 2:
+            _append_observer_line(observer_path, {"fault": "hold_after_reprobe"})
+            deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+            while not release.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+
+    LocalRunManager._require_daemon = wrapped_require  # type: ignore[method-assign]
+
+
 def _install_thread_start_fails(observer_path: Path) -> None:
     """Make the daemon's first run thread fail to start, as when the process
     is out of threads."""
@@ -907,6 +930,7 @@ def main(argv: list[str] | None = None) -> int:
             "readonly_recovery",
             "settle_before_create_returns",
             "hold_before_reservation",
+            "hold_after_reprobe",
             "thread_start_fails",
             "schema_race",
             *GROUP_WRITE_HOOKS,
@@ -1008,6 +1032,12 @@ def main(argv: list[str] | None = None) -> int:
                 "--fault hold_before_reservation requires --target RELEASE_FILE"
             )
         _install_hold_before_reservation(parsed.observer, parsed.target)
+    elif parsed.fault == "hold_after_reprobe":
+        if parsed.target is None:
+            raise SystemExit(
+                "--fault hold_after_reprobe requires --target RELEASE_FILE"
+            )
+        _install_hold_after_reprobe(parsed.observer, parsed.target)
     elif parsed.fault == "thread_start_fails":
         _install_thread_start_fails(parsed.observer)
     elif parsed.fault == "schema_race":
