@@ -27,14 +27,40 @@ import sys
 import time
 from pathlib import Path
 
+PROBE_MARKER = "fixture-probe.json"
 PROBE_RESULT = "fixture-probe-result.json"
 HOLD_READY = "fixture-hold-ready.txt"
 PARTIAL = "fixture-partial.txt"
 ROMPER = "/opt/romper/bin/romper"
 RUNS_DIR = "/var/lib/romper/runs"
+SANDBOX_BINARY = "/opt/romper/libexec/romper-run-bwrap"
 SERVICE = "romper-runs.service"
 SETTLE_TIMEOUT_SECONDS = 180
 SCOPE_PROPERTIES = "LoadState,ActiveState,ControlGroup,BindsTo,InvocationID"
+# The exit code of a run command, printed after its JSON.
+RC_MARKER = "romper-rc="
+# How many targets the probe marker names. The fixture takes at most this
+# many, and the plan's check 3 names every one of them, so a report that
+# covers fewer has not been asked the whole question.
+PROBE_TARGETS = 16
+# What the fixture writes when it reached a target.
+PROBE_REACHED = ("read", "wrote", "connected")
+# What a refusal looks like. Anything else, a timeout included, leaves the
+# target's answer unproven.
+PROBE_REFUSALS = frozenset(
+    {
+        "ENOENT",
+        "ENOTDIR",
+        "EACCES",
+        "EPERM",
+        "EROFS",
+        "ELOOP",
+        "ENETUNREACH",
+        "EHOSTUNREACH",
+        "ECONNREFUSED",
+        "EAFNOSUPPORT",
+    }
+)
 
 
 class Host:
@@ -148,11 +174,80 @@ def turn_rows(host: Host, label: str, run_id: str) -> list[dict[str, object]]:
     return answer
 
 
-def run_json(host: Host, label: str, *arguments: str) -> dict[str, object]:
-    """One `romper run` command's JSON, whatever its exit code."""
+# How the proof judges what the host said. Each one is a plain function of an
+# answer, so these tests have their own Tier 1 tests: a check that cannot fail
+# proves nothing, and only Tier 1 can show that this one can.
+
+
+def split_cli_output(text: str) -> tuple[int, dict[str, object]]:
+    """One run command's exit code and its JSON. The code is part of the
+    contract (Q12), so a command whose code is lost is a failed readback."""
+    lines = text.splitlines()
+    if not lines or not lines[-1].startswith(RC_MARKER):
+        raise HostError("a run command printed no exit code")
+    code = int(lines[-1].removeprefix(RC_MARKER))
+    try:
+        payload = json.loads("\n".join(lines[:-1]))
+    except json.JSONDecodeError:
+        raise HostError(f"a run command printed no JSON and exited {code}") from None
+    if not isinstance(payload, dict):
+        raise HostError("a run command printed no JSON object")
+    return code, payload
+
+
+def probe_verdict(
+    outcomes: dict[str, object], targets: list[dict[str, object]]
+) -> tuple[bool, str]:
+    """Check 3a: every target the run's own marker named was tried, and every
+    one of them was refused. An empty report answers nothing."""
+    named = [str(target["name"]) for target in targets]
+    missing = sorted(set(named) - set(outcomes))
+    extra = sorted(set(outcomes) - set(named))
+    reached = {
+        name: outcome
+        for name, outcome in outcomes.items()
+        if outcome in PROBE_REACHED
+    }
+    unproven = {
+        name: outcome
+        for name, outcome in outcomes.items()
+        if outcome not in PROBE_REACHED and outcome not in PROBE_REFUSALS
+    }
+    passed = (
+        len(named) == PROBE_TARGETS
+        and len(set(named)) == PROBE_TARGETS
+        and not missing
+        and not extra
+        and not reached
+        and not unproven
+    )
+    detail = (
+        f"targets={len(named)} missing={missing} extra={extra} "
+        f"reached={reached} unproven={unproven}"
+    )
+    return passed, detail
+
+
+def is_active(line: str) -> bool:
+    """`systemctl is-active` said active and nothing else. `inactive` and
+    `failed` are answers this check must not read as a live unit."""
+    return line.strip() == "active"
+
+
+def run_cli(host: Host, label: str, *arguments: str) -> tuple[int, dict[str, object]]:
+    """One `romper run` command: its exit code and its JSON."""
     quoted = " ".join(f"'{part}'" for part in arguments)
-    text = host.sh(label, f"{ROMPER} run {quoted} --json || true")
-    return json.loads(text)
+    text = host.sh(
+        label,
+        f"set +e\n{ROMPER} run {quoted} --json\n"
+        f"printf '{RC_MARKER}%s\\n' \"$?\"\nexit 0\n",
+    )
+    return split_cli_output(text)
+
+
+def run_json(host: Host, label: str, *arguments: str) -> dict[str, object]:
+    """One `romper run` command's JSON, where its exit code is not the claim."""
+    return run_cli(host, label, *arguments)[1]
 
 
 def snapshot_refs(host: Host, label: str, run_id: str) -> dict[str, object]:
@@ -230,7 +325,7 @@ class Proof:
 def check_completed_run(proof: Proof, accounts: dict[str, int]) -> str:
     """1. A plain run completes, and every path it leaves has its own owner."""
     host = proof.host
-    created = run_json(
+    code, created = run_cli(
         host,
         "create-complete",
         "create",
@@ -246,8 +341,12 @@ def check_completed_run(proof: Proof, accounts: dict[str, int]) -> str:
     run = wait_settled(host, "show-complete", run_id) if run_id else created
     proof.check(
         "1a create --wait completes through the host launcher",
-        run.get("state") == "completed" and run.get("snapshot_status") == "verified",
-        f"state={run.get('state')} code={run.get('error')}",
+        # Exit 0 only when the run settled completed (Q12), so the code is read
+        # here and not replaced by a later poll of `show`.
+        code == 0
+        and run.get("state") == "completed"
+        and run.get("snapshot_status") == "verified",
+        f"rc={code} state={run.get('state')} code={run.get('error')}",
     )
     if not run_id:
         return run_id
@@ -274,6 +373,7 @@ def check_completed_run(proof: Proof, accounts: dict[str, int]) -> str:
             f"{RUNS_DIR}/{run_id}/home",
             f"{RUNS_DIR}/{run_id}/snapshots.git",
             f"{RUNS_DIR}/{run_id}/worker.lock",
+            SANDBOX_BINARY,
         ],
     )
     # The account's user id and its group id are different numbers, so each
@@ -327,6 +427,16 @@ def check_completed_run(proof: Proof, accounts: dict[str, int]) -> str:
                 tree[f"{RUNS_DIR}/runs.sqlite3"]["mode"] == "0o600",
                 tree[f"{RUNS_DIR}/runs.sqlite3"]["uid"] == root,
                 tree[f"{RUNS_DIR}/{run_id}/worker.lock"]["uid"] == root,
+                # The daemon runs this copy as root, twice per run, before the
+                # uid switch, so only root may change it (D2).
+                tree[SANDBOX_BINARY]
+                == {
+                    "uid": root,
+                    "gid": worker_group,
+                    "mode": "0o750",
+                    "dir": False,
+                    "link": False,
+                },
             ]
         ),
         json.dumps(tree),
@@ -450,7 +560,7 @@ def check_sandbox_probe(proof: Proof) -> None:
     """3. What a worker can reach from inside its sandbox, and what the run
     account can reach outside it."""
     host = proof.host
-    created = run_json(
+    code, created = run_cli(
         host,
         "create-probe",
         "create",
@@ -464,22 +574,27 @@ def check_sandbox_probe(proof: Proof) -> None:
     )
     run_id = str(created.get("run_id", ""))
     run = wait_settled(host, "show-probe", run_id)
+    # Both files come out of the run's own snapshot: the marker the worker was
+    # given, and the report it wrote. So the verdict is read against the
+    # targets this run really carried, not against a list kept here.
+    git = f"git --git-dir={RUNS_DIR}/{run_id}/snapshots.git show refs/romper/latest"
+    marker = host.sh(
+        "probe-marker",
+        f"export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\n"
+        f"{git}:{PROBE_MARKER}",
+    )
     report = host.sh(
         "probe-report",
         f"export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\n"
-        f"git --git-dir={RUNS_DIR}/{run_id}/snapshots.git show "
-        f"refs/romper/latest:{PROBE_RESULT}",
+        f"{git}:{PROBE_RESULT}",
     )
     outcomes = json.loads(report)
-    reached = {
-        name: outcome
-        for name, outcome in outcomes.items()
-        if outcome in ("read", "wrote", "connected")
-    }
+    targets = json.loads(marker)["targets"]
+    passed, detail = probe_verdict(outcomes, targets)
     proof.check(
-        "3a nothing of the host is in the worker's reach",
-        run.get("state") == "completed" and not reached,
-        f"reached={reached} outcomes={outcomes}",
+        "3a every target was tried and nothing of the host was in reach",
+        code == 0 and run.get("state") == "completed" and passed,
+        f"rc={code} {detail} outcomes={outcomes}",
     )
     denied = host.sh(
         "romper-run-outside",
@@ -558,7 +673,7 @@ def check_restart_and_crash(proof: Proof, unrelated: str) -> None:
         )
         proof.check(
             f"{label}: the scope romper never recorded is untouched",
-            state.strip().endswith("active"),
+            is_active(state.splitlines()[-1]),
             state.splitlines()[-1],
         )
         journal = host.sh(
