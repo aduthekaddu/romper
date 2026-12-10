@@ -45,6 +45,9 @@ from test_runs_core_e2e import (
     _wait_group_gone,
 )
 
+from romper.runs.layout import RunsLayout
+from romper.runs.store import RunStore
+
 pytest_plugins = ["test_runs_core_e2e"]
 
 # A settled run keeps the lock file its worker held while it could write.
@@ -143,8 +146,17 @@ def _held_daemon_lock(runs_env: LocalRunsEnv) -> Iterator[None]:
         os.close(lock_fd)
 
 
+def _build_store(runs_env: LocalRunsEnv) -> None:
+    """Build this root's store the way its daemon does. Only a daemon's
+    prepare step creates one, so a test that queues runs with no daemon
+    running stands in for the daemon that built the store before it stopped.
+    """
+    RunStore(RunsLayout.local(runs_env.local_root)).prepare_store()
+
+
 def _queue_runs_for_no_daemon(runs_env: LocalRunsEnv, prompts: list[str]) -> list[str]:
     """Queue runs that no daemon claims yet."""
+    _build_store(runs_env)
     with _held_daemon_lock(runs_env):
         run_ids = []
         for prompt in prompts:
@@ -566,7 +578,10 @@ def test_create_wait_reports_daemon_loss(runs_env: LocalRunsEnv, run_daemon) -> 
         assert payload["revision_sha"] is None, payload
         # The whole run, as a later show reports it: nothing settled it.
         _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
-        run_fields = {key: value for key, value in shown.items() if key != "events"}
+        run_row_only = ("events", "turns", "last_verified_revision")
+        run_fields = {
+            key: value for key, value in shown.items() if key not in run_row_only
+        }
         assert {key: payload.get(key) for key in run_fields} == run_fields, payload
     finally:
         if creator is not None and creator.poll() is None:
@@ -574,7 +589,9 @@ def test_create_wait_reports_daemon_loss(runs_env: LocalRunsEnv, run_daemon) -> 
         _kill_leftover_group(pids)
 
 
-@pytest.mark.parametrize("version", [0, 2])
+@pytest.mark.parametrize(
+    "version", [0, 3], ids=["version_zero_with_tables", "unknown_version"]
+)
 def test_store_refuses_unknown_schema_version(
     runs_env: LocalRunsEnv, run_daemon, version: int
 ) -> None:
@@ -621,10 +638,10 @@ def test_daemon_starts_when_another_writer_creates_the_schema_first(
         runs_env,
         launcher=_fault_launcher("schema_race", observer, runs_env.local_root),
     )
-    # The other writer committed schema version 1 right after this daemon
-    # read the version of the new, empty store.
+    # The other writer committed the current schema version right after this
+    # daemon read the version of the new, empty store.
     assert _observer_lines(observer) == [
-        {"fault": "schema_race", "committed_version": 1}
+        {"fault": "schema_race", "committed_version": 2}
     ], daemon.output()
     assert daemon.notify == "READY=1", daemon.output()
 

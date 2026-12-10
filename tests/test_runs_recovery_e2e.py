@@ -33,7 +33,7 @@ from test_runs_core_e2e import (
     _wait_for_run_state,
     _wait_group_gone,
 )
-from test_runs_daemon_e2e import _held_daemon_lock
+from test_runs_daemon_e2e import _build_store, _held_daemon_lock
 
 from romper.runs import daemon as daemon_mod
 
@@ -314,6 +314,7 @@ def test_restart_fails_a_run_whose_worker_is_still_alive(
 def test_restart_runs_runs_left_queued(runs_env: LocalRunsEnv, run_daemon) -> None:
     """Recovery settles nothing that never started: a queued run waits for the
     new daemon to claim it."""
+    _build_store(runs_env)
     with _held_daemon_lock(runs_env):
         first_id = _start_background_run(runs_env, "SYNTHETIC-RECOVERY-QUEUED-1")
         second_id = _start_background_run(runs_env, "SYNTHETIC-RECOVERY-QUEUED-2")

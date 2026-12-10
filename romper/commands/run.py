@@ -45,7 +45,15 @@ def _add_local_root(parser) -> None:
 
 
 def register(subparsers) -> None:
-    parser = subparsers.add_parser("run", help="[host] Manage fixture coding runs.")
+    parser = subparsers.add_parser(
+        "run",
+        help="[host] Manage fixture coding runs.",
+        description=(
+            "[host] Manage fixture coding runs. Every action reads the run "
+            "store that this root's run daemon builds, so a root whose daemon "
+            "has never run is refused and nothing is created."
+        ),
+    )
     actions = parser.add_subparsers(dest="action", metavar="ACTION", required=True)
 
     create = actions.add_parser(

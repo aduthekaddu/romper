@@ -3701,13 +3701,20 @@ def _list_json(runs_env: LocalRunsEnv, *args: str) -> dict[str, object]:
     return json.loads(listed.stdout)
 
 
-def _shown_without_events(runs_env: LocalRunsEnv, run_id: str) -> dict[str, object]:
+# What `show` reports beyond the run's own row. `list` and a refusal that
+# knows the run report the row alone, so a comparison with either drops these.
+SHOW_ONLY_FIELDS = ("events", "turns", "last_verified_revision")
+
+
+def _shown_run_row(runs_env: LocalRunsEnv, run_id: str) -> dict[str, object]:
+    """A run as `show` reports its own row, without what only `show` adds."""
     shown = runs_env.run_cli(
         "run", "show", run_id, "--local-root", str(runs_env.local_root), "--json"
     )
     assert shown.returncode == 0, _cli_output(shown)
     payload = json.loads(shown.stdout)
-    del payload["events"]
+    for field in SHOW_ONLY_FIELDS:
+        del payload[field]
     return payload
 
 
@@ -3754,9 +3761,7 @@ def test_list_reports_runs_newest_first_with_filters_and_writes_nothing(
     for result in (listed, by_state, other_state, by_repo, as_text):
         assert result.returncode == 0, _cli_output(result)
 
-    expected = [
-        _shown_without_events(runs_env, run_id) for run_id in (second_id, first_id)
-    ]
+    expected = [_shown_run_row(runs_env, run_id) for run_id in (second_id, first_id)]
     assert expected[0]["created_at"] > expected[1]["created_at"]
 
     assert json.loads(listed.stdout) == {"runs": expected}
@@ -3775,10 +3780,11 @@ def test_list_on_empty_root_and_refusals_create_no_state(
     # A run daemon serving this root would create the state this test
     # checks is absent, so no daemon runs here.
     runs_env = unserved_runs_env
-    # Contract: with no database yet, list prints {"runs": []} and creates no
-    # state, database, or audit log. An unknown --state is an argparse usage
-    # error (exit 2). --repo needs --config, and a slug the config does not
-    # approve is refused with repo_not_allowed. None of these write a file.
+    # Contract: with no database yet, list refuses with store_unavailable and
+    # creates no state, database, or audit log, because only this root's run
+    # daemon builds the store. An unknown --state is an argparse usage error
+    # (exit 2). --repo needs --config, and a slug the config does not approve
+    # is refused with repo_not_allowed. None of these write a file.
     before = _file_tree_state(runs_env.local_root)
 
     empty = _list_runs(runs_env, "--json")
@@ -3793,8 +3799,8 @@ def test_list_on_empty_root_and_refusals_create_no_state(
     )
     no_config = _list_runs(runs_env, "--repo", "scratch", "--json")
 
-    assert empty.returncode == 0, _cli_output(empty)
-    assert json.loads(empty.stdout) == {"runs": []}
+    assert empty.returncode == 1, _cli_output(empty)
+    assert json.loads(empty.stdout).get("error") == "store_unavailable", empty.stdout
 
     assert bad_state.returncode == 2, _cli_output(bad_state)
     assert bad_state.stdout == ""
@@ -3876,7 +3882,7 @@ def test_list_filters_by_repo_and_state_together(
         for result in (scratch_completed, other_completed, scratch_failed)
     )
     entries = {
-        run_id: _shown_without_events(runs_env, run_id)
+        run_id: _shown_run_row(runs_env, run_id)
         for run_id in (s_done, o_done, s_failed)
     }
     assert [
@@ -3906,15 +3912,16 @@ def test_list_filters_by_repo_and_state_together(
         }, args
 
 
-def test_list_on_database_without_tables_lists_nothing(
+def test_list_on_database_without_tables_is_refused(
     unserved_runs_env: LocalRunsEnv,
 ) -> None:
     # A run daemon serving this root would create the state this test
     # checks is absent, so no daemon runs here.
     runs_env = unserved_runs_env
-    # Contract: a writer creates the database file before its first schema
-    # transaction. If it stops in between, list on that empty file prints no
-    # runs, exits 0, and changes no file.
+    # Contract: the daemon's prepare step creates the database file before it
+    # builds the schema. If it stops in between, the file holds no schema and
+    # no version, so every reader refuses it with store_unavailable and only
+    # the daemon's next start builds it. Nothing on disk changes.
     runs_env.state_dir.mkdir(mode=0o700)
     runs_env.state_dir.chmod(0o700)
     db_path = runs_env.state_dir / "runs.sqlite3"
@@ -3925,10 +3932,13 @@ def test_list_on_database_without_tables_lists_nothing(
     as_json = _list_runs(runs_env, "--json")
     as_text = _list_runs(runs_env)
 
-    assert as_json.returncode == 0, _cli_output(as_json)
-    assert json.loads(as_json.stdout) == {"runs": []}
-    assert as_text.returncode == 0, _cli_output(as_text)
-    assert (as_text.stdout, as_text.stderr) == ("", "")
+    assert as_json.returncode == 1, _cli_output(as_json)
+    assert json.loads(as_json.stdout).get("error") == "store_unavailable", (
+        as_json.stdout
+    )
+    assert as_text.returncode == 1, _cli_output(as_text)
+    assert as_text.stdout == ""
+    assert "schema version 0" in as_text.stderr, as_text.stderr
     assert _file_tree_state(runs_env.local_root) == before
 
 
@@ -4263,15 +4273,18 @@ def test_stop_fails_closed_on_unsafe_worktree_entry(
 
 def test_stop_unknown_or_invalid_run_id_creates_no_database(
     unserved_runs_env: LocalRunsEnv,
+    run_daemon,
 ) -> None:
-    # A run daemon serving this root would create the state this test
-    # checks is absent, so no daemon runs here.
+    # Contract: a root whose daemon has not built the store yet has no run to
+    # stop, so stop refuses with store_unavailable and builds nothing; an
+    # invalid id is refused before the store is opened at all. Once the
+    # daemon has built the store, an unknown id is run_not_found.
     runs_env = unserved_runs_env
     unknown, unknown_payload = _cli_payload(
         runs_env, _run_id_args(runs_env, "stop", "0123456789abcdef")
     )
     assert unknown.returncode == 1, _cli_output(unknown)
-    assert unknown_payload.get("error") == "run_not_found", unknown_payload
+    assert unknown_payload.get("error") == "store_unavailable", unknown_payload
 
     invalid, invalid_payload = _cli_payload(
         runs_env, _run_id_args(runs_env, "stop", "../escape")
@@ -4281,6 +4294,14 @@ def test_stop_unknown_or_invalid_run_id_creates_no_database(
 
     assert not (runs_env.state_dir / "runs.sqlite3").exists()
     assert not (runs_env.state_dir / "runs").exists()
+
+    daemon = run_daemon(runs_env.local_root, runs_env.config_path)
+    assert daemon.notify == "READY=1", daemon.output()
+    served, served_payload = _cli_payload(
+        runs_env, _run_id_args(runs_env, "stop", "0123456789abcdef")
+    )
+    assert served.returncode == 1, _cli_output(served)
+    assert served_payload.get("error") == "run_not_found", served_payload
 
 
 STUBBORN_HOLD = "stubborn\n"

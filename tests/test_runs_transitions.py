@@ -48,10 +48,11 @@ ROMPER_ROOT = Path(__file__).resolve().parent.parent / "romper"
 WRITE_FUNCTION = "_write_outcome"
 STORE_MODULE = ROMPER_ROOT / "runs" / "store.py"
 # A statement that changes a run's or a turn's own state or prompt text.
-UPDATE_RE = re.compile(r"UPDATE\s+(?:runs|turns|steers)\b.*?\bSET\b(.*)", re.IGNORECASE)
+UPDATE_RE = re.compile(
+    r"UPDATE\s+(?:runs|turns|steers)\b[^;]*?\bSET\b([^;]*)", re.IGNORECASE | re.DOTALL
+)
 SET_PROMPT_RE = re.compile(r"\bSET\s+prompt\b", re.IGNORECASE)
 STATE_COLUMN_RE = re.compile(r"\b(?:state|prompt)\s*=", re.IGNORECASE)
-WHERE_RE = re.compile(r"\bWHERE\b", re.IGNORECASE)
 PROMPT = "SYNTHETIC-TRANSITION-PROMPT"
 AT = "2026-01-01T00:00:00+00:00"
 
@@ -60,7 +61,11 @@ def _store(tmp_path: Path) -> tuple[RunsLayout, RunStore]:
     root = tmp_path.resolve() / "local"
     root.mkdir()
     layout = RunsLayout.local(root)
-    return layout, RunStore(layout)
+    runs = RunStore(layout)
+    # Only a run daemon builds a store, so these tests stand in for one before
+    # they drive the write paths.
+    runs.prepare_store()
+    return layout, runs
 
 
 def _create(runs: RunStore, layout: RunsLayout, run_id: str) -> int:
@@ -470,16 +475,17 @@ def _writes_state(text: str) -> bool:
 
     An UPDATE whose columns are built at run time counts, because the text
     cannot say what it sets: the write function is the only statement that
-    does that. An UPDATE that spells out other columns of its own, such as the
-    scope unit a host launch records, changes no state.
+    does that. So does one that names `state` or `prompt` anywhere after its
+    SET, its own guard included, which only the write function needs. An
+    UPDATE that spells out other columns, such as the scope unit a host launch
+    records or the snapshot the schema upgrade copies onto a turn, changes no
+    state.
     """
     if SET_PROMPT_RE.search(text):
         return True
     for match in UPDATE_RE.finditer(text):
-        assignments = WHERE_RE.split(match.group(1), maxsplit=1)[0]
-        if not assignments.strip() or "{" in assignments:
-            return True
-        if STATE_COLUMN_RE.search(assignments):
+        rest = match.group(1)
+        if not rest.strip() or "{" in rest or STATE_COLUMN_RE.search(rest):
             return True
     return False
 

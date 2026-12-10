@@ -35,9 +35,11 @@ DB_SIDECARS = (f"{DATABASE}-wal", f"{DATABASE}-shm", f"{DATABASE}-journal")
 LOCAL_CLI_ACTOR = "local-cli"
 BUSY_TIMEOUT_MS = 10_000
 BUSY_RETRY_SECONDS = 10.0
+# The scrub step never blocks the daemon's poll loop: it retries on the next one.
+SCRUB_BUSY_TIMEOUT_MS = 100
 RUN_STATES = tuple(state.value for state in RunState)
 ACTIVE_RUN_STATES = frozenset(transitions.ACTIVE_RUN_STATES)
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 # The only worker 3B runs. runs.worker has no CHECK, so 3C can add one.
 FIXTURE_WORKER = "fixture"
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
@@ -63,7 +65,7 @@ CANONICAL_EVENT_TYPES = frozenset(
     }
 )
 
-SCHEMA_STATEMENTS = (
+SCHEMA_V1_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS runs (
         run_id TEXT PRIMARY KEY,
@@ -127,6 +129,103 @@ SCHEMA_STATEMENTS = (
     )
     """,
 )
+
+# Every column schema v2 holds that v1's tables do not, in the order an
+# upgrade adds them. The migration adds the ones a store lacks rather than a
+# fixed list, so one path builds a fresh store, upgrades a v1 one, and heals
+# a v1 store built before a column of its own version existed: B19 added the
+# two scope columns to the v1 DDL without bumping the version.
+V2_COLUMNS = {
+    "runs": (("adapter_thread_id", "TEXT"),),
+    "turns": (
+        ("scope_unit", "TEXT"),
+        ("scope_invocation_id", "TEXT"),
+        ("delivery", "TEXT NOT NULL DEFAULT 'initial'"),
+        ("prompt", "TEXT"),
+        ("revision_sha", "TEXT"),
+        ("tree_sha", "TEXT"),
+        ("snapshot_status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ("reason", "TEXT"),
+        ("usage_state", "TEXT NOT NULL DEFAULT 'none'"),
+        ("usage_model", "TEXT"),
+        ("usage_input", "INTEGER"),
+        ("usage_output", "INTEGER"),
+        ("usage_cache_read", "INTEGER"),
+        ("usage_cache_write", "INTEGER"),
+    ),
+}
+
+V2_TABLE_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS steers (
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        seq INTEGER NOT NULL,
+        turn_id INTEGER NOT NULL REFERENCES turns(turn_id),
+        state TEXT NOT NULL,
+        prompt_length INTEGER NOT NULL,
+        prompt_sha256 TEXT NOT NULL,
+        prompt TEXT,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        settled_at TEXT,
+        PRIMARY KEY (run_id, seq)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS usage_outbox (
+        event_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        turn_id INTEGER NOT NULL UNIQUE REFERENCES turns(turn_id),
+        agent TEXT NOT NULL,
+        model TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        input INTEGER NOT NULL,
+        output INTEGER NOT NULL,
+        cache_read INTEGER NOT NULL,
+        cache_write INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        reason TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT,
+        delivered_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS message_keys (
+        actor TEXT NOT NULL,
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        key TEXT NOT NULL,
+        request_sha256 TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target_seq INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (actor, run_id, key)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS store_scrub (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        pending INTEGER NOT NULL
+    )
+    """,
+    "INSERT OR IGNORE INTO store_scrub (id, pending) VALUES (1, 0)",
+)
+
+# v1 kept the snapshot of its one turn on the run row. Each turn now owns its
+# own, so the upgrade copies the run's onto the turn it belongs to. A fresh
+# store holds no row, so the same statement changes nothing there.
+V2_BACKFILL = """
+    UPDATE turns SET
+        revision_sha = (
+            SELECT revision_sha FROM runs WHERE runs.run_id = turns.run_id
+        ),
+        tree_sha = (SELECT tree_sha FROM runs WHERE runs.run_id = turns.run_id),
+        snapshot_status = (
+            SELECT snapshot_status FROM runs WHERE runs.run_id = turns.run_id
+        )
+    WHERE revision_sha IS NULL AND tree_sha IS NULL
+"""
 
 
 @dataclass(frozen=True)
@@ -227,7 +326,7 @@ def _open_read_tx(database: Path) -> sqlite3.Connection:
         conn.execute("PRAGMA query_only = ON")
         conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         conn.execute("BEGIN DEFERRED")
-        _schema_is_new(conn)
+        _require_current_version(conn)
         return conn
     except BaseException:
         conn.close()
@@ -264,6 +363,9 @@ def _begin_write_tx(conn: sqlite3.Connection) -> None:
             if mode_row is None or str(mode_row[0]).lower() != "wal":
                 conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
+            # Prompt text lives in this file while a turn is queued, so the
+            # pages a clear frees are zeroed rather than left to be reused.
+            conn.execute("PRAGMA secure_delete = ON")
             conn.execute("BEGIN IMMEDIATE")
             return
         except sqlite3.OperationalError as error:
@@ -374,6 +476,64 @@ def _serialize_run(row: sqlite3.Row) -> dict[str, object]:
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],
     }
+
+
+def _serialize_usage(row: sqlite3.Row) -> dict[str, object] | None:
+    """The ledger counts accepted for this turn, or None when it has none."""
+    state = str(row["usage_state"])
+    if state == "none":
+        return None
+    return {
+        "state": state,
+        "model": row["usage_model"],
+        "input": row["usage_input"],
+        "output": row["usage_output"],
+        "cache_read": row["usage_cache_read"],
+        "cache_write": row["usage_cache_write"],
+    }
+
+
+def _serialize_turn(
+    row: sqlite3.Row, steers: list[dict[str, object]]
+) -> dict[str, object]:
+    """One turn as a caller sees it. The prompt is its digest, never its
+    text."""
+    return {
+        "seq": int(row["seq"]),
+        "state": row["state"],
+        "delivery": row["delivery"],
+        "reason": row["reason"],
+        "prompt": {
+            "length": int(row["prompt_length"]),
+            "sha256": str(row["prompt_sha256"]),
+        },
+        "revision_sha": row["revision_sha"],
+        "tree_sha": row["tree_sha"],
+        "snapshot_status": row["snapshot_status"],
+        "created_at": row["created_at"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+        "usage": _serialize_usage(row),
+        "steers": steers,
+    }
+
+
+def _last_verified_revision(
+    turns: list[dict[str, object]],
+) -> dict[str, object] | None:
+    """The newest turn a caller can read a revision from, or None."""
+    for turn in reversed(turns):
+        if (
+            turn["snapshot_status"] == SnapshotStatus.VERIFIED.value
+            and valid_sha40(turn["revision_sha"])
+            and valid_sha40(turn["tree_sha"])
+        ):
+            return {
+                "turn_seq": turn["seq"],
+                "revision_sha": turn["revision_sha"],
+                "tree_sha": turn["tree_sha"],
+            }
+    return None
 
 
 def _parse_utc_timestamp(value: object) -> datetime | None:
@@ -621,34 +781,88 @@ def _refuse(refusal: Refusal) -> RunError:
     return RunError(code, refusal.message)
 
 
-def _schema_is_new(conn: sqlite3.Connection) -> bool:
-    """True for an empty database. Refuse any schema version but ours.
+def _store_version(conn: sqlite3.Connection) -> tuple[int, bool]:
+    """This store's schema version and whether it holds any table at all.
 
-    One statement reads the version and whether any table exists, so a writer
-    that creates the schema cannot commit between the two reads.
+    One statement reads both, so a writer that creates the schema cannot
+    commit between the two reads.
     """
     version, has_tables = conn.execute(
         "SELECT user_version, EXISTS (SELECT 1 FROM sqlite_master) "
         "FROM pragma_user_version"
     ).fetchone()
-    if version == SCHEMA_VERSION:
-        return False
-    if version == 0 and not has_tables:
-        return True
-    raise RunError(
+    return int(version), bool(has_tables)
+
+
+def _wrong_version(version: int) -> RunError:
+    return RunError(
         "store_unavailable",
         f"runs database has schema version {version}; this romper reads "
         f"version {SCHEMA_VERSION}",
     )
 
 
-def _ensure_schema(conn: sqlite3.Connection) -> None:
-    # Decide inside the write transaction: another writer may have created
-    # the schema since this connection first checked it.
-    if _schema_is_new(conn):
-        for stmt in SCHEMA_STATEMENTS:
-            conn.execute(stmt)
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+def _no_store() -> RunError:
+    """A root whose run daemon has not built the store yet. Only the daemon
+    builds one, so a command that finds none refuses instead of creating it."""
+    return RunError(
+        "store_unavailable",
+        "this root has no runs database; its run daemon builds it",
+    )
+
+
+def _require_current_version(conn: sqlite3.Connection) -> None:
+    """Refuse every store but one at this version. Only the daemon's prepare
+    step builds a store or brings one forward."""
+    version, _ = _store_version(conn)
+    if version != SCHEMA_VERSION:
+        raise _wrong_version(version)
+
+
+def _require_preparable_version(conn: sqlite3.Connection) -> None:
+    """Refuse a store the prepare step cannot bring to this version, before
+    WAL changes the header of the file."""
+    version, has_tables = _store_version(conn)
+    if version in (SCHEMA_VERSION, 1) or (version == 0 and not has_tables):
+        return
+    raise _wrong_version(version)
+
+
+def _migrate_store(conn: sqlite3.Connection) -> None:
+    """Bring a v1 store to v2: the columns it lacks, v2's own tables, and each
+    v1 run's snapshot copied onto the turn it belongs to."""
+    for table, columns in V2_COLUMNS.items():
+        present = {
+            str(row["name"])
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        for column, definition in columns:
+            if column not in present:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    for statement in V2_TABLE_STATEMENTS:
+        conn.execute(statement)
+    conn.execute(V2_BACKFILL)
+
+
+def _prepare_schema(conn: sqlite3.Connection) -> None:
+    """Bring this store to the current version inside the open transaction.
+
+    A store with no table is built from B8's frozen v1 DDL and then migrated,
+    so a fresh store and an upgraded one come out of one path. It is decided
+    inside the transaction, because another writer may have built the schema
+    since this connection first looked.
+    """
+    version, has_tables = _store_version(conn)
+    if version == SCHEMA_VERSION:
+        return
+    if version == 0 and not has_tables:
+        for statement in SCHEMA_V1_STATEMENTS:
+            conn.execute(statement)
+        version = 1
+    if version != 1:
+        raise _wrong_version(version)
+    _migrate_store(conn)
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 def _insert_event(
@@ -689,18 +903,33 @@ class RunStore:
         self.layout = layout
 
     @contextmanager
-    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+    def _write_tx(self, *, prepare: bool = False) -> Iterator[sqlite3.Connection]:
+        """One write transaction on this root's store.
+
+        Only the prepare step creates the state directory and the database
+        file, and only it may build or migrate the schema. Every other writer
+        meets a store the daemon already built at this version, or refuses.
+        """
         self.layout.verify_root()
-        state_fd = self.layout.open_state_dir(create=True)
+        try:
+            state_fd = self.layout.open_state_dir(create=prepare)
+        except FileNotFoundError:
+            raise _no_store() from None
         try:
             for sidecar in DB_SIDECARS:
                 _check_sidecar(state_fd, sidecar)
-            db_fd = os.open(
-                DATABASE,
-                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
-                0o600,
-                dir_fd=state_fd,
-            )
+            try:
+                db_fd = os.open(
+                    DATABASE,
+                    (os.O_CREAT if prepare else 0)
+                    | os.O_RDWR
+                    | os.O_NOFOLLOW
+                    | os.O_NONBLOCK,
+                    0o600,
+                    dir_fd=state_fd,
+                )
+            except FileNotFoundError:
+                raise _no_store() from None
             try:
                 _check_private_db_file(db_fd, state_fd, DATABASE)
             finally:
@@ -720,10 +949,15 @@ class RunStore:
         conn.row_factory = sqlite3.Row
         committed = False
         try:
-            # Refuse another version before WAL changes the header of the file.
-            _schema_is_new(conn)
+            # Refuse a version this caller cannot use before WAL changes the
+            # header of the file.
+            if prepare:
+                _require_preparable_version(conn)
+            else:
+                _require_current_version(conn)
             _begin_write_tx(conn)
-            _ensure_schema(conn)
+            if prepare:
+                _prepare_schema(conn)
             yield conn
             conn.execute("COMMIT")
             committed = True
@@ -752,12 +986,15 @@ class RunStore:
                 if not committed:
                     raise
 
-    def _has_verified_read_db(self) -> bool:
+    def _verify_read_db(self) -> None:
+        """Refuse a store this root does not hold as a private single-link
+        file. A root with none has no runs to read, and no reader creates
+        one."""
         self.layout.verify_root()
         try:
             state_fd = self.layout.open_state_dir(create=False)
         except FileNotFoundError:
-            return False
+            raise _no_store() from None
         try:
             for sidecar in DB_SIDECARS:
                 _check_sidecar(state_fd, sidecar)
@@ -768,21 +1005,17 @@ class RunStore:
                     dir_fd=state_fd,
                 )
             except FileNotFoundError:
-                return False
+                raise _no_store() from None
             try:
                 _check_private_db_file(db_fd, state_fd, DATABASE)
             finally:
                 os.close(db_fd)
         finally:
             os.close(state_fd)
-        return True
 
     @contextmanager
-    def _maybe_read_conn(self) -> Iterator[sqlite3.Connection | None]:
-        if not self._has_verified_read_db():
-            yield None
-            return
-
+    def _read_conn(self) -> Iterator[sqlite3.Connection]:
+        self._verify_read_db()
         self.layout.verify_root()
         try:
             try:
@@ -810,13 +1043,6 @@ class RunStore:
         finally:
             conn.close()
 
-    @contextmanager
-    def _read_conn(self) -> Iterator[sqlite3.Connection]:
-        with self._maybe_read_conn() as conn:
-            if conn is None:
-                raise RunError("run_not_found", "run was not found")
-            yield conn
-
     def lookup_idempotency_claim(
         self,
         *,
@@ -830,9 +1056,7 @@ class RunStore:
             request_sha256,
         )
         try:
-            with self._maybe_read_conn() as conn:
-                if conn is None:
-                    return None
+            with self._read_conn() as conn:
                 has_table = conn.execute(
                     """
                     SELECT 1
@@ -971,17 +1195,59 @@ class RunStore:
                 claimed=True, turn_id=turn_id, created_run=_serialize_run(created)
             )
 
-    def check_schema(self) -> None:
-        """Create the schema in a new database; refuse another version."""
-        with self._write_tx():
+    def prepare_store(self) -> None:
+        """Build this root's store, or bring it to the current version.
+
+        The daemon runs this once, while it holds the daemon lock and before
+        it reports readiness. It is the only path that creates the database
+        file or changes its schema.
+        """
+        with self._write_tx(prepare=True):
             pass
+
+    def scrub_cleared_prompts(self) -> bool:
+        """Truncate the WAL while a cleared prompt's bytes may still sit in
+        it, and clear the flag only once they cannot.
+
+        SQLite keeps the old copy of a page in the WAL until a checkpoint
+        passes it, so clearing the column is not enough on its own. Only a
+        checkpoint that was not blocked and passed every frame lets the flag
+        go. Returns whether anything is still pending, so the caller can come
+        back on its next poll.
+        """
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT pending FROM store_scrub WHERE id = 1"
+            ).fetchone()
+            pending = 0 if row is None else int(row["pending"])
+        if not pending:
+            return False
+        conn = sqlite3.connect(self.layout.database, timeout=10, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout = {SCRUB_BUSY_TIMEOUT_MS}")
+            result = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except sqlite3.Error:
+            return True
+        finally:
+            conn.close()
+        if tuple(result) != (0, 0, 0):
+            # Busy, or frames were left behind: the bytes may still be there.
+            return True
+        with self._write_tx() as conn:
+            # Guarded on the value this step checkpointed for: a clear that
+            # committed since then raised it, and its own bytes are not
+            # covered by that checkpoint.
+            cursor = conn.execute(
+                "UPDATE store_scrub SET pending = 0 WHERE id = 1 AND pending = ?",
+                (pending,),
+            )
+            return cursor.rowcount != 1
 
     def queued_run_ids(self) -> list[str]:
         """Daemon runs waiting to start, oldest first."""
         try:
-            with self._maybe_read_conn() as conn:
-                if conn is None:
-                    return []
+            with self._read_conn() as conn:
                 rows = conn.execute(
                     "SELECT run_id FROM runs WHERE state = 'queued' ORDER BY rowid"
                 ).fetchall()
@@ -994,9 +1260,7 @@ class RunStore:
     def active_runs(self) -> list[ActiveRun]:
         """Every run still active, oldest first, for crash recovery."""
         try:
-            with self._maybe_read_conn() as conn:
-                if conn is None:
-                    return []
+            with self._read_conn() as conn:
                 rows = conn.execute(
                     """
                     SELECT runs.run_id, runs.repo, runs.state, runs.worktree_ready,
@@ -1171,9 +1435,7 @@ class RunStore:
 
     def is_stop_requested(self, run_id: str) -> bool:
         try:
-            with self._maybe_read_conn() as conn:
-                if conn is None:
-                    return False
+            with self._read_conn() as conn:
                 row = conn.execute(
                     "SELECT state FROM runs WHERE run_id = ?",
                     (run_id,),
@@ -1185,8 +1447,7 @@ class RunStore:
             ) from None
 
     def request_stop(self, *, run_id: str, requested_at: str) -> StopRequestResult:
-        if not self._has_verified_read_db():
-            raise RunError("run_not_found", "run was not found")
+        self._verify_read_db()
         with self._write_tx() as conn:
             view = _read_view(conn, run_id)
             if view.state is None:
@@ -1438,9 +1699,7 @@ class RunStore:
         self, *, repo: str | None, state: str | None
     ) -> list[dict[str, object]]:
         try:
-            with self._maybe_read_conn() as conn:
-                if conn is None:
-                    return []
+            with self._read_conn() as conn:
                 rows = conn.execute(
                     """
                     SELECT * FROM runs
@@ -1463,8 +1722,13 @@ class RunStore:
         return [_serialize_run(row) for row in rows]
 
     def show_run(self, run_id: str) -> dict[str, object]:
-        row, events = self._read_run(run_id, after_seq=0, limit=None)
-        return {**_serialize_run(row), "events": events}
+        row, turns, events = self._read_run(run_id, after_seq=0, limit=None)
+        return {
+            **_serialize_run(row),
+            "turns": turns,
+            "last_verified_revision": _last_verified_revision(turns),
+            "events": events,
+        }
 
     def events_page(
         self,
@@ -1483,7 +1747,7 @@ class RunStore:
                 "invalid_limit",
                 f"limit must be a whole number from 1 to {EVENTS_MAX_LIMIT}",
             )
-        _, events = self._read_run(run_id, after_seq=after_seq, limit=limit + 1)
+        _, _, events = self._read_run(run_id, after_seq=after_seq, limit=limit + 1)
         page = events[:limit]
         return {
             "run_id": run_id,
@@ -1494,9 +1758,10 @@ class RunStore:
 
     def _read_run(
         self, run_id: str, *, after_seq: int, limit: int | None
-    ) -> tuple[sqlite3.Row, list[dict[str, object]]]:
-        """Read the run's row and its events after after_seq, in seq order,
-        at most limit of them, in one read transaction."""
+    ) -> tuple[sqlite3.Row, list[dict[str, object]], list[dict[str, object]]]:
+        """Read the run's row, its turns with their steers, and its events
+        after after_seq in seq order, at most limit of them, in one read
+        transaction."""
         try:
             with self._read_conn() as conn:
                 row = conn.execute(
@@ -1504,6 +1769,16 @@ class RunStore:
                 ).fetchone()
                 if row is None:
                     raise RunError("run_not_found", "run was not found")
+                turn_rows = conn.execute(
+                    "SELECT * FROM turns WHERE run_id = ? ORDER BY seq", (run_id,)
+                ).fetchall()
+                steer_rows = conn.execute(
+                    """
+                    SELECT turn_id, seq, state, reason
+                    FROM steers WHERE run_id = ? ORDER BY seq
+                    """,
+                    (run_id,),
+                ).fetchall()
                 event_rows = conn.execute(
                     """
                     SELECT seq, turn_id, type, created_at, payload_json
@@ -1524,13 +1799,29 @@ class RunStore:
             raise RunError(
                 "store_unavailable", "runs database could not be read"
             ) from None
-        return row, [
-            {
-                "seq": int(event["seq"]),
-                "turn_id": event["turn_id"],
-                "type": event["type"],
-                "created_at": event["created_at"],
-                "payload": json.loads(event["payload_json"]),
-            }
-            for event in event_rows
-        ]
+        steers: dict[int, list[dict[str, object]]] = {}
+        for steer in steer_rows:
+            steers.setdefault(int(steer["turn_id"]), []).append(
+                {
+                    "seq": int(steer["seq"]),
+                    "state": steer["state"],
+                    "reason": steer["reason"],
+                }
+            )
+        return (
+            row,
+            [
+                _serialize_turn(turn, steers.get(int(turn["turn_id"]), []))
+                for turn in turn_rows
+            ],
+            [
+                {
+                    "seq": int(event["seq"]),
+                    "turn_id": event["turn_id"],
+                    "type": event["type"],
+                    "created_at": event["created_at"],
+                    "payload": json.loads(event["payload_json"]),
+                }
+                for event in event_rows
+            ],
+        )

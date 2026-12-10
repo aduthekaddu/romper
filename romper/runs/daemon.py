@@ -361,12 +361,16 @@ def serve(layout: RunsLayout, config: RunsConfig) -> int:
     try:
         _take_lock(lock_fd)
         runs = store.RunStore(layout)
-        runs.check_schema()
+        runs.prepare_store()
         audit = RunsAudit(layout)
         shutdown = Shutdown()
         signal.signal(signal.SIGTERM, shutdown.request)
         recover(layout, runs, audit)
         threads: dict[str, threading.Thread] = {}
+        # A crash between a prompt's clearing commit and its checkpoint leaves
+        # the flag set, so the scrub is retried here before anything else can
+        # read this store, and then on every poll.
+        runs.scrub_cleared_prompts()
         if not shutdown.requested:
             _notify("READY=1")
         while not shutdown.requested:
@@ -408,6 +412,7 @@ def serve(layout: RunsLayout, config: RunsConfig) -> int:
                 for run_id, thread in threads.items()
                 if thread.is_alive()
             }
+            runs.scrub_cleared_prompts()
             time.sleep(POLL_INTERVAL_SECONDS)
         shut_down(layout, runs, audit, threads)
         return 0

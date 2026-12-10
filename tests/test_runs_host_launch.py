@@ -251,6 +251,9 @@ def _worktree_ready(layout: RunsLayout, run_id: str) -> bool:
 
 def _queued_host_run(layout: RunsLayout, run_id: str, base_sha: str) -> store.RunClaim:
     runs = RunStore(layout)
+    # Only a daemon's prepare step builds the store, and these tests drive the
+    # driver with no daemon, so they build it here first.
+    runs.prepare_store()
     runs.create_run(
         run_id=run_id,
         repo="scratch",
@@ -433,6 +436,7 @@ def _running_host_run(
     """One run left as a crash leaves it: worktree ready, worker running, its
     scope recorded."""
     runs = RunStore(layout)
+    runs.prepare_store()
     runs.create_run(
         run_id=run_id,
         repo="scratch",

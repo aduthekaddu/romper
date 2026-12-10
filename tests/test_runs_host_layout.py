@@ -309,6 +309,8 @@ def test_host_placeholder_launcher_fails_run_before_workspace(tmp_path: Path) ->
     layout = _host_layout(root)
     try:
         runs = RunStore(layout)
+        # No daemon runs here, so this test builds the store the way one does.
+        runs.prepare_store()
         run_id = "hostplaceholder1"
         runs.create_run(
             run_id=run_id,

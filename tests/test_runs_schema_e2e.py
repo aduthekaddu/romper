@@ -14,8 +14,10 @@ from test_runs_core_e2e import (
     TERMINAL_RUN_STATES,
     LocalRunsEnv,
     _cli_output,
+    _fault_launcher,
     _seed_scratch_repo,
     _start_background_run,
+    _wait_for_observer_line,
     _wait_for_run_state,
     _write_runs_config,
 )
@@ -142,8 +144,8 @@ SCHEMA_V2_SQL = {
             created_at TEXT NOT NULL,
             started_at TEXT,
             finished_at TEXT,
-            worker TEXT NOT NULL, adapter_thread_id TEXT
-        )
+            worker TEXT NOT NULL
+            , adapter_thread_id TEXT)
     """,
     "turns": """
         CREATE TABLE turns (
@@ -619,3 +621,89 @@ def test_cli_never_creates_the_store(unserved_runs_env: LocalRunsEnv) -> None:
     assert listed.returncode == 1, _cli_output(listed)
     assert json.loads(listed.stdout)["error"] == "store_unavailable", listed.stdout
     assert not runs_env.state_dir.exists()
+
+
+def test_interrupted_upgrade_leaves_v1_and_retries(
+    unserved_runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """The upgrade is one transaction: a daemon killed inside it leaves a v1
+    store with the same rows, and the next start upgrades it."""
+    runs_env = unserved_runs_env
+    db_path = _write_v1_store(runs_env)
+    before = _v1_columns(db_path)
+    before_tables = _read_table_info(db_path)
+    observer = tmp_path / "migration.jsonl"
+
+    killed = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fault_launcher("kill_in_migration", observer),
+        wait_ready=False,
+    )
+    assert killed.proc.wait(timeout=30) != 0, killed.output()
+    _wait_for_observer_line(observer, {"fault": "kill_in_migration"})
+    assert _read_schema(db_path)[0] == 1
+    assert _v1_columns(db_path) == before
+    # Every statement of the upgrade is rolled back together, so no table and
+    # no column of version 2 is left behind either.
+    assert _read_table_info(db_path) == before_tables
+
+    retried = run_daemon(runs_env.local_root, runs_env.config_path)
+    assert retried.notify == "READY=1", retried.output()
+    assert _read_schema(db_path)[0] == SCHEMA_VERSION
+    assert _v1_columns(db_path) == before
+
+
+def test_every_command_refuses_a_v1_store(
+    unserved_runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """While a daemon holds the lock and has not migrated yet, every command
+    refuses the store it cannot read and changes none of its bytes."""
+    runs_env = unserved_runs_env
+    db_path = _write_v1_store(runs_env)
+    before = db_path.read_bytes()
+    observer = tmp_path / "hold.jsonl"
+    release = tmp_path / "release-migration"
+
+    held = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fault_launcher("hold_before_migrate", observer, release),
+        wait_ready=False,
+    )
+    run_id = str(V1_RUNS["done"]["run_id"])
+    try:
+        _wait_for_observer_line(observer, {"fault": "hold_before_migrate"})
+        commands = (
+            ("show", run_id),
+            ("list",),
+            ("events", run_id),
+            ("diff", run_id),
+            (
+                "create",
+                "--repo",
+                "scratch",
+                "--agent",
+                "codex",
+                "--prompt",
+                "SYNTHETIC-V1-GATE",
+                "--config",
+                str(runs_env.config_path),
+            ),
+            ("stop", run_id),
+        )
+        for command in commands:
+            refused = runs_env.run_cli(
+                "run", *command, "--local-root", str(runs_env.local_root), "--json"
+            )
+            assert refused.returncode == 1, (command, _cli_output(refused))
+            assert json.loads(refused.stdout)["error"] == "store_unavailable", (
+                command,
+                refused.stdout,
+            )
+        assert db_path.read_bytes() == before
+    finally:
+        release.write_text("go\n", encoding="utf-8")
+
+    held.wait_for_notify("READY=1")
+    assert _read_schema(db_path)[0] == SCHEMA_VERSION

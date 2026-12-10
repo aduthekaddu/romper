@@ -414,7 +414,7 @@ def _install_schema_race(observer_path: Path, local_root: Path) -> None:
             if phase == "armed":
                 phase = "fired"
                 layout = RunsLayout.local(local_root)
-                RunStore(layout).check_schema()
+                RunStore(layout).prepare_store()
                 other = original_connect(
                     f"{layout.database.as_uri()}?mode=ro", uri=True
                 )
@@ -509,6 +509,42 @@ def _install_group_write_after(observer_path: Path, fault: str, target: Path) ->
         setattr(manager_mod, hook, wrapped)
 
 
+def _install_kill_in_migration(observer_path: Path) -> None:
+    """SIGKILL the daemon inside the schema migration, after its statements
+    have run and before its transaction commits."""
+    import signal
+
+    from romper.runs import store
+
+    original = store._migrate_store
+
+    def wrapped(conn: object) -> None:
+        original(conn)  # type: ignore[arg-type]
+        _append_observer_line(observer_path, {"fault": "kill_in_migration"})
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    store._migrate_store = wrapped
+
+
+def _install_hold_before_migrate(observer_path: Path, release: Path) -> None:
+    """Hold the daemon after it has taken the daemon lock and before it opens
+    the store, so every command meets a store at a version it cannot read."""
+    import time
+
+    from romper.runs.store import RunStore
+
+    original = RunStore.prepare_store
+
+    def wrapped(self: object) -> None:
+        _append_observer_line(observer_path, {"fault": "hold_before_migrate"})
+        deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        original(self)  # type: ignore[arg-type]
+
+    RunStore.prepare_store = wrapped  # type: ignore[method-assign]
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in raw_argv:
@@ -540,6 +576,8 @@ def main(argv: list[str] | None = None) -> int:
             "settle_before_create_returns",
             "thread_start_fails",
             "schema_race",
+            "kill_in_migration",
+            "hold_before_migrate",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -599,6 +637,14 @@ def main(argv: list[str] | None = None) -> int:
         if parsed.target is None:
             raise SystemExit("--fault schema_race requires --target LOCAL_ROOT")
         _install_schema_race(parsed.observer, parsed.target)
+    elif parsed.fault == "kill_in_migration":
+        _install_kill_in_migration(parsed.observer)
+    elif parsed.fault == "hold_before_migrate":
+        if parsed.target is None:
+            raise SystemExit(
+                "--fault hold_before_migrate requires --target RELEASE_FILE"
+            )
+        _install_hold_before_migrate(parsed.observer, parsed.target)
     else:
         if parsed.target is None:
             raise SystemExit(f"--fault {parsed.fault} requires --target")

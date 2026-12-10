@@ -106,8 +106,16 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
     started: list[tuple[RunDaemon, Path]] = []
 
     def start(
-        local_root: Path, config: Path, *, launcher: Sequence[str] = ()
+        local_root: Path,
+        config: Path,
+        *,
+        launcher: Sequence[str] = (),
+        wait_ready: bool = True,
     ) -> RunDaemon:
+        """With wait_ready off, return as soon as the process is started: a
+        test whose fault gate holds the daemon before it reports readiness
+        would otherwise spend the whole ready timeout waiting for a message
+        that cannot arrive yet."""
         name = str(len(started))
         notify_path = work / f"{name}.sock"
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -135,6 +143,8 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
             )
         daemon = RunDaemon(proc, None, Path(out.name), Path(err.name), sock)
         started.append((daemon, local_root))
+        if not wait_ready:
+            return daemon
         deadline = time.monotonic() + READY_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             daemon.notify = daemon.read_notify(0.1)
