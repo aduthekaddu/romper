@@ -15,13 +15,17 @@ from pathlib import Path
 
 from romper.runs import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
+    THREAD_MISSING,
     RunError,
     transitions,
     valid_idempotency_key,
     valid_sha40,
+    valid_thread_id,
 )
 from romper.runs.layout import DATABASE, RunsLayout
 from romper.runs.transitions import (
+    Delivery,
+    NewTurn,
     Outcome,
     Refusal,
     RunState,
@@ -32,6 +36,16 @@ from romper.runs.transitions import (
 )
 
 DB_SIDECARS = (f"{DATABASE}-wal", f"{DATABASE}-shm", f"{DATABASE}-journal")
+# The turn the daemon's driver owns: the active turn if the run has one,
+# else the lowest-seq queued turn. One definition, because a claim and
+# crash recovery have to mean the same turn.
+DRIVEN_TURN_SQL = """
+    SELECT turn_id FROM turns
+    WHERE run_id = runs.run_id
+      AND state IN ('running', 'interrupting', 'queued')
+    ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END, seq
+    LIMIT 1
+"""
 LOCAL_CLI_ACTOR = "local-cli"
 BUSY_TIMEOUT_MS = 10_000
 BUSY_RETRY_SECONDS = 10.0
@@ -249,6 +263,16 @@ class RunClaim:
     base_sha: str
     created_at: str
     prompt_digest: dict[str, int | str]
+    # How this turn's input arrived. A resumed turn meets a checkout that is
+    # already there and a revision to check it against.
+    delivery: str = Delivery.INITIAL.value
+    # The raw input of a turn that waited in the store for a daemon.
+    prompt: str | None = None
+    # The worker thread this run's turns run on, once one accepted a turn.
+    thread_id: str | None = None
+    # The last revision this run verified, which a resumed turn resumes from.
+    revision_sha: str | None = None
+    tree_sha: str | None = None
 
 
 @dataclass(frozen=True)
@@ -257,10 +281,14 @@ class ActiveRun:
 
     run_id: str
     turn_id: int
+    turn_seq: int
     repo: str
     state: str
     worktree_ready: bool
     base_sha: str
+    # The revision the run's last verified turn left, which a later turn
+    # builds on. None while no turn has verified one.
+    revision_sha: str | None = None
     # The scope a host worker ran in, as the launch recorded it. A local run
     # has none, and a host run has none before its launch.
     scope_unit: str | None = None
@@ -607,6 +635,17 @@ def _failure_reason(conn: sqlite3.Connection, run_id: str) -> str:
     return reason if isinstance(reason, str) and reason else "run_failed"
 
 
+def _parsed_thread_id(value: object) -> str | None:
+    """A stored thread id, or None. A value a worker sent is parsed where it
+    is read, so a row written by an older romper cannot reach a request."""
+    text = _optional_text(value)
+    if text is None:
+        return None
+    if not valid_thread_id(text):
+        raise RunError("store_unavailable", "stored worker thread id is invalid")
+    return text
+
+
 def _unsupported(run_id: str, state: object) -> RunError:
     return RunError(
         "store_unavailable",
@@ -621,8 +660,8 @@ def _read_view(conn: sqlite3.Connection, run_id: str) -> RunView:
     inside the write transaction that will apply it."""
     row = conn.execute(
         """
-        SELECT state, snapshot_status, worktree_ready, base_sha, revision_sha,
-               tree_sha
+        SELECT state, snapshot_status, worktree_ready, resumable, base_sha,
+               revision_sha, tree_sha
         FROM runs WHERE run_id = ?
         """,
         (run_id,),
@@ -657,6 +696,7 @@ def _read_view(conn: sqlite3.Connection, run_id: str) -> RunView:
         state=state,
         snapshot_status=snapshot_status,
         worktree_ready=bool(row["worktree_ready"]),
+        resumable=bool(row["resumable"]),
         has_verified_revision=(
             snapshot_status is SnapshotStatus.VERIFIED
             and valid_sha40(row["base_sha"])
@@ -671,6 +711,48 @@ def _read_view(conn: sqlite3.Connection, run_id: str) -> RunView:
     )
 
 
+@dataclass(frozen=True)
+class QueuedPrompt:
+    """The input of a turn this outcome appends. The text is stored only while
+    the turn is queued (O8), and only when a daemon has to read it later; the
+    digest stays for good."""
+
+    text: str | None
+    digest: dict[str, int | str]
+
+
+def _insert_turn(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    new_turn: NewTurn,
+    created_at: str,
+    prompt: QueuedPrompt,
+) -> int:
+    """Append one turn to this run. The only place a turn row is created."""
+    cursor = conn.execute(
+        """
+        INSERT INTO turns (
+            run_id, seq, state, created_at, started_at, finished_at,
+            prompt_length, prompt_sha256, prompt, delivery
+        )
+        SELECT ?, COALESCE(MAX(seq), 0) + 1, ?, ?, NULL, NULL, ?, ?, ?, ?
+        FROM turns WHERE run_id = ?
+        """,
+        (
+            run_id,
+            new_turn.state.value,
+            created_at,
+            prompt.digest["length"],
+            prompt.digest["sha256"],
+            prompt.text,
+            new_turn.delivery.value,
+            run_id,
+        ),
+    )
+    return int(cursor.lastrowid or 0)
+
+
 def _write_outcome(
     conn: sqlite3.Connection,
     *,
@@ -679,18 +761,20 @@ def _write_outcome(
     outcome: Outcome,
     at: str | None = None,
     revision: tuple[str, str] | None = None,
+    prompt: QueuedPrompt | None = None,
     events: tuple[tuple[str, str, dict[str, object]], ...] = (),
-) -> None:
+) -> int | None:
     """Write one outcome of the transition table. The only place a run's or a
     turn's state changes.
 
     Every update is guarded on the state the view read, so a writer that lost
     its race writes nothing. The events the outcome names are written in the
     same transaction, so no settled run is left without its `run.finished`.
+    Returns the id of the turn it appended, if any.
 
-    W1 belongs here too: a turn that leaves `queued`, or a steer that leaves
-    `pending`, loses its raw prompt text. Those columns arrive with schema v2,
-    so there is nothing to clear yet.
+    W1 belongs here too: a turn that leaves `queued`, and a steer that leaves
+    `pending`, lose their raw prompt text, and the same transaction tells the
+    daemon's scrub step that cleared bytes may still sit in the WAL.
     """
     if tuple(event[0] for event in events) != outcome.events:
         raise ValueError(
@@ -735,6 +819,8 @@ def _write_outcome(
     known = {turn.turn_id: turn for turn in view.queued_turns}
     if view.active_turn is not None:
         known[view.active_turn.turn_id] = view.active_turn
+    settling = view.settling_turn
+    cleared_prompt = False
     for change in outcome.turns:
         turn = known.get(change.turn_id)
         if turn is None:
@@ -748,6 +834,21 @@ def _write_outcome(
                 else "finished_at = ?"
             )
             turn_params.append(at)
+        if change.reason is not None:
+            turn_columns.append("reason = ?")
+            turn_params.append(change.reason)
+        if turn.state is TurnState.QUEUED:
+            # W1: the turn is no longer waiting for a worker, so its raw text
+            # has no reader left.
+            turn_columns.append("prompt = NULL")
+            cleared_prompt = True
+        if settling is not None and change.turn_id == settling.turn_id:
+            if outcome.snapshot_status is not None:
+                turn_columns.append("snapshot_status = ?")
+                turn_params.append(outcome.snapshot_status.value)
+            if revision is not None:
+                turn_columns += ["revision_sha = ?", "tree_sha = ?"]
+                turn_params += [revision[0], revision[1]]
         cursor = conn.execute(
             f"UPDATE turns SET {', '.join(turn_columns)} "
             "WHERE turn_id = ? AND run_id = ? AND state = ?",
@@ -757,13 +858,34 @@ def _write_outcome(
             raise RunError(
                 "store_unavailable", "turn state changed before its outcome was written"
             )
-    settling = view.settling_turn
+    new_turn_id: int | None = None
+    if outcome.new_turn is not None:
+        if prompt is None or at is None:
+            raise ValueError("a new turn needs its prompt and the time it arrived")
+        new_turn_id = _insert_turn(
+            conn,
+            run_id=run_id,
+            new_turn=outcome.new_turn,
+            created_at=at,
+            prompt=prompt,
+        )
+    if cleared_prompt:
+        conn.execute(
+            "UPDATE store_scrub SET pending = pending + 1 WHERE id = 1",
+        )
     event_turn: int | None = None
+    event_seq: int | None = None
     if settling is not None:
-        event_turn = settling.turn_id
+        event_turn, event_seq = settling.turn_id, settling.seq
     elif outcome.turns:
-        event_turn = outcome.turns[0].turn_id
+        event_turn, event_seq = outcome.turns[0].turn_id, outcome.turns[0].seq
+    elif new_turn_id is not None:
+        event_turn = new_turn_id
     for event_type, created_at, payload in events:
+        if event_type == "run.finished" and event_seq is not None:
+            # Every settle says which turn the run ended on, whichever path
+            # settled it.
+            payload = {**payload, "turn_seq": event_seq}
         _insert_event(
             conn,
             run_id=run_id,
@@ -772,6 +894,7 @@ def _write_outcome(
             created_at=created_at,
             payload=payload,
         )
+    return new_turn_id
 
 
 def _refuse(refusal: Refusal) -> RunError:
@@ -1146,24 +1269,16 @@ class RunStore:
                     FIXTURE_WORKER,
                 ),
             )
-            cursor = conn.execute(
-                """
-                INSERT INTO turns (
-                    run_id, seq, state, created_at, started_at, finished_at,
-                    prompt_length, prompt_sha256, delivery
-                )
-                VALUES (?, 1, ?, ?, NULL, NULL, ?, ?, ?)
-                """,
-                (
-                    run_id,
-                    created.new_turn.state.value,
-                    created_at,
-                    prompt_digest["length"],
-                    prompt_digest["sha256"],
-                    created.new_turn.delivery.value,
-                ),
+            # The first turn's raw text never reaches the store: the daemon
+            # claims the run while the command that holds the text is still
+            # waiting, and only a turn queued behind a settle needs it stored.
+            turn_id = _insert_turn(
+                conn,
+                run_id=run_id,
+                new_turn=created.new_turn,
+                created_at=created_at,
+                prompt=QueuedPrompt(text=None, digest=prompt_digest),
             )
-            turn_id = int(cursor.lastrowid)
             _insert_event(
                 conn,
                 run_id=run_id,
@@ -1195,6 +1310,57 @@ class RunStore:
             return CreateRunResult(
                 claimed=True, turn_id=turn_id, created_run=_serialize_run(created)
             )
+
+    def queue_turn(
+        self,
+        *,
+        run_id: str,
+        action: transitions.Action,
+        prompt: str,
+        prompt_digest: dict[str, int | str],
+        created_at: str,
+    ) -> dict[str, object]:
+        """Queue another turn of this run, for `message` or `resume`.
+
+        The raw text is stored with the turn, because the daemon that reads it
+        may only start after a restart. It is cleared the moment the turn
+        stops waiting (W1).
+        """
+        with self._write_tx() as conn:
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(view, transitions.TurnQueued(action=action))
+            if isinstance(outcome, Refusal):
+                raise RunError(outcome.code, outcome.message, run_id=run_id)
+            effective_created_at = _monotonic_timestamp(conn, run_id, created_at)
+            turn_id = _write_outcome(
+                conn,
+                run_id=run_id,
+                view=view,
+                outcome=outcome,
+                at=effective_created_at,
+                prompt=QueuedPrompt(text=prompt, digest=prompt_digest),
+                events=(
+                    (
+                        "run.queued",
+                        effective_created_at,
+                        {"action": str(action), "prompt": prompt_digest},
+                    ),
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM turns WHERE turn_id = ?", (turn_id,)
+            ).fetchone()
+            run = conn.execute(
+                "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            return {
+                **_serialize_run(run),
+                "turn": {
+                    "seq": int(row["seq"]),
+                    "state": str(row["state"]),
+                    "delivery": str(row["delivery"]),
+                },
+            }
 
     def prepare_store(self) -> None:
         """Build this root's store, or bring it to the current version.
@@ -1263,12 +1429,14 @@ class RunStore:
         try:
             with self._read_conn() as conn:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT runs.run_id, runs.repo, runs.state, runs.worktree_ready,
-                           runs.base_sha, turns.turn_id, turns.scope_unit,
+                           runs.base_sha, runs.revision_sha, turns.turn_id,
+                           turns.seq, turns.scope_unit,
                            turns.scope_invocation_id
                     FROM runs JOIN turns
-                        ON turns.run_id = runs.run_id AND turns.seq = 1
+                        ON turns.run_id = runs.run_id
+                        AND turns.turn_id = ({DRIVEN_TURN_SQL})
                     WHERE runs.state IN ('queued', 'starting', 'running', 'stopping')
                     ORDER BY runs.rowid
                     """
@@ -1281,10 +1449,12 @@ class RunStore:
             ActiveRun(
                 run_id=str(row["run_id"]),
                 turn_id=int(row["turn_id"]),
+                turn_seq=int(row["seq"]),
                 repo=str(row["repo"]),
                 state=str(row["state"]),
                 worktree_ready=bool(row["worktree_ready"]),
                 base_sha=str(row["base_sha"]),
+                revision_sha=_optional_text(row["revision_sha"]),
                 scope_unit=_optional_text(row["scope_unit"]),
                 scope_invocation_id=_optional_text(row["scope_invocation_id"]),
             )
@@ -1300,11 +1470,14 @@ class RunStore:
                 return None
             _write_outcome(conn, run_id=run_id, view=view, outcome=outcome)
             row = conn.execute(
-                """
+                f"""
                 SELECT runs.repo, runs.worker, runs.base_sha, runs.created_at,
-                       turns.turn_id, turns.seq,
+                       runs.adapter_thread_id, runs.revision_sha, runs.tree_sha,
+                       turns.turn_id, turns.seq, turns.delivery, turns.prompt,
                        turns.prompt_length, turns.prompt_sha256
-                FROM runs JOIN turns ON turns.run_id = runs.run_id AND turns.seq = 1
+                FROM runs JOIN turns
+                    ON turns.run_id = runs.run_id
+                    AND turns.turn_id = ({DRIVEN_TURN_SQL})
                 WHERE runs.run_id = ?
                 """,
                 (run_id,),
@@ -1321,6 +1494,11 @@ class RunStore:
                     "length": int(row["prompt_length"]),
                     "sha256": str(row["prompt_sha256"]),
                 },
+                delivery=str(row["delivery"]),
+                prompt=_optional_text(row["prompt"]),
+                thread_id=_parsed_thread_id(row["adapter_thread_id"]),
+                revision_sha=_optional_text(row["revision_sha"]),
+                tree_sha=_optional_text(row["tree_sha"]),
             )
 
     def mark_worktree_ready(self, run_id: str) -> None:
@@ -1332,15 +1510,13 @@ class RunStore:
             _write_outcome(conn, run_id=run_id, view=view, outcome=outcome)
 
     def record_scope_unit(self, *, run_id: str, turn_id: int, unit: str) -> None:
-        """Name the scope this run's worker is about to run in.
+        """Name the scope this turn's worker is about to run in.
 
-        It is written before the launch and only once in the run: a run whose
-        worktree is ready and none of whose turns names a scope is a run no
-        worker has started. A second scope anywhere in the run is refused,
-        because recovery reads the scope of the run's first turn, so a unit
-        recorded on any other turn would be one no stop can reach. A run has
-        one turn in this slice; the slice that adds follow-up turns has to
-        change this rule and that read together.
+        It is written before the launch and only once per turn: a turn whose
+        run has a ready worktree and that names no scope is a turn no worker
+        has started. A second scope on the same turn is refused, because a
+        stop reaches only the unit the turn names. Each turn has its own
+        scope, and recovery reads the scope of the turn it is settling.
         """
         with self._write_tx() as conn:
             ready = conn.execute(
@@ -1355,17 +1531,9 @@ class RunStore:
                 raise RunError(
                     "store_unavailable", "run is not ready for a worker to start"
                 )
-            recorded = conn.execute(
-                "SELECT COUNT(*) AS taken FROM turns "
-                "WHERE run_id = ? AND scope_unit IS NOT NULL",
-                (run_id,),
-            ).fetchone()
-            if int(recorded["taken"]):
-                raise RunError(
-                    "store_unavailable", "run already recorded a worker scope"
-                )
             cursor = conn.execute(
-                "UPDATE turns SET scope_unit = ? WHERE turn_id = ? AND run_id = ?",
+                "UPDATE turns SET scope_unit = ? "
+                "WHERE turn_id = ? AND run_id = ? AND scope_unit IS NULL",
                 (unit, turn_id, run_id),
             )
             if cursor.rowcount != 1:
@@ -1395,11 +1563,22 @@ class RunStore:
         *,
         run_id: str,
         turn_id: int,
+        turn_seq: int,
+        delivery: str,
         started_at: str,
         base_sha: str,
         message_at: str,
         prompt_digest: dict[str, int | str],
+        thread_id: str | None = None,
     ) -> dict[str, object]:
+        """The worker accepted this turn's input.
+
+        A thread id reaches the store here, not at the reply that opened the
+        thread: a stored id always names a thread that accepted a turn, so a
+        resume of it has a rollout to find.
+        """
+        if thread_id is not None and not valid_thread_id(thread_id):
+            raise RunError("worker_protocol_error", "worker thread id is invalid")
         with self._write_tx() as conn:
             view = _read_view(conn, run_id)
             outcome = transitions.apply(view, transitions.TurnStarted(turn_id=turn_id))
@@ -1410,6 +1589,7 @@ class RunStore:
             effective_message_at = _later(
                 _monotonic_timestamp(conn, run_id, message_at), effective_started_at
             )
+            resumed = delivery != Delivery.INITIAL.value
             _write_outcome(
                 conn,
                 run_id=run_id,
@@ -1420,15 +1600,31 @@ class RunStore:
                     (
                         "run.started",
                         effective_started_at,
-                        {"base_sha": base_sha},
+                        {
+                            "turn_seq": turn_seq,
+                            "base_sha": base_sha,
+                            "resumed": resumed,
+                        },
                     ),
                     (
                         "message.user",
                         effective_message_at,
-                        {"delivery": "initial", "prompt": prompt_digest},
+                        {
+                            "turn_seq": turn_seq,
+                            "delivery": delivery,
+                            "prompt": prompt_digest,
+                        },
                     ),
                 ),
             )
+            if thread_id is not None:
+                # Only the first turn that a thread accepted writes the id; a
+                # later turn of the same thread leaves the stored one alone.
+                conn.execute(
+                    "UPDATE runs SET adapter_thread_id = ? "
+                    "WHERE run_id = ? AND adapter_thread_id IS NULL",
+                    (thread_id, run_id),
+                )
             row = conn.execute(
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
@@ -1630,6 +1826,62 @@ class RunStore:
                     ),
                 ),
             )
+
+    def fail_launch(
+        self,
+        *,
+        run_id: str,
+        turn_id: int,
+        code: str,
+        snapshot: transitions.Snapshot,
+        finished_at: str,
+        revision: tuple[str, str] | None = None,
+        before_commit: Callable[[], None] | None = None,
+    ) -> None:
+        """Write a launch that failed before its worker accepted the input.
+
+        `thread_missing` means the stored thread has no rollout left, so the
+        id goes with it and the next turn starts a new thread.
+        """
+        if revision is not None and not (
+            valid_sha40(revision[0]) and valid_sha40(revision[1])
+        ):
+            raise RunError("git_failed", "snapshot identifiers are invalid")
+        with self._write_tx() as conn:
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(
+                view,
+                transitions.StartFailed(turn_id=turn_id, code=code, snapshot=snapshot),
+            )
+            if isinstance(outcome, Refusal):
+                # A run that settled already keeps its committed row.
+                return
+            assert outcome.snapshot_status is not None
+            effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
+            payload: dict[str, object] = {
+                "status": "failed",
+                "reason": code,
+                "snapshot_status": outcome.snapshot_status.value,
+            }
+            if revision is not None:
+                payload["revision_sha"] = revision[0]
+                payload["tree_sha"] = revision[1]
+            _write_outcome(
+                conn,
+                run_id=run_id,
+                view=view,
+                outcome=outcome,
+                at=effective_finished_at,
+                revision=revision,
+                events=(("run.finished", effective_finished_at, payload),),
+            )
+            if code == THREAD_MISSING:
+                conn.execute(
+                    "UPDATE runs SET adapter_thread_id = NULL WHERE run_id = ?",
+                    (run_id,),
+                )
+            if before_commit is not None:
+                before_commit()
 
     def settle_recovered_run(
         self,

@@ -24,6 +24,8 @@ from romper.runs.layout import RunsLayout
 from romper.runs.worktree import prepare_run_workspace, resolve_source_repo
 
 FIXTURE_OUTPUT = "fixture-output.txt"
+# What each turn's worker records about itself in its checkout.
+FIXTURE_TURNS = "fixture-turns.jsonl"
 
 
 @pytest.fixture
@@ -165,7 +167,7 @@ def test_create_pins_configured_base_ref_not_source_head(
         "snapshot_base": main_sha,
         "revision_parent": main_sha,
         "worktree_head": main_sha,
-        "worktree_entries": ["README.md", FIXTURE_OUTPUT],
+        "worktree_entries": ["README.md", FIXTURE_OUTPUT, FIXTURE_TURNS],
     }
     assert _source_state(repo, local_root) == source_before
 
@@ -202,7 +204,7 @@ def test_background_create_pins_configured_base_ref_not_source_head(
         "snapshot_base": main_sha,
         "revision_parent": main_sha,
         "worktree_head": main_sha,
-        "worktree_entries": ["README.md", FIXTURE_OUTPUT],
+        "worktree_entries": ["README.md", FIXTURE_OUTPUT, FIXTURE_TURNS],
     }
     assert _source_state(repo, local_root) == source_before
 
@@ -329,12 +331,18 @@ def test_create_selects_among_several_configured_repos(
     assert _run_files(local_root, alpha_run["run_id"])["worktree_entries"] == [
         "README.md",
         FIXTURE_OUTPUT,
+        FIXTURE_TURNS,
     ]
     assert _run_files(local_root, beta_run["run_id"]) == {
         "snapshot_base": tagged_sha,
         "revision_parent": tagged_sha,
         "worktree_head": tagged_sha,
-        "worktree_entries": ["README.md", "beta.txt", FIXTURE_OUTPUT],
+        "worktree_entries": [
+            "README.md",
+            "beta.txt",
+            FIXTURE_OUTPUT,
+            FIXTURE_TURNS,
+        ],
     }
 
     listed = _run_romper_cli(

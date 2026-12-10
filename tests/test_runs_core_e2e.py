@@ -563,14 +563,18 @@ def test_create_show_completes_with_trusted_snapshot(
     worktree_entries = sorted(
         path.name for path in expected_worktree.iterdir() if path.name != ".git"
     )
-    assert worktree_entries == ["README.md", "fixture-output.txt"]
+    assert worktree_entries == ["README.md", "fixture-output.txt", FIXTURE_TURNS_FILE]
     worktree_status = _run_git(
         expected_worktree,
         "status",
         "--porcelain",
         ceiling=runs_env.local_root,
     ).stdout.splitlines()
-    assert set(worktree_status) == {" M README.md", "?? fixture-output.txt"}
+    assert set(worktree_status) == {
+        " M README.md",
+        "?? fixture-output.txt",
+        f"?? {FIXTURE_TURNS_FILE}",
+    }
     assert (
         _run_git(
             expected_worktree,
@@ -631,7 +635,7 @@ def test_create_show_completes_with_trusted_snapshot(
         "--name-only",
         "-r",
         tree_sha,
-    ).splitlines() == ["README.md", "fixture-output.txt"]
+    ).splitlines() == ["README.md", "fixture-output.txt", FIXTURE_TURNS_FILE]
     assert _git_store(
         runs_env,
         snapshots_git,
@@ -642,7 +646,11 @@ def test_create_show_completes_with_trusted_snapshot(
         "-r",
         runs_env.base_sha,
         revision_sha,
-    ).splitlines() == ["M\tREADME.md", "A\tfixture-output.txt"]
+    ).splitlines() == [
+        "M\tREADME.md",
+        "A\tfixture-output.txt",
+        f"A\t{FIXTURE_TURNS_FILE}",
+    ]
     assert (
         _run_git_bytes(
             runs_env.local_root,
@@ -1095,6 +1103,8 @@ def test_create_refuses_linked_scratch_checkout(
 
 FAULT_DRIVER_SCRIPT = Path(__file__).resolve().with_name("_runs_cli_fault_driver.py")
 POST_WORKER_FIFO_NAME = "fixture-post-worker.fifo"
+# What each turn's worker records about itself in its checkout.
+FIXTURE_TURNS_FILE = "fixture-turns.jsonl"
 
 
 def _fault_launcher(
@@ -1368,7 +1378,7 @@ def test_failed_settlement_does_not_publish_snapshot(
     worktree_entries = sorted(
         path.name for path in expected_worktree.iterdir() if path.name != ".git"
     )
-    assert worktree_entries == ["README.md", "fixture-output.txt"]
+    assert worktree_entries == ["README.md", "fixture-output.txt", FIXTURE_TURNS_FILE]
 
     snapshots_git = run_dir / "snapshots.git"
     assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
@@ -1420,7 +1430,7 @@ def test_failed_settlement_does_not_publish_snapshot(
         "--name-only",
         "-r",
         captured_tree_sha,
-    ).splitlines() == ["README.md", "fixture-output.txt"]
+    ).splitlines() == ["README.md", "fixture-output.txt", FIXTURE_TURNS_FILE]
     assert (
         _run_git_bytes(
             runs_env.local_root,
@@ -1546,6 +1556,7 @@ def test_capture_refuses_fixture_fifo_after_worker(
         "README.md",
         "fixture-output.txt",
         POST_WORKER_FIFO_NAME,
+        FIXTURE_TURNS_FILE,
     ]
 
     event_times = _assert_failed_run_readbacks(
@@ -1776,6 +1787,7 @@ def test_show_uses_coherent_read_snapshot(
     ]
     assert "run.finished" not in running_event_types
     assert running_events[2].get("payload") == {
+        "turn_seq": 1,
         "delivery": "initial",
         "prompt": _prompt_digest(prompt),
     }
@@ -1820,6 +1832,7 @@ def test_show_uses_coherent_read_snapshot(
     assert completed_events[-1].get("type") == "run.finished"
     assert completed_events[-1].get("payload") == {
         "status": "completed",
+        "turn_seq": 1,
         "snapshot_status": "verified",
         "revision_sha": revision_sha,
         "tree_sha": tree_sha,
@@ -1881,7 +1894,7 @@ def test_show_uses_coherent_read_snapshot(
     assert output_bytes.strip()
     assert sorted(
         path.name for path in expected_worktree.iterdir() if path.name != ".git"
-    ) == ["README.md", "fixture-output.txt"]
+    ) == ["README.md", "fixture-output.txt", FIXTURE_TURNS_FILE]
 
     snapshots_git = run_dir / "snapshots.git"
     assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
@@ -1926,7 +1939,11 @@ def test_show_uses_coherent_read_snapshot(
         "-r",
         runs_env.base_sha,
         revision_sha,
-    ).splitlines() == ["M\tREADME.md", "A\tfixture-output.txt"]
+    ).splitlines() == [
+        "M\tREADME.md",
+        "A\tfixture-output.txt",
+        f"A\t{FIXTURE_TURNS_FILE}",
+    ]
     assert (
         _run_git_bytes(
             runs_env.local_root,
@@ -2225,11 +2242,13 @@ def test_create_idempotency_replay_and_conflict(
     assert "file.changed" in event_types[3:-1]
     assert "message.assistant" in event_types[3:-1]
     assert json.loads(str(event_rows[2]["payload_json"])) == {
+        "turn_seq": 1,
         "delivery": "initial",
         "prompt": first_digest,
     }
     assert json.loads(str(event_rows[-1]["payload_json"])) == {
         "status": "completed",
+        "turn_seq": 1,
         "snapshot_status": "verified",
         "revision_sha": revision_sha,
         "tree_sha": tree_sha,
@@ -2264,11 +2283,19 @@ def test_create_idempotency_replay_and_conflict(
         "-r",
         runs_env.base_sha,
         revision_sha,
-    ).splitlines() == ["M\tREADME.md", "A\tfixture-output.txt"]
+    ).splitlines() == [
+        "M\tREADME.md",
+        "A\tfixture-output.txt",
+        f"A\t{FIXTURE_TURNS_FILE}",
+    ]
     assert state_before["run_dirs"] == [run_id]
     assert state_before["worktrees"] == [expected_worktree]
     assert state_before["snapshots_stores"] == [snapshots_git]
-    assert state_before["worktree_entries"] == ["README.md", "fixture-output.txt"]
+    assert state_before["worktree_entries"] == [
+        "README.md",
+        "fixture-output.txt",
+        FIXTURE_TURNS_FILE,
+    ]
     readme_bytes = state_before["readme_bytes"]
     output_bytes = state_before["output_bytes"]
     assert isinstance(readme_bytes, bytes)
@@ -3432,6 +3459,7 @@ def test_local_lifecycle_review_stop_drains_fixture_and_child_before_snapshot(
     assert events[-1].get("type") == "run.finished"
     assert events[-1].get("payload") == {
         "status": "stopped",
+        "turn_seq": 1,
         "snapshot_status": "verified",
         "revision_sha": revision_sha,
         "tree_sha": tree_sha,
@@ -3620,6 +3648,7 @@ def test_stop_during_starting_settles_the_run_and_its_create(
     assert event_types[-1] == "run.finished"
     assert events[-1].get("payload") == {
         "status": "stopped",
+        "turn_seq": 1,
         "snapshot_status": "verified",
         "revision_sha": revision_sha,
         "tree_sha": tree_sha,

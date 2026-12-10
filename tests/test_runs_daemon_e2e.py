@@ -15,6 +15,7 @@ import pytest
 from conftest import assert_no_per_run_lock
 from test_runs_core_e2e import (
     FIXTURE_PARTIAL_FILE,
+    FIXTURE_TURNS_FILE,
     STUBBORN_HOLD,
     TERMINAL_RUN_STATES,
     LocalRunsEnv,
@@ -257,7 +258,7 @@ def test_daemon_signals_ready_and_runs_a_queued_run(
     snapshots_git = _assert_trusted_snapshot(runs_env, shown)
     assert _git_store(
         runs_env, snapshots_git, "ls-tree", "--name-only", "-r", str(shown["tree_sha"])
-    ).splitlines() == ["README.md", "fixture-output.txt"]
+    ).splitlines() == ["README.md", "fixture-output.txt", FIXTURE_TURNS_FILE]
     run_dir = _run_dir(runs_env, run_id)
     assert sorted(path.name for path in run_dir.iterdir()) == DAEMON_RUN_ENTRIES
     assert_no_per_run_lock(runs_env.local_root)
@@ -363,6 +364,7 @@ def test_store_refuses_a_run_with_a_worker_it_does_not_run(
         time.sleep(0.1)
     assert last["payload"] == {
         "status": "failed",
+        "turn_seq": 1,
         "reason": "store_unavailable",
         "snapshot_status": "failed",
     }, page

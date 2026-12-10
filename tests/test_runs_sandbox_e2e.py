@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 from conftest import CLI_TIMEOUT_SECONDS, RunDaemon
 from test_runs_core_e2e import (
+    FIXTURE_TURNS_FILE,
     LocalRunsEnv,
     _cli_output,
     _cli_payload,
@@ -432,6 +433,7 @@ def test_bwrap_worker_cannot_write_outside_its_worktree(
     ).splitlines() == [
         "M\tREADME.md",
         "A\tfixture-output.txt",
+        f"A\t{FIXTURE_TURNS_FILE}",
         f"A\t{PROBE_REPORT}",
     ]
 

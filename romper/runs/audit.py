@@ -179,6 +179,23 @@ class RunsAudit:
         self.append(record)
         return timestamp
 
+    def record_turn(self, *, action: str, run_id: str, repo: str, prompt: str) -> str:
+        """Record one more turn asked for on a run that already exists. The
+        prompt is a digest, as in every record: the text stays in the store."""
+        timestamp = datetime.now(UTC).isoformat()
+        self.append(
+            {
+                "time": timestamp,
+                "actor": "local-cli",
+                "action": action,
+                "outcome": "requested",
+                "run_id": run_id,
+                "repo": repo,
+                "prompt": digest_text(prompt),
+            }
+        )
+        return timestamp
+
     def record_stop(self, *, run_id: str, repo: str) -> str:
         timestamp = datetime.now(UTC).isoformat()
         self.append(

@@ -14,7 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import IO
 
-from romper.runs import RunError, launcher
+from romper.runs import THREAD_MISSING, RunError, launcher, valid_thread_id
 
 _FIXTURE_SCRIPT = Path(__file__).resolve().with_name("_codex_fixture.py")
 FIXTURE_TIMEOUT_SECONDS = 10.0
@@ -27,9 +27,12 @@ MAX_FRAME_BYTES = 64 * 1024
 MAX_FRAMES = 64
 # JSON-RPC ids this client uses, one per request it sends.
 INITIALIZE_ID = 1
-THREAD_START_ID = 2
+THREAD_OPEN_ID = 2
 TURN_START_ID = 3
 TURN_INTERRUPT_ID = 4
+# What a resume reply says when the thread it names has no rollout to
+# load: the measured answer is -32600 with this text (3C plan, Q32).
+NO_ROLLOUT_TEXT = "no rollout"
 # How a turn ends, from the pinned protocol's TurnStatus.
 TURN_COMPLETED = "completed"
 TURN_INTERRUPTED = "interrupted"
@@ -191,6 +194,50 @@ def _valid_reported_path(value: object) -> bool:
     return all(part not in ("", ".", "..") and part.lower() != ".git" for part in parts)
 
 
+def _open_thread(
+    proc: subprocess.Popen[bytes],
+    reader: _FrameReader,
+    deadline: float,
+    *,
+    worktree: Path,
+    thread_id: str | None,
+) -> str:
+    """Open the worker's thread: resume the run's own thread when it has one,
+    else start a new one. The id the worker reports is parsed here, so a value
+    that could not be a thread id never reaches a later request."""
+    resuming = thread_id is not None
+    _send_frame(
+        proc,
+        {
+            "jsonrpc": "2.0",
+            "id": THREAD_OPEN_ID,
+            "method": "thread/resume" if resuming else "thread/start",
+            "params": ({"threadId": thread_id} if resuming else {"cwd": str(worktree)}),
+        },
+    )
+    reply = reader.read_frame(deadline)
+    if reply is None or reply.get("id") != THREAD_OPEN_ID:
+        raise RunError("worker_failed", "codex fixture opened no thread")
+    error = reply.get("error")
+    if isinstance(error, dict):
+        message = error.get("message")
+        if resuming and isinstance(message, str) and NO_ROLLOUT_TEXT in message:
+            raise RunError(THREAD_MISSING, "the worker thread has nothing to resume")
+        raise RunError("worker_failed", "codex fixture refused to open a thread")
+    result = reply.get("result")
+    thread = result.get("thread") if isinstance(result, dict) else None
+    opened = thread.get("id") if isinstance(thread, dict) else None
+    if not valid_thread_id(opened):
+        raise RunError(
+            "worker_protocol_error", "codex fixture reported an invalid thread id"
+        )
+    if resuming and opened != thread_id:
+        raise RunError(
+            "worker_protocol_error", "codex fixture opened a different thread"
+        )
+    return str(opened)
+
+
 class CodexFixtureSession:
     def __init__(
         self,
@@ -216,10 +263,14 @@ class CodexFixtureSession:
         lock_fd: int,
         sandbox: launcher.WorkerLaunch | None = None,
         startup_timeout: float = FIXTURE_TIMEOUT_SECONDS,
+        thread_id: str | None = None,
     ) -> "CodexFixtureSession":
         """Launch the fixture, inside the sandbox when this root has one. The
         launcher owns how the process starts. This session owns the handshake
-        and the turn, which read the same way either way."""
+        and the turn, which read the same way either way.
+
+        `thread_id` names the thread of a run that already has one, which this
+        session resumes instead of starting a new one."""
         proc = launcher.start_worker(
             script=ensure_codex_fixture_available(),
             worktree=worktree,
@@ -253,31 +304,10 @@ class CodexFixtureSession:
                 raise RunError("worker_failed", "codex fixture initialize failed")
 
             _send_frame(proc, {"jsonrpc": "2.0", "method": "initialized"})
-            _send_frame(
-                proc,
-                {
-                    "jsonrpc": "2.0",
-                    "id": THREAD_START_ID,
-                    "method": "thread/start",
-                    "params": {"cwd": str(worktree)},
-                },
+            opened = _open_thread(
+                proc, reader, deadline, worktree=worktree, thread_id=thread_id
             )
-            thread_reply = reader.read_frame(deadline)
-            thread_result = (
-                thread_reply.get("result") if thread_reply is not None else None
-            )
-            thread_obj = (
-                thread_result.get("thread") if isinstance(thread_result, dict) else None
-            )
-            thread_id = thread_obj.get("id") if isinstance(thread_obj, dict) else None
-            if (
-                thread_reply is None
-                or thread_reply.get("id") != THREAD_START_ID
-                or not isinstance(thread_id, str)
-                or not thread_id
-            ):
-                raise RunError("worker_failed", "codex fixture thread/start failed")
-            return cls(proc=proc, reader=reader, thread_id=thread_id)
+            return cls(proc=proc, reader=reader, thread_id=opened)
         except BaseException:
             if reader is not None:
                 reader.close()

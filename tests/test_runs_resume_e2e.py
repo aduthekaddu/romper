@@ -12,6 +12,8 @@ import sqlite3
 import subprocess
 
 from test_runs_core_e2e import (
+    CLI_TIMEOUT_SECONDS,
+    FIXTURE_TURNS_FILE,
     TERMINAL_RUN_STATES,
     LocalRunsEnv,
     _cli_output,
@@ -33,7 +35,6 @@ from romper.runs.audit import digest_text
 
 pytest_plugins = ["test_runs_core_e2e"]
 
-FIXTURE_TURNS_FILE = "fixture-turns.jsonl"
 P1 = "SYNTHETIC-RESUME-FIRST-PROMPT"
 P2 = "SYNTHETIC-RESUME-SECOND-PROMPT"
 
@@ -112,6 +113,20 @@ def _turn_rows(runs_env: LocalRunsEnv, run_id: str) -> list[dict[str, object]]:
 def _snapshot_ref(runs_env: LocalRunsEnv, run_id: str, ref: str) -> str:
     snapshots_git = runs_env.state_dir / "runs" / run_id / "snapshots.git"
     return _git_store(runs_env, snapshots_git, "rev-parse", ref).strip()
+
+
+def _missing_ref(runs_env: LocalRunsEnv, run_id: str, ref: str) -> bool:
+    """True when the snapshot store holds no such ref."""
+    snapshots_git = runs_env.state_dir / "runs" / run_id / "snapshots.git"
+    probe = subprocess.run(
+        ["git", "--git-dir", str(snapshots_git), "rev-parse", "--verify", ref],
+        check=False,
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        timeout=CLI_TIMEOUT_SECONDS,
+    )
+    return probe.returncode != 0
 
 
 def _events(runs_env: LocalRunsEnv, run_id: str) -> list[dict[str, object]]:
@@ -288,3 +303,36 @@ def test_resume_and_message_refuse_without_a_daemon(
     assert _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES)["state"] == (
         "completed"
     )
+
+
+def test_resume_fails_closed_when_the_settled_worktree_changed(
+    runs_env: LocalRunsEnv,
+) -> None:
+    """A checkout that changed after the run settled is never resumed: the
+    launch fails closed, the revision the first turn verified stays, and no
+    worker runs. The rule lives in the code this slice adds, so mutation M5
+    is its first-failing evidence."""
+    first = _completed_run(runs_env, P1)
+    run_id = str(first["run_id"])
+    worktree = runs_env.state_dir / "runs" / run_id / "worktree"
+    (worktree / "tamper.txt").write_text("edited after the run settled\n", "utf-8")
+
+    refused = _resume(runs_env, run_id, P2, "--wait")
+    assert refused.returncode == 1, _cli_output(refused)
+    assert json.loads(refused.stdout)["error"] == "worktree_changed", refused.stdout
+
+    shown = _shown(runs_env, run_id)
+    assert (shown["state"], shown["resumable"]) == ("failed", False), shown
+    assert shown["revision_sha"] == first["revision_sha"], shown
+    assert [
+        (turn["seq"], turn["state"], turn["reason"]) for turn in shown["turns"]
+    ] == [
+        (1, "completed", None),
+        (2, "failed", "worktree_changed"),
+    ], shown
+    # Nothing was published for the turn that never started.
+    assert (
+        _snapshot_ref(runs_env, run_id, "refs/romper/latest") == (first["revision_sha"])
+    )
+    assert _missing_ref(runs_env, run_id, "refs/romper/snapshots/2")
+    assert [turn["turn"] for turn in _fixture_turns(runs_env, run_id)] == [1]

@@ -19,6 +19,7 @@ from romper.runs import (
 from romper.runs.audit import digest_text
 from romper.runs.layout import WORKTREE, RunsLayout, lock_is_held
 from romper.runs.store import RunStore
+from romper.runs.transitions import Action
 from romper.runs.worktree import resolve_source_repo
 
 STOP_WAIT_TIMEOUT_SECONDS = 25.0
@@ -174,6 +175,37 @@ class LocalRunManager:
         if wait:
             return self._wait_for_settle(str(run["run_id"]))
         return run
+
+    def queue_turn(
+        self,
+        *,
+        action: Action,
+        run_id: str,
+        prompt: str,
+        audit_time: str,
+        wait: bool,
+    ) -> dict[str, object]:
+        """Queue one more turn of a run for the daemon that serves this root.
+        With no daemon nothing would ever claim the turn, so it is refused and
+        nothing is stored."""
+        if not valid_run_id(run_id):
+            raise RunError("invalid_run_id", "run id is invalid")
+        if self._inspect_daemon_lock() is not LockState.HELD:
+            raise RunError(
+                "daemon_unavailable",
+                "no run daemon serves this local root; start "
+                "'romper run daemon' for it first",
+            )
+        queued = self.store.queue_turn(
+            run_id=run_id,
+            action=action,
+            prompt=prompt,
+            prompt_digest=digest_text(prompt),
+            created_at=_MonotonicClock(audit_time).now(),
+        )
+        if wait:
+            return self._wait_for_settle(run_id)
+        return queued
 
     def _wait_for_settle(self, run_id: str) -> dict[str, object]:
         """Poll a run until it settles. Only completed is a result (Q12)."""

@@ -24,6 +24,7 @@ from romper.runs import (
     worktree,
 )
 from romper.runs.layout import HOME, WORKTREE, RunsLayout, RunsMode
+from romper.runs.transitions import Snapshot
 
 # The scope's own TimeoutStopSec, so a stop here never outlasts systemd's.
 SCOPE_GRACE_SECONDS = 5.0
@@ -32,6 +33,20 @@ SCOPE_GRACE_SECONDS = 5.0
 INVOCATION_WAIT_SECONDS = 5.0
 # Why a run whose scope would not drain is failed closed.
 SCOPE_UNDRAINED = "scope_undrained"
+# Why a resumed run whose checkout no longer holds its snapshot is refused.
+WORKTREE_CHANGED = "worktree_changed"
+
+
+class LaunchFailed(Exception):
+    """A launch that failed before its worker accepted the turn's input.
+
+    The turn never started, so the run settles through the launch failure
+    path, which snapshots what the checkout holds before it writes the row.
+    """
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 class MonotonicClock:
@@ -73,6 +88,8 @@ def staged_snapshot_refs(
     *,
     run_id: str,
     revision_sha: str,
+    turn_seq: int,
+    previous_revision: str | None,
 ) -> Iterator[Callable[[], None]]:
     """Publish a snapshot's refs inside a settle, then keep or clear them by
     the committed row.
@@ -88,7 +105,14 @@ def staged_snapshot_refs(
     def publish() -> None:
         nonlocal staged
         staged = True
-        worktree.publish_snapshot_refs(run_dir_fd, run_dir, revision_sha, layout)
+        worktree.publish_snapshot_refs(
+            run_dir_fd,
+            run_dir,
+            revision_sha,
+            layout,
+            turn_seq=turn_seq,
+            previous_revision=previous_revision,
+        )
 
     try:
         yield publish
@@ -97,7 +121,12 @@ def staged_snapshot_refs(
             try:
                 if runs.show_run(run_id)["revision_sha"] != revision_sha:
                     worktree.clear_snapshot_refs(
-                        run_dir_fd, run_dir, revision_sha, layout
+                        run_dir_fd,
+                        run_dir,
+                        revision_sha,
+                        layout,
+                        turn_seq=turn_seq,
+                        previous_revision=previous_revision,
                     )
             except (RunError, OSError):
                 pass
@@ -153,14 +182,23 @@ def drive_turn(
     run_id: str,
     turn_id: int,
     turn_seq: int = 1,
+    delivery: str = store.Delivery.INITIAL.value,
     base_sha: str,
+    parent_sha: str | None = None,
+    thread_id: str | None = None,
     prompt_digest: dict[str, int | str],
     clock: MonotonicClock,
     lock_fd: int,
     sandbox: SandboxConfig | None = None,
     stopping: Callable[[], bool] | None = None,
 ) -> None:
-    """Run the fixture turn, polling for stop, then snapshot and settle."""
+    """Run the fixture turn, polling for stop, then snapshot and settle.
+
+    `parent_sha` is the revision this turn builds on: the run's base commit
+    for its first turn, and the revision the last verified turn left for a
+    resumed one. A failure before the worker accepts the input raises
+    `LaunchFailed`, because the turn never started.
+    """
     run_dir = layout.run_dir(run_id)
     scope = start_scope(layout, runs, run_id=run_id, turn_id=turn_id, turn_seq=turn_seq)
     launch = (
@@ -170,12 +208,14 @@ def drive_turn(
     )
     session: codex.CodexFixtureSession | None = None
     undrained: str | None = None
+    started = False
     try:
         session = codex.CodexFixtureSession.start(
             worktree=run_dir / WORKTREE,
             home_dir=run_dir / HOME,
             lock_fd=lock_fd,
             sandbox=launch,
+            thread_id=thread_id,
         )
         if scope is not None:
             # The worker answered its first frame, so systemd-run has started
@@ -192,11 +232,16 @@ def drive_turn(
         runs.mark_running(
             run_id=run_id,
             turn_id=turn_id,
+            turn_seq=turn_seq,
+            delivery=delivery,
             started_at=clock.now(),
             base_sha=base_sha,
             message_at=clock.now(),
             prompt_digest=prompt_digest,
+            thread_id=session.thread_id,
         )
+        # From here the turn is the worker's, so a failure is the turn's own.
+        started = True
 
         def record_event(event_type: str, payload: dict[str, object]) -> None:
             runs.append_event(
@@ -215,6 +260,10 @@ def drive_turn(
             timeout=codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS,
         )
         session.verify_exited()
+    except RunError as error:
+        if started:
+            raise
+        raise LaunchFailed(error.code) from error
     finally:
         # Nothing of this turn may still write to the run before it is read,
         # and a launch that never finished its handshake leaves a scope too.
@@ -225,7 +274,10 @@ def drive_turn(
     if undrained is not None:
         raise RunError(SCOPE_UNDRAINED, f"the run scope is not drained: {undrained}")
 
-    snapshot = worktree.capture_snapshot(run_dir_fd, run_dir, base_sha, layout)
+    previous_revision = parent_sha if turn_seq > 1 else None
+    snapshot = worktree.capture_snapshot(
+        run_dir_fd, run_dir, parent_sha or base_sha, layout, turn_seq=turn_seq
+    )
     with staged_snapshot_refs(
         runs,
         layout,
@@ -233,6 +285,8 @@ def drive_turn(
         run_dir,
         run_id=run_id,
         revision_sha=snapshot.revision_sha,
+        turn_seq=turn_seq,
+        previous_revision=previous_revision,
     ) as publish_refs:
         runs.settle_background_run(
             run_id=run_id,
@@ -271,17 +325,39 @@ def drive_claimed_run(
             raise RunError(
                 "repo_not_allowed", "repository is not in the run daemon's config"
             )
-        run_dir_fd = layout.open_run_dir(claim.run_id, create=True)
         run_dir = layout.run_dir(claim.run_id)
-        src_git_dir, _ = worktree.resolve_source_repo(layout, repo.path, repo.base_ref)
-        worktree.validate_base_tree(src_git_dir, claim.base_sha, layout)
-        codex.ensure_codex_fixture_available()
-        worktree.prepare_run_workspace(
-            run_dir_fd, run_dir, src_git_dir, repo.base_ref, claim.base_sha, layout
-        )
-        # The handover comes first: a run marked ready always has a worktree
-        # its own worker can write and the recovery walker can read (A3).
-        layout.give_worker_dirs(run_dir_fd, run_dir)
+        resumed = claim.delivery != store.Delivery.INITIAL.value
+        if resumed:
+            # A resumed run meets the directory and the checkout its own
+            # earlier worker left behind, so nothing is built here. The
+            # checkout is held to the revision the run settled on, and one
+            # that changed, or is gone, fails the launch with no worker
+            # started and no snapshot of its own.
+            try:
+                run_dir_fd = layout.open_run_dir(claim.run_id, create=False)
+            except OSError as error:
+                raise LaunchFailed(WORKTREE_CHANGED) from error
+            codex.ensure_codex_fixture_available()
+            try:
+                worktree.check_resumed_worktree(
+                    run_dir_fd, run_dir, layout, tree_sha=str(claim.tree_sha or "")
+                )
+            except RunError as error:
+                raise LaunchFailed(error.code) from error
+        else:
+            run_dir_fd = layout.open_run_dir(claim.run_id, create=True)
+            codex.ensure_codex_fixture_available()
+            src_git_dir, _ = worktree.resolve_source_repo(
+                layout, repo.path, repo.base_ref
+            )
+            worktree.validate_base_tree(src_git_dir, claim.base_sha, layout)
+            worktree.prepare_run_workspace(
+                run_dir_fd, run_dir, src_git_dir, repo.base_ref, claim.base_sha, layout
+            )
+            # The handover comes first: a run marked ready always has a
+            # worktree its own worker can write and the recovery walker can
+            # read (A3).
+            layout.give_worker_dirs(run_dir_fd, run_dir)
         runs.mark_worktree_ready(claim.run_id)
         # No worker starts once the daemon is stopping: the run then has a
         # ready worktree and no worker, which the table settles interrupted.
@@ -294,7 +370,10 @@ def drive_claimed_run(
             run_id=claim.run_id,
             turn_id=claim.turn_id,
             turn_seq=claim.turn_seq,
+            delivery=claim.delivery,
             base_sha=claim.base_sha,
+            parent_sha=claim.revision_sha,
+            thread_id=claim.thread_id,
             prompt_digest=claim.prompt_digest,
             clock=clock,
             lock_fd=lock_fd,
@@ -305,6 +384,15 @@ def drive_claimed_run(
         # The daemon settles this run before it exits, so the row is left
         # exactly as it is and no event is appended here.
         pass
+    except LaunchFailed as failure:
+        fail_launch(
+            layout,
+            runs,
+            run_dir_fd,
+            claim=claim,
+            code=failure.code,
+            clock=clock,
+        )
     except RunError as error:
         fail_run(runs, claim.run_id, claim.turn_id, error.code, clock)
     except BaseException:
@@ -315,6 +403,71 @@ def drive_claimed_run(
             os.close(lock_fd)
         if run_dir_fd is not None:
             os.close(run_dir_fd)
+
+
+def fail_launch(
+    layout: RunsLayout,
+    runs: store.RunStore,
+    run_dir_fd: int | None,
+    *,
+    claim: store.RunClaim,
+    code: str,
+    clock: MonotonicClock,
+) -> None:
+    """Settle a launch that never reached its worker's first reply.
+
+    What the checkout holds is captured first, so a run whose launch failed
+    after its workspace was ready is still resumable from the work that is
+    there. A capture that cannot be trusted settles the run closed with no
+    revision of its own.
+    """
+    snapshot = None
+    if run_dir_fd is not None and code != WORKTREE_CHANGED:
+        try:
+            snapshot = worktree.capture_snapshot(
+                run_dir_fd,
+                layout.run_dir(claim.run_id),
+                claim.revision_sha or claim.base_sha,
+                layout,
+                turn_seq=claim.turn_seq,
+            )
+        except (RunError, OSError):
+            snapshot = None
+    if snapshot is None:
+        try:
+            runs.fail_launch(
+                run_id=claim.run_id,
+                turn_id=claim.turn_id,
+                code=code,
+                snapshot=Snapshot.FAILED,
+                finished_at=clock.now(),
+            )
+        except (RunError, OSError):
+            pass
+        return
+    previous_revision = claim.revision_sha if claim.turn_seq > 1 else None
+    try:
+        with staged_snapshot_refs(
+            runs,
+            layout,
+            run_dir_fd,
+            layout.run_dir(claim.run_id),
+            run_id=claim.run_id,
+            revision_sha=snapshot.revision_sha,
+            turn_seq=claim.turn_seq,
+            previous_revision=previous_revision,
+        ) as publish_refs:
+            runs.fail_launch(
+                run_id=claim.run_id,
+                turn_id=claim.turn_id,
+                code=code,
+                snapshot=Snapshot.VERIFIED,
+                finished_at=clock.now(),
+                revision=(snapshot.revision_sha, snapshot.tree_sha),
+                before_commit=publish_refs,
+            )
+    except (RunError, OSError):
+        pass
 
 
 def fail_run(

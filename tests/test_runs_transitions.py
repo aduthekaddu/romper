@@ -64,7 +64,10 @@ AT = "2026-01-01T00:00:00+00:00"
 
 def _store(tmp_path: Path) -> tuple[RunsLayout, RunStore]:
     root = tmp_path.resolve() / "local"
-    root.mkdir()
+    # A local root nobody else can reach, whatever umask the suite runs
+    # under: the store refuses to open any other kind.
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
     layout = RunsLayout.local(root)
     runs = RunStore(layout)
     # Only a run daemon builds a store, so these tests stand in for one before
@@ -103,6 +106,8 @@ def test_turn_started_needs_a_ready_worktree(tmp_path: Path) -> None:
             runs.mark_running(
                 run_id=run_id,
                 turn_id=turn_id,
+                turn_seq=1,
+                delivery="initial",
                 started_at=AT,
                 base_sha="0" * 40,
                 message_at=AT,
@@ -123,6 +128,8 @@ def test_turn_started_needs_a_ready_worktree(tmp_path: Path) -> None:
         runs.mark_running(
             run_id=ready_id,
             turn_id=ready_turn,
+            turn_seq=1,
+            delivery="initial",
             started_at=AT,
             base_sha="0" * 40,
             message_at=AT,

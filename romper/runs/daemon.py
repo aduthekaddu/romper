@@ -256,7 +256,11 @@ def _settle_run(
         run_dir = layout.run_dir(run.run_id)
         try:
             snapshot = worktree.capture_snapshot(
-                run_dir_fd, run_dir, run.base_sha, layout
+                run_dir_fd,
+                run_dir,
+                run.revision_sha or run.base_sha,
+                layout,
+                turn_seq=run.turn_seq,
             )
         except (RunError, OSError) as error:
             _apply(
@@ -281,6 +285,8 @@ def _settle_run(
             run_dir,
             run_id=run.run_id,
             revision_sha=snapshot.revision_sha,
+            turn_seq=run.turn_seq,
+            previous_revision=(run.revision_sha if run.turn_seq > 1 else None),
         ) as publish_refs:
             _apply(
                 runs,

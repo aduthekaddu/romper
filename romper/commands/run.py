@@ -28,6 +28,7 @@ from romper.runs.store import (
     RUN_STATES,
     RunStore,
 )
+from romper.runs.transitions import Action
 from romper.runs.worktree import DiffTooLargeError, read_snapshot_diff
 
 LOCAL_ROOT_HELP = (
@@ -169,6 +170,47 @@ def register(subparsers) -> None:
     _add_local_root(stop)
     stop.add_argument("--json", action="store_true", help="print JSON")
     stop.set_defaults(run=run)
+
+    for name, summary, what in (
+        (
+            "resume",
+            "[host] Run one more turn of a fixture run.",
+            (
+                "Run one more turn of a settled fixture run, from the "
+                "snapshot its last verified turn left. A run that settled "
+                "without a verified snapshot cannot be resumed and is refused."
+            ),
+        ),
+        (
+            "message",
+            "[host] Send a prompt to a fixture run as one more turn.",
+            (
+                "Send a prompt to a fixture run as one more turn. A settled "
+                "run resumes from the snapshot its last verified turn left."
+            ),
+        ),
+    ):
+        turn = actions.add_parser(
+            name,
+            help=summary,
+            description=(
+                f"[host] {what} The daemon that serves these runs claims the "
+                "turn, so with no daemon it is refused and nothing is stored."
+            ),
+        )
+        turn.add_argument("run_id", metavar="RUN_ID", help="run identifier")
+        turn.add_argument("--prompt", required=True, help="prompt text")
+        turn.add_argument(
+            "--wait",
+            action="store_true",
+            help=(
+                "wait for the run to settle; exits 0 only for a completed "
+                "run, and otherwise prints the run with the code that ended it"
+            ),
+        )
+        _add_local_root(turn)
+        turn.add_argument("--json", action="store_true", help="print JSON")
+        turn.set_defaults(run=run)
 
     diff = actions.add_parser(
         "diff",
@@ -366,6 +408,33 @@ def run(args: argparse.Namespace) -> int:
                     "audit log could not be written safely",
                 ) from None
             result = manager.stop(args.run_id)
+            return _emit_result(result, as_json=args.json)
+
+        if args.action in ("resume", "message"):
+            if not valid_run_id(args.run_id):
+                raise RunError("invalid_run_id", "run id is invalid")
+            layout = _open_layout(args)
+            manager = LocalRunManager(layout)
+            repo = str(manager.show(args.run_id)["repo"])
+            try:
+                audit_time = RunsAudit(layout).record_turn(
+                    action=args.action,
+                    run_id=args.run_id,
+                    repo=repo,
+                    prompt=args.prompt,
+                )
+            except (OSError, ValueError):
+                raise RunError(
+                    "audit_unavailable",
+                    "audit log could not be written safely",
+                ) from None
+            result = manager.queue_turn(
+                action=Action(args.action),
+                run_id=args.run_id,
+                prompt=args.prompt,
+                audit_time=audit_time,
+                wait=args.wait,
+            )
             return _emit_result(result, as_json=args.json)
 
         if args.action == "diff":

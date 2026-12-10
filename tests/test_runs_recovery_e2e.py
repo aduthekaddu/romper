@@ -145,6 +145,7 @@ def test_restart_interrupts_running_run_with_verified_snapshot(
     assert FIXTURE_PARTIAL_FILE in listed.split(), listed
     assert _finished_event(payload) == {
         "status": "interrupted",
+        "turn_seq": 1,
         "snapshot_status": "verified",
         "revision_sha": revision,
         "tree_sha": payload["tree_sha"],
@@ -186,6 +187,7 @@ def test_restart_fails_run_that_died_before_worktree_ready(
     assert payload["tree_sha"] is None, payload
     assert _finished_event(payload) == {
         "status": "failed",
+        "turn_seq": 1,
         "reason": "daemon_crashed",
         "snapshot_status": "failed",
     }
@@ -263,6 +265,7 @@ def test_restart_fails_closed_on_unsafe_recovery_snapshot(
     assert payload["revision_sha"] is None, payload
     assert _finished_event(payload) == {
         "status": "failed",
+        "turn_seq": 1,
         "reason": "snapshot_unsafe",
         "snapshot_status": "failed",
     }
@@ -299,6 +302,7 @@ def test_restart_fails_a_run_whose_worker_is_still_alive(
         assert payload["revision_sha"] is None, payload
         assert _finished_event(payload) == {
             "status": "failed",
+            "turn_seq": 1,
             "reason": "worker_unavailable",
             "snapshot_status": "failed",
         }

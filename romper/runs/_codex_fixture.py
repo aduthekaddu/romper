@@ -29,7 +29,7 @@ HOLD_CHILD_START_TIMEOUT_SECONDS = 5.0
 HOLD_CHILD_DRAIN_TIMEOUT_SECONDS = 4.0
 HOLD_CHILD_LIFETIME_SECONDS = HOLD_TIMEOUT_SECONDS + 5.0
 POLL_INTERVAL_SECONDS = 0.05
-THREAD_ID = "fixture-thread-1"
+DEFAULT_THREAD_ID = "fixture-thread-1"
 TURN_ID = "fixture-turn-1"
 SESSION_ID = "fixture-session-1"
 # The pinned protocol this fixture answers in. The shapes it sends are checked
@@ -50,6 +50,17 @@ HOLD_READY_FILE = "fixture-hold-ready.txt"
 HOLD_CHILD_EXITED_FILE = "fixture-hold-child-exited.txt"
 HOLD_EXITED_FILE = "fixture-hold-exited.txt"
 PARTIAL_FILE = "fixture-partial.txt"
+TURNS_LOG_FILE = "fixture-turns.jsonl"
+THREAD_ID_MARKER_FILE = "fixture-thread-id.txt"
+RESUME_REJECT_FILE = "fixture-resume-reject.txt"
+# The thread this run opened, kept in the run's own private home so the
+# next turn's process can resume it.
+THREAD_STATE_FILE = ".fixture-thread.json"
+MAX_THREAD_FILE_BYTES = 1024
+MAX_TURNS_LOG_BYTES = 64 * 1024
+# What the pinned app-server answers when a thread id names no rollout.
+NO_ROLLOUT_MESSAGE = "no rollout found for thread id"
+INPUT_DIGEST_PREFIX = "sha256:"
 HOLD_CHILD_ARG = "--hold-child"
 STUBBORN_ARG = "--stubborn"
 STUBBORN_MARKER_CONTENT = b"stubborn\n"
@@ -58,6 +69,13 @@ README_APPEND = b"Updated by romper codex fixture.\n"
 OUTPUT_CONTENT = b"romper codex fixture output\n"
 PARTIAL_CONTENT = b"romper codex fixture partial output\n"
 ASSISTANT_MESSAGE = "Updated README.md and wrote fixture-output.txt."
+
+
+_open_thread = {"id": DEFAULT_THREAD_ID, "opened_by": "start"}
+
+
+def _thread_id() -> str:
+    return _open_thread["id"]
 
 
 def _send(payload: dict[str, object]) -> None:
@@ -89,7 +107,7 @@ def _thread() -> dict[str, object]:
         "createdAt": 0,
         "cwd": cwd,
         "ephemeral": False,
-        "id": THREAD_ID,
+        "id": _thread_id(),
         "modelProvider": FIXTURE_MODEL,
         "preview": "",
         "projectId": None,
@@ -115,7 +133,7 @@ def _item_completed(item: dict[str, object]) -> None:
             "jsonrpc": "2.0",
             "method": "item/completed",
             "params": {
-                "threadId": THREAD_ID,
+                "threadId": _thread_id(),
                 "turnId": TURN_ID,
                 "completedAtMs": _now_ms(),
                 "item": item,
@@ -147,16 +165,16 @@ def _encode_json_line(payload: dict[str, object]) -> bytes:
     )
 
 
-def _write_safe_file(filename: str, content: bytes) -> None:
+def _write_safe_file(path: str, content: bytes) -> None:
     out_fd = os.open(
-        filename,
+        path,
         os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK,
         0o600,
     )
     try:
         oinfo = os.fstat(out_fd)
         if not stat.S_ISREG(oinfo.st_mode) or oinfo.st_nlink != 1:
-            raise OSError(f"{filename} is not a safe regular file")
+            raise OSError(f"{path} is not a safe regular file")
         with os.fdopen(out_fd, "wb", closefd=False) as handle:
             handle.write(content)
             handle.flush()
@@ -182,6 +200,87 @@ def _read_marker(filename: str, max_bytes: int) -> bytes | None:
         return os.read(marker_fd, max_bytes + 1)
     finally:
         os.close(marker_fd)
+
+
+def _stored_thread() -> str | None:
+    """The thread an earlier turn of this run opened, from its private home."""
+    home = os.environ.get("HOME", "")
+    if not home:
+        return None
+    try:
+        state_fd = os.open(
+            os.path.join(home, THREAD_STATE_FILE),
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        )
+    except OSError:
+        return None
+    try:
+        info = os.fstat(state_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_THREAD_FILE_BYTES:
+            return None
+        raw = os.read(state_fd, MAX_THREAD_FILE_BYTES + 1)
+    finally:
+        os.close(state_fd)
+    try:
+        stored = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    value = stored.get("id") if isinstance(stored, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
+def _store_thread(thread_id: str) -> None:
+    home = os.environ.get("HOME", "")
+    if home:
+        _write_safe_file(
+            os.path.join(home, THREAD_STATE_FILE),
+            _encode_json_line({"id": thread_id}),
+        )
+
+
+def _marker_thread_id() -> str | None:
+    """The thread id this checkout tells the fixture to report, if any. A test
+    uses it to hand romper an id the protocol does not allow."""
+    content = _read_marker(THREAD_ID_MARKER_FILE, MAX_THREAD_FILE_BYTES)
+    if content is None:
+        return None
+    try:
+        text = content.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+    return text or None
+
+
+def _log_turn(input_text: object) -> None:
+    """Append what this turn ran as to the checkout's turn log: its number,
+    the thread it ran on, how that thread was opened, the digest it accepted
+    as input, and the process that ran it."""
+    digest = ""
+    if isinstance(input_text, str) and input_text.startswith(INPUT_DIGEST_PREFIX):
+        digest = input_text[len(INPUT_DIGEST_PREFIX) :]
+    previous = _read_marker(TURNS_LOG_FILE, MAX_TURNS_LOG_BYTES) or b""
+    line = _encode_json_line(
+        {
+            "turn": len([part for part in previous.splitlines() if part.strip()]) + 1,
+            "thread_id": _thread_id(),
+            "opened_by": _open_thread["opened_by"],
+            "input_sha256": digest,
+            "pid": os.getpid(),
+        }
+    )
+    log_fd = os.open(
+        TURNS_LOG_FILE,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        info = os.fstat(log_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(f"{TURNS_LOG_FILE} is not a safe regular file")
+        os.write(log_fd, line)
+        os.fsync(log_fd)
+    finally:
+        os.close(log_fd)
 
 
 def _hold_mode() -> str | None:
@@ -420,7 +519,7 @@ def _emit_interrupted(req_id: object) -> None:
             {
                 "jsonrpc": "2.0",
                 "method": "turn/completed",
-                "params": {"threadId": THREAD_ID, "turn": _turn(TURN_INTERRUPTED)},
+                "params": {"threadId": _thread_id(), "turn": _turn(TURN_INTERRUPTED)},
             }
         )
         _send(
@@ -759,6 +858,47 @@ def main(argv: list[str] | None = None) -> int:
                 if not initialized or req_id is None:
                     _send_error(req_id, -32002, "not initialized")
                     return 1
+                try:
+                    opened_id = _marker_thread_id() or DEFAULT_THREAD_ID
+                    _open_thread.update(id=opened_id, opened_by="start")
+                    _store_thread(opened_id)
+                except OSError:
+                    _send_error(req_id, -32000, "fixture thread state failed")
+                    return 1
+                thread_started = True
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "thread": _thread(),
+                            "cwd": os.getcwd(),
+                            "model": FIXTURE_MODEL,
+                            "modelProvider": FIXTURE_MODEL,
+                            "sandbox": {"type": "workspaceWrite"},
+                            "approvalPolicy": "on-request",
+                            "approvalsReviewer": "user",
+                        },
+                    }
+                )
+            elif method == "thread/resume":
+                if not initialized or req_id is None or not isinstance(params, dict):
+                    _send_error(req_id, -32002, "not initialized")
+                    return 1
+                requested = params.get("threadId")
+                try:
+                    stored = _stored_thread()
+                    refused = (
+                        _read_marker(RESUME_REJECT_FILE, MAX_HOLD_MARKER_BYTES)
+                        is not None
+                    )
+                except OSError:
+                    _send_error(req_id, -32000, "fixture thread state failed")
+                    return 1
+                if refused or stored is None or requested != stored:
+                    _send_error(req_id, -32600, NO_ROLLOUT_MESSAGE)
+                    return 1
+                _open_thread.update(id=stored, opened_by="resume")
                 thread_started = True
                 _send(
                     {
@@ -782,16 +922,31 @@ def main(argv: list[str] | None = None) -> int:
                     or turn_ran
                     or req_id is None
                     or not isinstance(params, dict)
-                    or params.get("threadId") != THREAD_ID
+                    or params.get("threadId") != _thread_id()
                 ):
                     _send_error(req_id, -32602, "invalid turn/start request")
                     return 1
                 turn_ran = True
+                first_input = params.get("input")
+                try:
+                    _log_turn(
+                        first_input[0].get("text")
+                        if isinstance(first_input, list)
+                        and first_input
+                        and isinstance(first_input[0], dict)
+                        else None
+                    )
+                except OSError:
+                    _send_error(req_id, -32000, "fixture turn log failed")
+                    return 1
                 _send(
                     {
                         "jsonrpc": "2.0",
                         "method": "turn/started",
-                        "params": {"threadId": THREAD_ID, "turn": _turn("inProgress")},
+                        "params": {
+                            "threadId": _thread_id(),
+                            "turn": _turn("inProgress"),
+                        },
                     }
                 )
                 try:
@@ -836,7 +991,7 @@ def main(argv: list[str] | None = None) -> int:
                         "jsonrpc": "2.0",
                         "method": "turn/completed",
                         "params": {
-                            "threadId": THREAD_ID,
+                            "threadId": _thread_id(),
                             "turn": _turn(TURN_COMPLETED),
                         },
                     }

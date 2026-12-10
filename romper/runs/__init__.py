@@ -16,6 +16,10 @@ MAX_CONFIG_BYTES = 64 * 1024
 MAX_IDEMPOTENCY_KEY_LENGTH = 128
 REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+# A worker's own thread id, as the pinned protocol shapes it.
+THREAD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+# Why a launch failed when the thread it was to resume has no rollout.
+THREAD_MISSING = "thread_missing"
 SHA40_RE = re.compile(r"[0-9a-f]{40}")
 BASE_REF_PREFIXES = ("refs/heads/", "refs/tags/")
 
@@ -79,6 +83,10 @@ def valid_run_id(value: object) -> bool:
         and bool(RUN_ID_RE.fullmatch(value))
         and ".." not in value
     )
+
+
+def valid_thread_id(value: object) -> bool:
+    return isinstance(value, str) and bool(THREAD_ID_RE.fullmatch(value))
 
 
 def valid_sha40(value: object) -> bool:

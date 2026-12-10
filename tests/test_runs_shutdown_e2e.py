@@ -120,6 +120,7 @@ def test_sigterm_interrupts_running_run_and_exits_zero(
     assert FIXTURE_PARTIAL_FILE in listed.split(), listed
     assert _finished_event(payload) == {
         "status": "interrupted",
+        "turn_seq": 1,
         "snapshot_status": "verified",
         "revision_sha": revision,
         "tree_sha": payload["tree_sha"],
@@ -178,6 +179,7 @@ def test_sigterm_leaves_queued_runs_for_next_start(
     assert claimed["resumable"] is False, claimed
     assert _finished_event(claimed) == {
         "status": "failed",
+        "turn_seq": 1,
         "reason": "daemon_stopping",
         "snapshot_status": "failed",
     }
@@ -225,7 +227,11 @@ def test_sigterm_and_crash_settle_runs_the_same_way(
     for payload in (stopped, crashed):
         event = _finished_event(payload)
         del event["revision_sha"], event["tree_sha"]
-        assert event == {"status": "interrupted", "snapshot_status": "verified"}
+        assert event == {
+            "status": "interrupted",
+            "turn_seq": 1,
+            "snapshot_status": "verified",
+        }
     assert _latest_ref(runs_env, stopped_id) == stopped["revision_sha"]
     assert _latest_ref(runs_env, crashed_id) == crashed["revision_sha"]
     assert [record["outcome"] for record in _recovery_records(runs_env)] == [

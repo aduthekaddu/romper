@@ -227,9 +227,9 @@ def _recorded_scope(layout: RunsLayout, run_id: str) -> list[tuple[str | None, .
 
 
 def _add_turn_row(layout: RunsLayout, run_id: str, *, seq: int) -> int:
-    """Put one more queued turn in a run and return its turn_id. No command
-    makes a second turn in this slice, so a test that needs one writes the row
-    itself, which is the state the store's rule has to refuse."""
+    """Put one more queued turn in a run and return its turn_id. `resume`
+    queues one through the store, but never on a run that is already active,
+    so a test that needs one beside a running turn writes the row itself."""
     with sqlite3.connect(layout.database) as conn:
         cursor = conn.execute(
             "INSERT INTO turns (run_id, seq, state, created_at, prompt_length,"
@@ -358,7 +358,7 @@ def test_host_run_that_cannot_hand_over_its_worktree_stays_unready(
         layout.close()
 
 
-def test_a_run_records_one_worker_scope_and_only_when_it_is_ready(
+def test_each_turn_records_one_worker_scope_and_only_when_it_is_ready(
     tmp_path: Path,
 ) -> None:
     root = _host_root(tmp_path)
@@ -386,21 +386,26 @@ def test_a_run_records_one_worker_scope_and_only_when_it_is_ready(
                 run_id=run_id, turn_id=claim.turn_id, unit=scopes.unit_name(run_id, 2)
             )
         assert again.value.code == "store_unavailable"
-        # And a second turn of the same run is refused too: recovery reads the
-        # scope of the first turn, so a unit named on any other turn would be
-        # one no stop can reach. No command makes a second turn in this slice,
-        # so the row goes in behind the store.
+        # A later turn names its own scope, because each turn runs its own
+        # worker in its own unit, and a stop reads the scope of the turn the
+        # daemon is driving.
         second = _add_turn_row(layout, run_id, seq=2)
+        second_unit = scopes.unit_name(run_id, 2)
+        runs.record_scope_unit(run_id=run_id, turn_id=second, unit=second_unit)
+        assert _recorded_scope(layout, run_id) == [(unit, None), (second_unit, None)]
         with pytest.raises(RunError) as elsewhere:
             runs.record_scope_unit(
-                run_id=run_id, turn_id=second, unit=scopes.unit_name(run_id, 2)
+                run_id=run_id, turn_id=second, unit=scopes.unit_name(run_id, 3)
             )
         assert elsewhere.value.code == "store_unavailable"
 
         runs.record_scope_invocation_id(
             run_id=run_id, turn_id=claim.turn_id, invocation_id=INVOCATION
         )
-        assert _recorded_scope(layout, run_id) == [(unit, INVOCATION), (None, None)]
+        assert _recorded_scope(layout, run_id) == [
+            (unit, INVOCATION),
+            (second_unit, None),
+        ]
     finally:
         layout.close()
 
@@ -458,6 +463,8 @@ def _running_host_run(
     runs.mark_running(
         run_id=run_id,
         turn_id=claim.turn_id,
+        turn_seq=claim.turn_seq,
+        delivery=claim.delivery,
         started_at="2026-01-01T00:00:01+00:00",
         base_sha="0" * 40,
         message_at="2026-01-01T00:00:01+00:00",
