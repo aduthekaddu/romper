@@ -130,11 +130,11 @@ if [[ -e $profile || -L $profile ]]; then
   # before put replaces those bytes, and replaces the loaded policy only when
   # that policy is the one this file compiles to.
   if loaded_policy; then
+    compiled=$(apparmor_parser -Q -S "$profile" | sha256sum) ||
+      die "setup cannot compile $profile, so it cannot tell whether the policy loaded as $name came from that file. Check that file, then run setup again."
     held=$(cat "$policy/$name".*/raw_sha256 2>/dev/null) || held=
     [[ $held =~ ^[0-9a-f]{64}$ ]] ||
       die "setup cannot read the sha256 of the policy loaded as $name under $policy, so it cannot tell whose policy that is. Check AppArmor, then run setup again."
-    compiled=$(apparmor_parser -Q -S "$profile" | sha256sum) ||
-      die "setup cannot compile $profile, so it cannot tell whether the policy loaded as $name came from that file. Check that file, then run setup again."
     [[ ${compiled%% *} == "$held" ]] ||
       die "the policy loaded as $name is not the one romper's file compiles to, so someone loaded it from another file and romper will not replace it. Remove that policy, then run setup again."
   fi
@@ -145,6 +145,11 @@ else
   ! loaded_policy ||
     die "a profile named $name is already loaded on this host from another file, so romper will not replace it. Remove it, then run setup again."
 fi
+# Each check above reads the kernel last, after any compile and before put, so
+# a refusal leaves $APPARMOR_DIR as it was, and only put and own run between
+# that read and the load. AppArmor has no compare-and-replace, so a root
+# administrator who loads a policy under romper's name in that gap is outside
+# what setup can see, as with every file setup replaces.
 put "$ROMPER_REMOTE/apparmor/romper-run-bwrap" "$profile" 0644 || true
 own "$profile"
 apparmor_parser -r -W "$profile"
