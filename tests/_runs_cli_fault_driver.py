@@ -820,6 +820,25 @@ def _install_hold_resume_check(observer_path: Path, release: Path) -> None:
     worktree_mod.check_resumed_worktree = wrapped_check
 
 
+def _install_kill_before_turn_start(observer_path: Path) -> None:
+    """Kill this process once a worker has opened its thread and before the
+    daemon sends it `turn/start`: the thread id exists in the worker and the
+    turn never started."""
+    import signal
+
+    from romper.runs import codex as codex_mod
+
+    original_send = codex_mod._send_frame
+
+    def wrapped_send(proc: object, payload: dict[str, object]) -> None:
+        if payload.get("method") == "turn/start":
+            _append_observer_line(observer_path, {"fault": "kill_before_turn_start"})
+            os.kill(os.getpid(), signal.SIGKILL)
+        original_send(proc, payload)
+
+    codex_mod._send_frame = wrapped_send
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in raw_argv:
@@ -862,6 +881,7 @@ def main(argv: list[str] | None = None) -> int:
             "kill_in_migration",
             "hold_before_migrate",
             "hold_resume_check",
+            "kill_before_turn_start",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -959,6 +979,8 @@ def main(argv: list[str] | None = None) -> int:
         if parsed.target is None:
             raise SystemExit("--fault hold_resume_check requires --target RELEASE_FILE")
         _install_hold_resume_check(parsed.observer, parsed.target)
+    elif parsed.fault == "kill_before_turn_start":
+        _install_kill_before_turn_start(parsed.observer)
     else:
         if parsed.target is None:
             raise SystemExit(f"--fault {parsed.fault} requires --target")

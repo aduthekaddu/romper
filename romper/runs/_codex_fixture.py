@@ -53,6 +53,11 @@ PARTIAL_FILE = "fixture-partial.txt"
 TURNS_LOG_FILE = "fixture-turns.jsonl"
 THREAD_ID_MARKER_FILE = "fixture-thread-id.txt"
 RESUME_REJECT_FILE = "fixture-resume-reject.txt"
+# With this marker the fixture refuses the first turn/start of the run, and
+# records that it did in the run's home, so the next turn of the same checkout
+# runs.
+TURN_START_REJECT_FILE = "fixture-turn-start-reject.txt"
+TURN_START_REFUSED_STATE = ".fixture-turn-start-refused"
 # The thread this run opened, kept in the run's own private home so the
 # next turn's process can resume it.
 THREAD_STATE_FILE = ".fixture-thread.json"
@@ -236,6 +241,21 @@ def _store_thread(thread_id: str) -> None:
             os.path.join(home, THREAD_STATE_FILE),
             _encode_json_line({"id": thread_id}),
         )
+
+
+def _refuse_turn_start_once() -> bool:
+    """Whether this turn/start is the one the marker asks to refuse. The run's
+    home remembers the refusal, so only the first is refused."""
+    if _read_marker(TURN_START_REJECT_FILE, MAX_HOLD_MARKER_BYTES) is None:
+        return False
+    home = os.environ.get("HOME", "")
+    if not home:
+        return False
+    state = os.path.join(home, TURN_START_REFUSED_STATE)
+    if os.path.lexists(state):
+        return False
+    _write_safe_file(state, b"refused\n")
+    return True
 
 
 def _marker_thread_id() -> str | None:
@@ -925,6 +945,14 @@ def main(argv: list[str] | None = None) -> int:
                     or params.get("threadId") != _thread_id()
                 ):
                     _send_error(req_id, -32602, "invalid turn/start request")
+                    return 1
+                try:
+                    refuse_turn = _refuse_turn_start_once()
+                except OSError:
+                    _send_error(req_id, -32000, "fixture turn state failed")
+                    return 1
+                if refuse_turn:
+                    _send_error(req_id, -32600, "turn/start refused by the fixture")
                     return 1
                 turn_ran = True
                 first_input = params.get("input")
