@@ -711,7 +711,9 @@ def _install_thread_start_fails(observer_path: Path) -> None:
                 raise RuntimeError("can't start new thread")
             super().start()
 
-    daemon.threading = types.SimpleNamespace(Thread=FailOnceThread)  # type: ignore[assignment]
+    daemon.threading = types.SimpleNamespace(  # type: ignore[assignment]
+        Thread=FailOnceThread, Lock=threading.Lock
+    )
 
 
 def _install_schema_race(observer_path: Path, local_root: Path) -> None:
