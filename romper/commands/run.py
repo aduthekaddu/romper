@@ -83,11 +83,10 @@ def register(subparsers) -> None:
         "--wait",
         action="store_true",
         help=(
-            f"wait up to {CREATE_WAIT_TIMEOUT_SECONDS:.0f} s for the run to settle "
-            "and print it; exits 0 only "
-            "for a completed run, and otherwise exits 1 with the code that "
-            "ended the wait: run_stopped, run_interrupted, the failure code, "
-            "wait_timeout or daemon_unavailable"
+            f"wait up to {CREATE_WAIT_TIMEOUT_SECONDS:.0f} s for the run to "
+            "settle and print it; exits 0 only for a completed run, and "
+            "otherwise exits 1 with the code that ended the wait: run_stopped, "
+            "run_interrupted, the failure code, wait_timeout or daemon_unavailable"
         ),
     )
     create.add_argument(
