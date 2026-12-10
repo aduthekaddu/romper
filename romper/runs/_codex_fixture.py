@@ -58,6 +58,12 @@ RESUME_REJECT_FILE = "fixture-resume-reject.txt"
 # runs.
 TURN_START_REJECT_FILE = "fixture-turn-start-reject.txt"
 TURN_START_REFUSED_STATE = ".fixture-turn-start-refused"
+# With the gate marker every turn waits, after its partial edit, until the
+# release file exists, then completes as usual. It answers an interrupt while
+# it waits, and it gives up after the hold bound, so a broken test fails
+# instead of hanging.
+GATE_MARKER_FILE = "fixture-gate.txt"
+GATE_RELEASE_FILE = "fixture-release.txt"
 # The thread this run opened, kept in the run's own private home so the
 # next turn's process can resume it.
 THREAD_STATE_FILE = ".fixture-thread.json"
@@ -713,6 +719,53 @@ def _run_hold_child(*, stubborn: bool) -> int:
     return 0
 
 
+def _run_gated_turn(
+    reader: _StdinReader, req_id: object, stop_state: list[bool]
+) -> int | None:
+    """Wait for the release file, answering the frames that arrive meanwhile.
+    None lets the turn complete as usual; a number ends the worker with it."""
+    try:
+        _write_safe_file(PARTIAL_FILE, PARTIAL_CONTENT)
+    except OSError:
+        _send_error(req_id, -32000, "fixture partial workspace edit failed")
+        return 1
+    _item_completed(_file_change("fixture-item-partial", PARTIAL_FILE, "add"))
+    deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+    while True:
+        try:
+            if _read_marker(GATE_RELEASE_FILE, MAX_HOLD_MARKER_BYTES) is not None:
+                return None
+        except OSError:
+            _send_error(req_id, -32000, "fixture gate release check failed")
+            return 1
+        if time.monotonic() >= deadline:
+            _send_error(req_id, -32001, "fixture gate timed out")
+            return 1
+        try:
+            raw = reader.read_line(
+                deadline=time.monotonic() + POLL_INTERVAL_SECONDS,
+                stop_state=stop_state,
+            )
+        except TimeoutError:
+            continue
+        except (OSError, ValueError):
+            return 1
+        if raw is None:
+            # stdin closed or SIGTERM: whoever drove the turn is gone.
+            _emit_interrupted(req_id)
+            return 0
+        try:
+            frame = _parse_frame(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return 1
+        if frame.get("method") == "turn/interrupt":
+            _send({"jsonrpc": "2.0", "id": frame.get("id"), "result": {}})
+            _emit_interrupted(req_id)
+            return 0
+        _send_error(frame.get("id"), -32601, "method not found")
+        return 1
+
+
 def _run_held_turn(
     reader: _StdinReader,
     req_id: object,
@@ -986,6 +1039,18 @@ def main(argv: list[str] | None = None) -> int:
                     _item_completed(
                         _file_change("fixture-item-probe", PROBE_RESULT_FILE, "add")
                     )
+                try:
+                    gated = (
+                        _read_marker(GATE_MARKER_FILE, MAX_HOLD_MARKER_BYTES)
+                        is not None
+                    )
+                except OSError:
+                    _send_error(req_id, -32000, "fixture gate marker check failed")
+                    return 1
+                if gated:
+                    ended = _run_gated_turn(reader, req_id, stop_state)
+                    if ended is not None:
+                        return ended
                 try:
                     hold_mode = _hold_mode()
                 except OSError:
