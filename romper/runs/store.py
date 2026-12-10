@@ -907,12 +907,15 @@ class RunStore:
                 )
 
     def record_scope_unit(self, *, run_id: str, turn_id: int, unit: str) -> None:
-        """Name the scope this turn's worker is about to run in.
+        """Name the scope this run's worker is about to run in.
 
-        It is written before the launch, and only once per turn: a turn that
-        already names a scope has had a worker started in it, and a second
-        name would leave the first unit with nothing to stop it. Each turn of
-        a run gets its own unit, so a later turn records its own name here.
+        It is written before the launch and only once in the run: a run whose
+        worktree is ready and none of whose turns names a scope is a run no
+        worker has started. A second scope anywhere in the run is refused,
+        because recovery reads the scope of the run's first turn, so a unit
+        recorded on any other turn would be one no stop can reach. A run has
+        one turn in this slice; the slice that adds follow-up turns has to
+        change this rule and that read together.
         """
         with self._write_tx() as conn:
             ready = conn.execute(
@@ -927,16 +930,22 @@ class RunStore:
                 raise RunError(
                     "store_unavailable", "run is not ready for a worker to start"
                 )
+            recorded = conn.execute(
+                "SELECT COUNT(*) AS taken FROM turns "
+                "WHERE run_id = ? AND scope_unit IS NOT NULL",
+                (run_id,),
+            ).fetchone()
+            if int(recorded["taken"]):
+                raise RunError(
+                    "store_unavailable", "run already recorded a worker scope"
+                )
             cursor = conn.execute(
-                "UPDATE turns SET scope_unit = ? WHERE turn_id = ? AND run_id = ? "
-                "AND scope_unit IS NULL",
+                "UPDATE turns SET scope_unit = ? WHERE turn_id = ? AND run_id = ?",
                 (unit, turn_id, run_id),
             )
             if cursor.rowcount != 1:
                 raise RunError(
-                    "store_unavailable",
-                    "turn already names a scope, or changed before this one "
-                    "was recorded",
+                    "store_unavailable", "turn changed before its scope was recorded"
                 )
 
     def record_scope_invocation_id(

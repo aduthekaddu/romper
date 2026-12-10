@@ -226,6 +226,20 @@ def _recorded_scope(layout: RunsLayout, run_id: str) -> list[tuple[str | None, .
     return [tuple(row) for row in rows]
 
 
+def _add_turn_row(layout: RunsLayout, run_id: str, *, seq: int) -> int:
+    """Put one more queued turn in a run and return its turn_id. No command
+    makes a second turn in this slice, so a test that needs one writes the row
+    itself, which is the state the store's rule has to refuse."""
+    with sqlite3.connect(layout.database) as conn:
+        cursor = conn.execute(
+            "INSERT INTO turns (run_id, seq, state, created_at, prompt_length,"
+            " prompt_sha256) VALUES (?, ?, 'queued', ?, 0, ?)",
+            (run_id, seq, "2026-01-01T00:00:00+00:00", "0" * 64),
+        )
+        conn.commit()
+    return int(cursor.lastrowid or 0)
+
+
 def _worktree_ready(layout: RunsLayout, run_id: str) -> bool:
     uri = f"file:{layout.database}?mode=ro"
     with sqlite3.connect(uri, uri=True) as conn:
@@ -341,7 +355,7 @@ def test_host_run_that_cannot_hand_over_its_worktree_stays_unready(
         layout.close()
 
 
-def test_a_turn_records_one_worker_scope_and_only_when_its_run_is_ready(
+def test_a_run_records_one_worker_scope_and_only_when_it_is_ready(
     tmp_path: Path,
 ) -> None:
     root = _host_root(tmp_path)
@@ -369,10 +383,21 @@ def test_a_turn_records_one_worker_scope_and_only_when_its_run_is_ready(
                 run_id=run_id, turn_id=claim.turn_id, unit=scopes.unit_name(run_id, 2)
             )
         assert again.value.code == "store_unavailable"
+        # And a second turn of the same run is refused too: recovery reads the
+        # scope of the first turn, so a unit named on any other turn would be
+        # one no stop can reach. No command makes a second turn in this slice,
+        # so the row goes in behind the store.
+        second = _add_turn_row(layout, run_id, seq=2)
+        with pytest.raises(RunError) as elsewhere:
+            runs.record_scope_unit(
+                run_id=run_id, turn_id=second, unit=scopes.unit_name(run_id, 2)
+            )
+        assert elsewhere.value.code == "store_unavailable"
+
         runs.record_scope_invocation_id(
             run_id=run_id, turn_id=claim.turn_id, invocation_id=INVOCATION
         )
-        assert _recorded_scope(layout, run_id) == [(unit, INVOCATION)]
+        assert _recorded_scope(layout, run_id) == [(unit, INVOCATION), (None, None)]
     finally:
         layout.close()
 
