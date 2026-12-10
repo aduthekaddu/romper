@@ -1477,13 +1477,6 @@ class RunStore:
             )
             return cursor.rowcount != 1
 
-    @contextmanager
-    def write_lock(self) -> Iterator[None]:
-        """Hold the store's write lock and write nothing, so no other write
-        commits until the block ends."""
-        with self._write_tx():
-            yield
-
     def queued_run_ids(self) -> list[str]:
         """Daemon runs waiting to start, oldest first."""
         try:

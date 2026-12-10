@@ -192,6 +192,25 @@ def test_runs_install_refuses_a_policy_its_own_file_does_not_compile_to(tmp_path
     assert not any(line.startswith(("unit ", "systemctl ")) for line in recorded)
 
 
+def test_runs_install_refuses_a_policy_loaded_while_it_compiles(tmp_path):
+    # The compile takes time, and someone may load a policy of their own under
+    # romper's name meanwhile. Setup reads the loaded policy after the compile,
+    # as late as it can before it writes anything, so it sees that policy and
+    # refuses to replace it.
+    profile = recorded_profile(tmp_path)
+    before = profile.read_text()
+    (tmp_path / "loads-meanwhile").write_text("b" * 64 + "\n")
+
+    result = run_installer(tmp_path, loaded_profile=True)
+
+    assert result.returncode == 1, result.stderr
+    assert "romper-run-bwrap" in result.stderr
+    assert profile.read_text() == before
+    recorded = calls(tmp_path)
+    assert not any(line.startswith(("put ", "apparmor_parser -r")) for line in recorded)
+    assert not any(line.startswith(("unit ", "systemctl ")) for line in recorded)
+
+
 def test_runs_install_refuses_a_loaded_policy_with_no_recorded_sha256(tmp_path):
     # Without that sha256 setup cannot tell whose policy is loaded, and a guess
     # either replaces someone else's policy or leaves romper's own unloaded.

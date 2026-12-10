@@ -147,8 +147,8 @@ class LocalRunManager:
             prompt_digest=prompt_digest,
             idempotency_key=idempotency_key,
             request_sha256=request_sha256,
-            # The daemon may have stopped since the first probe. Probing again
-            # inside the write means no row commits while nobody owns it.
+            # The daemon may have stopped since the first probe, so probe again
+            # inside the write. A stop after this probe leaves the row queued.
             before_commit=self._require_daemon,
         )
         # The run as this create committed or replayed it, never a later read:

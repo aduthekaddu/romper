@@ -108,23 +108,36 @@ def _see(pid: int) -> SeenProcess | None:
     return SeenProcess(pid, int(stat_line.rsplit(")", 1)[1].split()[19]), pgid)
 
 
-def _holds_flock(pid: str, descriptor: str) -> bool:
-    """Whether this descriptor's open file description holds an flock.
+def _open_file(pid: str, descriptor: str) -> tuple[str, str, bool] | None:
+    """The mount and inode this descriptor opened, and whether it holds an
+    flock, all from one read of /proc/<pid>/fdinfo/<fd>.
 
-    /proc/<pid>/fdinfo/<fd> reports the locks of that one description, so it
-    tells a worker, which took the lock, from a process that only opened the
-    same file. An flock belongs to the description, not to the process that
-    took it, and every process sharing the description reports it, so this
-    also finds a child holding the lock its exited leader took, which
+    The kernel writes that file from one open file description, so the inode
+    and the locks it names belong to one file, even if the process puts
+    another file at that number meanwhile. A mount id names one mount, and a
+    mount sits on one filesystem, so the mount and the inode name one file.
+
+    An flock belongs to the description, not to the process that took it, so
+    this tells a worker, which took the lock, from a process that only opened
+    the same file. Every process sharing the description reports the lock, so
+    this also finds a child holding the lock its exited leader took, which
     /proc/locks, naming one pid per lock, would not.
     """
     try:
         info = Path(f"/proc/{pid}/fdinfo/{descriptor}").read_text(encoding="utf-8")
     except OSError:
-        return False
-    return any(
-        line.startswith("lock:") and "FLOCK" in line for line in info.splitlines()
-    )
+        return None
+    fields = {}
+    flocked = False
+    for line in info.splitlines():
+        key, _, value = line.partition(":")
+        if key == "lock":
+            flocked = flocked or "FLOCK" in value
+        else:
+            fields[key] = value.strip()
+    if "mnt_id" not in fields or "ino" not in fields:
+        return None
+    return fields["mnt_id"], fields["ino"], flocked
 
 
 def _lock_holders(lock_path: Path) -> list[SeenProcess]:
@@ -136,11 +149,21 @@ def _lock_holders(lock_path: Path) -> list[SeenProcess]:
     namespace, so nothing a marker says is used here. A process that has the
     file open but holds no lock on it is not a worker, free lock or held, and
     teardown ends nothing but the workers of the runs it started.
+
+    The daemon opened each worker's descriptor through this path in this
+    mount namespace, so it names the mount this process finds here.
     """
     try:
-        lock = os.stat(lock_path)
+        lock_fd = os.open(lock_path, os.O_PATH)
     except OSError:
         return []
+    try:
+        lock = os.fstat(lock_fd)
+        lock_file = _open_file("self", str(lock_fd))
+    finally:
+        os.close(lock_fd)
+    assert lock_file is not None, f"/proc/self/fdinfo names no inode of {lock_path}"
+    mount, inode, _ = lock_file
     holders = []
     for entry in os.scandir("/proc"):
         if not entry.name.isdigit():
@@ -155,7 +178,10 @@ def _lock_holders(lock_path: Path) -> list[SeenProcess]:
             except OSError:
                 continue
             if (opened.st_dev, opened.st_ino) == (lock.st_dev, lock.st_ino):
-                if not _holds_flock(entry.name, descriptor):
+                # The stat only picks candidates: by the next read the number
+                # may name another file, so the file and its lock come from
+                # one read.
+                if _open_file(entry.name, descriptor) != (mount, inode, True):
                     continue
                 seen = _see(int(entry.name))
                 if seen is not None:
