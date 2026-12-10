@@ -21,7 +21,6 @@ from romper.runs import (
     valid_run_id,
 )
 from romper.runs.audit import RunsAudit, digest_text
-from romper.runs.credentials import AGENTS
 from romper.runs.layout import HOST_SECRETS_DIR, HOST_SETTINGS, RunsLayout
 from romper.runs.manager import LocalRunManager
 from romper.runs.store import (
@@ -201,7 +200,7 @@ def register(subparsers) -> None:
         help="set, status or clear",
     )
     credential.add_argument(
-        "agent", metavar="AGENT", help=f"coding agent ({', '.join(AGENTS)})"
+        "agent", metavar="AGENT", help=f"coding agent ({', '.join(credentials.AGENTS)})"
     )
     credential.add_argument("--json", action="store_true", help="print JSON")
     # A credential belongs to the host alone, so there is no local-root mode.

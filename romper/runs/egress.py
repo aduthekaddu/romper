@@ -245,8 +245,12 @@ def build_plan(
     public: list[Address] = []
     if not resolvers:
         for entry in host_resolvers:
+            value = entry.strip()
+            if "%" in value or "/" in value:
+                # A scoped server is on a link a worker never reaches.
+                continue
             try:
-                address = ipaddress.ip_address(entry.strip())
+                address = ipaddress.ip_address(value)
             except ValueError:
                 continue
             network = _host_network(address)
