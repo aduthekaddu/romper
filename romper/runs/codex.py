@@ -25,7 +25,23 @@ GROUP_REAP_TIMEOUT_SECONDS = 3.0
 STOP_POLL_INTERVAL_SECONDS = 0.05
 MAX_FRAME_BYTES = 64 * 1024
 MAX_FRAMES = 64
-ALLOWED_CHANGE_STATUSES = frozenset({"added", "modified", "deleted"})
+# JSON-RPC ids this client uses, one per request it sends.
+INITIALIZE_ID = 1
+THREAD_START_ID = 2
+TURN_START_ID = 3
+TURN_INTERRUPT_ID = 4
+# How a turn ends, from the pinned protocol's TurnStatus.
+TURN_COMPLETED = "completed"
+TURN_INTERRUPTED = "interrupted"
+# What this session reports to the driver. The protocol says a cancelled turn
+# was interrupted; for romper a turn romper cancelled is a stopped turn, and
+# the run's own state decides what the run settles as.
+OUTCOME_BY_STATUS = {TURN_COMPLETED: "completed", TURN_INTERRUPTED: "stopped"}
+# A patch item's own status (PatchApplyStatus). Only a completed patch changed
+# the checkout, so only that one becomes a file.changed event.
+ALLOWED_PATCH_STATUSES = frozenset({"inProgress", "completed", "failed", "declined"})
+# What each change of a completed patch did, as romper's events name it.
+CHANGE_STATUS_BY_KIND = {"add": "added", "update": "modified", "delete": "deleted"}
 
 
 class WorkerAbandoned(Exception):
@@ -185,6 +201,9 @@ class CodexFixtureSession:
         self.proc = proc
         self.reader = reader
         self.thread_id = thread_id
+        # The turn the worker says is running. An interrupt names it, so it
+        # is known only once the worker has started the turn.
+        self.turn_id: str | None = None
         self._closed = False
         self._verified_exit = False
 
@@ -220,7 +239,7 @@ class CodexFixtureSession:
                 proc,
                 {
                     "jsonrpc": "2.0",
-                    "id": 1,
+                    "id": INITIALIZE_ID,
                     "method": "initialize",
                     "params": {"clientInfo": {"name": "romper", "version": "0.1.0"}},
                 },
@@ -228,20 +247,17 @@ class CodexFixtureSession:
             init_reply = reader.read_frame(deadline)
             if (
                 init_reply is None
-                or init_reply.get("id") != 1
+                or init_reply.get("id") != INITIALIZE_ID
                 or not isinstance(init_reply.get("result"), dict)
             ):
                 raise RunError("worker_failed", "codex fixture initialize failed")
 
-            _send_frame(
-                proc,
-                {"jsonrpc": "2.0", "method": "initialized", "params": {}},
-            )
+            _send_frame(proc, {"jsonrpc": "2.0", "method": "initialized"})
             _send_frame(
                 proc,
                 {
                     "jsonrpc": "2.0",
-                    "id": 2,
+                    "id": THREAD_START_ID,
                     "method": "thread/start",
                     "params": {"cwd": str(worktree)},
                 },
@@ -256,7 +272,7 @@ class CodexFixtureSession:
             thread_id = thread_obj.get("id") if isinstance(thread_obj, dict) else None
             if (
                 thread_reply is None
-                or thread_reply.get("id") != 2
+                or thread_reply.get("id") != THREAD_START_ID
                 or not isinstance(thread_id, str)
                 or not thread_id
             ):
@@ -338,7 +354,7 @@ class CodexFixtureSession:
             self.proc,
             {
                 "jsonrpc": "2.0",
-                "id": 3,
+                "id": TURN_START_ID,
                 "method": "turn/start",
                 "params": {
                     "threadId": self.thread_id,
@@ -352,6 +368,7 @@ class CodexFixtureSession:
             },
         )
 
+        cancel_wanted = False
         cancel_sent = False
         active_deadline = deadline
         turn_completed = False
@@ -360,29 +377,42 @@ class CodexFixtureSession:
         response_status: str | None = None
         frames_seen = 0
 
-        def _send_cancel() -> None:
-            nonlocal cancel_sent, active_deadline
+        def _want_cancel() -> None:
+            """Cancel this turn. The interrupt names the turn it ends, so it
+            goes out as soon as the worker has said which turn is running."""
+            nonlocal cancel_wanted, active_deadline
+            if not cancel_wanted:
+                cancel_wanted = True
+                active_deadline = min(deadline, time.monotonic() + CANCEL_GRACE_SECONDS)
+            _flush_cancel()
+
+        def _flush_cancel() -> None:
+            nonlocal cancel_sent
+            if cancel_sent or not cancel_wanted or self.turn_id is None:
+                return
             cancel_sent = True
-            active_deadline = min(deadline, time.monotonic() + CANCEL_GRACE_SECONDS)
             _send_frame(
                 self.proc,
                 {
                     "jsonrpc": "2.0",
-                    "method": "turn/cancel",
-                    "params": {"threadId": self.thread_id},
+                    "id": TURN_INTERRUPT_ID,
+                    "method": "turn/interrupt",
+                    "params": {
+                        "threadId": self.thread_id,
+                        "turnId": self.turn_id,
+                    },
                 },
             )
 
         while not (turn_completed and turn_responded):
-            if not cancel_sent and should_stop is not None and should_stop():
-                _send_cancel()
+            if not cancel_wanted and should_stop is not None and should_stop():
+                _want_cancel()
             frame = self.reader.read_frame(
                 active_deadline,
-                on_poll=running_poll if not cancel_sent else cancelled_poll,
+                on_poll=running_poll if not cancel_wanted else cancelled_poll,
             )
             if frame is None:
-                if not cancel_sent:
-                    _send_cancel()
+                _want_cancel()
                 continue
             frames_seen += 1
             if frames_seen > MAX_FRAMES:
@@ -390,18 +420,22 @@ class CodexFixtureSession:
             if "error" in frame:
                 raise RunError("worker_failed", "codex fixture reported an error")
             allowed_statuses = (
-                frozenset({"completed", "stopped"})
-                if cancel_sent
-                else frozenset({"completed"})
+                frozenset({TURN_COMPLETED, TURN_INTERRUPTED})
+                if cancel_wanted
+                else frozenset({TURN_COMPLETED})
             )
-            if frame.get("id") == 3:
+            if frame.get("id") == TURN_INTERRUPT_ID:
+                # The interrupt's own reply carries nothing; the turn ends in
+                # its own notification.
+                if not isinstance(frame.get("result"), dict):
+                    raise RunError(
+                        "worker_failed", "codex fixture interrupt reply was invalid"
+                    )
+                continue
+            if frame.get("id") == TURN_START_ID:
                 result = frame.get("result")
                 turn = result.get("turn") if isinstance(result, dict) else None
-                status = turn.get("status") if isinstance(turn, dict) else None
-                if not isinstance(status, str) or status not in allowed_statuses:
-                    raise RunError(
-                        "worker_failed", "codex fixture turn did not complete"
-                    )
+                status = self._turn_status(turn, allowed_statuses)
                 response_status = status
                 turn_responded = True
                 continue
@@ -411,50 +445,94 @@ class CodexFixtureSession:
                 raise RunError(
                     "worker_failed", "codex fixture emitted unexpected frame"
                 )
+            if params.get("threadId") != self.thread_id:
+                raise RunError("worker_failed", "codex fixture thread mismatch")
             if method == "turn/started":
-                if params.get("threadId") != self.thread_id:
-                    raise RunError("worker_failed", "codex fixture thread mismatch")
+                turn = params.get("turn")
+                turn_id = turn.get("id") if isinstance(turn, dict) else None
+                if not isinstance(turn_id, str) or not turn_id:
+                    raise RunError("worker_failed", "codex fixture turn/started failed")
+                self.turn_id = turn_id
+                _flush_cancel()
             elif method == "item/completed":
-                item = params.get("item")
-                if not isinstance(item, dict):
-                    raise RunError("worker_failed", "codex fixture item was invalid")
-                item_type = item.get("type")
-                if item_type == "fileChange":
-                    changed_path = item.get("path")
-                    status = item.get("status")
-                    if (
-                        not _valid_reported_path(changed_path)
-                        or status not in ALLOWED_CHANGE_STATUSES
-                    ):
-                        raise RunError(
-                            "worker_failed", "codex fixture emitted invalid fileChange"
-                        )
-                    on_event(
-                        "file.changed",
-                        {"path": changed_path, "status": status},
-                    )
-                elif item_type == "agentMessage":
-                    text = item.get("text")
-                    if not isinstance(text, str) or not text:
-                        raise RunError(
-                            "worker_failed",
-                            "codex fixture emitted invalid agentMessage",
-                        )
-                    on_event("message.assistant", {"text": text})
+                self._read_item(params, on_event)
             elif method == "turn/completed":
-                status = params.get("status")
-                if (
-                    params.get("threadId") != self.thread_id
-                    or not isinstance(status, str)
-                    or status not in allowed_statuses
-                ):
-                    raise RunError(
-                        "worker_failed", "codex fixture turn completion failed"
-                    )
-                completed_status = status
+                turn = params.get("turn")
+                completed_status = self._turn_status(turn, allowed_statuses)
                 turn_completed = True
 
         if completed_status != response_status or completed_status is None:
             raise RunError("worker_failed", "codex fixture turn status mismatched")
         self._finish_process(active_deadline)
-        return completed_status
+        return OUTCOME_BY_STATUS[completed_status]
+
+    def _turn_status(self, turn: object, allowed: frozenset[str]) -> str:
+        """The status of a turn object the worker sent, for a turn this
+        session owns."""
+        if not isinstance(turn, dict):
+            raise RunError("worker_failed", "codex fixture turn was invalid")
+        turn_id = turn.get("id")
+        status = turn.get("status")
+        if (
+            not isinstance(turn_id, str)
+            or (self.turn_id is not None and turn_id != self.turn_id)
+            or not isinstance(turn.get("items"), list)
+            or not isinstance(status, str)
+            or status not in allowed
+        ):
+            raise RunError("worker_failed", "codex fixture turn did not complete")
+        return status
+
+    def _read_item(
+        self,
+        params: dict[str, object],
+        on_event: Callable[[str, dict[str, object]], None],
+    ) -> None:
+        """One thread item the worker finished. A patch carries every path it
+        changed; romper records one event for each."""
+        item = params.get("item")
+        if not isinstance(item, dict):
+            raise RunError("worker_failed", "codex fixture item was invalid")
+        if not isinstance(item.get("id"), str) or not item["id"]:
+            raise RunError("worker_failed", "codex fixture item had no id")
+        item_type = item.get("type")
+        if item_type == "fileChange":
+            changes = item.get("changes")
+            status = item.get("status")
+            if (
+                not isinstance(changes, list)
+                or not changes
+                or status not in ALLOWED_PATCH_STATUSES
+            ):
+                raise RunError(
+                    "worker_failed", "codex fixture emitted invalid fileChange"
+                )
+            reported = []
+            for change in changes:
+                kind = change.get("kind") if isinstance(change, dict) else None
+                kind_type = kind.get("type") if isinstance(kind, dict) else None
+                changed_path = change.get("path") if isinstance(change, dict) else None
+                if (
+                    not _valid_reported_path(changed_path)
+                    or kind_type not in CHANGE_STATUS_BY_KIND
+                    or not isinstance(change.get("diff"), str)
+                ):
+                    raise RunError(
+                        "worker_failed", "codex fixture emitted invalid fileChange"
+                    )
+                reported.append((changed_path, CHANGE_STATUS_BY_KIND[kind_type]))
+            # Only a patch that was applied changed the checkout.
+            if status != "completed":
+                return
+            for changed_path, change_status in reported:
+                on_event(
+                    "file.changed", {"path": changed_path, "status": change_status}
+                )
+        elif item_type == "agentMessage":
+            text = item.get("text")
+            if not isinstance(text, str) or not text:
+                raise RunError(
+                    "worker_failed",
+                    "codex fixture emitted invalid agentMessage",
+                )
+            on_event("message.assistant", {"text": text})

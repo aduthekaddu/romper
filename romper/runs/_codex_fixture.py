@@ -31,6 +31,14 @@ HOLD_CHILD_LIFETIME_SECONDS = HOLD_TIMEOUT_SECONDS + 5.0
 POLL_INTERVAL_SECONDS = 0.05
 THREAD_ID = "fixture-thread-1"
 TURN_ID = "fixture-turn-1"
+SESSION_ID = "fixture-session-1"
+# The pinned protocol this fixture answers in. The shapes it sends are checked
+# against tests/fixtures/codex-app-server-0.163.0.json.
+CLI_VERSION = "0.163.0"
+FIXTURE_MODEL = "fixture"
+# What a Codex turn can end as (TurnStatus). There is no "stopped".
+TURN_COMPLETED = "completed"
+TURN_INTERRUPTED = "interrupted"
 README_FILE = "README.md"
 OUTPUT_FILE = "fixture-output.txt"
 HOLD_MARKER_FILE = "fixture-hold.txt"
@@ -70,6 +78,67 @@ def _send_error(req_id: object, code: int, message: str) -> None:
             )
         except BrokenPipeError:
             pass
+
+
+def _thread() -> dict[str, object]:
+    """The thread object every thread reply carries, with every key the
+    pinned protocol requires."""
+    cwd = os.getcwd()
+    return {
+        "cliVersion": CLI_VERSION,
+        "createdAt": 0,
+        "cwd": cwd,
+        "ephemeral": False,
+        "id": THREAD_ID,
+        "modelProvider": FIXTURE_MODEL,
+        "preview": "",
+        "projectId": None,
+        "sessionId": SESSION_ID,
+        "source": "appServer",
+        "status": {"type": "idle"},
+        "turns": [],
+        "updatedAt": 0,
+    }
+
+
+def _turn(status: str) -> dict[str, object]:
+    return {"id": TURN_ID, "items": [], "status": status}
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _item_completed(item: dict[str, object]) -> None:
+    _send(
+        {
+            "jsonrpc": "2.0",
+            "method": "item/completed",
+            "params": {
+                "threadId": THREAD_ID,
+                "turnId": TURN_ID,
+                "completedAtMs": _now_ms(),
+                "item": item,
+            },
+        }
+    )
+
+
+def _file_change(item_id: str, path: str, kind: str) -> dict[str, object]:
+    """One fileChange item. The protocol carries the paths of a patch in
+    `changes`, each with the kind of change and its diff."""
+    return {
+        "type": "fileChange",
+        "id": item_id,
+        "status": "completed",
+        "changes": [
+            {
+                "path": path,
+                "kind": {"type": kind},
+                "diff": f"--- a/{path}\n+++ b/{path}\n",
+            }
+        ],
+    }
 
 
 def _encode_json_line(payload: dict[str, object]) -> bytes:
@@ -345,29 +414,20 @@ def _parse_frame(raw: bytes) -> dict[str, object]:
     return frame
 
 
-def _emit_stopped(req_id: object) -> None:
+def _emit_interrupted(req_id: object) -> None:
     try:
         _send(
             {
                 "jsonrpc": "2.0",
                 "method": "turn/completed",
-                "params": {
-                    "threadId": THREAD_ID,
-                    "turnId": TURN_ID,
-                    "status": "stopped",
-                },
+                "params": {"threadId": THREAD_ID, "turn": _turn(TURN_INTERRUPTED)},
             }
         )
         _send(
             {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "turn": {
-                        "id": TURN_ID,
-                        "status": "stopped",
-                    }
-                },
+                "result": {"turn": _turn(TURN_INTERRUPTED)},
             }
         )
     except BrokenPipeError:
@@ -545,19 +605,7 @@ def _run_held_turn(
     try:
         try:
             _write_safe_file(PARTIAL_FILE, PARTIAL_CONTENT)
-            _send(
-                {
-                    "jsonrpc": "2.0",
-                    "method": "item/completed",
-                    "params": {
-                        "item": {
-                            "type": "fileChange",
-                            "path": PARTIAL_FILE,
-                            "status": "added",
-                        }
-                    },
-                }
-            )
+            _item_completed(_file_change("fixture-item-partial", PARTIAL_FILE, "add"))
             child = _start_hold_child(stubborn=stubborn)
             worker_pid = os.getpid()
             pgid = os.getpgid(0)
@@ -604,10 +652,13 @@ def _run_held_turn(
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                 return 1
             method = frame.get("method")
-            cancel_req_id = frame.get("id")
-            if method == "turn/cancel":
+            interrupt_req_id = frame.get("id")
+            if method == "turn/interrupt":
+                # The interrupt is a request, so it is answered before the
+                # turn it ends.
+                _send({"jsonrpc": "2.0", "id": interrupt_req_id, "result": {}})
                 break
-            _send_error(cancel_req_id, -32601, "method not found")
+            _send_error(interrupt_req_id, -32601, "method not found")
             return 1
 
         if child.poll() is not None:
@@ -633,7 +684,7 @@ def _run_held_turn(
         except OSError:
             _send_error(req_id, -32000, "fixture drain marker write failed")
             return 1
-        _emit_stopped(req_id)
+        _emit_interrupted(req_id)
         return 0
     finally:
         if child is not None:
@@ -690,10 +741,13 @@ def main(argv: list[str] | None = None) -> int:
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": {
-                            "serverInfo": {
-                                "name": "romper-codex-fixture",
-                                "version": "1",
-                            }
+                            "codexHome": os.environ.get(
+                                "CODEX_HOME",
+                                os.path.join(os.environ.get("HOME", "/"), ".codex"),
+                            ),
+                            "platformFamily": "unix",
+                            "platformOs": "linux",
+                            "userAgent": f"romper-codex-fixture/{CLI_VERSION}",
                         },
                     }
                 )
@@ -710,7 +764,15 @@ def main(argv: list[str] | None = None) -> int:
                     {
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "result": {"thread": {"id": THREAD_ID}},
+                        "result": {
+                            "thread": _thread(),
+                            "cwd": os.getcwd(),
+                            "model": FIXTURE_MODEL,
+                            "modelProvider": FIXTURE_MODEL,
+                            "sandbox": {"type": "workspaceWrite"},
+                            "approvalPolicy": "on-request",
+                            "approvalsReviewer": "user",
+                        },
                     }
                 )
             elif method == "turn/start":
@@ -729,7 +791,7 @@ def main(argv: list[str] | None = None) -> int:
                     {
                         "jsonrpc": "2.0",
                         "method": "turn/started",
-                        "params": {"threadId": THREAD_ID, "turnId": TURN_ID},
+                        "params": {"threadId": THREAD_ID, "turn": _turn("inProgress")},
                     }
                 )
                 try:
@@ -738,18 +800,8 @@ def main(argv: list[str] | None = None) -> int:
                     _send_error(req_id, -32000, "fixture probe failed")
                     return 1
                 if probed:
-                    _send(
-                        {
-                            "jsonrpc": "2.0",
-                            "method": "item/completed",
-                            "params": {
-                                "item": {
-                                    "type": "fileChange",
-                                    "path": PROBE_RESULT_FILE,
-                                    "status": "added",
-                                }
-                            },
-                        }
+                    _item_completed(
+                        _file_change("fixture-item-probe", PROBE_RESULT_FILE, "add")
                     )
                 try:
                     hold_mode = _hold_mode()
@@ -768,42 +820,15 @@ def main(argv: list[str] | None = None) -> int:
                 except OSError:
                     _send_error(req_id, -32000, "fixture workspace edit failed")
                     return 1
-                _send(
-                    {
-                        "jsonrpc": "2.0",
-                        "method": "item/completed",
-                        "params": {
-                            "item": {
-                                "type": "fileChange",
-                                "path": README_FILE,
-                                "status": "modified",
-                            }
-                        },
-                    }
+                _item_completed(
+                    _file_change("fixture-item-readme", README_FILE, "update")
                 )
-                _send(
+                _item_completed(_file_change("fixture-item-output", OUTPUT_FILE, "add"))
+                _item_completed(
                     {
-                        "jsonrpc": "2.0",
-                        "method": "item/completed",
-                        "params": {
-                            "item": {
-                                "type": "fileChange",
-                                "path": OUTPUT_FILE,
-                                "status": "added",
-                            }
-                        },
-                    }
-                )
-                _send(
-                    {
-                        "jsonrpc": "2.0",
-                        "method": "item/completed",
-                        "params": {
-                            "item": {
-                                "type": "agentMessage",
-                                "text": ASSISTANT_MESSAGE,
-                            }
-                        },
+                        "type": "agentMessage",
+                        "id": "fixture-item-message",
+                        "text": ASSISTANT_MESSAGE,
                     }
                 )
                 _send(
@@ -812,8 +837,7 @@ def main(argv: list[str] | None = None) -> int:
                         "method": "turn/completed",
                         "params": {
                             "threadId": THREAD_ID,
-                            "turnId": TURN_ID,
-                            "status": "completed",
+                            "turn": _turn(TURN_COMPLETED),
                         },
                     }
                 )
@@ -821,15 +845,13 @@ def main(argv: list[str] | None = None) -> int:
                     {
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "result": {
-                            "turn": {
-                                "id": TURN_ID,
-                                "status": "completed",
-                            }
-                        },
+                        "result": {"turn": _turn(TURN_COMPLETED)},
                     }
                 )
-            elif method == "turn/cancel":
+            elif method == "turn/interrupt":
+                # An interrupt that arrives outside a turn is answered and
+                # ends the worker, which is what closing stdin would do.
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {}})
                 return 0
             else:
                 _send_error(req_id, -32601, "method not found")
