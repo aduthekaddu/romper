@@ -204,9 +204,7 @@ def probe_verdict(
     missing = sorted(set(named) - set(outcomes))
     extra = sorted(set(outcomes) - set(named))
     reached = {
-        name: outcome
-        for name, outcome in outcomes.items()
-        if outcome in PROBE_REACHED
+        name: outcome for name, outcome in outcomes.items() if outcome in PROBE_REACHED
     }
     unproven = {
         name: outcome

@@ -6,7 +6,8 @@ own user, IPC, PID, network, UTS and cgroup namespaces, a read-only /usr, and
 only two directories of the host, its own checkout and its own home, mounted
 from descriptors the caller already holds. The sandbox has no network at all
 in 3B, so no abstract socket, no loopback listener and no address of the host
-is in a worker's reach.
+is in a worker's reach. A path name socket needs no network, so the one host
+directory the sandbox mounts is checked for sockets before a host run starts.
 
 One builder owns the sandbox argv, because the worker and the host snapshot
 walker must run inside the same sandbox.
