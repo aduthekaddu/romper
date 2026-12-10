@@ -50,6 +50,23 @@ OPENS_LOCK = (
     "time.sleep(30)\n"
 )
 
+# A process that opens a run's lock file and takes no lock on it, then, when
+# told, puts at that descriptor's number another file it holds an flock on.
+SWAPS_LOCK = (
+    "import fcntl, os, sys\n"
+    "fd = os.open({path!r}, os.O_RDONLY)\n"
+    "sys.stdout.write(f'{{fd}}\\n')\n"
+    "sys.stdout.flush()\n"
+    "sys.stdin.readline()\n"
+    "other = os.open({other!r}, os.O_RDONLY)\n"
+    "fcntl.flock(other, fcntl.LOCK_EX)\n"
+    "os.dup2(other, fd)\n"
+    "os.close(other)\n"
+    "sys.stdout.write('swapped\\n')\n"
+    "sys.stdout.flush()\n"
+    "sys.stdin.readline()\n"
+)
+
 
 def _own_session(script: str, **kwargs: object) -> subprocess.Popen:
     """One process in a session and group of its own, as a worker runs."""
@@ -141,6 +158,51 @@ def test_teardown_leaves_a_process_that_only_opened_a_held_lock(
                 child.wait(timeout=GONE_TIMEOUT_SECONDS)
         assert opener.stdout is not None
         opener.stdout.close()
+
+
+def test_teardown_takes_a_descriptors_file_and_lock_from_one_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A descriptor's number can name another file by the next read. A process
+    that only opened a run's lock file, then puts another file it holds an
+    flock on at that number just before teardown reads the descriptor's locks,
+    is no worker of the run. Teardown takes the file and its lock from one
+    read, so it leaves that process alone."""
+    lock_path = _plant_run(tmp_path, "swapped", None)
+    other = tmp_path / "other"
+    other.touch()
+    swapper = _own_session(
+        SWAPS_LOCK.format(path=str(lock_path), other=str(other)),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert swapper.stdin is not None and swapper.stdout is not None
+    fdinfo = f"/proc/{swapper.pid}/fdinfo/{swapper.stdout.readline().strip()}"
+    read_text = Path.read_text
+    swapped: list[str] = []
+
+    def swap_before_the_first_read(path: Path, *args: object, **kwargs: object) -> str:
+        if str(path) == fdinfo and not swapped:
+            swapper.stdin.write("swap\n")
+            swapper.stdin.flush()
+            swapped.append(swapper.stdout.readline())
+        return read_text(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", swap_before_the_first_read)
+    try:
+        outcome = _teardown_outcome(tmp_path)
+        monkeypatch.undo()
+
+        assert swapped == ["swapped\n"], "teardown never read the descriptor"
+        assert outcome is None, outcome
+        assert swapper.poll() is None, "teardown killed a process that held no run lock"
+    finally:
+        monkeypatch.undo()
+        swapper.kill()
+        swapper.wait(timeout=GONE_TIMEOUT_SECONDS)
+        swapper.stdin.close()
+        swapper.stdout.close()
 
 
 def test_teardown_kills_a_worker_group_whose_leader_exited(tmp_path: Path) -> None:
