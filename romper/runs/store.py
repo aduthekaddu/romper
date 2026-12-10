@@ -1611,12 +1611,23 @@ class RunStore:
         checkpoint that was not blocked and passed every frame lets the flag
         go. Returns whether anything is still pending, so the caller can come
         back on its next poll.
+
+        The flag is read, not written, so the read takes no write lock: the
+        daemon runs this step on every poll, and a write lock here would wait
+        on any other writer, such as the create that holds one while it probes
+        the daemon lock before its commit. That wait would end in a refusal of
+        the store, which ends the daemon.
         """
-        with self._write_tx() as conn:
-            row = conn.execute(
-                "SELECT pending FROM store_scrub WHERE id = 1"
-            ).fetchone()
-            pending = 0 if row is None else int(row["pending"])
+        try:
+            with self._read_conn() as conn:
+                row = conn.execute(
+                    "SELECT pending FROM store_scrub WHERE id = 1"
+                ).fetchone()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        pending = 0 if row is None else int(row["pending"])
         if not pending:
             return False
         if not _truncate_wal(self.layout.database):
