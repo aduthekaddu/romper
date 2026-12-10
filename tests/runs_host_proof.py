@@ -48,8 +48,10 @@ class Host:
         self.calls = 0
 
     def _argv(self, interpreter: str) -> list[str]:
+        # sudo takes a command and its arguments, so the interpreter's own
+        # options are words here; over ssh the same text is a shell command.
         if self.name is None:
-            return ["sudo", "-n", interpreter, "-s"]
+            return ["sudo", "-n", *interpreter.split(), "-s"]
         return ["ssh", self.name, f"sudo -n {interpreter} -s"]
 
     def _run(self, label: str, interpreter: str, script: str) -> str:
