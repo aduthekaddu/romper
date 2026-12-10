@@ -221,6 +221,59 @@ def test_sigterm_exits_in_budget_with_a_run_thread_still_held(
     assert _latest_ref(runs_env, run_id) == payload["revision_sha"]
 
 
+def test_sigterm_keeps_the_lock_while_a_run_thread_can_still_write(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A stop gives `state/daemon.lock` back only once no thread of its daemon
+    can write to a run. While one thread is held in its capture, the root still
+    has an owner: a second daemon is refused `daemon_running`, so nothing
+    recovers a row that thread is about to commit (invariant 5, B8)."""
+    observer = tmp_path / "hold-capture-and-exit.jsonl"
+    release = tmp_path / "release"
+    exit_gate = release.with_name(f"{release.name}.exit")
+    gated = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("hold_capture_and_exit", observer, release),
+    )
+    assert gated.notify == "READY=1", gated.output()
+    run_id = _start_background_run(runs_env, "SYNTHETIC-SHUTDOWN-LOCK-HELD")
+    # The worker has finished its turn, and its thread is held in the capture,
+    # one call short of committing the run.
+    _wait_for_observer_line(
+        observer, {"fault": "hold_capture_and_exit", "step": "capture"}
+    )
+
+    os.kill(gated.proc.pid, signal.SIGTERM)
+    gated.wait_for_notify("STOPPING=1")
+    # The stop has settled what it owned and decided about its lock. The run's
+    # own thread is still in its capture.
+    _wait_for_observer_line(
+        observer, {"fault": "hold_capture_and_exit", "step": "served", "code": 0}
+    )
+    assert gated.proc.poll() is None, gated.output()
+
+    second = _start(run_daemon, runs_env)
+    assert second.notify is None, second.output()
+    assert second.proc.wait(timeout=CLI_TIMEOUT_SECONDS) == 1, second.output()
+    assert json.loads(second.stdout())["error"] == "daemon_running", second.output()
+    row = _row(runs_env, run_id)
+    assert row["state"] == "running", row
+    assert row["revision_sha"] is None, row
+    assert _recovery_records(runs_env) == [], "a second daemon settled a held run"
+
+    # The lock goes with the process, so the next daemon serves this root and
+    # settles the run by the same table.
+    exit_gate.touch()
+    assert gated.proc.wait(timeout=SHUTDOWN_TIMEOUT_SECONDS) == 0, gated.output()
+    third = _start(run_daemon, runs_env)
+    assert third.notify == "READY=1", third.output()
+    payload = _show(runs_env, run_id)
+    assert payload["state"] == "interrupted", payload
+    assert payload["snapshot_status"] == "verified", payload
+    assert _latest_ref(runs_env, run_id) == payload["revision_sha"]
+
+
 def test_sigterm_during_recovery_reports_stopping_without_finishing_it(
     runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:

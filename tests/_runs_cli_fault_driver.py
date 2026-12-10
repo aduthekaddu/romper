@@ -346,6 +346,53 @@ def _install_hold_each_capture(observer_path: Path, release: Path) -> None:
     worktree_mod.capture_snapshot = wrapped_capture
 
 
+def _install_hold_capture_and_exit(observer_path: Path, release: Path) -> None:
+    """Hold a run thread inside its capture, and hold this process after the
+    serve loop returns, until `<release>.exit` exists.
+
+    The capture gate (`<release>.capture`) is never opened here, so the thread
+    can still write to its run for as long as the process lives, and the
+    shortened join leaves it alive through the shutdown. The second hold keeps
+    the process at the one moment the serve loop has finished and a thread of
+    it has not, which is the moment another daemon must not be able to take
+    the root.
+    """
+    import time
+
+    from romper.runs import daemon
+    from romper.runs import worktree as worktree_mod
+
+    daemon.SHUTDOWN_JOIN_SECONDS = SHORT_SHUTDOWN_JOIN_SECONDS
+    original_capture = worktree_mod.capture_snapshot
+    original_serve = daemon.serve
+    capture_gate = release.with_name(f"{release.name}.capture")
+    exit_gate = release.with_name(f"{release.name}.exit")
+
+    def hold(gate: Path) -> None:
+        deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    def wrapped_capture(*args: object, **kwargs: object) -> object:
+        _append_observer_line(
+            observer_path, {"fault": "hold_capture_and_exit", "step": "capture"}
+        )
+        hold(capture_gate)
+        return original_capture(*args, **kwargs)
+
+    def wrapped_serve(*args: object, **kwargs: object) -> object:
+        code = original_serve(*args, **kwargs)
+        _append_observer_line(
+            observer_path,
+            {"fault": "hold_capture_and_exit", "step": "served", "code": code},
+        )
+        hold(exit_gate)
+        return code
+
+    worktree_mod.capture_snapshot = wrapped_capture
+    daemon.serve = wrapped_serve
+
+
 def _install_settle_and_fail_error(observer_path: Path) -> None:
     """Fail a run's own settle and the failure write that follows it, so its
     thread ends with the run still active."""
@@ -658,6 +705,7 @@ def main(argv: list[str] | None = None) -> int:
             "publish_then_raise",
             "sigkill_after_publish",
             "hold_each_capture",
+            "hold_capture_and_exit",
             "settle_and_fail_error",
             "short_fixture_timeout",
             "ignore_stop",
@@ -715,6 +763,12 @@ def main(argv: list[str] | None = None) -> int:
         if parsed.target is None:
             raise SystemExit("--fault hold_each_capture requires --target RELEASE_FILE")
         _install_hold_each_capture(parsed.observer, parsed.target)
+    elif parsed.fault == "hold_capture_and_exit":
+        if parsed.target is None:
+            raise SystemExit(
+                "--fault hold_capture_and_exit requires --target RELEASE_FILE"
+            )
+        _install_hold_capture_and_exit(parsed.observer, parsed.target)
     elif parsed.fault == "settle_and_fail_error":
         _install_settle_and_fail_error(parsed.observer)
     elif parsed.fault == "short_fixture_timeout":
