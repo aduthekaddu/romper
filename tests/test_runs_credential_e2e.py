@@ -22,6 +22,8 @@ from test_runs_host_layout import _host_root, _mkdir
 
 CLI_TIMEOUT_SECONDS = 30
 HARDEN_TIMEOUT_SECONDS = 20
+# The mask a host's units and sudo leave to a command.
+LAX_UMASK = 0o022
 LIB = Path(__file__).resolve().parent.parent / "remote" / "lib.sh"
 DRIVER = Path(__file__).resolve().with_name("_runs_cli_credential_driver.py")
 SECRETS_PARTS = ("etc", "romper", "secrets")
@@ -117,6 +119,9 @@ def _run_credential(
         encoding="utf-8",
         check=False,
         timeout=CLI_TIMEOUT_SECONDS,
+        # A host's units and sudo leave a umask of 022, so the command's own
+        # mode is what has to make the file private, not the mask it inherits.
+        umask=LAX_UMASK,
     )
 
 
@@ -304,6 +309,7 @@ def test_credential_commands_are_not_dumpable(tmp_path: Path) -> None:
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
+        umask=LAX_UMASK,
     )
     try:
         # The command hardens itself before it asks for the value, so a dump
@@ -374,11 +380,15 @@ def _observer_lines(observer: Path) -> list[dict[str, object]]:
 
 
 def _state(path: Path) -> object:
+    """What this test user can see of a host path. Only what the credential
+    commands would change: this machine's own romper writes under /etc/romper
+    and /var/log/romper while it serves its runs, so a timestamp there says
+    nothing about the command under test."""
     try:
         info = path.lstat()
     except OSError as error:
         return f"absent ({error.errno})"
-    return (info.st_mode, info.st_uid, info.st_gid, info.st_size, info.st_mtime_ns)
+    return (info.st_mode, info.st_uid, info.st_gid)
 
 
 def test_credential_requires_root_and_touches_no_host_path(tmp_path: Path) -> None:

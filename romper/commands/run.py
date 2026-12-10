@@ -11,6 +11,7 @@ from romper.runs import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     RunError,
     RunsConfig,
+    credentials,
     daemon,
     load_host_config,
     load_local_config,
@@ -19,7 +20,8 @@ from romper.runs import (
     valid_run_id,
 )
 from romper.runs.audit import RunsAudit, digest_text
-from romper.runs.layout import RunsLayout
+from romper.runs.credentials import AGENTS
+from romper.runs.layout import HOST_SECRETS_DIR, RunsLayout
 from romper.runs.manager import LocalRunManager
 from romper.runs.store import (
     EVENTS_DEFAULT_LIMIT,
@@ -176,6 +178,34 @@ def register(subparsers) -> None:
     diff.add_argument("--json", action="store_true", help="print JSON")
     diff.set_defaults(run=run)
 
+    credential = actions.add_parser(
+        "credential",
+        help="[host] Hold one coding agent's run-only credential.",
+        description=(
+            "[host] Store, show or clear the run-only credential of one coding "
+            "agent. 'set' reads one line at a prompt without echo and keeps it "
+            f"in {HOST_SECRETS_DIR}, which root alone can read; it is never "
+            "printed, logged or passed in a command line. "
+            "'status' prints api_key, account or absent, never the value. "
+            "'clear' stores an empty credential, so no later worker or "
+            "readiness probe receives the one it replaces; a turn already "
+            "running keeps the copy it holds until it ends, so stop the runs or "
+            "revoke the key at the provider for an immediate cut."
+        ),
+    )
+    credential.add_argument(
+        "operation",
+        metavar="OPERATION",
+        choices=("set", "status", "clear"),
+        help="set, status or clear",
+    )
+    credential.add_argument(
+        "agent", metavar="AGENT", help=f"coding agent ({', '.join(AGENTS)})"
+    )
+    credential.add_argument("--json", action="store_true", help="print JSON")
+    # A credential belongs to the host alone, so there is no local-root mode.
+    credential.set_defaults(run=run, local_root=None)
+
     daemon_parser = actions.add_parser(
         "daemon",
         help="[host] Run the fixture runs that create queues.",
@@ -292,10 +322,64 @@ def _load_config(args: argparse.Namespace, layout: RunsLayout) -> RunsConfig:
     return load_local_config(layout, args.local_root, args.config)
 
 
+def _emit_credential(
+    agent: str, credential: credentials.Credential, *, as_json: bool
+) -> int:
+    """What a credential command prints: the kind, never the value."""
+    if as_json:
+        print(json.dumps({"agent": agent, "credential": credential.status}))
+    else:
+        print(f"{agent} {credential.status}")
+    return 0
+
+
+def _run_credential(args: argparse.Namespace, layout: RunsLayout) -> int:
+    """set, status or clear for one agent's run credential."""
+    if args.operation == "status":
+        return _emit_credential(
+            args.agent,
+            credentials.read_credential(layout, args.agent),
+            as_json=args.json,
+        )
+    # Refuse an unsafe store before anything is typed, so a value is never
+    # asked for when it could not be stored safely.
+    credentials.check_store(layout)
+    key = (
+        credentials.parse_credential_line(
+            credentials.read_secret_line(f"{args.agent} API key (not shown): ")
+        )
+        if args.operation == "set"
+        else None
+    )
+    kind = "api_key" if key is not None else "none"
+    try:
+        RunsAudit(layout).record_credential(
+            operation=args.operation, agent=args.agent, kind=kind
+        )
+    except (OSError, ValueError):
+        raise RunError(
+            "audit_unavailable", "audit log could not be written safely"
+        ) from None
+    stored = (
+        credentials.set_api_key(layout, args.agent, key)
+        if key is not None
+        else credentials.clear_credential(layout, args.agent)
+    )
+    return _emit_credential(args.agent, stored, as_json=args.json)
+
+
 def run(args: argparse.Namespace) -> int:
     layout: RunsLayout | None = None
     try:
         _check_mode(args)
+        if args.action == "credential":
+            # Before the value is asked for or read, so no part of this
+            # process can be dumped or read by another of this user's.
+            credentials.harden_credential_process()
+            credentials.check_agent(args.agent)
+            layout = _open_layout(args)
+            return _run_credential(args, layout)
+
         if args.action == "show":
             if not valid_run_id(args.run_id):
                 raise RunError("invalid_run_id", "run id is invalid")

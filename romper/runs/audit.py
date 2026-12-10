@@ -179,6 +179,25 @@ class RunsAudit:
         self.append(record)
         return timestamp
 
+    def record_credential(self, *, operation: str, agent: str, kind: str) -> str:
+        """Record a credential change before it happens. The record names the
+        action, the agent and the kind that is being stored. The value never
+        appears, here or anywhere else, not even as a digest."""
+        if operation not in ("set", "clear"):
+            raise ValueError("a credential record names only set or clear")
+        timestamp = datetime.now(UTC).isoformat()
+        self.append(
+            {
+                "time": timestamp,
+                "actor": "local-cli",
+                "action": f"credential_{operation}",
+                "outcome": "requested",
+                "agent": agent,
+                "kind": kind,
+            }
+        )
+        return timestamp
+
     def record_stop(self, *, run_id: str, repo: str) -> str:
         timestamp = datetime.now(UTC).isoformat()
         self.append(

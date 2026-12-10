@@ -45,6 +45,14 @@ The wall at `https://HOSTNAME/romper/` shows a live thumbnail of the desktop. `r
 `romper-notify` runs as root and listens only on `/run/romper-notify/notify.sock`, owned by `root:romper` with mode 0660. It reads the connecting process's user with `SO_PEERCRED` and accepts only `romper` and root. It accepts one line of at most 2048 bytes that names an agent and an event kind from a fixed table, plus optional details that each match a strict pattern. The ntfy topic and token stay in `/etc/romper/secrets/`, readable only by root, so an agent can cause a push but cannot read the topic, choose the title, or change the link. With `details = true`, the push body carries the project folder name and up to 120 characters of agent output, such as a pending shell command. The ntfy server stores that text, and on a public server anyone with the topic can read it. Each agent gets at most one push every 30 seconds. The relay opens no TCP port and has no network path in.
 
 
+## Run credentials
+
+Each coding agent's run credential is typed at a prompt on the host and stored in `/etc/romper/secrets/runs/`, owned by root with mode 0600. It never reaches a command line, an environment variable, the audit log or the terminal. The audit log records the action, the agent and the kind alone. Every romper process that reads or writes a credential first sets its core limit to 0 and clears its own dumpable flag, so it leaves no core file and no other process of the same user can read it.
+
+`credential clear` writes an empty credential under one lock on the directory, and waits for any read already under way. After it returns, no later worker or readiness check receives the credential it replaced. A turn already running keeps the copy it holds until it ends, and no cleanup can take back a copy a worker made. Stop the runs or revoke the key at the provider when you need an immediate cut. Handing a credential to a worker, and the 30 second deadline that bounds the wait, arrive with the readiness check and the real adapter.
+
+romper changes only what it created, so it leaves the host's swap alone. On a host with swap in use, pages of a process that holds a credential, and of a worker's private in-memory home, can be written to swap, and freed swap is not wiped, so a credential can outlive the process that held it. Use no swap, or encrypted swap, on a host that runs real coding agents.
+
 ## Display and recording access
 
 Each extra display has its own Xauthority cookie, session bus, clipboard, pointer, focused window, and accessibility state. The server serializes actions within a display. A sequence of calls can still interleave with another client on that display or your browser session on `:77`. Use one driver per display for tasks that depend on focus. Accessibility references become stale when the active window or tree changes.
