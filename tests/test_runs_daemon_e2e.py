@@ -47,7 +47,7 @@ from test_runs_core_e2e import (
 )
 
 from romper.runs.layout import RunsLayout
-from romper.runs.store import RunStore
+from romper.runs.store import SCHEMA_VERSION, RunStore
 
 pytest_plugins = ["test_runs_core_e2e"]
 
@@ -692,7 +692,7 @@ def test_store_refuses_an_unknown_schema_version_before_recovering_its_wal(
     runs_env.state_dir.mkdir(mode=0o700)
     db_path = runs_env.state_dir / "runs.sqlite3"
     wal_path = db_path.with_name(f"{db_path.name}-wal")
-    _plant_store_with_hot_wal(tmp_path / "seed", db_path, version=2)
+    _plant_store_with_hot_wal(tmp_path / "seed", db_path, version=SCHEMA_VERSION + 1)
     before, wal_before = db_path.read_bytes(), wal_path.read_bytes()
 
     observer = tmp_path / "readonly-recovery.jsonl"
@@ -732,8 +732,15 @@ def test_store_refuses_a_schema_version_its_wal_alone_carries(
     runs_env.state_dir.mkdir(mode=0o700)
     db_path = runs_env.state_dir / "runs.sqlite3"
     wal_path = db_path.with_name(f"{db_path.name}-wal")
-    _plant_store_with_hot_wal(tmp_path / "seed", db_path, version=1, logged_version=2)
-    assert _header_schema_version(db_path) == 1, "the header must still read 1"
+    _plant_store_with_hot_wal(
+        tmp_path / "seed",
+        db_path,
+        version=SCHEMA_VERSION,
+        logged_version=SCHEMA_VERSION + 1,
+    )
+    assert _header_schema_version(db_path) == SCHEMA_VERSION, (
+        "the header must still read the version this romper reads"
+    )
     before, wal_before = db_path.read_bytes(), wal_path.read_bytes()
 
     observer = tmp_path / "readonly-recovery.jsonl"

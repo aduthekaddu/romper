@@ -349,6 +349,7 @@ def test_restart_fails_a_run_whose_run_directory_is_gone(
     assert payload["revision_sha"] is None, payload
     assert _finished_event(payload) == {
         "status": "failed",
+        "turn_seq": 1,
         "reason": "snapshot_unsafe",
         "snapshot_status": "failed",
     }
@@ -524,6 +525,7 @@ def test_restart_fails_a_run_whose_stale_refs_it_cannot_clear(
     assert payload["revision_sha"] is None, payload
     assert _finished_event(payload) == {
         "status": "failed",
+        "turn_seq": 1,
         "reason": "snapshot_refs_stale",
         "snapshot_status": "failed",
     }
