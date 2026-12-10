@@ -3574,6 +3574,41 @@ def test_stop_during_create_wait_settles_both(runs_env: LocalRunsEnv) -> None:
     )
 
 
+def test_create_wait_without_json_names_the_code_that_ended_the_run(
+    runs_env: LocalRunsEnv,
+) -> None:
+    """Without --json, a wait that ends in anything but completed still prints
+    the run summary a completed wait prints, then a line naming the code that
+    ended it, and exits 1 (Q12)."""
+    _seed_hold_scratch_repo(runs_env)
+    args = [
+        arg
+        for arg in _create_args(runs_env, "SYNTHETIC-HUMAN-WAIT", "--wait")
+        if arg != "--json"
+    ]
+    creator = _spawn_cli(runs_env, args)
+    pids: dict[str, int] | None = None
+    try:
+        run_id = _wait_for_one_listed_run(runs_env, creator)
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+        stop_result, _ = _cli_payload(runs_env, _run_id_args(runs_env, "stop", run_id))
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+        create_result = _finish_cli(creator)
+        assert _wait_group_gone(pids) == [], pids
+    finally:
+        _end_cli_if_running(creator)
+        _kill_leftover_group(pids)
+
+    shown = runs_env.run_cli(
+        "run", "show", run_id, "--local-root", str(runs_env.local_root)
+    )
+    assert shown.returncode == 0, _cli_output(shown)
+    assert create_result.returncode == 1, _cli_output(create_result)
+    assert create_result.stdout == shown.stdout, _cli_output(create_result)
+    assert "run_stopped" in create_result.stderr, _cli_output(create_result)
+
+
 def test_stop_during_starting_settles_the_run_and_its_create(
     unserved_runs_env: LocalRunsEnv,
     run_daemon,

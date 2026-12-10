@@ -21,6 +21,8 @@ SHORT_SHUTDOWN_JOIN_SECONDS = 1.0
 # A whole shutdown budget short enough for a test to outwait, so a stop that
 # holds its budget shows it by exiting rather than by making a test wait 60 s.
 SHORT_SHUTDOWN_BUDGET_SECONDS = 5.0
+# A budget a held settle outlasts within a test's own wait.
+EXPIRING_SHUTDOWN_BUDGET_SECONDS = 1.0
 GROUP_WRITE_HOOKS = {
     "group_write_after_resolve": "resolve_source_repo",
     "group_write_after_tree_check": "validate_base_tree",
@@ -381,6 +383,16 @@ def _install_hold_after_recovery_audit(observer_path: Path, release: Path) -> No
     RunsAudit.record_recovery = wrapped_record  # type: ignore[method-assign]
 
 
+def _install_expire_after_recovery_audit(observer_path: Path, release: Path) -> None:
+    """Hold the first settle of a recovery right after its audit record is
+    written, until the release file exists, with a shutdown budget short
+    enough to run out while it is held once a stop arrives."""
+    from romper.runs import daemon
+
+    daemon.SHUTDOWN_BUDGET_SECONDS = EXPIRING_SHUTDOWN_BUDGET_SECONDS
+    _install_hold_after_recovery_audit(observer_path, release)
+
+
 def _install_hold_capture_past_budget(observer_path: Path) -> None:
     """Hold every worktree capture for longer than the whole shutdown budget,
     which this gate shortens, so a stop that waits for one capture cannot
@@ -430,6 +442,36 @@ def _install_hold_each_capture(observer_path: Path, release: Path) -> None:
             time.sleep(0.02)
         return original_capture(*args, **kwargs)
 
+    worktree_mod.capture_snapshot = wrapped_capture
+
+
+def _install_hold_capture_until_stop(observer_path: Path) -> None:
+    """Hold every worktree capture this daemon starts before it is asked to
+    stop, until its stop flag is set. A run whose turn has finished is then
+    in its final capture when the stop arrives, and leaves it only after."""
+    import time
+
+    from romper.runs import daemon
+    from romper.runs import worktree as worktree_mod
+
+    original_capture = worktree_mod.capture_snapshot
+    original_request = daemon.Shutdown.request
+    stopped = False
+
+    def wrapped_request(self: object, *args: object) -> None:
+        nonlocal stopped
+        original_request(self, *args)  # type: ignore[arg-type]
+        stopped = True
+
+    def wrapped_capture(*args: object, **kwargs: object) -> object:
+        if not stopped:
+            _append_observer_line(observer_path, {"fault": "hold_capture_until_stop"})
+            deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+            while not stopped and time.monotonic() < deadline:
+                time.sleep(0.02)
+        return original_capture(*args, **kwargs)
+
+    daemon.Shutdown.request = wrapped_request  # type: ignore[method-assign]
     worktree_mod.capture_snapshot = wrapped_capture
 
 
@@ -631,6 +673,25 @@ def _install_settle_before_create_returns(observer_path: Path) -> None:
     RunStore.create_run = wrapped_create  # type: ignore[method-assign]
 
 
+def _install_hold_before_reservation(observer_path: Path, release: Path) -> None:
+    """Hold create after its daemon probe passed and before it reserves the
+    run, until the release file exists."""
+    import time
+
+    from romper.runs.manager import LocalRunManager
+
+    original_reserve = LocalRunManager._reserve_run
+
+    def wrapped_reserve(self: object, **kwargs: object) -> object:
+        _append_observer_line(observer_path, {"fault": "hold_before_reservation"})
+        deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return original_reserve(self, **kwargs)  # type: ignore[arg-type]
+
+    LocalRunManager._reserve_run = wrapped_reserve  # type: ignore[method-assign]
+
+
 def _install_thread_start_fails(observer_path: Path) -> None:
     """Make the daemon's first run thread fail to start, as when the process
     is out of threads."""
@@ -650,7 +711,9 @@ def _install_thread_start_fails(observer_path: Path) -> None:
                 raise RuntimeError("can't start new thread")
             super().start()
 
-    daemon.threading = types.SimpleNamespace(Thread=FailOnceThread)  # type: ignore[assignment]
+    daemon.threading = types.SimpleNamespace(  # type: ignore[assignment]
+        Thread=FailOnceThread, Lock=threading.Lock
+    )
 
 
 def _install_schema_race(observer_path: Path, local_root: Path) -> None:
@@ -793,8 +856,10 @@ def main(argv: list[str] | None = None) -> int:
             "sigkill_after_publish",
             "hold_each_capture",
             "hold_capture_and_exit",
+            "hold_capture_until_stop",
             "hold_capture_past_budget",
             "hold_after_recovery_audit",
+            "expire_after_recovery_audit",
             "clear_refs_fails",
             "settle_and_fail_error",
             "short_fixture_timeout",
@@ -802,6 +867,7 @@ def main(argv: list[str] | None = None) -> int:
             "hold_in_write_tx",
             "readonly_recovery",
             "settle_before_create_returns",
+            "hold_before_reservation",
             "thread_start_fails",
             "schema_race",
             *GROUP_WRITE_HOOKS,
@@ -859,6 +925,8 @@ def main(argv: list[str] | None = None) -> int:
                 "--fault hold_capture_and_exit requires --target RELEASE_FILE"
             )
         _install_hold_capture_and_exit(parsed.observer, parsed.target)
+    elif parsed.fault == "hold_capture_until_stop":
+        _install_hold_capture_until_stop(parsed.observer)
     elif parsed.fault == "hold_capture_past_budget":
         _install_hold_capture_past_budget(parsed.observer)
     elif parsed.fault == "hold_after_recovery_audit":
@@ -867,6 +935,12 @@ def main(argv: list[str] | None = None) -> int:
                 "--fault hold_after_recovery_audit requires --target RELEASE_FILE"
             )
         _install_hold_after_recovery_audit(parsed.observer, parsed.target)
+    elif parsed.fault == "expire_after_recovery_audit":
+        if parsed.target is None:
+            raise SystemExit(
+                "--fault expire_after_recovery_audit requires --target RELEASE_FILE"
+            )
+        _install_expire_after_recovery_audit(parsed.observer, parsed.target)
     elif parsed.fault == "clear_refs_fails":
         _install_clear_refs_fails(parsed.observer)
     elif parsed.fault == "settle_and_fail_error":
@@ -883,6 +957,12 @@ def main(argv: list[str] | None = None) -> int:
         _install_readonly_recovery(parsed.observer)
     elif parsed.fault == "settle_before_create_returns":
         _install_settle_before_create_returns(parsed.observer)
+    elif parsed.fault == "hold_before_reservation":
+        if parsed.target is None:
+            raise SystemExit(
+                "--fault hold_before_reservation requires --target RELEASE_FILE"
+            )
+        _install_hold_before_reservation(parsed.observer, parsed.target)
     elif parsed.fault == "thread_start_fails":
         _install_thread_start_fails(parsed.observer)
     elif parsed.fault == "schema_race":

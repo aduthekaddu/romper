@@ -9,7 +9,7 @@ import fcntl
 import os
 import subprocess
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -159,6 +159,7 @@ def drive_turn(
     lock_fd: int,
     sandbox: SandboxConfig | None = None,
     stopping: Callable[[], bool] | None = None,
+    stop_lock: AbstractContextManager[bool] | None = None,
 ) -> None:
     """Run the fixture turn, polling for stop, then snapshot and settle."""
     run_dir = layout.run_dir(run_id)
@@ -226,23 +227,28 @@ def drive_turn(
         raise RunError(SCOPE_UNDRAINED, f"the run scope is not drained: {undrained}")
 
     snapshot = worktree.capture_snapshot(run_dir_fd, run_dir, base_sha, layout)
-    with staged_snapshot_refs(
-        runs,
-        layout,
-        run_dir_fd,
-        run_dir,
-        run_id=run_id,
-        revision_sha=snapshot.revision_sha,
-    ) as publish_refs:
-        runs.settle_background_run(
+    # The daemon sets its stop flag under the same lock. A stop that came
+    # first leaves the run to the daemon, which settles it as a restart
+    # would; a commit that came first stays (invariant 5).
+    with stop_lock if stop_lock is not None else nullcontext():
+        abandon_if_stopping(stopping)
+        with staged_snapshot_refs(
+            runs,
+            layout,
+            run_dir_fd,
+            run_dir,
             run_id=run_id,
-            turn_id=turn_id,
             revision_sha=snapshot.revision_sha,
-            tree_sha=snapshot.tree_sha,
-            finished_at=clock.now(),
-            force_stopped=(outcome == "stopped"),
-            before_commit=publish_refs,
-        )
+        ) as publish_refs:
+            runs.settle_background_run(
+                run_id=run_id,
+                turn_id=turn_id,
+                revision_sha=snapshot.revision_sha,
+                tree_sha=snapshot.tree_sha,
+                finished_at=clock.now(),
+                force_stopped=(outcome == "stopped"),
+                before_commit=publish_refs,
+            )
 
 
 def drive_claimed_run(
@@ -252,6 +258,7 @@ def drive_claimed_run(
     *,
     sandbox: SandboxConfig | None = None,
     stopping: Callable[[], bool] | None = None,
+    stop_lock: AbstractContextManager[bool] | None = None,
 ) -> None:
     """Build a claimed run's workspace, then drive its turn. Any error
     settles the run failed. A shutdown instead leaves the run as it is, for
@@ -300,6 +307,7 @@ def drive_claimed_run(
             lock_fd=lock_fd,
             sandbox=sandbox,
             stopping=stopping,
+            stop_lock=stop_lock,
         )
     except codex.WorkerAbandoned:
         # The daemon settles this run before it exits, so the row is left

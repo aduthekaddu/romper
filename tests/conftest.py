@@ -1,7 +1,6 @@
 """Shared fixtures for the runs tests."""
 
 import fcntl
-import json
 import os
 import shutil
 import signal
@@ -22,8 +21,6 @@ CLI_TIMEOUT_SECONDS = 30.0
 # that for a graceful stop is waiting for something that will never come.
 SHUTDOWN_TIMEOUT_SECONDS = 75.0
 ACTIVE_RUN_STATES = frozenset({"queued", "starting", "running", "stopping"})
-# What the bundled fixture writes about itself when it holds a turn open.
-HOLD_READY_FILE = "fixture-hold-ready.txt"
 # The lock every worker of a run holds while it can still write to the run.
 WORKER_LOCK_FILE = "worker.lock"
 
@@ -89,57 +86,77 @@ class RunDaemon:
         return self.proc.wait(timeout=timeout)
 
 
-def _reported_pid(value: object) -> int | None:
-    """One pid a fixture reported about itself, or None for anything else."""
-    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-        return value
-    return None
+@dataclass(frozen=True)
+class SeenProcess:
+    """A host process as teardown first saw it. The start time is field 22 of
+    /proc/<pid>/stat, so a later pid with the same number is not this one."""
+
+    pid: int
+    start_time: int
+    pgid: int
 
 
-def _recorded_worker_groups(local_root: Path) -> list[tuple[int, tuple[int, ...]]]:
-    """Every process group a fixture of this root reported for itself, with
-    the pids it reported in that group."""
-    groups = []
-    for marker in local_root.rglob(HOLD_READY_FILE):
-        try:
-            reported = json.loads(marker.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(reported, dict):
-            continue
-        pgid = _reported_pid(reported.get("pgid"))
-        if pgid is None:
-            continue
-        members = [pgid]
-        for key in ("worker_pid", "child_pid"):
-            pid = _reported_pid(reported.get(key))
-            if pid is not None and pid not in members:
-                members.append(pid)
-        groups.append((pgid, tuple(members)))
-    return groups
-
-
-def _in_group(pid: int, pgid: int) -> bool:
-    """Whether this pid is still a live member of that process group."""
+def _see(pid: int) -> SeenProcess | None:
+    """This host pid as it is now, or None once it is gone."""
     try:
-        return os.getpgid(pid) == pgid
-    except (ProcessLookupError, PermissionError):
-        return False
+        stat_line = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        pgid = os.getpgid(pid)
+    except (OSError, ValueError):
+        return None
+    # The command name, field 2, may hold spaces and parentheses, so the
+    # fields are counted from after its last parenthesis, which is field 3.
+    return SeenProcess(pid, int(stat_line.rsplit(")", 1)[1].split()[19]), pgid)
 
 
-def _kill_worker_group(pgid: int, members: tuple[int, ...]) -> bool:
-    """Kill a worker group that is still alive, and say whether one was.
+def _lock_holders(lock_path: Path) -> list[SeenProcess]:
+    """Every host process with this lock file open.
 
-    A group id alone does not say whose group it is: once every member of a
-    group is gone, the kernel can give that number to an unrelated process
-    that leads a group of its own. So the group is signalled only while one of
-    the pids the marker recorded is still in it, which also covers a group
-    whose leader exited while a child of it held on.
+    A worker holds its run's lock through a descriptor it inherited, so these
+    are the run's workers by their host pids, whatever namespace they run in.
+    A pid a fixture reports about itself may be an id of its sandbox's pid
+    namespace, so nothing a marker says is used here.
     """
-    if not any(_in_group(pid, pgid) for pid in members):
+    try:
+        lock = os.stat(lock_path)
+    except OSError:
+        return []
+    holders = []
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            descriptors = os.listdir(f"/proc/{entry.name}/fd")
+        except OSError:
+            continue
+        for descriptor in descriptors:
+            try:
+                opened = os.stat(f"/proc/{entry.name}/fd/{descriptor}")
+            except OSError:
+                continue
+            if (opened.st_dev, opened.st_ino) == (lock.st_dev, lock.st_ino):
+                seen = _see(int(entry.name))
+                if seen is not None:
+                    holders.append(seen)
+                break
+    return holders
+
+
+def _kill_worker_group(seen: SeenProcess) -> bool:
+    """Kill the group of a process teardown saw, and say whether it did.
+
+    A group id alone does not say whose group it is: once every member is
+    gone, the kernel can give that number to an unrelated group leader. So the
+    group is signalled only while the process teardown saw, the same pid with
+    the same start time, is still in it. Group 1 and below, and this test's
+    own group, are never signalled: killpg(1) is kill(-1), every process of
+    this user.
+    """
+    if min(seen.pid, seen.pgid) <= 1 or seen.pgid == os.getpgid(0):
+        raise AssertionError(f"teardown refused to signal {seen}")
+    if _see(seen.pid) != seen:
         return False
     try:
-        os.killpg(pgid, signal.SIGKILL)
+        os.killpg(seen.pgid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         return False
     return True
@@ -168,6 +185,34 @@ def _held_worker_locks(local_root: Path) -> list[str]:
         finally:
             os.close(lock_fd)
     return held
+
+
+def _end_outlived_workers(local_roots: Sequence[Path]) -> None:
+    """End every worker of these roots that outlived its daemon, then fail if
+    there was one.
+
+    No worker may outlive the daemon that started it, and killing the daemon
+    alone does not end one: each worker runs in its own session. Every daemon
+    of every root has stopped by now, so a run whose worker lock is still
+    held is a worker no stop reached, and the processes holding it are that
+    worker. The locks are read before anything is killed, because killing a
+    worker drops the lock that shows it was there.
+    """
+    locked = [
+        lock for local_root in local_roots for lock in _held_worker_locks(local_root)
+    ]
+    holders = [
+        seen
+        for local_root in local_roots
+        for lock_path in sorted(local_root.rglob(WORKER_LOCK_FILE))
+        for seen in _lock_holders(lock_path)
+    ]
+    ended = [seen for seen in holders if _kill_worker_group(seen)]
+    for local_root in local_roots:
+        assert_no_per_run_lock(local_root)
+    assert locked == [] and ended == [], (
+        f"workers outlived their daemon, holding: {locked}; ended: {ended}"
+    )
 
 
 def assert_no_per_run_lock(local_root: Path) -> None:
@@ -247,25 +292,7 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
                 except subprocess.TimeoutExpired:
                     daemon.proc.kill()
                     daemon.proc.wait(timeout=CLI_TIMEOUT_SECONDS)
-        # No worker may outlive the daemon that started it, and killing the
-        # daemon alone does not end one: each worker runs in its own session.
-        # Every daemon of every root has stopped by now, so a run whose worker
-        # lock is still held, or a recorded group still alive, is a worker no
-        # stop reached. The locks are read before anything is killed, because
-        # killing a worker drops the lock that shows it was there.
-        locked = [
-            lock for _, local_root in started for lock in _held_worker_locks(local_root)
-        ]
-        outlived = [
-            pgid
-            for _, local_root in started
-            for pgid, members in _recorded_worker_groups(local_root)
-            if _kill_worker_group(pgid, members)
-        ]
-        for _, local_root in started:
-            assert_no_per_run_lock(local_root)
-        assert outlived == [], f"worker groups outlived their daemon: {outlived}"
-        assert locked == [], f"workers outlived their daemon, holding: {locked}"
+        _end_outlived_workers([local_root for _, local_root in started])
     finally:
         for daemon, _ in started:
             daemon.sock.close()

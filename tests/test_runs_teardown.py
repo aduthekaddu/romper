@@ -1,12 +1,14 @@
 """What the runs fixtures check after a daemon stops.
 
 Teardown has to end every worker of every root it started, and nothing else.
-These tests hold that rule against the three cases it has to get right: a
-group whose leader exited, a group id that belongs to someone else, and a
-worker that recorded no marker at all.
+It decides from host facts alone: the processes holding a run's worker lock,
+and their groups. A pid a fixture reports about itself may be an id of its
+sandbox's pid namespace, so a marker never decides what is signalled. These
+tests hold that rule against the cases it has to get right.
 """
 
 import fcntl
+import json
 import os
 import signal
 import subprocess
@@ -14,17 +16,21 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
 from conftest import (
     WORKER_LOCK_FILE,
+    SeenProcess,
+    _end_outlived_workers,
     _held_worker_locks,
-    _in_group,
     _kill_worker_group,
+    _see,
 )
 
 GONE_TIMEOUT_SECONDS = 5.0
 # A child that outlives every test of this file would be a leak of its own.
 IDLE_CHILD = "import time; time.sleep(30)"
-# A leader that reports the child it leaves behind, then exits.
+# A leader that reports the child it leaves behind, then exits. The child
+# keeps every descriptor the leader had, the run's lock among them.
 LEADER_LEAVES_CHILD = (
     "import os, sys, time\n"
     "pid = os.fork()\n"
@@ -45,6 +51,13 @@ def _own_session(script: str, **kwargs: object) -> subprocess.Popen:
     )
 
 
+def _in_group(pid: int, pgid: int) -> bool:
+    try:
+        return os.getpgid(pid) == pgid
+    except ProcessLookupError:
+        return False
+
+
 def _wait_gone(pid: int, pgid: int) -> bool:
     deadline = time.monotonic() + GONE_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
@@ -54,11 +67,22 @@ def _wait_gone(pid: int, pgid: int) -> bool:
     return False
 
 
-def test_teardown_kills_a_worker_group_whose_leader_exited() -> None:
+def _holding(lock_path: Path, script: str, **kwargs: object) -> subprocess.Popen:
+    """Start a worker that holds this run's lock through a descriptor it
+    inherited, and keep no copy of that descriptor here."""
+    lock_fd = os.open(lock_path, os.O_RDONLY)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return _own_session(script, pass_fds=(lock_fd,), **kwargs)
+    finally:
+        os.close(lock_fd)
+
+
+def test_teardown_kills_a_worker_group_whose_leader_exited(tmp_path: Path) -> None:
     """A group whose leader has exited is still the worker's group while a
-    child of it lives, and teardown ends it. A check on the leader alone would
-    report the group gone and leave the child running."""
-    leader = _own_session(LEADER_LEAVES_CHILD, stdout=subprocess.PIPE, text=True)
+    child of it holds the run's lock, and teardown ends it."""
+    lock_path = _plant_run(tmp_path, "leaderexited", None)
+    leader = _holding(lock_path, LEADER_LEAVES_CHILD, stdout=subprocess.PIPE, text=True)
     assert leader.stdout is not None
     child_pid = int(leader.stdout.readline().strip())
     pgid = leader.pid
@@ -66,7 +90,8 @@ def test_teardown_kills_a_worker_group_whose_leader_exited() -> None:
         assert leader.wait(timeout=GONE_TIMEOUT_SECONDS) == 0
         assert _in_group(child_pid, pgid), "the child left its leader's group"
 
-        assert _kill_worker_group(pgid, (leader.pid, child_pid)) is True
+        with pytest.raises(AssertionError, match="outlived"):
+            _end_outlived_workers([tmp_path])
         assert _wait_gone(child_pid, pgid), "the child outlived the teardown"
     finally:
         leader.stdout.close()
@@ -74,30 +99,50 @@ def test_teardown_kills_a_worker_group_whose_leader_exited() -> None:
             os.kill(child_pid, signal.SIGKILL)
 
 
-def test_teardown_leaves_a_group_no_recorded_worker_is_in() -> None:
+def test_teardown_leaves_a_group_whose_seen_process_is_gone() -> None:
     """A group id says nothing by itself: the kernel can give the number of a
     group whose members have all gone to an unrelated new group leader. So
-    teardown signals a group only while a pid a marker recorded is still in
-    it, and here none is."""
+    teardown signals a group only while the process it saw, the same pid with
+    the same start time, is still in it."""
     other = _own_session(IDLE_CHILD)
     try:
-        # This test process is alive and in a group of its own, which is every
-        # way a recorded pid can fail to belong to the group under the marker.
-        assert _kill_worker_group(other.pid, (os.getpid(),)) is False
-        assert other.poll() is None, "teardown killed a group of its own choosing"
+        now = _see(other.pid)
+        assert now is not None
+        # The pid and group teardown saw, now held by a process that started
+        # at another time.
+        reused = SeenProcess(now.pid, now.start_time - 1, now.pgid)
+        assert _kill_worker_group(reused) is False
+        assert other.poll() is None, "teardown killed a group it never saw"
+
+        assert _kill_worker_group(now) is True
+        assert other.wait(timeout=GONE_TIMEOUT_SECONDS) == -9
     finally:
-        os.killpg(other.pid, signal.SIGKILL)
-        other.wait(timeout=GONE_TIMEOUT_SECONDS)
+        if other.poll() is None:
+            other.kill()
+            other.wait(timeout=GONE_TIMEOUT_SECONDS)
+
+
+@pytest.mark.parametrize("pgid", [-1, 0, 1, "own"])
+def test_teardown_refuses_to_signal_init_or_its_own_group(
+    pgid: int | str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The one kill helper refuses group 1 and below, which killpg turns into
+    every process of this user, and the test's own group, and fails loudly."""
+    sent = _record_signals(monkeypatch)
+    me = _see(os.getpid())
+    assert me is not None
+    target = me if pgid == "own" else SeenProcess(2, me.start_time, int(pgid))
+
+    with pytest.raises(AssertionError, match="refused to signal"):
+        _kill_worker_group(target)
+    assert sent == []
 
 
 def test_teardown_reports_a_worker_that_recorded_no_marker(tmp_path: Path) -> None:
     """A worker with no marker is still a worker that outlived its daemon. It
     holds its run's lock while it can write to the run, so teardown reads the
-    locks rather than the markers alone."""
-    run_dir = tmp_path / "state" / "runs" / "runnomarker"
-    run_dir.mkdir(parents=True)
-    lock_path = run_dir / WORKER_LOCK_FILE
-    lock_path.touch(mode=0o600)
+    locks rather than the markers."""
+    lock_path = _plant_run(tmp_path, "runnomarker", None)
     assert _held_worker_locks(tmp_path) == [], "a free lock named a live worker"
 
     lock_fd = os.open(lock_path, os.O_RDONLY)
@@ -107,3 +152,101 @@ def test_teardown_reports_a_worker_that_recorded_no_marker(tmp_path: Path) -> No
     finally:
         os.close(lock_fd)
     assert _held_worker_locks(tmp_path) == []
+
+
+def _plant_run(local_root: Path, run_id: str, marker: dict[str, object] | None) -> Path:
+    """One run directory of a root, with a worker lock nobody holds and, with
+    a marker, the file a held fixture writes about itself."""
+    run_dir = local_root / "state" / "runs" / run_id
+    (run_dir / "worktree").mkdir(parents=True)
+    lock_path = run_dir / WORKER_LOCK_FILE
+    lock_path.touch(mode=0o600)
+    if marker is not None:
+        (run_dir / "worktree" / "fixture-hold-ready.txt").write_text(
+            json.dumps(marker) + "\n", encoding="utf-8"
+        )
+    return lock_path
+
+
+def _record_signals(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int, int]]:
+    """Record every signal teardown sends instead of sending it."""
+    sent: list[tuple[str, int, int]] = []
+
+    def kill(pid: int, sig: int) -> None:
+        sent.append(("kill", pid, sig))
+
+    def killpg(pgid: int, sig: int) -> None:
+        sent.append(("killpg", pgid, sig))
+
+    monkeypatch.setattr(os, "kill", kill)
+    monkeypatch.setattr(os, "killpg", killpg)
+    return sent
+
+
+def _teardown_outcome(local_root: Path) -> AssertionError | None:
+    try:
+        _end_outlived_workers([local_root])
+    except AssertionError as error:
+        return error
+    return None
+
+
+def test_teardown_never_signals_a_group_a_sandboxed_marker_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sandboxed fixture reports the ids of its own pid namespace, where it
+    is pid 2 in group 1. On the host, group 1 is init's, and killpg(1) is
+    kill(-1): every process of this user. Teardown decides from host facts
+    alone, so a marker's ids are never signalled, and a root whose worker lock
+    is free has no worker to end."""
+    _plant_run(tmp_path, "sandboxed", {"pgid": 1, "worker_pid": 2, "child_pid": 3})
+    sent = _record_signals(monkeypatch)
+
+    outcome = _teardown_outcome(tmp_path)
+
+    assert sent == [], f"teardown signalled ids a marker reported: {sent}"
+    assert outcome is None, outcome
+
+
+def test_teardown_never_signals_a_live_group_a_marker_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A group id a marker names may by now lead an unrelated group, or never
+    have been a host id at all. Teardown does not treat that id as a member of
+    its own group: with the run's lock free, it signals nothing."""
+    other = _own_session(IDLE_CHILD)
+    try:
+        _plant_run(
+            tmp_path,
+            "reused",
+            {"pgid": other.pid, "worker_pid": other.pid, "child_pid": other.pid},
+        )
+        sent = _record_signals(monkeypatch)
+
+        outcome = _teardown_outcome(tmp_path)
+
+        assert sent == [], f"teardown signalled a group a marker named: {sent}"
+        assert outcome is None, outcome
+    finally:
+        monkeypatch.undo()
+        other.kill()
+        other.wait(timeout=GONE_TIMEOUT_SECONDS)
+
+
+def test_teardown_ends_a_worker_that_recorded_no_marker(tmp_path: Path) -> None:
+    """A worker that wrote no marker but still holds its run's lock outlived
+    its daemon. Teardown ends it, found by the lock it holds, and still fails
+    the test that left it."""
+    holder = _holding(_plant_run(tmp_path, "nomarker", None), IDLE_CHILD)
+    try:
+        with pytest.raises(AssertionError, match="outlived"):
+            _end_outlived_workers([tmp_path])
+        try:
+            holder.wait(timeout=GONE_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            pytest.fail("teardown reported the worker and left it running")
+        assert _held_worker_locks(tmp_path) == []
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(timeout=GONE_TIMEOUT_SECONDS)

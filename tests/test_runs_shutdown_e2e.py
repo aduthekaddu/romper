@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import CLI_TIMEOUT_SECONDS, SHUTDOWN_TIMEOUT_SECONDS
+from conftest import CLI_TIMEOUT_SECONDS, SHUTDOWN_TIMEOUT_SECONDS, RunDaemon
 from test_runs_core_e2e import (
     FIXTURE_PARTIAL_FILE,
     STUBBORN_HOLD,
@@ -451,30 +451,50 @@ def test_sigterm_kills_a_worker_that_ignores_cancel(
         _kill_leftover_group(pids)
 
 
+@pytest.mark.parametrize("held_at", ["worker", "final_capture"])
 def test_sigterm_and_crash_settle_runs_the_same_way(
-    runs_env: LocalRunsEnv, run_daemon
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path, held_at: str
 ) -> None:
-    """Invariant 5: one rule table serves both endings. The same held run,
-    ended by SIGTERM or by SIGKILL and a restart, leaves the same row."""
-    _seed_hold_scratch_repo(runs_env)
+    """Invariant 5: one rule table serves both endings. The same running run,
+    held in its worker's turn or in the capture after a finished turn, and
+    ended by SIGTERM or by SIGKILL and a restart, leaves the same row and the
+    same daemon audit record. A turn that finished but had not committed when
+    the stop came is not completed by the stop."""
     prompt = "SYNTHETIC-SHUTDOWN-SAME-RULES"
+    if held_at == "worker":
+        _seed_hold_scratch_repo(runs_env)
 
-    first = _start(run_daemon, runs_env)
-    assert first.notify == "READY=1", first.output()
-    stopped_id = _start_background_run(runs_env, prompt)
-    stopped_pids = _wait_for_hold_ready(runs_env, stopped_id)
-    _wait_for_run_state(runs_env, stopped_id, frozenset({"running"}))
+    def held_run(name: str) -> tuple[RunDaemon, str, dict[str, int] | None]:
+        observer = tmp_path / f"{name}.jsonl"
+        served = _start(
+            run_daemon,
+            runs_env,
+            launcher=(
+                _fault_launcher("hold_capture_until_stop", observer)
+                if held_at == "final_capture"
+                else ()
+            ),
+        )
+        assert served.notify == "READY=1", served.output()
+        run_id = _start_background_run(runs_env, prompt)
+        pids = None
+        if held_at == "worker":
+            pids = _wait_for_hold_ready(runs_env, run_id)
+        else:
+            _wait_for_observer_line(observer, {"fault": "hold_capture_until_stop"})
+        _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+        return served, run_id, pids
+
+    first, stopped_id, stopped_pids = held_run("sigterm")
     assert first.stop() == 0, first.output()
-    assert _wait_group_gone(stopped_pids, timeout=CLI_TIMEOUT_SECONDS) == []
+    if stopped_pids is not None:
+        assert _wait_group_gone(stopped_pids, timeout=CLI_TIMEOUT_SECONDS) == []
 
-    second = _start(run_daemon, runs_env)
-    assert second.notify == "READY=1", second.output()
-    crashed_id = _start_background_run(runs_env, prompt)
-    crashed_pids = _wait_for_hold_ready(runs_env, crashed_id)
-    _wait_for_run_state(runs_env, crashed_id, frozenset({"running"}))
+    second, crashed_id, crashed_pids = held_run("sigkill")
     os.kill(second.proc.pid, signal.SIGKILL)
     second.proc.wait(timeout=CLI_TIMEOUT_SECONDS)
-    assert _wait_group_gone(crashed_pids, timeout=CLI_TIMEOUT_SECONDS) == []
+    if crashed_pids is not None:
+        assert _wait_group_gone(crashed_pids, timeout=CLI_TIMEOUT_SECONDS) == []
     third = _start(run_daemon, runs_env)
     assert third.notify == "READY=1", third.output()
 
@@ -488,9 +508,12 @@ def test_sigterm_and_crash_settle_runs_the_same_way(
         assert event == {"status": "interrupted", "snapshot_status": "verified"}
     assert _latest_ref(runs_env, stopped_id) == stopped["revision_sha"]
     assert _latest_ref(runs_env, crashed_id) == crashed["revision_sha"]
-    assert [record["outcome"] for record in _recovery_records(runs_env)] == [
-        "interrupted",
-        "interrupted",
+    assert [
+        (record["action"], record["run_id"], record["outcome"])
+        for record in _recovery_records(runs_env)
+    ] == [
+        ("recover", stopped_id, "interrupted"),
+        ("recover", crashed_id, "interrupted"),
     ]
 
 

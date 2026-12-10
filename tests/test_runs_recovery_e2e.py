@@ -50,6 +50,8 @@ RECOVERY_WAIT_SECONDS = 60.0
 # own write transaction waits this long instead, which is the point of the test
 # that uses it.
 STOP_COMMIT_SECONDS = 2.0
+# Longer than the one-second budget the fault driver gives a stop.
+EXPIRED_BUDGET_WAIT_SECONDS = 2.0
 
 
 @pytest.fixture
@@ -533,6 +535,13 @@ def test_restart_fails_a_run_whose_stale_refs_it_cannot_clear(
         _git_store(runs_env, snapshots_git, "rev-parse", "--verify", LATEST_REF).strip()
         == staged
     )
+    # No reader takes the revision they name: show reports none, and diff
+    # refuses the run as unverified rather than reading the refs (Q4).
+    assert staged not in json.dumps(payload), payload
+    diffed, refused = _cli_payload(runs_env, _run_id_args(runs_env, "diff", run_id))
+    assert diffed.returncode == 1, _cli_output(diffed)
+    assert refused["error"] == "snapshot_unverified", refused
+    assert staged not in diffed.stdout + diffed.stderr, _cli_output(diffed)
 
 
 def test_recovery_records_the_one_outcome_its_row_takes(
@@ -565,35 +574,78 @@ def test_recovery_records_the_one_outcome_its_row_takes(
         expect_ready=False,
     )
     try:
-        _wait_for_observer_line(
-            observer,
-            {
-                "fault": "hold_after_recovery_audit",
-                "outcome": "interrupted",
-                "run_id": run_id,
-            },
-        )
-        stop = _spawn_cli(runs_env, _run_id_args(runs_env, "stop", run_id))
-        # A stop that can commit here commits at once. One that cannot is
-        # waiting on the settle's own write, which is what keeps the two in
-        # step.
-        time.sleep(STOP_COMMIT_SECONDS)
-    except BaseException:
-        _end_cli_if_running(stop)
-        raise
+        try:
+            _wait_for_observer_line(
+                observer,
+                {
+                    "fault": "hold_after_recovery_audit",
+                    "outcome": "interrupted",
+                    "run_id": run_id,
+                },
+            )
+            stop = _spawn_cli(runs_env, _run_id_args(runs_env, "stop", run_id))
+            # A stop that can commit here commits at once. One that cannot is
+            # waiting on the settle's own write, which is what keeps the two
+            # in step.
+            time.sleep(STOP_COMMIT_SECONDS)
+        finally:
+            release.touch()
+        assert second.read_notify(CLI_TIMEOUT_SECONDS) == "READY=1", second.output()
+        # The stop's own answer depends on which side of the settle it landed
+        # on, and either is allowed. What is not allowed is two endings for
+        # one run.
+        _finish_cli(stop)
     finally:
-        release.touch()
-
-    assert second.read_notify(CLI_TIMEOUT_SECONDS) == "READY=1", second.output()
-    # The stop's own answer depends on which side of the settle it landed on,
-    # and either is allowed. What is not allowed is two endings for one run.
-    _finish_cli(stop)
+        _end_cli_if_running(stop)
     row = _row(runs_env, run_id)
     assert row["state"] in {"interrupted", "stopped"}, row
     assert [
         (record["action"], record["outcome"]) for record in _recovery_records(runs_env)
     ] == [("recover", row["state"])], _recovery_records(runs_env)
     assert _finished_event(_show(runs_env, run_id))["status"] == row["state"]
+
+
+def test_budget_that_runs_out_inside_a_settle_write_leaves_record_and_row_agreeing(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """The stop's budget can run out after a settle has written its audit
+    record and before its row commits. Ending the settle there would leave a
+    record of an ending the row never took, and the next start would record
+    a second one. So the expiry waits for that write to end: the record and
+    the row land together, or neither does."""
+    _seed_hold_scratch_repo(runs_env)
+    first = _start(run_daemon, runs_env)
+    assert first.notify == "READY=1", first.output()
+    run_id = _start_background_run(runs_env, "SYNTHETIC-RECOVERY-BUDGET-IN-WRITE")
+    pids = _wait_for_hold_ready(runs_env, run_id)
+    _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+    _crash(first)
+    assert _wait_group_gone(pids, timeout=CLI_TIMEOUT_SECONDS) == []
+
+    observer = tmp_path / "expire-after-recovery-audit.jsonl"
+    release = tmp_path / "release-audit"
+    second = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("expire_after_recovery_audit", observer, release),
+        expect_ready=False,
+    )
+    try:
+        _wait_for_observer_line(observer, {"fault": "hold_after_recovery_audit"})
+        os.kill(second.proc.pid, signal.SIGTERM)
+        second.wait_for_notify("STOPPING=1")
+        # The stop's budget is one second here, so it runs out while held.
+        time.sleep(EXPIRED_BUDGET_WAIT_SECONDS)
+    finally:
+        release.touch()
+    assert second.proc.wait(timeout=CLI_TIMEOUT_SECONDS) == 0, second.output()
+
+    row = _row(runs_env, run_id)
+    recorded = [record["outcome"] for record in _recovery_records(runs_env)]
+    if row["state"] in {"queued", "starting", "running", "stopping"}:
+        assert recorded == [], (row, recorded)
+    else:
+        assert recorded == [row["state"]], (row, recorded)
 
 
 def test_restart_runs_runs_left_queued(runs_env: LocalRunsEnv, run_daemon) -> None:
