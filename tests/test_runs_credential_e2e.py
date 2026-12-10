@@ -1,0 +1,485 @@
+"""The host's run credential: `romper run credential set|status|clear codex`.
+
+The stored credential belongs to root alone, in `/etc/romper/secrets/runs/`,
+so these tests drive the real CLI on a temporary root through
+`tests/_runs_cli_credential_driver.py`, with this test user standing in for
+root. Nothing here touches `/etc/romper`. The root gate itself is driven
+without that bootstrap, against the installed CLI, in
+`test_credential_requires_root_and_touches_no_host_path`.
+"""
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from test_runs_core_e2e import _romper_executable
+from test_runs_host_layout import _host_root, _mkdir
+
+CLI_TIMEOUT_SECONDS = 30
+HARDEN_TIMEOUT_SECONDS = 20
+# The mask a host's units and sudo leave to a command.
+LAX_UMASK = 0o022
+LIB = Path(__file__).resolve().parent.parent / "remote" / "lib.sh"
+DRIVER = Path(__file__).resolve().with_name("_runs_cli_credential_driver.py")
+SECRETS_PARTS = ("etc", "romper", "secrets")
+RUNS_SECRETS_DIR = "runs"
+LOGS_PARTS = ("var", "log", "romper")
+AUDIT_FILE = "runs-audit.jsonl"
+CREDENTIAL_FILE = "codex.json"
+# No vendor prefix, so no secret scanner reads it as a real key.
+SYNTHETIC_KEY = "SYNTHETIC-RUN-CREDENTIAL-0123456789"
+OTHER_KEY = "SYNTHETIC-RUN-CREDENTIAL-second-value"
+# Every path a refused host command could reach outside a temporary root.
+HOST_PATHS = (
+    Path("/etc/romper"),
+    Path("/etc/romper/secrets"),
+    Path("/etc/romper/secrets/runs"),
+    Path("/etc/romper/secrets/runs/codex.json"),
+    Path("/var/log/romper/runs-audit.jsonl"),
+)
+
+
+def _credential_root(tmp_path: Path) -> Path:
+    """A root laid out the way setup leaves a host: the runs directory the
+    layout checks, the private secrets directory the installer creates, and
+    the private log directory the audit log lives in."""
+    root = _host_root(tmp_path)
+    secrets = root
+    for part in SECRETS_PARTS:
+        secrets = _mkdir(secrets, 0o755) / part
+    _mkdir(secrets, 0o700)
+    logs = root
+    for part in LOGS_PARTS:
+        logs = _mkdir(logs, 0o755) / part
+    _mkdir(logs, 0o700)
+    return root
+
+
+def _secrets_dir(root: Path) -> Path:
+    return root.joinpath(*SECRETS_PARTS, RUNS_SECRETS_DIR)
+
+
+def _credential_path(root: Path) -> Path:
+    return _secrets_dir(root) / CREDENTIAL_FILE
+
+
+def _audit_records(root: Path) -> list[dict[str, object]]:
+    path = root.joinpath(*LOGS_PARTS, AUDIT_FILE)
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text("utf-8").splitlines() if line]
+
+
+def _audit_bytes(root: Path) -> bytes:
+    path = root.joinpath(*LOGS_PARTS, AUDIT_FILE)
+    return path.read_bytes() if path.is_file() else b""
+
+
+def _credential_command(
+    root: Path,
+    *args: str,
+    swap_to: Path | None = None,
+    observer: Path | None = None,
+) -> list[str]:
+    assert DRIVER.is_file() and not DRIVER.is_symlink()
+    return [
+        sys.executable,
+        "-P",
+        str(DRIVER),
+        "--root",
+        str(root),
+        "--romper-bin",
+        str(_romper_executable()),
+        *(["--swap-to", str(swap_to)] if swap_to is not None else []),
+        *(["--observer", str(observer)] if observer is not None else []),
+        "--",
+        "run",
+        "credential",
+        *args,
+    ]
+
+
+def _run_credential(
+    root: Path,
+    *args: str,
+    stdin: str = "",
+    swap_to: Path | None = None,
+    observer: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        _credential_command(root, *args, swap_to=swap_to, observer=observer),
+        input=stdin,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=CLI_TIMEOUT_SECONDS,
+        # A host's units and sudo leave a umask of 022, so the command's own
+        # mode is what has to make the file private, not the mask it inherits.
+        umask=LAX_UMASK,
+    )
+
+
+def _output(result: subprocess.CompletedProcess[str]) -> str:
+    return f"rc={result.returncode}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def _payload(result: subprocess.CompletedProcess[str]) -> dict[str, object]:
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError:
+        raise AssertionError(f"command printed no JSON: {_output(result)}") from None
+
+
+def _stored(root: Path) -> dict[str, object]:
+    return json.loads(_credential_path(root).read_text("utf-8"))
+
+
+def _entries(path: Path) -> list[str]:
+    return sorted(entry.name for entry in path.iterdir())
+
+
+def test_credential_set_stores_one_private_file_and_never_prints_it(
+    tmp_path: Path,
+) -> None:
+    root = _credential_root(tmp_path)
+
+    result = _run_credential(root, "set", "codex", "--json", stdin=f"{SYNTHETIC_KEY}\n")
+
+    assert result.returncode == 0, _output(result)
+    assert _payload(result) == {"agent": "codex", "credential": "api_key"}
+    assert SYNTHETIC_KEY not in result.stdout
+    assert SYNTHETIC_KEY not in result.stderr
+    # One file, no temporary copy left behind, and only its owner may read it.
+    assert _entries(_secrets_dir(root)) == [CREDENTIAL_FILE]
+    info = _credential_path(root).lstat()
+    assert stat.S_ISREG(info.st_mode)
+    assert stat.S_IMODE(info.st_mode) == 0o600
+    assert info.st_nlink == 1
+    assert info.st_uid == os.getuid()
+    assert stat.S_IMODE(_secrets_dir(root).lstat().st_mode) == 0o700
+    assert _stored(root) == {
+        "kind": "api_key",
+        "key": SYNTHETIC_KEY,
+        "generation": 1,
+    }
+    # The audit names the action and the kind, and holds no part of the value.
+    records = _audit_records(root)
+    assert [record["action"] for record in records] == ["credential_set"]
+    assert records[0]["agent"] == "codex"
+    assert records[0]["kind"] == "api_key"
+    assert "key" not in records[0]
+    assert "sha256" not in json.dumps(records[0])
+    assert SYNTHETIC_KEY.encode("utf-8") not in _audit_bytes(root)
+
+
+def test_credential_status_and_clear(tmp_path: Path) -> None:
+    root = _credential_root(tmp_path)
+
+    absent = _run_credential(root, "status", "codex", "--json")
+    assert absent.returncode == 0, _output(absent)
+    assert _payload(absent) == {"agent": "codex", "credential": "absent"}
+    # A status of nothing stores nothing.
+    assert not _secrets_dir(root).exists()
+    assert _audit_records(root) == []
+
+    stored = _run_credential(root, "set", "codex", stdin=f"{SYNTHETIC_KEY}\n")
+    assert stored.returncode == 0, _output(stored)
+    assert stored.stdout == "codex api_key\n"
+    assert SYNTHETIC_KEY not in stored.stdout + stored.stderr
+
+    present = _run_credential(root, "status", "codex", "--json")
+    assert _payload(present) == {"agent": "codex", "credential": "api_key"}
+
+    cleared = _run_credential(root, "clear", "codex", "--json")
+    assert cleared.returncode == 0, _output(cleared)
+    assert _payload(cleared) == {"agent": "codex", "credential": "absent"}
+    assert _stored(root)["kind"] == "none"
+    assert "key" not in _stored(root)
+    assert SYNTHETIC_KEY.encode("utf-8") not in _credential_path(root).read_bytes()
+
+    after = _run_credential(root, "status", "codex", "--json")
+    assert _payload(after) == {"agent": "codex", "credential": "absent"}
+    assert [record["action"] for record in _audit_records(root)] == [
+        "credential_set",
+        "credential_clear",
+    ]
+
+
+def test_set_and_clear_bump_the_generation(tmp_path: Path) -> None:
+    root = _credential_root(tmp_path)
+    generations = []
+
+    for stdin in (f"{SYNTHETIC_KEY}\n", f"{OTHER_KEY}\n"):
+        result = _run_credential(root, "set", "codex", "--json", stdin=stdin)
+        assert result.returncode == 0, _output(result)
+        generations.append((_stored(root)["kind"], _stored(root)["generation"]))
+    for _ in range(2):
+        result = _run_credential(root, "clear", "codex", "--json")
+        assert result.returncode == 0, _output(result)
+        generations.append((_stored(root)["kind"], _stored(root)["generation"]))
+
+    assert generations == [
+        ("api_key", 1),
+        ("api_key", 2),
+        ("none", 3),
+        ("none", 4),
+    ]
+    assert _stored(root) == {"kind": "none", "generation": 4}
+
+
+def test_credential_set_refuses_a_value_that_is_not_one_printable_line(
+    tmp_path: Path,
+) -> None:
+    root = _credential_root(tmp_path)
+
+    for stdin in ("\n", "with space\n", "tab\there\n", "\x01control\n", ""):
+        result = _run_credential(root, "set", "codex", "--json", stdin=stdin)
+        assert result.returncode == 1, _output(result)
+        assert _payload(result)["error"] == "invalid_credential"
+        assert not _credential_path(root).exists()
+
+    good = _run_credential(root, "set", "codex", "--json", stdin=f"{SYNTHETIC_KEY}\n")
+    assert good.returncode == 0, _output(good)
+    assert _stored(root)["kind"] == "api_key"
+
+
+@pytest.mark.parametrize("fault", ["linked_runs", "open_runs", "open_secrets"])
+def test_credential_refuses_a_linked_or_open_secrets_dir(
+    tmp_path: Path, fault: str
+) -> None:
+    root = _credential_root(tmp_path)
+    elsewhere = _mkdir(tmp_path / "elsewhere", 0o700)
+    if fault == "linked_runs":
+        os.symlink(elsewhere, _secrets_dir(root))
+    elif fault == "open_runs":
+        _mkdir(_secrets_dir(root), 0o750)
+    else:
+        root.joinpath(*SECRETS_PARTS).chmod(0o755)
+
+    for action in ("set", "status", "clear"):
+        result = _run_credential(
+            root, action, "codex", "--json", stdin=f"{SYNTHETIC_KEY}\n"
+        )
+        assert result.returncode == 1, _output(result)
+        assert _payload(result)["error"] == "credential_store_unsafe", _output(result)
+    assert _entries(elsewhere) == []
+    assert not _credential_path(root).exists()
+
+
+def test_credential_refuses_an_unknown_agent(tmp_path: Path) -> None:
+    root = _credential_root(tmp_path)
+
+    for action in ("set", "status", "clear"):
+        result = _run_credential(
+            root, action, "claude", "--json", stdin=f"{SYNTHETIC_KEY}\n"
+        )
+        assert result.returncode == 1, _output(result)
+        assert _payload(result)["error"] == "unknown_agent", _output(result)
+    assert not _secrets_dir(root).exists()
+    assert _audit_records(root) == []
+
+    known = _run_credential(root, "status", "codex", "--json")
+    assert known.returncode == 0, _output(known)
+
+
+def _core_limits(pid: int) -> tuple[str, str] | None:
+    try:
+        text = Path(f"/proc/{pid}/limits").read_text("utf-8")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("Max core file size"):
+            fields = line.split()
+            return (fields[4], fields[5])
+    return None
+
+
+def test_credential_commands_are_not_dumpable(tmp_path: Path) -> None:
+    root = _credential_root(tmp_path)
+    proc = subprocess.Popen(
+        _credential_command(root, "set", "codex", "--json"),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        umask=LAX_UMASK,
+    )
+    try:
+        # The command hardens itself before it asks for the value, so a dump
+        # of the process that holds the value is impossible from the start.
+        deadline = time.monotonic() + HARDEN_TIMEOUT_SECONDS
+        while _core_limits(proc.pid) not in (("0", "0"), None):
+            assert time.monotonic() < deadline, _core_limits(proc.pid)
+            time.sleep(0.05)
+        assert _core_limits(proc.pid) == ("0", "0")
+        with pytest.raises(PermissionError):
+            Path(f"/proc/{proc.pid}/environ").read_bytes()
+        stdout, stderr = proc.communicate(
+            f"{SYNTHETIC_KEY}\n", timeout=CLI_TIMEOUT_SECONDS
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=CLI_TIMEOUT_SECONDS)
+
+    assert proc.returncode == 0, f"stdout:\n{stdout}\nstderr:\n{stderr}"
+    assert json.loads(stdout) == {"agent": "codex", "credential": "api_key"}
+    assert _stored(root)["kind"] == "api_key"
+    # The control: this test user can read its own ordinary child's environ.
+    # That file is empty between fork and exec, so wait for the child to
+    # arrive instead of reading it once.
+    plain = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        environ = Path(f"/proc/{plain.pid}/environ")
+        deadline = time.monotonic() + HARDEN_TIMEOUT_SECONDS
+        while not environ.read_bytes():
+            assert time.monotonic() < deadline, "the control child never started"
+            time.sleep(0.05)
+    finally:
+        plain.kill()
+        plain.wait(timeout=CLI_TIMEOUT_SECONDS)
+
+
+@pytest.mark.parametrize("action", ["set", "clear"])
+def test_credential_writes_go_through_the_directory_fd(
+    tmp_path: Path, action: str
+) -> None:
+    root = _credential_root(tmp_path)
+    decoy = _mkdir(tmp_path / "decoy", 0o700)
+    observer = tmp_path / "observer.jsonl"
+    seeded = _run_credential(root, "set", "codex", "--json", stdin=f"{SYNTHETIC_KEY}\n")
+    assert seeded.returncode == 0, _output(seeded)
+    before = _credential_path(root).read_bytes()
+
+    result = _run_credential(
+        root,
+        action,
+        "codex",
+        "--json",
+        stdin=f"{OTHER_KEY}\n",
+        swap_to=decoy,
+        observer=observer,
+    )
+
+    assert result.returncode == 1, _output(result)
+    assert _payload(result)["error"] == "credential_store_unsafe", _output(result)
+    assert [line["fault"] for line in _observer_lines(observer)] == ["swap_secrets_dir"]
+    # Nothing was written or removed outside the directory that was opened.
+    assert _entries(decoy) == []
+    moved = _secrets_dir(root).with_name(f"{RUNS_SECRETS_DIR}.moved")
+    assert _entries(moved) == [CREDENTIAL_FILE]
+    assert (moved / CREDENTIAL_FILE).read_bytes() == before
+
+
+def _observer_lines(observer: Path) -> list[dict[str, object]]:
+    assert observer.is_file() and not observer.is_symlink(), (
+        f"the test driver wrote no observer line to {observer}"
+    )
+    return [json.loads(line) for line in observer.read_text("utf-8").splitlines()]
+
+
+def _state(path: Path) -> object:
+    """What this test user can see of a host path. Only what the credential
+    commands would change: this machine's own romper writes under /etc/romper
+    and /var/log/romper while it serves its runs, so a timestamp there says
+    nothing about the command under test."""
+    try:
+        info = path.lstat()
+    except OSError as error:
+        return f"absent ({error.errno})"
+    return (info.st_mode, info.st_uid, info.st_gid)
+
+
+def test_credential_requires_root_and_touches_no_host_path(tmp_path: Path) -> None:
+    """The installed CLI, with no temporary root: a credential command without
+    root is refused before any path is opened."""
+    before = {str(path): _state(path) for path in HOST_PATHS}
+    home = _mkdir(tmp_path / "home", 0o700)
+
+    for action in ("set", "status", "clear"):
+        result = subprocess.run(
+            [str(_romper_executable()), "run", "credential", action, "codex", "--json"],
+            input=f"{SYNTHETIC_KEY}\n",
+            cwd=home,
+            env={
+                **{
+                    key: value
+                    for key, value in os.environ.items()
+                    if key not in ("HOME", "TMPDIR")
+                },
+                "HOME": str(home),
+                "TMPDIR": str(home),
+            },
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=CLI_TIMEOUT_SECONDS,
+        )
+        assert result.returncode == 1, _output(result)
+        assert _payload(result)["error"] == "requires_root", _output(result)
+    # A credential has no local-root mode at all, so the flag does not exist.
+    refused = subprocess.run(
+        [
+            str(_romper_executable()),
+            "run",
+            "credential",
+            "status",
+            "codex",
+            "--local-root",
+            str(home),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=CLI_TIMEOUT_SECONDS,
+    )
+    assert refused.returncode == 2, _output(refused)
+    assert {str(path): _state(path) for path in HOST_PATHS} == before
+    assert sorted(path.name for path in home.iterdir()) == []
+
+
+def _lib_sh(tmp_path: Path, script: str) -> subprocess.CompletedProcess[str]:
+    program = (
+        f"set -euo pipefail\nsource {LIB}\n"
+        f"ETC={tmp_path}/etc\nOWNED={tmp_path}/owned\n{script}"
+    )
+    return subprocess.run(
+        ["bash", "-c", program],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=CLI_TIMEOUT_SECONDS,
+    )
+
+
+@pytest.mark.parametrize("unknown", [None, "secrets/runs/other.json"])
+def test_uninstall_removes_the_run_credential(
+    tmp_path: Path, unknown: str | None
+) -> None:
+    etc = tmp_path / "etc"
+    (etc / "secrets" / RUNS_SECRETS_DIR).mkdir(parents=True)
+    credential = etc / "secrets" / RUNS_SECRETS_DIR / CREDENTIAL_FILE
+    credential.write_text('{"kind": "none", "generation": 1}\n', encoding="utf-8")
+    if unknown:
+        (etc / unknown).write_text("keep\n", encoding="utf-8")
+
+    result = _lib_sh(tmp_path, 'own "$ETC" && cleanup_etc')
+
+    assert result.returncode == 0, result.stderr
+    assert not credential.exists()
+    if unknown:
+        assert (etc / unknown).read_text("utf-8") == "keep\n"
+        assert str(etc / unknown) in result.stdout
+    else:
+        assert not (etc / "secrets").exists()
+        assert not etc.exists()

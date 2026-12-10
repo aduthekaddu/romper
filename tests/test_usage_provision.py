@@ -3,6 +3,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _firewall_step import firewall_program, write_plan_stub
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTALLER = ROOT / "remote/install.d/90-usage.sh"
@@ -151,7 +152,7 @@ nft() { [[ $1 == -c && $2 == -f && -s $3 ]]; }
 """
     )
     result = subprocess.run(
-        ["bash", str(ROOT / "remote/install.d/40-firewall.sh")],
+        ["bash", "-c", firewall_program(tmp_path, write_plan_stub(tmp_path))],
         env=os.environ
         | {
             "T": str(tmp_path),

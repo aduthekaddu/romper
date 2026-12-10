@@ -74,3 +74,17 @@ install = "all"
 # [runs.repos.scratch]
 # path = "/srv/romper-repos/scratch.git"
 # base_ref = "refs/heads/main"
+
+# Where a run worker resolves names. Put 1 to 3 resolver addresses in place of
+# RESOLVER, each a plain IPv4 or IPv6 address, never a name. Each one opens UDP
+# and TCP port 53 to that address for the romper-run account, and nothing else.
+# A private address is allowed and is your opt-in: a worker can then send any
+# bytes to that address's port 53 and resolve every private name that server
+# answers. Loopback, link-local, cloud metadata and tailnet addresses stay
+# refused, and listing one is an error. Without this list a worker uses this
+# host's own upstream servers, and only the public ones; a private one is
+# dropped, so on a host whose only server is private, setup stops and names
+# this key once [runs.repos] is set. A worker reaches no other private
+# address, and none of this host's own neighbours on its links.
+# [runs.egress]
+# dns = ["RESOLVER"]

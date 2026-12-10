@@ -55,6 +55,10 @@ SHARED_WRITE_FIX = (
     "run chmod -R go-w on the repository and chmod go-w on its parent directories"
 )
 
+# One file per agent's run credential lives here, inside the private secrets
+# directory the installer creates. Root alone may read or write either.
+RUNS_SECRETS_DIR = "runs"
+
 _STATE_DIR = "state"
 _DAEMON_LOCK = "daemon.lock"
 _WORKER_LOCK = "worker.lock"
@@ -73,6 +77,12 @@ _HOST_SANDBOX_PARTS = ("opt", "romper", "libexec", "romper-run-bwrap")
 _HOST_CGROUP_PARTS = ("sys", "fs", "cgroup")
 # The only host directory a worker's sandbox mounts.
 _USR_DIR = "usr"
+_HOST_SECRETS_PARTS = ("etc", "romper", "secrets")
+# A real host's own two paths, for help text, documentation, and the installer
+# helpers that run before the host has a run state directory. Every other
+# caller reads the path it uses from its own layout.
+HOST_SECRETS_DIR = Path("/").joinpath(*_HOST_SECRETS_PARTS, RUNS_SECRETS_DIR)
+HOST_SETTINGS = Path("/").joinpath(*_HOST_SETTINGS_PARTS)
 
 
 class RunsMode(Enum):
@@ -436,6 +446,64 @@ class RunsLayout:
         """The one host directory a worker's sandbox mounts (host mode only).
         The launcher reads it to refuse what it must not carry inside."""
         return self.root / _USR_DIR
+
+    @property
+    def secrets_dir(self) -> Path:
+        """Where the host keeps one credential file per agent."""
+        return self.root.joinpath(*_HOST_SECRETS_PARTS, RUNS_SECRETS_DIR)
+
+    def open_secrets_dir(self, *, create: bool) -> int | None:
+        """Open the directory that holds the run credentials.
+
+        Only a host has one, and only its owner may reach it or the private
+        secrets directory above it. Returns None when the directory does not
+        exist yet and the caller is only reading, so a status reads as absent.
+        Every other refusal is `credential_store_unsafe`, so a credential is
+        never written through a path somebody else could have redirected.
+        """
+        if self.mode is not RunsMode.HOST:
+            raise RunError(
+                "credential_store_unsafe",
+                "a local root holds no run credential; the host keeps each one "
+                f"in {HOST_SECRETS_DIR}",
+            )
+        try:
+            parent_fd = self.open_dir_chain(self.root_fd, _HOST_SECRETS_PARTS)
+        except OSError as error:
+            raise RunError("credential_store_unsafe", str(error)) from None
+        try:
+            # The private rule covers both directories: this one checks the
+            # secrets directory above before it opens or creates its own.
+            return open_private_subdir(parent_fd, RUNS_SECRETS_DIR, create=create)
+        except OSError as error:
+            if isinstance(error, FileNotFoundError) and not create:
+                return None
+            raise RunError(
+                "credential_store_unsafe",
+                f"{self.secrets_dir} must be a directory owned by uid "
+                f"{self.trusted_uid} that nobody else can reach: {error}",
+            ) from None
+        finally:
+            os.close(parent_fd)
+
+    def verify_secrets_dir(self, dir_fd: int) -> None:
+        """Prove this descriptor is still the directory its path names, by
+        walking the root down to it again with the same rules."""
+        expected = os.fstat(dir_fd)
+        check_fd = self.open_secrets_dir(create=False)
+        if check_fd is None:
+            raise RunError(
+                "credential_store_unsafe", f"{self.secrets_dir} is no longer there"
+            )
+        try:
+            current = os.fstat(check_fd)
+        finally:
+            os.close(check_fd)
+        if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
+            raise RunError(
+                "credential_store_unsafe",
+                f"{self.secrets_dir} changed while the credential was written",
+            )
 
     @property
     def git_ceiling(self) -> Path:

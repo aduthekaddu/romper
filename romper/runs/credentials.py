@@ -1,0 +1,314 @@
+"""The run-only credential of one coding agent, held by root.
+
+One file per agent, `/etc/romper/secrets/runs/<agent>.json`, in a directory
+only root may reach, each file mode 0600. The value is typed at a prompt on
+the host and stored nowhere else. A missing file reads as kind `none` with
+generation 0.
+
+Every write holds an exclusive lock on the directory's own descriptor, writes
+the next generation to a new private file and renames it into place through
+that descriptor, so the kind switches in one step and no write can follow a
+path somebody redirected. Every read holds a shared lock on the same
+descriptor, so a `clear` returns only after the reads in progress are done.
+
+Every process that reads or writes a credential hardens itself first: no core
+dump, and nothing another process of the same user can read out of it.
+"""
+
+import ctypes
+import fcntl
+import json
+import os
+import resource
+import secrets
+import stat
+import sys
+import termios
+from dataclasses import dataclass
+from enum import StrEnum
+
+from romper.runs import RunError
+from romper.runs.layout import RunsLayout
+
+# The agents that can hold a run credential. `romper run agents` (C15) reads
+# the same names.
+AGENTS = ("codex",)
+# A stored credential is small: an API key, or the object Codex wrote.
+MAX_CREDENTIAL_BYTES = 64 * 1024
+MAX_KEY_LENGTH = 4096
+# prctl(PR_SET_DUMPABLE, 0) from <linux/prctl.h>.
+PR_SET_DUMPABLE = 4
+
+
+class CredentialKind(StrEnum):
+    """What a stored credential is. `none` is a credential that was cleared,
+    which is also how a missing file reads."""
+
+    API_KEY = "api_key"
+    ACCOUNT = "account"
+    NONE = "none"
+
+
+@dataclass(frozen=True)
+class Credential:
+    """One agent's stored credential, as it was read or as it was just written.
+
+    The value itself never leaves this module except on its way to a worker,
+    so nothing that prints a credential prints more than `status`.
+    """
+
+    kind: CredentialKind
+    generation: int
+    key: str | None = None
+    auth: dict[str, object] | None = None
+
+    @property
+    def status(self) -> str:
+        """What `status` prints: the kind, or `absent` for no credential."""
+        return "absent" if self.kind is CredentialKind.NONE else str(self.kind)
+
+
+def harden_credential_process() -> None:
+    """Keep a process that holds a credential out of a core dump and out of
+    another process's reach.
+
+    Called before the value is asked for, so it holds for the whole life of
+    the process, and every worker it later starts inherits the hard core limit
+    of 0, which apport receives as `-c 0`.
+    """
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.restype = ctypes.c_int
+    libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+    if libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "could not clear the dumpable flag")
+
+
+def check_agent(agent: str) -> str:
+    """The agent a credential belongs to. An unknown name is refused before
+    any path is opened, so a typo reaches no directory."""
+    if agent not in AGENTS:
+        raise RunError(
+            "unknown_agent",
+            f"no agent named {agent!r} holds a run credential; "
+            f"the agents are {', '.join(AGENTS)}",
+        )
+    return agent
+
+
+def read_secret_line(prompt: str) -> str:
+    """One line typed at the prompt with no echo. When stdin is not a terminal
+    it is read as it comes, which is how the tests drive this."""
+    if not sys.stdin.isatty():
+        return sys.stdin.readline()
+    fd = sys.stdin.fileno()
+    previous = termios.tcgetattr(fd)
+    quiet = list(previous)
+    quiet[3] &= ~termios.ECHO
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    termios.tcsetattr(fd, termios.TCSADRAIN, quiet)
+    try:
+        return sys.stdin.readline()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, previous)
+        sys.stderr.write("\n")
+        sys.stderr.flush()
+
+
+def parse_credential_line(line: str) -> str:
+    """The typed value, as one line of printable ASCII. A refusal says what
+    the value must look like and never repeats what was typed."""
+    key = line.removesuffix("\n").removesuffix("\r")
+    if not 1 <= len(key) <= MAX_KEY_LENGTH or not all(
+        33 <= ord(char) <= 126 for char in key
+    ):
+        raise RunError(
+            "invalid_credential",
+            f"a run credential must be one line of 1 to {MAX_KEY_LENGTH} "
+            "printable ASCII characters with no space",
+        )
+    return key
+
+
+def credential_file(agent: str) -> str:
+    return f"{agent}.json"
+
+
+def check_store(layout: RunsLayout) -> None:
+    """Refuse an unsafe credential directory before anything is typed."""
+    dir_fd = layout.open_secrets_dir(create=False)
+    if dir_fd is not None:
+        os.close(dir_fd)
+
+
+def _refuse_unsafe(layout: RunsLayout, agent: str, cause: object) -> RunError:
+    return RunError(
+        "credential_store_unsafe",
+        f"{layout.secrets_dir / credential_file(agent)} must be a private "
+        f"single-link regular file owned by uid {layout.trusted_uid}: {cause}",
+    )
+
+
+def _read_stored(layout: RunsLayout, dir_fd: int, agent: str) -> Credential:
+    """The credential this directory holds, parsed where it is read."""
+    name = credential_file(agent)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return Credential(kind=CredentialKind.NONE, generation=0)
+    except OSError as error:
+        raise _refuse_unsafe(layout, agent, error) from None
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != layout.trusted_uid
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_nlink != 1
+            or info.st_size > MAX_CREDENTIAL_BYTES
+        ):
+            raise _refuse_unsafe(layout, agent, "it is not that file")
+        raw = os.read(fd, MAX_CREDENTIAL_BYTES)
+    finally:
+        os.close(fd)
+    return _parse_credential(raw)
+
+
+def _parse_credential(raw: bytes) -> Credential:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise RunError(
+            "credential_unreadable", "the stored run credential is not valid JSON"
+        ) from None
+    if not isinstance(data, dict):
+        raise RunError(
+            "credential_unreadable", "the stored run credential is not a JSON object"
+        )
+    generation = data.get("generation")
+    if (
+        not isinstance(generation, int)
+        or isinstance(generation, bool)
+        or generation < 0
+    ):
+        raise RunError(
+            "credential_unreadable",
+            "the stored run credential has no whole-number generation",
+        )
+    kinds = {kind.value: kind for kind in CredentialKind}
+    kind = kinds.get(data.get("kind"))  # type: ignore[arg-type]
+    if kind is CredentialKind.API_KEY and set(data) == {"kind", "key", "generation"}:
+        key = data["key"]
+        if (
+            not isinstance(key, str)
+            or not 1 <= len(key) <= MAX_KEY_LENGTH
+            or not all(33 <= ord(char) <= 126 for char in key)
+        ):
+            raise RunError(
+                "credential_unreadable",
+                "the stored API key is not one line of printable ASCII",
+            )
+        return Credential(kind=kind, generation=generation, key=key)
+    if kind is CredentialKind.ACCOUNT and set(data) == {"kind", "auth", "generation"}:
+        auth = data["auth"]
+        if not isinstance(auth, dict):
+            raise RunError(
+                "credential_unreadable", "the stored account login is not an object"
+            )
+        return Credential(kind=kind, generation=generation, auth=auth)
+    if kind is CredentialKind.NONE and set(data) == {"kind", "generation"}:
+        return Credential(kind=kind, generation=generation)
+    raise RunError(
+        "credential_unreadable",
+        "the stored run credential names no kind this version can read",
+    )
+
+
+def _serialize(credential: Credential) -> bytes:
+    record: dict[str, object] = {"kind": str(credential.kind)}
+    if credential.kind is CredentialKind.API_KEY:
+        record["key"] = credential.key
+    elif credential.kind is CredentialKind.ACCOUNT:
+        record["auth"] = credential.auth
+    record["generation"] = credential.generation
+    return (json.dumps(record) + "\n").encode("utf-8")
+
+
+def _write_temp_credential(dir_fd: int, payload: bytes) -> str:
+    """Write the next credential to a new private file in the directory this
+    descriptor holds, and return its name. The name is random, so a crash
+    leaves nothing a later write could adopt."""
+    name = f".{secrets.token_hex(8)}.tmp"
+    fd = os.open(
+        name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=dir_fd,
+    )
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return name
+
+
+def _store(
+    layout: RunsLayout, agent: str, kind: CredentialKind, key: str | None
+) -> Credential:
+    """Write the next generation of one agent's credential, under the lock."""
+    harden_credential_process()
+    dir_fd = layout.open_secrets_dir(create=True)
+    assert dir_fd is not None, "a created secrets directory is always opened"
+    try:
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        current = _read_stored(layout, dir_fd, agent)
+        written = Credential(
+            kind=kind, generation=current.generation + 1, key=key, auth=None
+        )
+        name = _write_temp_credential(dir_fd, _serialize(written))
+        try:
+            # The descriptor is the only way in, and this proves it is still
+            # the directory the path names before the name is published.
+            layout.verify_secrets_dir(dir_fd)
+            os.rename(
+                name,
+                credential_file(agent),
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+            )
+        except BaseException:
+            os.unlink(name, dir_fd=dir_fd)
+            raise
+        os.fsync(dir_fd)
+        return written
+    finally:
+        os.close(dir_fd)
+
+
+def read_credential(layout: RunsLayout, agent: str) -> Credential:
+    """One agent's stored credential. A shared lock holds off a write while it
+    is read."""
+    harden_credential_process()
+    check_agent(agent)
+    dir_fd = layout.open_secrets_dir(create=False)
+    if dir_fd is None:
+        return Credential(kind=CredentialKind.NONE, generation=0)
+    try:
+        fcntl.flock(dir_fd, fcntl.LOCK_SH)
+        return _read_stored(layout, dir_fd, agent)
+    finally:
+        os.close(dir_fd)
+
+
+def set_api_key(layout: RunsLayout, agent: str, key: str) -> Credential:
+    """Store an API key as this agent's credential."""
+    check_agent(agent)
+    return _store(layout, agent, CredentialKind.API_KEY, key)
+
+
+def clear_credential(layout: RunsLayout, agent: str) -> Credential:
+    """Store kind `none`, so no later worker or probe receives the credential
+    this replaces."""
+    check_agent(agent)
+    return _store(layout, agent, CredentialKind.NONE, None)

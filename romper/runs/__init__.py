@@ -159,10 +159,24 @@ def _parse_sandbox_table(sandbox: object) -> SandboxConfig:
 
 
 def parse_runs_table(runs: object) -> dict[str, RepoConfig]:
-    """Check the shape of a [runs] table. Reads no file, so a host path
-    passes on any machine."""
-    if not isinstance(runs, dict) or set(runs) != {"repos"}:
-        raise RunError("invalid_config", "[runs] may contain only [runs.repos]")
+    """Check the shape of a [runs] table, and return its repositories. Reads
+    no file, so a host path passes on any machine.
+
+    It checks [runs.egress] as well, so every reader of this table refuses a
+    bad resolver list, the owner's Mac included. The import is deferred
+    because the egress rules read this module's own RunError.
+    """
+    from romper.runs.egress import parse_egress_table
+
+    if not isinstance(runs, dict) or not set(runs) <= {"repos", "egress"}:
+        raise RunError(
+            "invalid_config", "[runs] may contain only [runs.repos] and [runs.egress]"
+        )
+    parse_egress_table(runs)
+    if "repos" not in runs:
+        raise RunError(
+            "invalid_config", "[runs.repos] must declare at least one repository"
+        )
     repos = runs["repos"]
     if not isinstance(repos, dict) or not repos:
         raise RunError(
@@ -560,10 +574,13 @@ def _decode_config(raw: bytes) -> dict:
     return data
 
 
-def _read_host_toml(layout: "RunsLayout") -> dict:
+def read_host_settings(path: Path, trusted_uid: int = 0) -> dict:
     """Read the host's settings file. It belongs to root alone, so the check is
-    the file itself: a regular single-link file nobody else can read."""
-    path = layout.settings
+    the file itself: a regular single-link file nobody else can read.
+
+    It takes the path and the owner, not a layout, because the installer reads
+    the settings before the host has a run state directory to check.
+    """
     try:
         cfg_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -574,7 +591,7 @@ def _read_host_toml(layout: "RunsLayout") -> dict:
         info = os.fstat(cfg_fd)
         if (
             not stat.S_ISREG(info.st_mode)
-            or info.st_uid != layout.trusted_uid
+            or info.st_uid != trusted_uid
             or info.st_nlink != 1
             or info.st_mode & 0o077
             or info.st_size > MAX_CONFIG_BYTES
@@ -582,7 +599,7 @@ def _read_host_toml(layout: "RunsLayout") -> dict:
             raise RunError(
                 "invalid_config",
                 f"{path} must be a single-link regular file owned by uid "
-                f"{layout.trusted_uid} that nobody else can read",
+                f"{trusted_uid} that nobody else can read",
             )
         with os.fdopen(cfg_fd, "rb") as handle:
             cfg_fd = -1
@@ -603,7 +620,7 @@ def load_host_config(layout: "RunsLayout") -> RunsConfig:
     host without one answers for the runs it already has and approves no
     repository. Only a local root may name a sandbox binary, so a host config
     that names one is refused with the rest of the section."""
-    data = _read_host_toml(layout)
+    data = read_host_settings(layout.settings, layout.trusted_uid)
     if "runs" not in data:
         return RunsConfig(repos={}, sandbox=None)
     return RunsConfig(

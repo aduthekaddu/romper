@@ -154,6 +154,12 @@ put "$ROMPER_REMOTE/apparmor/romper-run-bwrap" "$profile" 0644 || true
 own "$profile"
 apparmor_parser -r -W "$profile"
 
+# A worker's sandbox has its own network namespace, so a helper outside it
+# carries what the worker sends to the internet. The helper runs as
+# romper-run, so the firewall judges each of its sockets like any other
+# romper-run socket. libslirp0 is the library it uses.
+apt_install slirp4netns libslirp0
+
 unit romper-runs.service
 systemctl enable --quiet romper-runs.service
 systemctl restart romper-runs.service
