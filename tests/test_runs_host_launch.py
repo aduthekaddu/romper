@@ -341,7 +341,7 @@ def test_host_run_that_cannot_hand_over_its_worktree_stays_unready(
         layout.close()
 
 
-def test_a_run_records_one_worker_scope_and_only_when_it_is_ready(
+def test_a_turn_records_one_worker_scope_and_only_when_its_run_is_ready(
     tmp_path: Path,
 ) -> None:
     root = _host_root(tmp_path)
@@ -362,7 +362,8 @@ def test_a_run_records_one_worker_scope_and_only_when_it_is_ready(
         os.close(layout.open_run_dir(run_id, create=True))
         runs.mark_worktree_ready(run_id)
         runs.record_scope_unit(run_id=run_id, turn_id=claim.turn_id, unit=unit)
-        # A second scope would leave a unit no stop knows about.
+        # A second name for the same turn would leave the first unit with
+        # nothing to stop it.
         with pytest.raises(RunError) as again:
             runs.record_scope_unit(
                 run_id=run_id, turn_id=claim.turn_id, unit=scopes.unit_name(run_id, 2)

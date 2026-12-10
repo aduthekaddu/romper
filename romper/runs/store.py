@@ -907,12 +907,12 @@ class RunStore:
                 )
 
     def record_scope_unit(self, *, run_id: str, turn_id: int, unit: str) -> None:
-        """Name the scope this run's worker is about to run in.
+        """Name the scope this turn's worker is about to run in.
 
-        It is written before the launch and only once: a run whose worktree is
-        ready and whose turns name no scope yet is a run no worker has started.
-        A second scope on any turn of the run is refused, so a stop can never
-        reach a unit another launch owns.
+        It is written before the launch, and only once per turn: a turn that
+        already names a scope has had a worker started in it, and a second
+        name would leave the first unit with nothing to stop it. Each turn of
+        a run gets its own unit, so a later turn records its own name here.
         """
         with self._write_tx() as conn:
             ready = conn.execute(
@@ -927,15 +927,6 @@ class RunStore:
                 raise RunError(
                     "store_unavailable", "run is not ready for a worker to start"
                 )
-            recorded = conn.execute(
-                "SELECT COUNT(*) AS taken FROM turns "
-                "WHERE run_id = ? AND scope_unit IS NOT NULL",
-                (run_id,),
-            ).fetchone()
-            if int(recorded["taken"]):
-                raise RunError(
-                    "store_unavailable", "run already recorded a worker scope"
-                )
             cursor = conn.execute(
                 "UPDATE turns SET scope_unit = ? WHERE turn_id = ? AND run_id = ? "
                 "AND scope_unit IS NULL",
@@ -943,7 +934,9 @@ class RunStore:
             )
             if cursor.rowcount != 1:
                 raise RunError(
-                    "store_unavailable", "turn changed before its scope was recorded"
+                    "store_unavailable",
+                    "turn already names a scope, or changed before this one "
+                    "was recorded",
                 )
 
     def record_scope_invocation_id(
