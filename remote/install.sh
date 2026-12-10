@@ -47,9 +47,14 @@ fi
 if ours_unit romper-runs.service; then
   runs_load=$(systemctl show -P LoadState romper-runs.service) ||
     die 'cannot check the run daemon before replacing romper.'
-  if [[ $runs_load != not-found ]]; then
+  # A unit file removed under a running daemon reads not-found while the
+  # daemon still owns the runs, so the active state decides as well.
+  if [[ $runs_load != not-found ]] || systemctl is-active --quiet romper-runs.service; then
     log 'Stopping the run daemon; the runs going now end as interrupted'
-    systemctl stop romper-runs.service ||
+    systemctl stop romper-runs.service || true
+    # Stopping an unloaded unit can report an error once its process has
+    # ended, so whether the daemon is still active is what counts.
+    ! systemctl is-active --quiet romper-runs.service ||
       die 'cannot stop the run daemon, so romper was not replaced.'
   fi
 fi

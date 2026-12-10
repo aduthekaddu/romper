@@ -14,16 +14,29 @@ source "$ROMPER_REMOTE/lib.sh"
 
 state=/var/lib/romper/runs
 audit=/var/log/romper/runs-audit.jsonl
+runtime=/run/romper-runs
 romper=/opt/romper/bin/romper
 bwrap=/usr/bin/bwrap
 sandbox=/opt/romper/libexec/romper-run-bwrap
+
+# A record of the path is not proof that the thing at it is still the one
+# romper made: a link sends the next write or the next policy load somewhere
+# else. Every check below refuses rather than touch what romper did not
+# create.
+
+# plain_file PATH succeeds when nothing is at PATH or a regular file is, and
+# fails for a link, a directory or anything else setup must not replace.
+plain_file() { [[ ! -L $1 && (! -e $1 || -f $1) ]]; }
+
+# plain_dir PATH succeeds when nothing is at PATH or a directory is.
+plain_dir() { [[ ! -L $1 && (! -e $1 || -d $1) ]]; }
 
 id -u romper-run >/dev/null 2>&1 ||
   die 'the romper-run account is missing, so coding runs have no account to run as. Run setup again to create it.'
 
 if [[ -e $state || -L $state ]]; then
   owned "$state" || die "$state exists but romper did not create it."
-  [[ -d $state && ! -L $state ]] || die "$state must be a regular directory."
+  plain_dir "$state" || die "$state must be a regular directory."
 fi
 install -d -o root -g romper-run -m 0710 "$state"
 own "$state"
@@ -31,12 +44,27 @@ own "$state"
 # The MCP step created /var/log/romper, root-owned and 0700, before this one.
 if [[ -e $audit || -L $audit ]]; then
   owned "$audit" || die "$audit exists but romper did not create it."
-  [[ -f $audit && ! -L $audit ]] || die "$audit must be a regular file."
+  plain_file "$audit" || die "$audit must be a regular file."
+  # A second hard link shares the file the chown and chmod below would change.
+  [[ $(stat -c '%h' "$audit") == 1 ]] ||
+    die "$audit has a second name on this host, so romper will not set its owner or mode. Remove the other name, then run setup again."
 else
   install -o root -g root -m 0600 /dev/null "$audit"
   own "$audit"
 fi
+# Only root reads a run's audit log, whoever owned the file before.
+chown root:root "$audit"
 chmod 0600 "$audit"
+
+# systemd creates the daemon's runtime directory when the service starts and
+# removes it when the service stops, so what is there must be romper's.
+# install.sh stopped an earlier run daemon, which took its directory with it.
+if [[ -e $runtime || -L $runtime ]]; then
+  plain_dir "$runtime" ||
+    die "$runtime exists and is not a directory, so romper will not start the run daemon over it."
+  [[ -z $(find "$runtime" -mindepth 1 -maxdepth 1 -print -quit) ]] ||
+    die "$runtime holds state romper did not create, and stopping the run daemon would delete it. Check it and remove it, then run setup again."
+fi
 
 apt_install bubblewrap
 # The daemon hands a worker its two directories as open file descriptors, and
@@ -46,12 +74,31 @@ help=$("$bwrap" --help 2>&1) || true
 [[ $help == *--bind-fd* ]] ||
   die "$bwrap does not support --bind-fd, so a run's directories cannot be mounted safely. Update bubblewrap, then run setup again."
 # This copy alone carries the AppArmor profile that lets it create user
-# namespaces, and only root and romper-run may run it.
+# namespaces, and only root and romper-run may run it. The profile grants that
+# to the path, so the copy must sit inside romper's own tree: through a linked
+# directory the grant would land on a path romper does not own.
+plain_dir "${sandbox%/*}" ||
+  die "${sandbox%/*} must be a regular directory of romper's own, not a link, so romper will not install the sandbox copy under it."
+plain_file "$sandbox" ||
+  die "$sandbox must be a regular file; romper replaces nothing else at the sandbox path."
 install -D -o root -g romper-run -m 0750 "$bwrap" "$sandbox"
 
 profile=$APPARMOR_DIR/romper-run-bwrap
+profiles=/sys/kernel/security/apparmor/profiles
 if [[ -e $profile || -L $profile ]]; then
   owned "$profile" || die "$profile exists but romper did not create it."
+  plain_file "$profile" ||
+    die "$profile must be a regular file, so setup loads the policy romper shipped and no other."
+else
+  # AppArmor keeps one policy per profile name, so with no file of romper's
+  # own a loaded romper-run-bwrap came from someone else's file and the load
+  # below would replace it. romper apps reads this list the same way.
+  [[ -r $profiles ]] ||
+    die "setup cannot read $profiles, so it cannot tell whether a profile named ${profile##*/} is someone else's. Check AppArmor, then run setup again."
+  while IFS= read -r loaded; do
+    [[ ${loaded% (*} != "${profile##*/}" ]] ||
+      die "a profile named ${profile##*/} is already loaded on this host from another file, so romper will not replace it. Remove it, then run setup again."
+  done <"$profiles"
 fi
 put "$ROMPER_REMOTE/apparmor/romper-run-bwrap" "$profile" 0644 || true
 own "$profile"
