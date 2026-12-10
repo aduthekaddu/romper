@@ -446,32 +446,56 @@ def _install_hold_each_capture(observer_path: Path, release: Path) -> None:
 
 
 def _install_hold_capture_until_stop(observer_path: Path) -> None:
-    """Hold every worktree capture this daemon starts before it is asked to
-    stop, until its stop flag is set. A run whose turn has finished is then
-    in its final capture when the stop arrives, and leaves it only after."""
-    import time
+    """Hold every worktree capture this daemon starts before it reports
+    STOPPING=1, until it reports it. A run whose turn has finished is then in
+    its final capture when the stop arrives.
 
-    from romper.runs import daemon
+    The report then waits until that run has committed its turn or left it to
+    the stop. A daemon that reports STOPPING=1 before it sets its stop flag
+    lets the turn commit inside that gap, after the stop was observable."""
+    import threading
+
+    from romper.runs import daemon, driver
     from romper.runs import worktree as worktree_mod
+    from romper.runs.store import RunStore
 
     original_capture = worktree_mod.capture_snapshot
-    original_request = daemon.Shutdown.request
-    stopped = False
+    original_notify = daemon._notify
+    original_abandon = driver.abandon_if_stopping
+    original_settle = RunStore.settle_background_run
+    reported = threading.Event()
+    decided = threading.Event()
 
-    def wrapped_request(self: object, *args: object) -> None:
-        nonlocal stopped
-        original_request(self, *args)  # type: ignore[arg-type]
-        stopped = True
+    def wrapped_notify(message: str) -> None:
+        original_notify(message)
+        if message == "STOPPING=1" and not reported.is_set():
+            reported.set()
+            decided.wait(HOLD_TIMEOUT_SECONDS)
 
     def wrapped_capture(*args: object, **kwargs: object) -> object:
-        if not stopped:
+        if not reported.is_set():
             _append_observer_line(observer_path, {"fault": "hold_capture_until_stop"})
-            deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
-            while not stopped and time.monotonic() < deadline:
-                time.sleep(0.02)
+            reported.wait(HOLD_TIMEOUT_SECONDS)
         return original_capture(*args, **kwargs)
 
-    daemon.Shutdown.request = wrapped_request  # type: ignore[method-assign]
+    def wrapped_abandon(*args: object, **kwargs: object) -> None:
+        try:
+            original_abandon(*args, **kwargs)  # type: ignore[arg-type]
+        except BaseException:
+            if reported.is_set():
+                decided.set()
+            raise
+
+    def wrapped_settle(self: object, *args: object, **kwargs: object) -> object:
+        try:
+            return original_settle(self, *args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            if reported.is_set():
+                decided.set()
+
+    daemon._notify = wrapped_notify  # type: ignore[assignment]
+    driver.abandon_if_stopping = wrapped_abandon  # type: ignore[assignment]
+    RunStore.settle_background_run = wrapped_settle  # type: ignore[method-assign]
     worktree_mod.capture_snapshot = wrapped_capture
 
 
