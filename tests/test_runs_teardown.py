@@ -40,6 +40,15 @@ LEADER_LEAVES_CHILD = (
     "    sys.stdout.write(f'{pid}\\n')\n"
     "    sys.stdout.flush()\n"
 )
+# A process that opens a run's lock file and takes no lock on it, as anything
+# reading the state of a run may.
+OPENS_LOCK = (
+    "import os, sys, time\n"
+    "os.open({path!r}, os.O_RDONLY)\n"
+    "sys.stdout.write('open\\n')\n"
+    "sys.stdout.flush()\n"
+    "time.sleep(30)\n"
+)
 
 
 def _own_session(script: str, **kwargs: object) -> subprocess.Popen:
@@ -76,6 +85,62 @@ def _holding(lock_path: Path, script: str, **kwargs: object) -> subprocess.Popen
         return _own_session(script, pass_fds=(lock_fd,), **kwargs)
     finally:
         os.close(lock_fd)
+
+
+def _opening(lock_path: Path) -> subprocess.Popen:
+    """Start a process in a group of its own that opens this run's lock file
+    and takes no lock on it, and wait until it has it open."""
+    opener = _own_session(
+        OPENS_LOCK.format(path=str(lock_path)), stdout=subprocess.PIPE, text=True
+    )
+    assert opener.stdout is not None
+    assert opener.stdout.readline() == "open\n", "the opener never opened the lock"
+    return opener
+
+
+def test_teardown_leaves_a_process_that_only_opened_a_free_lock(
+    tmp_path: Path,
+) -> None:
+    """Opening a run's lock file is not holding it. With the lock free, the
+    run has no worker left, so teardown reports nothing and signals nobody."""
+    opener = _opening(_plant_run(tmp_path, "freelock", None))
+    try:
+        outcome = _teardown_outcome(tmp_path)
+
+        assert outcome is None, outcome
+        assert opener.poll() is None, "teardown killed a process that only opened it"
+    finally:
+        opener.kill()
+        opener.wait(timeout=GONE_TIMEOUT_SECONDS)
+        assert opener.stdout is not None
+        opener.stdout.close()
+
+
+def test_teardown_leaves_a_process_that_only_opened_a_held_lock(
+    tmp_path: Path,
+) -> None:
+    """A held lock names one worker, not everything that has the file open.
+    Teardown ends the group whose descriptor holds the lock and leaves a
+    process that only opened the same file alone."""
+    lock_path = _plant_run(tmp_path, "heldlock", None)
+    holder = _holding(lock_path, IDLE_CHILD)
+    opener = _opening(lock_path)
+    try:
+        with pytest.raises(AssertionError, match="outlived"):
+            _end_outlived_workers([tmp_path])
+
+        try:
+            holder.wait(timeout=GONE_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            pytest.fail("teardown reported the worker and left it running")
+        assert opener.poll() is None, "teardown killed a process that only opened it"
+    finally:
+        for child in (holder, opener):
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=GONE_TIMEOUT_SECONDS)
+        assert opener.stdout is not None
+        opener.stdout.close()
 
 
 def test_teardown_kills_a_worker_group_whose_leader_exited(tmp_path: Path) -> None:

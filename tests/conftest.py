@@ -108,13 +108,34 @@ def _see(pid: int) -> SeenProcess | None:
     return SeenProcess(pid, int(stat_line.rsplit(")", 1)[1].split()[19]), pgid)
 
 
+def _holds_flock(pid: str, descriptor: str) -> bool:
+    """Whether this descriptor's open file description holds an flock.
+
+    /proc/<pid>/fdinfo/<fd> reports the locks of that one description, so it
+    tells a worker, which took the lock, from a process that only opened the
+    same file. An flock belongs to the description, not to the process that
+    took it, and every process sharing the description reports it, so this
+    also finds a child holding the lock its exited leader took, which
+    /proc/locks, naming one pid per lock, would not.
+    """
+    try:
+        info = Path(f"/proc/{pid}/fdinfo/{descriptor}").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return any(
+        line.startswith("lock:") and "FLOCK" in line for line in info.splitlines()
+    )
+
+
 def _lock_holders(lock_path: Path) -> list[SeenProcess]:
-    """Every host process with this lock file open.
+    """Every host process whose descriptor holds an flock on this lock file.
 
     A worker holds its run's lock through a descriptor it inherited, so these
     are the run's workers by their host pids, whatever namespace they run in.
     A pid a fixture reports about itself may be an id of its sandbox's pid
-    namespace, so nothing a marker says is used here.
+    namespace, so nothing a marker says is used here. A process that has the
+    file open but holds no lock on it is not a worker, free lock or held, and
+    teardown ends nothing but the workers of the runs it started.
     """
     try:
         lock = os.stat(lock_path)
@@ -134,6 +155,8 @@ def _lock_holders(lock_path: Path) -> list[SeenProcess]:
             except OSError:
                 continue
             if (opened.st_dev, opened.st_ino) == (lock.st_dev, lock.st_ino):
+                if not _holds_flock(entry.name, descriptor):
+                    continue
                 seen = _see(int(entry.name))
                 if seen is not None:
                     holders.append(seen)
