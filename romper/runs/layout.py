@@ -388,9 +388,13 @@ class RunsLayout:
         except OSError as error:
             self._refuse_sandbox_binary(error)
         try:
+            # O_NONBLOCK, because opening a FIFO or a device at this path
+            # otherwise waits for the other end, and a check that waits never
+            # starts the run and never fails it. The descriptor is read for
+            # what it is, never for its bytes.
             fd = os.open(
                 _safe_component(parts[-1]),
-                os.O_RDONLY | os.O_NOFOLLOW,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                 dir_fd=parent_fd,
             )
             try:

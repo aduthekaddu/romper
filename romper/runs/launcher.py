@@ -164,7 +164,13 @@ def check_sandbox_mounts(layout: RunsLayout) -> None:
     does not stop it either: `connect` asks the socket's own permissions.
 
     Only the trusted user can write under `/usr`, so the walk happens once per
-    launch and not again while the worker runs.
+    launch and not again while the worker runs. It is the mitigation this slice
+    carries, not a proof: a socket a host service creates after the walk is
+    reachable until the run ends (issue #74).
+
+    Every error refuses as well. A directory this walk cannot list or read an
+    entry of is a directory that may hold a socket, and walking past it would
+    mount the one tree the worker shares with the host unchecked.
     """
     path = layout.usr_dir
     found = _first_socket(path)
@@ -180,34 +186,46 @@ def check_sandbox_mounts(layout: RunsLayout) -> None:
 def _first_socket(root: Path) -> Path | None:
     """The first path name socket under this directory, or None. It follows no
     symbolic link and reads a directory entry's type, so a tree of regular
-    files and directories costs one pass and no stat call."""
+    files and directories costs one pass and no stat call. Anything it cannot
+    read refuses the launch."""
     pending = [root]
     seen = 0
     while pending:
         current = pending.pop()
         try:
-            scan = os.scandir(current)
-        except OSError:
-            continue
-        with scan:
-            for entry in scan:
-                seen += 1
-                if seen > MAX_SANDBOX_MOUNT_ENTRIES:
-                    raise RunError(
-                        "sandbox_unavailable",
-                        f"{root} holds more than {MAX_SANDBOX_MOUNT_ENTRIES} "
-                        "entries, so a run worker's mounts cannot be checked",
-                    )
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        pending.append(Path(entry.path))
-                    elif entry.is_symlink() or entry.is_file(follow_symlinks=False):
-                        continue
-                    elif stat.S_ISSOCK(entry.stat(follow_symlinks=False).st_mode):
-                        return Path(entry.path)
-                except OSError:
+            with os.scandir(current) as scan:
+                entries = list(scan)
+        except OSError as error:
+            raise _unchecked_mount(root, current, error) from None
+        for entry in entries:
+            seen += 1
+            if seen > MAX_SANDBOX_MOUNT_ENTRIES:
+                raise RunError(
+                    "sandbox_unavailable",
+                    f"{root} holds more than {MAX_SANDBOX_MOUNT_ENTRIES} "
+                    "entries, so a run worker's mounts cannot be checked",
+                )
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(Path(entry.path))
+                elif entry.is_symlink() or entry.is_file(follow_symlinks=False):
                     continue
+                elif stat.S_ISSOCK(entry.stat(follow_symlinks=False).st_mode):
+                    return Path(entry.path)
+            except OSError as error:
+                raise _unchecked_mount(root, Path(entry.path), error) from None
     return None
+
+
+def _unchecked_mount(root: Path, path: Path, cause: OSError) -> RunError:
+    """The refusal for a part of the mounted tree this walk cannot read."""
+    return RunError(
+        "sandbox_unavailable",
+        f"{path} cannot be read ({cause.strerror}), so romper cannot tell "
+        f"whether {root}, which every worker sandbox mounts, holds a socket a "
+        "run worker could reach a host service through. Make it readable by "
+        "the run daemon, then start the run again.",
+    )
 
 
 def setpriv_argv(ids: tuple[int, int]) -> list[str]:
