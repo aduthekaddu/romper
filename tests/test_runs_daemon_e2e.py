@@ -917,6 +917,62 @@ def test_store_opens_a_v1_store_whose_log_names_v2_in_no_commit(
     assert created.returncode == 0, _cli_output(created)
 
 
+def test_store_opens_a_committed_v1_over_a_v2_header_after_recovering_its_wal(
+    runs_env: LocalRunsEnv, tmp_path: Path
+) -> None:
+    """Q7 refuses the version the last committed transaction holds, not the
+    one a checkpoint left in the header. A header that names version 2 under
+    a committed version 1 in the log is a version 1 store, which a read that
+    must rebuild the log index first opens."""
+    with _held_daemon_lock(runs_env):
+        created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-WAL-HEADER-V2"))
+    assert created.returncode == 0, _cli_output(created)
+    database = runs_env.state_dir / "runs.sqlite3"
+    seed = tmp_path / "seed" / database.name
+    seed.parent.mkdir()
+    seed.write_bytes(database.read_bytes())
+    checkpointed = sqlite3.connect(seed)
+    try:
+        checkpointed.execute("PRAGMA user_version = 2")
+        checkpointed.commit()
+    finally:
+        # The last connection's close checkpoints version 2 into the header.
+        checkpointed.close()
+    reader = sqlite3.connect(seed)
+    writer = sqlite3.connect(seed, isolation_level=None)
+    try:
+        reader.execute("SELECT COUNT(*) FROM runs").fetchone()
+        writer.execute("PRAGMA user_version = 1")
+        writer.close()
+        # The reader holds the log open, so the writer's close left it there.
+        for suffix in ("", "-wal"):
+            target = database.with_name(f"{database.name}{suffix}")
+            target.write_bytes(seed.with_name(f"{seed.name}{suffix}").read_bytes())
+            target.chmod(0o600)
+    finally:
+        reader.close()
+    assert _header_schema_version(database) == 2, "the header must still read 2"
+
+    observer = tmp_path / "readonly-recovery.jsonl"
+    listed = subprocess.run(
+        [
+            *_fault_launcher("readonly_recovery", observer),
+            "run",
+            "list",
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert listed.returncode == 0, _cli_output(listed)
+    assert len(json.loads(listed.stdout)["runs"]) == 1, listed.stdout
+
+
 def test_daemon_settles_a_run_its_own_thread_left_active(
     runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:
