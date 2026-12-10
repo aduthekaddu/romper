@@ -2,8 +2,9 @@
 
 This script stands alone: the standard library only, and no `romper` import, so
 it runs under `/usr/bin/python3` inside the sandbox, where only `/usr` is
-mounted. It takes the checkout as `--root PATH` and its limits in argv, and
-writes the checkout to stdout as a stream of frames:
+mounted. It takes the checkout as `--root PATH`, the device and inode that path
+must still name as `--expect-dev` and `--expect-ino`, and its limits in argv,
+and writes the checkout to stdout as a stream of frames:
 
     {"mode":"100644","path":"a/b.txt","size":12}\\n   then exactly 12 bytes
     ...
@@ -173,6 +174,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-files", type=_positive, required=True)
     parser.add_argument("--max-file-bytes", type=_positive, required=True)
     parser.add_argument("--max-depth", type=_positive, required=True)
+    # Which directory --root must still name: the one the parent checked.
+    parser.add_argument("--expect-dev", type=int)
+    parser.add_argument("--expect-ino", type=int)
     limits = parser.parse_args(argv)
 
     counter = [0]
@@ -182,6 +186,13 @@ def main(argv: list[str] | None = None) -> int:
             info = os.fstat(root_fd)
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
                 raise Refused("unsafe_root")
+            if (limits.expect_dev is not None and info.st_dev != limits.expect_dev) or (
+                limits.expect_ino is not None and info.st_ino != limits.expect_ino
+            ):
+                # The parent checked a directory through a descriptor and this
+                # path names another one, so the walk would read a checkout
+                # nobody checked.
+                raise Refused("root_changed")
             _walk(root_fd, (), {(info.st_dev, info.st_ino)}, counter, limits)
         finally:
             os.close(root_fd)
