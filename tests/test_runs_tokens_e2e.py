@@ -72,7 +72,12 @@ def _token_args(local_root: Path, action: str, *args: str) -> list[str]:
 
 def _in_terminal(local_root: Path, *args: str) -> tuple[int, str]:
     """Run romper with stdin, stdout and stderr on one pseudo-terminal, and
-    return its exit code and everything it wrote there."""
+    return its exit code and everything it wrote there.
+
+    The umask is the loose one an operator's shell usually has, so the private
+    mode of a token record and of its directory is the command's own doing and
+    not the umask's.
+    """
     master, slave = pty.openpty()
     proc = subprocess.Popen(
         [romper_executable(), *args],
@@ -80,6 +85,7 @@ def _in_terminal(local_root: Path, *args: str) -> tuple[int, str]:
         stdout=slave,
         stderr=slave,
         cwd=local_root,
+        umask=0o022,
     )
     os.close(slave)
     raw = bytearray()
