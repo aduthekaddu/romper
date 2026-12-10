@@ -565,29 +565,29 @@ def test_recovery_records_the_one_outcome_its_row_takes(
         expect_ready=False,
     )
     try:
-        _wait_for_observer_line(
-            observer,
-            {
-                "fault": "hold_after_recovery_audit",
-                "outcome": "interrupted",
-                "run_id": run_id,
-            },
-        )
-        stop = _spawn_cli(runs_env, _run_id_args(runs_env, "stop", run_id))
-        # A stop that can commit here commits at once. One that cannot is
-        # waiting on the settle's own write, which is what keeps the two in
-        # step.
-        time.sleep(STOP_COMMIT_SECONDS)
-    except BaseException:
-        _end_cli_if_running(stop)
-        raise
+        try:
+            _wait_for_observer_line(
+                observer,
+                {
+                    "fault": "hold_after_recovery_audit",
+                    "outcome": "interrupted",
+                    "run_id": run_id,
+                },
+            )
+            stop = _spawn_cli(runs_env, _run_id_args(runs_env, "stop", run_id))
+            # A stop that can commit here commits at once. One that cannot is
+            # waiting on the settle's own write, which is what keeps the two
+            # in step.
+            time.sleep(STOP_COMMIT_SECONDS)
+        finally:
+            release.touch()
+        assert second.read_notify(CLI_TIMEOUT_SECONDS) == "READY=1", second.output()
+        # The stop's own answer depends on which side of the settle it landed
+        # on, and either is allowed. What is not allowed is two endings for
+        # one run.
+        _finish_cli(stop)
     finally:
-        release.touch()
-
-    assert second.read_notify(CLI_TIMEOUT_SECONDS) == "READY=1", second.output()
-    # The stop's own answer depends on which side of the settle it landed on,
-    # and either is allowed. What is not allowed is two endings for one run.
-    _finish_cli(stop)
+        _end_cli_if_running(stop)
     row = _row(runs_env, run_id)
     assert row["state"] in {"interrupted", "stopped"}, row
     assert [
