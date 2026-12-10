@@ -433,8 +433,8 @@ def test_bwrap_worker_cannot_write_outside_its_worktree(
     ).splitlines() == [
         "M\tREADME.md",
         "A\tfixture-output.txt",
-        f"A\t{FIXTURE_TURNS_FILE}",
         f"A\t{PROBE_REPORT}",
+        f"A\t{FIXTURE_TURNS_FILE}",
     ]
 
 
