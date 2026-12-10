@@ -36,11 +36,23 @@ DRAIN_GRACE_SECONDS = 10.0
 SHUTDOWN_BUDGET_SECONDS = 60.0
 # How much of that budget waits for the run threads to let their workers go.
 SHUTDOWN_JOIN_SECONDS = 20.0
+# What settling one run can still need when a shutdown reaches it: the drain
+# grace, plus a git call of the capture. A run the rest of the budget cannot
+# cover is left active for the next start (invariant 5).
+SETTLE_RESERVE_SECONDS = DRAIN_GRACE_SECONDS + worktree.GIT_TIMEOUT_SECONDS
+# How many times one settle decides a run again after its state moved. Only a
+# stop moves an active run that no thread owns, and only once.
+SETTLE_ATTEMPTS = 2
 # Why a run that a dead daemon left active could not be finished.
 CRASH_REASON = "daemon_crashed"
 # Why a run its own daemon could not finish before it stopped.
 SHUTDOWN_REASON = "daemon_stopping"
+# Why a run whose own thread ended without settling it was settled instead.
+THREAD_GONE_REASON = "run_thread_gone"
 WORKER_HELD_REASON = "worker_unavailable"
+SNAPSHOT_UNSAFE_REASON = "snapshot_unsafe"
+# The store's own refusal: a failure of the database, not of a run.
+STORE_UNAVAILABLE = "store_unavailable"
 SNAPSHOT_STATES = frozenset({"starting", "running", "stopping"})
 
 
@@ -170,44 +182,93 @@ def _drain_worker(
         time.sleep(POLL_INTERVAL_SECONDS)
 
 
-def _apply(
+class _Publish:
+    """One publish of a snapshot's refs inside a settle, and why it failed.
+
+    Refs that cannot be published are a snapshot that cannot be trusted, and
+    that fails the run closed. A store failure is not: it says nothing about
+    the refs, and no row can be written while it lasts, so the run stays
+    active for the next start. The caller has to tell the two apart, and
+    nothing else records which happened (#51).
+    """
+
+    def __init__(self, publish: Callable[[], None]) -> None:
+        self._publish = publish
+        self.failure: str | None = None
+
+    def __call__(self) -> None:
+        try:
+            self._publish()
+        except RunError as error:
+            if error.code != STORE_UNAVAILABLE:
+                self.failure = error.code
+            raise
+        except OSError:
+            self.failure = SNAPSHOT_UNSAFE_REASON
+            raise
+
+
+def _settle(
     runs: store.RunStore,
     audit: RunsAudit,
     run: store.ActiveRun,
-    settle: Settle | None,
     *,
+    drain: Drain,
+    snapshot: Snapshot,
     reason: str,
-    snapshot: worktree.SnapshotResult | None = None,
+    captured: worktree.SnapshotResult | None = None,
     before_commit: Callable[[], None] | None = None,
 ) -> None:
-    """Record the decision, then write it. The audit record goes first, so no
-    run settles unrecorded; a failed audit write stops the daemon."""
-    if settle is None:
-        return
-    failed = settle.state == "failed"
-    try:
-        audit.record_recovery(
-            run_id=run.run_id,
-            repo=run.repo,
-            outcome=settle.state,
-            reason=reason if failed else None,
+    """Decide this run from the state the store holds now, record the
+    decision, then write it under that same state.
+
+    The row is read again here, as late as it can be, and the guarded write
+    refuses any other state. So a stop that commits `stopping` while the
+    worker drained or the worktree was captured settles the run stopped, not
+    interrupted, and a run that settled itself meanwhile is left alone. The
+    audit record goes first, so no run settles unrecorded; a failed audit
+    write stops the daemon.
+    """
+    for _ in range(SETTLE_ATTEMPTS):
+        current = runs.read_active_run(run.run_id)
+        if current is None:
+            return
+        settle = decide(
+            state=current.state,
+            worktree_ready=current.worktree_ready,
+            drain=drain,
+            snapshot=snapshot,
         )
-    except (OSError, ValueError):
-        raise RunError(
-            "audit_unavailable", "audit log could not be written safely"
-        ) from None
-    runs.settle_recovered_run(
-        run_id=run.run_id,
-        turn_id=run.turn_id,
-        state=settle.state,
-        snapshot_status=settle.snapshot_status,
-        resumable=settle.resumable,
-        finished_at=driver.MonotonicClock().now(),
-        revision_sha=None if snapshot is None else snapshot.revision_sha,
-        tree_sha=None if snapshot is None else snapshot.tree_sha,
-        reason=reason if failed else None,
-        before_commit=before_commit,
-    )
+        if settle is None:
+            return
+        failed = settle.state == "failed"
+        try:
+            audit.record_recovery(
+                run_id=current.run_id,
+                repo=current.repo,
+                outcome=settle.state,
+                reason=reason if failed else None,
+            )
+        except (OSError, ValueError):
+            raise RunError(
+                "audit_unavailable", "audit log could not be written safely"
+            ) from None
+        found = runs.settle_recovered_run(
+            run_id=current.run_id,
+            turn_id=current.turn_id,
+            expected_state=current.state,
+            state=settle.state,
+            snapshot_status=settle.snapshot_status,
+            resumable=settle.resumable,
+            finished_at=driver.MonotonicClock().now(),
+            revision_sha=None if captured is None else captured.revision_sha,
+            tree_sha=None if captured is None else captured.tree_sha,
+            reason=reason if failed else None,
+            before_commit=before_commit,
+        )
+        if found is None:
+            return
+    raise RunError("store_unavailable", "run state kept changing while it was settled")
 
 
 def _drain_recorded_scope(layout: RunsLayout, run: store.ActiveRun) -> str | None:
@@ -233,80 +294,153 @@ def _settle_run(
     deadline: float | None = None,
 ) -> None:
     """Settle one active run with the rule table: prove its worker is gone,
-    capture what it left, then write the decision."""
+    capture what it left, then write the decision.
+
+    Everything the capture needs can fail, and a run that cannot be captured
+    safely fails closed with its own reason. None of it refuses the settle
+    itself, because a refusal here would also refuse every later start of a
+    daemon for this root (B9).
+    """
     undrained = _drain_recorded_scope(layout, run)
     if undrained is not None:
         # A scope that may still hold a process is a worker that may still
         # write, so the run fails closed with the scope as its reason.
-        _apply(runs, audit, run, FAILED_SETTLE, reason=driver.SCOPE_UNDRAINED)
-        return
-    drain = _drain_worker(layout, run.run_id, deadline=deadline)
-    if drain is Drain.HELD or not needs_snapshot(run.state, run.worktree_ready):
-        _apply(
+        _settle(
             runs,
             audit,
             run,
-            decide(
-                state=run.state,
-                worktree_ready=run.worktree_ready,
-                drain=drain,
-                snapshot=Snapshot.NOT_NEEDED,
-            ),
+            drain=Drain.HELD,
+            snapshot=Snapshot.NOT_NEEDED,
+            reason=driver.SCOPE_UNDRAINED,
+        )
+        return
+    drain = _drain_worker(layout, run.run_id, deadline=deadline)
+    if drain is Drain.HELD or not needs_snapshot(run.state, run.worktree_ready):
+        _settle(
+            runs,
+            audit,
+            run,
+            drain=drain,
+            snapshot=Snapshot.NOT_NEEDED,
             reason=WORKER_HELD_REASON if drain is Drain.HELD else reason,
         )
         return
 
-    run_dir_fd = layout.open_run_dir(run.run_id, create=False)
+    try:
+        run_dir_fd = layout.open_run_dir(run.run_id, create=False)
+    except OSError:
+        # Without its directory the run has nothing that can be captured.
+        _settle(
+            runs,
+            audit,
+            run,
+            drain=drain,
+            snapshot=Snapshot.FAILED,
+            reason=SNAPSHOT_UNSAFE_REASON,
+        )
+        return
     try:
         run_dir = layout.run_dir(run.run_id)
         try:
+            # A published ref of a run that has not settled names a snapshot
+            # no row claims: an earlier attempt published it and died before
+            # its commit. An active row names no revision in this slice, so
+            # every published ref here is that and goes before the retry, which
+            # could not publish over it (#51). A slice that carries a verified
+            # revision across turns has to keep the ref its row names.
+            worktree.clear_snapshot_refs(run_dir_fd, run_dir, None, layout)
             snapshot = worktree.capture_snapshot(
                 run_dir_fd, run_dir, run.base_sha, layout
             )
         except (RunError, OSError) as error:
-            _apply(
+            _settle(
                 runs,
                 audit,
                 run,
-                decide(
-                    state=run.state,
-                    worktree_ready=run.worktree_ready,
-                    drain=drain,
-                    snapshot=Snapshot.FAILED,
+                drain=drain,
+                snapshot=Snapshot.FAILED,
+                reason=(
+                    error.code
+                    if isinstance(error, RunError)
+                    else SNAPSHOT_UNSAFE_REASON
                 ),
-                reason=error.code if isinstance(error, RunError) else "snapshot_unsafe",
             )
             return
-        with driver.staged_snapshot_refs(
-            runs,
-            layout,
-            run_dir_fd,
-            run_dir,
-            run_id=run.run_id,
-            revision_sha=snapshot.revision_sha,
-        ) as publish_refs:
-            _apply(
+        staged: _Publish | None = None
+        try:
+            with driver.staged_snapshot_refs(
+                runs,
+                layout,
+                run_dir_fd,
+                run_dir,
+                run_id=run.run_id,
+                revision_sha=snapshot.revision_sha,
+            ) as publish_refs:
+                staged = _Publish(publish_refs)
+                _settle(
+                    runs,
+                    audit,
+                    run,
+                    drain=drain,
+                    snapshot=Snapshot.VERIFIED,
+                    reason=reason,
+                    captured=snapshot,
+                    before_commit=staged,
+                )
+        except (RunError, OSError):
+            if staged is None or staged.failure is None:
+                raise
+            # The refs could not be published, so no row may name this
+            # snapshot: the run fails closed with the publish's own reason.
+            _settle(
                 runs,
                 audit,
                 run,
-                decide(
-                    state=run.state,
-                    worktree_ready=run.worktree_ready,
-                    drain=drain,
-                    snapshot=Snapshot.VERIFIED,
-                ),
-                reason=reason,
-                snapshot=snapshot,
-                before_commit=publish_refs,
+                drain=drain,
+                snapshot=Snapshot.FAILED,
+                reason=staged.failure,
             )
     finally:
         os.close(run_dir_fd)
 
 
-def recover(layout: RunsLayout, runs: store.RunStore, audit: RunsAudit) -> None:
-    """Settle every run an earlier daemon left active, before serving."""
+def recover(
+    layout: RunsLayout,
+    runs: store.RunStore,
+    audit: RunsAudit,
+    *,
+    stopping: Callable[[], bool] | None = None,
+) -> None:
+    """Settle every run an earlier daemon left active, before serving.
+
+    A stop that arrives during the pass ends it, so the stop's own budget
+    starts without waiting for runs this daemon will never serve. The
+    shutdown applies the same table to what is left, and a run neither of
+    them reaches stays active for the next start (invariant 5).
+    """
     for run in runs.active_runs():
+        if stopping is not None and stopping():
+            return
         _settle_run(layout, runs, audit, run, reason=CRASH_REASON)
+
+
+def _settle_dropped(
+    layout: RunsLayout,
+    runs: store.RunStore,
+    audit: RunsAudit,
+    run_ids: list[str],
+) -> None:
+    """Settle a run whose own thread ended without settling it.
+
+    That thread is the run's only writer, so a run still active after it ends
+    has no owner at all. The table that recovers a dead daemon's runs settles
+    it here, rather than leaving it active until this daemon stops (B8).
+    """
+    for run_id in run_ids:
+        run = runs.read_active_run(run_id)
+        if run is None:
+            continue
+        _settle_run(layout, runs, audit, run, reason=THREAD_GONE_REASON)
 
 
 def _notify(message: str) -> None:
@@ -325,6 +459,11 @@ def _notify(message: str) -> None:
         pass
 
 
+def live_runs(threads: dict[str, threading.Thread]) -> set[str]:
+    """The runs whose own thread can still write to them."""
+    return {run_id for run_id, thread in threads.items() if thread.is_alive()}
+
+
 def shut_down(
     layout: RunsLayout,
     runs: store.RunStore,
@@ -337,17 +476,22 @@ def shut_down(
 
     Each run thread leaves its run as it is and terminates its own worker, so
     the settle that follows reads the same state a restart would, and applies
-    the same table. A run whose thread outlasts the join, or that the budget
-    does not reach, stays active for the next start.
+    the same table. A run whose thread outlasts the join, or whose settle the
+    rest of the budget cannot cover, stays active for the next start.
     """
     deadline = time.monotonic() + budget
     _notify("STOPPING=1")
     join_ends = min(deadline, time.monotonic() + SHUTDOWN_JOIN_SECONDS)
     for thread in threads.values():
         thread.join(max(0.0, join_ends - time.monotonic()))
-    undrained = {run_id for run_id, thread in threads.items() if thread.is_alive()}
+    undrained = live_runs(threads)
     for run in runs.active_runs():
-        if run.run_id in undrained or time.monotonic() >= deadline:
+        # No settle starts that the budget cannot hold, so one slow capture
+        # cannot push the whole stop past it.
+        if (
+            run.run_id in undrained
+            or time.monotonic() + SETTLE_RESERVE_SECONDS > deadline
+        ):
             continue
         _settle_run(layout, runs, audit, run, reason=SHUTDOWN_REASON, deadline=deadline)
 
@@ -358,6 +502,7 @@ def serve(layout: RunsLayout, config: RunsConfig) -> int:
     # opened or created, so a refused root keeps every byte it had.
     if config.sandbox is not None:
         launcher.check_sandbox_available(config.sandbox)
+    threads: dict[str, threading.Thread] = {}
     lock_fd = layout.open_daemon_lock(create=True)
     try:
         _take_lock(lock_fd)
@@ -366,8 +511,7 @@ def serve(layout: RunsLayout, config: RunsConfig) -> int:
         audit = RunsAudit(layout)
         shutdown = Shutdown()
         signal.signal(signal.SIGTERM, shutdown.request)
-        recover(layout, runs, audit)
-        threads: dict[str, threading.Thread] = {}
+        recover(layout, runs, audit, stopping=lambda: shutdown.requested)
         if not shutdown.requested:
             _notify("READY=1")
         while not shutdown.requested:
@@ -378,8 +522,11 @@ def serve(layout: RunsLayout, config: RunsConfig) -> int:
                 if claim is None:
                     continue
                 if shutdown.requested:
-                    # Claimed as the stop arrived. Start no worker for it; the
-                    # settle below decides it with the rest.
+                    # Claimed as the stop arrived. No worker started and
+                    # nothing durable was built, so the claim goes back in the
+                    # queue for the next daemon instead of failing work that
+                    # never ran (B10).
+                    runs.release_claim(claim.run_id)
                     break
                 try:
                     thread = threading.Thread(
@@ -404,13 +551,25 @@ def serve(layout: RunsLayout, config: RunsConfig) -> int:
                     )
                     continue
                 threads[claim.run_id] = thread
+            live = live_runs(threads)
+            dropped = [run_id for run_id in threads if run_id not in live]
             threads = {
-                run_id: thread
-                for run_id, thread in threads.items()
-                if thread.is_alive()
+                run_id: thread for run_id, thread in threads.items() if run_id in live
             }
+            if not shutdown.requested:
+                # A stop settles what the threads left, so this pass runs only
+                # while the daemon serves.
+                _settle_dropped(layout, runs, audit, dropped)
             time.sleep(POLL_INTERVAL_SECONDS)
         shut_down(layout, runs, audit, threads)
         return 0
     finally:
-        os.close(lock_fd)
+        if live_runs(threads):
+            # A run thread of this daemon can still write to a run of this
+            # root. Releasing the lock now would let a replacement daemon
+            # recover a row this process is still settling, so the lock stays
+            # taken and the kernel frees it when the process ends, by which
+            # time no thread of it can run (B8: one owner at a time).
+            pass
+        else:
+            os.close(lock_fd)

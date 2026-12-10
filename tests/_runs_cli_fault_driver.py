@@ -15,6 +15,9 @@ SYNTHETIC_STORE_ERROR_MESSAGE = "synthetic storage error before settlement"
 HOLD_TIMEOUT_SECONDS = 60.0
 SHORT_FIXTURE_TIMEOUT_SECONDS = 2.0
 SHORT_WALKER_IDLE_SECONDS = 2.0
+# Long enough for a held thread to outlast the join, short enough to leave
+# the rest of the shutdown budget for the settle.
+SHORT_SHUTDOWN_JOIN_SECONDS = 1.0
 GROUP_WRITE_HOOKS = {
     "group_write_after_resolve": "resolve_source_repo",
     "group_write_after_tree_check": "validate_base_tree",
@@ -242,12 +245,28 @@ def _install_hold_after_claim(observer_path: Path, release: Path) -> None:
 
 
 def _install_append_event_error(observer_path: Path) -> None:
-    """Fail the first event the run thread appends, as a storage error would."""
-    from romper.runs import RunError
+    """Break the first event the run thread appends, with an error the thread
+    has no handler for, and record the worker that was running at the time.
+
+    The run reaches the thread's last resort this way, which is the rule the
+    deleted per-run owner test held: an unexpected error fails the run and
+    kills its worker. The worker's own pid is recorded because the fault can
+    fire before the fixture has written anything about itself.
+    """
+    from romper.runs import codex
     from romper.runs.store import RunStore
 
+    original_start = codex.CodexFixtureSession.start
     original_append = RunStore.append_event
     calls = 0
+
+    def wrapped_start(*args: object, **kwargs: object) -> object:
+        session = original_start(*args, **kwargs)
+        _append_observer_line(
+            observer_path,
+            {"fault": "append_event_error", "worker_pid": session.proc.pid},
+        )
+        return session
 
     def wrapped_append(self: object, **kwargs: object) -> object:
         nonlocal calls
@@ -262,8 +281,9 @@ def _install_append_event_error(observer_path: Path) -> None:
                 "event_type": kwargs.get("event_type"),
             },
         )
-        raise RunError(SYNTHETIC_STORE_ERROR_CODE, "synthetic error appending an event")
+        raise RuntimeError("synthetic unexpected error appending an event")
 
+    codex.CodexFixtureSession.start = wrapped_start
     RunStore.append_event = wrapped_append  # type: ignore[method-assign]
 
 
@@ -280,6 +300,85 @@ def _install_publish_then_raise(observer_path: Path) -> None:
         raise RunError(SYNTHETIC_STORE_ERROR_CODE, "synthetic error after the publish")
 
     worktree_mod.publish_snapshot_refs = wrapped_publish
+
+
+def _install_sigkill_after_publish(observer_path: Path) -> None:
+    """Publish the snapshot refs, then kill this process, as a crash between
+    a publish and the settle's commit does."""
+    import signal
+
+    from romper.runs import worktree as worktree_mod
+
+    original_publish = worktree_mod.publish_snapshot_refs
+
+    def wrapped_publish(*args: object, **kwargs: object) -> None:
+        original_publish(*args, **kwargs)
+        _append_observer_line(observer_path, {"fault": "sigkill_after_publish"})
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    worktree_mod.publish_snapshot_refs = wrapped_publish
+
+
+def _install_hold_each_capture(observer_path: Path, release: Path) -> None:
+    """Hold every worktree capture, the n-th until `<release>.n` exists, and
+    shorten the shutdown's join so a held run thread outlasts it."""
+    import time
+
+    from romper.runs import daemon
+    from romper.runs import worktree as worktree_mod
+
+    original_capture = worktree_mod.capture_snapshot
+    daemon.SHUTDOWN_JOIN_SECONDS = SHORT_SHUTDOWN_JOIN_SECONDS
+    calls = 0
+
+    def wrapped_capture(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        gate = release.with_name(f"{release.name}.{calls}")
+        _append_observer_line(
+            observer_path, {"fault": "hold_each_capture", "calls": calls}
+        )
+        deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return original_capture(*args, **kwargs)
+
+    worktree_mod.capture_snapshot = wrapped_capture
+
+
+def _install_settle_and_fail_error(observer_path: Path) -> None:
+    """Fail a run's own settle and the failure write that follows it, so its
+    thread ends with the run still active."""
+    from romper.runs import RunError
+    from romper.runs.store import RunStore
+
+    original_settle = RunStore.settle_background_run
+    original_fail = RunStore.fail_run
+    settles = 0
+    failures = 0
+
+    def wrapped_settle(self: object, *args: object, **kwargs: object) -> object:
+        nonlocal settles
+        settles += 1
+        _append_observer_line(
+            observer_path, {"fault": "settle_and_fail_error", "settles": settles}
+        )
+        if settles == 1:
+            raise RunError(SYNTHETIC_STORE_ERROR_CODE, SYNTHETIC_STORE_ERROR_MESSAGE)
+        return original_settle(self, *args, **kwargs)
+
+    def wrapped_fail(self: object, *args: object, **kwargs: object) -> object:
+        nonlocal failures
+        failures += 1
+        _append_observer_line(
+            observer_path, {"fault": "settle_and_fail_error", "failures": failures}
+        )
+        if failures == 1:
+            raise RunError(SYNTHETIC_STORE_ERROR_CODE, "synthetic error failing a run")
+        return original_fail(self, *args, **kwargs)
+
+    RunStore.settle_background_run = wrapped_settle  # type: ignore[method-assign]
+    RunStore.fail_run = wrapped_fail  # type: ignore[method-assign]
 
 
 def _install_short_fixture_timeout(observer_path: Path) -> None:
@@ -557,6 +656,9 @@ def main(argv: list[str] | None = None) -> int:
             "hold_after_claim",
             "append_event_error",
             "publish_then_raise",
+            "sigkill_after_publish",
+            "hold_each_capture",
+            "settle_and_fail_error",
             "short_fixture_timeout",
             "ignore_stop",
             "hold_in_write_tx",
@@ -607,6 +709,14 @@ def main(argv: list[str] | None = None) -> int:
         _install_append_event_error(parsed.observer)
     elif parsed.fault == "publish_then_raise":
         _install_publish_then_raise(parsed.observer)
+    elif parsed.fault == "sigkill_after_publish":
+        _install_sigkill_after_publish(parsed.observer)
+    elif parsed.fault == "hold_each_capture":
+        if parsed.target is None:
+            raise SystemExit("--fault hold_each_capture requires --target RELEASE_FILE")
+        _install_hold_each_capture(parsed.observer, parsed.target)
+    elif parsed.fault == "settle_and_fail_error":
+        _install_settle_and_fail_error(parsed.observer)
     elif parsed.fault == "short_fixture_timeout":
         _install_short_fixture_timeout(parsed.observer)
     elif parsed.fault == "ignore_stop":
