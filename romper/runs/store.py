@@ -846,6 +846,7 @@ class RunStore:
         idempotency_key: str | None = None,
         request_sha256: str | None = None,
         actor: str = LOCAL_CLI_ACTOR,
+        before_commit: Callable[[], None] | None = None,
     ) -> CreateRunResult:
         validated_digest = (
             _validate_idempotency_claim(idempotency_key, request_sha256)
@@ -933,6 +934,8 @@ class RunStore:
             created = conn.execute(
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
+            if before_commit is not None:
+                before_commit()
             return CreateRunResult(
                 claimed=True, turn_id=turn_id, created_run=_serialize_run(created)
             )
