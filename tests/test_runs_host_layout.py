@@ -13,6 +13,7 @@ import json
 import os
 import pwd
 import secrets
+import signal
 import stat
 from pathlib import Path
 
@@ -442,6 +443,39 @@ def test_host_layout_refuses_a_sandbox_copy_other_accounts_could_change(
         assert refusal.value.code == "sandbox_unavailable", refusal.value.message
         assert str(layout.sandbox_binary) in refusal.value.message
     finally:
+        layout.close()
+
+
+class _Alarm(Exception):
+    """Raised from a timer, so a check that waits fails instead of hanging. It
+    is no `OSError`, so no refusal on the way out can swallow it."""
+
+
+def test_host_layout_refuses_a_fifo_at_the_sandbox_path_without_waiting(
+    tmp_path: Path,
+) -> None:
+    """Opening a FIFO waits for a writer, so this check reads what the path
+    holds before it trusts the descriptor: a run that waits here neither starts
+    nor fails, and the daemon thread it waits in never comes back (D2)."""
+    root = _host_root(tmp_path)
+    binary = _installed_sandbox(root)
+    binary.unlink()
+    os.mkfifo(binary, 0o750)
+
+    def _ring(signum: int, frame: object) -> None:
+        raise _Alarm("check_sandbox_binary waited for a writer")
+
+    previous = signal.signal(signal.SIGALRM, _ring)
+    signal.setitimer(signal.ITIMER_REAL, 5.0)
+    layout = _host_layout(root)
+    try:
+        with pytest.raises(RunError) as refusal:
+            layout.check_sandbox_binary()
+        assert refusal.value.code == "sandbox_unavailable", refusal.value.message
+        assert str(layout.sandbox_binary) in refusal.value.message
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+        signal.signal(signal.SIGALRM, previous)
         layout.close()
 
 
