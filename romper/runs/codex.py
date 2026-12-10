@@ -14,7 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import IO
 
-from romper.runs import RunError, SandboxConfig, launcher
+from romper.runs import RunError, launcher
 
 _FIXTURE_SCRIPT = Path(__file__).resolve().with_name("_codex_fixture.py")
 FIXTURE_TIMEOUT_SECONDS = 10.0
@@ -214,7 +214,7 @@ class CodexFixtureSession:
         worktree: Path,
         home_dir: Path,
         lock_fd: int,
-        sandbox: SandboxConfig | None = None,
+        sandbox: launcher.WorkerLaunch | None = None,
         startup_timeout: float = FIXTURE_TIMEOUT_SECONDS,
     ) -> "CodexFixtureSession":
         """Launch the fixture, inside the sandbox when this root has one. The

@@ -1,0 +1,551 @@
+"""How a host run's worker starts, and how its scope is stopped again.
+
+Tier 1 cannot run the chain itself: the uid switch and the transient scope need
+root on a real systemd host, and that is B19's Level 3 proof. What Tier 1 can
+prove is everything around it: the argv the chain really is, the handover of
+the two worker directories before a run is marked ready, and that recovery
+stops the exact unit the launch recorded and fails a run closed when that unit
+will not drain. The scope helper is driven through stub `systemctl` executables
+on PATH and a temporary cgroup tree under the layout's own root, so no test
+reads the host's systemd.
+"""
+
+import json
+import os
+import sqlite3
+import stat
+import sys
+from pathlib import Path
+
+import pytest
+from test_runs_host_layout import (
+    BASE_REF,
+    RUN_GID,
+    RUN_USER,
+    TRUSTED_UID,
+    _host_layout,
+    _host_root,
+    _mkdir,
+    _owner_and_mode,
+    _seeded_repo,
+)
+
+from romper.runs import RepoConfig, RunError, daemon, driver, launcher, scopes, store
+from romper.runs.audit import RunsAudit, digest_text
+from romper.runs.layout import HOME, WORKTREE, RunsLayout
+from romper.runs.store import RunStore
+
+FIXTURE = Path("/opt/romper/tools/fixture/codex_fixture.py")
+WALKER = Path("/opt/romper/tools/walker/_snapshot_walker.py")
+LIMITS = ["--max-files", "10", "--max-file-bytes", "20", "--max-depth", "3"]
+INVOCATION = "0123456789abcdef0123456789abcdef"
+
+# A stub systemctl: it logs every call, answers `show` from canned replies, and
+# on `kill` either drains the cgroup or leaves it populated.
+STUB_SYSTEMCTL = """
+import json
+import sys
+from pathlib import Path
+
+state = Path(__file__).resolve().parent.parent / "state"
+args = sys.argv[1:]
+with open(state / "systemctl.log", "a") as log:
+    print(json.dumps(args), file=log)
+cgroup = Path((state / "cgroup-root").read_text()) / "system.slice" / args[-1]
+if args[0] == "show":
+    sys.stdout.write((state / "show.reply").read_text())
+elif args[0] == "kill":
+    if (state / "drain-on-kill").exists():
+        (cgroup / "cgroup.events").write_text("populated 0\\nfrozen 0\\n")
+"""
+
+
+def _mounts(argv: list[str], option: str) -> list[tuple[str, str]]:
+    """Every (source, destination) pair one mount option carries."""
+    return [
+        (argv[at + 1], argv[at + 2])
+        for at, part in enumerate(argv)
+        if part == option and at + 2 < len(argv)
+    ]
+
+
+def _unit(run_id: str) -> str:
+    return scopes.unit_name(run_id, 1)
+
+
+def _show(unit: str, *, load="loaded", active="active", group=None, binds=None) -> str:
+    return (
+        f"LoadState={load}\nActiveState={active}\n"
+        f"ControlGroup={f'/system.slice/{unit}' if group is None else group}\n"
+        f"BindsTo={scopes.SERVICE if binds is None else binds}\n"
+        f"InvocationID={INVOCATION}\n"
+    )
+
+
+class Systemd:
+    """A stub `systemctl` on PATH, and a cgroup tree under the layout's root."""
+
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.state = _mkdir(root / "state", 0o755)
+        self.bin = _mkdir(root / "bin", 0o755)
+        self.cgroup_root = root.joinpath("sys", "fs", "cgroup")
+        self.slice = self.cgroup_root / "system.slice"
+        self.slice.mkdir(parents=True)
+        (self.slice / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        (self.state / "cgroup-root").write_text(str(self.cgroup_root))
+        stub = self.bin / "systemctl"
+        stub.write_text(f"#!{sys.executable}\n{STUB_SYSTEMCTL}")
+        stub.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{self.bin}{os.pathsep}{os.environ['PATH']}")
+
+    def scope(self, unit: str, *, populated: int, reply: str) -> None:
+        cgroup = self.slice / unit
+        cgroup.mkdir(exist_ok=True)
+        (cgroup / "cgroup.events").write_text(f"populated {populated}\nfrozen 0\n")
+        (self.state / "show.reply").write_text(reply)
+
+    def drains_on_kill(self) -> None:
+        (self.state / "drain-on-kill").touch()
+
+    def calls(self) -> list[list[str]]:
+        log = self.state / "systemctl.log"
+        if not log.exists():
+            return []
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+def test_host_worker_runs_as_the_run_account_in_its_own_bound_scope(
+    tmp_path: Path,
+) -> None:
+    root = _host_root(tmp_path)
+    layout = _host_layout(root)
+    try:
+        scope = scopes.ScopeRecord(_unit("hostargv1"))
+        argv = launcher.worker_argv(
+            launcher.host_launch(layout, scope),
+            script=FIXTURE,
+            worktree_fd=7,
+            home_fd=9,
+        )
+    finally:
+        layout.close()
+
+    # The chain, in order: the scope, the uid switch, the profiled sandbox.
+    assert argv[0] == "systemd-run"
+    assert f"--unit={scope.unit}" in argv
+    assert f"--property=BindsTo={scopes.SERVICE}" in argv
+    assert f"--property=Before={scopes.SERVICE}" in argv
+    setpriv = argv.index("/usr/bin/setpriv")
+    sandbox = argv.index(str(layout.sandbox_binary))
+    assert argv[setpriv:sandbox] == [
+        "/usr/bin/setpriv",
+        f"--reuid={RUN_USER}",
+        f"--regid={RUN_USER}",
+        "--clear-groups",
+        "--inh-caps=-all",
+        "--no-new-privs",
+        "--",
+    ]
+    assert argv.index("--") < setpriv, "the scope hands the chain to setpriv"
+    # The sandbox part: no network, the two run directories from descriptors
+    # the daemon holds, the bundled fixture read-only, and nothing else.
+    assert "--unshare-net" in argv[sandbox:]
+    assert _mounts(argv, "--bind-fd") == [("7", "/work"), ("9", "/home/run")]
+    assert _mounts(argv, "--ro-bind") == [
+        ("/usr", "/usr"),
+        (str(FIXTURE), "/opt/romper-fixture/codex_fixture.py"),
+    ]
+    assert argv[-5:] == [
+        "--",
+        "/usr/bin/python3",
+        "-I",
+        "-B",
+        "/opt/romper-fixture/codex_fixture.py",
+    ]
+    assert "/var/lib/romper" not in " ".join(argv), "no host path is mounted by name"
+
+
+def test_host_walker_reads_the_checkout_read_only_in_the_same_sandbox(
+    tmp_path: Path,
+) -> None:
+    root = _host_root(tmp_path)
+    layout = _host_layout(root)
+    try:
+        worktree = layout.run_dir("hostargv2") / WORKTREE
+        argv = launcher.walker_argv(
+            layout,
+            script=WALKER,
+            worktree=worktree,
+            worktree_fd=5,
+            limits=LIMITS,
+        )
+        local = launcher.walker_argv(
+            RunsLayout.local(_mkdir(tmp_path / "local", 0o700)),
+            script=WALKER,
+            worktree=worktree,
+            worktree_fd=-1,
+            limits=LIMITS,
+        )
+    finally:
+        layout.close()
+
+    # No scope: the walker is a child of the daemon and dies with it.
+    assert "systemd-run" not in argv
+    assert argv[0] == "/usr/bin/setpriv"
+    assert "--die-with-parent" in argv
+    assert _mounts(argv, "--ro-bind-fd") == [("5", "/work")]
+    assert "--bind-fd" not in argv, "the walker never gets a writable mount"
+    assert _mounts(argv, "--ro-bind") == [
+        ("/usr", "/usr"),
+        (str(WALKER), "/opt/romper-walker/walker.py"),
+    ]
+    assert argv[-(len(LIMITS) + 6) :] == [
+        "/usr/bin/python3",
+        "-I",
+        "-B",
+        "/opt/romper-walker/walker.py",
+        "--root",
+        "/work",
+        *LIMITS,
+    ]
+    # A local root keeps 3A's walker: this interpreter, on the real path.
+    assert local[0] == sys.executable
+    assert local[local.index("--root") + 1] == str(worktree)
+
+
+def _recorded_scope(layout: RunsLayout, run_id: str) -> list[tuple[str | None, ...]]:
+    """What the turns of one run name as their scope, read back from the
+    database itself rather than through the code that wrote it."""
+    uri = f"file:{layout.database}?mode=ro"
+    with sqlite3.connect(uri, uri=True) as conn:
+        rows = conn.execute(
+            "SELECT scope_unit, scope_invocation_id FROM turns WHERE run_id = ? "
+            "ORDER BY seq",
+            (run_id,),
+        ).fetchall()
+    return [tuple(row) for row in rows]
+
+
+def _add_turn_row(layout: RunsLayout, run_id: str, *, seq: int) -> int:
+    """Put one more queued turn in a run and return its turn_id. No command
+    makes a second turn in this slice, so a test that needs one writes the row
+    itself, which is the state the store's rule has to refuse."""
+    with sqlite3.connect(layout.database) as conn:
+        cursor = conn.execute(
+            "INSERT INTO turns (run_id, seq, state, created_at, prompt_length,"
+            " prompt_sha256) VALUES (?, ?, 'queued', ?, 0, ?)",
+            (run_id, seq, "2026-01-01T00:00:00+00:00", "0" * 64),
+        )
+        conn.commit()
+    return int(cursor.lastrowid or 0)
+
+
+def _worktree_ready(layout: RunsLayout, run_id: str) -> bool:
+    uri = f"file:{layout.database}?mode=ro"
+    with sqlite3.connect(uri, uri=True) as conn:
+        row = conn.execute(
+            "SELECT worktree_ready FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+    return bool(row[0])
+
+
+def _queued_host_run(layout: RunsLayout, run_id: str, base_sha: str) -> store.RunClaim:
+    runs = RunStore(layout)
+    runs.create_run(
+        run_id=run_id,
+        repo="scratch",
+        agent="codex",
+        worktree=str(layout.run_dir(run_id) / WORKTREE),
+        base_sha=base_sha,
+        created_at="2026-01-01T00:00:00+00:00",
+        prompt_digest=digest_text("SYNTHETIC-HOST-LAUNCH"),
+    )
+    claim = runs.claim_run(run_id)
+    assert claim is not None
+    return claim
+
+
+def _finished_reasons(runs: RunStore, run_id: str) -> list[object]:
+    return [
+        event["payload"].get("reason")
+        for event in runs.events_page(run_id, after_seq=0, limit=100)["events"]
+        if event["type"] == "run.finished"
+    ]
+
+
+@pytest.fixture
+def unchecked_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let a run reach its launch on a machine that has no systemd and no
+    installed sandbox. The check itself is proved by the test below and on the
+    host; what these tests read is the order of what happens before it."""
+    monkeypatch.setattr(launcher, "check_worker_launch", lambda layout: None)
+
+
+def test_host_run_hands_its_worker_dirs_over_before_it_is_ready(
+    tmp_path: Path, unchecked_launch: None
+) -> None:
+    root = _host_root(tmp_path)
+    repo, base_sha = _seeded_repo(root)
+    layout = _host_layout(root)
+    run_id = "hosthandover1"
+    try:
+        claim = _queued_host_run(layout, run_id, base_sha)
+        driver.drive_claimed_run(
+            layout, RepoConfig(slug="scratch", path=repo, base_ref=BASE_REF), claim
+        )
+        runs = RunStore(layout)
+        run = runs.show_run(run_id)
+        run_dir = layout.run_dir(run_id)
+        assert run["state"] == "failed", "no worker can start without systemd here"
+        # The handover happened, and it happened before the run was ready.
+        assert _worktree_ready(layout, run_id) is True
+        for name in (WORKTREE, HOME):
+            assert _owner_and_mode(run_dir / name) == (
+                layout.worker_uid,
+                RUN_GID,
+                0o700,
+            )
+        inside = run_dir / WORKTREE / ".git" / "HEAD"
+        assert inside.stat().st_uid == layout.worker_uid, "the walk reached inside"
+        # Everything else in the run directory stays root's and private.
+        snapshots = _owner_and_mode(run_dir / "snapshots.git")
+        assert (snapshots[0], snapshots[2]) == (TRUSTED_UID, 0o700)
+        # The scope was named and recorded before the launch, and the launch
+        # never reached a frame, so no invocation id was pinned.
+        assert _recorded_scope(layout, run_id) == [(_unit(run_id), None)]
+        assert runs.active_runs() == []
+    finally:
+        layout.close()
+
+
+def test_host_run_that_cannot_hand_over_its_worktree_stays_unready(
+    tmp_path: Path, unchecked_launch: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from romper.runs import worktree as worktree_mod
+
+    prepare = worktree_mod.prepare_run_workspace
+
+    def planted(run_dir_fd, run_dir, *args, **kwargs):
+        result = prepare(run_dir_fd, run_dir, *args, **kwargs)
+        os.mkfifo(run_dir / WORKTREE / "worker-pipe")
+        return result
+
+    monkeypatch.setattr(worktree_mod, "prepare_run_workspace", planted)
+
+    root = _host_root(tmp_path)
+    repo, base_sha = _seeded_repo(root)
+    layout = _host_layout(root)
+    run_id = "hosthandover2"
+    try:
+        claim = _queued_host_run(layout, run_id, base_sha)
+        driver.drive_claimed_run(
+            layout, RepoConfig(slug="scratch", path=repo, base_ref=BASE_REF), claim
+        )
+        runs = RunStore(layout)
+        run = runs.show_run(run_id)
+        run_dir = layout.run_dir(run_id)
+        assert (run["state"], run["snapshot_status"]) == ("failed", "failed")
+        assert _worktree_ready(layout, run_id) is False
+        assert _finished_reasons(runs, run_id) == ["store_unavailable"]
+        # Nothing was given away, and no worker scope was ever named.
+        assert _owner_and_mode(run_dir / WORKTREE)[0] == TRUSTED_UID
+        assert stat.S_ISFIFO((run_dir / WORKTREE / "worker-pipe").lstat().st_mode)
+        assert _recorded_scope(layout, run_id) == [(None, None)]
+    finally:
+        layout.close()
+
+
+def test_a_run_records_one_worker_scope_and_only_when_it_is_ready(
+    tmp_path: Path,
+) -> None:
+    root = _host_root(tmp_path)
+    _, base_sha = _seeded_repo(root)
+    layout = _host_layout(root)
+    run_id = "hostonescope1"
+    try:
+        claim = _queued_host_run(layout, run_id, base_sha)
+        runs = RunStore(layout)
+        unit = _unit(run_id)
+
+        # A run whose worktree is not ready has nothing for a worker to write.
+        with pytest.raises(RunError) as early:
+            runs.record_scope_unit(run_id=run_id, turn_id=claim.turn_id, unit=unit)
+        assert early.value.code == "store_unavailable"
+        assert _recorded_scope(layout, run_id) == [(None, None)]
+
+        os.close(layout.open_run_dir(run_id, create=True))
+        runs.mark_worktree_ready(run_id)
+        runs.record_scope_unit(run_id=run_id, turn_id=claim.turn_id, unit=unit)
+        # A second name for the same turn would leave the first unit with
+        # nothing to stop it.
+        with pytest.raises(RunError) as again:
+            runs.record_scope_unit(
+                run_id=run_id, turn_id=claim.turn_id, unit=scopes.unit_name(run_id, 2)
+            )
+        assert again.value.code == "store_unavailable"
+        # And a second turn of the same run is refused too: recovery reads the
+        # scope of the first turn, so a unit named on any other turn would be
+        # one no stop can reach. No command makes a second turn in this slice,
+        # so the row goes in behind the store.
+        second = _add_turn_row(layout, run_id, seq=2)
+        with pytest.raises(RunError) as elsewhere:
+            runs.record_scope_unit(
+                run_id=run_id, turn_id=second, unit=scopes.unit_name(run_id, 2)
+            )
+        assert elsewhere.value.code == "store_unavailable"
+
+        runs.record_scope_invocation_id(
+            run_id=run_id, turn_id=claim.turn_id, invocation_id=INVOCATION
+        )
+        assert _recorded_scope(layout, run_id) == [(unit, INVOCATION), (None, None)]
+    finally:
+        layout.close()
+
+
+def test_host_run_without_the_installed_sandbox_fails_before_its_workspace(
+    tmp_path: Path,
+) -> None:
+    root = _host_root(tmp_path)
+    repo, base_sha = _seeded_repo(root)
+    layout = _host_layout(root)
+    run_id = "hostnosandbox1"
+    try:
+        claim = _queued_host_run(layout, run_id, base_sha)
+        driver.drive_claimed_run(
+            layout, RepoConfig(slug="scratch", path=repo, base_ref=BASE_REF), claim
+        )
+        runs = RunStore(layout)
+        run = runs.show_run(run_id)
+        assert (run["state"], run["snapshot_status"], run["resumable"]) == (
+            "failed",
+            "failed",
+            False,
+        )
+        assert _finished_reasons(runs, run_id) == ["sandbox_unavailable"]
+        assert not layout.run_dir(run_id).exists()
+    finally:
+        layout.close()
+
+
+def _running_host_run(
+    layout: RunsLayout, run_id: str, *, invocation: str | None
+) -> None:
+    """One run left as a crash leaves it: worktree ready, worker running, its
+    scope recorded."""
+    runs = RunStore(layout)
+    runs.create_run(
+        run_id=run_id,
+        repo="scratch",
+        agent="codex",
+        worktree=str(layout.run_dir(run_id) / WORKTREE),
+        base_sha="0" * 40,
+        created_at="2026-01-01T00:00:00+00:00",
+        prompt_digest=digest_text("SYNTHETIC-HOST-RECOVERY"),
+    )
+    claim = runs.claim_run(run_id)
+    assert claim is not None
+    os.close(layout.open_run_dir(run_id, create=True))
+    runs.mark_worktree_ready(run_id)
+    runs.record_scope_unit(run_id=run_id, turn_id=claim.turn_id, unit=_unit(run_id))
+    if invocation is not None:
+        runs.record_scope_invocation_id(
+            run_id=run_id, turn_id=claim.turn_id, invocation_id=invocation
+        )
+    runs.mark_running(
+        run_id=run_id,
+        turn_id=claim.turn_id,
+        started_at="2026-01-01T00:00:01+00:00",
+        base_sha="0" * 40,
+        message_at="2026-01-01T00:00:01+00:00",
+        prompt_digest=claim.prompt_digest,
+    )
+
+
+def _recover(layout: RunsLayout) -> RunStore:
+    runs = RunStore(layout)
+    daemon.recover(layout, runs, RunsAudit(layout))
+    return runs
+
+
+@pytest.mark.parametrize(
+    "label", ["drained", "will not drain", "bound to another service"]
+)
+def test_host_recovery_stops_the_recorded_scope_and_fails_closed_when_it_will_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label: str
+) -> None:
+    root = _host_root(tmp_path)
+    _mkdir(_mkdir(_mkdir(root / "var", 0o755) / "log", 0o755) / "romper", 0o700)
+    systemd = Systemd(root, monkeypatch)
+    layout = _host_layout(root)
+    run_id = "hostrecover1"
+    try:
+        _running_host_run(layout, run_id, invocation=INVOCATION)
+        unit = _unit(run_id)
+        if label == "bound to another service":
+            systemd.scope(unit, populated=1, reply=_show(unit, binds="other.service"))
+        else:
+            systemd.scope(unit, populated=1, reply=_show(unit))
+        if label == "drained":
+            systemd.drains_on_kill()
+
+        runs = _recover(layout)
+        run = runs.show_run(run_id)
+        kills = [call for call in systemd.calls() if call[0] == "kill"]
+        if label == "drained":
+            # The scope drained, so the settle went on to the snapshot, which
+            # no Tier 1 host can take: the run fails for that instead.
+            assert kills == [["kill", "--kill-whom=all", "--signal=SIGTERM", unit]], (
+                systemd.calls()
+            )
+            assert _finished_reasons(runs, run_id) != [driver.SCOPE_UNDRAINED]
+        elif label == "will not drain":
+            assert [call[2:] for call in kills] == [
+                ["--signal=SIGTERM", unit],
+                ["--signal=SIGKILL", unit],
+            ]
+            assert _finished_reasons(runs, run_id) == [driver.SCOPE_UNDRAINED]
+        else:
+            assert kills == [], "a foreign scope is never signalled"
+            assert _finished_reasons(runs, run_id) == [driver.SCOPE_UNDRAINED]
+        assert run["state"] == "failed"
+        assert run["resumable"] is False
+        # Nothing lists or globs units, in any case.
+        assert not [
+            call
+            for call in systemd.calls()
+            if "list-units" in call or any("*" in part for part in call)
+        ]
+    finally:
+        layout.close()
+
+
+def test_host_recovery_only_reads_the_unit_the_launch_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _host_root(tmp_path)
+    _mkdir(_mkdir(_mkdir(root / "var", 0o755) / "log", 0o755) / "romper", 0o700)
+    systemd = Systemd(root, monkeypatch)
+    layout = _host_layout(root)
+    run_id = "hostrecover2"
+    try:
+        _running_host_run(layout, run_id, invocation=INVOCATION)
+        unit = _unit(run_id)
+        systemd.scope(unit, populated=1, reply=_show(unit))
+        systemd.drains_on_kill()
+        _recover(layout)
+        assert {call[-1] for call in systemd.calls()} == {unit}
+    finally:
+        layout.close()
+
+
+def test_a_local_run_has_no_scope_and_asks_systemd_nothing(tmp_path: Path) -> None:
+    layout = RunsLayout.local(_mkdir(tmp_path / "local", 0o700))
+    try:
+        runs = RunStore(layout)
+        assert (
+            driver.start_scope(layout, runs, run_id="local1", turn_id=1, turn_seq=1)
+            is None
+        )
+        assert driver.drain_scope(layout, None, None) is None
+    finally:
+        layout.close()

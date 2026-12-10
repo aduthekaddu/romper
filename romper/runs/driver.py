@@ -7,6 +7,7 @@ attribute for each.
 
 import fcntl
 import os
+import subprocess
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -18,10 +19,19 @@ from romper.runs import (
     SandboxConfig,
     codex,
     launcher,
+    scopes,
     store,
     worktree,
 )
-from romper.runs.layout import HOME, WORKTREE, RunsLayout
+from romper.runs.layout import HOME, WORKTREE, RunsLayout, RunsMode
+
+# The scope's own TimeoutStopSec, so a stop here never outlasts systemd's.
+SCOPE_GRACE_SECONDS = 5.0
+# How long the daemon waits for the scope systemd-run created to be loaded and
+# to carry an invocation id. The worker has already answered a frame by then.
+INVOCATION_WAIT_SECONDS = 5.0
+# Why a run whose scope would not drain is failed closed.
+SCOPE_UNDRAINED = "scope_undrained"
 
 
 class MonotonicClock:
@@ -101,6 +111,40 @@ def abandon_if_stopping(stopping: Callable[[], bool] | None) -> None:
         raise codex.WorkerAbandoned("the run daemon is shutting down")
 
 
+def start_scope(
+    layout: RunsLayout,
+    runs: store.RunStore,
+    *,
+    run_id: str,
+    turn_id: int,
+    turn_seq: int,
+) -> scopes.ScopeRecord | None:
+    """Name the scope a host worker will run in and persist it before the
+    launch, so a crash in between still leaves the daemon the unit to stop.
+    A local worker runs in a process group and has no scope."""
+    if layout.mode is RunsMode.LOCAL:
+        return None
+    record = scopes.ScopeRecord(scopes.unit_name(run_id, turn_seq))
+    runs.record_scope_unit(run_id=run_id, turn_id=turn_id, unit=record.unit)
+    return record
+
+
+def drain_scope(
+    layout: RunsLayout,
+    scope: scopes.ScopeRecord | None,
+    handle: subprocess.Popen[bytes] | None,
+) -> str | None:
+    """Drain the scope a host worker ran in, with the live launcher handle when
+    this daemon still holds one. None when nothing can write to the run any
+    more; otherwise why the scope is not drained."""
+    if scope is None:
+        return None
+    result = scopes.stop(
+        handle, scope, grace=SCOPE_GRACE_SECONDS, cgroup_root=layout.cgroup_root
+    )
+    return None if isinstance(result, scopes.Drained) else result.reason
+
+
 def drive_turn(
     layout: RunsLayout,
     runs: store.RunStore,
@@ -108,6 +152,7 @@ def drive_turn(
     *,
     run_id: str,
     turn_id: int,
+    turn_seq: int = 1,
     base_sha: str,
     prompt_digest: dict[str, int | str],
     clock: MonotonicClock,
@@ -117,13 +162,33 @@ def drive_turn(
 ) -> None:
     """Run the fixture turn, polling for stop, then snapshot and settle."""
     run_dir = layout.run_dir(run_id)
-    session = codex.CodexFixtureSession.start(
-        worktree=run_dir / WORKTREE,
-        home_dir=run_dir / HOME,
-        lock_fd=lock_fd,
-        sandbox=sandbox,
+    scope = start_scope(layout, runs, run_id=run_id, turn_id=turn_id, turn_seq=turn_seq)
+    launch = (
+        launcher.local_launch(sandbox)
+        if scope is None
+        else launcher.host_launch(layout, scope)
     )
+    session: codex.CodexFixtureSession | None = None
+    undrained: str | None = None
     try:
+        session = codex.CodexFixtureSession.start(
+            worktree=run_dir / WORKTREE,
+            home_dir=run_dir / HOME,
+            lock_fd=lock_fd,
+            sandbox=launch,
+        )
+        if scope is not None:
+            # The worker answered its first frame, so systemd-run has started
+            # the scope. A crash before that leaves the column empty, and the
+            # unit name alone still decides every stop.
+            invocation_id = scopes.wait_invocation_id(
+                session.proc, scope, INVOCATION_WAIT_SECONDS
+            )
+            if invocation_id is not None:
+                scope = scopes.ScopeRecord(scope.unit, invocation_id)
+                runs.record_scope_invocation_id(
+                    run_id=run_id, turn_id=turn_id, invocation_id=invocation_id
+                )
         runs.mark_running(
             run_id=run_id,
             turn_id=turn_id,
@@ -151,7 +216,14 @@ def drive_turn(
         )
         session.verify_exited()
     finally:
-        session.close()
+        # Nothing of this turn may still write to the run before it is read,
+        # and a launch that never finished its handshake leaves a scope too.
+        handle = None if session is None else session.proc
+        if session is not None:
+            session.close()
+        undrained = drain_scope(layout, scope, handle)
+    if undrained is not None:
+        raise RunError(SCOPE_UNDRAINED, f"the run scope is not drained: {undrained}")
 
     snapshot = worktree.capture_snapshot(run_dir_fd, run_dir, base_sha, layout)
     with staged_snapshot_refs(
@@ -207,6 +279,9 @@ def drive_claimed_run(
         worktree.prepare_run_workspace(
             run_dir_fd, run_dir, src_git_dir, repo.base_ref, claim.base_sha, layout
         )
+        # The handover comes first: a run marked ready always has a worktree
+        # its own worker can write and the recovery walker can read (A3).
+        layout.give_worker_dirs(run_dir_fd, run_dir)
         runs.mark_worktree_ready(claim.run_id)
         # No worker starts once the daemon is stopping: the run then has a
         # ready worktree and no worker, which the table settles interrupted.
@@ -218,6 +293,7 @@ def drive_claimed_run(
             run_dir_fd,
             run_id=claim.run_id,
             turn_id=claim.turn_id,
+            turn_seq=claim.turn_seq,
             base_sha=claim.base_sha,
             prompt_digest=claim.prompt_digest,
             clock=clock,

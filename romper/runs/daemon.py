@@ -26,6 +26,7 @@ from romper.runs import (
     RunsConfig,
     driver,
     launcher,
+    scopes,
     store,
     transitions,
     worktree,
@@ -187,6 +188,19 @@ def _apply(
     )
 
 
+def _drain_recorded_scope(layout: RunsLayout, run: store.ActiveRun) -> str | None:
+    """Stop the scope this run's worker ran in, by the exact unit the launch
+    recorded. A run with no recorded scope never reached a launch, and a local
+    run never has one. No handle is passed: this daemon did not start it."""
+    if run.scope_unit is None:
+        return None
+    try:
+        record = scopes.ScopeRecord(run.scope_unit, run.scope_invocation_id)
+    except ValueError:
+        return "the recorded scope unit is not a run scope name"
+    return driver.drain_scope(layout, record, None)
+
+
 def _settle_run(
     layout: RunsLayout,
     runs: store.RunStore,
@@ -198,6 +212,27 @@ def _settle_run(
 ) -> None:
     """Settle one active run with the rule table: prove its worker is gone,
     capture what it left, then write the decision."""
+    undrained = _drain_recorded_scope(layout, run)
+    if undrained is not None:
+        # A scope that may still hold a process is a worker that may still
+        # write, so the run fails closed with the scope as its reason. The
+        # rule table already fails a held drain closed, so this reuses it
+        # rather than naming the settled row here.
+        _apply(
+            runs,
+            audit,
+            run,
+            decide(
+                state=run.state,
+                worktree_ready=run.worktree_ready,
+                drain=Drain.HELD,
+                snapshot=Snapshot.NOT_NEEDED,
+            ),
+            reason=driver.SCOPE_UNDRAINED,
+            drain=Drain.HELD,
+            observed=Snapshot.NOT_NEEDED,
+        )
+        return
     drain = _drain_worker(layout, run.run_id, deadline=deadline)
     if drain is Drain.HELD or not needs_snapshot(run.state, run.worktree_ready):
         _apply(

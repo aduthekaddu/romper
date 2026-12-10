@@ -43,6 +43,10 @@ RUN_USER = "romper-run"
 # The run account may search the runs directory and each run directory, and may
 # do nothing else in either.
 HOST_RUN_DIR_MODE = 0o710
+# The two directories a worker writes. Nothing else of the host is in its reach.
+WORKER_DIR_MODE = 0o700
+# A worktree deeper than this is refused rather than walked.
+MAX_WORKER_TREE_DEPTH = 64
 # What a refusal tells the operator to do about a shared-write repository.
 SHARED_WRITE_FIX = (
     "run chmod -R go-w on the repository and chmod go-w on its parent directories"
@@ -61,6 +65,9 @@ _HOST_STATE_PARTS = ("var", "lib", "romper", _RUNS_DIR)
 _HOST_LOGS_PARTS = ("var", "log", "romper")
 _HOST_RUNTIME_PARTS = ("run", "romper-runs")
 _HOST_SETTINGS_PARTS = ("etc", "romper", "romper.toml")
+# The bubblewrap copy B17 installs, and the cgroup tree a run scope lives in.
+_HOST_SANDBOX_PARTS = ("opt", "romper", "libexec", "romper-run-bwrap")
+_HOST_CGROUP_PARTS = ("sys", "fs", "cgroup")
 
 
 class RunsMode(Enum):
@@ -152,6 +159,79 @@ def _open_host_root(root: Path, trusted_uid: int) -> int:
     except BaseException:
         os.close(root_fd)
         raise
+
+
+def _worker_entries(dir_fd: int, path: Path) -> list[tuple[str, bool]]:
+    """Every entry of a directory a worker is about to own: its name, and
+    whether it is a directory. Only root has written here, and a fresh
+    checkout holds regular files and directories alone, so anything else
+    refuses the handover rather than being given away."""
+    entries: list[tuple[str, bool]] = []
+    with os.scandir(dir_fd) as scan:
+        for entry in scan:
+            if entry.is_dir(follow_symlinks=False):
+                entries.append((entry.name, True))
+            elif entry.is_file(follow_symlinks=False):
+                entries.append((entry.name, False))
+            else:
+                raise RunError(
+                    "store_unavailable",
+                    f"{path / entry.name} is neither a directory nor a regular "
+                    "file, so it cannot be handed to the run account",
+                )
+    return entries
+
+
+def _give_tree(dir_fd: int, path: Path, uid: int, gid: int, depth: int = 0) -> None:
+    """Give one directory and everything under it to the run account."""
+    if depth > MAX_WORKER_TREE_DEPTH:
+        raise RunError(
+            "store_unavailable", f"{path} is too deep to hand to the run account"
+        )
+    os.fchown(dir_fd, uid, gid)
+    for name, is_dir in _worker_entries(dir_fd, path):
+        if not is_dir:
+            os.chown(name, uid, gid, dir_fd=dir_fd, follow_symlinks=False)
+            continue
+        child_fd = _open_dir(dir_fd, name)
+        try:
+            _give_tree(child_fd, path / name, uid, gid, depth + 1)
+        finally:
+            os.close(child_fd)
+
+
+def _check_given_tree(
+    dir_fd: int, path: Path, uid: int, gid: int, depth: int = 0
+) -> None:
+    """Prove the handover: the run account owns every entry, and no other
+    account can write any of them. Read before a run is marked ready, so a
+    crash can never leave a ready run with a worktree its worker cannot use
+    and the recovery walker cannot read."""
+    if depth > MAX_WORKER_TREE_DEPTH:
+        raise RunError("store_unavailable", f"{path} is too deep to check")
+    _check_given(os.fstat(dir_fd), path, uid, gid)
+    for name, is_dir in _worker_entries(dir_fd, path):
+        if not is_dir:
+            _check_given(os.lstat(name, dir_fd=dir_fd), path / name, uid, gid)
+            continue
+        child_fd = _open_dir(dir_fd, name)
+        try:
+            _check_given_tree(child_fd, path / name, uid, gid, depth + 1)
+        finally:
+            os.close(child_fd)
+
+
+def _check_given(info: os.stat_result, path: Path, uid: int, gid: int) -> None:
+    if (
+        info.st_uid != uid
+        or info.st_gid != gid
+        or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        raise RunError(
+            "store_unavailable",
+            f"{path} must be owned by uid {uid} and gid {gid} after the "
+            "handover, and writable by nobody else",
+        )
 
 
 def _walk_private_dirs(start_fd: int, parts: tuple[str, ...]) -> int:
@@ -257,6 +337,19 @@ class RunsLayout:
         return self.root.joinpath(*_HOST_SETTINGS_PARTS)
 
     @property
+    def sandbox_binary(self) -> Path:
+        """The bubblewrap copy a host worker runs inside (host mode only).
+        Only this copy carries the AppArmor profile that lets it create a user
+        namespace, and only root and the run account may run it."""
+        return self.root.joinpath(*_HOST_SANDBOX_PARTS)
+
+    @property
+    def cgroup_root(self) -> Path:
+        """Where the host's cgroup tree is mounted (host mode only), so the
+        scope helper can read a run scope's own `cgroup.events`."""
+        return self.root.joinpath(*_HOST_CGROUP_PARTS)
+
+    @property
     def git_ceiling(self) -> Path:
         """The directory git may never walk above. A local root holds the
         approved repositories too; a host keeps only run data under this one."""
@@ -292,11 +385,20 @@ class RunsLayout:
             return _open_host_root(self.root, self.trusted_uid)
         return open_validated_local_root(self.root)
 
-    def open_dir_chain(self, start_fd: int, parts: tuple[str, ...]) -> int:
+    def open_dir_chain(
+        self, start_fd: int, parts: tuple[str, ...], *, allow_shared_write: bool = False
+    ) -> int:
         """Open each directory under the root in turn, refusing a symlink, a
         directory another user owns, and one that group or others can write.
         A refusal names the first directory that broke the rule and keeps the
-        errno, so a missing directory still reads as missing."""
+        errno, so a missing directory still reads as missing.
+
+        With allow_shared_write the write bits are not read. Only the audit
+        directory's ancestors ask for that, because the distribution owns
+        `/var/log` and gives its own log group write permission there. The
+        audit directory itself must still be owned by the trusted user and
+        private, which no other account can forge.
+        """
         current_fd = os.dup(start_fd)
         current = self.root
         try:
@@ -323,7 +425,9 @@ class RunsLayout:
                             f"{current} must be a directory owned by uid "
                             f"{self.trusted_uid} and no symlink",
                         )
-                    if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                    if not allow_shared_write and info.st_mode & (
+                        stat.S_IWGRP | stat.S_IWOTH
+                    ):
                         raise OSError(
                             errno.EPERM,
                             f"{current} is writable by group or others; "
@@ -412,7 +516,9 @@ class RunsLayout:
         """Open the directory that holds the audit log. It is private to its
         owner in both modes, and outside the run tree on a host."""
         if self.mode is RunsMode.HOST:
-            logs_fd = self.open_dir_chain(self.root_fd, _HOST_LOGS_PARTS)
+            logs_fd = self.open_dir_chain(
+                self.root_fd, _HOST_LOGS_PARTS, allow_shared_write=True
+            )
         else:
             check_private_dir(self.root_fd, "audit directory")
             try:
@@ -515,6 +621,34 @@ class RunsLayout:
         except BaseException:
             os.close(sub_fd)
             raise
+
+    def give_worker_dirs(self, run_dir_fd: int, run_dir: Path) -> None:
+        """Hand the two directories a worker writes to the run account, and
+        prove the handover, before the run is marked ready.
+
+        Only root has touched them at this point and no worker has run, so
+        nothing inside can be a link or a special file. Everything else in the
+        run directory stays root's: the snapshot store, the locks and the
+        database are never in a worker's reach.
+        """
+        if self.mode is RunsMode.LOCAL:
+            # The worker is the caller, so both directories are already its own.
+            return
+        for name in (WORKTREE, HOME):
+            path = run_dir / name
+            fd = self.open_run_subdir(run_dir_fd, name)
+            try:
+                _give_tree(fd, path, self.worker_uid, self.run_gid or 0)
+                os.fchmod(fd, WORKER_DIR_MODE)
+                _check_given_tree(fd, path, self.worker_uid, self.run_gid or 0)
+                if stat.S_IMODE(os.fstat(fd).st_mode) != WORKER_DIR_MODE:
+                    raise RunError(
+                        "store_unavailable",
+                        f"{path} must have mode {oct(WORKER_DIR_MODE)} after "
+                        "the handover",
+                    )
+            finally:
+                os.close(fd)
 
     def verify_run_dir(self, run_dir_fd: int, run_dir: Path) -> None:
         """Prove this descriptor is still the directory its path names, by

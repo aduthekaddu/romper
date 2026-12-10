@@ -48,9 +48,10 @@ ROMPER_ROOT = Path(__file__).resolve().parent.parent / "romper"
 WRITE_FUNCTION = "_write_outcome"
 STORE_MODULE = ROMPER_ROOT / "runs" / "store.py"
 # A statement that changes a run's or a turn's own state or prompt text.
-STATE_WRITE_RE = re.compile(
-    r"UPDATE\s+(runs|turns|steers)\b[\s\S]*?\bSET\b|SET\s+prompt\b", re.IGNORECASE
-)
+UPDATE_RE = re.compile(r"UPDATE\s+(?:runs|turns|steers)\b.*?\bSET\b(.*)", re.IGNORECASE)
+SET_PROMPT_RE = re.compile(r"\bSET\s+prompt\b", re.IGNORECASE)
+STATE_COLUMN_RE = re.compile(r"\b(?:state|prompt)\s*=", re.IGNORECASE)
+WHERE_RE = re.compile(r"\bWHERE\b", re.IGNORECASE)
 PROMPT = "SYNTHETIC-TRANSITION-PROMPT"
 AT = "2026-01-01T00:00:00+00:00"
 
@@ -464,6 +465,25 @@ def test_invariants_hold_after_every_outcome(seed: int) -> None:
         )
 
 
+def _writes_state(text: str) -> bool:
+    """Whether this SQL text sets a run's, turn's or steer's state or prompt.
+
+    An UPDATE whose columns are built at run time counts, because the text
+    cannot say what it sets: the write function is the only statement that
+    does that. An UPDATE that spells out other columns of its own, such as the
+    scope unit a host launch records, changes no state.
+    """
+    if SET_PROMPT_RE.search(text):
+        return True
+    for match in UPDATE_RE.finditer(text):
+        assignments = WHERE_RE.split(match.group(1), maxsplit=1)[0]
+        if not assignments.strip() or "{" in assignments:
+            return True
+        if STATE_COLUMN_RE.search(assignments):
+            return True
+    return False
+
+
 def _function_at(tree: ast.Module, line: int) -> str | None:
     """The innermost function a line belongs to."""
     best: tuple[int, str] | None = None
@@ -484,13 +504,13 @@ def test_state_and_prompt_columns_change_only_in_the_write_function() -> None:
     writers: dict[str, set[str | None]] = {}
     for path in sorted(ROMPER_ROOT.rglob("*.py")):
         source = path.read_text(encoding="utf-8")
-        if not STATE_WRITE_RE.search(source):
+        if not _writes_state(source):
             continue
         tree = ast.parse(source)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
                 continue
-            if not STATE_WRITE_RE.search(node.value):
+            if not _writes_state(node.value):
                 continue
             key = str(path.relative_to(ROMPER_ROOT.parent))
             writers.setdefault(key, set()).add(_function_at(tree, node.lineno))
