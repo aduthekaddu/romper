@@ -1,35 +1,31 @@
-"""The v1 runs schema is frozen: changing the DDL must change the version too."""
+"""Schema v2: one path builds a store or upgrades a v1 one, and it is frozen.
 
+A v1 store is built here from B8's own frozen DDL, not from the code under
+test, so the upgrade is read against what is really on disk. Every opener is
+checked against the one version gate: only version 2 opens, the daemon alone
+builds or migrates, and a CLI command never creates the file.
+"""
+
+import json
 import sqlite3
 from pathlib import Path
 
 from test_runs_core_e2e import (
     TERMINAL_RUN_STATES,
     LocalRunsEnv,
+    _cli_output,
+    _seed_scratch_repo,
     _start_background_run,
     _wait_for_run_state,
+    _write_runs_config,
 )
 
 pytest_plugins = ["test_runs_core_e2e"]
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+DATABASE = "runs.sqlite3"
 
-# Every object `sqlite_master` holds after one run, in (type, name) order.
-SCHEMA_V1_OBJECTS = (
-    ("index", "sqlite_autoindex_events_1"),
-    ("index", "sqlite_autoindex_idempotency_keys_1"),
-    ("index", "sqlite_autoindex_idempotency_keys_2"),
-    ("index", "sqlite_autoindex_runs_1"),
-    ("index", "sqlite_autoindex_turns_1"),
-    ("index", "turns_one_active"),
-    ("table", "events"),
-    ("table", "idempotency_keys"),
-    ("table", "runs"),
-    ("table", "sqlite_sequence"),
-    ("table", "turns"),
-)
-
-# The DDL of each object SQLite records SQL for. An automatic index has none.
+# B8's frozen v1 DDL, the shape a store on disk has before this upgrade.
 SCHEMA_V1_SQL = {
     "turns_one_active": """
         CREATE UNIQUE INDEX turns_one_active
@@ -77,7 +73,6 @@ SCHEMA_V1_SQL = {
             worker TEXT NOT NULL
         )
     """,
-    "sqlite_sequence": "CREATE TABLE sqlite_sequence(name,seq)",
     "turns": """
         CREATE TABLE turns (
             turn_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -95,6 +90,179 @@ SCHEMA_V1_SQL = {
         )
     """,
 }
+
+# Every object `sqlite_master` holds at version 2, in (type, name) order.
+SCHEMA_V2_OBJECTS = (
+    ("index", "sqlite_autoindex_events_1"),
+    ("index", "sqlite_autoindex_idempotency_keys_1"),
+    ("index", "sqlite_autoindex_idempotency_keys_2"),
+    ("index", "sqlite_autoindex_message_keys_1"),
+    ("index", "sqlite_autoindex_runs_1"),
+    ("index", "sqlite_autoindex_steers_1"),
+    ("index", "sqlite_autoindex_turns_1"),
+    ("index", "sqlite_autoindex_usage_outbox_1"),
+    ("index", "sqlite_autoindex_usage_outbox_2"),
+    ("index", "turns_one_active"),
+    ("table", "events"),
+    ("table", "idempotency_keys"),
+    ("table", "message_keys"),
+    ("table", "runs"),
+    ("table", "sqlite_sequence"),
+    ("table", "steers"),
+    ("table", "store_scrub"),
+    ("table", "turns"),
+    ("table", "usage_outbox"),
+)
+
+# The DDL of each object SQLite records SQL for. An automatic index has none.
+# `runs` and `turns` read as v1's text with v2's columns added after the last
+# column of each, which is where SQLite writes a column an ALTER added.
+SCHEMA_V2_SQL = {
+    "turns_one_active": """
+        CREATE UNIQUE INDEX turns_one_active
+            ON turns(run_id)
+            WHERE state IN ('running', 'interrupting')
+    """,
+    "events": SCHEMA_V1_SQL["events"],
+    "idempotency_keys": SCHEMA_V1_SQL["idempotency_keys"],
+    "sqlite_sequence": "CREATE TABLE sqlite_sequence(name,seq)",
+    "runs": """
+        CREATE TABLE runs (
+            run_id TEXT PRIMARY KEY,
+            repo TEXT NOT NULL,
+            agent TEXT NOT NULL,
+            state TEXT NOT NULL,
+            snapshot_status TEXT NOT NULL,
+            resumable INTEGER NOT NULL DEFAULT 0,
+            worktree_ready INTEGER NOT NULL DEFAULT 0,
+            worktree TEXT NOT NULL,
+            base_sha TEXT NOT NULL,
+            revision_sha TEXT,
+            tree_sha TEXT,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT,
+            worker TEXT NOT NULL, adapter_thread_id TEXT
+        )
+    """,
+    "turns": """
+        CREATE TABLE turns (
+            turn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            seq INTEGER NOT NULL,
+            state TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT,
+            prompt_length INTEGER NOT NULL,
+            prompt_sha256 TEXT NOT NULL,
+            scope_unit TEXT,
+            scope_invocation_id TEXT,
+            delivery TEXT NOT NULL DEFAULT 'initial',
+            prompt TEXT,
+            revision_sha TEXT,
+            tree_sha TEXT,
+            snapshot_status TEXT NOT NULL DEFAULT 'pending',
+            reason TEXT,
+            usage_state TEXT NOT NULL DEFAULT 'none',
+            usage_model TEXT,
+            usage_input INTEGER,
+            usage_output INTEGER,
+            usage_cache_read INTEGER,
+            usage_cache_write INTEGER,
+            UNIQUE(run_id, seq)
+        )
+    """,
+    "steers": """
+        CREATE TABLE steers (
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            seq INTEGER NOT NULL,
+            turn_id INTEGER NOT NULL REFERENCES turns(turn_id),
+            state TEXT NOT NULL,
+            prompt_length INTEGER NOT NULL,
+            prompt_sha256 TEXT NOT NULL,
+            prompt TEXT,
+            reason TEXT,
+            created_at TEXT NOT NULL,
+            settled_at TEXT,
+            PRIMARY KEY (run_id, seq)
+        )
+    """,
+    "usage_outbox": """
+        CREATE TABLE usage_outbox (
+            event_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            turn_id INTEGER NOT NULL UNIQUE REFERENCES turns(turn_id),
+            agent TEXT NOT NULL,
+            model TEXT NOT NULL,
+            timestamp TEXT NOT NULL,
+            observed_at TEXT NOT NULL,
+            input INTEGER NOT NULL,
+            output INTEGER NOT NULL,
+            cache_read INTEGER NOT NULL,
+            cache_write INTEGER NOT NULL,
+            state TEXT NOT NULL,
+            reason TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at TEXT,
+            delivered_at TEXT
+        )
+    """,
+    "message_keys": """
+        CREATE TABLE message_keys (
+            actor TEXT NOT NULL,
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            key TEXT NOT NULL,
+            request_sha256 TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target_seq INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (actor, run_id, key)
+        )
+    """,
+    "store_scrub": """
+        CREATE TABLE store_scrub (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            pending INTEGER NOT NULL
+        )
+    """,
+}
+
+# The columns v1 holds for a run and for its turn, so the upgrade can be
+# checked to leave every one of them alone.
+V1_RUN_COLUMNS = (
+    "run_id",
+    "repo",
+    "agent",
+    "state",
+    "snapshot_status",
+    "resumable",
+    "worktree_ready",
+    "worktree",
+    "base_sha",
+    "revision_sha",
+    "tree_sha",
+    "created_at",
+    "started_at",
+    "finished_at",
+    "worker",
+)
+V1_TURN_COLUMNS = (
+    "turn_id",
+    "run_id",
+    "seq",
+    "state",
+    "created_at",
+    "started_at",
+    "finished_at",
+    "prompt_length",
+    "prompt_sha256",
+)
+
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+SHA_C = "c" * 40
+AT = "2026-01-01T00:00:00+00:00"
 
 
 def _words(sql: object) -> str:
@@ -115,14 +283,339 @@ def _read_schema(db_path: Path) -> tuple[int, list[tuple[str, str, str]]]:
     return version, [(str(row[0]), str(row[1]), _words(row[2])) for row in rows]
 
 
-def test_schema_v1_is_frozen(runs_env: LocalRunsEnv) -> None:
+def _read_table_info(db_path: Path) -> dict[str, list[tuple[object, ...]]]:
+    """Every table's columns as SQLite reports them, name, type, nullability,
+    default and primary-key position included."""
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        names = [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+            ).fetchall()
+        ]
+        return {
+            name: [
+                tuple(row)
+                for row in conn.execute(f"PRAGMA table_info({name})").fetchall()
+            ]
+            for name in names
+        }
+    finally:
+        conn.close()
+
+
+def _query(db_path: Path, sql: str, *params: object) -> list[dict[str, object]]:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        return [dict(row) for row in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+
+def _v1_columns(db_path: Path) -> dict[str, object]:
+    """Every v1 column of every run and turn, so an upgrade can be checked to
+    leave each one exactly as it was."""
+    runs = _query(
+        db_path,
+        f"SELECT {', '.join(V1_RUN_COLUMNS)} FROM runs ORDER BY run_id",
+    )
+    turns = _query(
+        db_path,
+        f"SELECT {', '.join(V1_TURN_COLUMNS)} FROM turns ORDER BY turn_id",
+    )
+    events = _query(
+        db_path,
+        "SELECT run_id, seq, turn_id, type, created_at, payload_json "
+        "FROM events ORDER BY run_id, seq",
+    )
+    return {"runs": runs, "turns": turns, "events": events}
+
+
+V1_RUNS = {
+    "done": {
+        "run_id": "00000000000000d1",
+        "repo": "scratch",
+        "agent": "codex",
+        "state": "completed",
+        "snapshot_status": "verified",
+        "resumable": 1,
+        "worktree_ready": 1,
+        "base_sha": SHA_A,
+        "revision_sha": SHA_B,
+        "tree_sha": SHA_C,
+        "turn_state": "completed",
+    },
+    "lost": {
+        "run_id": "00000000000000f1",
+        "repo": "scratch",
+        "agent": "codex",
+        "state": "failed",
+        "snapshot_status": "failed",
+        "resumable": 0,
+        "worktree_ready": 1,
+        "base_sha": SHA_A,
+        "revision_sha": None,
+        "tree_sha": None,
+        "turn_state": "failed",
+    },
+}
+
+
+def _write_v1_store(runs_env: LocalRunsEnv, *, with_scope_columns: bool = True) -> Path:
+    """Build a v1 store from B8's own frozen DDL, with one completed and one
+    failed run and the events each left behind.
+
+    With `with_scope_columns` off the two turn columns B19 added to the v1 DDL
+    without bumping the version are left out, which is the shape a store built
+    before B19 still has on disk.
+    """
+    runs_env.state_dir.mkdir(mode=0o700, exist_ok=True)
+    db_path = runs_env.state_dir / DATABASE
+    turns_ddl = SCHEMA_V1_SQL["turns"]
+    if not with_scope_columns:
+        turns_ddl = turns_ddl.replace("scope_unit TEXT,", "").replace(
+            "scope_invocation_id TEXT,", ""
+        )
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(SCHEMA_V1_SQL["runs"])
+        conn.execute(turns_ddl)
+        conn.execute(SCHEMA_V1_SQL["events"])
+        conn.execute(SCHEMA_V1_SQL["idempotency_keys"])
+        conn.execute(SCHEMA_V1_SQL["turns_one_active"])
+        for run in V1_RUNS.values():
+            conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, repo, agent, state, snapshot_status, resumable,
+                    worktree_ready, worktree, base_sha, revision_sha, tree_sha,
+                    created_at, started_at, finished_at, worker
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'fixture')
+                """,
+                (
+                    run["run_id"],
+                    run["repo"],
+                    run["agent"],
+                    run["state"],
+                    run["snapshot_status"],
+                    run["resumable"],
+                    run["worktree_ready"],
+                    str(runs_env.local_root / "runs" / str(run["run_id"]) / "worktree"),
+                    run["base_sha"],
+                    run["revision_sha"],
+                    run["tree_sha"],
+                    AT,
+                    AT,
+                    AT,
+                ),
+            )
+            cursor = conn.execute(
+                """
+                INSERT INTO turns (
+                    run_id, seq, state, created_at, started_at, finished_at,
+                    prompt_length, prompt_sha256
+                ) VALUES (?, 1, ?, ?, ?, ?, 7, ?)
+                """,
+                (
+                    run["run_id"],
+                    run["turn_state"],
+                    AT,
+                    AT,
+                    AT,
+                    "d" * 64,
+                ),
+            )
+            turn_id = int(cursor.lastrowid)
+            for seq, event_type, payload in (
+                (1, "run.queued", {"repo": run["repo"], "agent": run["agent"]}),
+                (
+                    2,
+                    "run.finished",
+                    {
+                        "status": run["state"],
+                        "snapshot_status": run["snapshot_status"],
+                        **(
+                            {"reason": "worker_failed"}
+                            if run["state"] == "failed"
+                            else {}
+                        ),
+                    },
+                ),
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO events (
+                        run_id, seq, turn_id, type, created_at, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run["run_id"],
+                        seq,
+                        turn_id,
+                        event_type,
+                        AT,
+                        json.dumps(payload, separators=(",", ":")),
+                    ),
+                )
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+    finally:
+        conn.close()
+    db_path.chmod(0o600)
+    return db_path
+
+
+def _shown(runs_env: LocalRunsEnv, run_id: str) -> dict[str, object]:
+    result = runs_env.run_cli(
+        "run", "show", run_id, "--local-root", str(runs_env.local_root), "--json"
+    )
+    assert result.returncode == 0, _cli_output(result)
+    return json.loads(result.stdout)
+
+
+def _second_root(tmp_path: Path) -> LocalRunsEnv:
+    """A second local root, so a fresh store and an upgraded one can be read
+    side by side in one test."""
+    local_root = (tmp_path / "second-root").resolve()
+    local_root.mkdir(mode=0o700)
+    local_root.chmod(0o700)
+    scratch_repo = local_root / "repos" / "scratch"
+    base_sha = _seed_scratch_repo(scratch_repo, ceiling=local_root)
+    config_path = _write_runs_config(
+        local_root / "romper.toml", {"scratch": scratch_repo}
+    )
+    return LocalRunsEnv(
+        local_root=local_root,
+        config_path=config_path,
+        scratch_repo=scratch_repo,
+        base_sha=base_sha,
+    )
+
+
+def test_daemon_upgrades_v1_store_in_place(
+    unserved_runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """A v1 store on disk becomes v2 in place: every v1 column keeps its
+    value, each run's single turn gains the snapshot the run row held, and
+    `show` reports the turn and the revision it can be read from."""
+    runs_env = unserved_runs_env
+    db_path = _write_v1_store(runs_env)
+    before = _v1_columns(db_path)
+
+    daemon = run_daemon(runs_env.local_root, runs_env.config_path)
+    assert daemon.notify == "READY=1", daemon.output()
+
+    assert _read_schema(db_path)[0] == SCHEMA_VERSION
+    assert _v1_columns(db_path) == before
+    assert _query(db_path, "PRAGMA foreign_key_check") == []
+    assert _query(db_path, "SELECT pending FROM store_scrub") == [{"pending": 0}]
+
+    done = V1_RUNS["done"]
+    shown = _shown(runs_env, str(done["run_id"]))
+    assert shown["turns"] == [
+        {
+            "seq": 1,
+            "state": "completed",
+            "delivery": "initial",
+            "reason": None,
+            "prompt": {"length": 7, "sha256": "d" * 64},
+            "revision_sha": SHA_B,
+            "tree_sha": SHA_C,
+            "snapshot_status": "verified",
+            "created_at": AT,
+            "started_at": AT,
+            "finished_at": AT,
+            "usage": None,
+            "steers": [],
+        }
+    ], shown
+    assert shown["last_verified_revision"] == {
+        "turn_seq": 1,
+        "revision_sha": SHA_B,
+        "tree_sha": SHA_C,
+    }, shown
+
+    lost = _shown(runs_env, str(V1_RUNS["lost"]["run_id"]))
+    assert [turn["snapshot_status"] for turn in lost["turns"]] == ["failed"], lost
+    assert [turn["revision_sha"] for turn in lost["turns"]] == [None], lost
+    assert [turn["state"] for turn in lost["turns"]] == ["failed"], lost
+    assert lost["last_verified_revision"] is None, lost
+
+
+def test_daemon_upgrades_a_v1_store_that_predates_the_scope_columns(
+    unserved_runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """B19 added two turn columns to the v1 DDL without bumping the version,
+    so a store built before it sits at version 1 without them. The upgrade
+    adds every column the v2 shape needs that the store lacks, so one path
+    brings both shapes to the same v2 store."""
+    runs_env = unserved_runs_env
+    db_path = _write_v1_store(runs_env, with_scope_columns=False)
+    columns_before = {str(column[1]) for column in _read_table_info(db_path)["turns"]}
+    assert "scope_unit" not in columns_before, columns_before
+
+    daemon = run_daemon(runs_env.local_root, runs_env.config_path)
+    assert daemon.notify == "READY=1", daemon.output()
+
+    assert _read_schema(db_path)[0] == SCHEMA_VERSION
+    columns = {str(column[1]) for column in _read_table_info(db_path)["turns"]}
+    assert {"scope_unit", "scope_invocation_id", "delivery", "prompt"} <= columns
+    run_id = str(V1_RUNS["done"]["run_id"])
+    assert [turn["seq"] for turn in _shown(runs_env, run_id)["turns"]] == [1]
+
+
+def test_daemon_builds_a_fresh_store_at_v2(
+    unserved_runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """One path builds a store and upgrades a v1 one, so the two are the same
+    store down to every column SQLite reports."""
+    fresh = unserved_runs_env
+    assert not fresh.state_dir.exists()
+    fresh_daemon = run_daemon(fresh.local_root, fresh.config_path)
+    assert fresh_daemon.notify == "READY=1", fresh_daemon.output()
+
+    upgraded_env = _second_root(tmp_path)
+    upgraded_db = _write_v1_store(upgraded_env)
+    upgraded_daemon = run_daemon(upgraded_env.local_root, upgraded_env.config_path)
+    assert upgraded_daemon.notify == "READY=1", upgraded_daemon.output()
+
+    fresh_db = fresh.state_dir / DATABASE
+    fresh_version, fresh_objects = _read_schema(fresh_db)
+    upgraded_version, upgraded_objects = _read_schema(upgraded_db)
+    assert (fresh_version, upgraded_version) == (SCHEMA_VERSION, SCHEMA_VERSION)
+    assert fresh_objects == upgraded_objects
+    assert _read_table_info(fresh_db) == _read_table_info(upgraded_db)
+
+
+def test_schema_v2_is_frozen(runs_env: LocalRunsEnv) -> None:
+    """Changing the DDL must change the version too."""
     run_id = _start_background_run(runs_env, "SYNTHETIC-SCHEMA-FREEZE")
     completed = _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES)
     assert completed["state"] == "completed", completed
 
-    version, objects = _read_schema(runs_env.state_dir / "runs.sqlite3")
+    version, objects = _read_schema(runs_env.state_dir / DATABASE)
     assert version == SCHEMA_VERSION
-    assert [(kind, name) for kind, name, _ in objects] == list(SCHEMA_V1_OBJECTS)
+    assert [(kind, name) for kind, name, _ in objects] == list(SCHEMA_V2_OBJECTS)
     assert {name: sql for _, name, sql in objects} == {
-        name: _words(SCHEMA_V1_SQL.get(name)) for _, name in SCHEMA_V1_OBJECTS
+        name: _words(SCHEMA_V2_SQL.get(name)) for _, name in SCHEMA_V2_OBJECTS
     }
+
+
+def test_cli_never_creates_the_store(unserved_runs_env: LocalRunsEnv) -> None:
+    """Only the daemon builds the store, so a command on a root that has none
+    refuses and leaves the root exactly as it was."""
+    runs_env = unserved_runs_env
+    assert not runs_env.state_dir.exists()
+
+    listed = runs_env.run_cli(
+        "run", "list", "--local-root", str(runs_env.local_root), "--json"
+    )
+    assert listed.returncode == 1, _cli_output(listed)
+    assert json.loads(listed.stdout)["error"] == "store_unavailable", listed.stdout
+    assert not runs_env.state_dir.exists()
