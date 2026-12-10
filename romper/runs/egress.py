@@ -349,8 +349,10 @@ def host_plan(
     key to set, because a worker that cannot resolve a name is of no use.
     """
     data = read_host_settings(settings, trusted_uid)
-    runs = data.get("runs")
-    configured = runs is not None
+    # The table is read by its key, not fetched by name: only the layout
+    # names a run path, and "runs" is one of those names.
+    configured = "runs" in data
+    runs = data["runs"] if configured else None
     if configured:
         # The same check the owner's Mac runs, so a bad [runs] table never
         # reaches a rule.
