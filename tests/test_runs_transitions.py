@@ -26,6 +26,7 @@ from romper.runs.transitions import (
     Delivery,
     Drain,
     DriverFailed,
+    InterruptRequested,
     LaunchAborted,
     NewTurn,
     Outcome,
@@ -46,6 +47,7 @@ from romper.runs.transitions import (
     SteerView,
     StopRequested,
     TurnChange,
+    TurnOutcome,
     TurnQueued,
     TurnReported,
     TurnStarted,
@@ -172,6 +174,11 @@ VIEWS: dict[str, RunView] = {
         worktree_ready=True,
         active_turn=_turn(TurnState.RUNNING),
     ),
+    "interrupting": RunView(
+        state=RunState.RUNNING,
+        worktree_ready=True,
+        active_turn=_turn(TurnState.INTERRUPTING),
+    ),
     "stopping": RunView(
         state=RunState.STOPPING,
         worktree_ready=True,
@@ -225,6 +232,8 @@ EVENTS = {
     "steer_requested": SteerRequested(),
     "steer_claimed": SteerClaimed(seq=1),
     "steer_settled": SteerSettled(seq=1),
+    "interrupt_requested": InterruptRequested(),
+    "turn_timed_out": TurnReported(turn_id=10, outcome=TurnOutcome.TURN_TIMEOUT),
 }
 
 
@@ -250,6 +259,8 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_requested": "refuse:run_not_found",
         "steer_claimed": "refuse:run_not_found",
         "steer_settled": "refuse:run_not_found",
+        "interrupt_requested": "refuse:run_not_found",
+        "turn_timed_out": "refuse:run_not_found",
     },
     "queued": {
         "created": "refuse:run_exists",
@@ -268,6 +279,8 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_requested": "refuse:steer_unavailable",
         "steer_claimed": "refuse:invalid_transition",
         "steer_settled": "refuse:invalid_transition",
+        "interrupt_requested": "refuse:no_active_turn",
+        "turn_timed_out": "refuse:store_unavailable",
     },
     "starting": {
         "created": "refuse:run_exists",
@@ -286,6 +299,8 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_requested": "refuse:steer_unavailable",
         "steer_claimed": "refuse:invalid_transition",
         "steer_settled": "refuse:invalid_transition",
+        "interrupt_requested": "refuse:no_active_turn",
+        "turn_timed_out": "refuse:store_unavailable",
     },
     "running": {
         "created": "refuse:run_exists",
@@ -304,6 +319,28 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_requested": "steer:pending",
         "steer_claimed": "refuse:invalid_transition",
         "steer_settled": "refuse:invalid_transition",
+        "interrupt_requested": "turn:interrupting",
+        "turn_timed_out": "run:interrupted",
+    },
+    "interrupting": {
+        "created": "refuse:run_exists",
+        "claimed": "refuse:not_queued",
+        "claim_released": "refuse:not_starting",
+        "worktree_verified": "refuse:store_unavailable",
+        "turn_started": "refuse:store_unavailable",
+        "stop_requested": "run:stopping",
+        "turn_reported": "run:interrupted",
+        "driver_failed": "run:failed",
+        "recovery_observed": "run:interrupted",
+        "turn_queued_message": "turn:queue",
+        "turn_queued_resume": "refuse:run_active",
+        "start_failed": "refuse:invalid_transition",
+        "launch_aborted": "refuse:invalid_transition",
+        "steer_requested": "refuse:steer_unavailable",
+        "steer_claimed": "refuse:invalid_transition",
+        "steer_settled": "refuse:invalid_transition",
+        "interrupt_requested": "unchanged",
+        "turn_timed_out": "run:interrupted",
     },
     "stopping": {
         "created": "refuse:run_exists",
@@ -322,6 +359,8 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_requested": "refuse:run_stopping",
         "steer_claimed": "refuse:invalid_transition",
         "steer_settled": "refuse:invalid_transition",
+        "interrupt_requested": "refuse:run_stopping",
+        "turn_timed_out": "run:stopped",
     },
     "completed": {
         "created": "refuse:run_exists",
@@ -340,6 +379,8 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_requested": "refuse:run_not_active",
         "steer_claimed": "refuse:invalid_transition",
         "steer_settled": "refuse:invalid_transition",
+        "interrupt_requested": "refuse:no_active_turn",
+        "turn_timed_out": "refuse:store_unavailable",
     },
     "interrupted": {
         "created": "refuse:run_exists",
@@ -358,6 +399,8 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_requested": "refuse:run_not_active",
         "steer_claimed": "refuse:invalid_transition",
         "steer_settled": "refuse:invalid_transition",
+        "interrupt_requested": "refuse:no_active_turn",
+        "turn_timed_out": "refuse:store_unavailable",
     },
     "stopped": {
         "created": "refuse:run_exists",
@@ -376,6 +419,8 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_requested": "refuse:run_not_active",
         "steer_claimed": "refuse:invalid_transition",
         "steer_settled": "refuse:invalid_transition",
+        "interrupt_requested": "refuse:no_active_turn",
+        "turn_timed_out": "refuse:store_unavailable",
     },
     "failed": {
         "created": "refuse:run_exists",
@@ -394,6 +439,8 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_requested": "refuse:run_not_active",
         "steer_claimed": "refuse:invalid_transition",
         "steer_settled": "refuse:invalid_transition",
+        "interrupt_requested": "refuse:no_active_turn",
+        "turn_timed_out": "refuse:store_unavailable",
     },
 }
 
@@ -411,6 +458,8 @@ def _answer(result: Outcome | Refusal) -> str:
         return f"turn:{result.new_turn.delivery.value}"
     if result.new_steer:
         return "steer:pending"
+    if result.turns:
+        return f"turn:{result.turns[0].state.value}"
     return f"other:{result}"
 
 
@@ -787,6 +836,8 @@ def _check_invariants(view: RunView) -> None:
     elif view.state is RunState.RUNNING:
         assert view.active_turn is not None
         assert view.worktree_ready
+        if view.active_turn.state is not TurnState.RUNNING:
+            assert not pending
     elif view.state is RunState.STOPPING:
         assert not pending
         non_terminal = len(view.queued_turns) + (view.active_turn is not None)
@@ -810,6 +861,8 @@ SEQUENCE_EVENTS = (
     "turn_queued_message",
     "turn_queued_resume",
     "start_failed",
+    "interrupt_requested",
+    "turn_timed_out",
 )
 
 
@@ -950,7 +1003,7 @@ def test_a_settle_lists_the_turns_an_earlier_stop_cancelled() -> None:
         queued_turns=(_queued(12, 3),),
         turns=(running, cancelled, _queued(12, 3)),
     )
-    result = apply(view, TurnReported(turn_id=10, stopped=True))
+    result = apply(view, TurnReported(turn_id=10, outcome=TurnOutcome.INTERRUPTED))
     assert isinstance(result, Outcome)
     assert result.cancelled_turns == (2, 3)
 
@@ -1031,3 +1084,95 @@ def test_a_turn_that_hands_over_to_the_next_settles_its_steers() -> None:
         SteerChange(1, SteerState.REJECTED, "turn_ended"),
         SteerChange(2, SteerState.REJECTED, "no_reply"),
     )
+
+
+def test_interrupt_marks_the_turn_and_rejects_its_pending_steers() -> None:
+    """D6: the active turn goes interrupting and its pending steers are
+    rejected in the same outcome; a sent steer stays for its reply."""
+    view = _steering(
+        SteerView(seq=1, state=SteerState.SENT),
+        SteerView(seq=2, state=SteerState.PENDING),
+    )
+    result = apply(view, InterruptRequested())
+    assert isinstance(result, Outcome)
+    assert result.run_state is None
+    assert result.turns == (TurnChange(10, 1, TurnState.INTERRUPTING),)
+    assert result.steers == (SteerChange(2, SteerState.REJECTED, "turn_interrupting"),)
+
+
+@pytest.mark.parametrize(
+    ("run_state", "turn_state", "outcome", "expected"),
+    [
+        (
+            RunState.RUNNING,
+            TurnState.RUNNING,
+            TurnOutcome.COMPLETED,
+            ("starting", "completed", None, None),
+        ),
+        (
+            RunState.RUNNING,
+            TurnState.RUNNING,
+            TurnOutcome.INTERRUPTED,
+            ("interrupted", "interrupted", "worker", "worker"),
+        ),
+        (
+            RunState.RUNNING,
+            TurnState.RUNNING,
+            TurnOutcome.TURN_TIMEOUT,
+            ("interrupted", "interrupted", "turn_timeout", "turn_timeout"),
+        ),
+        (
+            RunState.RUNNING,
+            TurnState.INTERRUPTING,
+            TurnOutcome.COMPLETED,
+            ("starting", "interrupted", "operator", None),
+        ),
+        (
+            RunState.RUNNING,
+            TurnState.INTERRUPTING,
+            TurnOutcome.INTERRUPTED,
+            ("starting", "interrupted", "operator", None),
+        ),
+        (
+            RunState.RUNNING,
+            TurnState.INTERRUPTING,
+            TurnOutcome.TURN_TIMEOUT,
+            ("interrupted", "interrupted", "turn_timeout", "turn_timeout"),
+        ),
+        (
+            RunState.STOPPING,
+            TurnState.INTERRUPTING,
+            TurnOutcome.TURN_TIMEOUT,
+            ("stopped", "stopped", "run_stopped", "run_stopped"),
+        ),
+    ],
+)
+def test_a_turn_end_is_ranked_and_only_an_operator_interrupt_keeps_the_queue(
+    run_state: RunState,
+    turn_state: TurnState,
+    outcome: TurnOutcome,
+    expected: tuple[str, str, str | None, str | None],
+) -> None:
+    """A stop outranks the timeout, the timeout outranks an operator, and an
+    operator outranks the worker's own report. A completed turn and an
+    operator interrupt hand over to the queued turn; every other end
+    cancels it with the run's reason."""
+    active = TurnView(turn_id=10, seq=1, state=turn_state)
+    queued = _queued(11, 2)
+    view = RunView(
+        state=run_state,
+        worktree_ready=True,
+        active_turn=active,
+        queued_turns=(queued,),
+        turns=(active, queued),
+    )
+    result = apply(view, TurnReported(turn_id=10, outcome=outcome))
+    assert isinstance(result, Outcome)
+    changes = {change.seq: change for change in result.turns}
+    cancelled = changes.get(2)
+    assert (
+        result.run_state.value if result.run_state else None,
+        changes[1].state.value,
+        changes[1].reason,
+        cancelled.reason if cancelled else None,
+    ) == expected

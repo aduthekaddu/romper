@@ -215,13 +215,16 @@ class RunsAudit:
         )
         return timestamp
 
-    def record_stop(self, *, run_id: str, repo: str) -> str:
+    def record_control(self, *, action: str, run_id: str, repo: str) -> str:
+        """Record a stop or an interrupt of a run before it is asked for."""
+        if action not in ("stop", "interrupt"):
+            raise ValueError("a control record names only stop or interrupt")
         timestamp = datetime.now(UTC).isoformat()
         self.append(
             {
                 "time": timestamp,
                 "actor": "local-cli",
-                "action": "stop",
+                "action": action,
                 "outcome": "requested",
                 "run_id": run_id,
                 "repo": repo,

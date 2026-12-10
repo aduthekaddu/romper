@@ -495,7 +495,9 @@ def test_host_audit_log_writes_under_a_group_writable_log_dir(tmp_path: Path) ->
     logs = _host_logs_dir(root, log_mode=0o775)
     layout = _host_layout(root)
     try:
-        RunsAudit(layout).record_stop(run_id="hostaudit1", repo="scratch")
+        RunsAudit(layout).record_control(
+            action="stop", run_id="hostaudit1", repo="scratch"
+        )
     finally:
         layout.close()
 
@@ -521,7 +523,9 @@ def test_host_audit_log_refuses_an_audit_dir_others_may_reach(
     with pytest.raises((RunError, OSError)):
         layout = _host_layout(root, **changes)
         try:
-            RunsAudit(layout).record_stop(run_id="hostaudit2", repo="scratch")
+            RunsAudit(layout).record_control(
+                action="stop", run_id="hostaudit2", repo="scratch"
+            )
         finally:
             layout.close()
 

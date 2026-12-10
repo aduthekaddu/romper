@@ -28,6 +28,8 @@ CREATE_WAIT_TIMEOUT_SECONDS = 120.0
 # How long `steer` waits for the worker's answer to a steer.
 STEER_WAIT_TIMEOUT_SECONDS = 15.0
 STEER_POLL_SECONDS = 0.1
+# How long `interrupt` waits for the turn it interrupted to settle.
+INTERRUPT_WAIT_TIMEOUT_SECONDS = 60.0
 CREATE_WAIT_POLL_SECONDS = 0.1
 SETTLED_RUN_ERRORS = {"stopped": "run_stopped", "interrupted": "run_interrupted"}
 
@@ -265,6 +267,53 @@ class LocalRunManager:
                     f"steer {seq} of run {run_id} is still {steer['state']}",
                     run_id=run_id,
                     run={"steer": steer},
+                )
+            time.sleep(STEER_POLL_SECONDS)
+
+    def interrupt(self, run_id: str, *, audit_time: str) -> dict[str, object]:
+        """Ask the active turn to end and wait for it to settle. Only a turn
+        that settles interrupted is a result; any other end is the code that
+        outranked the interrupt. With no daemon nothing would ever send it,
+        so it is refused and nothing is stored."""
+        if not valid_run_id(run_id):
+            raise RunError("invalid_run_id", "run id is invalid")
+        if self._inspect_daemon_lock() is not LockState.HELD:
+            raise RunError(
+                "daemon_unavailable",
+                "no run daemon serves this local root; start "
+                "'romper run daemon' for it first",
+            )
+        seq = self.store.request_interrupt(
+            run_id=run_id, requested_at=_MonotonicClock(audit_time).now()
+        )
+        deadline = time.monotonic() + INTERRUPT_WAIT_TIMEOUT_SECONDS
+        while True:
+            # Probe before the read: a daemon that settles the turn and then
+            # exits is not reported lost.
+            daemon = self._inspect_daemon_lock()
+            turn = self.store.read_turn(run_id, seq)
+            if turn["state"] == "interrupted":
+                return {"run_id": run_id, "turn": turn}
+            if turn["state"] in ("completed", "stopped", "failed"):
+                raise RunError(
+                    str(turn["reason"] or f"turn_{turn['state']}"),
+                    f"turn {seq} of run {run_id} ended {turn['state']}",
+                    run_id=run_id,
+                    run={"turn": turn},
+                )
+            if daemon is not LockState.HELD:
+                raise RunError(
+                    "daemon_unavailable",
+                    f"the run daemon stopped before turn {seq} settled",
+                    run_id=run_id,
+                    run={"turn": turn},
+                )
+            if time.monotonic() >= deadline:
+                raise RunError(
+                    "wait_timeout",
+                    f"turn {seq} of run {run_id} is still {turn['state']}",
+                    run_id=run_id,
+                    run={"turn": turn},
                 )
             time.sleep(STEER_POLL_SECONDS)
 

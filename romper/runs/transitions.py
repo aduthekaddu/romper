@@ -87,11 +87,35 @@ NO_REPLY = "no_reply"
 WORKER_REJECTED = "worker_rejected"
 # How a delivered steer's input reached the turn, in its `message.user`.
 STEER_DELIVERY = "steer"
+# Why a pending steer of a turn an operator interrupts never reaches it.
+TURN_INTERRUPTING = "turn_interrupting"
+# Why a turn ended interrupted: an operator asked, the turn ran past its
+# timeout, or the worker ended it on its own.
+OPERATOR = "operator"
+TURN_TIMEOUT = "turn_timeout"
+WORKER = "worker"
 # Why a queued turn was cancelled when its run settled stopped (W3).
 RUN_STOPPED = "run_stopped"
 # Why a daemon start or shutdown left a run interrupted. One code for both, so
 # a restart and a stop write the same rows.
 DAEMON_RESTART = "daemon_restart"
+
+
+class TurnOutcome(StrEnum):
+    """How the driver saw a turn end: the worker's own report, or the
+    timeout the driver decided."""
+
+    COMPLETED = "completed"
+    INTERRUPTED = "interrupted"
+    TURN_TIMEOUT = "turn_timeout"
+
+
+class Control(StrEnum):
+    """What the driver's poll reads the active turn is asked to do."""
+
+    RUN = "run"
+    INTERRUPT = "interrupt"
+    STOP = "stop"
 
 
 class Drain(Enum):
@@ -300,6 +324,11 @@ class StopRequested:
 
 
 @dataclass(frozen=True)
+class InterruptRequested:
+    """An operator asked the active turn to end."""
+
+
+@dataclass(frozen=True)
 class SteerRequested:
     """A command asked to send more input to the running turn."""
 
@@ -322,10 +351,10 @@ class SteerSettled:
 
 @dataclass(frozen=True)
 class TurnReported:
-    """The worker reported its own turn ended."""
+    """The active turn ended, with how the driver saw it end."""
 
     turn_id: int
-    stopped: bool = False
+    outcome: TurnOutcome = TurnOutcome.COMPLETED
 
 
 @dataclass(frozen=True)
@@ -356,6 +385,7 @@ Event = (
     | StartFailed
     | LaunchAborted
     | StopRequested
+    | InterruptRequested
     | SteerRequested
     | SteerClaimed
     | SteerSettled
@@ -687,6 +717,28 @@ def _reject_pending(view: RunView, reason: str) -> tuple[SteerChange, ...]:
     )
 
 
+def _request_interrupt(view: RunView) -> Outcome | Refusal:
+    """D6: the active turn goes `interrupting`, and its pending steers are
+    rejected in the same transaction, so the driver claims none of them. The
+    driver sends the interrupt at its next poll."""
+    if view.state is RunState.STOPPING:
+        return Refusal("run_stopping", "run is stopping")
+    active = view.active_turn
+    if view.state is not RunState.RUNNING or active is None:
+        return Refusal("no_active_turn", "run has no active turn to interrupt")
+    if active.state is TurnState.INTERRUPTING:
+        # Already asked; the caller waits for the same settle.
+        return Outcome()
+    return Outcome(
+        turns=(
+            TurnChange(
+                turn_id=active.turn_id, seq=active.seq, state=TurnState.INTERRUPTING
+            ),
+        ),
+        steers=_reject_pending(view, TURN_INTERRUPTING),
+    )
+
+
 def _steer_of(view: RunView, seq: int) -> SteerView | None:
     return next((steer for steer in view.steers if steer.seq == seq), None)
 
@@ -744,16 +796,28 @@ def _settle_steer(view: RunView, event: SteerSettled) -> Outcome | Refusal:
 
 
 def _report_turn(view: RunView, event: TurnReported) -> Outcome | Refusal:
+    """A turn that ended with a verified snapshot, settled by the ranking
+    below a failure: a stop, then the timeout, then an operator interrupt,
+    then the worker's own report. Only an operator interrupt and a completed
+    turn let the queue go on."""
     turn = view.settling_turn
     if turn is None or turn.turn_id != event.turn_id:
         return Refusal("store_unavailable", "turn state changed before settlement")
     if view.state is RunState.STOPPING:
-        run_state = RunState.STOPPED
-    elif view.state is RunState.RUNNING and not event.stopped:
-        run_state = RunState.COMPLETED
-    else:
+        return _settled(
+            view, run_state=RunState.STOPPED, snapshot_status=SnapshotStatus.VERIFIED
+        )
+    if view.state is not RunState.RUNNING:
         return Refusal("store_unavailable", "run state changed before settlement")
-    if run_state is RunState.COMPLETED and view.queued_turns:
+    if event.outcome is TurnOutcome.TURN_TIMEOUT:
+        reason: str | None = TURN_TIMEOUT
+    elif turn.state is TurnState.INTERRUPTING:
+        reason = OPERATOR
+    elif event.outcome is TurnOutcome.INTERRUPTED:
+        reason = WORKER
+    else:
+        reason = None
+    if reason in (None, OPERATOR) and view.queued_turns:
         # The next queued turn launches under the same claim, on the checkout
         # this turn left, so the run goes back to starting without settling.
         return Outcome(
@@ -761,12 +825,22 @@ def _report_turn(view: RunView, event: TurnReported) -> Outcome | Refusal:
             snapshot_status=SnapshotStatus.VERIFIED,
             turns=(
                 TurnChange(
-                    turn_id=turn.turn_id, seq=turn.seq, state=TurnState.COMPLETED
+                    turn_id=turn.turn_id,
+                    seq=turn.seq,
+                    state=TurnState.COMPLETED
+                    if reason is None
+                    else TurnState.INTERRUPTED,
+                    reason=reason,
                 ),
             ),
             steers=_end_steers(view),
         )
-    return _settled(view, run_state=run_state, snapshot_status=SnapshotStatus.VERIFIED)
+    return _settled(
+        view,
+        run_state=RunState.COMPLETED if reason is None else RunState.INTERRUPTED,
+        snapshot_status=SnapshotStatus.VERIFIED,
+        reason=reason,
+    )
 
 
 def apply(view: RunView, event: Event) -> Outcome | Refusal:
@@ -814,6 +888,8 @@ def apply(view: RunView, event: Event) -> Outcome | Refusal:
         return _start_turn(view, event)
     if isinstance(event, StopRequested):
         return _request_stop(view)
+    if isinstance(event, InterruptRequested):
+        return _request_interrupt(view)
     if isinstance(event, SteerRequested):
         return _request_steer(view)
     if isinstance(event, SteerClaimed):

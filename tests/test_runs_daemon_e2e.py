@@ -454,7 +454,9 @@ def test_stop_waits_for_a_daemon_run_that_ignores_cancel(
     runs_env: LocalRunsEnv, run_daemon
 ) -> None:
     # The fixture ignores cancel, so the daemon settles the run only after its
-    # cancel grace, which outlasts stop's grace for a run with no owner.
+    # cancel grace, which outlasts stop's grace for a run with no owner. It
+    # then stops the worker itself, which is an exit romper caused: the
+    # drained checkout is captured and the stop holds.
     _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
     daemon = _start(run_daemon, runs_env)
     assert daemon.notify == "READY=1", daemon.output()
@@ -466,9 +468,9 @@ def test_stop_waits_for_a_daemon_run_that_ignores_cancel(
         stop_result, payload = _cli_payload(
             runs_env, _run_id_args(runs_env, "stop", run_id)
         )
-        assert stop_result.returncode == 1, _cli_output(stop_result)
-        assert payload["error"] == "worker_timeout", payload
-        assert payload["state"] == "failed", payload
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+        assert payload["state"] == "stopped", payload
+        assert payload["snapshot_status"] == "verified", payload
         assert _wait_group_gone(pids) == [], pids
         assert daemon.proc.poll() is None, daemon.output()
     finally:

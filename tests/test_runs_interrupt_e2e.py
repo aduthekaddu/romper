@@ -300,6 +300,35 @@ def test_turn_timeout_interrupts_and_cancels_the_queue(
     assert _turn_states(_shown(runs_env, control)) == [(1, "completed", None)]
 
 
+def test_timeout_decided_before_an_operator_interrupt_still_cancels_the_queue(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """The timeout is the driver's decision, held in memory. An operator
+    interrupt that commits after it does not undo it: the timeout outranks
+    the operator, so the queued turn is cancelled, and `interrupt` exits 0
+    with the timeout's reason."""
+    _seed_gate(runs_env)
+    _with_turn_timeout(runs_env, 2)
+    fault = "hold_after_timeout_decided"
+    _, observer, release = _gated(run_daemon, runs_env, tmp_path, fault)
+    run_id = _gated_run(runs_env)
+    _queue(runs_env, run_id, P2, 2)
+    _wait_for_observer_line(observer, {"fault": fault})
+    interrupt = _spawn_interrupt(runs_env, run_id)
+    try:
+        release.write_text("go\n", encoding="utf-8")
+        interrupted = _finish_cli(interrupt)
+    finally:
+        _end_cli_if_running(interrupt)
+    _interrupted(interrupted.returncode, json.loads(interrupted.stdout), "turn_timeout")
+    assert _settled(runs_env, run_id)["state"] == "interrupted"
+    assert _turn_states(_shown(runs_env, run_id)) == [
+        (1, "interrupted", "turn_timeout"),
+        (2, "stopped", "turn_timeout"),
+    ]
+    assert len(_logged_interrupts(runs_env, run_id)) == 1
+
+
 def test_interrupt_refuses_without_an_active_turn(
     runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:

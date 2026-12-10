@@ -614,12 +614,20 @@ def _install_ignore_stop(observer_path: Path) -> None:
     """Hide every stop request from the run thread, so the row stays stopping
     with the worker still held."""
     from romper.runs.store import RunStore
+    from romper.runs.transitions import Control
+
+    original_read_control = RunStore.read_control
 
     def wrapped_is_stop_requested(self: object, run_id: str) -> bool:
         _append_observer_line(observer_path, {"fault": "ignore_stop", "run_id": run_id})
         return False
 
+    def wrapped_read_control(self: RunStore, run_id: str) -> Control:
+        control = original_read_control(self, run_id)
+        return Control.RUN if control is Control.STOP else control
+
     RunStore.is_stop_requested = wrapped_is_stop_requested  # type: ignore[method-assign]
+    RunStore.read_control = wrapped_read_control  # type: ignore[method-assign]
 
 
 def _install_hold_in_write_tx(observer_path: Path, release: Path) -> None:
@@ -1173,6 +1181,26 @@ def _install_minute_scale(observer_path: Path) -> None:
     _append_observer_line(observer_path, {"fault": "minute_scale"})
 
 
+def _install_hold_after_timeout_decided(observer_path: Path, release: Path) -> None:
+    """Scale the minute as `minute_scale` does, then hold the run thread once
+    the driver has decided a turn timed out, before it sends the interrupt."""
+    from romper.runs import codex
+
+    _install_minute_scale(observer_path)
+    original = codex.turn_timed_out
+
+    def wrapped(started: float, limit: float | None) -> bool:
+        decided = original(started, limit)
+        if decided:
+            _append_observer_line(
+                observer_path, {"fault": "hold_after_timeout_decided"}
+            )
+            _hold_until(release)
+        return decided
+
+    codex.turn_timed_out = wrapped
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in raw_argv:
@@ -1232,6 +1260,7 @@ def main(argv: list[str] | None = None) -> int:
             "hold_after_steer_claim",
             "kill_after_steer_claim",
             "minute_scale",
+            "hold_after_timeout_decided",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -1390,6 +1419,10 @@ def main(argv: list[str] | None = None) -> int:
         _install_steer_claim_gate(parsed.observer, parsed.fault, parsed.target)
     elif parsed.fault == "minute_scale":
         _install_minute_scale(parsed.observer)
+    elif parsed.fault == "hold_after_timeout_decided":
+        if parsed.target is None:
+            raise SystemExit(f"--fault {parsed.fault} requires --target RELEASE")
+        _install_hold_after_timeout_decided(parsed.observer, parsed.target)
     else:
         if parsed.target is None:
             raise SystemExit(f"--fault {parsed.fault} requires --target")

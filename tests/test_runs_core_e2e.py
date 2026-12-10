@@ -4428,9 +4428,11 @@ def test_stop_kills_held_fixture_group_that_ignores_cancel(
         stop_result, stop_payload = _cli_payload(
             runs_env, _run_id_args(runs_env, "stop", run_id)
         )
-        assert stop_result.returncode == 1, _cli_output(stop_result)
-        assert stop_payload.get("error") == "worker_timeout", stop_payload
-        assert stop_payload.get("state") == "failed", stop_payload
+        # Stopping a worker that ignored the interrupt is an exit romper
+        # caused, so the drained checkout is captured and the stop holds.
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+        assert stop_payload.get("state") == "stopped", stop_payload
+        assert stop_payload.get("snapshot_status") == "verified", stop_payload
         assert _wait_group_gone(pids) == [], (
             f"fixture group {pids} survived stop of run {run_id}"
         )

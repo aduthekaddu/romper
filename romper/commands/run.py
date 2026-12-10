@@ -176,6 +176,22 @@ def register(subparsers) -> None:
     stop.add_argument("--json", action="store_true", help="print JSON")
     stop.set_defaults(run=run)
 
+    interrupt = actions.add_parser(
+        "interrupt",
+        help="[host] End a fixture run's active turn.",
+        description=(
+            "[host] End the turn a fixture run is running. Waits up to 60 s for "
+            "the turn to settle: exits 0 once it is interrupted, with its "
+            "reason, and otherwise prints the code that ended it. Turns queued "
+            "behind it still run. With no daemon it is refused and nothing is "
+            "stored."
+        ),
+    )
+    interrupt.add_argument("run_id", metavar="RUN_ID", help="run identifier")
+    _add_local_root(interrupt)
+    interrupt.add_argument("--json", action="store_true", help="print JSON")
+    interrupt.set_defaults(run=run)
+
     for name, summary, what in (
         (
             "resume",
@@ -542,21 +558,33 @@ def run(args: argparse.Namespace) -> int:
                     print(_summary(listed))
             return 0
 
-        if args.action == "stop":
+        if args.action in ("stop", "interrupt"):
             if not valid_run_id(args.run_id):
                 raise RunError("invalid_run_id", "run id is invalid")
             layout = _open_layout(args)
             manager = LocalRunManager(layout)
             repo = str(manager.show(args.run_id)["repo"])
             try:
-                RunsAudit(layout).record_stop(run_id=args.run_id, repo=repo)
+                audit_time = RunsAudit(layout).record_control(
+                    action=args.action, run_id=args.run_id, repo=repo
+                )
             except (OSError, ValueError):
                 raise RunError(
                     "audit_unavailable",
                     "audit log could not be written safely",
                 ) from None
-            result = manager.stop(args.run_id)
-            return _emit_result(result, as_json=args.json)
+            if args.action == "stop":
+                return _emit_result(manager.stop(args.run_id), as_json=args.json)
+            result = manager.interrupt(args.run_id, audit_time=audit_time)
+            turn = result["turn"]
+            assert isinstance(turn, dict)
+            print(
+                json.dumps(result)
+                if args.json
+                else f"{args.run_id} turn {turn['seq']} {turn['state']} "
+                f"{turn['reason']}"
+            )
+            return 0
 
         if args.action in ("resume", "message", "steer"):
             steering = args.action == "steer" or (

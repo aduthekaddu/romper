@@ -24,6 +24,7 @@ from romper.runs import (
 )
 from romper.runs.layout import DATABASE, RunsLayout
 from romper.runs.transitions import (
+    Control,
     Delivery,
     NewTurn,
     Outcome,
@@ -33,6 +34,7 @@ from romper.runs.transitions import (
     SnapshotStatus,
     SteerState,
     SteerView,
+    TurnOutcome,
     TurnState,
     TurnView,
 )
@@ -999,7 +1001,7 @@ def _write_outcome(
             raise RunError("store_unavailable", "run has no such turn")
         turn_columns = ["state = ?"]
         turn_params: list[object] = [change.state.value]
-        if at is not None:
+        if at is not None and change.state is not TurnState.INTERRUPTING:
             turn_columns.append(
                 "started_at = ?"
                 if change.state is TurnState.RUNNING
@@ -1935,6 +1937,64 @@ class RunStore:
                 ),
             )
 
+    def request_interrupt(self, *, run_id: str, requested_at: str) -> int:
+        """Mark the active turn interrupting for its driver, and reject its
+        pending steers. Returns the seq of the turn the caller waits on."""
+        with self._write_tx() as conn:
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(view, transitions.InterruptRequested())
+            if isinstance(outcome, Refusal):
+                raise RunError(
+                    outcome.code,
+                    f"run {run_id}: {outcome.message}",
+                    run_id=run_id,
+                    state=None if view.state is None else view.state.value,
+                )
+            assert view.active_turn is not None
+            _write_outcome(
+                conn,
+                run_id=run_id,
+                view=view,
+                outcome=outcome,
+                at=_monotonic_timestamp(conn, run_id, requested_at),
+            )
+            return view.active_turn.seq
+
+    def read_turn(self, run_id: str, seq: int) -> dict[str, object]:
+        with self._read_conn() as conn:
+            row = conn.execute(
+                "SELECT seq, state, reason FROM turns WHERE run_id = ? AND seq = ?",
+                (run_id, seq),
+            ).fetchone()
+            if row is None:
+                raise RunError("store_unavailable", "turn was not found", run_id=run_id)
+            return {
+                "seq": int(row["seq"]),
+                "state": str(row["state"]),
+                "reason": row["reason"],
+            }
+
+    def read_control(self, run_id: str) -> Control:
+        """D6: the driver's one read per poll. A stop outranks an interrupt."""
+        try:
+            with self._read_conn() as conn:
+                row = conn.execute(
+                    "SELECT runs.state AS run_state, turns.state AS turn_state "
+                    "FROM runs LEFT JOIN turns ON turns.run_id = runs.run_id "
+                    "AND turns.state IN ('running', 'interrupting') "
+                    "WHERE runs.run_id = ?",
+                    (run_id,),
+                ).fetchone()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        if row is None or row["run_state"] == RunState.STOPPING:
+            return Control.STOP
+        if row["turn_state"] == TurnState.INTERRUPTING:
+            return Control.INTERRUPT
+        return Control.RUN
+
     def is_stop_requested(self, run_id: str) -> bool:
         try:
             with self._read_conn() as conn:
@@ -2052,7 +2112,7 @@ class RunStore:
         revision_sha: str,
         tree_sha: str,
         finished_at: str,
-        force_stopped: bool = False,
+        turn_outcome: TurnOutcome = TurnOutcome.COMPLETED,
         before_commit: Callable[[], None] | None = None,
     ) -> dict[str, object]:
         if not valid_sha40(revision_sha) or not valid_sha40(tree_sha):
@@ -2060,8 +2120,7 @@ class RunStore:
         with self._write_tx() as conn:
             view = _read_view(conn, run_id)
             outcome = transitions.apply(
-                view,
-                transitions.TurnReported(turn_id=turn_id, stopped=force_stopped),
+                view, transitions.TurnReported(turn_id=turn_id, outcome=turn_outcome)
             )
             if isinstance(outcome, Refusal):
                 raise _refuse(outcome)
@@ -2082,6 +2141,11 @@ class RunStore:
                         effective_finished_at,
                         {
                             "status": outcome.run_state.value,
+                            **(
+                                {}
+                                if outcome.reason is None
+                                else {"reason": outcome.reason}
+                            ),
                             "snapshot_status": "verified",
                             "revision_sha": revision_sha,
                             "tree_sha": tree_sha,

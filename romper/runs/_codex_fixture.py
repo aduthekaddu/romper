@@ -69,6 +69,8 @@ GATE_RELEASE_FILE = "fixture-release.txt"
 # expected turn is not the running one; with the silent marker it never
 # replies.
 STEERS_LOG_FILE = "fixture-steers.jsonl"
+# Each turn/interrupt a turn reads, with the turn it names and this process.
+INTERRUPTS_LOG_FILE = "fixture-interrupts.jsonl"
 STEER_REJECT_FILE = "fixture-steer-reject.txt"
 STEER_SILENT_FILE = "fixture-steer-silent.txt"
 STEER_MISMATCH_MESSAGE = "expected turn id does not match the active turn"
@@ -812,6 +814,10 @@ def _run_gated_turn(
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
             return 1
         if frame.get("method") == "turn/interrupt":
+            try:
+                _log_interrupt(frame)
+            except OSError:
+                return 1
             _send({"jsonrpc": "2.0", "id": frame.get("id"), "result": {}})
             _emit_interrupted(req_id)
             return 0
@@ -824,6 +830,24 @@ def _run_gated_turn(
             continue
         _send_error(frame.get("id"), -32601, "method not found")
         return 1
+
+
+def _log_interrupt(frame: dict[str, object]) -> None:
+    """Log the thread and turn a turn/interrupt names, and this process."""
+    params = frame.get("params")
+    params = params if isinstance(params, dict) else {}
+    previous = _read_marker(INTERRUPTS_LOG_FILE, MAX_TURNS_LOG_BYTES) or b""
+    _write_safe_file(
+        INTERRUPTS_LOG_FILE,
+        previous
+        + _encode_json_line(
+            {
+                "thread_id": params.get("threadId"),
+                "turn_id": params.get("turnId"),
+                "pid": os.getpid(),
+            }
+        ),
+    )
 
 
 def _answer_steer(frame: dict[str, object]) -> None:
@@ -925,6 +949,10 @@ def _run_held_turn(
             method = frame.get("method")
             interrupt_req_id = frame.get("id")
             if method == "turn/interrupt":
+                try:
+                    _log_interrupt(frame)
+                except OSError:
+                    return 1
                 # The interrupt is a request, so it is answered before the
                 # turn it ends.
                 _send({"jsonrpc": "2.0", "id": interrupt_req_id, "result": {}})

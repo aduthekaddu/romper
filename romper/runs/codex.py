@@ -15,12 +15,14 @@ from pathlib import Path
 from typing import IO
 
 from romper.runs import THREAD_MISSING, RunError, launcher, valid_thread_id
-from romper.runs.transitions import WORKER_REJECTED
+from romper.runs.transitions import WORKER_REJECTED, Control, TurnOutcome
 
 _FIXTURE_SCRIPT = Path(__file__).resolve().with_name("_codex_fixture.py")
 FIXTURE_TIMEOUT_SECONDS = 10.0
 BACKGROUND_FIXTURE_TIMEOUT_SECONDS = 50.0
-CANCEL_GRACE_SECONDS = 8.0
+# How long the driver waits for `turn/completed` after it asked the worker to
+# end the turn, before it stops the worker itself.
+CANCEL_GRACE_SECONDS = 10.0
 GROUP_TERM_GRACE_SECONDS = 2.0
 GROUP_REAP_TIMEOUT_SECONDS = 3.0
 STOP_POLL_INTERVAL_SECONDS = 0.05
@@ -39,10 +41,12 @@ NO_ROLLOUT_TEXT = "no rollout"
 # How a turn ends, from the pinned protocol's TurnStatus.
 TURN_COMPLETED = "completed"
 TURN_INTERRUPTED = "interrupted"
-# What this session reports to the driver. The protocol says a cancelled turn
-# was interrupted; for romper a turn romper cancelled is a stopped turn, and
-# the run's own state decides what the run settles as.
-OUTCOME_BY_STATUS = {TURN_COMPLETED: "completed", TURN_INTERRUPTED: "stopped"}
+# What this session reports to the driver for the worker's own report. The
+# run's state then ranks it below a stop, a timeout and an operator interrupt.
+OUTCOME_BY_STATUS = {
+    TURN_COMPLETED: TurnOutcome.COMPLETED,
+    TURN_INTERRUPTED: TurnOutcome.INTERRUPTED,
+}
 # A patch item's own status (PatchApplyStatus). Only a completed patch changed
 # the checkout, so only that one becomes a file.changed event.
 ALLOWED_PATCH_STATUSES = frozenset({"inProgress", "completed", "failed", "declined"})
@@ -57,6 +61,12 @@ class WorkerAbandoned(Exception):
     daemon then settles the run with the recovery table, as a restart after a
     crash would. Nothing about the run is written on this path.
     """
+
+
+def turn_timed_out(started: float, limit: float | None) -> bool:
+    """D7: whether the driver ends this turn for running past its timeout.
+    The decision lives in memory only; the settle writes it."""
+    return limit is not None and time.monotonic() - started >= limit
 
 
 def ensure_codex_fixture_available() -> Path:
@@ -254,6 +264,9 @@ class CodexFixtureSession:
         # The turn the worker says is running. An interrupt names it, so it
         # is known only once the worker has started the turn.
         self.turn_id: str | None = None
+        # True when the worker did not end a turn it was asked to end within
+        # the grace, so the driver stops it: an exit romper caused.
+        self.escalated = False
         self._closed = False
         self._verified_exit = False
 
@@ -354,13 +367,14 @@ class CodexFixtureSession:
         prompt_digest: dict[str, int | str],
         on_event: Callable[[str, dict[str, object]], None],
         on_started: Callable[[], None] | None = None,
-        should_stop: Callable[[], bool] | None = None,
+        read_control: Callable[[], Control] | None = None,
         should_abandon: Callable[[], bool] | None = None,
         claim_steer: Callable[[], tuple[int, dict[str, int | str]] | None]
         | None = None,
         on_steer: Callable[[int, str | None], None] | None = None,
         timeout: float = FIXTURE_TIMEOUT_SECONDS,
-    ) -> str:
+        turn_timeout: float | None = None,
+    ) -> TurnOutcome:
         """Send the turn's input and read the turn to its end.
 
         `on_started` runs once, when the worker reports the turn started: the
@@ -371,6 +385,12 @@ class CodexFixtureSession:
         `claim_steer` for a steer the store has already marked sent and
         writes it as `turn/steer`; `on_steer` gets each reply, with None for
         delivered or the code it was rejected with.
+
+        Each poll reads `read_control` once. A stop or an interrupt, or a turn
+        past `turn_timeout` seconds, sends `turn/interrupt` once; a worker
+        that does not end the turn within the grace is left for the caller to
+        stop, with `escalated` set. Returns how the turn ended: the timeout
+        when the driver decided it, else the worker's own report.
         """
         steers_sent: dict[int, int] = {}
 
@@ -408,22 +428,38 @@ class CodexFixtureSession:
                 },
             )
 
-        def stop_poll() -> bool:
+        timed_out = False
+        next_control_read = 0.0
+
+        def cancel_asked() -> bool:
+            """The driver's own decisions, then at most one control read per
+            poll interval, so a worker that floods frames is read between
+            them without a store read per frame."""
+            nonlocal timed_out, next_control_read
+            if not timed_out and turn_timed_out(started, turn_timeout):
+                timed_out = True
+            if timed_out:
+                return True
+            now = time.monotonic()
+            if read_control is None or now < next_control_read:
+                return False
+            next_control_read = now + STOP_POLL_INTERVAL_SECONDS
+            return read_control() is not Control.RUN
+
+        def control_poll() -> bool:
             abandon_poll()
-            if should_stop is not None and should_stop():
+            if cancel_asked():
                 return True
             send_steers()
             return False
 
-        # While the turn runs, a poll watches for a stop, a shutdown and
-        # steers to send. After a cancel, only the shutdown is left.
-        running_poll: Callable[[], bool] | None = None
-        if should_stop is not None or claim_steer is not None:
-            running_poll = stop_poll
-        elif should_abandon is not None:
-            running_poll = abandon_poll
+        # While the turn runs, a poll watches for a stop, an interrupt, the
+        # timeout, a shutdown and steers to send. After a cancel, only the
+        # shutdown is left.
+        running_poll: Callable[[], bool] = control_poll
         cancelled_poll = abandon_poll if should_abandon is not None else None
-        deadline = time.monotonic() + timeout
+        started = time.monotonic()
+        deadline = started + timeout
         abandon_poll()
         # A stop that is already pending still sends the turn: the run's
         # driver read the run before it spawned this worker, so the turn
@@ -484,12 +520,26 @@ class CodexFixtureSession:
             )
 
         while not (turn_completed and turn_responded):
-            if not cancel_wanted and should_stop is not None and should_stop():
+            if not cancel_wanted and cancel_asked():
                 _want_cancel()
-            frame = self.reader.read_frame(
-                active_deadline,
-                on_poll=running_poll if not cancel_wanted else cancelled_poll,
-            )
+            try:
+                frame = self.reader.read_frame(
+                    active_deadline,
+                    on_poll=running_poll if not cancel_wanted else cancelled_poll,
+                )
+            except RunError as error:
+                if not (
+                    cancel_wanted
+                    and error.code == "worker_timeout"
+                    and self.turn_id is not None
+                ):
+                    raise
+                # The worker kept its turn past the grace. Stopping it is an
+                # exit romper caused, so the turn is not failed for it.
+                self.escalated = True
+                return (
+                    TurnOutcome.TURN_TIMEOUT if timed_out else TurnOutcome.INTERRUPTED
+                )
             if frame is None:
                 _want_cancel()
                 continue
@@ -561,6 +611,8 @@ class CodexFixtureSession:
         if completed_status != response_status or completed_status is None:
             raise RunError("worker_failed", "codex fixture turn status mismatched")
         self._finish_process(active_deadline)
+        if timed_out:
+            return TurnOutcome.TURN_TIMEOUT
         return OUTCOME_BY_STATUS[completed_status]
 
     def _turn_status(self, turn: object, allowed: frozenset[str]) -> str:

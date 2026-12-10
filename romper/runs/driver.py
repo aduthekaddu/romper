@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from romper.runs import (
+    DEFAULT_TURN_TIMEOUT_MINUTES,
     RepoConfig,
     RunError,
     SandboxConfig,
@@ -35,6 +36,9 @@ INVOCATION_WAIT_SECONDS = 5.0
 SCOPE_UNDRAINED = "scope_undrained"
 # Why a resumed run whose checkout no longer holds its snapshot is refused.
 WORKTREE_CHANGED = "worktree_changed"
+# How long one minute of `[runs] turn_timeout` is. The fault driver scales it
+# down, so no test waits a real minute.
+SECONDS_PER_MINUTE = 60.0
 
 
 class LaunchFailed(Exception):
@@ -192,8 +196,10 @@ def drive_turn(
     sandbox: SandboxConfig | None = None,
     stopping: Callable[[], bool] | None = None,
     stop_lock: AbstractContextManager[bool] | None = None,
+    turn_timeout: int = DEFAULT_TURN_TIMEOUT_MINUTES,
 ) -> str:
-    """Run the fixture turn, polling for stop, then snapshot and settle.
+    """Run the fixture turn, polling for a stop, an interrupt and the turn's
+    timeout, then snapshot and settle.
 
     `parent_sha` is the revision this turn builds on: the run's base commit
     for its first turn, and the revision the last verified turn left for a
@@ -276,13 +282,16 @@ def drive_turn(
             prompt_digest=prompt_digest,
             on_event=record_event,
             on_started=record_started,
-            should_stop=lambda: runs.is_stop_requested(run_id),
+            read_control=lambda: runs.read_control(run_id),
             should_abandon=stopping,
             claim_steer=claim_steer,
             on_steer=settle_steer,
             timeout=codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS,
+            turn_timeout=turn_timeout * SECONDS_PER_MINUTE,
         )
-        session.verify_exited()
+        if not session.escalated:
+            # A worker the driver had to stop is reaped below instead.
+            session.verify_exited()
     except RunError as error:
         if started:
             raise
@@ -322,7 +331,7 @@ def drive_turn(
                 revision_sha=snapshot.revision_sha,
                 tree_sha=snapshot.tree_sha,
                 finished_at=clock.now(),
-                force_stopped=(outcome == "stopped"),
+                turn_outcome=outcome,
                 before_commit=publish_refs,
             )
     return str(settled["state"])
@@ -336,6 +345,7 @@ def drive_claimed_run(
     sandbox: SandboxConfig | None = None,
     stopping: Callable[[], bool] | None = None,
     stop_lock: AbstractContextManager[bool] | None = None,
+    turn_timeout: int = DEFAULT_TURN_TIMEOUT_MINUTES,
 ) -> None:
     """Build a claimed run's workspace, then drive its turns: the claimed
     one, and each turn queued behind it, on the checkout the turn before it
@@ -429,6 +439,7 @@ def drive_claimed_run(
                 sandbox=sandbox,
                 stopping=stopping,
                 stop_lock=stop_lock,
+                turn_timeout=turn_timeout,
             )
             if settled != RunState.STARTING:
                 return
