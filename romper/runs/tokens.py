@@ -139,12 +139,6 @@ class RunsTokens:
             return None
         return parse_record(name, raw)
 
-    def read(self, name: str) -> Grant | None:
-        """One record by name, or None when it is missing or refused."""
-        if not isinstance(name, str) or not NAME.fullmatch(name):
-            return None
-        return self._read(self.directory / f"{name}{SUFFIX}")
-
     def grants(self) -> list[Grant]:
         """Every record that passes the rules, by name. A refused record is
         skipped and never stops another from being read."""
