@@ -38,10 +38,13 @@ put() {
 # would load to stdout. The stand-in writes a transform of the file it was
 # given, so a test says whether the policy the kernel holds is the one that
 # file compiles to by writing that transform's sha256 under the policy
-# directory, or another hash for a policy from somewhere else.
+# directory, or another hash for a policy from somewhere else. A hash in
+# $T/loads-meanwhile is a policy someone loads while the compile runs.
 apparmor_parser() {
   printf 'apparmor_parser %s\n' "$*" >> "$T/calls"
   [[ " $* " != *" -S "* ]] || { printf 'compiled '; cat "${@: -1}"; }
+  [[ " $* " != *" -S "* || ! -e $T/loads-meanwhile ]] ||
+    cp "$T/loads-meanwhile" "$T/policy/romper-run-bwrap.3/raw_sha256"
 }
 # install -o and -g need root. The test records what the step asked for and
 # lets the real install create the path with the real mode.
