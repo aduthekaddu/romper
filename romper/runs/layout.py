@@ -45,6 +45,9 @@ RUN_USER = "romper-run"
 HOST_RUN_DIR_MODE = 0o710
 # The two directories a worker writes. Nothing else of the host is in its reach.
 WORKER_DIR_MODE = 0o700
+# The installed sandbox copy: the trusted user owns it, the run group may run
+# it, and no other account may read, write or run it (D2).
+SANDBOX_BINARY_MODE = 0o750
 # A worktree deeper than this is refused rather than walked.
 MAX_WORKER_TREE_DEPTH = 64
 # What a refusal tells the operator to do about a shared-write repository.
@@ -68,6 +71,8 @@ _HOST_SETTINGS_PARTS = ("etc", "romper", "romper.toml")
 # The bubblewrap copy B17 installs, and the cgroup tree a run scope lives in.
 _HOST_SANDBOX_PARTS = ("opt", "romper", "libexec", "romper-run-bwrap")
 _HOST_CGROUP_PARTS = ("sys", "fs", "cgroup")
+# The only host directory a worker's sandbox mounts.
+_USR_DIR = "usr"
 
 
 class RunsMode(Enum):
@@ -110,9 +115,11 @@ def lock_is_held(fd: int) -> bool:
 
 
 def _open_lock_file(dir_fd: int, name: str, *, create: bool) -> int:
+    # Read only: a lock needs no write access, and a worker inherits the run's
+    # lock descriptor, so a writable one would let it change a root-only file.
     fd = os.open(
         name,
-        os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_CREAT if create else 0),
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_CREAT if create else 0),
         0o600,
         dir_fd=dir_fd,
     )
@@ -171,24 +178,37 @@ def _worker_entries(dir_fd: int, path: Path) -> list[tuple[str, bool]]:
         for entry in scan:
             if entry.is_dir(follow_symlinks=False):
                 entries.append((entry.name, True))
-            elif entry.is_file(follow_symlinks=False):
-                entries.append((entry.name, False))
-            else:
+            elif not entry.is_file(follow_symlinks=False):
                 raise RunError(
                     "store_unavailable",
                     f"{path / entry.name} is neither a directory nor a regular "
                     "file, so it cannot be handed to the run account",
                 )
+            elif entry.stat(follow_symlinks=False).st_nlink != 1:
+                # A second name for the same file, so giving this one away
+                # would give away a file outside the run as well.
+                raise RunError(
+                    "store_unavailable",
+                    f"{path / entry.name} is a hard link, so it cannot be "
+                    "handed to the run account",
+                )
+            else:
+                entries.append((entry.name, False))
     return entries
 
 
 def _give_tree(dir_fd: int, path: Path, uid: int, gid: int, depth: int = 0) -> None:
-    """Give one directory and everything under it to the run account."""
+    """Give one directory and everything under it to the run account, the
+    contents before the directory that holds them.
+
+    A directory the run account owns is a directory it can write, and only the
+    directory above it keeps it out. So each directory is given away last, when
+    nothing is left inside to plant a hard link beside.
+    """
     if depth > MAX_WORKER_TREE_DEPTH:
         raise RunError(
             "store_unavailable", f"{path} is too deep to hand to the run account"
         )
-    os.fchown(dir_fd, uid, gid)
     for name, is_dir in _worker_entries(dir_fd, path):
         if not is_dir:
             os.chown(name, uid, gid, dir_fd=dir_fd, follow_symlinks=False)
@@ -198,6 +218,7 @@ def _give_tree(dir_fd: int, path: Path, uid: int, gid: int, depth: int = 0) -> N
             _give_tree(child_fd, path / name, uid, gid, depth + 1)
         finally:
             os.close(child_fd)
+    os.fchown(dir_fd, uid, gid)
 
 
 def _check_given_tree(
@@ -296,6 +317,15 @@ class RunsLayout:
                 f"the run account {run_user} does not exist, so a host run has "
                 "no account to run as",
             ) from None
+        if account.pw_uid == 0 or account.pw_gid == 0:
+            # A worker runs as this account, inside the sandbox and, for the
+            # snapshot walk, around it. With uid or gid 0 it would run with the
+            # trusted user's own power instead (B19).
+            raise RunError(
+                "sandbox_unavailable",
+                f"the run account {run_user} is root, so a host run has no "
+                "account of its own to run as",
+            )
         root_fd = _open_host_root(root, trusted_uid)
         try:
             layout = cls(
@@ -343,11 +373,65 @@ class RunsLayout:
         namespace, and only root and the run account may run it."""
         return self.root.joinpath(*_HOST_SANDBOX_PARTS)
 
+    def check_sandbox_binary(self) -> None:
+        """Prove the installed sandbox copy is the file D2 describes, before
+        the trusted user runs it.
+
+        The trusted user runs this binary twice for every host run, first to
+        read its `--help` and then to start the chain, both times before the
+        uid switch. So a copy, or any directory above it, that another account
+        may write is a way to have that account's code run as the trusted user.
+        """
+        parts = _HOST_SANDBOX_PARTS
+        try:
+            parent_fd = self.open_dir_chain(self.root_fd, parts[:-1])
+        except OSError as error:
+            self._refuse_sandbox_binary(error)
+        try:
+            fd = os.open(
+                _safe_component(parts[-1]),
+                os.O_RDONLY | os.O_NOFOLLOW,
+                dir_fd=parent_fd,
+            )
+            try:
+                info = os.fstat(fd)
+                entry = os.lstat(parts[-1], dir_fd=parent_fd)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != self.trusted_uid
+                    or info.st_gid != self.run_gid
+                    or stat.S_IMODE(info.st_mode) != SANDBOX_BINARY_MODE
+                    or (entry.st_dev, entry.st_ino) != (info.st_dev, info.st_ino)
+                ):
+                    self._refuse_sandbox_binary(None)
+            finally:
+                os.close(fd)
+        except OSError as error:
+            self._refuse_sandbox_binary(error)
+        finally:
+            os.close(parent_fd)
+
+    def _refuse_sandbox_binary(self, cause: object) -> NoReturn:
+        raise RunError(
+            "sandbox_unavailable",
+            f"{self.sandbox_binary} must be a regular file owned by uid "
+            f"{self.trusted_uid} with group {self.run_user} and mode "
+            f"{oct(SANDBOX_BINARY_MODE)}, under directories only that user can "
+            "write, so a host run has no sandbox it can trust. Run setup again."
+            + (f": {cause}" if cause is not None else ""),
+        )
+
     @property
     def cgroup_root(self) -> Path:
         """Where the host's cgroup tree is mounted (host mode only), so the
         scope helper can read a run scope's own `cgroup.events`."""
         return self.root.joinpath(*_HOST_CGROUP_PARTS)
+
+    @property
+    def usr_dir(self) -> Path:
+        """The one host directory a worker's sandbox mounts (host mode only).
+        The launcher reads it to refuse what it must not carry inside."""
+        return self.root / _USR_DIR
 
     @property
     def git_ceiling(self) -> Path:
@@ -661,6 +745,10 @@ class RunsLayout:
         ):
             self._refuse_run_path(run_dir)
         rel_parts = run_dir.relative_to(self.root).parts
+        # The whole path, not only its last part: another path that ends in the
+        # same run id names a directory that is not this run's.
+        if run_dir != self.run_dir(rel_parts[-1]):
+            self._refuse_run_path(run_dir)
         try:
             expected = os.fstat(run_dir_fd)
         except OSError:

@@ -19,6 +19,7 @@ worker, so the daemon holds one handle for it and the scope owns the tree.
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -53,6 +54,8 @@ SANDBOX_ENV = {
     "LC_ALL": "C",
 }
 HELP_TIMEOUT_SECONDS = 10.0
+# A /usr with more entries than this is refused rather than walked.
+MAX_SANDBOX_MOUNT_ENTRIES = 4_000_000
 
 
 def check_sandbox_available(sandbox: SandboxConfig) -> None:
@@ -94,10 +97,10 @@ class WorkerLaunch:
 
     bwrap: Path
     scope: scopes.ScopeRecord | None = None
-    run_user: str = ""
+    run_ids: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
-        if (self.scope is None) != (self.run_user == ""):
+        if (self.scope is None) != (self.run_ids is None):
             raise ValueError("only a host launch has a scope and a run account")
 
 
@@ -107,8 +110,18 @@ def local_launch(sandbox: SandboxConfig | None) -> WorkerLaunch | None:
 
 def host_launch(layout: RunsLayout, scope: scopes.ScopeRecord) -> WorkerLaunch:
     return WorkerLaunch(
-        bwrap=layout.sandbox_binary, scope=scope, run_user=layout.run_user
+        bwrap=layout.sandbox_binary, scope=scope, run_ids=run_ids(layout)
     )
+
+
+def run_ids(layout: RunsLayout) -> tuple[int, int]:
+    """The run account's user and group id, as the layout resolved them once.
+    The uid switch takes numbers, so no name is looked up a second time: a
+    `romper-run` group whose id differed from the account's primary group
+    would leave the worker unable to reach the directories it was given."""
+    if layout.run_gid is None:
+        raise ValueError("only a host layout has a run account")
+    return (layout.worker_uid, layout.run_gid)
 
 
 def check_worker_launch(layout: RunsLayout) -> None:
@@ -118,14 +131,11 @@ def check_worker_launch(layout: RunsLayout) -> None:
     installed sandbox copy, the uid switch and systemd."""
     if layout.mode is RunsMode.LOCAL:
         return
-    binary = layout.sandbox_binary
-    if not binary.is_file() or binary.is_symlink():
-        raise RunError(
-            "sandbox_unavailable",
-            f"the run sandbox {binary} is missing, so a host run has no sandbox "
-            "to start. Run setup again.",
-        )
-    check_sandbox_available(SandboxConfig(bwrap=binary))
+    # The trusted executable first: the two runs of the binary below happen as
+    # the trusted user, before the uid switch.
+    layout.check_sandbox_binary()
+    check_sandbox_available(SandboxConfig(bwrap=layout.sandbox_binary))
+    check_sandbox_mounts(layout)
     if not os.access(SETPRIV, os.X_OK):
         raise RunError(
             "sandbox_unavailable",
@@ -141,12 +151,71 @@ def check_worker_launch(layout: RunsLayout) -> None:
         )
 
 
-def setpriv_argv(run_user: str) -> list[str]:
+def check_sandbox_mounts(layout: RunsLayout) -> None:
+    """Refuse the one host directory the sandbox mounts while it holds a path
+    name socket.
+
+    `/usr` is the whole of the host inside a worker's sandbox: everything else
+    it sees is its own two directories, a fresh `/proc`, `/dev` and `/tmp`.
+    A path name socket in there is a host endpoint the worker can reach, which
+    `--unshare-net` does not stop, because the abstract namespace belongs to
+    the network namespace and a path name socket does not. A read-only mount
+    does not stop it either: `connect` asks the socket's own permissions.
+
+    Only the trusted user can write under `/usr`, so the walk happens once per
+    launch and not again while the worker runs.
+    """
+    path = layout.usr_dir
+    found = _first_socket(path)
+    if found is not None:
+        raise RunError(
+            "sandbox_unavailable",
+            f"{found} is a socket under {path}, which every worker sandbox "
+            "mounts, so a run worker could reach a host service through it. "
+            "Remove it, then start the run daemon again.",
+        )
+
+
+def _first_socket(root: Path) -> Path | None:
+    """The first path name socket under this directory, or None. It follows no
+    symbolic link and reads a directory entry's type, so a tree of regular
+    files and directories costs one pass and no stat call."""
+    pending = [root]
+    seen = 0
+    while pending:
+        current = pending.pop()
+        try:
+            scan = os.scandir(current)
+        except OSError:
+            continue
+        with scan:
+            for entry in scan:
+                seen += 1
+                if seen > MAX_SANDBOX_MOUNT_ENTRIES:
+                    raise RunError(
+                        "sandbox_unavailable",
+                        f"{root} holds more than {MAX_SANDBOX_MOUNT_ENTRIES} "
+                        "entries, so a run worker's mounts cannot be checked",
+                    )
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                    elif entry.is_symlink() or entry.is_file(follow_symlinks=False):
+                        continue
+                    elif stat.S_ISSOCK(entry.stat(follow_symlinks=False).st_mode):
+                        return Path(entry.path)
+                except OSError:
+                    continue
+    return None
+
+
+def setpriv_argv(ids: tuple[int, int]) -> list[str]:
     """The uid switch between the scope and the sandbox."""
+    uid, gid = ids
     return [
         SETPRIV,
-        f"--reuid={run_user}",
-        f"--regid={run_user}",
+        f"--reuid={uid}",
+        f"--regid={gid}",
         "--clear-groups",
         "--inh-caps=-all",
         "--no-new-privs",
@@ -205,9 +274,9 @@ def worker_argv(
         "-B",
         FIXTURE_MOUNT,
     ]
-    if launch.scope is None:
+    if launch.scope is None or launch.run_ids is None:
         return inner
-    return scopes.launch_argv(launch.scope, [*setpriv_argv(launch.run_user), *inner])
+    return scopes.launch_argv(launch.scope, [*setpriv_argv(launch.run_ids), *inner])
 
 
 def walker_argv(
@@ -232,7 +301,7 @@ def walker_argv(
             *limits,
         ]
     return [
-        *setpriv_argv(layout.run_user),
+        *setpriv_argv(run_ids(layout)),
         *sandbox_argv(layout.sandbox_binary),
         "--ro-bind-fd",
         str(worktree_fd),
