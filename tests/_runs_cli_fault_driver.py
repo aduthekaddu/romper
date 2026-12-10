@@ -335,9 +335,10 @@ def _install_clear_refs_fails(observer_path: Path) -> None:
         run_dir: object,
         revision_sha: object,
         layout: object,
+        **kwargs: object,
     ) -> None:
         if revision_sha is not None:
-            original_clear(run_dir_fd, run_dir, revision_sha, layout)  # type: ignore[arg-type]
+            original_clear(run_dir_fd, run_dir, revision_sha, layout, **kwargs)  # type: ignore[arg-type]
             return
         _append_observer_line(observer_path, {"fault": "clear_refs_fails"})
         raise RunError("git_failed", "could not clear unsettled snapshot references")

@@ -2344,8 +2344,9 @@ def clear_snapshot_refs(
     previous_revision: str | None = None,
 ) -> None:
     """Undo a publish whose settle did not commit: this turn's ref goes, and
-    `latest` goes back to the revision the committed row still names. With no
-    revision, every published ref of this turn goes, whatever it names.
+    `latest` goes back to `previous_revision`, the revision the committed row
+    still names, or goes too when there is none. With a revision, only refs
+    that name it change; with none, the refs change whatever they name.
 
     Each change names the commit its ref holds, so a ref that changed since
     the read is refused instead of lost.
@@ -2372,12 +2373,11 @@ def clear_snapshot_refs(
             continue
         if revision_sha is not None and oid != revision_sha:
             continue
-        if (
-            ref_name == SNAPSHOT_REF_LATEST
-            and revision_sha is not None
-            and previous_revision is not None
-        ):
-            tx_lines.append(f"update {SNAPSHOT_REF_LATEST} {previous_revision} {oid}")
+        if ref_name == SNAPSHOT_REF_LATEST and previous_revision is not None:
+            if oid != previous_revision:
+                tx_lines.append(
+                    f"update {SNAPSHOT_REF_LATEST} {previous_revision} {oid}"
+                )
         else:
             tx_lines.append(f"delete {ref_name} {oid}")
     if not tx_lines:

@@ -352,28 +352,32 @@ def _settle_run(
         return
     try:
         run_dir = layout.run_dir(run.run_id)
-        if run.revision_sha is None:
-            try:
-                # A published ref of a run whose row names no revision is a
-                # snapshot no row claims: an earlier attempt published it and
-                # died before its commit. It goes before the retry, which
-                # could not publish over it (#51). A run that resumed from a
-                # verified revision keeps the refs its committed rows name.
-                worktree.clear_snapshot_refs(run_dir_fd, run_dir, None, layout)
-            except (RunError, OSError):
-                # They could not be deleted, so the store still holds refs no
-                # row names. The run fails closed with that as its reason,
-                # rather than one that reads like a settle which cleaned up
-                # after itself.
-                _settle(
-                    runs,
-                    audit,
-                    run,
-                    drain=drain,
-                    snapshot=Snapshot.FAILED,
-                    reason=STALE_REFS_REASON,
-                )
-                return
+        try:
+            # A published ref of an active turn names a snapshot no committed
+            # row claims: an earlier attempt published it and died before its
+            # commit. So this turn's ref goes, and `latest` goes back to the
+            # revision the run's row names, before the retry publishes (#51).
+            worktree.clear_snapshot_refs(
+                run_dir_fd,
+                run_dir,
+                None,
+                layout,
+                turn_seq=run.turn_seq,
+                previous_revision=run.revision_sha,
+            )
+        except (RunError, OSError):
+            # They could not be put back, so the store still holds refs no
+            # row names. The run fails closed with that as its reason, rather
+            # than one that reads like a settle which cleaned up after itself.
+            _settle(
+                runs,
+                audit,
+                run,
+                drain=drain,
+                snapshot=Snapshot.FAILED,
+                reason=STALE_REFS_REASON,
+            )
+            return
         try:
             snapshot = worktree.capture_snapshot(
                 run_dir_fd,
