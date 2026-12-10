@@ -16,7 +16,8 @@ Four rules hold for every outcome, so no cell of the table can forget one:
   `pending` ones `rejected(turn_ended)`, `sent` ones `rejected(no_reply)`.
 * W3. A run that enters a settled state turns every remaining `queued` turn
   into `stopped(<run reason>)`.
-* W4. `resumable` is 1 exactly when the run then has a verified revision.
+* W4. `resumable` is 1 exactly when the run then has a verified revision and
+  the settle was neither a drain nor a snapshot failure.
 """
 
 from dataclasses import dataclass
@@ -371,17 +372,19 @@ def _settled(
         for steer in view.steers
         if steer.state in (SteerState.PENDING, SteerState.SENT)
     )
-    # W4: a run is resumable exactly when it then has a verified revision.
-    verified = (
-        view.has_verified_revision
-        if snapshot_status is None
-        else snapshot_status is SnapshotStatus.VERIFIED
+    # W4: a run is resumable exactly when it then has a verified revision and
+    # this settle was not a drain or snapshot failure. A failure with no
+    # snapshot cannot say what the worktree holds, so it fails closed; a
+    # revision an earlier turn verified is still the run's and is kept.
+    keeps_revision = (
+        view.has_verified_revision or snapshot_status is SnapshotStatus.VERIFIED
     )
+    resumable = keeps_revision and snapshot_status is not SnapshotStatus.FAILED
     return Outcome(
         run_state=run_state,
         snapshot_status=snapshot_status,
-        resumable=1 if verified else 0,
-        clears_revision=run_state is RunState.FAILED,
+        resumable=1 if resumable else 0,
+        clears_revision=not keeps_revision,
         reason=reason,
         turns=turns + cancelled,
         steers=steers,
@@ -456,6 +459,51 @@ def _start_turn(view: RunView, event: TurnStarted) -> Outcome | Refusal:
     )
 
 
+def _queue_turn(view: RunView) -> Outcome | Refusal:
+    """Another turn of this run, asked for by `message` or `resume`.
+
+    On a settled run both mean the same thing: the run goes back to queued
+    with one more turn, and its worktree flag is cleared so the next claim
+    checks the checkout before a worker writes to it. C6 adds the cell that
+    queues a turn behind one that is already running.
+    """
+    if view.state is RunState.STOPPING:
+        return Refusal("run_stopping", "run is stopping")
+    if view.state in ACTIVE_RUN_STATES:
+        return Refusal("run_active", "run is still active")
+    if not view.resumable:
+        return Refusal("run_not_resumable", "run cannot be resumed")
+    return Outcome(
+        run_state=RunState.QUEUED,
+        worktree_ready=0,
+        new_turn=NewTurn(state=TurnState.QUEUED, delivery=Delivery.RESUME),
+        events=("run.queued",),
+    )
+
+
+def _fail_launch(view: RunView, event: StartFailed) -> Outcome | Refusal:
+    """A launch that failed before its worker accepted the turn's input.
+
+    A failure the driver detected ranks above a stop that arrived first, so
+    the run reports the code that ended the launch either way.
+    """
+    if view.state not in ACTIVE_RUN_STATES:
+        return Refusal("store_unavailable", "run settled before its launch failed")
+    turn = view.launching_turn
+    if turn is None or turn.turn_id != event.turn_id:
+        return Refusal("invalid_transition", "run has no launching turn")
+    return _settled(
+        view,
+        run_state=RunState.FAILED,
+        snapshot_status=(
+            SnapshotStatus.VERIFIED
+            if event.snapshot is Snapshot.VERIFIED
+            else SnapshotStatus.FAILED
+        ),
+        reason=event.code,
+    )
+
+
 def _request_stop(view: RunView) -> Outcome | Refusal:
     state = view.state
     if state is RunState.QUEUED:
@@ -516,10 +564,15 @@ def apply(view: RunView, event: Event) -> Outcome | Refusal:
             return Refusal(
                 "store_unavailable", "run state changed before its worktree was ready"
             )
+        if view.worktree_ready:
+            # The flag moves only from 0, so a check whose run was re-queued
+            # by a resume in between cannot mark the new checkout ready.
+            return Refusal("invalid_transition", "run worktree is already ready")
         return Outcome(worktree_ready=1)
-    if isinstance(event, TurnQueued | StartFailed):
-        # C5 answers these. Until then nothing may act on them.
-        return Refusal("invalid_transition", "event is not supported yet")
+    if isinstance(event, TurnQueued):
+        return _queue_turn(view)
+    if isinstance(event, StartFailed):
+        return _fail_launch(view, event)
     if isinstance(event, TurnStarted):
         return _start_turn(view, event)
     if isinstance(event, StopRequested):

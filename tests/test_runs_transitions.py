@@ -243,7 +243,7 @@ MATRIX: dict[str, dict[str, str]] = {
     "starting": {
         "created": "refuse:run_exists",
         "claimed": "refuse:not_queued",
-        "worktree_verified": "worktree",
+        "worktree_verified": "refuse:invalid_transition",
         "turn_started": "run:running",
         "stop_requested": "run:stopping",
         "turn_reported": "refuse:store_unavailable",
@@ -269,7 +269,7 @@ MATRIX: dict[str, dict[str, str]] = {
     "stopping": {
         "created": "refuse:run_exists",
         "claimed": "refuse:not_queued",
-        "worktree_verified": "worktree",
+        "worktree_verified": "refuse:invalid_transition",
         "turn_started": "refuse:invalid_transition",
         "stop_requested": "unchanged",
         "turn_reported": "run:stopped",
@@ -431,6 +431,20 @@ def test_worktree_verified_only_moves_the_flag_once() -> None:
     result = apply(view, WorktreeVerified())
     assert isinstance(result, Refusal)
     assert result.code == "invalid_transition"
+
+
+@pytest.mark.parametrize("state", ("starting", "stopping"))
+def test_worktree_verified_moves_the_flag_from_zero(state: str) -> None:
+    """The move itself, for both run states a check can finish in."""
+    view = RunView(
+        state=RunState(state),
+        worktree_ready=False,
+        queued_turns=(_turn(TurnState.QUEUED),),
+    )
+    result = apply(view, WorktreeVerified())
+    assert isinstance(result, Outcome)
+    assert result.worktree_ready == 1
+    assert result.run_state is None
 
 
 def test_start_failed_keeps_a_verified_snapshot_resumable() -> None:
