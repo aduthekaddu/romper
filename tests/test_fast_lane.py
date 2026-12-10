@@ -8,6 +8,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from _firewall_step import DIE, firewall_program, write_plan_stub
 
 ROOT = Path(__file__).resolve().parents[1]
 FAST_UNIT = ROOT / "remote/units/romper-stream-fast.service"
@@ -127,7 +128,7 @@ def test_firewall_renders_fast_lane_guards_for_configured_ports(tmp_path, enable
         }
     ).env()
     (tmp_path / "lib.sh").write_text(
-        "TABLE='nft inet romper'\n"
+        DIE + "TABLE='nft inet romper'\n"
         "id() { if [[ $2 == romper ]]; then echo 1500; else echo 1501; fi; }\n"
         "port_free() { :; }\n"
         "own() { :; }\n"
@@ -137,7 +138,7 @@ def test_firewall_renders_fast_lane_guards_for_configured_ports(tmp_path, enable
         "nft() { [[ $1 == -c && $2 == -f && -s $3 ]]; }\n"
     )
     result = subprocess.run(
-        ["bash", str(ROOT / "remote/install.d/40-firewall.sh")],
+        ["bash", "-c", firewall_program(tmp_path, write_plan_stub(tmp_path))],
         env=os.environ
         | env
         | {"ROMPER_REMOTE": str(tmp_path), "ROMPER_RUN": str(tmp_path)},

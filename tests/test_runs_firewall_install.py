@@ -14,6 +14,14 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _firewall_step import (
+    DIE,
+    FIREWALL,
+    RUN_UID,
+    firewall_program,
+    loaded_path,
+    write_plan_stub,
+)
 
 from romper.runs.egress import (
     DIGEST_MARKER,
@@ -22,18 +30,16 @@ from romper.runs.egress import (
     render_nft,
 )
 
-ROOT = Path(__file__).resolve().parent.parent
-FIREWALL = ROOT / "remote/install.d/40-firewall.sh"
 # The one harness that runs the step: tests/_firewall_step.py.
 HARNESS = "_firewall_step"
-RUN_UID = 1502
 
 # Stand-ins for the lib.sh helpers that 40-firewall.sh calls. Each account has
 # its own uid, so a rule written for the wrong account shows up. put, install
 # and the loaded file are real, so each test reads back what the step wrote.
-STUBS = r"""
+STUBS = (
+    DIE
+    + r"""
 TABLE='nft inet romper'
-die() { printf 'romper: %s\n' "$*" >&2; exit 1; }
 id() {
   case $2 in
     romper) echo 1500 ;;
@@ -60,6 +66,7 @@ systemctl() {
 }
 nft() { [[ $1 == -c && $2 == -f && -s $3 ]]; }
 """
+)
 
 # The rules the firewall step saved before the romper-run guards and the
 # egress plan, without comment lines.
@@ -132,34 +139,11 @@ def run_firewall(
     elif (tmp_path / "load-fails").exists():
         (tmp_path / "load-fails").unlink()
     plan = _plan(listed or [], routes or [])
-    (tmp_path / "plan.nft").write_text(render_nft(plan, run_uid=RUN_UID))
-    stub = tmp_path / "romper"
-    stub.write_text(
-        "#!/usr/bin/env bash\n"
-        f'printf "romper %s\\n" "$*" >> "{tmp_path}/calls"\n'
-        f"[[ ! -e {tmp_path}/plan-fails ]] || exit 1\n"
-        f'cat "{tmp_path}/plan.nft"\n'
-    )
-    stub.chmod(0o755)
+    stub = write_plan_stub(tmp_path, render_nft(plan, run_uid=RUN_UID))
     if plan_fails:
         (tmp_path / "plan-fails").touch()
-    # No flag or environment variable moves a host path, so the test rewrites
-    # the two paths the step names and leaves the rest of it alone.
-    assert FIREWALL.is_file(), f"{FIREWALL} does not exist"
-    program = (
-        FIREWALL.read_text()
-        .replace("romper=/opt/romper/bin/romper", f"romper={stub}")
-        .replace(
-            "loaded=/etc/romper/nftables.nft", f"loaded={tmp_path}/etc/nftables.nft"
-        )
-    )
-    code = "\n".join(
-        line for line in program.splitlines() if not line.lstrip().startswith("#")
-    )
-    for outside in ("/opt/romper", "/etc/romper"):
-        assert outside not in code, f"the step still names {outside}"
     result = subprocess.run(
-        ["bash", "-c", program],
+        ["bash", "-c", firewall_program(tmp_path, stub)],
         env=os.environ
         | {
             "T": str(tmp_path),
@@ -179,7 +163,7 @@ def run_firewall(
 
 
 def _loaded(tmp_path: Path) -> str:
-    path = tmp_path / "etc" / "nftables.nft"
+    path = loaded_path(tmp_path)
     return path.read_text() if path.is_file() else ""
 
 
