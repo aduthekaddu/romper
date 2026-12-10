@@ -7,6 +7,7 @@ renderer and read back where each line landed. The loaded file is a path under
 the test's own root, so the keep-and-restore order can be read back too.
 """
 
+import ast
 import ipaddress
 import os
 import subprocess
@@ -23,6 +24,8 @@ from romper.runs.egress import (
 
 ROOT = Path(__file__).resolve().parent.parent
 FIREWALL = ROOT / "remote/install.d/40-firewall.sh"
+# The one harness that runs the step: tests/_firewall_step.py.
+HARNESS = "_firewall_step"
 RUN_UID = 1502
 
 # Stand-ins for the lib.sh helpers that 40-firewall.sh calls. Each account has
@@ -391,3 +394,29 @@ def test_setup_without_runs_writes_empty_resolver_sets(tmp_path, listed):
     # The refusals never depend on a resolver being listed.
     assert f"{_v4(168, 63, 129, 16)}/32" in loaded
     assert f"meta skuid {RUN_UID} ip daddr @run_onlink4 counter reject" in loaded
+
+
+def test_every_test_that_runs_the_step_moves_its_host_paths():
+    """The step names two paths of an installed host: the romper binary it
+    asks for the plan, and the ruleset it loads and keeps a copy of. A test
+    that runs the step as it stands reaches both on this host, so every test
+    that runs it goes through `_firewall_step`, which moves the two paths
+    under the test's own root and refuses what is left behind.
+    """
+    # The installer's list of steps names this one; that test runs nothing.
+    names_only = {"test_node.py"}
+    reached = []
+    for path in sorted(Path(__file__).parent.glob("test_*.py")):
+        text = path.read_text(encoding="utf-8")
+        if path.name in names_only or FIREWALL.name not in text:
+            continue
+        # The import, read from the syntax, so naming the harness in a
+        # comment or a string is no answer.
+        imported = any(
+            node.module == HARNESS
+            for node in ast.walk(ast.parse(text, filename=path.name))
+            if isinstance(node, ast.ImportFrom)
+        )
+        if not imported:
+            reached.append(path.name)
+    assert reached == []
