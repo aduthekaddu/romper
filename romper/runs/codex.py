@@ -350,10 +350,18 @@ class CodexFixtureSession:
         *,
         prompt_digest: dict[str, int | str],
         on_event: Callable[[str, dict[str, object]], None],
+        on_started: Callable[[], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
         should_abandon: Callable[[], bool] | None = None,
         timeout: float = FIXTURE_TIMEOUT_SECONDS,
     ) -> str:
+        """Send the turn's input and read the turn to its end.
+
+        `on_started` runs once, when the worker reports the turn started: the
+        worker has accepted the input, so the turn is its own from then on. A
+        failure before that is a failed launch, not a failed turn.
+        """
+
         def abandon_poll() -> bool:
             """Raise as soon as the daemon is shutting down. The turn is
             abandoned rather than cancelled, because a cancelled turn settles
@@ -376,10 +384,10 @@ class CodexFixtureSession:
         cancelled_poll = abandon_poll if should_abandon is not None else None
         deadline = time.monotonic() + timeout
         abandon_poll()
-        if should_stop is not None and should_stop():
-            self._finish_process(min(deadline, time.monotonic() + CANCEL_GRACE_SECONDS))
-            return "stopped"
-
+        # A stop that is already pending still sends the turn: the run's
+        # driver read the run before it spawned this worker, so the turn
+        # starts and the loop below interrupts it as soon as the worker names
+        # it.
         _send_frame(
             self.proc,
             {
@@ -482,15 +490,24 @@ class CodexFixtureSession:
                 turn_id = turn.get("id") if isinstance(turn, dict) else None
                 if not isinstance(turn_id, str) or not turn_id:
                     raise RunError("worker_failed", "codex fixture turn/started failed")
+                first_start = self.turn_id is None
                 self.turn_id = turn_id
+                if first_start and on_started is not None:
+                    on_started()
                 _flush_cancel()
             elif method == "item/completed":
+                if self.turn_id is None:
+                    raise RunError(
+                        "worker_failed", "codex fixture sent an item before its turn"
+                    )
                 self._read_item(params, on_event)
             elif method == "turn/completed":
                 turn = params.get("turn")
                 completed_status = self._turn_status(turn, allowed_statuses)
                 turn_completed = True
 
+        if self.turn_id is None:
+            raise RunError("worker_failed", "codex fixture never started the turn")
         if completed_status != response_status or completed_status is None:
             raise RunError("worker_failed", "codex fixture turn status mismatched")
         self._finish_process(active_deadline)

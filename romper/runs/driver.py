@@ -229,19 +229,24 @@ def drive_turn(
                 runs.record_scope_invocation_id(
                     run_id=run_id, turn_id=turn_id, invocation_id=invocation_id
                 )
-        runs.mark_running(
-            run_id=run_id,
-            turn_id=turn_id,
-            turn_seq=turn_seq,
-            delivery=delivery,
-            started_at=clock.now(),
-            base_sha=base_sha,
-            message_at=clock.now(),
-            prompt_digest=prompt_digest,
-            thread_id=session.thread_id,
-        )
-        # From here the turn is the worker's, so a failure is the turn's own.
-        started = True
+        opened_thread = session.thread_id
+
+        def record_started() -> None:
+            # The worker accepted the input, so the turn is its own from here,
+            # and a failure is the turn's own.
+            nonlocal started
+            runs.mark_running(
+                run_id=run_id,
+                turn_id=turn_id,
+                turn_seq=turn_seq,
+                delivery=delivery,
+                started_at=clock.now(),
+                base_sha=base_sha,
+                message_at=clock.now(),
+                prompt_digest=prompt_digest,
+                thread_id=opened_thread,
+            )
+            started = True
 
         def record_event(event_type: str, payload: dict[str, object]) -> None:
             runs.append_event(
@@ -255,6 +260,7 @@ def drive_turn(
         outcome = session.run_turn(
             prompt_digest=prompt_digest,
             on_event=record_event,
+            on_started=record_started,
             should_stop=lambda: runs.is_stop_requested(run_id),
             should_abandon=stopping,
             timeout=codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS,
