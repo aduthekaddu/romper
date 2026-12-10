@@ -85,7 +85,8 @@ def register(subparsers) -> None:
         help=(
             f"wait up to {CREATE_WAIT_TIMEOUT_SECONDS:.0f} s for the run to "
             "settle and print it; exits 0 only for a completed run, and "
-            "otherwise exits 1 with the code that ended the wait: run_stopped, "
+            "otherwise prints the run as JSON, with or without --json, and "
+            "exits 1 with the code that ended the wait: run_stopped, "
             "run_interrupted, the failure code, wait_timeout or daemon_unavailable"
         ),
     )
@@ -200,14 +201,14 @@ def register(subparsers) -> None:
 
 
 def _emit_error(error: RunError, *, as_json: bool) -> int:
-    if as_json:
+    # Q12: a refusal that knows the run prints all of it as JSON in either
+    # mode, so the caller needs no second command.
+    if as_json or error.run is not None:
         payload: dict[str, object] = {
             "error": error.code,
             "message": error.message,
         }
         if error.run is not None:
-            # Q12: a refusal that knows the run prints all of it, so the
-            # caller needs no second command.
             payload.update(error.run)
         if error.run_id is not None:
             payload["run_id"] = error.run_id
@@ -216,11 +217,8 @@ def _emit_error(error: RunError, *, as_json: bool) -> int:
         if isinstance(error, DiffTooLargeError):
             payload["files"] = error.files
         print(json.dumps(payload))
-    elif error.run is not None:
-        # Q12 without --json: the summary a completed run prints, then the
-        # code that ended the wait.
-        print(_summary(error.run))
-        print(f"romper: {error.code}: {error.message}", file=sys.stderr)
+        if not as_json:
+            print(f"romper: {error.code}: {error.message}", file=sys.stderr)
     else:
         print(f"romper: {error.message}", file=sys.stderr)
     return 1

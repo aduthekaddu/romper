@@ -18,15 +18,18 @@ from test_runs_core_e2e import (
     FIXTURE_PARTIAL_FILE,
     STUBBORN_HOLD,
     LocalRunsEnv,
+    _cleanup_test_popen,
     _cli_output,
     _cli_payload,
     _create_args,
     _fault_launcher,
+    _finish_cli,
     _git_store,
     _kill_leftover_group,
     _observer_lines,
     _ref_exists,
     _seed_hold_scratch_repo,
+    _spawn_cli,
     _start_background_run,
     _wait_for_hold_ready,
     _wait_for_observer_line,
@@ -49,6 +52,9 @@ pytest_plugins = ["test_runs_core_e2e"]
 # A shutdown that settles one held run has nothing to wait for but the worker
 # and one snapshot, so it must not come near the 60 s budget.
 PROMPT_SHUTDOWN_SECONDS = 30.0
+# Long enough for a create to commit while its daemon is held, and short of
+# the store's busy wait, which a create blocked on the write lock outlasts.
+CREATE_COMMIT_WAIT_SECONDS = 3.0
 # What a stop gets when the fault driver has shortened its budget to 5 s: long
 # enough to cover a slow host, far short of the 60 s hold it is racing.
 BUDGET_EXIT_SECONDS = 20.0
@@ -266,10 +272,25 @@ def test_sigterm_keeps_the_lock_while_a_run_thread_can_still_write(
     assert row["revision_sha"] is None, row
     assert _recovery_records(runs_env) == [], "a second daemon settled a held run"
 
-    # The lock goes with the process, so the next daemon serves this root and
-    # settles the run by the same table.
-    exit_gate.touch()
+    # The daemon keeps the store's write lock to its exit as well, so a create
+    # that finds the lock held cannot commit while the process lives, and
+    # once it ends, probes a free lock and stores nothing (Q5).
+    creator = _spawn_cli(runs_env, _create_args(runs_env, "SYNTHETIC-HELD-EXIT"))
+    try:
+        deadline = time.monotonic() + CREATE_COMMIT_WAIT_SECONDS
+        while creator.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        # The lock goes with the process, so the next daemon serves this root
+        # and settles the run by the same table.
+        exit_gate.touch()
+        created = _finish_cli(creator)
+    finally:
+        exit_gate.touch()
+        if creator.poll() is None:
+            _cleanup_test_popen(creator)
     assert gated.proc.wait(timeout=SHUTDOWN_TIMEOUT_SECONDS) == 0, gated.output()
+    refused = json.loads(created.stdout).get("error")
+    assert refused == "daemon_unavailable", _cli_output(created)
     third = _start(run_daemon, runs_env)
     assert third.notify == "READY=1", third.output()
     payload = _show(runs_env, run_id)

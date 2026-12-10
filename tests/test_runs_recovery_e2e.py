@@ -52,6 +52,8 @@ RECOVERY_WAIT_SECONDS = 60.0
 STOP_COMMIT_SECONDS = 2.0
 # Longer than the one-second budget the fault driver gives a stop.
 EXPIRED_BUDGET_WAIT_SECONDS = 2.0
+# The fault's budget plus its hard stop grace, with room for a loaded host.
+HARD_STOP_WAIT_SECONDS = 15.0
 
 
 @pytest.fixture
@@ -646,6 +648,54 @@ def test_budget_that_runs_out_inside_a_settle_write_leaves_record_and_row_agreei
         assert recorded == [], (row, recorded)
     else:
         assert recorded == [row["state"]], (row, recorded)
+
+
+def test_settle_write_that_outlasts_the_hard_stop_ends_the_process(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A settle write the budget lets finish can itself hang. At the budget
+    plus the hard stop grace the daemon exits non-zero at once, as a crash
+    does, and the next start settles the run by the table. The audit log then
+    holds the held settle's record as an attempt, and the record of the
+    ending the row took last (invariant 1)."""
+    _seed_hold_scratch_repo(runs_env)
+    first = _start(run_daemon, runs_env)
+    assert first.notify == "READY=1", first.output()
+    run_id = _start_background_run(runs_env, "SYNTHETIC-RECOVERY-HARD-STOP")
+    pids = _wait_for_hold_ready(runs_env, run_id)
+    _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+    _crash(first)
+    assert _wait_group_gone(pids, timeout=CLI_TIMEOUT_SECONDS) == []
+
+    observer = tmp_path / "hold-audit-past-hard-stop.jsonl"
+    release = tmp_path / "release-audit"
+    second = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("hold_audit_past_hard_stop", observer, release),
+        expect_ready=False,
+    )
+    try:
+        _wait_for_observer_line(observer, {"fault": "hold_after_recovery_audit"})
+        os.kill(second.proc.pid, signal.SIGTERM)
+        second.wait_for_notify("STOPPING=1")
+        deadline = time.monotonic() + HARD_STOP_WAIT_SECONDS
+        while second.proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert second.proc.poll() == 1, second.output()
+    finally:
+        release.touch()
+        if second.proc.poll() is None:
+            second.proc.kill()
+            second.proc.wait(timeout=CLI_TIMEOUT_SECONDS)
+
+    third = _start(run_daemon, runs_env)
+    assert third.notify == "READY=1", third.output()
+    row = _row(runs_env, run_id)
+    assert row["state"] == "interrupted", row
+    recorded = [record["outcome"] for record in _recovery_records(runs_env)]
+    assert recorded[-1] == row["state"], (row, recorded)
+    assert len(recorded) == 2, recorded
 
 
 def test_restart_runs_runs_left_queued(runs_env: LocalRunsEnv, run_daemon) -> None:
