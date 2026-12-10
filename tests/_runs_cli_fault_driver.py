@@ -14,6 +14,7 @@ SYNTHETIC_STORE_ERROR_CODE = "store_unavailable"
 SYNTHETIC_STORE_ERROR_MESSAGE = "synthetic storage error before settlement"
 HOLD_TIMEOUT_SECONDS = 60.0
 SHORT_FIXTURE_TIMEOUT_SECONDS = 2.0
+SHORT_WALKER_IDLE_SECONDS = 2.0
 GROUP_WRITE_HOOKS = {
     "group_write_after_resolve": "resolve_source_repo",
     "group_write_after_tree_check": "validate_base_tree",
@@ -136,6 +137,28 @@ def _install_walker_dies_mid_stream(observer_path: Path) -> None:
         _append_observer_line(observer_path, {"fault": "walker_dies_mid_stream"})
         return subprocess.Popen(
             [sys.executable, "-I", "-c", stub],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    worktree_mod._start_snapshot_walker = wrapped_start
+
+
+def _install_walker_stalls(observer_path: Path) -> None:
+    """Shorten the reader's wait for the walker's next bytes and replace the
+    walker with one that sends none, the way a walk that cannot finish looks
+    from the reader's side."""
+    import subprocess
+
+    from romper.runs import worktree as worktree_mod
+
+    worktree_mod.WALKER_IDLE_TIMEOUT_SECONDS = SHORT_WALKER_IDLE_SECONDS
+
+    def wrapped_start(*args: object, **kwargs: object) -> object:
+        _append_observer_line(observer_path, {"fault": "walker_stalls"})
+        return subprocess.Popen(
+            [sys.executable, "-I", "-c", "import time; time.sleep(300)"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -528,6 +551,7 @@ def main(argv: list[str] | None = None) -> int:
             "sigterm_after_settle",
             "walker_dies_mid_stream",
             "walker_sends_file",
+            "walker_stalls",
             "record_claims",
             "hold_claims",
             "hold_after_claim",
@@ -567,6 +591,8 @@ def main(argv: list[str] | None = None) -> int:
         if parsed.target is None:
             raise SystemExit("--fault walker_sends_file requires --target STREAM_FILE")
         _install_walker_sends_file(parsed.observer, parsed.target)
+    elif parsed.fault == "walker_stalls":
+        _install_walker_stalls(parsed.observer)
     elif parsed.fault == "record_claims":
         _install_record_claims(parsed.observer, None)
     elif parsed.fault == "hold_claims":
