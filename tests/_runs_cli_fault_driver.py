@@ -222,12 +222,28 @@ def _install_hold_after_claim(observer_path: Path, release: Path) -> None:
 
 
 def _install_append_event_error(observer_path: Path) -> None:
-    """Fail the first event the run thread appends, as a storage error would."""
-    from romper.runs import RunError
+    """Break the first event the run thread appends, with an error the thread
+    has no handler for, and record the worker that was running at the time.
+
+    The run reaches the thread's last resort this way, which is the rule the
+    deleted per-run owner test held: an unexpected error fails the run and
+    kills its worker. The worker's own pid is recorded because the fault can
+    fire before the fixture has written anything about itself.
+    """
+    from romper.runs import codex
     from romper.runs.store import RunStore
 
+    original_start = codex.CodexFixtureSession.start
     original_append = RunStore.append_event
     calls = 0
+
+    def wrapped_start(*args: object, **kwargs: object) -> object:
+        session = original_start(*args, **kwargs)
+        _append_observer_line(
+            observer_path,
+            {"fault": "append_event_error", "worker_pid": session.proc.pid},
+        )
+        return session
 
     def wrapped_append(self: object, **kwargs: object) -> object:
         nonlocal calls
@@ -242,8 +258,9 @@ def _install_append_event_error(observer_path: Path) -> None:
                 "event_type": kwargs.get("event_type"),
             },
         )
-        raise RunError(SYNTHETIC_STORE_ERROR_CODE, "synthetic error appending an event")
+        raise RuntimeError("synthetic unexpected error appending an event")
 
+    codex.CodexFixtureSession.start = wrapped_start
     RunStore.append_event = wrapped_append  # type: ignore[method-assign]
 
 

@@ -16,6 +16,12 @@ from pathlib import Path
 import pytest
 
 CLI_TIMEOUT_SECONDS = 30
+# How long a test holds a run's startup to show that a stop keeps waiting for
+# it, well past the few seconds a give-up would take.
+SLOW_STARTUP_SECONDS = 4.0
+# How long a gate may hold a run's settle. It outlasts the commands that run
+# while the run is paused, so the pause is still there when they finish.
+SETTLE_GATE_SECONDS = CLI_TIMEOUT_SECONDS * 3
 SYNTHETIC_COMMITTER_NAME = "Romper Test"
 SYNTHETIC_COMMITTER_EMAIL = "you@example.com"
 
@@ -1671,8 +1677,11 @@ def _settle_pause_launcher(observer: Path, release: Path) -> list[str]:
         str(observer),
         "--release",
         str(release),
+        # The gate outlives any command that runs while it holds the settle,
+        # so a slow reader reaches its own deadline first and the run it was
+        # reading is still paused when it does.
         "--timeout",
-        str(CLI_TIMEOUT_SECONDS),
+        str(SETTLE_GATE_SECONDS),
         "--romper-bin",
         str(_romper_executable()),
         "--",
@@ -3511,6 +3520,7 @@ def test_stop_during_create_wait_settles_both(runs_env: LocalRunsEnv) -> None:
             runs_env, _run_id_args(runs_env, "stop", run_id)
         )
         assert stop_result.returncode == 0, _cli_output(stop_result)
+        assert stopped.get("run_id") == run_id, stopped
         assert stopped.get("state") == "stopped", stopped
         assert stopped.get("snapshot_status") == "verified", stopped
         assert stopped.get("resumable") is True, stopped
@@ -3583,18 +3593,23 @@ def test_stop_during_starting_settles_the_run_and_its_create(
 
         stopper = _spawn_cli(runs_env, _run_id_args(runs_env, "stop", run_id))
         _wait_for_run_state(runs_env, run_id, frozenset({"stopping"}))
+        # A stop waits for the run it asked to stop, however long the startup
+        # it interrupted takes. This is the wait the deleted slow-preflight
+        # test pinned, so a stop that gave up sooner would fail here.
         try:
-            stopper.wait(timeout=1.0)
+            stopper.wait(timeout=SLOW_STARTUP_SECONDS)
         except subprocess.TimeoutExpired:
             pass
         assert stopper.poll() is None, (
-            f"stop gave up on a starting run:\n{_cli_output(_finish_cli(stopper))}"
+            f"stop gave up on a starting run after {SLOW_STARTUP_SECONDS} s:\n"
+            f"{_cli_output(_finish_cli(stopper))}"
         )
     finally:
         release.touch()
 
     stop_result = _finish_cli(stopper)
     assert stop_result.returncode == 0, _cli_output(stop_result)
+    assert prompt not in stop_result.stdout + stop_result.stderr
     stopped = _json_payload(stop_result)
     assert stopped.get("run_id") == run_id, stopped
     assert stopped.get("state") == "stopped", stopped
@@ -4125,6 +4140,16 @@ def _wait_group_gone(pids: dict[str, int], *, timeout: float = 5.0) -> list[str]
         time.sleep(0.05)
 
 
+def _wait_worker_gone(worker_pid: int, *, timeout: float = 5.0) -> list[str]:
+    """Wait for a launched worker, and the group it leads, to be gone. The
+    daemon starts each worker in its own session, so the worker's own pid is
+    that group's id."""
+    return _wait_group_gone(
+        {"worker_pid": worker_pid, "child_pid": worker_pid, "pgid": worker_pid},
+        timeout=timeout,
+    )
+
+
 def _kill_leftover_group(pids: dict[str, int] | None) -> None:
     if pids is None:
         return
@@ -4352,7 +4377,19 @@ def test_create_wait_reports_the_fixture_timeout_that_kills_the_group(
 
 
 def _finish_cli(proc: subprocess.Popen[str]) -> subprocess.CompletedProcess[str]:
-    stdout, stderr = proc.communicate(timeout=CLI_TIMEOUT_SECONDS)
+    """Wait for a CLI this test started, and end one that will not finish.
+
+    A command that hangs is a failure of whatever the test was checking, so
+    this says so, and leaves no process of its own behind either way.
+    """
+    try:
+        stdout, stderr = proc.communicate(timeout=CLI_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        stdout, stderr = _cleanup_test_popen(proc)
+        raise AssertionError(
+            f"the CLI did not finish in {CLI_TIMEOUT_SECONDS} s and was ended: "
+            f"{proc.args}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        ) from None
     return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
 
 
@@ -4381,7 +4418,11 @@ def test_run_thread_error_fails_the_run_and_kills_the_fixture_group(
     tmp_path: Path,
 ) -> None:
     """An unexpected error inside the daemon's run thread fails the run and
-    leaves no worker behind, the rule the per-run owner used to carry."""
+    leaves no worker behind, the rule the per-run owner used to carry.
+
+    The error is one the thread has no handler for, so the run reaches the
+    thread's last resort and fails with `run_failed`.
+    """
     runs_env = unserved_runs_env
     _seed_hold_scratch_repo(runs_env)
     observer = tmp_path / "append-event-error.jsonl"
@@ -4397,19 +4438,25 @@ def test_run_thread_error_fails_the_run_and_kills_the_fixture_group(
             runs_env, _create_args(runs_env, "SYNTHETIC-RUN-THREAD-FAULT", "--wait")
         )
         assert result.returncode == 1, _cli_output(result)
-        assert payload.get("error") == "store_unavailable", payload
+        assert payload.get("error") == "run_failed", payload
         assert payload.get("state") == "failed", payload
         assert payload.get("snapshot_status") == "failed", payload
         assert payload.get("resumable") is False, payload
         run_id = payload.get("run_id")
         assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), payload
-        [fault] = _observer_lines(observer)
+        launched, fault = _observer_lines(observer)
         assert fault == {
             "fault": "append_event_error",
             "run_id": run_id,
             "event_type": "file.changed",
         }, fault
 
+        # The fault can fire before the fixture reports its own pids, so the
+        # worker the daemon launched is what proves no worker survived.
+        worker_pid = _parse_positive_pid(launched.get("worker_pid"), label="worker")
+        assert _wait_worker_gone(worker_pid) == [], (
+            f"the worker group of {run_id} survived the run thread error"
+        )
         pids = _hold_pids_if_ready(runs_env, run_id)
         if pids is not None:
             assert _wait_group_gone(pids) == [], (
@@ -4422,7 +4469,7 @@ def test_run_thread_error_fails_the_run_and_kills_the_fixture_group(
             runs_env, _run_id_args(runs_env, "stop", run_id)
         )
         assert stop_result.returncode == 1, _cli_output(stop_result)
-        assert stop_payload.get("error") == "store_unavailable", stop_payload
+        assert stop_payload.get("error") == "run_failed", stop_payload
         assert daemon.proc.poll() is None, daemon.output()
     finally:
         _kill_leftover_group(pids)
