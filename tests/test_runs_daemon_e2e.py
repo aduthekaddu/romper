@@ -747,10 +747,10 @@ def test_store_refuses_a_schema_version_its_wal_alone_carries(
     runs_env: LocalRunsEnv, tmp_path: Path
 ) -> None:
     """A database header names the version of its last checkpoint, so a killed
-    migration can leave a newer version in the log alone. The read that would
-    rebuild the log index also checkpoints it, which writes that version into
-    the database this romper has to leave exactly as it found it (B6), so what
-    the log carries is read before anything opens the database for writing."""
+    migration can leave a newer version in the log alone. SQLite reads it
+    there, and the read that has to rebuild the log index first does so
+    without the checkpoint that would write that version into the database
+    this romper has to leave exactly as it found it (B6)."""
     runs_env.state_dir.mkdir(mode=0o700)
     db_path = runs_env.state_dir / "runs.sqlite3"
     wal_path = db_path.with_name(f"{db_path.name}-wal")
@@ -777,9 +777,13 @@ def test_store_refuses_a_schema_version_its_wal_alone_carries(
     assert (listed.returncode, _error_code(listed)) == (1, "store_unavailable"), (
         _cli_output(listed)
     )
+    # The header names version 1, so the index is rebuilt, and the read that
+    # follows refuses the version the log holds.
     assert _observer_lines(observer) == [
-        {"fault": "readonly_recovery", "open_calls": 1}
-    ], "a store whose log carries an unknown version was opened for writing"
+        {"fault": "readonly_recovery", "open_calls": 1},
+        {"fault": "readonly_recovery", "recovered": True},
+        {"fault": "readonly_recovery", "open_calls": 2},
+    ]
     assert db_path.read_bytes() == before
     assert wal_path.read_bytes() == wal_before
 
