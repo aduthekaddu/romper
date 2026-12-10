@@ -143,7 +143,7 @@ def run_installer(
             "sandbox=/opt/romper/libexec/romper-run-bwrap",
             f"sandbox={tmp_path}/libexec/romper-run-bwrap",
         )
-        .replace("runtime=/run/romper-runs", f"runtime={tmp_path}/run/romper-runs")
+        .replace("runtime=/run/romper-runs", f"runtime={tmp_path}/runtime/romper-runs")
         .replace(
             "profiles=/sys/kernel/security/apparmor/profiles",
             f"profiles={profiles}",
@@ -307,7 +307,7 @@ def test_runs_install_refuses_a_second_name_for_its_audit_log(tmp_path):
 
 
 def test_runs_install_refuses_a_runtime_directory_holding_other_state(tmp_path):
-    runtime = tmp_path / "run" / "romper-runs"
+    runtime = tmp_path / "runtime" / "romper-runs"
     runtime.mkdir(parents=True)
     # Stopping the service deletes its runtime directory, so setup must not
     # hand systemd a directory that holds another program's state.
@@ -323,7 +323,7 @@ def test_runs_install_refuses_a_runtime_directory_holding_other_state(tmp_path):
 
 
 def test_runs_install_refuses_a_linked_runtime_directory(tmp_path):
-    runtime = tmp_path / "run" / "romper-runs"
+    runtime = tmp_path / "runtime" / "romper-runs"
     runtime.parent.mkdir()
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -339,7 +339,7 @@ def test_runs_install_refuses_a_linked_runtime_directory(tmp_path):
 
 
 def test_runs_install_starts_the_daemon_over_an_empty_runtime_directory(tmp_path):
-    runtime = tmp_path / "run" / "romper-runs"
+    runtime = tmp_path / "runtime" / "romper-runs"
     runtime.mkdir(parents=True)
 
     result = run_installer(tmp_path)
@@ -553,8 +553,9 @@ def test_uninstall_stops_a_live_run_daemon_whose_unit_file_is_gone(tmp_path):
 
     assert result.returncode == 0, result.stderr
     recorded = calls(tmp_path)
-    assert recorded[:2] == [
+    assert recorded[:3] == [
         "systemctl show -P LoadState romper-runs.service",
+        "systemctl is-active --quiet romper-runs.service",
         "systemctl stop romper-runs.service",
     ]
     assert (tmp_path / "lib" / "runs" / "runs.sqlite3").read_text() == "database\n"
