@@ -3,7 +3,6 @@
 import fcntl
 import json
 import os
-import signal
 import sqlite3
 import stat
 import subprocess
@@ -13,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from conftest import SHUTDOWN_TIMEOUT_SECONDS, assert_no_per_run_lock
+from conftest import assert_no_per_run_lock
 from test_runs_core_e2e import (
     FIXTURE_PARTIAL_FILE,
     STUBBORN_HOLD,
@@ -50,8 +49,6 @@ pytest_plugins = ["test_runs_core_e2e"]
 
 # A settled run keeps the lock file its worker held while it could write.
 DAEMON_RUN_ENTRIES = ["home", "snapshots.git", "worker.lock", "worktree"]
-# Long enough for a daemon that has nothing to settle to exit after SIGTERM.
-DAEMON_GONE_WAIT_SECONDS = 3.0
 
 # The schema 3A and #39 leave behind, at user_version 0.
 STORE_V0_STATEMENTS = (
@@ -581,14 +578,14 @@ def test_create_refuses_when_the_daemon_exits_before_the_run_commits(
     assert payload["runs"] == [], payload
 
 
-def test_create_held_after_its_reprobe_never_commits_after_the_daemon_is_gone(
+def test_create_that_reserved_under_a_stopping_daemon_is_run_by_the_next(
     runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:
-    """Q5: the daemon gives its lock back only while it holds the store's
-    write lock. A create held between its probe inside the reserving write and
-    that write's commit, while the daemon stops, either commits while the
-    daemon still holds its lock, or refuses daemon_unavailable and stores
-    nothing. It never commits a row after the daemon has gone."""
+    """Q5, invariant 5: create found the daemon lock held inside the write
+    that reserves its run, so it stores a queued row, even when that daemon
+    stops before the write commits. The stop never waits on that create. The
+    row stays queued, like any run a stop leaves queued, and the next daemon
+    claims it and runs it to completed."""
     daemon = _start(run_daemon, runs_env)
     assert daemon.notify == "READY=1", daemon.output()
     observer = tmp_path / "hold-after-reprobe.jsonl"
@@ -606,30 +603,27 @@ def test_create_held_after_its_reprobe_never_commits_after_the_daemon_is_gone(
     )
     try:
         _wait_for_observer_line(observer, {"fault": "hold_after_reprobe"})
-        os.kill(daemon.proc.pid, signal.SIGTERM)
-        daemon.wait_for_notify("STOPPING=1")
-        deadline = time.monotonic() + DAEMON_GONE_WAIT_SECONDS
-        while daemon.proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.05)
-        gone_before_commit = daemon.proc.poll() is not None
+        assert daemon.stop() == 0, daemon.output()
         release.touch()
         created = _finish_cli(creator)
     finally:
         release.touch()
         if creator.poll() is None:
             _cleanup_test_popen(creator)
-    assert daemon.proc.wait(timeout=SHUTDOWN_TIMEOUT_SECONDS) == 0, daemon.output()
 
+    assert created.returncode == 0, _cli_output(created)
+    run_id = json.loads(created.stdout)["run_id"]
     listed, payload = _cli_payload(
         runs_env, ["run", "list", "--local-root", str(runs_env.local_root), "--json"]
     )
     assert listed.returncode == 0, _cli_output(listed)
-    committed = (created.returncode, len(payload["runs"]), gone_before_commit)
-    refused = (_error_code(created), payload["runs"])
-    assert committed == (0, 1, False) or refused == ("daemon_unavailable", []), (
-        committed,
-        _cli_output(created),
-    )
+    assert [(run["run_id"], run["state"]) for run in payload["runs"]] == [
+        (run_id, "queued")
+    ], payload
+    successor = _start(run_daemon, runs_env)
+    assert successor.notify == "READY=1", successor.output()
+    ran = _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES)
+    assert ran["state"] == "completed", ran
 
 
 def test_create_wait_reports_daemon_loss(runs_env: LocalRunsEnv, run_daemon) -> None:
