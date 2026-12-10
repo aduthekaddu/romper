@@ -537,6 +537,47 @@ def test_create_refuses_without_a_running_daemon(
     assert completed["state"] == "completed", completed
 
 
+def test_create_refuses_when_the_daemon_exits_before_the_run_commits(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """Q5: a daemon that stops after create's first probe owns nothing create
+    could store. Create probes again inside the write that reserves the run,
+    so it refuses daemon_unavailable and leaves no row for a root nobody
+    serves."""
+    daemon = _start(run_daemon, runs_env)
+    assert daemon.notify == "READY=1", daemon.output()
+    observer = tmp_path / "hold-before-reservation.jsonl"
+    release = tmp_path / "release-reservation"
+    creator = subprocess.Popen(
+        [
+            *_fault_launcher("hold_before_reservation", observer, release),
+            *_create_args(runs_env, "SYNTHETIC-DAEMON-GONE-MID-CREATE"),
+        ],
+        cwd=runs_env.local_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    try:
+        _wait_for_observer_line(observer, {"fault": "hold_before_reservation"})
+        assert daemon.stop() == 0, daemon.output()
+        release.touch()
+        created = _finish_cli(creator)
+    finally:
+        release.touch()
+        if creator.poll() is None:
+            _cleanup_test_popen(creator)
+
+    assert created.returncode == 1, _cli_output(created)
+    assert _error_code(created) == "daemon_unavailable", _cli_output(created)
+    listed, payload = _cli_payload(
+        runs_env, ["run", "list", "--local-root", str(runs_env.local_root), "--json"]
+    )
+    assert listed.returncode == 0, _cli_output(listed)
+    assert payload["runs"] == [], payload
+
+
 def test_create_wait_reports_daemon_loss(runs_env: LocalRunsEnv, run_daemon) -> None:
     """Q12: a daemon that releases its lock before the run settles ends the
     wait with daemon_unavailable and the run as it stands."""

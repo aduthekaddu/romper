@@ -631,6 +631,25 @@ def _install_settle_before_create_returns(observer_path: Path) -> None:
     RunStore.create_run = wrapped_create  # type: ignore[method-assign]
 
 
+def _install_hold_before_reservation(observer_path: Path, release: Path) -> None:
+    """Hold create after its daemon probe passed and before it reserves the
+    run, until the release file exists."""
+    import time
+
+    from romper.runs.manager import LocalRunManager
+
+    original_reserve = LocalRunManager._reserve_run
+
+    def wrapped_reserve(self: object, **kwargs: object) -> object:
+        _append_observer_line(observer_path, {"fault": "hold_before_reservation"})
+        deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return original_reserve(self, **kwargs)  # type: ignore[arg-type]
+
+    LocalRunManager._reserve_run = wrapped_reserve  # type: ignore[method-assign]
+
+
 def _install_thread_start_fails(observer_path: Path) -> None:
     """Make the daemon's first run thread fail to start, as when the process
     is out of threads."""
@@ -802,6 +821,7 @@ def main(argv: list[str] | None = None) -> int:
             "hold_in_write_tx",
             "readonly_recovery",
             "settle_before_create_returns",
+            "hold_before_reservation",
             "thread_start_fails",
             "schema_race",
             *GROUP_WRITE_HOOKS,
@@ -883,6 +903,12 @@ def main(argv: list[str] | None = None) -> int:
         _install_readonly_recovery(parsed.observer)
     elif parsed.fault == "settle_before_create_returns":
         _install_settle_before_create_returns(parsed.observer)
+    elif parsed.fault == "hold_before_reservation":
+        if parsed.target is None:
+            raise SystemExit(
+                "--fault hold_before_reservation requires --target RELEASE_FILE"
+            )
+        _install_hold_before_reservation(parsed.observer, parsed.target)
     elif parsed.fault == "thread_start_fails":
         _install_thread_start_fails(parsed.observer)
     elif parsed.fault == "schema_race":
