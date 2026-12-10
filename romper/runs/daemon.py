@@ -117,8 +117,8 @@ class Shutdown:
             return
         self.deadline = time.monotonic() + self.budget
         signal.setitimer(signal.ITIMER_REAL, self.budget)
-        # A thread, not a signal: a handler of this one runs only when the
-        # main thread is back from the write that holds it.
+        # A timer thread, because a signal handler runs only once the main
+        # thread is back from the write that holds it.
         hard_stop = threading.Timer(
             self.budget + HARD_STOP_GRACE_SECONDS, os._exit, args=(1,)
         )
