@@ -1,7 +1,17 @@
 import os
+from pathlib import Path
 
 import pytest
 from test_runs_service_install import calls, run_installer
+
+
+def recorded_profile(tmp_path: Path) -> Path:
+    """romper's own profile file and ownership record, as a setup left them."""
+    profile = tmp_path / "apparmor.d" / "romper-run-bwrap"
+    profile.parent.mkdir(exist_ok=True)
+    profile.write_text("profile romper-run-bwrap /usr/bin/bwrap {\n}\n")
+    (tmp_path / "owned").write_text(f"{profile}\n")
+    return profile
 
 
 def test_runs_install_copies_bwrap_for_romper_run_only(tmp_path):
@@ -144,6 +154,58 @@ def test_runs_install_reloads_the_profile_it_installed_before(tmp_path):
 
     assert second.returncode == 0, second.stderr
     assert f"apparmor_parser -r -W {profile}" in calls(tmp_path)
+
+
+def test_runs_install_replaces_the_policy_its_own_file_compiles_to(tmp_path):
+    # The policy the kernel holds under romper's name is the one romper's own
+    # recorded file compiles to, so setup is replacing its own policy.
+    profile = recorded_profile(tmp_path)
+
+    result = run_installer(tmp_path, loaded_profile=True)
+
+    assert result.returncode == 0, result.stderr
+    recorded = calls(tmp_path)
+    assert f"apparmor_parser -Q -S {profile}" in recorded
+    # The file is compiled as it stands, before put replaces its bytes.
+    assert (
+        recorded.index(f"apparmor_parser -Q -S {profile}")
+        < recorded.index(f"put romper-run-bwrap {profile} 0644")
+        < recorded.index(f"apparmor_parser -r -W {profile}")
+    )
+
+
+def test_runs_install_refuses_a_policy_its_own_file_does_not_compile_to(tmp_path):
+    # Someone loaded a policy of their own under romper's profile name, from a
+    # file outside the profile directory. The kernel keeps the name, not the
+    # file, so the sha256 of the policy it holds is what tells setup that the
+    # loaded policy is not the one romper's file compiles to.
+    profile = recorded_profile(tmp_path)
+    before = profile.read_text()
+
+    result = run_installer(tmp_path, loaded_profile=True, loaded_hash="a" * 64)
+
+    assert result.returncode == 1
+    assert "romper-run-bwrap" in result.stderr
+    assert profile.read_text() == before
+    recorded = calls(tmp_path)
+    assert not any(line.startswith(("put ", "apparmor_parser -r")) for line in recorded)
+    assert not any(line.startswith(("unit ", "systemctl ")) for line in recorded)
+
+
+def test_runs_install_refuses_a_loaded_policy_with_no_recorded_sha256(tmp_path):
+    # Without that sha256 setup cannot tell whose policy is loaded, and a guess
+    # either replaces someone else's policy or leaves romper's own unloaded.
+    profile = recorded_profile(tmp_path)
+    before = profile.read_text()
+
+    result = run_installer(tmp_path, loaded_profile=True, loaded_hash="")
+
+    assert result.returncode == 1
+    assert str(tmp_path / "policy") in result.stderr
+    assert profile.read_text() == before
+    recorded = calls(tmp_path)
+    assert not any(line.startswith(("put ", "apparmor_parser -r")) for line in recorded)
+    assert not any(line.startswith(("unit ", "systemctl ")) for line in recorded)
 
 
 @pytest.mark.parametrize(
