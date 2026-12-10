@@ -30,11 +30,12 @@ if ours_unit romper-runs.service; then
   runs_load=$(systemctl show -P LoadState romper-runs.service) || die 'cannot check the run daemon before uninstall.'
   # A unit file removed under a running daemon reads not-found while the
   # daemon still owns the runs, so the active state decides as well.
-  if [[ $runs_load != not-found ]] || systemctl is-active --quiet romper-runs.service; then
+  if [[ $runs_load != not-found ]] || ! unit_dead romper-runs.service; then
     systemctl stop romper-runs.service || true
     # Stopping an unloaded unit can report an error once its process has
-    # ended, so whether the daemon is still active is what counts.
-    ! systemctl is-active --quiet romper-runs.service ||
+    # ended, so what counts is systemd saying the daemon has gone. No answer
+    # is not that answer: the daemon may still own the runs and the workers.
+    unit_dead romper-runs.service ||
       die 'cannot stop the run daemon before uninstall.'
   fi
 fi

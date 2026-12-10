@@ -254,6 +254,51 @@ def test_host_launch_refuses_a_usr_tree_that_holds_a_unix_socket(
         layout.close()
 
 
+@pytest.mark.skipif(
+    os.geteuid() == 0, reason="root reads a directory whatever its mode says"
+)
+@pytest.mark.parametrize(
+    "label", ["a directory it cannot list", "a directory it cannot stat in"]
+)
+def test_host_launch_refuses_a_usr_tree_it_cannot_read(
+    tmp_path: Path, label: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A subtree this scan cannot read is a subtree that may hold a socket, so
+    the launch refuses it instead of walking past it. Skipping it would let one
+    unreadable directory carry a host endpoint into every worker sandbox."""
+    root = _host_root(tmp_path)
+    usr = _mkdir(root / "usr", 0o755)
+    _mkdir(usr / "bin", 0o755)
+    (usr / "bin" / "python3").write_text("#!/bin/sh\nexit 0\n")
+    closed = _mkdir(_mkdir(usr / "lib", 0o755) / "svc", 0o755)
+    layout = _host_layout(root)
+    try:
+        # The control: the same tree is mounted while the scan can read it.
+        launcher.check_sandbox_mounts(layout)
+
+        if label == "a directory it cannot list":
+            # Nothing inside can be seen, a socket included.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                monkeypatch.chdir(closed)
+                listener.bind("host.sock")
+                monkeypatch.undo()
+                closed.chmod(0o000)
+                with pytest.raises(RunError) as refusal:
+                    launcher.check_sandbox_mounts(layout)
+        else:
+            # The entries are listed, but reading what one is needs the
+            # search bit this directory no longer gives.
+            os.mkfifo(closed / "host.fifo")
+            closed.chmod(0o400)
+            with pytest.raises(RunError) as refusal:
+                launcher.check_sandbox_mounts(layout)
+        assert refusal.value.code == "sandbox_unavailable", refusal.value.message
+        assert str(closed) in refusal.value.message
+    finally:
+        closed.chmod(0o755)
+        layout.close()
+
+
 def _recorded_scope(layout: RunsLayout, run_id: str) -> list[tuple[str | None, ...]]:
     """What the turns of one run name as their scope, read back from the
     database itself rather than through the code that wrote it."""

@@ -1,3 +1,5 @@
+import os
+
 import pytest
 from test_runs_service_install import calls, run_installer
 
@@ -141,6 +143,73 @@ def test_runs_install_reloads_the_profile_it_installed_before(tmp_path):
     second = run_installer(tmp_path, loaded_profile=True)
 
     assert second.returncode == 0, second.stderr
+    assert f"apparmor_parser -r -W {profile}" in calls(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "installed", [True, False], ids=["with romper's own file", "on a first install"]
+)
+def test_runs_install_refuses_another_file_that_names_its_profile(tmp_path, installed):
+    """AppArmor keeps one policy per profile name, whatever file carries it,
+    and the kernel's list never says which file loaded one. So the files are
+    where setup asks: another file in the profile directory that names
+    romper-run-bwrap may be where the loaded policy came from, and romper
+    replaces no policy that may be someone else's, whether or not its own file
+    is already in place."""
+    profiles = tmp_path / "apparmor.d"
+    before = 0
+    if installed:
+        first = run_installer(tmp_path)
+        assert first.returncode == 0, first.stderr
+        before = len(calls(tmp_path))
+    profiles.mkdir(exist_ok=True)
+    squatter = profiles / "local-sandbox"
+    squatter.write_text(
+        "profile romper-run-bwrap /usr/bin/bwrap flags=(unconfined) {\n}\n"
+    )
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 1
+    assert str(squatter) in result.stderr
+    assert squatter.read_text().startswith("profile romper-run-bwrap")
+    recorded = calls(tmp_path)[before:]
+    assert not any(line.startswith("apparmor_parser ") for line in recorded)
+    assert not any(line.startswith(("unit ", "systemctl ")) for line in recorded)
+
+
+@pytest.mark.skipif(
+    os.geteuid() == 0, reason="root reads a file whatever its mode says"
+)
+def test_runs_install_refuses_a_profile_file_it_cannot_read(tmp_path):
+    # A file setup cannot read may name romper's profile too, and an unreadable
+    # file is no answer to that question.
+    profiles = tmp_path / "apparmor.d"
+    profiles.mkdir()
+    closed = profiles / "local-sandbox"
+    closed.write_text("profile somebody-else { }\n")
+    closed.chmod(0o000)
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 1
+    assert str(closed) in result.stderr
+    recorded = calls(tmp_path)
+    assert not any(line.startswith("apparmor_parser ") for line in recorded)
+    assert not any(line.startswith(("unit ", "systemctl ")) for line in recorded)
+
+
+def test_runs_install_loads_its_profile_beside_another_profile_file(tmp_path):
+    # The control: another file in the directory that names no profile of
+    # romper's is no reason to refuse.
+    profiles = tmp_path / "apparmor.d"
+    profiles.mkdir()
+    (profiles / "local-sandbox").write_text("profile somebody-else /usr/bin/x { }\n")
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    profile = profiles / "romper-run-bwrap"
     assert f"apparmor_parser -r -W {profile}" in calls(tmp_path)
 
 
