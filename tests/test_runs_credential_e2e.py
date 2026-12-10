@@ -333,9 +333,15 @@ def test_credential_commands_are_not_dumpable(tmp_path: Path) -> None:
     assert json.loads(stdout) == {"agent": "codex", "credential": "api_key"}
     assert _stored(root)["kind"] == "api_key"
     # The control: this test user can read its own ordinary child's environ.
+    # That file is empty between fork and exec, so wait for the child to
+    # arrive instead of reading it once.
     plain = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
     try:
-        assert Path(f"/proc/{plain.pid}/environ").read_bytes() != b""
+        environ = Path(f"/proc/{plain.pid}/environ")
+        deadline = time.monotonic() + HARDEN_TIMEOUT_SECONDS
+        while not environ.read_bytes():
+            assert time.monotonic() < deadline, "the control child never started"
+            time.sleep(0.05)
     finally:
         plain.kill()
         plain.wait(timeout=CLI_TIMEOUT_SECONDS)
