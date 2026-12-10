@@ -362,30 +362,44 @@ def test_host_run_hands_its_worker_dirs_over_before_it_is_ready(
 def test_host_run_is_ready_only_after_the_handover_is_proven(
     tmp_path: Path, unchecked_launch: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A3's window, read from inside it. The test above reads the owners after
-    the driver returned, which an order that sets the row first and clears it
-    on the way out would also satisfy. This one reads them at the moment the
-    row is written: a crash right there must leave a run whose checkout its
-    own worker can write and the recovery walker can read."""
+    """A3's window, read from inside it.
+
+    The test above reads the owners after the driver returned, which an order
+    that writes the row first and clears it on the way out would also satisfy.
+    This one watches the two steps themselves, because on a Tier 1 host the
+    trusted user and the run account are one and the same, so the state the row
+    promises looks the same before and after the handover. What the host run
+    must never do is write the row first: a crash in between would leave a
+    ready run whose checkout its own worker cannot write and the recovery
+    walker cannot read.
+    """
     root = _host_root(tmp_path)
     repo, base_sha = _seeded_repo(root)
     layout = _host_layout(root)
     run_id = "hostready1"
+    steps: list[str] = []
     at_ready: list[list[tuple[int, int, int]]] = []
-    marked = store.RunStore.mark_worktree_ready
+    given, marked = RunsLayout.give_worker_dirs, store.RunStore.mark_worktree_ready
 
-    def spy(self: store.RunStore, ready_run_id: str) -> None:
+    def give_spy(self: RunsLayout, run_dir_fd: int, run_dir: Path) -> None:
+        given(self, run_dir_fd, run_dir)
+        steps.append("handover")
+
+    def ready_spy(self: store.RunStore, ready_run_id: str) -> None:
         run_dir = layout.run_dir(ready_run_id)
         at_ready.append([_owner_and_mode(run_dir / name) for name in (WORKTREE, HOME)])
+        steps.append("ready")
         marked(self, ready_run_id)
 
     try:
         claim = _queued_host_run(layout, run_id, base_sha)
-        monkeypatch.setattr(store.RunStore, "mark_worktree_ready", spy)
+        monkeypatch.setattr(RunsLayout, "give_worker_dirs", give_spy)
+        monkeypatch.setattr(store.RunStore, "mark_worktree_ready", ready_spy)
         driver.drive_claimed_run(
             layout, RepoConfig(slug="scratch", path=repo, base_ref=BASE_REF), claim
         )
         monkeypatch.undo()
+        assert steps == ["handover", "ready"], steps
         handed = (layout.worker_uid, RUN_GID, 0o700)
         assert at_ready == [[handed, handed]], at_ready
     finally:

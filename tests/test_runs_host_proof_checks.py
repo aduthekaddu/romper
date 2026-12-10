@@ -95,9 +95,9 @@ def test_is_active_reads_only_a_running_unit_as_running(
 
 def test_split_cli_output_reads_the_exit_code_and_the_json() -> None:
     payload = {"run_id": "abc", "state": "completed"}
-    text = json.dumps(payload) + "\nromper-rc=0\n"
 
-    assert split_cli_output(text) == (0, payload)
+    # The command's own newline, then the marker's own line.
+    assert split_cli_output(json.dumps(payload) + "\n\nromper-rc=0\n") == (0, payload)
     assert split_cli_output(json.dumps(payload) + "\nromper-rc=1\n") == (1, payload)
 
 

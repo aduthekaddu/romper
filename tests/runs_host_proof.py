@@ -239,8 +239,10 @@ def run_cli(host: Host, label: str, *arguments: str) -> tuple[int, dict[str, obj
     quoted = " ".join(f"'{part}'" for part in arguments)
     text = host.sh(
         label,
+        # The marker begins its own line, whether or not the command's last
+        # line of output ended in one.
         f"set +e\n{ROMPER} run {quoted} --json\n"
-        f"printf '{RC_MARKER}%s\\n' \"$?\"\nexit 0\n",
+        f"printf '\\n{RC_MARKER}%s\\n' \"$?\"\nexit 0\n",
     )
     return split_cli_output(text)
 
