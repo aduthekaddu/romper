@@ -372,12 +372,6 @@ def _load_config(args: argparse.Namespace, layout: RunsLayout) -> RunsConfig:
     return load_local_config(layout, args.local_root, args.config)
 
 
-def _comma_list(value: str) -> list[str]:
-    """A comma list as it was written. An empty part is kept, so a trailing
-    comma is refused by the rule for the item rather than dropped."""
-    return value.split(",")
-
-
 def _open_tokens(layout: RunsLayout) -> RunsTokens:
     """This layout's run token store. A local root's state directory is the
     caller's own, so it is created private here; a host's secrets directory
@@ -415,15 +409,18 @@ def _run_token(args: argparse.Namespace, layout: RunsLayout) -> int:
         return 0
 
     if args.token_action == "revoke":
-        revoked = tokens.revoke_all() if args.all else int(tokens.revoke(args.name))
-        print(
-            json.dumps({"revoked": revoked})
-            if args.json
-            else f"Revoked {revoked} run tokens."
-        )
+        if args.all:
+            revoked = tokens.revoke_all()
+            text = f"Revoked {revoked} run tokens."
+        else:
+            revoked = int(tokens.revoke(args.name))
+            text = "Revoked." if revoked else "Already revoked."
+        print(json.dumps({"revoked": revoked}) if args.json else text)
         return 0
 
-    repos = _comma_list(args.repo)
+    # Every comma part is kept, so a trailing comma is refused as an empty
+    # scope or an empty slug rather than dropped.
+    repos = args.repo.split(",")
     approved = _load_config(args, layout).repos
     if not all(repo in approved for repo in repos):
         # Not configured and not asked for both answer the same way, so this
@@ -431,7 +428,7 @@ def _run_token(args: argparse.Namespace, layout: RunsLayout) -> int:
         raise RunError("repo_not_allowed", "repository is not allowed")
     # The only copy of the bearer, on the terminal that asked for it. The
     # record holds its digest, so this line is never printed again.
-    print(tokens.add(args.name, scopes=_comma_list(args.scope), repos=repos))
+    print(tokens.add(args.name, scopes=args.scope.split(","), repos=repos))
     return 0
 
 
