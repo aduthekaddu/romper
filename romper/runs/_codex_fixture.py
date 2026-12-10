@@ -71,6 +71,20 @@ GATE_RELEASE_FILE = "fixture-release.txt"
 STEERS_LOG_FILE = "fixture-steers.jsonl"
 # Each turn/interrupt a turn reads, with the turn it names and this process.
 INTERRUPTS_LOG_FILE = "fixture-interrupts.jsonl"
+# With this marker the turn sends the server requests the marker names and
+# waits for romper's reply to each, which it logs with how long it waited.
+APPROVAL_MARKER_FILE = "fixture-approval.txt"
+APPROVALS_LOG_FILE = "fixture-approvals.jsonl"
+APPROVAL_KEYS = frozenset({"when", "methods", "sentinel", "loop"})
+APPROVAL_WHENS = frozenset({"before-turn", "in-turn", "after-interrupt"})
+# How many requests a looping marker sends before it gives up, so a broken
+# bound on romper's side fails a test instead of running forever.
+MAX_APPROVAL_REQUESTS = 64
+APPROVAL_REPLY_TIMEOUT_SECONDS = 10.0
+# The id of the fixture's first server request. JSON-RPC numbers each
+# direction on its own, so these ids collide with romper's own on purpose: a
+# reply and a request are told apart by the method, never by the id.
+APPROVAL_ID_BASE = 1
 STEER_REJECT_FILE = "fixture-steer-reject.txt"
 STEER_SILENT_FILE = "fixture-steer-silent.txt"
 STEER_MISMATCH_MESSAGE = "expected turn id does not match the active turn"
@@ -775,7 +789,10 @@ def _run_hold_child(*, stubborn: bool) -> int:
 
 
 def _run_gated_turn(
-    reader: _StdinReader, req_id: object, stop_state: list[bool]
+    reader: _StdinReader,
+    req_id: object,
+    stop_state: list[bool],
+    approvals: dict[str, object] | None = None,
 ) -> int | None:
     """Wait for the release file, answering the frames that arrive meanwhile.
     None lets the turn complete as usual; a number ends the worker with it."""
@@ -819,6 +836,15 @@ def _run_gated_turn(
             except OSError:
                 return 1
             _send({"jsonrpc": "2.0", "id": frame.get("id"), "result": {}})
+            if approvals is not None and approvals["when"] == "after-interrupt":
+                # The turn is being interrupted, so these requests ask romper
+                # for an approval it can no longer grant.
+                try:
+                    asked = _ask_approvals(reader, approvals, stop_state)
+                except (OSError, ValueError):
+                    return 1
+                if asked is not None:
+                    return asked
             _emit_interrupted(req_id)
             return 0
         if frame.get("method") == "turn/steer":
@@ -887,6 +913,183 @@ def _answer_steer(frame: dict[str, object]) -> None:
         _send_error(frame.get("id"), -32600, STEER_MISMATCH_MESSAGE)
         return
     _send({"jsonrpc": "2.0", "id": frame.get("id"), "result": {"turnId": TURN_ID}})
+
+
+def _approval_plan() -> dict[str, object] | None:
+    """What server requests this checkout tells the turn to send: the methods,
+    where in the turn they go, the sentinel their params carry, and whether
+    they repeat until romper stops answering."""
+    content = _read_marker(APPROVAL_MARKER_FILE, MAX_HOLD_MARKER_BYTES)
+    if content is None:
+        return None
+    plan: dict[str, object] = {
+        "when": "in-turn",
+        "methods": [],
+        "sentinel": "",
+        "loop": False,
+    }
+    for raw_line in content.decode("utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        key, separator, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not separator or key not in APPROVAL_KEYS:
+            raise ValueError(f"approval marker line is not a setting: {raw_line!r}")
+        if key == "when":
+            if value not in APPROVAL_WHENS:
+                raise ValueError(
+                    f"approval marker when must be one of {APPROVAL_WHENS}"
+                )
+            plan["when"] = value
+        elif key == "methods":
+            methods = [part for part in value.split(",") if part]
+            if not methods:
+                raise ValueError("approval marker must name at least one method")
+            plan["methods"] = methods
+        elif key == "sentinel":
+            plan["sentinel"] = value
+        else:
+            plan["loop"] = value == "yes"
+    if not plan["methods"]:
+        raise ValueError("approval marker must name at least one method")
+    return plan
+
+
+def _approval_params(method: str, sentinel: str) -> dict[str, object]:
+    """The params of one server request, with every key the pinned protocol
+    requires and the marker's sentinel inside."""
+    item = {
+        "itemId": "fixture-item-approval",
+        "startedAtMs": _now_ms(),
+        "threadId": _thread_id(),
+        "turnId": TURN_ID,
+    }
+    if method in (
+        "item/commandExecution/requestApproval",
+        "item/fileChange/requestApproval",
+    ):
+        return {**item, "reason": sentinel}
+    if method == "item/permissions/requestApproval":
+        return {**item, "cwd": os.getcwd(), "permissions": {"reason": sentinel}}
+    if method == "item/tool/requestUserInput":
+        return {
+            **item,
+            "isBlocking": True,
+            "questions": [{"id": "fixture-question", "prompt": sentinel}],
+        }
+    if method == "execCommandApproval":
+        return {
+            "callId": "fixture-call-1",
+            "command": ["/bin/true", sentinel],
+            "conversationId": _thread_id(),
+            "cwd": os.getcwd(),
+            "parsedCmd": [],
+            "reason": sentinel,
+        }
+    if method == "applyPatchApproval":
+        return {
+            "callId": "fixture-call-1",
+            "conversationId": _thread_id(),
+            "fileChanges": {},
+            "reason": sentinel,
+        }
+    if method == "mcpServer/elicitation/request":
+        return {"message": sentinel, "mode": "form", "requestedSchema": {}}
+    return {"sentinel": sentinel}
+
+
+def _log_approval(entry: dict[str, object]) -> None:
+    previous = _read_marker(APPROVALS_LOG_FILE, MAX_TURNS_LOG_BYTES) or b""
+    _write_safe_file(APPROVALS_LOG_FILE, previous + _encode_json_line(entry))
+
+
+def _requested_methods(plan: dict[str, object]) -> list[str]:
+    methods = [str(method) for method in plan["methods"]]  # type: ignore[union-attr]
+    if not plan["loop"]:
+        return methods
+    repeated: list[str] = []
+    while len(repeated) < MAX_APPROVAL_REQUESTS:
+        repeated += methods
+    return repeated[:MAX_APPROVAL_REQUESTS]
+
+
+def _ask_approvals(
+    reader: _StdinReader, plan: dict[str, object], stop_state: list[bool]
+) -> int | None:
+    """Send each server request the marker names, one at a time, and log
+    romper's reply and how long it took. None when every request was answered;
+    a number ends the worker with it."""
+    for offset, method in enumerate(_requested_methods(plan)):
+        req_id = APPROVAL_ID_BASE + offset
+        sent = time.monotonic()
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": _approval_params(method, str(plan["sentinel"])),
+            }
+        )
+        answered = _await_approval_reply(reader, req_id, method, sent, stop_state)
+        if answered is not None:
+            return answered
+    return None
+
+
+def _await_approval_reply(
+    reader: _StdinReader,
+    req_id: int,
+    method: str,
+    sent: float,
+    stop_state: list[bool],
+) -> int | None:
+    """Read until romper answers this request. None when it did; a number ends
+    the worker with it. A steer or an interrupt that arrives meanwhile is
+    answered, so a request never hides what romper asked for."""
+    deadline = sent + APPROVAL_REPLY_TIMEOUT_SECONDS
+    while True:
+        try:
+            raw = reader.read_line(
+                deadline=min(deadline, time.monotonic() + POLL_INTERVAL_SECONDS),
+                stop_state=stop_state,
+            )
+        except TimeoutError:
+            if time.monotonic() >= deadline:
+                _log_approval({"method": method, "id": req_id, "waited": "timeout"})
+                return 1
+            continue
+        except (OSError, ValueError):
+            return 1
+        if raw is None:
+            # stdin closed or SIGTERM: whoever drove the turn is gone.
+            return 0
+        try:
+            frame = _parse_frame(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return 1
+        if frame.get("id") == req_id and "method" not in frame:
+            error = frame.get("error")
+            _log_approval(
+                {
+                    "method": method,
+                    "id": req_id,
+                    "result": frame.get("result"),
+                    "error_code": error.get("code")
+                    if isinstance(error, dict)
+                    else None,
+                    "wait_ms": int((time.monotonic() - sent) * 1000),
+                }
+            )
+            return None
+        if frame.get("method") == "turn/interrupt":
+            _log_interrupt(frame)
+            _send({"jsonrpc": "2.0", "id": frame.get("id"), "result": {}})
+            continue
+        if frame.get("method") == "turn/steer":
+            _answer_steer(frame)
+            continue
+        return 1
 
 
 def _run_held_turn(
@@ -1144,6 +1347,21 @@ def main(argv: list[str] | None = None) -> int:
                 except OSError:
                     _send_error(req_id, -32000, "fixture turn log failed")
                     return 1
+                try:
+                    approvals = _approval_plan()
+                except (OSError, UnicodeDecodeError, ValueError):
+                    _send_error(req_id, -32000, "fixture approval marker failed")
+                    return 1
+                if approvals is not None and approvals["when"] == "before-turn":
+                    # These requests reach romper before it knows the turn id,
+                    # so a refusal there ends the launch.
+                    try:
+                        asked = _ask_approvals(reader, approvals, stop_state)
+                    except (OSError, ValueError):
+                        _send_error(req_id, -32000, "fixture approval request failed")
+                        return 1
+                    if asked is not None:
+                        return asked
                 _send(
                     {
                         "jsonrpc": "2.0",
@@ -1154,6 +1372,14 @@ def main(argv: list[str] | None = None) -> int:
                         },
                     }
                 )
+                if approvals is not None and approvals["when"] == "in-turn":
+                    try:
+                        asked = _ask_approvals(reader, approvals, stop_state)
+                    except (OSError, ValueError):
+                        _send_error(req_id, -32000, "fixture approval request failed")
+                        return 1
+                    if asked is not None:
+                        return asked
                 try:
                     probed = _run_probe()
                 except (OSError, TypeError, UnicodeDecodeError, ValueError):
@@ -1177,7 +1403,7 @@ def main(argv: list[str] | None = None) -> int:
                     _send_error(req_id, -32000, "fixture gate marker check failed")
                     return 1
                 if gated:
-                    ended = _run_gated_turn(reader, req_id, stop_state)
+                    ended = _run_gated_turn(reader, req_id, stop_state, approvals)
                     if ended is not None:
                         return ended
                 try:
