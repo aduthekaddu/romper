@@ -2177,11 +2177,17 @@ def publish_snapshot_refs(
 def clear_snapshot_refs(
     run_dir_fd: int,
     run_dir: Path,
-    revision_sha: str,
+    revision_sha: str | None,
     layout: RunsLayout,
 ) -> None:
+    """Delete the published snapshot refs that name `revision_sha`, or every
+    published ref when it is None.
+
+    Each delete names the commit its ref holds, so a ref that changed since
+    the read is refused instead of lost.
+    """
     ceiling = layout.git_ceiling
-    if not valid_sha40(revision_sha):
+    if revision_sha is not None and not valid_sha40(revision_sha):
         return
     snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, layout)
     existing = _run_git_text(
@@ -2194,16 +2200,20 @@ def clear_snapshot_refs(
         ceiling=ceiling,
         error_message="could not inspect snapshot references",
     )
-    to_delete: list[str] = []
+    to_delete: list[tuple[str, str]] = []
     for line in existing.splitlines():
         ref_name, sep, oid = line.partition(" ")
-        if sep == " " and ref_name in SNAPSHOT_PUBLISHED_REFS and oid == revision_sha:
-            to_delete.append(ref_name)
+        if (
+            sep == " "
+            and ref_name in SNAPSHOT_PUBLISHED_REFS
+            and (revision_sha is None or oid == revision_sha)
+        ):
+            to_delete.append((ref_name, oid))
     if not to_delete:
         return
     tx_lines = [
         "start",
-        *(f"delete {ref} {revision_sha}" for ref in to_delete),
+        *(f"delete {ref} {oid}" for ref, oid in to_delete),
         "prepare",
         "commit",
     ]

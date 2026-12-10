@@ -37,6 +37,9 @@ RUN_STATES = (
 )
 ACTIVE_RUN_STATES = frozenset({"queued", "starting", "running", "stopping"})
 SCHEMA_VERSION = 1
+# SQLite's file header, and where it keeps user_version inside it.
+SQLITE_HEADER_BYTES = 100
+SQLITE_USER_VERSION_OFFSET = 60
 # The only worker 3B runs. runs.worker has no CHECK, so 3C can add one.
 FIXTURE_WORKER = "fixture"
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
@@ -214,6 +217,34 @@ def _needs_wal_recovery(error: sqlite3.OperationalError) -> bool:
     """Whether SQLite refused this read because the WAL index needs rebuilding
     and the connection is read-only."""
     return getattr(error, "sqlite_errorname", "") == "SQLITE_READONLY_RECOVERY"
+
+
+def _check_header_schema_version(database: Path) -> None:
+    """Refuse a database whose header names another schema version.
+
+    SQLite keeps `user_version` at a fixed offset in the file header, so this
+    reads it without opening the database. A read that SQLite refuses until a
+    writer rebuilds the WAL index has not checked the version yet, and the
+    read-write open that rebuilds it writes to the file, which B6 forbids for
+    a version this romper does not read. A header too short to hold a version
+    belongs to a database with no schema, which that open cannot damage.
+    """
+    try:
+        with open(database, "rb") as handle:
+            header = handle.read(SQLITE_HEADER_BYTES)
+    except OSError:
+        raise RunError("store_unavailable", "runs database could not be read") from None
+    if len(header) < SQLITE_HEADER_BYTES:
+        return
+    version = int.from_bytes(
+        header[SQLITE_USER_VERSION_OFFSET : SQLITE_USER_VERSION_OFFSET + 4], "big"
+    )
+    if version != SCHEMA_VERSION:
+        raise RunError(
+            "store_unavailable",
+            f"runs database has schema version {version}; this romper reads "
+            f"version {SCHEMA_VERSION}",
+        )
 
 
 def _open_read_tx(database: Path) -> sqlite3.Connection:
@@ -467,6 +498,29 @@ def _stop_queued_run(
     return _serialize_run(row)
 
 
+ACTIVE_RUN_QUERY = """
+    SELECT runs.run_id, runs.repo, runs.state, runs.worktree_ready,
+           runs.base_sha, turns.turn_id, turns.scope_unit,
+           turns.scope_invocation_id
+    FROM runs JOIN turns
+        ON turns.run_id = runs.run_id AND turns.seq = 1
+    WHERE runs.state IN ('queued', 'starting', 'running', 'stopping')
+"""
+
+
+def _active_run(row: sqlite3.Row) -> ActiveRun:
+    return ActiveRun(
+        run_id=str(row["run_id"]),
+        turn_id=int(row["turn_id"]),
+        repo=str(row["repo"]),
+        state=str(row["state"]),
+        worktree_ready=bool(row["worktree_ready"]),
+        base_sha=str(row["base_sha"]),
+        scope_unit=_optional_text(row["scope_unit"]),
+        scope_invocation_id=_optional_text(row["scope_invocation_id"]),
+    )
+
+
 def _schema_is_new(conn: sqlite3.Connection) -> bool:
     """True for an empty database. Refuse any schema version but ours.
 
@@ -636,6 +690,9 @@ class RunStore:
             except sqlite3.OperationalError as error:
                 if not _needs_wal_recovery(error):
                     raise
+                # The version check comes first: the open that rebuilds the
+                # index writes to the file (B6).
+                _check_header_schema_version(self.layout.database)
                 _recover_wal(self.layout.database)
                 conn = _open_read_tx(self.layout.database)
         except sqlite3.Error:
@@ -831,33 +888,33 @@ class RunStore:
                 if conn is None:
                     return []
                 rows = conn.execute(
-                    """
-                    SELECT runs.run_id, runs.repo, runs.state, runs.worktree_ready,
-                           runs.base_sha, turns.turn_id, turns.scope_unit,
-                           turns.scope_invocation_id
-                    FROM runs JOIN turns
-                        ON turns.run_id = runs.run_id AND turns.seq = 1
-                    WHERE runs.state IN ('queued', 'starting', 'running', 'stopping')
-                    ORDER BY runs.rowid
-                    """
+                    f"{ACTIVE_RUN_QUERY} ORDER BY runs.rowid"
                 ).fetchall()
         except sqlite3.Error:
             raise RunError(
                 "store_unavailable", "runs database could not be read"
             ) from None
-        return [
-            ActiveRun(
-                run_id=str(row["run_id"]),
-                turn_id=int(row["turn_id"]),
-                repo=str(row["repo"]),
-                state=str(row["state"]),
-                worktree_ready=bool(row["worktree_ready"]),
-                base_sha=str(row["base_sha"]),
-                scope_unit=_optional_text(row["scope_unit"]),
-                scope_invocation_id=_optional_text(row["scope_invocation_id"]),
-            )
-            for row in rows
-        ]
+        return [_active_run(row) for row in rows]
+
+    def read_active_run(self, run_id: str) -> ActiveRun | None:
+        """One run as recovery reads it, or None when it is no longer active.
+
+        A settle reads the run again through this, as late as it can, so it
+        decides from the state the store holds rather than from the state a
+        scan read before the drain and the capture.
+        """
+        try:
+            with self._maybe_read_conn() as conn:
+                if conn is None:
+                    return None
+                row = conn.execute(
+                    f"{ACTIVE_RUN_QUERY} AND runs.run_id = ?", (run_id,)
+                ).fetchone()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        return None if row is None else _active_run(row)
 
     def claim_run(self, run_id: str) -> RunClaim | None:
         """Move a queued daemon run to starting. None if it is no longer queued."""
@@ -892,6 +949,21 @@ class RunStore:
                     "sha256": str(row["prompt_sha256"]),
                 },
             )
+
+    def release_claim(self, run_id: str) -> bool:
+        """Put a claim back in the queue, when nothing was built for it.
+
+        A stop can arrive between a claim and the launch it was made for. No
+        worker started and no workspace exists, so the run goes back to queued
+        for the next daemon rather than failing work that never ran (B10).
+        """
+        with self._write_tx() as conn:
+            cursor = conn.execute(
+                "UPDATE runs SET state = 'queued' WHERE run_id = ? "
+                "AND state = 'starting' AND worktree_ready = 0",
+                (run_id,),
+            )
+            return cursor.rowcount == 1
 
     def mark_worktree_ready(self, run_id: str) -> None:
         with self._write_tx() as conn:
@@ -1302,6 +1374,7 @@ class RunStore:
         *,
         run_id: str,
         turn_id: int,
+        expected_state: str,
         state: str,
         snapshot_status: str,
         resumable: int,
@@ -1310,8 +1383,17 @@ class RunStore:
         tree_sha: str | None = None,
         reason: str | None = None,
         before_commit: Callable[[], None] | None = None,
-    ) -> None:
-        """Write what crash recovery decided for one active run."""
+    ) -> str | None:
+        """Write what recovery decided for one active run, under the state it
+        decided from.
+
+        Returns None when it wrote the decision, or the state the row holds
+        instead, which is every answer the caller needs: a run that moved to
+        another active state (a stop that commits `stopping` while the worker
+        drains) has to be decided again, and a run that settled meanwhile has
+        no decision left to write. One guarded write is the only place a
+        recovered run changes state.
+        """
         if revision_sha is not None and (
             not valid_sha40(revision_sha) or not valid_sha40(tree_sha)
         ):
@@ -1323,8 +1405,8 @@ class RunStore:
             if existing is None:
                 raise RunError("store_unavailable", "run disappeared before recovery")
             current_state = str(existing["state"])
-            if current_state not in ACTIVE_RUN_STATES:
-                raise RunError("store_unavailable", "run settled before recovery")
+            if current_state != expected_state:
+                return current_state
             effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
             cursor = conn.execute(
                 """
@@ -1383,6 +1465,7 @@ class RunStore:
             )
             if before_commit is not None:
                 before_commit()
+            return None
 
     def list_runs(
         self, *, repo: str | None, state: str | None

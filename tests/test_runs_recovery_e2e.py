@@ -342,9 +342,13 @@ def test_restart_fails_a_run_whose_run_directory_is_gone(
         "snapshot_status": "failed",
     }
     assert [record["outcome"] for record in _recovery_records(runs_env)] == ["failed"]
-    # The daemon serves the root it could not recover that run on.
-    completed = _start_background_run(runs_env, "SYNTHETIC-AFTER-NO-RUN-DIR", "--wait")
-    assert _show(runs_env, completed)["state"] == "completed"
+    # The daemon serves the root it could not recover that run on. Every run
+    # of this repository holds its turn open, so reaching its worker is as far
+    # as the control run goes.
+    served = _start_background_run(runs_env, "SYNTHETIC-AFTER-NO-RUN-DIR")
+    _wait_for_hold_ready(runs_env, served)
+    running = _wait_for_run_state(runs_env, served, frozenset({"running"}))
+    assert running["snapshot_status"] == "pending", running
 
 
 def test_restart_settles_a_stop_that_arrives_while_it_captures(
@@ -438,7 +442,7 @@ def test_restart_settles_a_run_whose_killed_recovery_left_refs(
     """Refs a killed settle left name a snapshot no row claims. The next start
     replaces them with the snapshot it settles, instead of failing the run on
     refs it cannot publish over."""
-    run_id, staged = _killed_after_publishing(runs_env, run_daemon, tmp_path)
+    run_id, _ = _killed_after_publishing(runs_env, run_daemon, tmp_path)
 
     second = _start(run_daemon, runs_env)
     assert second.notify == "READY=1", second.output()
@@ -447,7 +451,10 @@ def test_restart_settles_a_run_whose_killed_recovery_left_refs(
     assert payload["snapshot_status"] == "verified", payload
     assert payload["resumable"] is True, payload
     revision = payload["revision_sha"]
-    assert isinstance(revision, str) and revision != staged, payload
+    # The second capture of the same worktree can land on the same commit as
+    # the killed one, inside the second its timestamp names, which is why the
+    # refs have to be replaced rather than created.
+    assert isinstance(revision, str), payload
     snapshots_git = _run_dir(runs_env, run_id) / "snapshots.git"
     assert (
         _git_store(runs_env, snapshots_git, "rev-parse", "--verify", LATEST_REF).strip()
