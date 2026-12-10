@@ -12,7 +12,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO
 
 from romper.runs import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -56,22 +55,6 @@ SCRUB_BUSY_TIMEOUT_MS = 100
 RUN_STATES = tuple(state.value for state in RunState)
 ACTIVE_RUN_STATES = frozenset(transitions.ACTIVE_RUN_STATES)
 SCHEMA_VERSION = 2
-# The versions the daemon's prepare step can bring to this one: a file with no
-# schema yet, and v1.
-PREPARABLE_VERSIONS = frozenset({0, 1, SCHEMA_VERSION})
-# SQLite's file header, and where it keeps user_version inside it.
-SQLITE_HEADER_BYTES = 100
-SQLITE_USER_VERSION_OFFSET = 60
-# SQLite's write-ahead log: a header, then frames of a header and one page.
-# The log header's salts are what says which frames belong to it.
-WAL_HEADER_BYTES = 32
-WAL_FRAME_HEADER_BYTES = 24
-WAL_MAGIC = frozenset({0x377F0682, 0x377F0683})
-WAL_PAGE_SIZE_OFFSET = 8
-WAL_SALT_OFFSET = 16
-WAL_SALT_BYTES = 8
-WAL_FRAME_SALT_OFFSET = 8
-WAL_MAX_PAGE_BYTES = 65536
 # The only worker 3B runs. runs.worker has no CHECK, so 3C can add one.
 FIXTURE_WORKER = "fixture"
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
@@ -362,98 +345,6 @@ def _needs_wal_recovery(error: sqlite3.OperationalError) -> bool:
     return getattr(error, "sqlite_errorname", "") == "SQLITE_READONLY_RECOVERY"
 
 
-def _check_header_schema_version(database: Path, accepted: frozenset[int]) -> None:
-    """Refuse a database whose header names another schema version.
-
-    SQLite keeps `user_version` at a fixed offset in the file header, so this
-    reads it without opening the database. A read that SQLite refuses until a
-    writer rebuilds the WAL index has not checked the version yet, and the
-    read-write open that rebuilds it writes to the file, which B6 forbids for
-    a version this romper does not read. A header too short to hold a version
-    belongs to a database with no schema, which that open cannot damage.
-    """
-    try:
-        with open(database, "rb") as handle:
-            header = handle.read(SQLITE_HEADER_BYTES)
-    except OSError:
-        raise RunError("store_unavailable", "runs database could not be read") from None
-    if len(header) < SQLITE_HEADER_BYTES:
-        return
-    version = int.from_bytes(
-        header[SQLITE_USER_VERSION_OFFSET : SQLITE_USER_VERSION_OFFSET + 4], "big"
-    )
-    if version not in accepted:
-        raise RunError(
-            "store_unavailable",
-            f"runs database has schema version {version}; this romper reads "
-            f"version {SCHEMA_VERSION}",
-        )
-
-
-def _check_logged_schema_version(database: Path, accepted: frozenset[int]) -> None:
-    """Refuse a database whose write-ahead log carries another schema version.
-
-    The file header names the version of the last checkpoint, so a writer that
-    changed the version and died leaves the new one in the log alone. Any open
-    that may write checkpoints the log on its way out, which would put that
-    version into a database this romper must leave as it found it (B6). So the
-    log is read here as bytes: every frame this log still owns, up to the first
-    whose salts say it belongs to an earlier one, and the last page one among
-    them decides, because a migration leaves its new version after the old
-    one. A log this cannot read is one SQLite discards too.
-    """
-    try:
-        with open(f"{database}{WAL_SUFFIX}", "rb") as handle:
-            version = _logged_version(handle)
-    except FileNotFoundError:
-        return
-    except OSError:
-        raise RunError(
-            "store_unavailable", "runs database log could not be read"
-        ) from None
-    if version is not None and version not in accepted:
-        raise RunError(
-            "store_unavailable",
-            f"runs database log has schema version {version}; this romper "
-            f"reads version {SCHEMA_VERSION}",
-        )
-
-
-def _logged_version(handle: IO[bytes]) -> int | None:
-    """The version in the last page one of one write-ahead log's own frames,
-    or None when it holds no page one."""
-    header = handle.read(WAL_HEADER_BYTES)
-    if (
-        len(header) < WAL_HEADER_BYTES
-        or int.from_bytes(header[:4], "big") not in WAL_MAGIC
-    ):
-        return None
-    page_bytes = int.from_bytes(header[WAL_PAGE_SIZE_OFFSET:][:4], "big")
-    if not SQLITE_HEADER_BYTES <= page_bytes <= WAL_MAX_PAGE_BYTES:
-        return None
-    salt = header[WAL_SALT_OFFSET:][:WAL_SALT_BYTES]
-    version: int | None = None
-    while True:
-        frame = handle.read(WAL_FRAME_HEADER_BYTES)
-        page = handle.read(page_bytes)
-        if len(frame) < WAL_FRAME_HEADER_BYTES or len(page) < page_bytes:
-            return version
-        if frame[WAL_FRAME_SALT_OFFSET:][:WAL_SALT_BYTES] != salt:
-            return version
-        if int.from_bytes(frame[:4], "big") == 1:
-            version = int.from_bytes(page[SQLITE_USER_VERSION_OFFSET:][:4], "big")
-
-
-def _check_schema_version_on_disk(
-    database: Path, accepted: frozenset[int] = frozenset({SCHEMA_VERSION})
-) -> None:
-    """Refuse a schema version outside `accepted` before anything opens this
-    database in a way that can write to it, reading only the bytes already on
-    disk."""
-    _check_header_schema_version(database, accepted)
-    _check_logged_schema_version(database, accepted)
-
-
 def _truncate_wal(database: Path) -> bool:
     """Checkpoint every frame of the WAL into the database and truncate it.
     True only when nothing blocked it and no frame was left behind."""
@@ -468,8 +359,9 @@ def _truncate_wal(database: Path) -> bool:
     return tuple(result) == (0, 0, 0)
 
 
-def _open_read_tx(database: Path) -> sqlite3.Connection:
-    """Open one read-only transaction on the runs database."""
+def _open_read_tx(database: Path, *, prepare: bool = False) -> sqlite3.Connection:
+    """Open one read-only transaction on the runs database. Only the prepare
+    step accepts a store it can still bring to this version."""
     conn = sqlite3.connect(
         f"{database.as_uri()}?mode=ro", uri=True, timeout=10, isolation_level=None
     )
@@ -478,7 +370,10 @@ def _open_read_tx(database: Path) -> sqlite3.Connection:
         conn.execute("PRAGMA query_only = ON")
         conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         conn.execute("BEGIN DEFERRED")
-        _require_current_version(conn)
+        if prepare:
+            _require_preparable_version(conn)
+        else:
+            _require_current_version(conn)
         return conn
     except BaseException:
         conn.close()
@@ -488,15 +383,38 @@ def _open_read_tx(database: Path) -> sqlite3.Connection:
 def _recover_wal(database: Path) -> None:
     """Let one read-write connection rebuild the WAL index a killed writer
     left behind, which a read-only connection may not do (#45). It opens an
-    existing database and writes nothing itself."""
+    existing database, writes nothing itself, and closes without the
+    checkpoint SQLite would otherwise run, so the index is all it changes:
+    the database and its log keep their bytes until the version is read."""
     conn = sqlite3.connect(
         f"{database.as_uri()}?mode=rw", uri=True, timeout=10, isolation_level=None
     )
     try:
+        conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
     finally:
         conn.close()
+
+
+def _open_committed_read_tx(
+    database: Path, *, prepare: bool = False
+) -> sqlite3.Connection:
+    """Open one read-only transaction on what the last commit holds, and
+    refuse another schema version.
+
+    SQLite reads the version from the file or its log by its own rules,
+    without writing either (B6). Where it will not read until a writer
+    rebuilds the log index, an open that does not checkpoint rebuilds it
+    first, so the version read is still the last commit's, never the header's.
+    """
+    try:
+        return _open_read_tx(database, prepare=prepare)
+    except sqlite3.OperationalError as error:
+        if not _needs_wal_recovery(error):
+            raise
+    _recover_wal(database)
+    return _open_read_tx(database, prepare=prepare)
 
 
 def _is_sqlite_busy(error: sqlite3.OperationalError) -> bool:
@@ -1215,10 +1133,12 @@ class RunStore:
         # Refuse another version before this open: it writes to the file, and
         # closing it checkpoints the log into the file as well (B6), so a
         # refusal that came from the connection would come too late.
-        _check_schema_version_on_disk(
-            self.layout.database,
-            PREPARABLE_VERSIONS if prepare else frozenset({SCHEMA_VERSION}),
-        )
+        try:
+            _open_committed_read_tx(self.layout.database, prepare=prepare).close()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
         try:
             conn = sqlite3.connect(
                 self.layout.database, timeout=10, isolation_level=None
@@ -1299,16 +1219,7 @@ class RunStore:
         self._verify_read_db()
         self.layout.verify_root()
         try:
-            try:
-                conn = _open_read_tx(self.layout.database)
-            except sqlite3.OperationalError as error:
-                if not _needs_wal_recovery(error):
-                    raise
-                # The version check comes first: the open that rebuilds the
-                # index writes to the file (B6).
-                _check_schema_version_on_disk(self.layout.database)
-                _recover_wal(self.layout.database)
-                conn = _open_read_tx(self.layout.database)
+            conn = _open_committed_read_tx(self.layout.database)
         except sqlite3.Error:
             raise RunError(
                 "store_unavailable", "runs database could not be opened"
@@ -1375,6 +1286,7 @@ class RunStore:
         idempotency_key: str | None = None,
         request_sha256: str | None = None,
         actor: str = LOCAL_CLI_ACTOR,
+        before_commit: Callable[[], None] | None = None,
     ) -> CreateRunResult:
         validated_digest = (
             _validate_idempotency_claim(idempotency_key, request_sha256)
@@ -1468,6 +1380,8 @@ class RunStore:
             created = conn.execute(
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
+            if before_commit is not None:
+                before_commit()
             return CreateRunResult(
                 claimed=True, turn_id=turn_id, created_run=_serialize_run(created)
             )
@@ -1562,6 +1476,13 @@ class RunStore:
                 (pending,),
             )
             return cursor.rowcount != 1
+
+    @contextmanager
+    def write_lock(self) -> Iterator[None]:
+        """Hold the store's write lock and write nothing, so no other write
+        commits until the block ends."""
+        with self._write_tx():
+            yield
 
     def queued_run_ids(self) -> list[str]:
         """Daemon runs waiting to start, oldest first."""

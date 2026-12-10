@@ -85,15 +85,29 @@ install -D -o root -g romper-run -m 0750 "$bwrap" "$sandbox"
 
 profile=$APPARMOR_DIR/romper-run-bwrap
 profiles=/sys/kernel/security/apparmor/profiles
+policy=/sys/kernel/security/apparmor/policy/profiles
 name=${profile##*/}
+
+# loaded_policy succeeds when the kernel holds a policy named $name, whatever
+# file loaded it. romper apps reads this list the same way.
+loaded_policy() {
+  [[ -r $profiles ]] ||
+    die "setup cannot read $profiles, so it cannot tell whether a profile named $name is someone else's. Check AppArmor, then run setup again."
+  local loaded
+  while IFS= read -r loaded; do
+    [[ ${loaded% (*} != "$name" ]] || return 0
+  done <"$profiles"
+  return 1
+}
+
 # AppArmor keeps one policy per profile name, whatever file carries it, and the
 # boot-time load hands $APPARMOR_DIR to apparmor_parser, which reads every
 # regular file directly in it. So another file there that names romper's
 # profile may be where the loaded policy came from, and the load below would
 # replace that administrator's policy. The kernel's list of loaded profiles
-# gives a name and a mode and never says which file loaded one, so these files
-# are the only place setup can answer the question, and it asks whether or not
-# romper's own file is already in place.
+# gives a name and a mode and never says which file loaded one, so this scan is
+# where setup asks whose file carries the name, whether or not romper's own
+# file is already in place.
 for file in "$APPARMOR_DIR"/*; do
   [[ -f $file && ! -L $file && $file != "$profile" ]] || continue
   found=0
@@ -109,16 +123,27 @@ if [[ -e $profile || -L $profile ]]; then
   owned "$profile" || die "$profile exists but romper did not create it."
   plain_file "$profile" ||
     die "$profile must be a regular file, so setup loads the policy romper shipped and no other."
+  # romper's own file is in place, and a policy of its name may still be
+  # someone else's: a policy loaded by hand from a file outside $APPARMOR_DIR
+  # keeps the name the kernel knows it by. The kernel does record the sha256 of
+  # the policy bytes it was given, so setup compiles its own file as it stands,
+  # before put replaces those bytes, and replaces the loaded policy only when
+  # that policy is the one this file compiles to.
+  if loaded_policy; then
+    held=$(cat "$policy/$name".*/raw_sha256 2>/dev/null) || held=
+    [[ $held =~ ^[0-9a-f]{64}$ ]] ||
+      die "setup cannot read the sha256 of the policy loaded as $name under $policy, so it cannot tell whose policy that is. Check AppArmor, then run setup again."
+    compiled=$(apparmor_parser -Q -S "$profile" | sha256sum) ||
+      die "setup cannot compile $profile, so it cannot tell whether the policy loaded as $name came from that file. Check that file, then run setup again."
+    [[ ${compiled%% *} == "$held" ]] ||
+      die "the policy loaded as $name is not the one romper's file compiles to, so someone loaded it from another file and romper will not replace it. Remove that policy, then run setup again."
+  fi
 else
   # AppArmor keeps one policy per profile name, so with no file of romper's
   # own a loaded romper-run-bwrap came from someone else's file and the load
-  # below would replace it. romper apps reads this list the same way.
-  [[ -r $profiles ]] ||
-    die "setup cannot read $profiles, so it cannot tell whether a profile named $name is someone else's. Check AppArmor, then run setup again."
-  while IFS= read -r loaded; do
-    [[ ${loaded% (*} != "$name" ]] ||
-      die "a profile named $name is already loaded on this host from another file, so romper will not replace it. Remove it, then run setup again."
-  done <"$profiles"
+  # below would replace it.
+  ! loaded_policy ||
+    die "a profile named $name is already loaded on this host from another file, so romper will not replace it. Remove it, then run setup again."
 fi
 put "$ROMPER_REMOTE/apparmor/romper-run-bwrap" "$profile" 0644 || true
 own "$profile"

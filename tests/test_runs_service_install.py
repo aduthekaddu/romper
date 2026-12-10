@@ -1,4 +1,5 @@
 import configparser
+import hashlib
 import os
 import subprocess
 from pathlib import Path
@@ -33,7 +34,15 @@ put() {
   printf 'put %s %s %s\n' "${1##*/}" "$2" "$3" >> "$T/calls"
   command install -D -m "$3" "$1" "$2"
 }
-apparmor_parser() { printf 'apparmor_parser %s\n' "$*" >> "$T/calls"; }
+# apparmor_parser -Q -S compiles a profile file and writes the policy bytes it
+# would load to stdout. The stand-in writes a transform of the file it was
+# given, so a test says whether the policy the kernel holds is the one that
+# file compiles to by writing that transform's sha256 under the policy
+# directory, or another hash for a policy from somewhere else.
+apparmor_parser() {
+  printf 'apparmor_parser %s\n' "$*" >> "$T/calls"
+  [[ " $* " != *" -S "* ]] || { printf 'compiled '; cat "${@: -1}"; }
+}
 # install -o and -g need root. The test records what the step asked for and
 # lets the real install create the path with the real mode.
 install() {
@@ -86,6 +95,11 @@ systemctl() {
 """
 
 
+def compiled_sha(profile: Path) -> str:
+    """The sha256 of the bytes the stand-in parser compiles PROFILE into."""
+    return hashlib.sha256(b"compiled " + profile.read_bytes()).hexdigest()
+
+
 def run_installer(
     tmp_path: Path,
     *,
@@ -94,6 +108,7 @@ def run_installer(
     bind_fd: bool = True,
     ship_profile: bool = True,
     loaded_profile: bool = False,
+    loaded_hash: str | None = None,
     profiles_readable: bool = True,
 ) -> subprocess.CompletedProcess:
     remote = tmp_path / "remote"
@@ -135,6 +150,21 @@ def run_installer(
         names.append("romper-run-bwrap (enforce)")
     profiles.write_text("".join(f"{name}\n" for name in names))
     profiles.chmod(0o644 if profiles_readable else 0o000)
+    # The kernel's own directory per loaded profile, named after the profile
+    # and the load's number, holding the sha256 of the policy bytes it was
+    # given. With no hash of its own, the kernel holds what romper's recorded
+    # file compiles to; loaded_hash="" leaves that sha256 out altogether.
+    policy = tmp_path / "policy"
+    if loaded_profile:
+        held = policy / "romper-run-bwrap.3"
+        held.mkdir(parents=True, exist_ok=True)
+        recorded = tmp_path / "apparmor.d" / "romper-run-bwrap"
+        if loaded_hash is None and recorded.is_file():
+            loaded_hash = compiled_sha(recorded)
+        if loaded_hash:
+            (held / "raw_sha256").write_text(f"{loaded_hash}\n")
+        else:
+            (held / "raw_sha256").unlink(missing_ok=True)
     # No flag or environment variable moves a host path, so the test rewrites
     # the paths the step names and leaves the rest of it alone.
     assert INSTALLER.is_file(), f"{INSTALLER} does not exist"
@@ -155,6 +185,10 @@ def run_installer(
         .replace(
             "profiles=/sys/kernel/security/apparmor/profiles",
             f"profiles={profiles}",
+        )
+        .replace(
+            "policy=/sys/kernel/security/apparmor/policy/profiles",
+            f"policy={policy}",
         )
     )
     # A path the rewrite missed would reach for the real host.

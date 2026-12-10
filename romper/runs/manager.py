@@ -78,6 +78,16 @@ class LocalRunManager:
         self.layout = layout
         self.store = RunStore(layout)
 
+    def _require_daemon(self) -> None:
+        """Refuse unless a daemon serves this root and so owns what create
+        stores (Q5)."""
+        if self._inspect_daemon_lock() is not LockState.HELD:
+            raise RunError(
+                "daemon_unavailable",
+                "no run daemon serves this local root; start "
+                "'romper run daemon' for it first",
+            )
+
     def _inspect_daemon_lock(self) -> LockState:
         self.layout.verify_root()
         try:
@@ -137,6 +147,9 @@ class LocalRunManager:
             prompt_digest=prompt_digest,
             idempotency_key=idempotency_key,
             request_sha256=request_sha256,
+            # The daemon may have stopped since the first probe. Probing again
+            # inside the write means no row commits while nobody owns it.
+            before_commit=self._require_daemon,
         )
         # The run as this create committed or replayed it, never a later read:
         # the daemon may already have moved it on.
@@ -159,12 +172,7 @@ class LocalRunManager:
     ) -> dict[str, object]:
         """Queue the run for the daemon that serves this root. With no daemon
         there is no owner, so the run is refused and nothing is stored."""
-        if self._inspect_daemon_lock() is not LockState.HELD:
-            raise RunError(
-                "daemon_unavailable",
-                "no run daemon serves this local root; start "
-                "'romper run daemon' for it first",
-            )
+        self._require_daemon()
         run = self._reserve_run(
             repo=repo,
             agent=agent,

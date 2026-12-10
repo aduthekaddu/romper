@@ -14,6 +14,7 @@ cannot settle in budget stays active and the next start settles it by the same
 rules (invariant 5).
 """
 
+import atexit
 import fcntl
 import os
 import signal
@@ -21,6 +22,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 
 from romper.runs import (
     RunError,
@@ -46,6 +48,10 @@ DRAIN_GRACE_SECONDS = 10.0
 # worker's files, a walker, a git call) starts its own bound again, so no sum
 # of their limits bounds a settle, let alone a pass of them.
 SHUTDOWN_BUDGET_SECONDS = 60.0
+# How long past the budget a settle write the budget let finish may run. At
+# budget plus this, still under TimeoutStopSec, the process exits 1 at once,
+# as a crash does, and the next start settles what is left (invariant 5).
+HARD_STOP_GRACE_SECONDS = 20.0
 # How much of that budget waits for the run threads to let their workers go.
 SHUTDOWN_JOIN_SECONDS = 20.0
 # What a settle needs when it has nothing to wait for: the drain grace, plus a
@@ -66,6 +72,9 @@ SNAPSHOT_UNSAFE_REASON = "snapshot_unsafe"
 STALE_REFS_REASON = "snapshot_refs_stale"
 # The store's own refusal: a failure of the database, not of a run.
 STORE_UNAVAILABLE = "store_unavailable"
+# The store's write lock a daemon keeps until its process ends. Only the
+# interpreter's own teardown drops this reference, after the exit handlers.
+_WRITES_HELD_TO_EXIT: list[AbstractContextManager[None]] = []
 
 
 class ShutdownExpired(BaseException):
@@ -81,11 +90,21 @@ class ShutdownExpired(BaseException):
 class Shutdown:
     """Whether this daemon has been asked to stop, and what time it has left.
 
-    The handler reports STOPPING=1 and starts the budget itself, because the
+    The handler starts the budget and reports STOPPING=1 itself, because the
     unit's stop timeout runs from the signal: a daemon that reported when it
-    next came up for air would report by whatever it was doing. It then sets
-    the budget's timer, which is the only bound a stop has. Every reader polls
-    the flag; nothing waits on it.
+    next came up for air would report by whatever it was doing. The budget's
+    timer is the only bound a stop has. Every reader polls the flag; nothing
+    waits on it.
+
+    A run thread commits a finished turn under `lock`, and the flag is set
+    under it too, before STOPPING=1 goes out. So a turn either committed
+    before the stop, and stays completed, or leaves its run to the stop,
+    which settles it by the table a restart applies (invariant 5).
+
+    The timer never ends a settle between its audit record and its commit:
+    that would leave a record of an ending the row never took, and the next
+    start would record a second one. That stretch is one append and one
+    commit, so an expiry inside it waits for its end, up to the hard stop.
     """
 
     def __init__(self, budget: float) -> None:
@@ -93,19 +112,46 @@ class Shutdown:
         self.spent = False
         self.budget = budget
         self.deadline = 0.0
+        self.writing = False
+        self.expired = False
+        self.lock = threading.Lock()
 
     def request(self, *_unused: object) -> None:
-        if self.requested:
+        if self.deadline:
             return
         self.deadline = time.monotonic() + self.budget
-        self.requested = True
-        _notify("STOPPING=1")
         signal.setitimer(signal.ITIMER_REAL, self.budget)
+        # A timer thread, because a signal handler runs only once the main
+        # thread is back from the write that holds it.
+        hard_stop = threading.Timer(
+            self.budget + HARD_STOP_GRACE_SECONDS, os._exit, args=(1,)
+        )
+        hard_stop.daemon = True
+        hard_stop.start()
+        # The stop takes effect here, before anyone can see STOPPING=1, so no
+        # turn commits after the daemon reported that it is stopping.
+        with self.lock:
+            self.requested = True
+        _notify("STOPPING=1")
 
     def expire(self, *_unused: object) -> None:
         if self.spent:
             return
+        if self.writing:
+            self.expired = True
+            return
         raise ShutdownExpired("the shutdown budget ran out")
+
+    def begin_write(self) -> None:
+        """A settle is about to append its audit record."""
+        self.writing = True
+
+    def end_write(self) -> None:
+        """That settle's write has committed or rolled back. An expiry that
+        arrived meanwhile ends the stop now."""
+        self.writing = False
+        if self.expired:
+            raise ShutdownExpired("the shutdown budget ran out")
 
     def disarm(self) -> None:
         """Stop the timer once nothing is left for it to cut short. The flag
@@ -226,6 +272,7 @@ def _commit_hooks(
     run: store.ActiveRun,
     *,
     before_commit: Callable[[], None] | None,
+    shutdown: Shutdown | None,
 ) -> Callable[[transitions.RunState, str | None], None]:
     """What one settle does inside its write, before the row commits.
 
@@ -240,6 +287,8 @@ def _commit_hooks(
     def hooks(outcome: transitions.RunState, reason: str | None) -> None:
         if before_commit is not None:
             before_commit()
+        if shutdown is not None:
+            shutdown.begin_write()
         try:
             audit.record_recovery(
                 run_id=run.run_id, repo=run.repo, outcome=outcome.value, reason=reason
@@ -262,6 +311,7 @@ def _settle(
     reason: str,
     captured: worktree.SnapshotResult | None = None,
     before_commit: Callable[[], None] | None = None,
+    shutdown: Shutdown | None = None,
 ) -> None:
     """Write and record what the rule table decides for this run.
 
@@ -270,16 +320,22 @@ def _settle(
     the worktree was captured settles the run stopped, not interrupted, and a
     run that settled itself meanwhile is left alone.
     """
-    runs.settle_recovered_run(
-        run_id=run.run_id,
-        drain=drain,
-        snapshot=snapshot,
-        finished_at=driver.MonotonicClock().now(),
-        revision_sha=None if captured is None else captured.revision_sha,
-        tree_sha=None if captured is None else captured.tree_sha,
-        reason=reason,
-        before_commit=_commit_hooks(audit, run, before_commit=before_commit),
-    )
+    try:
+        runs.settle_recovered_run(
+            run_id=run.run_id,
+            drain=drain,
+            snapshot=snapshot,
+            finished_at=driver.MonotonicClock().now(),
+            revision_sha=None if captured is None else captured.revision_sha,
+            tree_sha=None if captured is None else captured.tree_sha,
+            reason=reason,
+            before_commit=_commit_hooks(
+                audit, run, before_commit=before_commit, shutdown=shutdown
+            ),
+        )
+    finally:
+        if shutdown is not None:
+            shutdown.end_write()
 
 
 def _drain_recorded_scope(layout: RunsLayout, run: store.ActiveRun) -> str | None:
@@ -303,6 +359,7 @@ def _settle_run(
     *,
     reason: str,
     deadline: float | None = None,
+    shutdown: Shutdown | None = None,
 ) -> None:
     """Settle one active run with the rule table: prove its worker is gone,
     capture what it left, then write the decision.
@@ -320,6 +377,7 @@ def _settle_run(
             runs,
             audit,
             run,
+            shutdown=shutdown,
             drain=Drain.HELD,
             snapshot=Snapshot.NOT_NEEDED,
             reason=driver.SCOPE_UNDRAINED,
@@ -331,6 +389,7 @@ def _settle_run(
             runs,
             audit,
             run,
+            shutdown=shutdown,
             drain=drain,
             snapshot=Snapshot.NOT_NEEDED,
             reason=WORKER_HELD_REASON if drain is Drain.HELD else reason,
@@ -345,6 +404,7 @@ def _settle_run(
             runs,
             audit,
             run,
+            shutdown=shutdown,
             drain=drain,
             snapshot=Snapshot.FAILED,
             reason=SNAPSHOT_UNSAFE_REASON,
@@ -373,6 +433,7 @@ def _settle_run(
                 runs,
                 audit,
                 run,
+                shutdown=shutdown,
                 drain=drain,
                 snapshot=Snapshot.FAILED,
                 reason=STALE_REFS_REASON,
@@ -391,6 +452,7 @@ def _settle_run(
                 runs,
                 audit,
                 run,
+                shutdown=shutdown,
                 drain=drain,
                 snapshot=Snapshot.FAILED,
                 reason=(
@@ -417,6 +479,7 @@ def _settle_run(
                     runs,
                     audit,
                     run,
+                    shutdown=shutdown,
                     drain=drain,
                     snapshot=Snapshot.VERIFIED,
                     reason=reason,
@@ -432,6 +495,7 @@ def _settle_run(
                 runs,
                 audit,
                 run,
+                shutdown=shutdown,
                 drain=drain,
                 snapshot=Snapshot.FAILED,
                 reason=staged.failure,
@@ -445,7 +509,7 @@ def recover(
     runs: store.RunStore,
     audit: RunsAudit,
     *,
-    stopping: Callable[[], bool] | None = None,
+    shutdown: Shutdown | None = None,
 ) -> None:
     """Settle every run an earlier daemon left active, before serving.
 
@@ -455,9 +519,9 @@ def recover(
     them reaches stays active for the next start (invariant 5).
     """
     for run in runs.active_runs():
-        if stopping is not None and stopping():
+        if shutdown is not None and shutdown.requested:
             return
-        _settle_run(layout, runs, audit, run, reason=CRASH_REASON)
+        _settle_run(layout, runs, audit, run, reason=CRASH_REASON, shutdown=shutdown)
 
 
 def _settle_dropped(
@@ -465,6 +529,7 @@ def _settle_dropped(
     runs: store.RunStore,
     audit: RunsAudit,
     run_ids: list[str],
+    shutdown: Shutdown,
 ) -> None:
     """Settle a run whose own thread ended without settling it.
 
@@ -476,7 +541,9 @@ def _settle_dropped(
         run = runs.read_active_run(run_id)
         if run is None:
             continue
-        _settle_run(layout, runs, audit, run, reason=THREAD_GONE_REASON)
+        _settle_run(
+            layout, runs, audit, run, reason=THREAD_GONE_REASON, shutdown=shutdown
+        )
 
 
 def _notify(message: str) -> None:
@@ -505,8 +572,7 @@ def shut_down(
     runs: store.RunStore,
     audit: RunsAudit,
     threads: dict[str, threading.Thread],
-    *,
-    deadline: float,
+    shutdown: Shutdown,
 ) -> None:
     """Settle the runs this daemon owns, then let the caller release the lock.
 
@@ -518,6 +584,7 @@ def shut_down(
     The deadline comes from the signal, not from here: whatever the daemon was
     doing when it was asked to stop has already spent part of the budget.
     """
+    deadline = shutdown.deadline
     join_ends = min(deadline, time.monotonic() + SHUTDOWN_JOIN_SECONDS)
     for thread in threads.values():
         thread.join(max(0.0, join_ends - time.monotonic()))
@@ -530,7 +597,15 @@ def shut_down(
             or time.monotonic() + SETTLE_RESERVE_SECONDS > deadline
         ):
             continue
-        _settle_run(layout, runs, audit, run, reason=SHUTDOWN_REASON, deadline=deadline)
+        _settle_run(
+            layout,
+            runs,
+            audit,
+            run,
+            reason=SHUTDOWN_REASON,
+            deadline=deadline,
+            shutdown=shutdown,
+        )
 
 
 def _serve_until_stopped(
@@ -544,7 +619,7 @@ def _serve_until_stopped(
     """Recover what an earlier daemon left, report ready, drive queued runs
     until a stop arrives, then settle what this daemon owns inside the stop's
     budget. The budget's timer can cut any of it short."""
-    recover(layout, runs, audit, stopping=lambda: shutdown.requested)
+    recover(layout, runs, audit, shutdown=shutdown)
     # A crash between a prompt's clearing commit and its checkpoint leaves the
     # flag set, so the scrub is retried here before anything else can read
     # this store, and then on every poll.
@@ -571,6 +646,7 @@ def _serve_until_stopped(
                     kwargs={
                         "sandbox": config.sandbox,
                         "stopping": lambda: shutdown.requested,
+                        "stop_lock": shutdown.lock,
                     },
                     daemon=True,
                 )
@@ -594,10 +670,10 @@ def _serve_until_stopped(
         if not shutdown.requested:
             # A stop settles what the threads left, so this pass runs only
             # while the daemon serves.
-            _settle_dropped(layout, runs, audit, dropped)
+            _settle_dropped(layout, runs, audit, dropped, shutdown)
         runs.scrub_cleared_prompts()
         time.sleep(POLL_INTERVAL_SECONDS)
-    shut_down(layout, runs, audit, threads, deadline=shutdown.deadline)
+    shut_down(layout, runs, audit, threads, shutdown)
 
 
 def serve(layout: RunsLayout, config: RunsConfig) -> int:
@@ -607,6 +683,7 @@ def serve(layout: RunsLayout, config: RunsConfig) -> int:
     if config.sandbox is not None:
         launcher.check_sandbox_available(config.sandbox)
     threads: dict[str, threading.Thread] = {}
+    runs: store.RunStore | None = None
     lock_fd = layout.open_daemon_lock(create=True)
     try:
         _take_lock(lock_fd)
@@ -627,12 +704,27 @@ def serve(layout: RunsLayout, config: RunsConfig) -> int:
             shutdown.disarm()
         return 0
     finally:
-        if live_runs(threads):
+        if runs is None:
+            # The lock was never taken, so no create counted on it.
+            os.close(lock_fd)
+        elif live_runs(threads):
             # A run thread of this daemon can still write to a run of this
             # root. Releasing the lock now would let a replacement daemon
             # recover a row this process is still settling, so the lock stays
-            # taken and the kernel frees it when the process ends, by which
-            # time no thread of it can run (B8: one owner at a time).
-            pass
+            # taken until the process ends (B8: one owner at a time). The
+            # store's write lock is taken now and kept, so neither that thread
+            # nor a create commits again. A normal exit closes daemon.lock in
+            # its exit handlers, before its teardown drops the write lock, and
+            # a kill or os._exit frees both in the same exit. Either way a
+            # create that waited out the write lock probes a free lock (Q5).
+            held = runs.write_lock()
+            held.__enter__()
+            _WRITES_HELD_TO_EXIT.append(held)
+            atexit.register(os.close, lock_fd)
         else:
-            os.close(lock_fd)
+            # create probes this lock again inside the write that reserves
+            # its run, so the lock goes back under the store's write lock: a
+            # create commits first, while this daemon still owns what it
+            # stores, or probes after and refuses daemon_unavailable (Q5).
+            with runs.write_lock():
+                os.close(lock_fd)

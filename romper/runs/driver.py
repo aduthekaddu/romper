@@ -9,7 +9,7 @@ import fcntl
 import os
 import subprocess
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -191,6 +191,7 @@ def drive_turn(
     lock_fd: int,
     sandbox: SandboxConfig | None = None,
     stopping: Callable[[], bool] | None = None,
+    stop_lock: AbstractContextManager[bool] | None = None,
 ) -> None:
     """Run the fixture turn, polling for stop, then snapshot and settle.
 
@@ -284,25 +285,30 @@ def drive_turn(
     snapshot = worktree.capture_snapshot(
         run_dir_fd, run_dir, parent_sha or base_sha, layout, turn_seq=turn_seq
     )
-    with staged_snapshot_refs(
-        runs,
-        layout,
-        run_dir_fd,
-        run_dir,
-        run_id=run_id,
-        revision_sha=snapshot.revision_sha,
-        turn_seq=turn_seq,
-        previous_revision=previous_revision,
-    ) as publish_refs:
-        runs.settle_background_run(
+    # The daemon sets its stop flag under the same lock. A stop that came
+    # first leaves the run to the daemon, which settles it as a restart
+    # would; a commit that came first stays (invariant 5).
+    with stop_lock if stop_lock is not None else nullcontext():
+        abandon_if_stopping(stopping)
+        with staged_snapshot_refs(
+            runs,
+            layout,
+            run_dir_fd,
+            run_dir,
             run_id=run_id,
-            turn_id=turn_id,
             revision_sha=snapshot.revision_sha,
-            tree_sha=snapshot.tree_sha,
-            finished_at=clock.now(),
-            force_stopped=(outcome == "stopped"),
-            before_commit=publish_refs,
-        )
+            turn_seq=turn_seq,
+            previous_revision=previous_revision,
+        ) as publish_refs:
+            runs.settle_background_run(
+                run_id=run_id,
+                turn_id=turn_id,
+                revision_sha=snapshot.revision_sha,
+                tree_sha=snapshot.tree_sha,
+                finished_at=clock.now(),
+                force_stopped=(outcome == "stopped"),
+                before_commit=publish_refs,
+            )
 
 
 def drive_claimed_run(
@@ -312,6 +318,7 @@ def drive_claimed_run(
     *,
     sandbox: SandboxConfig | None = None,
     stopping: Callable[[], bool] | None = None,
+    stop_lock: AbstractContextManager[bool] | None = None,
 ) -> None:
     """Build a claimed run's workspace, then drive its turn. Any error
     settles the run failed. A shutdown instead leaves the run as it is, for
@@ -371,7 +378,15 @@ def drive_claimed_run(
         if runs.is_stop_requested(claim.run_id):
             # A stop committed before this turn's worker was spawned, so none
             # is: the run settles stopped with what its checkout holds.
-            abort_launch(layout, runs, run_dir_fd, claim=claim, clock=clock)
+            abort_launch(
+                layout,
+                runs,
+                run_dir_fd,
+                claim=claim,
+                clock=clock,
+                stopping=stopping,
+                stop_lock=stop_lock,
+            )
             return
         lock_fd = take_worker_lock(layout, run_dir_fd)
         drive_turn(
@@ -390,6 +405,7 @@ def drive_claimed_run(
             lock_fd=lock_fd,
             sandbox=sandbox,
             stopping=stopping,
+            stop_lock=stop_lock,
         )
     except codex.WorkerAbandoned:
         # The daemon settles this run before it exits, so the row is left
@@ -488,9 +504,12 @@ def abort_launch(
     *,
     claim: store.RunClaim,
     clock: MonotonicClock,
+    stopping: Callable[[], bool] | None = None,
+    stop_lock: AbstractContextManager[bool] | None = None,
 ) -> None:
     """Settle a launch a stop ended before its worker was spawned, with a
-    snapshot of the checkout it had marked ready."""
+    snapshot of the checkout it had marked ready. Like a turn's settle, it
+    publishes and commits under the daemon's stop lock."""
     run_dir = layout.run_dir(claim.run_id)
     try:
         snapshot = worktree.capture_snapshot(
@@ -509,24 +528,26 @@ def abort_launch(
             finished_at=clock.now(),
         )
         return
-    with staged_snapshot_refs(
-        runs,
-        layout,
-        run_dir_fd,
-        run_dir,
-        run_id=claim.run_id,
-        revision_sha=snapshot.revision_sha,
-        turn_seq=claim.turn_seq,
-        previous_revision=claim.revision_sha if claim.turn_seq > 1 else None,
-    ) as publish_refs:
-        runs.abort_launch(
+    with stop_lock if stop_lock is not None else nullcontext():
+        abandon_if_stopping(stopping)
+        with staged_snapshot_refs(
+            runs,
+            layout,
+            run_dir_fd,
+            run_dir,
             run_id=claim.run_id,
-            turn_id=claim.turn_id,
-            snapshot=Snapshot.VERIFIED,
-            finished_at=clock.now(),
-            revision=(snapshot.revision_sha, snapshot.tree_sha),
-            before_commit=publish_refs,
-        )
+            revision_sha=snapshot.revision_sha,
+            turn_seq=claim.turn_seq,
+            previous_revision=claim.revision_sha if claim.turn_seq > 1 else None,
+        ) as publish_refs:
+            runs.abort_launch(
+                run_id=claim.run_id,
+                turn_id=claim.turn_id,
+                snapshot=Snapshot.VERIFIED,
+                finished_at=clock.now(),
+                revision=(snapshot.revision_sha, snapshot.tree_sha),
+                before_commit=publish_refs,
+            )
 
 
 def fail_run(

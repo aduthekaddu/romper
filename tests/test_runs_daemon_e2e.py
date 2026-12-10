@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -12,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from conftest import assert_no_per_run_lock
+from conftest import SHUTDOWN_TIMEOUT_SECONDS, assert_no_per_run_lock
 from test_runs_core_e2e import (
     FIXTURE_PARTIAL_FILE,
     FIXTURE_TURNS_FILE,
@@ -53,6 +54,8 @@ pytest_plugins = ["test_runs_core_e2e"]
 
 # A settled run keeps the lock file its worker held while it could write.
 DAEMON_RUN_ENTRIES = ["home", "snapshots.git", "worker.lock", "worktree"]
+# Long enough for a daemon that has nothing to settle to exit after SIGTERM.
+DAEMON_GONE_WAIT_SECONDS = 3.0
 
 # The schema 3A and #39 leave behind, at user_version 0.
 STORE_V0_STATEMENTS = (
@@ -551,6 +554,98 @@ def test_create_refuses_without_a_running_daemon(
     assert completed["state"] == "completed", completed
 
 
+def test_create_refuses_when_the_daemon_exits_before_the_run_commits(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """Q5: a daemon that stops after create's first probe owns nothing create
+    could store. Create probes again inside the write that reserves the run,
+    so it refuses daemon_unavailable and leaves no row for a root nobody
+    serves."""
+    daemon = _start(run_daemon, runs_env)
+    assert daemon.notify == "READY=1", daemon.output()
+    observer = tmp_path / "hold-before-reservation.jsonl"
+    release = tmp_path / "release-reservation"
+    creator = subprocess.Popen(
+        [
+            *_fault_launcher("hold_before_reservation", observer, release),
+            *_create_args(runs_env, "SYNTHETIC-DAEMON-GONE-MID-CREATE"),
+        ],
+        cwd=runs_env.local_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    try:
+        _wait_for_observer_line(observer, {"fault": "hold_before_reservation"})
+        assert daemon.stop() == 0, daemon.output()
+        release.touch()
+        created = _finish_cli(creator)
+    finally:
+        release.touch()
+        if creator.poll() is None:
+            _cleanup_test_popen(creator)
+
+    assert created.returncode == 1, _cli_output(created)
+    assert _error_code(created) == "daemon_unavailable", _cli_output(created)
+    listed, payload = _cli_payload(
+        runs_env, ["run", "list", "--local-root", str(runs_env.local_root), "--json"]
+    )
+    assert listed.returncode == 0, _cli_output(listed)
+    assert payload["runs"] == [], payload
+
+
+def test_create_held_after_its_reprobe_never_commits_after_the_daemon_is_gone(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """Q5: the daemon gives its lock back only while it holds the store's
+    write lock. A create held between its probe inside the reserving write and
+    that write's commit, while the daemon stops, either commits while the
+    daemon still holds its lock, or refuses daemon_unavailable and stores
+    nothing. It never commits a row after the daemon has gone."""
+    daemon = _start(run_daemon, runs_env)
+    assert daemon.notify == "READY=1", daemon.output()
+    observer = tmp_path / "hold-after-reprobe.jsonl"
+    release = tmp_path / "release-commit"
+    creator = subprocess.Popen(
+        [
+            *_fault_launcher("hold_after_reprobe", observer, release),
+            *_create_args(runs_env, "SYNTHETIC-DAEMON-GONE-BEFORE-COMMIT"),
+        ],
+        cwd=runs_env.local_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    try:
+        _wait_for_observer_line(observer, {"fault": "hold_after_reprobe"})
+        os.kill(daemon.proc.pid, signal.SIGTERM)
+        daemon.wait_for_notify("STOPPING=1")
+        deadline = time.monotonic() + DAEMON_GONE_WAIT_SECONDS
+        while daemon.proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        gone_before_commit = daemon.proc.poll() is not None
+        release.touch()
+        created = _finish_cli(creator)
+    finally:
+        release.touch()
+        if creator.poll() is None:
+            _cleanup_test_popen(creator)
+    assert daemon.proc.wait(timeout=SHUTDOWN_TIMEOUT_SECONDS) == 0, daemon.output()
+
+    listed, payload = _cli_payload(
+        runs_env, ["run", "list", "--local-root", str(runs_env.local_root), "--json"]
+    )
+    assert listed.returncode == 0, _cli_output(listed)
+    committed = (created.returncode, len(payload["runs"]), gone_before_commit)
+    refused = (_error_code(created), payload["runs"])
+    assert committed == (0, 1, False) or refused == ("daemon_unavailable", []), (
+        committed,
+        _cli_output(created),
+    )
+
+
 def test_create_wait_reports_daemon_loss(runs_env: LocalRunsEnv, run_daemon) -> None:
     """Q12: a daemon that releases its lock before the run settles ends the
     wait with daemon_unavailable and the run as it stands."""
@@ -683,12 +778,12 @@ def _plant_store_with_hot_wal(
         reader.close()
 
 
-def test_store_refuses_an_unknown_schema_version_before_recovering_its_wal(
+def test_store_refuses_an_unknown_schema_version_after_recovering_its_wal(
     runs_env: LocalRunsEnv, tmp_path: Path
 ) -> None:
     """A read that SQLite refuses until a writer rebuilds the write-ahead log
-    index checks the schema version first: that rebuild writes to a database
-    this romper has to leave exactly as it found it (B6)."""
+    index rebuilds it without a checkpoint, then refuses the version SQLite
+    reads. The database and its log keep every byte (B6)."""
     runs_env.state_dir.mkdir(mode=0o700)
     db_path = runs_env.state_dir / "runs.sqlite3"
     wal_path = db_path.with_name(f"{db_path.name}-wal")
@@ -715,8 +810,10 @@ def test_store_refuses_an_unknown_schema_version_before_recovering_its_wal(
         _cli_output(listed)
     )
     assert _observer_lines(observer) == [
-        {"fault": "readonly_recovery", "open_calls": 1}
-    ], "a store of an unknown version was opened for writing"
+        {"fault": "readonly_recovery", "open_calls": 1},
+        {"fault": "readonly_recovery", "recovered": True},
+        {"fault": "readonly_recovery", "open_calls": 2},
+    ]
     assert db_path.read_bytes() == before
     assert wal_path.read_bytes() == wal_before
 
@@ -725,10 +822,10 @@ def test_store_refuses_a_schema_version_its_wal_alone_carries(
     runs_env: LocalRunsEnv, tmp_path: Path
 ) -> None:
     """A database header names the version of its last checkpoint, so a killed
-    migration can leave a newer version in the log alone. The read that would
-    rebuild the log index also checkpoints it, which writes that version into
-    the database this romper has to leave exactly as it found it (B6), so what
-    the log carries is read before anything opens the database for writing."""
+    migration can leave a newer version in the log alone. SQLite reads it
+    there, and the read that has to rebuild the log index first does so
+    without the checkpoint that would write that version into the database
+    this romper has to leave exactly as it found it (B6)."""
     runs_env.state_dir.mkdir(mode=0o700)
     db_path = runs_env.state_dir / "runs.sqlite3"
     wal_path = db_path.with_name(f"{db_path.name}-wal")
@@ -762,9 +859,13 @@ def test_store_refuses_a_schema_version_its_wal_alone_carries(
     assert (listed.returncode, _error_code(listed)) == (1, "store_unavailable"), (
         _cli_output(listed)
     )
+    # The header names version 1, so the index is rebuilt, and the read that
+    # follows refuses the version the log holds.
     assert _observer_lines(observer) == [
-        {"fault": "readonly_recovery", "open_calls": 1}
-    ], "a store whose log carries an unknown version was opened for writing"
+        {"fault": "readonly_recovery", "open_calls": 1},
+        {"fault": "readonly_recovery", "recovered": True},
+        {"fault": "readonly_recovery", "open_calls": 2},
+    ]
     assert db_path.read_bytes() == before
     assert wal_path.read_bytes() == wal_before
 
@@ -777,6 +878,194 @@ def test_store_refuses_a_schema_version_its_wal_alone_carries(
     )
     assert db_path.read_bytes() == before
     assert wal_path.read_bytes() == wal_before
+
+
+def _append_page_one_frame(
+    wal: Path, database: Path, *, version: int, commit: bool
+) -> None:
+    """Append to a write-ahead log one well-formed frame of page one that
+    names `version`. Without `commit` no commit mark is set, as a writer that
+    died inside its transaction leaves one. Its salts and checksum chain
+    continue the log's own, so only the commit mark tells SQLite whether the
+    frame counts."""
+    log = wal.read_bytes()
+    order = "big" if int.from_bytes(log[:4], "big") & 1 else "little"
+    page_size = int.from_bytes(log[8:12], "big")
+    frames = (len(log) - 32) // (24 + page_size)
+    chain = (
+        log[24:32]
+        if frames == 0
+        else log[32 + frames * (24 + page_size) - page_size - 8 :][:8]
+    )
+    first, second = int.from_bytes(chain[:4], "big"), int.from_bytes(chain[4:], "big")
+    page = bytearray(database.read_bytes()[:page_size])
+    page[60:64] = version.to_bytes(4, "big")
+    pages = len(database.read_bytes()) // page_size if commit else 0
+    head = (1).to_bytes(4, "big") + pages.to_bytes(4, "big")
+    body = head + bytes(page)
+    for offset in range(0, len(body), 8):
+        first = (
+            first + int.from_bytes(body[offset : offset + 4], order) + second
+        ) % 2**32
+        second = (
+            second + int.from_bytes(body[offset + 4 : offset + 8], order) + first
+        ) % 2**32
+    checksum = first.to_bytes(4, "big") + second.to_bytes(4, "big")
+    wal.write_bytes(log + head + log[16:24] + checksum + bytes(page))
+
+
+def _plant_v1_store_whose_log_names_v2(
+    runs_env: LocalRunsEnv, seed_dir: Path, shape: str
+) -> None:
+    """A runs database romper made, at the version it reads, whose write-ahead
+    log carries a page one naming the next version that no committed
+    transaction holds: written and never committed, or committed and then
+    overwritten by a later commit of the current version. (3B wrote this with
+    versions 1 and 2; with 3C's schema they are 2 and 3.)"""
+    _build_store(runs_env)
+    with _held_daemon_lock(runs_env):
+        created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-WAL-SHAPE"))
+    assert created.returncode == 0, _cli_output(created)
+    database = runs_env.state_dir / "runs.sqlite3"
+    seed_dir.mkdir(parents=True)
+    seed = seed_dir / database.name
+    seed.write_bytes(database.read_bytes())
+    reader = sqlite3.connect(seed)
+    writer = sqlite3.connect(seed, isolation_level=None)
+    try:
+        reader.execute("SELECT COUNT(*) FROM runs").fetchone()
+        if shape == "superseded":
+            writer.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+        writer.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        writer.close()
+        if shape == "uncommitted":
+            # The same frame with a commit mark is a committed version 2, so
+            # the frame is one SQLite reads, not one it discards as damaged.
+            control = seed_dir / "control"
+            control.mkdir()
+            for suffix in ("", "-wal"):
+                (control / f"{seed.name}{suffix}").write_bytes(
+                    seed.with_name(f"{seed.name}{suffix}").read_bytes()
+                )
+            control_db = control / seed.name
+            _append_page_one_frame(
+                control.joinpath(f"{seed.name}-wal"),
+                control_db,
+                version=SCHEMA_VERSION + 1,
+                commit=True,
+            )
+            check = sqlite3.connect(f"{control_db.as_uri()}?mode=ro", uri=True)
+            try:
+                version = check.execute("PRAGMA user_version").fetchone()[0]
+                assert version == SCHEMA_VERSION + 1
+            finally:
+                check.close()
+            _append_page_one_frame(
+                seed.with_name(f"{seed.name}-wal"),
+                seed,
+                version=SCHEMA_VERSION + 1,
+                commit=False,
+            )
+        # The reader holds the log open, so the writer's close left it there.
+        for suffix in ("", "-wal"):
+            target = database.with_name(f"{database.name}{suffix}")
+            target.write_bytes(seed.with_name(f"{seed.name}{suffix}").read_bytes())
+            target.chmod(0o600)
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("shape", ["uncommitted", "superseded"])
+def test_store_opens_a_v1_store_whose_log_names_v2_in_no_commit(
+    runs_env: LocalRunsEnv, tmp_path: Path, shape: str
+) -> None:
+    """Q7 refuses the version the last committed transaction holds, not a
+    page the log carries. A next-version page one that no commit holds leaves
+    a store at the current version, which a read that must rebuild the log
+    index first, and a create, both open."""
+    _plant_v1_store_whose_log_names_v2(runs_env, tmp_path / "seed", shape)
+
+    observer = tmp_path / "readonly-recovery.jsonl"
+    listed = subprocess.run(
+        [
+            *_fault_launcher("readonly_recovery", observer),
+            "run",
+            "list",
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert listed.returncode == 0, _cli_output(listed)
+    assert len(json.loads(listed.stdout)["runs"]) == 1, listed.stdout
+    with _held_daemon_lock(runs_env):
+        created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-WAL-V1-OPENS"))
+    assert created.returncode == 0, _cli_output(created)
+
+
+def test_store_opens_a_committed_v1_over_a_v2_header_after_recovering_its_wal(
+    runs_env: LocalRunsEnv, tmp_path: Path
+) -> None:
+    """Q7 refuses the version the last committed transaction holds, not the
+    one a checkpoint left in the header. A header that names version 2 under
+    a committed version 1 in the log is a version 1 store, which a read that
+    must rebuild the log index first opens. (Versions 2 and 3 with 3C's
+    schema.)"""
+    _build_store(runs_env)
+    with _held_daemon_lock(runs_env):
+        created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-WAL-HEADER-V2"))
+    assert created.returncode == 0, _cli_output(created)
+    database = runs_env.state_dir / "runs.sqlite3"
+    seed = tmp_path / "seed" / database.name
+    seed.parent.mkdir()
+    seed.write_bytes(database.read_bytes())
+    checkpointed = sqlite3.connect(seed)
+    try:
+        checkpointed.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+        checkpointed.commit()
+    finally:
+        # The last connection's close checkpoints version 2 into the header.
+        checkpointed.close()
+    reader = sqlite3.connect(seed)
+    writer = sqlite3.connect(seed, isolation_level=None)
+    try:
+        reader.execute("SELECT COUNT(*) FROM runs").fetchone()
+        writer.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        writer.close()
+        # The reader holds the log open, so the writer's close left it there.
+        for suffix in ("", "-wal"):
+            target = database.with_name(f"{database.name}{suffix}")
+            target.write_bytes(seed.with_name(f"{seed.name}{suffix}").read_bytes())
+            target.chmod(0o600)
+    finally:
+        reader.close()
+    assert _header_schema_version(database) == SCHEMA_VERSION + 1, (
+        "the header must still read the next version"
+    )
+
+    observer = tmp_path / "readonly-recovery.jsonl"
+    listed = subprocess.run(
+        [
+            *_fault_launcher("readonly_recovery", observer),
+            "run",
+            "list",
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert listed.returncode == 0, _cli_output(listed)
+    assert len(json.loads(listed.stdout)["runs"]) == 1, listed.stdout
 
 
 def test_daemon_settles_a_run_its_own_thread_left_active(
