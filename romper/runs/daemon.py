@@ -14,7 +14,6 @@ cannot settle in budget stays active and the next start settles it by the same
 rules (invariant 5).
 """
 
-import atexit
 import fcntl
 import os
 import signal
@@ -22,7 +21,6 @@ import socket
 import threading
 import time
 from collections.abc import Callable
-from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from enum import Enum
 
@@ -68,9 +66,6 @@ STALE_REFS_REASON = "snapshot_refs_stale"
 # The store's own refusal: a failure of the database, not of a run.
 STORE_UNAVAILABLE = "store_unavailable"
 SNAPSHOT_STATES = frozenset({"starting", "running", "stopping"})
-# The store's write lock a daemon keeps until its process ends. Only the
-# interpreter's own teardown drops this reference, after the exit handlers.
-_WRITES_HELD_TO_EXIT: list[AbstractContextManager[None]] = []
 
 
 class ShutdownExpired(BaseException):
@@ -719,7 +714,6 @@ def serve(layout: RunsLayout, config: RunsConfig) -> int:
     if config.sandbox is not None:
         launcher.check_sandbox_available(config.sandbox)
     threads: dict[str, threading.Thread] = {}
-    runs: store.RunStore | None = None
     lock_fd = layout.open_daemon_lock(create=True)
     try:
         _take_lock(lock_fd)
@@ -740,27 +734,12 @@ def serve(layout: RunsLayout, config: RunsConfig) -> int:
             shutdown.disarm()
         return 0
     finally:
-        if runs is None:
-            # The lock was never taken, so no create counted on it.
-            os.close(lock_fd)
-        elif live_runs(threads):
+        if live_runs(threads):
             # A run thread of this daemon can still write to a run of this
             # root. Releasing the lock now would let a replacement daemon
             # recover a row this process is still settling, so the lock stays
-            # taken until the process ends (B8: one owner at a time). The
-            # store's write lock is taken now and kept, so neither that thread
-            # nor a create commits again. A normal exit closes daemon.lock in
-            # its exit handlers, before its teardown drops the write lock, and
-            # a kill or os._exit frees both in the same exit. Either way a
-            # create that waited out the write lock probes a free lock (Q5).
-            held = runs.write_lock()
-            held.__enter__()
-            _WRITES_HELD_TO_EXIT.append(held)
-            atexit.register(os.close, lock_fd)
+            # taken and the kernel frees it when the process ends, by which
+            # time no thread of it can run (B8: one owner at a time).
+            pass
         else:
-            # create probes this lock again inside the write that reserves
-            # its run, so the lock goes back under the store's write lock: a
-            # create commits first, while this daemon still owns what it
-            # stores, or probes after and refuses daemon_unavailable (Q5).
-            with runs.write_lock():
-                os.close(lock_fd)
+            os.close(lock_fd)
