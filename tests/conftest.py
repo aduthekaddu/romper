@@ -170,6 +170,32 @@ def _held_worker_locks(local_root: Path) -> list[str]:
     return held
 
 
+def _end_outlived_workers(local_roots: Sequence[Path]) -> None:
+    """End every worker of these roots that outlived its daemon, then fail if
+    there was one.
+
+    No worker may outlive the daemon that started it, and killing the daemon
+    alone does not end one: each worker runs in its own session. Every daemon
+    of every root has stopped by now, so a run whose worker lock is still
+    held, or a recorded group still alive, is a worker no stop reached. The
+    locks are read before anything is killed, because killing a worker drops
+    the lock that shows it was there.
+    """
+    locked = [
+        lock for local_root in local_roots for lock in _held_worker_locks(local_root)
+    ]
+    outlived = [
+        pgid
+        for local_root in local_roots
+        for pgid, members in _recorded_worker_groups(local_root)
+        if _kill_worker_group(pgid, members)
+    ]
+    for local_root in local_roots:
+        assert_no_per_run_lock(local_root)
+    assert outlived == [], f"worker groups outlived their daemon: {outlived}"
+    assert locked == [], f"workers outlived their daemon, holding: {locked}"
+
+
 def assert_no_per_run_lock(local_root: Path) -> None:
     """No run takes an owner lock. The daemon lock alone says who owns a run,
     and a run's worker.lock only says whether its worker can still write, so
@@ -247,25 +273,7 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
                 except subprocess.TimeoutExpired:
                     daemon.proc.kill()
                     daemon.proc.wait(timeout=CLI_TIMEOUT_SECONDS)
-        # No worker may outlive the daemon that started it, and killing the
-        # daemon alone does not end one: each worker runs in its own session.
-        # Every daemon of every root has stopped by now, so a run whose worker
-        # lock is still held, or a recorded group still alive, is a worker no
-        # stop reached. The locks are read before anything is killed, because
-        # killing a worker drops the lock that shows it was there.
-        locked = [
-            lock for _, local_root in started for lock in _held_worker_locks(local_root)
-        ]
-        outlived = [
-            pgid
-            for _, local_root in started
-            for pgid, members in _recorded_worker_groups(local_root)
-            if _kill_worker_group(pgid, members)
-        ]
-        for _, local_root in started:
-            assert_no_per_run_lock(local_root)
-        assert outlived == [], f"worker groups outlived their daemon: {outlived}"
-        assert locked == [], f"workers outlived their daemon, holding: {locked}"
+        _end_outlived_workers([local_root for _, local_root in started])
     finally:
         for daemon, _ in started:
             daemon.sock.close()
