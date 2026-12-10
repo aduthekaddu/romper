@@ -21,6 +21,8 @@ SHORT_SHUTDOWN_JOIN_SECONDS = 1.0
 # A whole shutdown budget short enough for a test to outwait, so a stop that
 # holds its budget shows it by exiting rather than by making a test wait 60 s.
 SHORT_SHUTDOWN_BUDGET_SECONDS = 5.0
+# A budget a held settle outlasts within a test's own wait.
+EXPIRING_SHUTDOWN_BUDGET_SECONDS = 1.0
 GROUP_WRITE_HOOKS = {
     "group_write_after_resolve": "resolve_source_repo",
     "group_write_after_tree_check": "validate_base_tree",
@@ -379,6 +381,16 @@ def _install_hold_after_recovery_audit(observer_path: Path, release: Path) -> No
         return timestamp
 
     RunsAudit.record_recovery = wrapped_record  # type: ignore[method-assign]
+
+
+def _install_expire_after_recovery_audit(observer_path: Path, release: Path) -> None:
+    """Hold the first settle of a recovery right after its audit record is
+    written, until the release file exists, with a shutdown budget short
+    enough to run out while it is held once a stop arrives."""
+    from romper.runs import daemon
+
+    daemon.SHUTDOWN_BUDGET_SECONDS = EXPIRING_SHUTDOWN_BUDGET_SECONDS
+    _install_hold_after_recovery_audit(observer_path, release)
 
 
 def _install_hold_capture_past_budget(observer_path: Path) -> None:
@@ -814,6 +826,7 @@ def main(argv: list[str] | None = None) -> int:
             "hold_capture_and_exit",
             "hold_capture_past_budget",
             "hold_after_recovery_audit",
+            "expire_after_recovery_audit",
             "clear_refs_fails",
             "settle_and_fail_error",
             "short_fixture_timeout",
@@ -887,6 +900,12 @@ def main(argv: list[str] | None = None) -> int:
                 "--fault hold_after_recovery_audit requires --target RELEASE_FILE"
             )
         _install_hold_after_recovery_audit(parsed.observer, parsed.target)
+    elif parsed.fault == "expire_after_recovery_audit":
+        if parsed.target is None:
+            raise SystemExit(
+                "--fault expire_after_recovery_audit requires --target RELEASE_FILE"
+            )
+        _install_expire_after_recovery_audit(parsed.observer, parsed.target)
     elif parsed.fault == "clear_refs_fails":
         _install_clear_refs_fails(parsed.observer)
     elif parsed.fault == "settle_and_fail_error":
