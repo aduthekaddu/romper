@@ -9,6 +9,13 @@ in 3B, so no abstract socket, no loopback listener and no address of the host
 is in a worker's reach. A path name socket needs no network, so the one host
 directory the sandbox mounts is checked for sockets before a host run starts.
 
+Each worker's Codex home is a tmpfs of its own sandbox, so a credential and
+whatever Codex writes beside it end with the sandbox. Only the thread rollouts
+and the databases outlive the turn, in the run home, and bwrap links them into
+place inside the sandbox, so a link a worker leaves there resolves in the
+sandbox's own view. A credential reaches the home only as a file bwrap copies
+from a memfd.
+
 One builder owns the sandbox argv, because the worker and the host snapshot
 walker must run inside the same sandbox.
 
@@ -42,9 +49,25 @@ HOST_LAUNCH_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 # interpreter that /usr carries. The caller's own interpreter, a uv tool
 # virtual environment, is not mounted.
 SANDBOX_PYTHON = "/usr/bin/python3"
-# Without these two a run's directories cannot be mounted from a descriptor,
-# and the worker would share the host network, so neither is optional.
-REQUIRED_SANDBOX_OPTIONS = ("--bind-fd", "--unshare-net")
+# None is optional. Without --bind-fd a run's directories cannot be mounted
+# from a descriptor, and without --unshare-net the worker would share the host
+# network. The private Codex home needs a tmpfs with a mode, a file copied from
+# a descriptor and a link, and a resolver file rendered in memory needs
+# --ro-bind-data.
+REQUIRED_SANDBOX_OPTIONS = (
+    "--bind-fd",
+    "--unshare-net",
+    "--file",
+    "--perms",
+    "--symlink",
+    "--ro-bind-data",
+)
+# The worker's private Codex home, and the two places in its run home that
+# outlive the turn.
+CODEX_HOME_MOUNT = "/run/codex"
+CODEX_AUTH_FILE = f"{CODEX_HOME_MOUNT}/auth.json"
+CODEX_SESSIONS_DIR = f"{HOME_MOUNT}/codex-sessions"
+CODEX_SQLITE_HOME = f"{HOME_MOUNT}/codex-state"
 # A sandbox that mounts /usr needs the usrmerge links as well, because the ELF
 # interpreter of every /usr binary is named under /lib64.
 USRMERGE_LINKS = ("/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32")
@@ -76,12 +99,13 @@ def check_sandbox_available(sandbox: SandboxConfig) -> None:
             "sandbox_unavailable",
             f"the run sandbox binary {sandbox.bwrap} could not be run",
         ) from None
-    listed = help_run.stdout + help_run.stderr
-    missing = [
-        option
-        for option in REQUIRED_SANDBOX_OPTIONS
-        if option.encode("utf-8") not in listed
-    ]
+    # Each help line names one option first. A whole name is matched, because
+    # --file is a prefix of --file-label.
+    text = (help_run.stdout + help_run.stderr).decode("utf-8", "replace")
+    listed = {
+        line.split()[0] for line in text.splitlines() if line.lstrip().startswith("--")
+    }
+    missing = [option for option in REQUIRED_SANDBOX_OPTIONS if option not in listed]
     if missing:
         raise RunError(
             "sandbox_unavailable",
@@ -267,15 +291,27 @@ def sandbox_argv(bwrap: Path) -> list[str]:
 
 
 def worker_argv(
-    launch: WorkerLaunch, *, script: Path, worktree_fd: int, home_fd: int
+    launch: WorkerLaunch,
+    *,
+    script: Path,
+    worktree_fd: int,
+    home_fd: int,
+    auth_fd: int | None = None,
 ) -> list[str]:
     """How one sandboxed worker runs. Its checkout and its home are mounted
     from descriptors the caller already holds, and the bundled fixture is
-    mounted read-only; nothing else of the host is in its reach. A host launch
-    wraps the same sandbox in its own scope and drops to the run account
-    first."""
+    mounted read-only; nothing else of the host is in its reach. Its Codex
+    home is a tmpfs, with a credential copied in from `auth_fd` when the
+    launch carries one. A host launch wraps the same sandbox in its own scope
+    and drops to the run account first."""
     inner = [
         *sandbox_argv(launch.bwrap),
+        "--setenv",
+        "CODEX_HOME",
+        CODEX_HOME_MOUNT,
+        "--setenv",
+        "CODEX_SQLITE_HOME",
+        CODEX_SQLITE_HOME,
         "--bind-fd",
         str(worktree_fd),
         WORKTREE_MOUNT,
@@ -285,6 +321,21 @@ def worker_argv(
         "--ro-bind",
         str(script),
         FIXTURE_MOUNT,
+        # Each path below is made by bwrap inside the sandbox, after the run
+        # home is mounted, so no host path in the home is ever named here.
+        "--perms",
+        "0700",
+        "--tmpfs",
+        CODEX_HOME_MOUNT,
+        "--dir",
+        CODEX_SESSIONS_DIR,
+        "--symlink",
+        CODEX_SESSIONS_DIR,
+        f"{CODEX_HOME_MOUNT}/sessions",
+    ]
+    if auth_fd is not None:
+        inner += ["--perms", "0600", "--file", str(auth_fd), CODEX_AUTH_FILE]
+    inner += [
         "--chdir",
         WORKTREE_MOUNT,
         "--",
@@ -375,6 +426,21 @@ def _popen(
         raise RunError("worker_failed", "could not launch codex fixture") from None
 
 
+def _memfd_holding(content: bytes) -> int:
+    """A memfd that holds these bytes, read from its start. It has no path,
+    so the bytes reach no disk."""
+    fd = os.memfd_create("romper-codex-auth", os.MFD_CLOEXEC)
+    try:
+        view = memoryview(content)
+        while view:
+            view = view[os.write(fd, view) :]
+        os.lseek(fd, 0, os.SEEK_SET)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def start_worker(
     *,
     script: Path,
@@ -382,6 +448,7 @@ def start_worker(
     home_dir: Path,
     lock_fd: int,
     sandbox: WorkerLaunch | None,
+    auth_file: bytes | None = None,
 ) -> subprocess.Popen[bytes]:
     """Start the bundled worker in its own process group, holding the run's
     worker lock through an inherited descriptor, so the lock stays taken while
@@ -392,8 +459,18 @@ def start_worker(
     the descriptors travel through systemd-run and setpriv first, and
     bubblewrap resolves each one inside its new user namespace, which is why
     the run account needs search permission on the run directories (D8).
+
+    `auth_file` is the credential file the worker's Codex home starts with.
+    bubblewrap copies it from a memfd into the home's tmpfs and closes the
+    memfd before it execs, so the worker holds the file and no descriptor.
+    Without a sandbox there is no such home, so a credential is refused.
     """
     if sandbox is None:
+        if auth_file is not None:
+            raise RunError(
+                "sandbox_unavailable",
+                "a credential reaches a worker only inside the run sandbox",
+            )
         return _popen(
             [sys.executable, "-I", "-B", str(script)],
             cwd=worktree,
@@ -405,22 +482,27 @@ def start_worker(
             },
             pass_fds=(lock_fd,),
         )
-    worktree_fd = _open_worker_dir(worktree)
+    opened: list[int] = []
     try:
+        worktree_fd = _open_worker_dir(worktree)
+        opened.append(worktree_fd)
         home_fd = _open_worker_dir(home_dir)
-        try:
-            return _popen(
-                worker_argv(
-                    sandbox,
-                    script=script,
-                    worktree_fd=worktree_fd,
-                    home_fd=home_fd,
-                ),
-                cwd=None,
-                env={} if sandbox.scope is None else dict(HOST_LAUNCH_ENV),
-                pass_fds=(lock_fd, worktree_fd, home_fd),
-            )
-        finally:
-            os.close(home_fd)
+        opened.append(home_fd)
+        auth_fd = None if auth_file is None else _memfd_holding(auth_file)
+        if auth_fd is not None:
+            opened.append(auth_fd)
+        return _popen(
+            worker_argv(
+                sandbox,
+                script=script,
+                worktree_fd=worktree_fd,
+                home_fd=home_fd,
+                auth_fd=auth_fd,
+            ),
+            cwd=None,
+            env={} if sandbox.scope is None else dict(HOST_LAUNCH_ENV),
+            pass_fds=(lock_fd, *opened),
+        )
     finally:
-        os.close(worktree_fd)
+        for fd in opened:
+            os.close(fd)

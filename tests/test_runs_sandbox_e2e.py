@@ -45,6 +45,18 @@ PROBE_REPORT = "fixture-probe-result.json"
 SANDBOX_BINARY_ENV = "ROMPER_TEST_BWRAP"
 REQUIRE_SANDBOX_ENV = "ROMPER_REQUIRE_BWRAP"
 SENTINEL_TEXT = "SYNTHETIC-SANDBOX-SENTINEL-UNREACHABLE\n"
+# Every option a run's sandbox binary must list, as bubblewrap's help spells
+# them. --file-label is listed as real bubblewrap lists it, so a help without
+# --file still holds that text.
+COMPLETE_HELP = (
+    "--bind-fd FD DEST",
+    "--unshare-net",
+    "--file FD DEST",
+    "--file-label LABEL",
+    "--perms OCTAL",
+    "--symlink SRC DEST",
+    "--ro-bind-data FD DEST",
+)
 DRAIN_TIMEOUT_SECONDS = 15.0
 
 
@@ -535,10 +547,10 @@ def _sandbox_stub(tmp_path: Path, *options: str) -> Path:
 def test_daemon_starts_with_a_complete_sandbox_binary(
     unserved_runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:
-    """The control for the refusal below: a binary whose help lists both
-    options the daemon needs lets the daemon serve the root."""
+    """The control for the refusals: a binary whose help lists every option
+    the daemon needs lets the daemon serve the root."""
     runs_env = unserved_runs_env
-    stub = _sandbox_stub(tmp_path, "--bind-fd FD DEST", "--unshare-net")
+    stub = _sandbox_stub(tmp_path, *COMPLETE_HELP)
     _add_sandbox_config(runs_env, stub)
 
     daemon = run_daemon(runs_env.local_root, runs_env.config_path)

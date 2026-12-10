@@ -28,6 +28,7 @@ from test_runs_core_e2e import (
 from test_runs_resume_e2e import _resume
 from test_runs_resume_thread_e2e import _seed_marker
 from test_runs_sandbox_e2e import (
+    COMPLETE_HELP,
     _add_sandbox_config,
     _completed_run,
     _sandbox_stub,
@@ -48,18 +49,6 @@ pytest_plugins = ["test_runs_core_e2e", "test_runs_sandbox_e2e"]
 P1 = "SYNTHETIC-PRIVATE-HOME-FIRST-PROMPT"
 P2 = "SYNTHETIC-PRIVATE-HOME-SECOND-PROMPT"
 CODEX_HOME_MOUNT = "/run/codex"
-# Every option a run's sandbox binary must list, as bubblewrap's help spells
-# them. --file-label is listed as real bubblewrap lists it, so a help without
-# --file still holds that text.
-COMPLETE_HELP = (
-    "--bind-fd FD DEST",
-    "--unshare-net",
-    "--file FD DEST",
-    "--file-label LABEL",
-    "--perms OCTAL",
-    "--symlink SRC DEST",
-    "--ro-bind-data FD DEST",
-)
 # What the launcher-level worker reports about itself: its open descriptors,
 # the credential file bwrap wrote, and the mount of its Codex home.
 REPORT_SCRIPT = """\
