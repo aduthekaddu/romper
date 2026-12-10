@@ -83,6 +83,11 @@ class Shutdown:
     the budget's timer, which is the only bound a stop has. Every reader polls
     the flag; nothing waits on it.
 
+    A run thread commits a finished turn under `lock`, and the flag is set
+    under it too. So a turn either committed before the stop, and stays
+    completed, or leaves its run to the stop, which settles it by the table
+    a restart applies (invariant 5).
+
     The timer never ends a settle between its audit record and its commit:
     that would leave a record of an ending the row never took, and the next
     start would record a second one. That stretch is one append and one
@@ -96,14 +101,16 @@ class Shutdown:
         self.deadline = 0.0
         self.writing = False
         self.expired = False
+        self.lock = threading.Lock()
 
     def request(self, *_unused: object) -> None:
-        if self.requested:
+        if self.deadline:
             return
         self.deadline = time.monotonic() + self.budget
-        self.requested = True
         _notify("STOPPING=1")
         signal.setitimer(signal.ITIMER_REAL, self.budget)
+        with self.lock:
+            self.requested = True
 
     def expire(self, *_unused: object) -> None:
         if self.spent:
@@ -658,6 +665,7 @@ def _serve_until_stopped(
                     kwargs={
                         "sandbox": config.sandbox,
                         "stopping": lambda: shutdown.requested,
+                        "stop_lock": shutdown.lock,
                     },
                     daemon=True,
                 )
