@@ -65,3 +65,12 @@ install = "all"
 
 # Optional encrypted backup: append config/backup.example.toml to this file.
 # All prompts, secrets and timers stay on the host.
+
+# Optional coding runs. Each [runs.repos.SLUG] table approves one repository on
+# the host that runs may start from, with the full ref each run checks out.
+# romper run create --repo SLUG names the slug, never a path. The path must be
+# absolute, and every directory from / down to it must belong to root, be no
+# symlink, and be writable by nobody else.
+# [runs.repos.scratch]
+# path = "/srv/romper-repos/scratch.git"
+# base_ref = "refs/heads/main"

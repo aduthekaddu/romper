@@ -9,13 +9,12 @@ import os
 import selectors
 import signal
 import subprocess
-import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import IO
 
-from romper.runs import RunError
+from romper.runs import RunError, launcher
 
 _FIXTURE_SCRIPT = Path(__file__).resolve().with_name("_codex_fixture.py")
 FIXTURE_TIMEOUT_SECONDS = 10.0
@@ -27,6 +26,15 @@ STOP_POLL_INTERVAL_SECONDS = 0.05
 MAX_FRAME_BYTES = 64 * 1024
 MAX_FRAMES = 64
 ALLOWED_CHANGE_STATUSES = frozenset({"added", "modified", "deleted"})
+
+
+class WorkerAbandoned(Exception):
+    """The daemon is shutting down, so this turn is left where it is.
+
+    The session's own cleanup terminates and reaps the worker group, and the
+    daemon then settles the run with the recovery table, as a restart after a
+    crash would. Nothing about the run is written on this path.
+    """
 
 
 def ensure_codex_fixture_available() -> Path:
@@ -186,27 +194,20 @@ class CodexFixtureSession:
         *,
         worktree: Path,
         home_dir: Path,
+        lock_fd: int,
+        sandbox: launcher.WorkerLaunch | None = None,
         startup_timeout: float = FIXTURE_TIMEOUT_SECONDS,
     ) -> "CodexFixtureSession":
-        script_path = ensure_codex_fixture_available()
-        env = {
-            "HOME": str(home_dir),
-            "TMPDIR": str(home_dir),
-            "PATH": "/usr/bin:/bin",
-            "LC_ALL": "C",
-        }
-        try:
-            proc = subprocess.Popen(
-                [sys.executable, "-I", "-B", str(script_path)],
-                cwd=worktree,
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except OSError:
-            raise RunError("worker_failed", "could not launch codex fixture") from None
+        """Launch the fixture, inside the sandbox when this root has one. The
+        launcher owns how the process starts. This session owns the handshake
+        and the turn, which read the same way either way."""
+        proc = launcher.start_worker(
+            script=ensure_codex_fixture_available(),
+            worktree=worktree,
+            home_dir=home_dir,
+            lock_fd=lock_fd,
+            sandbox=sandbox,
+        )
 
         reader: _FrameReader | None = None
         try:
@@ -304,9 +305,31 @@ class CodexFixtureSession:
         prompt_digest: dict[str, int | str],
         on_event: Callable[[str, dict[str, object]], None],
         should_stop: Callable[[], bool] | None = None,
+        should_abandon: Callable[[], bool] | None = None,
         timeout: float = FIXTURE_TIMEOUT_SECONDS,
     ) -> str:
+        def abandon_poll() -> bool:
+            """Raise as soon as the daemon is shutting down. The turn is
+            abandoned rather than cancelled, because a cancelled turn settles
+            and this one is left for the daemon's own settle."""
+            if should_abandon is not None and should_abandon():
+                raise WorkerAbandoned("the run daemon is shutting down")
+            return False
+
+        def stop_poll() -> bool:
+            abandon_poll()
+            return should_stop is not None and should_stop()
+
+        # While the turn runs, a poll watches for a stop and for a shutdown.
+        # After a cancel, only the shutdown is left to watch for.
+        running_poll: Callable[[], bool] | None = None
+        if should_stop is not None:
+            running_poll = stop_poll
+        elif should_abandon is not None:
+            running_poll = abandon_poll
+        cancelled_poll = abandon_poll if should_abandon is not None else None
         deadline = time.monotonic() + timeout
+        abandon_poll()
         if should_stop is not None and should_stop():
             self._finish_process(min(deadline, time.monotonic() + CANCEL_GRACE_SECONDS))
             return "stopped"
@@ -355,7 +378,7 @@ class CodexFixtureSession:
                 _send_cancel()
             frame = self.reader.read_frame(
                 active_deadline,
-                on_poll=should_stop if not cancel_sent else None,
+                on_poll=running_poll if not cancel_sent else cancelled_poll,
             )
             if frame is None:
                 if not cancel_sent:
@@ -435,24 +458,3 @@ class CodexFixtureSession:
             raise RunError("worker_failed", "codex fixture turn status mismatched")
         self._finish_process(active_deadline)
         return completed_status
-
-
-def run_codex_fixture(
-    *,
-    worktree: Path,
-    home_dir: Path,
-    prompt_digest: dict[str, int | str],
-    on_event: Callable[[str, dict[str, object]], None],
-    should_stop: Callable[[], bool] | None = None,
-    timeout: float = FIXTURE_TIMEOUT_SECONDS,
-) -> str:
-    session = CodexFixtureSession.start(worktree=worktree, home_dir=home_dir)
-    try:
-        return session.run_turn(
-            prompt_digest=prompt_digest,
-            on_event=on_event,
-            should_stop=should_stop,
-            timeout=timeout,
-        )
-    finally:
-        session.close()

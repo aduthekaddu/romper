@@ -20,7 +20,7 @@ UNITS=(romper-firewall.service romper-desktop.service romper-stream.service romp
   romper-backup.service romper-backup.timer romper-restore-check.service romper-restore-check.timer
   romper-mcp.service romper-web.service romper-usage.service romper-usage.timer
   romper-notify.service romper-stream-fast.service romper-fast-proxy.socket romper-fast-proxy.service
-  romper-display@.service romper-display-stream@.service)
+  romper-display@.service romper-display-stream@.service romper-runs.service)
 TABLE='nft inet romper'
 # One line per path or nftables table romper created.
 OWNED=/var/lib/romper/owned
@@ -142,6 +142,17 @@ table_exists() { nft list table inet romper >/dev/null 2>&1; }
 # content proves nothing; a unit left by an interrupted setup stops the next
 # run, which names it, until the owner removes it.
 ours_unit() { owned "$UNIT_DIR/$1"; }
+
+# unit_dead NAME succeeds only when systemd says NAME runs nothing: it answers
+# `inactive`, for a stopped unit and for one it cannot find, or `failed`, for
+# one whose process has already gone. Every other answer, and a query systemd
+# does not answer at all, counts as still running, so a doubt never lets setup
+# or uninstall act around a daemon that may still own its work.
+unit_dead() {
+  local state
+  state=$(systemctl is-active "$1" 2>/dev/null) || true
+  [[ $state == inactive || $state == failed ]]
+}
 
 foreign_template_dropins() {
   local manager compiled root directories directory snippets snippet prefix=${1%@*}

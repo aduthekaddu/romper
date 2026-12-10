@@ -6,16 +6,12 @@ import json
 import os
 import re
 import runpy
-import selectors
 import sqlite3
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-
-RELEASE_TOKEN = b"go\n"
-MAX_RELEASE_BYTES = 64
 
 _SQL_TOKEN_RE = re.compile(
     r"'(?:''|[^'])*'|/\*.*?\*/|--[^\n]*",
@@ -260,81 +256,50 @@ def _install_show_read_observer() -> list[_ConnectionTrace]:
     return records
 
 
-def _write_all(fd: int, data: bytes) -> None:
-    view = memoryview(data)
-    written = 0
-    while written < len(view):
-        count = os.write(fd, view[written:])
-        if count <= 0:
-            raise OSError("short write on synchronization pipe")
-        written += count
-
-
-def _read_bounded_release(fd: int, *, timeout: float) -> bytes:
-    deadline = time.monotonic() + timeout
-    buf = bytearray()
-    selector = selectors.DefaultSelector()
-    selector.register(fd, selectors.EVENT_READ)
-    try:
-        while b"\n" not in buf and len(buf) < MAX_RELEASE_BYTES:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("timed out waiting for release pipe")
-            if not selector.select(timeout=remaining):
-                raise TimeoutError("timed out waiting for release pipe")
-            chunk = os.read(fd, MAX_RELEASE_BYTES - len(buf))
-            if not chunk:
-                break
-            buf.extend(chunk)
-    finally:
-        selector.unregister(fd)
-        selector.close()
-    return bytes(buf)
+def _append_observer_line(observer_path: Path, payload: dict[str, object]) -> None:
+    """Append one JSON line and sync it, so a later SIGKILL keeps the record."""
+    with observer_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def _install_pre_settlement_pause(
     *,
-    ready_fd: int,
-    release_fd: int,
+    observer_path: Path,
+    release_path: Path,
     timeout: float,
-) -> list[int | None]:
+) -> None:
+    """Hold the first settle of a run until the release file exists, with the
+    worker already finished. One synced line per settle call, so a test can
+    see the pause even though this process is later killed."""
     from romper.runs.store import RunStore
 
-    os.set_inheritable(ready_fd, False)
-    os.set_inheritable(release_fd, False)
-    open_fds: list[int | None] = [ready_fd, release_fd]
-
-    original_complete_run = RunStore.complete_run
-    signature = inspect.signature(original_complete_run)
+    original_settle = RunStore.settle_background_run
+    signature = inspect.signature(original_settle)
     paused = False
 
-    def wrapped_complete_run(self: object, *args: object, **kwargs: object) -> object:
+    def wrapped_settle(self: object, *args: object, **kwargs: object) -> object:
         nonlocal paused
+        bound = signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        run_id = bound.arguments.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            raise RuntimeError("expected run_id before settlement pause")
+        _append_observer_line(
+            observer_path,
+            {"call": "settle_background_run", "run_id": run_id},
+        )
         if not paused:
             paused = True
-            bound = signature.bind(self, *args, **kwargs)
-            bound.apply_defaults()
-            run_id = bound.arguments.get("run_id")
-            if not isinstance(run_id, str) or not run_id:
-                raise RuntimeError("expected run_id before settlement pause")
-            if open_fds[0] is not None:
-                _write_all(open_fds[0], f"{run_id}\n".encode())
-                os.close(open_fds[0])
-                open_fds[0] = None
-            if open_fds[1] is None:
-                raise RuntimeError("release pipe already closed")
-            try:
-                token = _read_bounded_release(open_fds[1], timeout=timeout)
-            finally:
-                if open_fds[1] is not None:
-                    os.close(open_fds[1])
-                    open_fds[1] = None
-            if token != RELEASE_TOKEN:
-                raise RuntimeError("release pipe did not receive release token")
-        return original_complete_run(self, *args, **kwargs)
+            deadline = time.monotonic() + timeout
+            while not release_path.exists():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("timed out waiting for the release file")
+                time.sleep(0.02)
+        return original_settle(self, *args, **kwargs)
 
-    RunStore.complete_run = wrapped_complete_run  # type: ignore[method-assign]
-    return open_fds
+    RunStore.settle_background_run = wrapped_settle  # type: ignore[method-assign]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -352,8 +317,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=("observe-show", "pause-before-settlement"),
     )
     parser.add_argument("--observer", type=Path)
-    parser.add_argument("--ready-fd", type=int)
-    parser.add_argument("--release-fd", type=int)
+    parser.add_argument("--release", type=Path)
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--romper-bin", type=Path, required=True)
     parsed = parser.parse_args(driver_argv)
@@ -372,29 +336,20 @@ def main(argv: list[str] | None = None) -> int:
             runpy.run_path(str(parsed.romper_bin), run_name="__main__")
             return 0
         finally:
-            parsed.observer.write_text(
-                json.dumps(_summarize_traces(records), sort_keys=True),
-                encoding="utf-8",
-            )
+            _append_observer_line(parsed.observer, _summarize_traces(records))
 
-    if parsed.ready_fd is None or parsed.release_fd is None:
+    if parsed.observer is None or parsed.release is None:
         raise SystemExit(
-            "pause-before-settlement mode requires --ready-fd and --release-fd"
+            "pause-before-settlement mode requires --observer and --release"
         )
-    open_fds = _install_pre_settlement_pause(
-        ready_fd=parsed.ready_fd,
-        release_fd=parsed.release_fd,
+    _install_pre_settlement_pause(
+        observer_path=parsed.observer,
+        release_path=parsed.release,
         timeout=parsed.timeout,
     )
-    try:
-        sys.argv = [str(parsed.romper_bin), *cli_argv]
-        runpy.run_path(str(parsed.romper_bin), run_name="__main__")
-        return 0
-    finally:
-        for index, fd in enumerate(open_fds):
-            if fd is not None:
-                os.close(fd)
-                open_fds[index] = None
+    sys.argv = [str(parsed.romper_bin), *cli_argv]
+    runpy.run_path(str(parsed.romper_bin), run_name="__main__")
+    return 0
 
 
 if __name__ == "__main__":

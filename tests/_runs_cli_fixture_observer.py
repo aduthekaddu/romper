@@ -1,7 +1,6 @@
 """Test-only child bootstrap for observing romper CLI codex fixture launches."""
 
 import argparse
-import inspect
 import json
 import os
 import runpy
@@ -9,33 +8,38 @@ import sys
 from pathlib import Path
 
 
-def _install_fixture_observer() -> list[dict[str, object]]:
+def _append_observer_line(observer_path: Path, payload: dict[str, object]) -> None:
+    """Append one JSON line and sync it, so a later SIGKILL keeps the record."""
+    with observer_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _install_fixture_observer(observer_path: Path) -> None:
+    """Record one line per worker launch: its worktree, its home, the argv the
+    session really ran, and the PID it started. In the sandbox that PID is the
+    only one this host can see, because the worker's own PIDs belong to the
+    sandbox PID namespace."""
     from romper.runs import codex as codex_mod
 
-    original_run_codex_fixture = codex_mod.run_codex_fixture
-    signature = inspect.signature(original_run_codex_fixture)
-    launches: list[dict[str, object]] = []
+    original_start = codex_mod.CodexFixtureSession.start
 
-    def wrapped_run_codex_fixture(*args: object, **kwargs: object) -> object:
-        bound = signature.bind(*args, **kwargs)
-        bound.apply_defaults()
-        worktree = bound.arguments.get("worktree")
-        prompt_digest = bound.arguments.get("prompt_digest")
-        launches.append(
+    def wrapped_start(*args: object, **kwargs: object) -> object:
+        session = original_start(*args, **kwargs)
+        _append_observer_line(
+            observer_path,
             {
-                "worktree": str(worktree) if worktree is not None else None,
-                "prompt_digest": (
-                    prompt_digest if isinstance(prompt_digest, dict) else None
-                ),
-            }
+                "call": "fixture.start",
+                "worktree": str(kwargs["worktree"]),
+                "home": str(kwargs["home_dir"]),
+                "argv": [str(part) for part in session.proc.args],
+                "pid": session.proc.pid,
+            },
         )
-        return original_run_codex_fixture(*args, **kwargs)
+        return session
 
-    codex_mod.run_codex_fixture = wrapped_run_codex_fixture
-    manager_mod = sys.modules.get("romper.runs.manager")
-    if manager_mod is not None and hasattr(manager_mod, "run_codex_fixture"):
-        manager_mod.run_codex_fixture = wrapped_run_codex_fixture
-    return launches
+    codex_mod.CodexFixtureSession.start = wrapped_start
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -56,16 +60,10 @@ def main(argv: list[str] | None = None) -> int:
             f"installed romper console script not found: {parsed.romper_bin}"
         )
 
-    launches = _install_fixture_observer()
-    try:
-        sys.argv = [str(parsed.romper_bin), *cli_argv]
-        runpy.run_path(str(parsed.romper_bin), run_name="__main__")
-        return 0
-    finally:
-        parsed.observer.write_text(
-            json.dumps({"calls": len(launches), "launches": launches}, sort_keys=True),
-            encoding="utf-8",
-        )
+    _install_fixture_observer(parsed.observer)
+    sys.argv = [str(parsed.romper_bin), *cli_argv]
+    runpy.run_path(str(parsed.romper_bin), run_name="__main__")
+    return 0
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from test_runs_core_e2e import (
     TERMINAL_RUN_STATES,
     LocalRunsEnv,
     _assert_no_run_state,
+    _assert_no_stored_runs,
     _cli_output,
     _run_git,
     _run_romper_cli,
@@ -135,7 +136,9 @@ def _run_files(local_root: Path, run_id: object) -> dict[str, object]:
     }
 
 
-def test_create_pins_configured_base_ref_not_source_head(local_root: Path) -> None:
+def test_create_pins_configured_base_ref_not_source_head(
+    local_root: Path, run_daemon
+) -> None:
     repo = local_root / "repos" / "scratch"
     main_sha = _seed_scratch_repo(repo, ceiling=local_root)
     _git(repo, local_root, "switch", "--quiet", "-c", "wip")
@@ -150,6 +153,8 @@ def test_create_pins_configured_base_ref_not_source_head(local_root: Path) -> No
         local_root,
         {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
     )
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
 
     result, payload = _create(local_root, config, "scratch")
 
@@ -167,6 +172,7 @@ def test_create_pins_configured_base_ref_not_source_head(local_root: Path) -> No
 
 def test_background_create_pins_configured_base_ref_not_source_head(
     local_root: Path,
+    run_daemon,
 ) -> None:
     repo = local_root / "repos" / "scratch"
     main_sha = _seed_scratch_repo(repo, ceiling=local_root)
@@ -177,6 +183,8 @@ def test_background_create_pins_configured_base_ref_not_source_head(
         local_root,
         {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
     )
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
 
     result, payload = _create(local_root, config, "scratch", wait=False)
 
@@ -199,7 +207,9 @@ def test_background_create_pins_configured_base_ref_not_source_head(
     assert _source_state(repo, local_root) == source_before
 
 
-def test_config_refuses_missing_short_or_head_base_ref(local_root: Path) -> None:
+def test_config_refuses_missing_short_or_head_base_ref(
+    local_root: Path, run_daemon
+) -> None:
     repo = local_root / "repos" / "scratch"
     main_sha = _seed_scratch_repo(repo, ceiling=local_root)
     source_before = _source_state(repo, local_root)
@@ -236,18 +246,23 @@ def test_config_refuses_missing_short_or_head_base_ref(local_root: Path) -> None
     assert not (local_root / "logs").exists()
     assert _source_state(repo, local_root) == source_before
 
-    # Control: the full branch name is accepted.
+    # Control: the full branch name is accepted. A daemon starts only now,
+    # because a daemon serving the root would create the state checked above.
     config = _write_config(
         local_root,
         {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
     )
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
     result, payload = _create(local_root, config, "scratch")
     assert _outcome(result, payload) == _completed("scratch", main_sha), _cli_output(
         result
     )
 
 
-def test_create_refuses_base_ref_missing_from_repo(local_root: Path) -> None:
+def test_create_refuses_base_ref_missing_from_repo(
+    local_root: Path, run_daemon
+) -> None:
     repo = local_root / "repos" / "scratch"
     main_sha = _seed_scratch_repo(repo, ceiling=local_root)
     source_before = _source_state(repo, local_root)
@@ -255,6 +270,10 @@ def test_create_refuses_base_ref_missing_from_repo(local_root: Path) -> None:
         local_root,
         {"scratch": {"path": str(repo), "base_ref": "refs/heads/release"}},
     )
+    # create reaches its own repository checks only while a daemon serves the
+    # root, so the daemon runs for the refusal as well as for the control.
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
 
     result, payload = _create(local_root, config, "scratch")
 
@@ -263,7 +282,7 @@ def test_create_refuses_base_ref_missing_from_repo(local_root: Path) -> None:
         "error": payload.get("error"),
         "run_id": payload.get("run_id"),
     } == {"returncode": 1, "error": "invalid_repo", "run_id": None}, _cli_output(result)
-    _assert_no_run_state(local_root)
+    _assert_no_stored_runs(local_root)
     assert _source_state(repo, local_root) == source_before
 
     # Control: once the branch exists, the same config starts a run from it.
@@ -274,7 +293,9 @@ def test_create_refuses_base_ref_missing_from_repo(local_root: Path) -> None:
     )
 
 
-def test_create_selects_among_several_configured_repos(local_root: Path) -> None:
+def test_create_selects_among_several_configured_repos(
+    local_root: Path, run_daemon
+) -> None:
     alpha = local_root / "repos" / "alpha"
     alpha_sha = _seed_scratch_repo(alpha, ceiling=local_root)
     beta = local_root / "repos" / "beta"
@@ -289,6 +310,8 @@ def test_create_selects_among_several_configured_repos(local_root: Path) -> None
             "beta": {"path": str(beta), "base_ref": "refs/tags/v1"},
         },
     )
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
 
     alpha_result, alpha_run = _create(local_root, config, "alpha")
     beta_result, beta_run = _create(local_root, config, "beta")
@@ -332,7 +355,9 @@ def test_create_selects_among_several_configured_repos(local_root: Path) -> None
     ]
 
 
-def test_idempotency_key_conflicts_when_base_ref_changes(local_root: Path) -> None:
+def test_idempotency_key_conflicts_when_base_ref_changes(
+    local_root: Path, run_daemon
+) -> None:
     repo = local_root / "repos" / "scratch"
     main_sha = _seed_scratch_repo(repo, ceiling=local_root)
     _git(repo, local_root, "branch", "release")
@@ -341,6 +366,8 @@ def test_idempotency_key_conflicts_when_base_ref_changes(local_root: Path) -> No
         local_root,
         {"scratch": {"path": str(repo), "base_ref": "refs/heads/main"}},
     )
+    daemon = run_daemon(local_root, config)
+    assert daemon.notify == "READY=1", daemon.output()
     first_result, first = _create(local_root, config, "scratch", *key)
     assert _outcome(first_result, first) == _completed("scratch", main_sha), (
         _cli_output(first_result)
@@ -396,7 +423,7 @@ def test_workspace_refuses_base_ref_the_config_would_refuse(
             finally:
                 os.close(run_dir_fd)
     finally:
-        os.close(layout.root_fd)
+        layout.close()
 
     assert {**outcomes, "upload-pack ran": marker.exists()} == {
         "resolve HEAD": "invalid_config",
@@ -432,7 +459,7 @@ def test_fetch_takes_an_unchecked_option_shaped_base_ref_as_a_refspec(
         finally:
             os.close(run_dir_fd)
     finally:
-        os.close(layout.root_fd)
+        layout.close()
 
     assert (outcome, marker.exists()) == ("git_failed", False)
 

@@ -1,5 +1,6 @@
 """Local Git workspace isolation and trusted snapshot capture."""
 
+import json
 import os
 import re
 import selectors
@@ -12,12 +13,19 @@ from pathlib import Path
 
 from romper.runs import (
     RunError,
-    open_private_subdir,
+    launcher,
     valid_base_ref,
     valid_git_ref_name,
     valid_sha40,
 )
-from romper.runs.layout import HOME, SNAPSHOTS, WORKTREE, RunsLayout
+from romper.runs.layout import (
+    HOME,
+    SHARED_WRITE_FIX,
+    SNAPSHOTS,
+    WORKTREE,
+    RunsLayout,
+    RunsMode,
+)
 from romper.runs.store import ACTIVE_RUN_STATES
 
 GIT_TIMEOUT_SECONDS = 15.0
@@ -26,6 +34,18 @@ DIFF_FILE_STATUSES = {"A": "added", "M": "modified", "D": "deleted"}
 MAX_SNAPSHOT_FILES = 10_000
 MAX_SNAPSHOT_FILE_BYTES = 64 * 1024 * 1024
 MAX_WALK_DEPTH = 64
+# The walker that reads a worker checkout, and the stream it writes.
+_WALKER_SCRIPT = Path(__file__).resolve().with_name("_snapshot_walker.py")
+MAX_WALKER_FRAME_BYTES = 64 * 1024
+WALKER_CHUNK_BYTES = 1024 * 1024
+WALKER_COMPLETE = "complete"
+WALKER_EXIT_TIMEOUT_SECONDS = 5.0
+# How long the reader waits for the walker's next bytes. The walk is unbounded
+# work on a tree the worker wrote, and a walker that sends nothing looks the
+# same whether it hangs or is busy below a directory with millions of entries.
+# Either way the run must settle, so the wait between bytes is bounded.
+WALKER_IDLE_TIMEOUT_SECONDS = 60.0
+MAX_GIT_OBJECT_ID_BYTES = 64
 MAX_GIT_CONFIG_BYTES = 64 * 1024
 MAX_GIT_REF_BYTES = 4096
 MAX_PACKED_REFS_BYTES = 4 * 1024 * 1024
@@ -306,90 +326,12 @@ def _run_git_bytes_limited(
         proc.stdout.close()
 
 
-def _open_dir_chain(start_fd: int, parts: tuple[str, ...]) -> int:
-    euid = os.geteuid()
-    current_fd = os.dup(start_fd)
-    try:
-        for part in parts:
-            if part in ("", ".", "..") or "/" in part or "\x00" in part:
-                raise OSError("unsafe path component")
-            next_fd = os.open(
-                part,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=current_fd,
-            )
-            try:
-                info = os.fstat(next_fd)
-                entry = os.lstat(part, dir_fd=current_fd)
-                if (
-                    not stat.S_ISDIR(entry.st_mode)
-                    or not stat.S_ISDIR(info.st_mode)
-                    or info.st_uid != euid
-                    or (entry.st_dev, entry.st_ino) != (info.st_dev, info.st_ino)
-                ):
-                    raise OSError("directory must be owned by this user")
-                _refuse_shared_write(info)
-            except BaseException:
-                os.close(next_fd)
-                raise
-            os.close(current_fd)
-            current_fd = next_fd
-        return current_fd
-    except BaseException:
-        os.close(current_fd)
-        raise
-
-
-def _verify_run_dir_under_root(
-    ceiling_fd: int,
-    ceiling: Path,
-    run_dir_fd: int,
-    run_dir: Path,
-) -> None:
-    if not run_dir.is_absolute() or ".." in run_dir.parts:
-        raise RunError(
-            "invalid_local_root", "run directory path is outside the local root"
-        )
-    if not run_dir.is_relative_to(ceiling):
-        raise RunError(
-            "invalid_local_root", "run directory path is outside the local root"
-        )
-    rel_parts = run_dir.relative_to(ceiling).parts
-    if not rel_parts:
-        raise RunError(
-            "invalid_local_root", "run directory path is outside the local root"
-        )
-    try:
-        expected = os.fstat(run_dir_fd)
-    except OSError:
-        raise RunError(
-            "invalid_local_root", "run directory descriptor is no longer valid"
-        ) from None
-    current_fd = os.dup(ceiling_fd)
-    try:
-        for part in rel_parts:
-            next_fd = open_private_subdir(current_fd, part, create=False)
-            os.close(current_fd)
-            current_fd = next_fd
-        actual = os.fstat(current_fd)
-    except OSError:
-        raise RunError(
-            "invalid_local_root",
-            "run directory path could not be verified under local root",
-        ) from None
-    finally:
-        os.close(current_fd)
-    if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
-        raise RunError("invalid_local_root", "run directory path changed since opening")
-
-
 def _refuse_shared_write(info: os.stat_result) -> None:
     if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise RunError(
             "invalid_repo",
-            "approved repository has an entry, or a parent directory in the local "
-            "root, that group or others can write; run chmod -R go-w on the "
-            "repository and chmod go-w on its parent directories",
+            "approved repository has an entry that group or others can write; "
+            f"{SHARED_WRITE_FIX}",
         )
 
 
@@ -1452,24 +1394,13 @@ def _validate_source_git_dir_fd(git_dir_fd: int, *, is_bare: bool) -> None:
                 os.close(branches_fd)
 
 
-def _preflight_source_git_dir_from_root(
-    layout: RunsLayout,
-    root_fd: int,
-    src_git_dir: Path,
-) -> None:
-    if not src_git_dir.is_absolute() or ".." in src_git_dir.parts:
-        raise RunError(
-            "invalid_repo", "approved repository git directory is outside local root"
-        )
-    if not src_git_dir.is_relative_to(layout.root):
-        raise RunError(
-            "invalid_repo", "approved repository git directory is outside local root"
-        )
-    rel_parts = src_git_dir.relative_to(layout.root).parts
-    if not rel_parts or rel_parts[0] in layout.reserved_dirs:
+def _preflight_source_git_dir(layout: RunsLayout, src_git_dir: Path) -> None:
+    rel_parts = layout.repo_rel_parts(src_git_dir)
+    if rel_parts is None:
         raise RunError(
             "invalid_repo",
-            "approved repository git directory must live outside logs/ and state/",
+            f"approved repository git directory must live under {layout.root}, "
+            "outside the directories that hold run data",
         )
     is_bare = rel_parts[-1] != ".git"
     if not is_bare and len(rel_parts) < 2:
@@ -1477,12 +1408,13 @@ def _preflight_source_git_dir_from_root(
             "invalid_repo",
             "approved repository .git directory must live inside a repository directory",
         )
+    root_fd = layout.reopen_root()
     try:
-        git_dir_fd = _open_dir_chain(root_fd, rel_parts)
-    except OSError:
-        raise RunError(
-            "invalid_repo", "approved repository git directory is not accessible"
-        ) from None
+        git_dir_fd = layout.open_dir_chain(root_fd, rel_parts)
+    except OSError as error:
+        raise RunError("invalid_repo", str(error)) from None
+    finally:
+        os.close(root_fd)
     try:
         _validate_source_git_dir_fd(git_dir_fd, is_bare=is_bare)
     finally:
@@ -1503,26 +1435,17 @@ def resolve_source_repo(
 ) -> tuple[Path, str]:
     _require_base_ref(base_ref)
     layout.verify_root()
-    if not repo_path.is_absolute() or ".." in repo_path.parts:
-        raise RunError(
-            "invalid_repo", "approved repository path must be inside the local root"
-        )
-    if not repo_path.is_relative_to(layout.root):
-        raise RunError(
-            "invalid_repo", "approved repository path must be inside the local root"
-        )
-    rel_parts = repo_path.relative_to(layout.root).parts
-    if not rel_parts or rel_parts[0] in layout.reserved_dirs:
+    rel_parts = layout.repo_rel_parts(repo_path)
+    if rel_parts is None:
         raise RunError(
             "invalid_repo",
-            "approved repository path must live inside the local root outside logs/ and state/",
+            f"approved repository path must live under {layout.root}, outside the "
+            "directories that hold run data",
         )
     try:
-        repo_fd = _open_dir_chain(layout.root_fd, rel_parts)
-    except OSError:
-        raise RunError(
-            "invalid_repo", "approved repository directory is not accessible"
-        ) from None
+        repo_fd = layout.open_dir_chain(layout.root_fd, rel_parts)
+    except OSError as error:
+        raise RunError("invalid_repo", str(error)) from None
     try:
         git_dir_fd: int | None = None
         is_bare = False
@@ -1590,8 +1513,8 @@ def resolve_source_repo(
         "rev-parse",
         "--verify",
         f"{base_ref}^{{commit}}",
-        cwd=layout.root,
-        ceiling=layout.root,
+        cwd=layout.git_ceiling,
+        ceiling=layout.git_ceiling,
         error_code="invalid_repo",
         error_message=f"approved repository has no commit at {base_ref}",
     ).strip()
@@ -1633,13 +1556,9 @@ def validate_base_tree(
     *,
     preflight_source: bool = True,
 ) -> None:
-    ceiling = layout.root
-    ceiling_fd = layout.reopen_root()
-    try:
-        if preflight_source:
-            _preflight_source_git_dir_from_root(layout, ceiling_fd, src_git_dir)
-    finally:
-        os.close(ceiling_fd)
+    ceiling = layout.git_ceiling
+    if preflight_source:
+        _preflight_source_git_dir(layout, src_git_dir)
     raw = _run_git_bytes(
         "--git-dir",
         str(src_git_dir),
@@ -1700,19 +1619,14 @@ def prepare_run_workspace(
     layout: RunsLayout,
 ) -> tuple[Path, Path, Path]:
     _require_base_ref(base_ref)
-    ceiling = layout.root
-    ceiling_fd = layout.reopen_root()
-    try:
-        _verify_run_dir_under_root(ceiling_fd, ceiling, run_dir_fd, run_dir)
-        _preflight_source_git_dir_from_root(layout, ceiling_fd, src_git_dir)
-    finally:
-        os.close(ceiling_fd)
+    ceiling = layout.git_ceiling
+    layout.verify_run_dir(run_dir_fd, run_dir)
+    _preflight_source_git_dir(layout, src_git_dir)
 
-    home_fd = open_private_subdir(run_dir_fd, HOME, create=True, exclusive=True)
-    os.close(home_fd)
+    os.close(layout.open_run_subdir(run_dir_fd, HOME, create=True))
     home_dir = run_dir / HOME
 
-    os.mkdir(SNAPSHOTS, 0o700, dir_fd=run_dir_fd)
+    os.close(layout.open_run_subdir(run_dir_fd, SNAPSHOTS, create=True))
     snapshots_git = run_dir / SNAPSHOTS
     _run_git_bytes(
         "init",
@@ -1742,12 +1656,8 @@ def prepare_run_workspace(
         cwd=run_dir,
         ceiling=ceiling,
     )
-    ceiling_fd = layout.reopen_root()
-    try:
-        _verify_run_dir_under_root(ceiling_fd, ceiling, run_dir_fd, run_dir)
-        _preflight_source_git_dir_from_root(layout, ceiling_fd, src_git_dir)
-    finally:
-        os.close(ceiling_fd)
+    layout.verify_run_dir(run_dir_fd, run_dir)
+    _preflight_source_git_dir(layout, src_git_dir)
     _run_git_bytes(
         "--git-dir",
         str(snapshots_git),
@@ -1882,153 +1792,300 @@ def prepare_run_workspace(
     return snapshots_git, worktree, home_dir
 
 
-def _walk_worktree_validate(
-    dir_fd: int,
-    prefix: tuple[str, ...],
-    visited_dirs: set[tuple[int, int]],
-    counter: list[int],
-) -> None:
-    if len(prefix) > MAX_WALK_DEPTH:
-        raise SnapshotUnsafeError("worktree directory depth exceeds snapshot limit")
-    for name in sorted(os.listdir(dir_fd)):
-        if not prefix and name == ".git":
-            continue
-        _validate_entry_name(name, allow_root_dot_git=False)
-        info = os.lstat(name, dir_fd=dir_fd)
-        if info.st_uid != os.geteuid():
-            raise SnapshotUnsafeError("worktree contains an unowned entry")
-        if stat.S_ISLNK(info.st_mode):
-            raise SnapshotUnsafeError("worktree contains an unsafe symbolic link")
-        if stat.S_ISDIR(info.st_mode):
-            dir_key = (info.st_dev, info.st_ino)
-            if dir_key in visited_dirs:
-                raise SnapshotUnsafeError("worktree contains a directory loop")
-            child_fd = os.open(
-                name,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=dir_fd,
+def ensure_snapshot_walker_available() -> Path:
+    """The bundled walker script. B19 mounts a copy of this file read-only
+    inside the sandbox and runs it there."""
+    if not _WALKER_SCRIPT.is_file() or _WALKER_SCRIPT.is_symlink():
+        raise SnapshotUnsafeError("bundled snapshot walker is unavailable")
+    return _WALKER_SCRIPT
+
+
+def _open_worktree(root: Path) -> int:
+    try:
+        return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        raise SnapshotUnsafeError("worker checkout could not be opened") from None
+
+
+def _start_snapshot_walker(
+    layout: RunsLayout, root: Path, cwd: Path, checked: os.stat_result
+) -> subprocess.Popen[bytes]:
+    """Launch the walker on one checkout, with this module's limits in its
+    argv. Locally it runs on this interpreter as the same user. On a host it
+    runs inside the same sandbox as the worker, as the run account, with the
+    checkout mounted read-only from a descriptor this process holds.
+
+    The caller checked the checkout through a descriptor, and this path is
+    opened again, here or inside the walker. So whoever opens it proves it is
+    still the directory that was checked: on a host this process compares the
+    descriptor bwrap then mounts from, and locally the walker compares the
+    directory it opens itself. Inside the sandbox the checkout is a mount of
+    its own, whose device number is the mount's, so the host walker is told no
+    identity to compare.
+    """
+    script = ensure_snapshot_walker_available()
+    limits = [
+        "--max-files",
+        str(MAX_SNAPSHOT_FILES),
+        "--max-file-bytes",
+        str(MAX_SNAPSHOT_FILE_BYTES),
+        "--max-depth",
+        str(MAX_WALK_DEPTH),
+    ]
+    host = layout.mode is RunsMode.HOST
+    if not host:
+        limits += [
+            "--expect-dev",
+            str(checked.st_dev),
+            "--expect-ino",
+            str(checked.st_ino),
+        ]
+    root_fd = _open_worktree(root) if host else -1
+    try:
+        if host:
+            mounted = os.fstat(root_fd)
+            if (mounted.st_dev, mounted.st_ino) != (checked.st_dev, checked.st_ino):
+                raise SnapshotUnsafeError("worker checkout changed before the walk")
+        argv = launcher.walker_argv(
+            layout,
+            script=script,
+            worktree=root,
+            worktree_fd=root_fd,
+            limits=limits,
+        )
+        try:
+            return subprocess.Popen(
+                argv,
+                cwd=cwd,
+                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(root_fd,) if host else (),
             )
-            try:
-                child_info = os.fstat(child_fd)
-                if (
-                    not stat.S_ISDIR(child_info.st_mode)
-                    or child_info.st_uid != os.geteuid()
-                    or (child_info.st_dev, child_info.st_ino) != dir_key
-                ):
-                    raise SnapshotUnsafeError("worktree directory changed during walk")
-                visited_dirs.add(dir_key)
-                _walk_worktree_validate(
-                    child_fd, (*prefix, name), visited_dirs, counter
-                )
-            finally:
-                os.close(child_fd)
-        elif stat.S_ISREG(info.st_mode):
-            if info.st_nlink != 1:
-                raise SnapshotUnsafeError("worktree contains a hardlinked file")
-            if info.st_size > MAX_SNAPSHOT_FILE_BYTES:
-                raise SnapshotUnsafeError("worktree file exceeds snapshot size limit")
-            counter[0] += 1
-            if counter[0] > MAX_SNAPSHOT_FILES:
-                raise SnapshotUnsafeError("worktree exceeds snapshot file count limit")
+        except OSError:
+            raise SnapshotUnsafeError("snapshot walker could not be started") from None
+    finally:
+        if host:
+            os.close(root_fd)
+
+
+class _WalkerStream:
+    """One walker's output, read with a bounded wait for its next bytes.
+
+    The reader cannot tell a walker that hangs from one that is busy, and
+    waiting for either would hold the run's thread and the whole settle. So
+    every read waits at most `WALKER_IDLE_TIMEOUT_SECONDS`, and a walker that
+    sends nothing in that time fails the snapshot closed. The buffering is this
+    class's own, because a buffered reader and a timeout cannot share one
+    descriptor: bytes already in the buffer would never be polled for.
+    """
+
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        self._selector = selectors.DefaultSelector()
+        self._selector.register(fd, selectors.EVENT_READ)
+        self._buffer = bytearray()
+        self._ended = False
+
+    def close(self) -> None:
+        try:
+            self._selector.unregister(self._fd)
+        except (KeyError, ValueError):
+            pass
+        self._selector.close()
+
+    def _fill(self) -> None:
+        if self._ended:
+            return
+        if not self._selector.select(timeout=WALKER_IDLE_TIMEOUT_SECONDS):
+            raise SnapshotUnsafeError("snapshot walker stopped sending")
+        try:
+            chunk = os.read(self._fd, WALKER_CHUNK_BYTES)
+        except OSError:
+            raise SnapshotUnsafeError("snapshot walker could not be read") from None
+        if chunk:
+            self._buffer += chunk
         else:
-            raise SnapshotUnsafeError("worktree contains an unsupported special file")
+            self._ended = True
+
+    def _take(self, count: int) -> bytes:
+        taken = bytes(self._buffer[:count])
+        del self._buffer[:count]
+        return taken
+
+    def readline(self, limit: int) -> bytes:
+        """One line with its newline, or up to limit bytes without one."""
+        while True:
+            end = self._buffer.find(b"\n")
+            if end >= 0:
+                return self._take(end + 1)
+            if self._ended or len(self._buffer) >= limit:
+                return self._take(min(len(self._buffer), limit))
+            self._fill()
+
+    def read(self, size: int) -> bytes:
+        """Up to size bytes, empty only at the end of the stream."""
+        while not self._buffer and not self._ended:
+            self._fill()
+        return self._take(min(size, len(self._buffer)))
+
+    def at_end(self) -> bool:
+        """Whether the stream holds nothing more. Read once the walker has
+        exited, so the end of its output arrives at once."""
+        while not self._buffer and not self._ended:
+            self._fill()
+        return not self._buffer
 
 
-def _walk_worktree_hash(
-    dir_fd: int,
-    prefix: tuple[str, ...],
-    visited_dirs: set[tuple[int, int]],
-    entries: list[tuple[str, str, str]],
+def _read_walker_frame(stream: _WalkerStream) -> dict[str, object]:
+    """One JSON line from the walker. A line that is missing, too long or not
+    an object ends the snapshot."""
+    line = stream.readline(MAX_WALKER_FRAME_BYTES + 1)
+    if not line.endswith(b"\n") or len(line) > MAX_WALKER_FRAME_BYTES:
+        raise SnapshotUnsafeError("snapshot walker stream ended early")
+    try:
+        frame = json.loads(line)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise SnapshotUnsafeError("snapshot walker sent an unreadable frame") from None
+    if not isinstance(frame, dict):
+        raise SnapshotUnsafeError("snapshot walker sent an unreadable frame")
+    return frame
+
+
+def _checked_walker_entry(frame: dict[str, object]) -> tuple[str, str, int]:
+    """One entry header, checked against this module's own limits. The walker
+    applies the same rules; this is the copy that decides."""
+    if set(frame) != {"mode", "path", "size"}:
+        raise SnapshotUnsafeError("snapshot walker sent an unexpected entry")
+    mode, path, size = frame["mode"], frame["path"], frame["size"]
+    if mode not in SAFE_TREE_MODES or not isinstance(path, str):
+        raise SnapshotUnsafeError("snapshot walker sent an unsafe entry")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise SnapshotUnsafeError("snapshot walker sent an unsafe entry size")
+    if size > MAX_SNAPSHOT_FILE_BYTES:
+        raise SnapshotUnsafeError("worktree file exceeds snapshot size limit")
+    _validate_rel_path(path)
+    return str(mode), path, size
+
+
+def _hash_walker_blob(
+    stream: _WalkerStream,
+    size: int,
     *,
     snapshots_git: Path,
     run_dir: Path,
     ceiling: Path,
-) -> None:
-    if len(prefix) > MAX_WALK_DEPTH:
-        raise SnapshotUnsafeError("worktree directory depth exceeds snapshot limit")
-    for name in sorted(os.listdir(dir_fd)):
-        if not prefix and name == ".git":
-            continue
-        _validate_entry_name(name, allow_root_dot_git=False)
-        info = os.lstat(name, dir_fd=dir_fd)
-        if info.st_uid != os.geteuid():
-            raise SnapshotUnsafeError("worktree contains an unowned entry")
-        if stat.S_ISLNK(info.st_mode):
-            raise SnapshotUnsafeError("worktree contains an unsafe symbolic link")
-        if stat.S_ISDIR(info.st_mode):
-            dir_key = (info.st_dev, info.st_ino)
-            if dir_key in visited_dirs:
-                raise SnapshotUnsafeError("worktree contains a directory loop")
-            child_fd = os.open(
-                name,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=dir_fd,
+) -> str:
+    """Copy exactly size bytes from the walker into one snapshot blob, without
+    holding the whole file in memory."""
+    deadline = time.monotonic() + GIT_TIMEOUT_SECONDS
+    try:
+        git = subprocess.Popen(
+            _git_cmd("--git-dir", str(snapshots_git), "hash-object", "-w", "--stdin"),
+            cwd=run_dir,
+            env=_git_env(ceiling),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        raise RunError(
+            "git_failed", "could not hash worktree file into snapshot store"
+        ) from None
+    try:
+        assert git.stdin is not None and git.stdout is not None
+        left = size
+        while left > 0:
+            chunk = stream.read(min(WALKER_CHUNK_BYTES, left))
+            if not chunk:
+                raise SnapshotUnsafeError("snapshot walker stream ended early")
+            git.stdin.write(chunk)
+            left -= len(chunk)
+        git.stdin.close()
+        blob_sha = git.stdout.read(MAX_GIT_OBJECT_ID_BYTES).decode("ascii").strip()
+        if git.wait(timeout=max(deadline - time.monotonic(), 0)) != 0:
+            raise RunError(
+                "git_failed", "could not hash worktree file into snapshot store"
             )
-            try:
-                child_info = os.fstat(child_fd)
-                if (
-                    not stat.S_ISDIR(child_info.st_mode)
-                    or child_info.st_uid != os.geteuid()
-                    or (child_info.st_dev, child_info.st_ino) != dir_key
-                ):
-                    raise SnapshotUnsafeError("worktree directory changed during walk")
-                visited_dirs.add(dir_key)
-                _walk_worktree_hash(
-                    child_fd,
-                    (*prefix, name),
-                    visited_dirs,
-                    entries,
-                    snapshots_git=snapshots_git,
-                    run_dir=run_dir,
-                    ceiling=ceiling,
-                )
-            finally:
-                os.close(child_fd)
-        elif stat.S_ISREG(info.st_mode):
-            file_fd = os.open(
-                name,
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                dir_fd=dir_fd,
-            )
-            try:
-                finfo = os.fstat(file_fd)
-                if (
-                    not stat.S_ISREG(finfo.st_mode)
-                    or finfo.st_uid != os.geteuid()
-                    or finfo.st_nlink != 1
-                    or (finfo.st_dev, finfo.st_ino) != (info.st_dev, info.st_ino)
-                    or finfo.st_size > MAX_SNAPSHOT_FILE_BYTES
-                ):
-                    raise SnapshotUnsafeError("worktree file is unsafe to snapshot")
-                mode = "100755" if finfo.st_mode & 0o111 else "100644"
-                blob_sha = (
-                    _run_git_bytes(
-                        "--git-dir",
-                        str(snapshots_git),
-                        "hash-object",
-                        "-w",
-                        "--stdin",
-                        cwd=run_dir,
+    except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
+        raise RunError(
+            "git_failed", "could not hash worktree file into snapshot store"
+        ) from None
+    finally:
+        # Only this thread waits on git, so kill() skips a reaped child.
+        git.kill()
+        git.wait()
+    if not valid_sha40(blob_sha):
+        raise RunError("git_failed", "snapshot blob object id is invalid")
+    return blob_sha
+
+
+def _walk_worktree(
+    layout: RunsLayout,
+    worktree_path: Path,
+    *,
+    checked: os.stat_result,
+    snapshots_git: Path,
+    run_dir: Path,
+    ceiling: Path,
+) -> list[tuple[str, str, str]]:
+    """Read one checkout through the walker subprocess, into snapshot blobs.
+
+    The walk itself is unprivileged and reaches no path but the checkout. This
+    reader trusts only the walker's end frame and its exit status: a stream
+    that ends early, repeats a path, breaks a limit, carries anything after
+    its end frame, or stops arriving fails the snapshot closed.
+    """
+    proc = _start_snapshot_walker(layout, worktree_path, run_dir, checked)
+    assert proc.stdout is not None
+    stream = _WalkerStream(proc.stdout.fileno())
+    try:
+        entries: list[tuple[str, str, str]] = []
+        seen: set[str] = set()
+        while True:
+            frame = _read_walker_frame(stream)
+            if "end" in frame:
+                if frame != {"end": WALKER_COMPLETE, "files": len(entries)}:
+                    raise SnapshotUnsafeError("snapshot walker refused the checkout")
+                break
+            mode, path, size = _checked_walker_entry(frame)
+            if path in seen:
+                raise SnapshotUnsafeError("snapshot walker repeated a path")
+            seen.add(path)
+            if len(entries) >= MAX_SNAPSHOT_FILES:
+                raise SnapshotUnsafeError("worktree exceeds snapshot file count limit")
+            entries.append(
+                (
+                    mode,
+                    _hash_walker_blob(
+                        stream,
+                        size,
+                        snapshots_git=snapshots_git,
+                        run_dir=run_dir,
                         ceiling=ceiling,
-                        stdin_fd=file_fd,
-                        error_message="could not hash worktree file into snapshot store",
-                    )
-                    .decode("ascii")
-                    .strip()
+                    ),
+                    path,
                 )
-                if not valid_sha40(blob_sha):
-                    raise RunError("git_failed", "snapshot blob object id is invalid")
-                rel_path = "/".join((*prefix, name))
-                _validate_rel_path(rel_path)
-                entries.append((mode, blob_sha, rel_path))
-                if len(entries) > MAX_SNAPSHOT_FILES:
-                    raise SnapshotUnsafeError(
-                        "worktree exceeds snapshot file count limit"
-                    )
-            finally:
-                os.close(file_fd)
-        else:
-            raise SnapshotUnsafeError("worktree contains an unsupported special file")
+            )
+        try:
+            finished = proc.wait(timeout=WALKER_EXIT_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            raise SnapshotUnsafeError("snapshot walker did not exit") from None
+        if finished != 0:
+            raise SnapshotUnsafeError("snapshot walker refused the checkout")
+        if not stream.at_end():
+            # Every frame is checked, so a stream that carries anything after
+            # its end frame carries something this reader never read.
+            raise SnapshotUnsafeError("snapshot walker sent more than it ended with")
+        return entries
+    finally:
+        # Only this thread waits on the walker, so kill() skips a reaped child.
+        proc.kill()
+        proc.wait()
+        stream.close()
+        if proc.stdout is not None:
+            proc.stdout.close()
 
 
 def _verify_snapshots_store(
@@ -2038,14 +2095,10 @@ def _verify_snapshots_store(
     *,
     unsafe_error: bool = False,
 ) -> Path:
-    ceiling_fd = layout.reopen_root()
-    try:
-        _verify_run_dir_under_root(ceiling_fd, layout.root, run_dir_fd, run_dir)
-    finally:
-        os.close(ceiling_fd)
+    layout.verify_run_dir(run_dir_fd, run_dir)
 
     try:
-        snaps_fd = open_private_subdir(run_dir_fd, SNAPSHOTS, create=False)
+        snaps_fd = layout.open_run_subdir(run_dir_fd, SNAPSHOTS)
     except OSError:
         if unsafe_error:
             raise SnapshotUnsafeError(
@@ -2065,7 +2118,7 @@ def capture_snapshot(
     parent_sha: str,
     layout: RunsLayout,
 ) -> SnapshotResult:
-    ceiling = layout.root
+    ceiling = layout.git_ceiling
     if not valid_sha40(parent_sha):
         raise SnapshotUnsafeError("trusted snapshot parent commit is invalid")
     snapshots_git = _verify_snapshots_store(
@@ -2098,22 +2151,19 @@ def capture_snapshot(
         wt_info = os.fstat(wt_fd)
         if not stat.S_ISDIR(wt_info.st_mode) or wt_info.st_uid != layout.worker_uid:
             raise SnapshotUnsafeError("worker checkout ownership is invalid")
-        wt_key = (wt_info.st_dev, wt_info.st_ino)
-        _walk_worktree_validate(wt_fd, (), {wt_key}, [0])
-        entries: list[tuple[str, str, str]] = []
-        _walk_worktree_hash(
-            wt_fd,
-            (),
-            {wt_key},
-            entries,
-            snapshots_git=snapshots_git,
-            run_dir=run_dir,
-            ceiling=ceiling,
-        )
     except OSError:
         raise SnapshotUnsafeError("worker checkout could not be read safely") from None
     finally:
         os.close(wt_fd)
+
+    entries = _walk_worktree(
+        layout,
+        run_dir / WORKTREE,
+        checked=wt_info,
+        snapshots_git=snapshots_git,
+        run_dir=run_dir,
+        ceiling=ceiling,
+    )
 
     with tempfile.TemporaryDirectory(dir=run_dir, prefix=".index-") as tmp_dir:
         index_path = Path(tmp_dir) / "index"
@@ -2186,7 +2236,7 @@ def publish_snapshot_refs(
     revision_sha: str,
     layout: RunsLayout,
 ) -> None:
-    ceiling = layout.root
+    ceiling = layout.git_ceiling
     if not valid_sha40(revision_sha):
         raise RunError("git_failed", "snapshot commit id is invalid")
     snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, layout)
@@ -2224,11 +2274,17 @@ def publish_snapshot_refs(
 def clear_snapshot_refs(
     run_dir_fd: int,
     run_dir: Path,
-    revision_sha: str,
+    revision_sha: str | None,
     layout: RunsLayout,
 ) -> None:
-    ceiling = layout.root
-    if not valid_sha40(revision_sha):
+    """Delete the published snapshot refs that name `revision_sha`, or every
+    published ref when it is None.
+
+    Each delete names the commit its ref holds, so a ref that changed since
+    the read is refused instead of lost.
+    """
+    ceiling = layout.git_ceiling
+    if revision_sha is not None and not valid_sha40(revision_sha):
         return
     snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, layout)
     existing = _run_git_text(
@@ -2241,16 +2297,20 @@ def clear_snapshot_refs(
         ceiling=ceiling,
         error_message="could not inspect snapshot references",
     )
-    to_delete: list[str] = []
+    to_delete: list[tuple[str, str]] = []
     for line in existing.splitlines():
         ref_name, sep, oid = line.partition(" ")
-        if sep == " " and ref_name in SNAPSHOT_PUBLISHED_REFS and oid == revision_sha:
-            to_delete.append(ref_name)
+        if (
+            sep == " "
+            and ref_name in SNAPSHOT_PUBLISHED_REFS
+            and (revision_sha is None or oid == revision_sha)
+        ):
+            to_delete.append((ref_name, oid))
     if not to_delete:
         return
     tx_lines = [
         "start",
-        *(f"delete {ref} {revision_sha}" for ref in to_delete),
+        *(f"delete {ref} {oid}" for ref, oid in to_delete),
         "prepare",
         "commit",
     ]
@@ -2298,7 +2358,7 @@ def _verified_snapshots_git(
         SNAPSHOT_REF_BASE,
         SNAPSHOT_REF_LATEST,
         cwd=run_dir,
-        ceiling=layout.root,
+        ceiling=layout.git_ceiling,
     )
     revision_tree = _run_git_text(
         *git_dir,
@@ -2306,7 +2366,7 @@ def _verified_snapshots_git(
         "--verify",
         f"{revision_sha}^{{tree}}",
         cwd=run_dir,
-        ceiling=layout.root,
+        ceiling=layout.git_ceiling,
     ).strip()
     expected_refs = (
         f"{SNAPSHOT_REF_BASE} {base_sha}\n{SNAPSHOT_REF_LATEST} {revision_sha}\n"
@@ -2382,7 +2442,7 @@ def read_snapshot_diff(layout: RunsLayout, run: dict[str, object]) -> dict[str, 
             base_sha,
             revision_sha,
             cwd=run_dir,
-            ceiling=layout.root,
+            ceiling=layout.git_ceiling,
         )
     )
     patch = _run_git_bytes_limited(
@@ -2390,7 +2450,7 @@ def read_snapshot_diff(layout: RunsLayout, run: dict[str, object]) -> dict[str, 
         base_sha,
         revision_sha,
         cwd=run_dir,
-        ceiling=layout.root,
+        ceiling=layout.git_ceiling,
         limit=MAX_DIFF_PATCH_BYTES,
     )
     if patch is None:

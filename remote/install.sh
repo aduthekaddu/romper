@@ -41,6 +41,25 @@ if [[ $(/opt/romper/bin/uv --version 2>/dev/null) != "uv $UV_VERSION"* ]]; then
   install -m 0755 "$ROMPER_RUN/uv" /opt/romper/bin/uv
 fi
 
+# A run daemon from an earlier setup runs the code this step is about to
+# replace and owns the runs going right now. Stop it first: it settles those
+# runs as interrupted, and 96-runs.sh starts the new code at the end of setup.
+if ours_unit romper-runs.service; then
+  runs_load=$(systemctl show -P LoadState romper-runs.service) ||
+    die 'cannot check the run daemon before replacing romper.'
+  # A unit file removed under a running daemon reads not-found while the
+  # daemon still owns the runs, so the active state decides as well.
+  if [[ $runs_load != not-found ]] || ! unit_dead romper-runs.service; then
+    log 'Stopping the run daemon; the runs going now end as interrupted'
+    systemctl stop romper-runs.service || true
+    # Stopping an unloaded unit can report an error once its process has
+    # ended, so what counts is systemd saying the daemon has gone. No answer
+    # is not that answer: the daemon may still own the runs.
+    unit_dead romper-runs.service ||
+      die 'cannot stop the run daemon, so romper was not replaced.'
+  fi
+fi
+
 log 'Installing the romper package'
 wheels=("$stage"/romper-*.whl)
 UV_TOOL_DIR=/opt/romper/tools UV_TOOL_BIN_DIR=/opt/romper/bin UV_PYTHON_DOWNLOADS=never \

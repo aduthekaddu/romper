@@ -41,4 +41,73 @@ jobs:
           bzip2 -dc restic.bz2 > bin/restic
           chmod +x bin/restic
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      # What the run sandbox needs from the runner: unrestricted unprivileged
+      # user namespaces or an AppArmor profile to grant them, and a bubblewrap
+      # that can mount a directory from an open descriptor.
+      - name: Probe the runner's user namespaces and bubblewrap
+        if: runner.environment == 'github-hosted'
+        run: |
+          uname -r
+          id -u
+          sysctl kernel.apparmor_restrict_unprivileged_userns || echo "sysctl: key absent"
+          sysctl kernel.unprivileged_userns_clone || echo "sysctl: clone key absent"
+          dpkg-query -W -f '${Package} ${Version} ${Status}\n' bubblewrap ||
+            echo "bubblewrap: not installed"
+          if [[ -e /sys/kernel/security/apparmor ]]; then
+            echo "apparmor: securityfs present"
+          else
+            echo "apparmor: securityfs absent"
+          fi
+          if command -v bwrap >/dev/null; then
+            bwrap --version
+            if bwrap --help 2>&1 | grep -q -- --bind-fd; then
+              echo "--bind-fd: listed"
+            else
+              echo "--bind-fd: absent"
+            fi
+            if bwrap --help 2>&1 | grep -q -- --unshare-net; then
+              echo "--unshare-net: listed"
+            else
+              echo "--unshare-net: absent"
+            fi
+            if bwrap --unshare-user --ro-bind / / true; then
+              echo "unshare-user: works"
+            else
+              echo "unshare-user: refused"
+            fi
+          else
+            echo "bwrap: absent"
+          fi
+      # The run sandbox tests need a bubblewrap copy that may create user
+      # namespaces. Unprivileged ones are restricted on this runner, so the
+      # copy carries the same AppArmor profile a romper host installs, and only
+      # that path gets the grant. Everything here is thrown away with the VM.
+      - name: Install the run sandbox binary and its profile
+        if: runner.environment == 'github-hosted'
+        run: |
+          if ! command -v bwrap >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap
+          fi
+          bwrap --version
+          bwrap --help 2>&1 | grep -q -- --bind-fd || {
+            echo "this bubblewrap cannot mount a directory from a descriptor"
+            exit 1
+          }
+          sudo install -D -m 0755 /usr/bin/bwrap /opt/romper/libexec/romper-run-bwrap
+          if [[ -e /sys/kernel/security/apparmor ]]; then
+            sudo apparmor_parser -r -W remote/apparmor/romper-run-bwrap
+          fi
+          /opt/romper/libexec/romper-run-bwrap \
+            --unshare-user --unshare-net --ro-bind / / true ||
+            {
+              echo "the sandbox copy cannot create a user namespace here"
+              exit 1
+            }
+          echo "ROMPER_TEST_BWRAP=/opt/romper/libexec/romper-run-bwrap" >> "$GITHUB_ENV"
+          echo "ROMPER_REQUIRE_BWRAP=1" >> "$GITHUB_ENV"
+          # With that variable set a sandbox test fails instead of skipping, so
+          # a green run proves the sandbox tests ran. The skip list says which
+          # tests this runner skipped and why.
+          echo "PYTEST_ADDOPTS=-rs" >> "$GITHUB_ENV"
       - run: make check

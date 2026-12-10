@@ -18,6 +18,8 @@ RUN_PATH_NAMES = frozenset(
         "runs",
         "logs",
         "runs.sqlite3",
+        "daemon.lock",
+        "worker.lock",
         "runs-audit.jsonl",
         "runs-audit.jsonl.1",
         "snapshots.git",
@@ -102,7 +104,15 @@ def test_no_module_but_the_layout_builds_a_run_path():
 
 def test_the_check_finds_the_layout_paths():
     found = _path_literals(LAYOUT)
-    for name in ("state", "runs", "logs", "runs.sqlite3", "runs-audit.jsonl"):
+    for name in (
+        "state",
+        "runs",
+        "logs",
+        "runs.sqlite3",
+        "daemon.lock",
+        "worker.lock",
+        "runs-audit.jsonl",
+    ):
         assert any(hit.endswith(f": {name!r}") for hit in found), name
 
 

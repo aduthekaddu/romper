@@ -1,4 +1,4 @@
-"""[host] Manage explicit local-root fixture coding runs."""
+"""[host] Manage the host's fixture coding runs, or one local root's."""
 
 import argparse
 import json
@@ -10,7 +10,9 @@ from pathlib import Path
 from romper.runs import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     RunError,
+    RunsConfig,
     daemon,
+    load_host_config,
     load_local_config,
     valid_idempotency_key,
     valid_repo_slug,
@@ -18,7 +20,7 @@ from romper.runs import (
 )
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.layout import RunsLayout
-from romper.runs.manager import LocalRunManager
+from romper.runs.manager import CREATE_WAIT_TIMEOUT_SECONDS, LocalRunManager
 from romper.runs.store import (
     EVENTS_DEFAULT_LIMIT,
     EVENTS_MAX_CURSOR,
@@ -28,17 +30,33 @@ from romper.runs.store import (
 )
 from romper.runs.worktree import DiffTooLargeError, read_snapshot_diff
 
+LOCAL_ROOT_HELP = (
+    "private temporary local root directory; with no --local-root the command "
+    "manages the host's own runs and needs root"
+)
+CONFIG_HELP = (
+    "local-root TOML config naming the approved repositories; it needs "
+    "--local-root, because a host reads /etc/romper/romper.toml instead"
+)
+
+
+def _add_local_root(parser) -> None:
+    parser.add_argument("--local-root", type=Path, help=LOCAL_ROOT_HELP)
+
 
 def register(subparsers) -> None:
-    parser = subparsers.add_parser(
-        "run", help="[host] Manage local fixture coding runs."
-    )
+    parser = subparsers.add_parser("run", help="[host] Manage fixture coding runs.")
     actions = parser.add_subparsers(dest="action", metavar="ACTION", required=True)
 
     create = actions.add_parser(
         "create",
-        help="[host] Create a local fixture run.",
-        description="[host] Create a local fixture run.",
+        help="[host] Create a fixture run.",
+        description=(
+            "[host] Queue a fixture run for the daemon that serves these runs. "
+            "With no daemon the run is refused and nothing is stored, so start "
+            "'romper run daemon' first. The worker is the bundled Codex "
+            "fixture, never a vendor CLI."
+        ),
     )
     create.add_argument(
         "--repo", required=True, metavar="SLUG", help="approved repository slug"
@@ -64,45 +82,40 @@ def register(subparsers) -> None:
     create.add_argument(
         "--wait",
         action="store_true",
-        help="wait for the local fixture run to complete",
+        help=(
+            f"wait up to {CREATE_WAIT_TIMEOUT_SECONDS:.0f} s for the run to "
+            "settle and print it; exits 0 only for a completed run, and "
+            "otherwise prints the run as JSON, with or without --json, and "
+            "exits 1 with the code that ended the wait: run_stopped, "
+            "run_interrupted, the failure code, wait_timeout or daemon_unavailable"
+        ),
     )
     create.add_argument(
         "--config",
         type=Path,
-        required=True,
         help=(
-            "local-root TOML config; each [runs.repos.SLUG] table sets path and "
+            f"{CONFIG_HELP}. Each [runs.repos.SLUG] table sets path and "
             "base_ref, a full refs/heads/ or refs/tags/ name that runs start from"
         ),
     )
-    create.add_argument(
-        "--local-root",
-        type=Path,
-        required=True,
-        help="private temporary local root directory",
-    )
+    _add_local_root(create)
     create.add_argument("--json", action="store_true", help="print JSON")
     create.set_defaults(run=run)
 
     show = actions.add_parser(
         "show",
-        help="[host] Show a local fixture run.",
-        description="[host] Show a local fixture run.",
+        help="[host] Show a fixture run.",
+        description="[host] Show a fixture run.",
     )
     show.add_argument("run_id", metavar="RUN_ID", help="run identifier")
-    show.add_argument(
-        "--local-root",
-        type=Path,
-        required=True,
-        help="private temporary local root directory",
-    )
+    _add_local_root(show)
     show.add_argument("--json", action="store_true", help="print JSON")
     show.set_defaults(run=run)
 
     events = actions.add_parser(
         "events",
-        help="[host] Page through a local fixture run's events.",
-        description="[host] Print one page of a local fixture run's events in seq order.",
+        help="[host] Page through a fixture run's events.",
+        description="[host] Print one page of a fixture run's events in seq order.",
     )
     events.add_argument("run_id", metavar="RUN_ID", help="run identifier")
     events.add_argument(
@@ -120,19 +133,14 @@ def register(subparsers) -> None:
             f"(default {EVENTS_DEFAULT_LIMIT})"
         ),
     )
-    events.add_argument(
-        "--local-root",
-        type=Path,
-        required=True,
-        help="private temporary local root directory",
-    )
+    _add_local_root(events)
     events.add_argument("--json", action="store_true", help="print JSON")
     events.set_defaults(run=run)
 
     list_parser = actions.add_parser(
         "list",
-        help="[host] List local fixture runs.",
-        description="[host] List local fixture runs, newest first.",
+        help="[host] List fixture runs.",
+        description="[host] List fixture runs, newest first.",
     )
     list_parser.add_argument(
         "--repo", metavar="SLUG", help="only runs of this approved repository"
@@ -141,73 +149,51 @@ def register(subparsers) -> None:
         "--state", choices=RUN_STATES, help="only runs in this state"
     )
     list_parser.add_argument(
-        "--config", type=Path, help="local-root TOML config file, needed with --repo"
+        "--config", type=Path, help=f"{CONFIG_HELP}, needed with --repo"
     )
-    list_parser.add_argument(
-        "--local-root",
-        type=Path,
-        required=True,
-        help="private temporary local root directory",
-    )
+    _add_local_root(list_parser)
     list_parser.add_argument("--json", action="store_true", help="print JSON")
     list_parser.set_defaults(run=run)
 
     stop = actions.add_parser(
         "stop",
-        help="[host] Stop a local fixture run.",
-        description="[host] Stop a local fixture run.",
+        help="[host] Stop a fixture run.",
+        description="[host] Stop a fixture run.",
     )
     stop.add_argument("run_id", metavar="RUN_ID", help="run identifier")
-    stop.add_argument(
-        "--local-root",
-        type=Path,
-        required=True,
-        help="private temporary local root directory",
-    )
+    _add_local_root(stop)
     stop.add_argument("--json", action="store_true", help="print JSON")
     stop.set_defaults(run=run)
 
     diff = actions.add_parser(
         "diff",
-        help="[host] Show a local fixture run's patch from its trusted snapshot.",
+        help="[host] Show a fixture run's patch from its trusted snapshot.",
         description=(
-            "[host] Show a settled local fixture run's patch from its trusted "
+            "[host] Show a settled fixture run's patch from its trusted "
             "snapshot store, never the worker checkout. A patch over 8 MiB is "
             "refused."
         ),
     )
     diff.add_argument("run_id", metavar="RUN_ID", help="run identifier")
-    diff.add_argument(
-        "--local-root",
-        type=Path,
-        required=True,
-        help="private temporary local root directory",
-    )
+    _add_local_root(diff)
     diff.add_argument("--json", action="store_true", help="print JSON")
     diff.set_defaults(run=run)
 
     daemon_parser = actions.add_parser(
         "daemon",
-        help="[host] Run the local fixture runs that create queues.",
+        help="[host] Run the fixture runs that create queues.",
         description=(
-            "[host] Own the local fixture runs under one local root until killed. "
-            "While it runs, create queues each run for it, and it starts queued "
-            "runs oldest first. It sends READY=1 to NOTIFY_SOCKET when set. A "
-            "second daemon on the same root is refused."
+            "[host] Own the fixture runs of one local root, or of the host, "
+            "until it is asked to stop. While it runs, create queues each run "
+            "for it, and it starts queued runs oldest first. It sends READY=1 "
+            "to NOTIFY_SOCKET when set, and on SIGTERM it sends STOPPING=1, "
+            "settles the runs it owns and exits 0. A second daemon on the same "
+            "runs is refused. A host run's worker runs as the romper-run "
+            "account, inside the installed sandbox, in its own systemd scope."
         ),
     )
-    daemon_parser.add_argument(
-        "--config",
-        type=Path,
-        required=True,
-        help="local-root TOML config naming the approved repositories",
-    )
-    daemon_parser.add_argument(
-        "--local-root",
-        type=Path,
-        required=True,
-        help="private temporary local root directory",
-    )
+    daemon_parser.add_argument("--config", type=Path, help=CONFIG_HELP)
+    _add_local_root(daemon_parser)
     daemon_parser.add_argument(
         "--json", action="store_true", help="print a refusal as JSON"
     )
@@ -215,11 +201,15 @@ def register(subparsers) -> None:
 
 
 def _emit_error(error: RunError, *, as_json: bool) -> int:
-    if as_json:
+    # Q12: a refusal that knows the run prints all of it as JSON in either
+    # mode, so the caller needs no second command.
+    if as_json or error.run is not None:
         payload: dict[str, object] = {
             "error": error.code,
             "message": error.message,
         }
+        if error.run is not None:
+            payload.update(error.run)
         if error.run_id is not None:
             payload["run_id"] = error.run_id
         if error.state is not None:
@@ -227,6 +217,8 @@ def _emit_error(error: RunError, *, as_json: bool) -> int:
         if isinstance(error, DiffTooLargeError):
             payload["files"] = error.files
         print(json.dumps(payload))
+        if not as_json:
+            print(f"romper: {error.code}: {error.message}", file=sys.stderr)
     else:
         print(f"romper: {error.message}", file=sys.stderr)
     return 1
@@ -268,13 +260,51 @@ def _emit_events(page: dict[str, object], *, as_json: bool) -> int:
     return 0
 
 
+def _check_mode(args: argparse.Namespace) -> None:
+    """Which runs this command manages, and whether it may manage them.
+
+    With --local-root the caller owns everything under that root. Without one
+    the runs are the host's: the paths, owners and modes are root's alone, so
+    anyone else is refused before a single path is opened.
+    """
+    if args.local_root is not None:
+        return
+    if os.geteuid() != 0:
+        raise RunError(
+            "requires_root",
+            "a run command without --local-root manages the host's runs and "
+            "needs root; pass --local-root to manage a local root instead",
+        )
+    if getattr(args, "config", None) is not None:
+        raise RunError(
+            "local_root_required",
+            "--config names a local-root config, so it needs --local-root; the "
+            "host's own settings are the only config a host run reads",
+        )
+
+
+def _open_layout(args: argparse.Namespace) -> RunsLayout:
+    if args.local_root is None:
+        return RunsLayout.host()
+    return RunsLayout.local(args.local_root)
+
+
+def _load_config(args: argparse.Namespace, layout: RunsLayout) -> RunsConfig:
+    if args.local_root is None:
+        return load_host_config(layout)
+    if args.config is None:
+        raise RunError("config_required", "--local-root needs --config")
+    return load_local_config(layout, args.local_root, args.config)
+
+
 def run(args: argparse.Namespace) -> int:
     layout: RunsLayout | None = None
     try:
+        _check_mode(args)
         if args.action == "show":
             if not valid_run_id(args.run_id):
                 raise RunError("invalid_run_id", "run id is invalid")
-            layout = RunsLayout.local(args.local_root)
+            layout = _open_layout(args)
             result = LocalRunManager(layout).show(args.run_id)
             return _emit_result(result, as_json=args.json)
 
@@ -293,18 +323,22 @@ def run(args: argparse.Namespace) -> int:
                     "invalid_limit",
                     f"--limit must be a whole number from 1 to {EVENTS_MAX_LIMIT}",
                 )
-            layout = RunsLayout.local(args.local_root)
+            layout = _open_layout(args)
             page = RunStore(layout).events_page(
                 args.run_id, after_seq=after_seq, limit=limit
             )
             return _emit_events(page, as_json=args.json)
 
         if args.action == "list":
-            if args.repo is not None and args.config is None:
+            if (
+                args.repo is not None
+                and args.local_root is not None
+                and args.config is None
+            ):
                 raise RunError("config_required", "--repo needs --config")
-            layout = RunsLayout.local(args.local_root)
-            if args.config is not None:
-                repos = load_local_config(layout, args.local_root, args.config)
+            layout = _open_layout(args)
+            if args.repo is not None or args.config is not None:
+                repos = _load_config(args, layout).repos
                 if args.repo is not None and args.repo not in repos:
                     raise RunError("repo_not_allowed", "repository is not allowed")
             runs = LocalRunManager(layout).list_runs(repo=args.repo, state=args.state)
@@ -318,7 +352,7 @@ def run(args: argparse.Namespace) -> int:
         if args.action == "stop":
             if not valid_run_id(args.run_id):
                 raise RunError("invalid_run_id", "run id is invalid")
-            layout = RunsLayout.local(args.local_root)
+            layout = _open_layout(args)
             manager = LocalRunManager(layout)
             repo = str(manager.show(args.run_id)["repo"])
             try:
@@ -334,7 +368,7 @@ def run(args: argparse.Namespace) -> int:
         if args.action == "diff":
             if not valid_run_id(args.run_id):
                 raise RunError("invalid_run_id", "run id is invalid")
-            layout = RunsLayout.local(args.local_root)
+            layout = _open_layout(args)
             shown = LocalRunManager(layout).show(args.run_id)
             result = read_snapshot_diff(layout, shown)
             if args.json:
@@ -344,16 +378,14 @@ def run(args: argparse.Namespace) -> int:
             return 0
 
         if args.action == "daemon":
-            layout = RunsLayout.local(args.local_root)
-            daemon.serve(
-                layout, load_local_config(layout, args.local_root, args.config)
-            )
+            layout = _open_layout(args)
+            return daemon.serve(layout, _load_config(args, layout))
 
         if args.action != "create":
             raise RunError("unsupported_action", "unsupported run action")
 
-        layout = RunsLayout.local(args.local_root)
-        repo = load_local_config(layout, args.local_root, args.config).get(args.repo)
+        layout = _open_layout(args)
+        repo = _load_config(args, layout).repos.get(args.repo)
         audit = RunsAudit(layout)
         key_valid = args.idempotency_key is None or valid_idempotency_key(
             args.idempotency_key
@@ -419,4 +451,4 @@ def run(args: argparse.Namespace) -> int:
         )
     finally:
         if layout is not None:
-            os.close(layout.root_fd)
+            layout.close()

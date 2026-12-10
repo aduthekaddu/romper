@@ -23,6 +23,23 @@ if [[ -n $found ]]; then
   die "romper did not record creating these, so uninstall changed nothing. Check and remove them by hand: ${found//$'\n'/, }"
 fi
 
+# The run daemon owns the runs going right now, and each worker sits in a
+# scope bound to its service. Stop it before anything else goes, so it settles
+# those runs and its workers die with their scopes.
+if ours_unit romper-runs.service; then
+  runs_load=$(systemctl show -P LoadState romper-runs.service) || die 'cannot check the run daemon before uninstall.'
+  # A unit file removed under a running daemon reads not-found while the
+  # daemon still owns the runs, so the active state decides as well.
+  if [[ $runs_load != not-found ]] || ! unit_dead romper-runs.service; then
+    systemctl stop romper-runs.service || true
+    # Stopping an unloaded unit can report an error once its process has
+    # ended, so what counts is systemd saying the daemon has gone. No answer
+    # is not that answer: the daemon may still own the runs and the workers.
+    unit_dead romper-runs.service ||
+      die 'cannot stop the run daemon before uninstall.'
+  fi
+fi
+
 if ours_unit romper-mcp.service; then
   mcp_load=$(systemctl show -P LoadState romper-mcp.service) || die 'cannot check the MCP service before uninstall.'
   if [[ $mcp_load != not-found ]]; then
@@ -125,5 +142,6 @@ else
   rm -f "$ETC/romper.env" "$ETC/nftables.nft"
   log "Kept $ETC: settings, secrets and the Cloudflare record, for a later setup or uninstall --cloudflare."
 fi
+log 'Kept the coding runs in /var/lib/romper/runs and the run log /var/log/romper/runs-audit.jsonl.'
 log 'Kept the romper, romper-tunnel and romper-run accounts, the romper home, the packages romper installed, and Tailscale.'
 log 'Kept the apps installed as packages and their /etc/default files, which keep their vendors from adding apt sources. Remove an app first with romper apps remove ID on the host.'

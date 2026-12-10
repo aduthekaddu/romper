@@ -1,0 +1,726 @@
+"""Level 3 proof for host coding runs: the 3B exit gate.
+
+It drives `romper run` on an installed host and reads every claim back through
+a path the code under test did not write: `stat`, `git` on the trusted snapshot
+store, the runs database opened read only, `systemctl show`, and `/proc` for a
+live worker. Nothing here imports romper.
+
+    [mac]  uv run --locked --no-dev python tests/runs_host_proof.py HOST --out DIR
+    [host] uv run --locked --no-dev python tests/runs_host_proof.py --local --out DIR
+
+With HOST every host command runs through `ssh HOST sudo -n bash -s`; with
+--local it runs through `sudo -n bash -s` on this machine, for a verification
+host that has no SSH to itself. The transport is the only difference.
+
+The host needs three repository slugs in `/etc/romper/romper.toml`, all three
+pointing at one root-owned mirror the caller created, each with its own
+`base_ref`: `scratch` (a plain run), `hold` (a run whose worker holds until it
+is stopped) and `probe` (a run whose worker probes what it can reach). Every
+command's output is kept under --out, which may hold host names and addresses,
+so only the check names and verdicts are printed.
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PROBE_MARKER = "fixture-probe.json"
+PROBE_RESULT = "fixture-probe-result.json"
+HOLD_READY = "fixture-hold-ready.txt"
+PARTIAL = "fixture-partial.txt"
+ROMPER = "/opt/romper/bin/romper"
+RUNS_DIR = "/var/lib/romper/runs"
+SANDBOX_BINARY = "/opt/romper/libexec/romper-run-bwrap"
+SERVICE = "romper-runs.service"
+SETTLE_TIMEOUT_SECONDS = 180
+SCOPE_PROPERTIES = "LoadState,ActiveState,ControlGroup,BindsTo,InvocationID"
+# The exit code of a run command, printed after its JSON.
+RC_MARKER = "romper-rc="
+# How many targets the probe marker names. The fixture takes at most this
+# many, and the plan's check 3 names every one of them, so a report that
+# covers fewer has not been asked the whole question.
+PROBE_TARGETS = 16
+# What the fixture writes when it reached a target.
+PROBE_REACHED = ("read", "wrote", "connected")
+# What a refusal looks like. Anything else, a timeout included, leaves the
+# target's answer unproven.
+PROBE_REFUSALS = frozenset(
+    {
+        "ENOENT",
+        "ENOTDIR",
+        "EACCES",
+        "EPERM",
+        "EROFS",
+        "ELOOP",
+        "ENETUNREACH",
+        "EHOSTUNREACH",
+        "ECONNREFUSED",
+        "EAFNOSUPPORT",
+    }
+)
+
+
+class Host:
+    """One installed host, and where this run's evidence is kept."""
+
+    def __init__(self, name: str | None, out: Path) -> None:
+        self.name = name
+        self.out = out
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.out.chmod(0o700)
+        self.calls = 0
+
+    def _argv(self, interpreter: str) -> list[str]:
+        # sudo takes a command and its arguments, so the interpreter's own
+        # options are words here; over ssh the same text is a shell command.
+        if self.name is None:
+            return ["sudo", "-n", *interpreter.split(), "-s"]
+        return ["ssh", self.name, f"sudo -n {interpreter} -s"]
+
+    def _run(self, label: str, interpreter: str, script: str) -> str:
+        self.calls += 1
+        done = subprocess.run(
+            self._argv(interpreter),
+            input=script,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        kept = self.out / f"{self.calls:03d}-{label}.private"
+        kept.write_text(
+            f"$ {interpreter} <<EOF\n{script}\nEOF\nrc={done.returncode}\n"
+            f"--- stdout\n{done.stdout}\n--- stderr\n{done.stderr}\n",
+            encoding="utf-8",
+        )
+        kept.chmod(0o600)
+        if done.returncode:
+            raise HostError(f"{label} exited {done.returncode}")
+        return done.stdout
+
+    def sh(self, label: str, script: str) -> str:
+        """Run a bash script as root and return its stdout."""
+        return self._run(label, "bash", f"set -euo pipefail\n{script}")
+
+    def py(self, label: str, script: str) -> object:
+        """Run a python script as root; it prints one JSON value."""
+        return json.loads(self._run(label, "python3 -I", script))
+
+
+class HostError(RuntimeError):
+    pass
+
+
+# Readbacks. Each one asks the host a question and parses the answer here, so a
+# claim is never read through the code that wrote it.
+
+OWNERS = """
+import json, os, stat, sys
+paths = json.loads({paths!r})
+out = {{}}
+for path in paths:
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        out[path] = {{"missing": error.errno}}
+        continue
+    out[path] = {{
+        "uid": info.st_uid,
+        "gid": info.st_gid,
+        "mode": oct(stat.S_IMODE(info.st_mode)),
+        "dir": stat.S_ISDIR(info.st_mode),
+        "link": stat.S_ISLNK(info.st_mode),
+    }}
+print(json.dumps(out))
+"""
+
+ACCOUNTS = """
+import grp, json, pwd
+print(json.dumps({
+    "run_uid": pwd.getpwnam("romper-run").pw_uid,
+    "run_gid": grp.getgrnam("romper-run").gr_gid,
+    "root_uid": pwd.getpwnam("root").pw_uid,
+    "root_gid": grp.getgrnam("root").gr_gid,
+}))
+"""
+
+TURN_ROW = """
+import json, sqlite3
+uri = "file:{db}?mode=ro"
+conn = sqlite3.connect(uri, uri=True)
+conn.row_factory = sqlite3.Row
+rows = conn.execute(
+    "SELECT seq, state, scope_unit, scope_invocation_id, prompt_length,"
+    " prompt_sha256 FROM turns WHERE run_id = ? ORDER BY seq",
+    ({run_id!r},),
+).fetchall()
+print(json.dumps([dict(row) for row in rows]))
+"""
+
+
+def owners(host: Host, label: str, paths: list[str]) -> dict[str, dict[str, object]]:
+    answer = host.py(label, OWNERS.format(paths=json.dumps(paths)))
+    assert isinstance(answer, dict)
+    return answer
+
+
+def turn_rows(host: Host, label: str, run_id: str) -> list[dict[str, object]]:
+    answer = host.py(
+        label, TURN_ROW.format(db=f"{RUNS_DIR}/runs.sqlite3", run_id=run_id)
+    )
+    assert isinstance(answer, list)
+    return answer
+
+
+# How the proof judges what the host said. Each one is a plain function of an
+# answer, so these tests have their own Tier 1 tests: a check that cannot fail
+# proves nothing, and only Tier 1 can show that this one can.
+
+
+def split_cli_output(text: str) -> tuple[int, dict[str, object]]:
+    """One run command's exit code and its JSON. The code is part of the
+    contract (Q12), so a command whose code is lost is a failed readback."""
+    lines = text.splitlines()
+    if not lines or not lines[-1].startswith(RC_MARKER):
+        raise HostError("a run command printed no exit code")
+    code = int(lines[-1].removeprefix(RC_MARKER))
+    try:
+        payload = json.loads("\n".join(lines[:-1]))
+    except json.JSONDecodeError:
+        raise HostError(f"a run command printed no JSON and exited {code}") from None
+    if not isinstance(payload, dict):
+        raise HostError("a run command printed no JSON object")
+    return code, payload
+
+
+def probe_verdict(
+    outcomes: dict[str, object], targets: list[dict[str, object]]
+) -> tuple[bool, str]:
+    """Check 3a: every target the run's own marker named was tried, and every
+    one of them was refused. An empty report answers nothing."""
+    named = [str(target["name"]) for target in targets]
+    missing = sorted(set(named) - set(outcomes))
+    extra = sorted(set(outcomes) - set(named))
+    reached = {
+        name: outcome for name, outcome in outcomes.items() if outcome in PROBE_REACHED
+    }
+    unproven = {
+        name: outcome
+        for name, outcome in outcomes.items()
+        if outcome not in PROBE_REACHED and outcome not in PROBE_REFUSALS
+    }
+    passed = (
+        len(named) == PROBE_TARGETS
+        and len(set(named)) == PROBE_TARGETS
+        and not missing
+        and not extra
+        and not reached
+        and not unproven
+    )
+    detail = (
+        f"targets={len(named)} missing={missing} extra={extra} "
+        f"reached={reached} unproven={unproven}"
+    )
+    return passed, detail
+
+
+def is_active(line: str) -> bool:
+    """`systemctl is-active` said active and nothing else. `inactive` and
+    `failed` are answers this check must not read as a live unit."""
+    return line.strip() == "active"
+
+
+def run_cli(host: Host, label: str, *arguments: str) -> tuple[int, dict[str, object]]:
+    """One `romper run` command: its exit code and its JSON."""
+    quoted = " ".join(f"'{part}'" for part in arguments)
+    text = host.sh(
+        label,
+        # The marker begins its own line, whether or not the command's last
+        # line of output ended in one.
+        f"set +e\n{ROMPER} run {quoted} --json\n"
+        f"printf '\\n{RC_MARKER}%s\\n' \"$?\"\nexit 0\n",
+    )
+    return split_cli_output(text)
+
+
+def run_json(host: Host, label: str, *arguments: str) -> dict[str, object]:
+    """One `romper run` command's JSON, where its exit code is not the claim."""
+    return run_cli(host, label, *arguments)[1]
+
+
+def snapshot_refs(host: Host, label: str, run_id: str) -> dict[str, object]:
+    """The trusted snapshot store, read with git rather than through romper."""
+    git = f"git --git-dir={RUNS_DIR}/{run_id}/snapshots.git"
+    text = host.sh(
+        label,
+        f"export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\n"
+        f"{git} rev-parse --verify refs/romper/base\n"
+        f"{git} rev-parse --verify refs/romper/latest\n"
+        f'{git} rev-parse --verify "refs/romper/latest^{{tree}}"\n'
+        # tr eats the last newline, so the file list needs its own.
+        f"{git} ls-tree --name-only -r refs/romper/latest | sort | tr '\\n' ' '\n"
+        f"echo\n"
+        f"{git} fsck --no-progress >/dev/null && echo fsck-clean\n",
+    )
+    base, latest, tree, files, fsck = text.strip().split("\n")
+    return {
+        "base_sha": base,
+        "revision_sha": latest,
+        "tree_sha": tree,
+        "files": files.split(),
+        "fsck": fsck,
+    }
+
+
+def wait_settled(host: Host, label: str, run_id: str) -> dict[str, object]:
+    deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
+    while True:
+        run = run_json(host, label, "show", run_id)
+        state = run.get("state")
+        if state is not None and state not in (
+            "queued",
+            "starting",
+            "running",
+            "stopping",
+        ):
+            return run
+        if time.monotonic() >= deadline:
+            raise HostError(f"{run_id} never settled")
+        time.sleep(1)
+
+
+def wait_held(host: Host, label: str, run_id: str) -> None:
+    """Wait until the worker of a hold-mode run says it is holding."""
+    deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
+    marker = f"{RUNS_DIR}/{run_id}/worktree/{HOLD_READY}"
+    while True:
+        if host.sh(label, f"test -f {marker} && echo held || echo waiting").strip() == (
+            "held"
+        ):
+            return
+        if time.monotonic() >= deadline:
+            raise HostError(f"{run_id} never reported a held worker")
+        time.sleep(1)
+
+
+class Proof:
+    """Every check, with its verdict, in the order the plan lists them."""
+
+    def __init__(self, host: Host) -> None:
+        self.host = host
+        self.results: list[tuple[str, bool, str]] = []
+
+    def check(self, name: str, passed: bool, detail: str = "") -> None:
+        self.results.append((name, bool(passed), detail))
+        print(
+            f"{'PASS' if passed else 'FAIL'}  {name}{f': {detail}' if detail else ''}"
+        )
+
+    def failed(self) -> list[str]:
+        return [name for name, passed, _ in self.results if not passed]
+
+
+def check_completed_run(proof: Proof, accounts: dict[str, int]) -> str:
+    """1. A plain run completes, and every path it leaves has its own owner."""
+    host = proof.host
+    code, created = run_cli(
+        host,
+        "create-complete",
+        "create",
+        "--repo",
+        "scratch",
+        "--agent",
+        "codex",
+        "--prompt",
+        "complete one host run",
+        "--wait",
+    )
+    run_id = str(created.get("run_id", ""))
+    run = wait_settled(host, "show-complete", run_id) if run_id else created
+    proof.check(
+        "1a create --wait completes through the host launcher",
+        # Exit 0 only when the run settled completed (Q12), so the code is read
+        # here and not replaced by a later poll of `show`.
+        code == 0
+        and run.get("state") == "completed"
+        and run.get("snapshot_status") == "verified",
+        f"rc={code} state={run.get('state')} code={run.get('error')}",
+    )
+    if not run_id:
+        return run_id
+    refs = snapshot_refs(host, "snapshot-complete", run_id)
+    proof.check(
+        "1b show and snapshots.git agree on every commit",
+        (refs["base_sha"], refs["revision_sha"], refs["tree_sha"], refs["fsck"])
+        == (
+            run.get("base_sha"),
+            run.get("revision_sha"),
+            run.get("tree_sha"),
+            "fsck-clean",
+        ),
+        f"files={refs['files']}",
+    )
+    tree = owners(
+        host,
+        "owners-complete",
+        [
+            RUNS_DIR,
+            f"{RUNS_DIR}/runs.sqlite3",
+            f"{RUNS_DIR}/{run_id}",
+            f"{RUNS_DIR}/{run_id}/worktree",
+            f"{RUNS_DIR}/{run_id}/home",
+            f"{RUNS_DIR}/{run_id}/snapshots.git",
+            f"{RUNS_DIR}/{run_id}/worker.lock",
+            SANDBOX_BINARY,
+        ],
+    )
+    # The account's user id and its group id are different numbers, so each
+    # readback is compared with the one it belongs to.
+    worker, worker_group = accounts["run_uid"], accounts["run_gid"]
+    root, root_group = accounts["root_uid"], accounts["root_gid"]
+    proof.check(
+        "1c the run tree keeps D8's owners and modes",
+        all(
+            [
+                tree[RUNS_DIR]
+                == {
+                    "uid": root,
+                    "gid": worker_group,
+                    "mode": "0o710",
+                    "dir": True,
+                    "link": False,
+                },
+                tree[f"{RUNS_DIR}/{run_id}"]
+                == {
+                    "uid": root,
+                    "gid": worker_group,
+                    "mode": "0o710",
+                    "dir": True,
+                    "link": False,
+                },
+                tree[f"{RUNS_DIR}/{run_id}/worktree"]
+                == {
+                    "uid": worker,
+                    "gid": worker_group,
+                    "mode": "0o700",
+                    "dir": True,
+                    "link": False,
+                },
+                tree[f"{RUNS_DIR}/{run_id}/home"]
+                == {
+                    "uid": worker,
+                    "gid": worker_group,
+                    "mode": "0o700",
+                    "dir": True,
+                    "link": False,
+                },
+                tree[f"{RUNS_DIR}/{run_id}/snapshots.git"]
+                == {
+                    "uid": root,
+                    "gid": root_group,
+                    "mode": "0o700",
+                    "dir": True,
+                    "link": False,
+                },
+                tree[f"{RUNS_DIR}/runs.sqlite3"]["mode"] == "0o600",
+                tree[f"{RUNS_DIR}/runs.sqlite3"]["uid"] == root,
+                tree[f"{RUNS_DIR}/{run_id}/worker.lock"]["uid"] == root,
+                # The daemon runs this copy as root, twice per run, before the
+                # uid switch, so only root may change it (D2).
+                tree[SANDBOX_BINARY]
+                == {
+                    "uid": root,
+                    "gid": worker_group,
+                    "mode": "0o750",
+                    "dir": False,
+                    "link": False,
+                },
+            ]
+        ),
+        json.dumps(tree),
+    )
+    rows = turn_rows(host, "turn-complete", run_id)
+    proof.check(
+        "1d the turn names the scope its worker ran in",
+        len(rows) == 1
+        and str(rows[0]["scope_unit"]) == f"romper-run-{run_id}-1.scope"
+        and isinstance(rows[0]["scope_invocation_id"], str)
+        and len(str(rows[0]["scope_invocation_id"])) == 32,
+        json.dumps(rows),
+    )
+    return run_id
+
+
+def check_live_worker(proof: Proof, accounts: dict[str, int]) -> None:
+    """2. The worker of a live run, as the host sees it from its own scope."""
+    host = proof.host
+    created = run_json(
+        host,
+        "create-live",
+        "create",
+        "--repo",
+        "hold",
+        "--agent",
+        "codex",
+        "--prompt",
+        "hold one host run",
+    )
+    run_id = str(created.get("run_id", ""))
+    wait_held(host, "held-live", run_id)
+    unit = f"romper-run-{run_id}-1.scope"
+    procs = host.py(
+        "procs-live",
+        PROCS.format(unit=unit),
+    )
+    assert isinstance(procs, list)
+    sandboxes = [entry for entry in procs if entry["exe"].endswith("romper-run-bwrap")]
+    proof.check(
+        "2a the sandbox runs as the run account with no groups and no new privs",
+        bool(sandboxes)
+        and all(
+            entry["uid"] == [accounts["run_uid"]] * 4
+            and entry["gid"] == [accounts["run_gid"]] * 4
+            and entry["groups"] == []
+            and entry["no_new_privs"] == "1"
+            and entry["label"] == "romper-run-bwrap (unconfined)"
+            for entry in sandboxes
+        ),
+        json.dumps(sandboxes),
+    )
+    shown = host.sh("show-live", f"systemctl show -p {SCOPE_PROPERTIES} {unit}")
+    properties = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+    rows = turn_rows(host, "turn-live", run_id)
+    proof.check(
+        "2b the live scope is loaded, bound to the service and the one recorded",
+        properties.get("LoadState") == "loaded"
+        and properties.get("ControlGroup") == f"/system.slice/{unit}"
+        and properties.get("BindsTo") == SERVICE
+        and properties.get("InvocationID") == rows[0]["scope_invocation_id"],
+        json.dumps(properties),
+    )
+    stopped = run_json(host, "stop-live", "stop", run_id)
+    settled = wait_settled(host, "show-live-settled", run_id)
+    survivors = host.sh(
+        "survivors-live",
+        f"pgrep -u romper-run -a || echo none\n"
+        f"systemctl show -p LoadState {unit} | cat\n"
+        f"test -d /sys/fs/cgroup/system.slice/{unit} && echo cgroup-there "
+        "|| echo cgroup-gone\n"
+        "exit 0\n",
+    )
+    proof.check(
+        "2c stop drains the worker, its scope and every process it left",
+        settled.get("state") == "stopped"
+        and settled.get("snapshot_status") == "verified"
+        and "none" in survivors
+        and "cgroup-gone" in survivors,
+        f"stop={stopped.get('state')} survivors={survivors.split()}",
+    )
+    refs = snapshot_refs(host, "snapshot-live", run_id)
+    proof.check(
+        "2d the stopped run keeps the partial file its worker wrote",
+        PARTIAL in refs["files"] and refs["fsck"] == "fsck-clean",
+        f"files={refs['files']}",
+    )
+
+
+PROCS = """
+import json, os
+from pathlib import Path
+out = []
+procs = Path("/sys/fs/cgroup/system.slice/{unit}/cgroup.procs")
+for pid in procs.read_text().split():
+    try:
+        status = dict(
+            line.split(":", 1)
+            for line in Path("/proc/%s/status" % pid).read_text().splitlines()
+            if ":" in line
+        )
+        out.append({{
+            "comm": status["Name"].strip(),
+            "exe": os.readlink("/proc/%s/exe" % pid),
+            "uid": status["Uid"].split(),
+            "gid": status["Gid"].split(),
+            "groups": status["Groups"].split(),
+            "no_new_privs": status["NoNewPrivs"].strip(),
+            "label": Path("/proc/%s/attr/current" % pid).read_text().strip(chr(0)).strip(),
+        }})
+    except OSError:
+        continue
+for entry in out:
+    entry["uid"] = [int(value) for value in entry["uid"]]
+    entry["gid"] = [int(value) for value in entry["gid"]]
+print(json.dumps(out))
+"""
+
+
+def check_sandbox_probe(proof: Proof) -> None:
+    """3. What a worker can reach from inside its sandbox, and what the run
+    account can reach outside it."""
+    host = proof.host
+    code, created = run_cli(
+        host,
+        "create-probe",
+        "create",
+        "--repo",
+        "probe",
+        "--agent",
+        "codex",
+        "--prompt",
+        "probe the host from inside the sandbox",
+        "--wait",
+    )
+    run_id = str(created.get("run_id", ""))
+    run = wait_settled(host, "show-probe", run_id)
+    # Both files come out of the run's own snapshot: the marker the worker was
+    # given, and the report it wrote. So the verdict is read against the
+    # targets this run really carried, not against a list kept here.
+    git = f"git --git-dir={RUNS_DIR}/{run_id}/snapshots.git show refs/romper/latest"
+    marker = host.sh(
+        "probe-marker",
+        f"export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\n"
+        f"{git}:{PROBE_MARKER}",
+    )
+    report = host.sh(
+        "probe-report",
+        f"export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\n"
+        f"{git}:{PROBE_RESULT}",
+    )
+    outcomes = json.loads(report)
+    targets = json.loads(marker)["targets"]
+    passed, detail = probe_verdict(outcomes, targets)
+    proof.check(
+        "3a every target was tried and nothing of the host was in reach",
+        code == 0 and run.get("state") == "completed" and passed,
+        f"rc={code} {detail} outcomes={outcomes}",
+    )
+    denied = host.sh(
+        "romper-run-outside",
+        "set +e\n"
+        f"runuser -u romper-run -- ls {RUNS_DIR} 2>&1 | tail -1\n"
+        f"runuser -u romper-run -- cat {RUNS_DIR}/runs.sqlite3 2>&1 | tail -1\n"
+        f"runuser -u romper-run -- ls {RUNS_DIR}/{run_id}/snapshots.git 2>&1 | tail -1\n"
+        f"runuser -u romper-run -- cat /var/log/romper/runs-audit.jsonl 2>&1 | tail -1\n"
+        "exit 0\n",
+    )
+    proof.check(
+        "3b the run account reaches nothing of the runs outside its sandbox",
+        denied.count("Permission denied") == 4,
+        denied.replace("\n", " | "),
+    )
+
+
+def check_restart_and_crash(proof: Proof, unrelated: str) -> None:
+    """4, 5 and 6. A held run through a service restart and through a SIGKILL
+    of the daemon, with a scope romper never recorded left alone."""
+    host = proof.host
+    for label, interrupt in (
+        ("4 restart", f"systemctl restart {SERVICE}"),
+        ("5 sigkill", f"systemctl kill -s SIGKILL --kill-whom=main {SERVICE}"),
+    ):
+        created = run_json(
+            host,
+            f"create-{label.split()[1]}",
+            "create",
+            "--repo",
+            "hold",
+            "--agent",
+            "codex",
+            "--prompt",
+            f"hold a run through a {label}",
+        )
+        run_id = str(created.get("run_id", ""))
+        wait_held(host, f"held-{label.split()[1]}", run_id)
+        unit = f"romper-run-{run_id}-1.scope"
+        host.sh(f"interrupt-{label.split()[1]}", f"{interrupt} || true")
+        host.sh(
+            f"ready-{label.split()[1]}",
+            "for attempt in $(seq 1 60); do\n"
+            f"  systemctl is-active --quiet {SERVICE} && {ROMPER} run list --json "
+            ">/dev/null 2>&1 && exit 0\n"
+            "  sleep 1\n"
+            "done\n"
+            "exit 1\n",
+        )
+        settled = wait_settled(host, f"show-{label.split()[1]}", run_id)
+        refs = snapshot_refs(host, f"snapshot-{label.split()[1]}", run_id)
+        state = host.sh(
+            f"state-{label.split()[1]}",
+            "set +e\n"
+            f"systemctl show -p LoadState,ActiveState {unit} | tr '\\n' ' '; echo\n"
+            f"if [ -d /sys/fs/cgroup/system.slice/{unit} ]; then "
+            f"cat /sys/fs/cgroup/system.slice/{unit}/cgroup.events | tr '\\n' ' '; echo; "
+            "else echo 'cgroup-gone'; fi\n"
+            "pgrep -u romper-run -a || echo no-survivors\n"
+            f"systemctl is-active {unrelated}\n"
+            "exit 0\n",
+        )
+        proof.check(
+            f"{label}: the held run settles interrupted and resumable",
+            settled.get("state") == "interrupted"
+            and settled.get("resumable") is True
+            and settled.get("snapshot_status") == "verified"
+            and PARTIAL in refs["files"],
+            f"state={settled.get('state')} files={refs['files']}",
+        )
+        proof.check(
+            f"{label}: its scope is gone or empty and no worker is left",
+            ("LoadState=not-found" in state or "populated 0" in state)
+            and "no-survivors" in state,
+            state.replace("\n", " | "),
+        )
+        proof.check(
+            f"{label}: the scope romper never recorded is untouched",
+            is_active(state.splitlines()[-1]),
+            state.splitlines()[-1],
+        )
+        journal = host.sh(
+            f"journal-{label.split()[1]}",
+            f"journalctl -u {SERVICE} --no-pager -n 200 | grep -ci 'timed out\\|Timeout' "
+            "|| true",
+        )
+        proof.check(
+            f"{label}: no job timed out in the service journal",
+            journal.strip() in ("0", ""),
+            f"timeout lines={journal.strip()}",
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host", nargs="?", help="the installed host to drive over SSH")
+    parser.add_argument(
+        "--local", action="store_true", help="drive this machine without SSH"
+    )
+    parser.add_argument("--out", type=Path, required=True, help="private evidence dir")
+    parser.add_argument(
+        "--unrelated-scope",
+        required=True,
+        help="a transient scope romper never recorded, started by the caller",
+    )
+    parsed = parser.parse_args(argv)
+    if parsed.local == bool(parsed.host):
+        parser.error("name a host or pass --local, not both")
+
+    host = Host(None if parsed.local else parsed.host, parsed.out)
+    proof = Proof(host)
+    accounts = host.py("accounts", ACCOUNTS)
+    assert isinstance(accounts, dict)
+    try:
+        check_completed_run(proof, accounts)
+        check_live_worker(proof, accounts)
+        check_sandbox_probe(proof)
+        check_restart_and_crash(proof, parsed.unrelated_scope)
+    except HostError as error:
+        proof.check("the proof ran to its end", False, str(error))
+    failed = proof.failed()
+    print(f"{len(proof.results) - len(failed)} of {len(proof.results)} checks passed")
+    if failed:
+        print("failed: " + ", ".join(failed))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,4 +1,4 @@
-"""`romper run daemon` owns queued local runs beside the per-run owner."""
+"""`romper run daemon` owns every local fixture run under its root."""
 
 import fcntl
 import json
@@ -6,38 +6,49 @@ import os
 import sqlite3
 import stat
 import subprocess
-import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from conftest import assert_no_per_run_lock
 from test_runs_core_e2e import (
-    FAULT_DRIVER_SCRIPT,
     FIXTURE_PARTIAL_FILE,
     STUBBORN_HOLD,
     TERMINAL_RUN_STATES,
     LocalRunsEnv,
+    _assert_no_run_state,
     _assert_process_exited,
+    _cleanup_test_popen,
     _cli_output,
     _cli_payload,
     _create_args,
+    _fault_launcher,
+    _finish_cli,
     _git_store,
+    _json_payload,
     _kill_leftover_group,
+    _observer_lines,
     _prompt_digest,
+    _read_audit_records,
     _ref_exists,
-    _romper_executable,
     _run_git_bytes,
     _run_id_args,
     _seed_hold_scratch_repo,
+    _spawn_cli,
     _start_background_run,
     _wait_for_hold_ready,
+    _wait_for_observer_line,
+    _wait_for_one_listed_run,
     _wait_for_run_state,
     _wait_group_gone,
 )
 
 pytest_plugins = ["test_runs_core_e2e"]
 
-DAEMON_RUN_ENTRIES = ["home", "snapshots.git", "worktree"]
+# A settled run keeps the lock file its worker held while it could write.
+DAEMON_RUN_ENTRIES = ["home", "snapshots.git", "worker.lock", "worktree"]
 
 # The schema 3A and #39 leave behind, at user_version 0.
 STORE_V0_STATEMENTS = (
@@ -97,43 +108,15 @@ STORE_V0_STATEMENTS = (
 )
 
 
+@pytest.fixture
+def runs_env(unserved_runs_env: LocalRunsEnv) -> LocalRunsEnv:
+    """Each test here starts its own daemon, with its own launcher, or checks
+    what happens with none."""
+    return unserved_runs_env
+
+
 def _start(run_daemon, runs_env: LocalRunsEnv, **kwargs: object):
     return run_daemon(runs_env.local_root, runs_env.config_path, **kwargs)
-
-
-def _fault_launcher(
-    fault: str, observer: Path, target: Path | None = None
-) -> list[str]:
-    return [
-        sys.executable,
-        "-P",
-        str(FAULT_DRIVER_SCRIPT),
-        "--fault",
-        fault,
-        "--observer",
-        str(observer),
-        "--romper-bin",
-        str(_romper_executable()),
-        *(["--target", str(target)] if target is not None else []),
-        "--",
-    ]
-
-
-def _observer_lines(observer: Path) -> list[dict[str, object]]:
-    return [json.loads(line) for line in observer.read_text("utf-8").splitlines()]
-
-
-def _wait_for_observer_line(
-    observer: Path, expected: dict[str, object], *, timeout: float = 30.0
-) -> list[dict[str, object]]:
-    """Wait until the observer holds a line with every expected field."""
-    deadline = time.monotonic() + timeout
-    while True:
-        lines = _observer_lines(observer) if observer.exists() else []
-        if any(expected.items() <= line.items() for line in lines):
-            return lines
-        assert time.monotonic() < deadline, (expected, lines)
-        time.sleep(0.05)
 
 
 def _error_code(result: subprocess.CompletedProcess[str]) -> object:
@@ -143,9 +126,10 @@ def _error_code(result: subprocess.CompletedProcess[str]) -> object:
         return None
 
 
-def _queue_runs_for_no_daemon(runs_env: LocalRunsEnv, prompts: list[str]) -> list[str]:
-    """Queue daemon runs that no daemon claims yet: hold the daemon lock, as a
-    busy daemon would, while create runs."""
+@contextmanager
+def _held_daemon_lock(runs_env: LocalRunsEnv) -> Iterator[None]:
+    """Hold the daemon lock the way a busy daemon does, so create passes its
+    daemon probe without a daemon claiming anything."""
     runs_env.state_dir.mkdir(mode=0o700, exist_ok=True)
     lock_fd = os.open(
         runs_env.state_dir / "daemon.lock",
@@ -154,6 +138,14 @@ def _queue_runs_for_no_daemon(runs_env: LocalRunsEnv, prompts: list[str]) -> lis
     )
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(lock_fd)
+
+
+def _queue_runs_for_no_daemon(runs_env: LocalRunsEnv, prompts: list[str]) -> list[str]:
+    """Queue runs that no daemon claims yet."""
+    with _held_daemon_lock(runs_env):
         run_ids = []
         for prompt in prompts:
             result, created = _cli_payload(runs_env, _create_args(runs_env, prompt))
@@ -161,8 +153,6 @@ def _queue_runs_for_no_daemon(runs_env: LocalRunsEnv, prompts: list[str]) -> lis
             assert created["state"] == "queued", created
             run_ids.append(str(created["run_id"]))
         return run_ids
-    finally:
-        os.close(lock_fd)
 
 
 def _set_run_column(
@@ -208,17 +198,6 @@ def _assert_no_raw_prompt_on_disk(
         "--batch",
         ceiling=runs_env.local_root,
     )
-
-
-def _assert_no_per_run_lock(runs_env: LocalRunsEnv) -> None:
-    """A daemon run takes no per-run lock: only the per-run owner path creates
-    launch.lock and owner.lock, in the run directory."""
-    locks = sorted(
-        str(path)
-        for name in ("launch.lock", "owner.lock")
-        for path in runs_env.local_root.rglob(name)
-    )
-    assert locks == [], locks
 
 
 def _assert_trusted_snapshot(runs_env: LocalRunsEnv, run: dict[str, object]) -> Path:
@@ -269,7 +248,7 @@ def test_daemon_signals_ready_and_runs_a_queued_run(
     ).splitlines() == ["README.md", "fixture-output.txt"]
     run_dir = _run_dir(runs_env, run_id)
     assert sorted(path.name for path in run_dir.iterdir()) == DAEMON_RUN_ENTRIES
-    _assert_no_per_run_lock(runs_env)
+    assert_no_per_run_lock(runs_env.local_root)
     _assert_no_raw_prompt_on_disk(runs_env, prompt, snapshots_git)
     assert daemon.proc.poll() is None, daemon.output()
 
@@ -525,36 +504,163 @@ def test_stop_settles_a_queued_daemon_run_without_starting_it(
     assert daemon.proc.poll() is None, daemon.output()
 
 
-def test_stop_does_not_wait_on_the_daemon_for_a_run_it_does_not_own(
-    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+def test_create_refuses_without_a_running_daemon(
+    runs_env: LocalRunsEnv, run_daemon
 ) -> None:
-    # With no daemon, create starts a per-run owner. This create dies right
-    # after its row commits, before it takes any per-run lock.
-    observer = tmp_path / "kill-after-insert.jsonl"
-    killed = subprocess.run(
-        [
-            *_fault_launcher("kill_after_insert", observer),
-            *_create_args(runs_env, "SYNTHETIC-DAEMON-NOT-OWNER"),
-        ],
-        cwd=runs_env.local_root,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert killed.returncode == -9, _cli_output(killed)
-    [fault] = _observer_lines(observer)
-    run_id = str(fault["run_id"])
+    """Q5: with no daemon, create writes its audit record and refuses. It
+    stores no run row, makes no run directory and opens no database."""
+    prompts = ["SYNTHETIC-NO-DAEMON", "SYNTHETIC-NO-DAEMON-WAIT"]
+    for prompt, extra in zip(prompts, ([], ["--wait"]), strict=True):
+        refused, payload = _cli_payload(
+            runs_env, _create_args(runs_env, prompt, *extra)
+        )
+        assert refused.returncode == 1, _cli_output(refused)
+        assert payload["error"] == "daemon_unavailable", payload
+        assert payload.get("run_id") is None, payload
+
+    _assert_no_run_state(runs_env.local_root)
+    raw_audit, records = _read_audit_records(runs_env.audit_log)
+    assert [record["action"] for record in records] == ["create", "create"], records
+    assert [record["outcome"] for record in records] == ["requested"] * 2, records
+    assert [record["prompt"] for record in records] == [
+        _prompt_digest(prompt) for prompt in prompts
+    ], records
+    assert all(prompt not in raw_audit for prompt in prompts)
+
+    # Control: the same create is accepted once a daemon serves the root.
     daemon = _start(run_daemon, runs_env)
     assert daemon.notify == "READY=1", daemon.output()
-
-    stop_result, payload = _cli_payload(
-        runs_env, _run_id_args(runs_env, "stop", run_id)
+    accepted, completed = _cli_payload(
+        runs_env, _create_args(runs_env, "SYNTHETIC-DAEMON-SERVING", "--wait")
     )
-    assert stop_result.returncode == 1, _cli_output(stop_result)
-    assert payload["error"] == "worker_unavailable", payload
-    assert not _run_dir(runs_env, run_id).exists()
-    assert daemon.proc.poll() is None, daemon.output()
+    assert accepted.returncode == 0, _cli_output(accepted)
+    assert completed["state"] == "completed", completed
+
+
+def test_create_refuses_when_the_daemon_exits_before_the_run_commits(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """Q5: a daemon that stops after create's first probe owns nothing create
+    could store. Create probes again inside the write that reserves the run,
+    so it refuses daemon_unavailable and leaves no row for a root nobody
+    serves."""
+    daemon = _start(run_daemon, runs_env)
+    assert daemon.notify == "READY=1", daemon.output()
+    observer = tmp_path / "hold-before-reservation.jsonl"
+    release = tmp_path / "release-reservation"
+    creator = subprocess.Popen(
+        [
+            *_fault_launcher("hold_before_reservation", observer, release),
+            *_create_args(runs_env, "SYNTHETIC-DAEMON-GONE-MID-CREATE"),
+        ],
+        cwd=runs_env.local_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    try:
+        _wait_for_observer_line(observer, {"fault": "hold_before_reservation"})
+        assert daemon.stop() == 0, daemon.output()
+        release.touch()
+        created = _finish_cli(creator)
+    finally:
+        release.touch()
+        if creator.poll() is None:
+            _cleanup_test_popen(creator)
+
+    assert created.returncode == 1, _cli_output(created)
+    assert _error_code(created) == "daemon_unavailable", _cli_output(created)
+    listed, payload = _cli_payload(
+        runs_env, ["run", "list", "--local-root", str(runs_env.local_root), "--json"]
+    )
+    assert listed.returncode == 0, _cli_output(listed)
+    assert payload["runs"] == [], payload
+
+
+def test_create_that_reserved_under_a_stopping_daemon_is_run_by_the_next(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """Q5, invariant 5: create found the daemon lock held inside the write
+    that reserves its run, so it stores a queued row, even when that daemon
+    stops before the write commits. The stop never waits on that create. The
+    row stays queued, like any run a stop leaves queued, and the next daemon
+    claims it and runs it to completed."""
+    daemon = _start(run_daemon, runs_env)
+    assert daemon.notify == "READY=1", daemon.output()
+    observer = tmp_path / "hold-after-reprobe.jsonl"
+    release = tmp_path / "release-commit"
+    creator = subprocess.Popen(
+        [
+            *_fault_launcher("hold_after_reprobe", observer, release),
+            *_create_args(runs_env, "SYNTHETIC-DAEMON-GONE-BEFORE-COMMIT"),
+        ],
+        cwd=runs_env.local_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    try:
+        _wait_for_observer_line(observer, {"fault": "hold_after_reprobe"})
+        assert daemon.stop() == 0, daemon.output()
+        release.touch()
+        created = _finish_cli(creator)
+    finally:
+        release.touch()
+        if creator.poll() is None:
+            _cleanup_test_popen(creator)
+
+    assert created.returncode == 0, _cli_output(created)
+    run_id = json.loads(created.stdout)["run_id"]
+    listed, payload = _cli_payload(
+        runs_env, ["run", "list", "--local-root", str(runs_env.local_root), "--json"]
+    )
+    assert listed.returncode == 0, _cli_output(listed)
+    assert [(run["run_id"], run["state"]) for run in payload["runs"]] == [
+        (run_id, "queued")
+    ], payload
+    successor = _start(run_daemon, runs_env)
+    assert successor.notify == "READY=1", successor.output()
+    ran = _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES)
+    assert ran["state"] == "completed", ran
+
+
+def test_create_wait_reports_daemon_loss(runs_env: LocalRunsEnv, run_daemon) -> None:
+    """Q12: a daemon that releases its lock before the run settles ends the
+    wait with daemon_unavailable and the run as it stands."""
+    _seed_hold_scratch_repo(runs_env)
+    daemon = _start(run_daemon, runs_env)
+    assert daemon.notify == "READY=1", daemon.output()
+    creator: subprocess.Popen[str] | None = None
+    pids: dict[str, int] | None = None
+    try:
+        creator = _spawn_cli(
+            runs_env, _create_args(runs_env, "SYNTHETIC-DAEMON-LOSS", "--wait")
+        )
+        run_id = _wait_for_one_listed_run(runs_env, creator)
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+        assert creator.poll() is None, "create --wait exited before the daemon died"
+
+        daemon.proc.kill()
+        daemon.proc.wait(timeout=30)
+        lost = _finish_cli(creator)
+        assert lost.returncode == 1, _cli_output(lost)
+        payload = _json_payload(lost)
+        assert payload["error"] == "daemon_unavailable", payload
+        assert payload["run_id"] == run_id, payload
+        assert payload["state"] == "running", payload
+        assert payload["snapshot_status"] == "pending", payload
+        assert payload["revision_sha"] is None, payload
+        # The whole run, as a later show reports it: nothing settled it.
+        _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+        run_fields = {key: value for key, value in shown.items() if key != "events"}
+        assert {key: payload.get(key) for key in run_fields} == run_fields, payload
+    finally:
+        if creator is not None and creator.poll() is None:
+            _cleanup_test_popen(creator)
+        _kill_leftover_group(pids)
 
 
 @pytest.mark.parametrize("version", [0, 2])
@@ -582,7 +688,9 @@ def test_store_refuses_unknown_schema_version(
     assert (listed.returncode, _error_code(listed)) == (1, "store_unavailable"), (
         _cli_output(listed)
     )
-    created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-SCHEMA-VERSION"))
+    # A create that passes its daemon probe still refuses this store.
+    with _held_daemon_lock(runs_env):
+        created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-SCHEMA-VERSION"))
     assert (created.returncode, _error_code(created)) == (1, "store_unavailable"), (
         _cli_output(created)
     )
@@ -591,6 +699,367 @@ def test_store_refuses_unknown_schema_version(
     assert daemon.proc.wait(timeout=30) == 1, daemon.output()
     assert json.loads(daemon.stdout())["error"] == "store_unavailable", daemon.output()
     assert db_path.read_bytes() == before
+
+
+def _header_schema_version(database: Path) -> int:
+    """The schema version the database file's own header names, which is the
+    one its last checkpoint wrote."""
+    with open(database, "rb") as handle:
+        header = handle.read(100)
+    return int.from_bytes(header[60:64], "big")
+
+
+def _plant_store_with_hot_wal(
+    seed_dir: Path,
+    database: Path,
+    *,
+    version: int,
+    logged_version: int | None = None,
+) -> None:
+    """Write a runs database at `version` whose write-ahead log still holds a
+    committed change, as a killed writer leaves one. With `logged_version` that
+    change is the schema version itself, so the log carries a version the
+    header does not, as a killed migration leaves one."""
+    seed_dir.mkdir(parents=True)
+    seed = seed_dir / "runs.sqlite3"
+    conn = sqlite3.connect(seed)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        for statement in STORE_V0_STATEMENTS:
+            conn.execute(statement)
+        conn.execute(f"PRAGMA user_version = {version}")
+        conn.commit()
+    finally:
+        # Closing the last connection checkpoints the log, so the header this
+        # file keeps names the version.
+        conn.close()
+    reader = sqlite3.connect(seed)
+    writer = sqlite3.connect(seed)
+    try:
+        reader.execute("SELECT COUNT(*) FROM runs").fetchone()
+        if logged_version is None:
+            writer.execute("UPDATE runs SET repo = 'other'")
+        else:
+            writer.execute(f"PRAGMA user_version = {logged_version}")
+        writer.commit()
+        writer.close()
+        # The reader holds the log open, so the writer's close left it there.
+        for suffix in ("", "-wal"):
+            source = seed.with_name(f"{seed.name}{suffix}")
+            target = database.with_name(f"{database.name}{suffix}")
+            target.write_bytes(source.read_bytes())
+            target.chmod(0o600)
+    finally:
+        reader.close()
+
+
+def test_store_refuses_an_unknown_schema_version_after_recovering_its_wal(
+    runs_env: LocalRunsEnv, tmp_path: Path
+) -> None:
+    """A read that SQLite refuses until a writer rebuilds the write-ahead log
+    index rebuilds it without a checkpoint, then refuses the version SQLite
+    reads. The database and its log keep every byte (B6)."""
+    runs_env.state_dir.mkdir(mode=0o700)
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    wal_path = db_path.with_name(f"{db_path.name}-wal")
+    _plant_store_with_hot_wal(tmp_path / "seed", db_path, version=2)
+    before, wal_before = db_path.read_bytes(), wal_path.read_bytes()
+
+    observer = tmp_path / "readonly-recovery.jsonl"
+    listed = subprocess.run(
+        [
+            *_fault_launcher("readonly_recovery", observer),
+            "run",
+            "list",
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert (listed.returncode, _error_code(listed)) == (1, "store_unavailable"), (
+        _cli_output(listed)
+    )
+    assert _observer_lines(observer) == [
+        {"fault": "readonly_recovery", "open_calls": 1},
+        {"fault": "readonly_recovery", "recovered": True},
+        {"fault": "readonly_recovery", "open_calls": 2},
+    ]
+    assert db_path.read_bytes() == before
+    assert wal_path.read_bytes() == wal_before
+
+
+def test_store_refuses_a_schema_version_its_wal_alone_carries(
+    runs_env: LocalRunsEnv, tmp_path: Path
+) -> None:
+    """A database header names the version of its last checkpoint, so a killed
+    migration can leave a newer version in the log alone. SQLite reads it
+    there, and the read that has to rebuild the log index first does so
+    without the checkpoint that would write that version into the database
+    this romper has to leave exactly as it found it (B6)."""
+    runs_env.state_dir.mkdir(mode=0o700)
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    wal_path = db_path.with_name(f"{db_path.name}-wal")
+    _plant_store_with_hot_wal(tmp_path / "seed", db_path, version=1, logged_version=2)
+    assert _header_schema_version(db_path) == 1, "the header must still read 1"
+    before, wal_before = db_path.read_bytes(), wal_path.read_bytes()
+
+    observer = tmp_path / "readonly-recovery.jsonl"
+    listed = subprocess.run(
+        [
+            *_fault_launcher("readonly_recovery", observer),
+            "run",
+            "list",
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert (listed.returncode, _error_code(listed)) == (1, "store_unavailable"), (
+        _cli_output(listed)
+    )
+    # The header names version 1, so the index is rebuilt, and the read that
+    # follows refuses the version the log holds.
+    assert _observer_lines(observer) == [
+        {"fault": "readonly_recovery", "open_calls": 1},
+        {"fault": "readonly_recovery", "recovered": True},
+        {"fault": "readonly_recovery", "open_calls": 2},
+    ]
+    assert db_path.read_bytes() == before
+    assert wal_path.read_bytes() == wal_before
+
+    # A create opens the store to write it, and the open that writes it
+    # checkpoints the log on its way out, so it has to refuse first as well.
+    with _held_daemon_lock(runs_env):
+        created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-WAL-VERSION"))
+    assert (created.returncode, _error_code(created)) == (1, "store_unavailable"), (
+        _cli_output(created)
+    )
+    assert db_path.read_bytes() == before
+    assert wal_path.read_bytes() == wal_before
+
+
+def _append_page_one_frame(
+    wal: Path, database: Path, *, version: int, commit: bool
+) -> None:
+    """Append to a write-ahead log one well-formed frame of page one that
+    names `version`. Without `commit` no commit mark is set, as a writer that
+    died inside its transaction leaves one. Its salts and checksum chain
+    continue the log's own, so only the commit mark tells SQLite whether the
+    frame counts."""
+    log = wal.read_bytes()
+    order = "big" if int.from_bytes(log[:4], "big") & 1 else "little"
+    page_size = int.from_bytes(log[8:12], "big")
+    frames = (len(log) - 32) // (24 + page_size)
+    chain = (
+        log[24:32]
+        if frames == 0
+        else log[32 + frames * (24 + page_size) - page_size - 8 :][:8]
+    )
+    first, second = int.from_bytes(chain[:4], "big"), int.from_bytes(chain[4:], "big")
+    page = bytearray(database.read_bytes()[:page_size])
+    page[60:64] = version.to_bytes(4, "big")
+    pages = len(database.read_bytes()) // page_size if commit else 0
+    head = (1).to_bytes(4, "big") + pages.to_bytes(4, "big")
+    body = head + bytes(page)
+    for offset in range(0, len(body), 8):
+        first = (
+            first + int.from_bytes(body[offset : offset + 4], order) + second
+        ) % 2**32
+        second = (
+            second + int.from_bytes(body[offset + 4 : offset + 8], order) + first
+        ) % 2**32
+    checksum = first.to_bytes(4, "big") + second.to_bytes(4, "big")
+    wal.write_bytes(log + head + log[16:24] + checksum + bytes(page))
+
+
+def _plant_v1_store_whose_log_names_v2(
+    runs_env: LocalRunsEnv, seed_dir: Path, shape: str
+) -> None:
+    """A version 1 runs database romper made, whose write-ahead log carries
+    a page one naming version 2 that no committed transaction holds: written
+    and never committed, or committed and then overwritten by a later commit
+    of version 1."""
+    with _held_daemon_lock(runs_env):
+        created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-WAL-SHAPE"))
+    assert created.returncode == 0, _cli_output(created)
+    database = runs_env.state_dir / "runs.sqlite3"
+    seed_dir.mkdir(parents=True)
+    seed = seed_dir / database.name
+    seed.write_bytes(database.read_bytes())
+    reader = sqlite3.connect(seed)
+    writer = sqlite3.connect(seed, isolation_level=None)
+    try:
+        reader.execute("SELECT COUNT(*) FROM runs").fetchone()
+        if shape == "superseded":
+            writer.execute("PRAGMA user_version = 2")
+        writer.execute("PRAGMA user_version = 1")
+        writer.close()
+        if shape == "uncommitted":
+            # The same frame with a commit mark is a committed version 2, so
+            # the frame is one SQLite reads, not one it discards as damaged.
+            control = seed_dir / "control"
+            control.mkdir()
+            for suffix in ("", "-wal"):
+                (control / f"{seed.name}{suffix}").write_bytes(
+                    seed.with_name(f"{seed.name}{suffix}").read_bytes()
+                )
+            control_db = control / seed.name
+            _append_page_one_frame(
+                control.joinpath(f"{seed.name}-wal"), control_db, version=2, commit=True
+            )
+            check = sqlite3.connect(f"{control_db.as_uri()}?mode=ro", uri=True)
+            try:
+                assert check.execute("PRAGMA user_version").fetchone()[0] == 2
+            finally:
+                check.close()
+            _append_page_one_frame(
+                seed.with_name(f"{seed.name}-wal"), seed, version=2, commit=False
+            )
+        # The reader holds the log open, so the writer's close left it there.
+        for suffix in ("", "-wal"):
+            target = database.with_name(f"{database.name}{suffix}")
+            target.write_bytes(seed.with_name(f"{seed.name}{suffix}").read_bytes())
+            target.chmod(0o600)
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("shape", ["uncommitted", "superseded"])
+def test_store_opens_a_v1_store_whose_log_names_v2_in_no_commit(
+    runs_env: LocalRunsEnv, tmp_path: Path, shape: str
+) -> None:
+    """Q7 refuses the version the last committed transaction holds, not a
+    page the log carries. A version 2 page one that no commit holds leaves a
+    version 1 store, which a read that must rebuild the log index first, and
+    a create, both open."""
+    _plant_v1_store_whose_log_names_v2(runs_env, tmp_path / "seed", shape)
+
+    observer = tmp_path / "readonly-recovery.jsonl"
+    listed = subprocess.run(
+        [
+            *_fault_launcher("readonly_recovery", observer),
+            "run",
+            "list",
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert listed.returncode == 0, _cli_output(listed)
+    assert len(json.loads(listed.stdout)["runs"]) == 1, listed.stdout
+    with _held_daemon_lock(runs_env):
+        created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-WAL-V1-OPENS"))
+    assert created.returncode == 0, _cli_output(created)
+
+
+def test_store_opens_a_committed_v1_over_a_v2_header_after_recovering_its_wal(
+    runs_env: LocalRunsEnv, tmp_path: Path
+) -> None:
+    """Q7 refuses the version the last committed transaction holds, not the
+    one a checkpoint left in the header. A header that names version 2 under
+    a committed version 1 in the log is a version 1 store, which a read that
+    must rebuild the log index first opens."""
+    with _held_daemon_lock(runs_env):
+        created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-WAL-HEADER-V2"))
+    assert created.returncode == 0, _cli_output(created)
+    database = runs_env.state_dir / "runs.sqlite3"
+    seed = tmp_path / "seed" / database.name
+    seed.parent.mkdir()
+    seed.write_bytes(database.read_bytes())
+    checkpointed = sqlite3.connect(seed)
+    try:
+        checkpointed.execute("PRAGMA user_version = 2")
+        checkpointed.commit()
+    finally:
+        # The last connection's close checkpoints version 2 into the header.
+        checkpointed.close()
+    reader = sqlite3.connect(seed)
+    writer = sqlite3.connect(seed, isolation_level=None)
+    try:
+        reader.execute("SELECT COUNT(*) FROM runs").fetchone()
+        writer.execute("PRAGMA user_version = 1")
+        writer.close()
+        # The reader holds the log open, so the writer's close left it there.
+        for suffix in ("", "-wal"):
+            target = database.with_name(f"{database.name}{suffix}")
+            target.write_bytes(seed.with_name(f"{seed.name}{suffix}").read_bytes())
+            target.chmod(0o600)
+    finally:
+        reader.close()
+    assert _header_schema_version(database) == 2, "the header must still read 2"
+
+    observer = tmp_path / "readonly-recovery.jsonl"
+    listed = subprocess.run(
+        [
+            *_fault_launcher("readonly_recovery", observer),
+            "run",
+            "list",
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert listed.returncode == 0, _cli_output(listed)
+    assert len(json.loads(listed.stdout)["runs"]) == 1, listed.stdout
+
+
+def test_daemon_settles_a_run_its_own_thread_left_active(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A run thread that cannot settle its run, and cannot write the failure
+    either, ends with the run active and nothing owning it. The daemon settles
+    it with the recovery table and keeps serving, instead of leaving it active
+    until it stops (B8)."""
+    observer = tmp_path / "settle-and-fail-error.jsonl"
+    daemon = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("settle_and_fail_error", observer),
+    )
+    assert daemon.notify == "READY=1", daemon.output()
+    run_id = _start_background_run(runs_env, "SYNTHETIC-DAEMON-THREAD-LEFT-ACTIVE")
+    _wait_for_observer_line(observer, {"fault": "settle_and_fail_error", "settles": 1})
+    _wait_for_observer_line(observer, {"fault": "settle_and_fail_error", "failures": 1})
+
+    settled = _wait_for_run_state(
+        runs_env, run_id, frozenset({"interrupted"}), timeout=60.0
+    )
+    assert settled["snapshot_status"] == "verified", settled
+    assert settled["resumable"] is True, settled
+    _assert_trusted_snapshot(runs_env, settled)
+    _, records = _read_audit_records(runs_env.audit_log)
+    assert [
+        (record.get("action"), record.get("outcome"))
+        for record in records
+        if record.get("actor") == "daemon"
+    ] == [("recover", "interrupted")], records
+    # It settled that run while serving, and it serves the next one.
+    assert daemon.proc.poll() is None, daemon.output()
+    completed = _start_background_run(
+        runs_env, "SYNTHETIC-DAEMON-STILL-SERVING", "--wait"
+    )
+    _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", completed))
+    assert shown["state"] == "completed", shown
 
 
 def test_daemon_starts_when_another_writer_creates_the_schema_first(
