@@ -533,6 +533,13 @@ def test_restart_fails_a_run_whose_stale_refs_it_cannot_clear(
         _git_store(runs_env, snapshots_git, "rev-parse", "--verify", LATEST_REF).strip()
         == staged
     )
+    # No reader takes the revision they name: show reports none, and diff
+    # refuses the run as unverified rather than reading the refs (Q4).
+    assert staged not in json.dumps(payload), payload
+    diffed, refused = _cli_payload(runs_env, _run_id_args(runs_env, "diff", run_id))
+    assert diffed.returncode == 1, _cli_output(diffed)
+    assert refused["error"] == "snapshot_unverified", refused
+    assert staged not in diffed.stdout + diffed.stderr, _cli_output(diffed)
 
 
 def test_recovery_records_the_one_outcome_its_row_takes(
