@@ -1064,6 +1064,76 @@ def _install_hold_after_ready(observer_path: Path, release: Path) -> None:
     daemon_mod._notify = wrapped_notify
 
 
+def _hold_until(release: Path) -> None:
+    import time
+
+    deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+    while not release.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+
+def _install_hold_between_turns(observer_path: Path, release: Path) -> None:
+    """Hold the run thread after a turn settles with another turn queued
+    behind it, before the driver reads the run for the next launch."""
+    from romper.runs.store import RunStore
+
+    original_settle = RunStore.settle_background_run
+
+    def wrapped_settle(self: RunStore, **kwargs: object) -> dict[str, object]:
+        result = original_settle(self, **kwargs)
+        if result.get("state") == "starting":
+            _append_observer_line(
+                observer_path,
+                {"fault": "hold_between_turns", "run_id": kwargs.get("run_id")},
+            )
+            _hold_until(release)
+        return result
+
+    RunStore.settle_background_run = wrapped_settle  # type: ignore[method-assign]
+
+
+def _install_hold_before_spawn(observer_path: Path, release: Path) -> None:
+    """Hold the launch of every turn after the first, after the driver's last
+    read of the run and before it spawns the worker."""
+    from romper.runs import driver as driver_mod
+
+    original_start_scope = driver_mod.start_scope
+
+    def wrapped_start_scope(*args: object, **kwargs: object) -> object:
+        turn_seq = kwargs.get("turn_seq")
+        if isinstance(turn_seq, int) and turn_seq > 1:
+            _append_observer_line(
+                observer_path,
+                {
+                    "fault": "hold_before_spawn",
+                    "run_id": kwargs.get("run_id"),
+                    "turn_seq": turn_seq,
+                },
+            )
+            _hold_until(release)
+        return original_start_scope(*args, **kwargs)
+
+    driver_mod.start_scope = wrapped_start_scope
+
+
+def _install_kill_after_queue_commit(observer_path: Path) -> None:
+    """Kill this command once its queued turn has committed, before it can
+    print or wait for anything."""
+    import signal
+
+    from romper.runs.store import RunStore
+
+    original_queue = RunStore.queue_turn
+
+    def wrapped_queue(self: RunStore, **kwargs: object) -> object:
+        result = original_queue(self, **kwargs)
+        _append_observer_line(observer_path, {"fault": "kill_after_queue_commit"})
+        os.kill(os.getpid(), signal.SIGKILL)
+        return result
+
+    RunStore.queue_turn = wrapped_queue  # type: ignore[method-assign]
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in raw_argv:
@@ -1116,6 +1186,9 @@ def main(argv: list[str] | None = None) -> int:
             "hold_after_checkpoint",
             "kill_after_mark_running",
             "hold_after_ready",
+            "hold_between_turns",
+            "hold_before_spawn",
+            "kill_after_queue_commit",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -1253,6 +1326,17 @@ def main(argv: list[str] | None = None) -> int:
         if parsed.target is None:
             raise SystemExit("--fault hold_after_ready requires --target RELEASE")
         _install_hold_after_ready(parsed.observer, parsed.target)
+    elif parsed.fault in ("hold_between_turns", "hold_before_spawn"):
+        if parsed.target is None:
+            raise SystemExit(f"--fault {parsed.fault} requires --target RELEASE")
+        install = (
+            _install_hold_between_turns
+            if parsed.fault == "hold_between_turns"
+            else _install_hold_before_spawn
+        )
+        install(parsed.observer, parsed.target)
+    elif parsed.fault == "kill_after_queue_commit":
+        _install_kill_after_queue_commit(parsed.observer)
     else:
         if parsed.target is None:
             raise SystemExit(f"--fault {parsed.fault} requires --target")
