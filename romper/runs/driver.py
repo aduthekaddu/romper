@@ -260,12 +260,26 @@ def drive_turn(
                 payload=payload,
             )
 
+        def claim_steer() -> tuple[int, dict[str, int | str]] | None:
+            # D5: read, then claim. A stop or an interrupt that settles the
+            # steer in between makes the claim match nothing.
+            seq = runs.next_pending_steer(run_id)
+            if seq is None:
+                return None
+            digest = runs.claim_steer(run_id=run_id, seq=seq)
+            return None if digest is None else (seq, digest)
+
+        def settle_steer(seq: int, code: str | None) -> None:
+            runs.settle_steer(run_id=run_id, seq=seq, code=code, settled_at=clock.now())
+
         outcome = session.run_turn(
             prompt_digest=prompt_digest,
             on_event=record_event,
             on_started=record_started,
             should_stop=lambda: runs.is_stop_requested(run_id),
             should_abandon=stopping,
+            claim_steer=claim_steer,
+            on_steer=settle_steer,
             timeout=codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS,
         )
         session.verify_exited()

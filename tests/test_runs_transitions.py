@@ -38,6 +38,10 @@ from romper.runs.transitions import (
     Snapshot,
     SnapshotStatus,
     StartFailed,
+    SteerChange,
+    SteerClaimed,
+    SteerRequested,
+    SteerSettled,
     SteerState,
     SteerView,
     StopRequested,
@@ -218,6 +222,9 @@ EVENTS = {
         turn_id=10, code="thread_missing", snapshot=Snapshot.VERIFIED
     ),
     "launch_aborted": LaunchAborted(turn_id=10, snapshot=Snapshot.VERIFIED),
+    "steer_requested": SteerRequested(),
+    "steer_claimed": SteerClaimed(seq=1),
+    "steer_settled": SteerSettled(seq=1),
 }
 
 
@@ -240,6 +247,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_queued_resume": "refuse:run_not_found",
         "start_failed": "refuse:run_not_found",
         "launch_aborted": "refuse:run_not_found",
+        "steer_requested": "refuse:run_not_found",
+        "steer_claimed": "refuse:run_not_found",
+        "steer_settled": "refuse:run_not_found",
     },
     "queued": {
         "created": "refuse:run_exists",
@@ -255,6 +265,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_queued_resume": "refuse:run_active",
         "start_failed": "refuse:invalid_transition",
         "launch_aborted": "refuse:invalid_transition",
+        "steer_requested": "refuse:steer_unavailable",
+        "steer_claimed": "refuse:invalid_transition",
+        "steer_settled": "refuse:invalid_transition",
     },
     "starting": {
         "created": "refuse:run_exists",
@@ -270,6 +283,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_queued_resume": "refuse:run_active",
         "start_failed": "run:failed",
         "launch_aborted": "refuse:invalid_transition",
+        "steer_requested": "refuse:steer_unavailable",
+        "steer_claimed": "refuse:invalid_transition",
+        "steer_settled": "refuse:invalid_transition",
     },
     "running": {
         "created": "refuse:run_exists",
@@ -285,6 +301,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_queued_resume": "refuse:run_active",
         "start_failed": "refuse:invalid_transition",
         "launch_aborted": "refuse:invalid_transition",
+        "steer_requested": "steer:pending",
+        "steer_claimed": "refuse:invalid_transition",
+        "steer_settled": "refuse:invalid_transition",
     },
     "stopping": {
         "created": "refuse:run_exists",
@@ -300,6 +319,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_queued_resume": "refuse:run_stopping",
         "start_failed": "refuse:invalid_transition",
         "launch_aborted": "refuse:invalid_transition",
+        "steer_requested": "refuse:run_stopping",
+        "steer_claimed": "refuse:invalid_transition",
+        "steer_settled": "refuse:invalid_transition",
     },
     "completed": {
         "created": "refuse:run_exists",
@@ -315,6 +337,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_queued_resume": "run:queued",
         "start_failed": "refuse:store_unavailable",
         "launch_aborted": "refuse:store_unavailable",
+        "steer_requested": "refuse:run_not_active",
+        "steer_claimed": "refuse:invalid_transition",
+        "steer_settled": "refuse:invalid_transition",
     },
     "interrupted": {
         "created": "refuse:run_exists",
@@ -330,6 +355,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_queued_resume": "run:queued",
         "start_failed": "refuse:store_unavailable",
         "launch_aborted": "refuse:store_unavailable",
+        "steer_requested": "refuse:run_not_active",
+        "steer_claimed": "refuse:invalid_transition",
+        "steer_settled": "refuse:invalid_transition",
     },
     "stopped": {
         "created": "refuse:run_exists",
@@ -345,6 +373,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_queued_resume": "run:queued",
         "start_failed": "refuse:store_unavailable",
         "launch_aborted": "refuse:store_unavailable",
+        "steer_requested": "refuse:run_not_active",
+        "steer_claimed": "refuse:invalid_transition",
+        "steer_settled": "refuse:invalid_transition",
     },
     "failed": {
         "created": "refuse:run_exists",
@@ -360,6 +391,9 @@ MATRIX: dict[str, dict[str, str]] = {
         "turn_queued_resume": "refuse:run_not_resumable",
         "start_failed": "refuse:store_unavailable",
         "launch_aborted": "refuse:store_unavailable",
+        "steer_requested": "refuse:run_not_active",
+        "steer_claimed": "refuse:invalid_transition",
+        "steer_settled": "refuse:invalid_transition",
     },
 }
 
@@ -375,6 +409,8 @@ def _answer(result: Outcome | Refusal) -> str:
         return "worktree"
     if result.new_turn is not None:
         return f"turn:{result.new_turn.delivery.value}"
+    if result.new_steer:
+        return "steer:pending"
     return f"other:{result}"
 
 
@@ -682,6 +718,9 @@ def _fold(view: RunView, outcome: Outcome) -> RunView:
             turn_id=change.turn_id, seq=change.seq, state=change.state
         )
     steers = {steer.seq: steer for steer in view.steers}
+    if outcome.new_steer:
+        seq = max(steers, default=0) + 1
+        steers[seq] = SteerView(seq=seq, state=SteerState.PENDING)
     for steer_change in outcome.steers:
         steers[steer_change.seq] = SteerView(
             seq=steer_change.seq, state=steer_change.state
@@ -926,3 +965,69 @@ def test_recovery_keeps_a_queued_runs_next_turn() -> None:
     assert isinstance(result, Outcome)
     assert result.run_state is None
     assert result.turns == (TurnChange(12, 3, TurnState.STOPPED, "daemon_restart"),)
+
+
+def _steering(*steers: SteerView, state: RunState = RunState.RUNNING) -> RunView:
+    return RunView(
+        state=state,
+        worktree_ready=True,
+        active_turn=_turn(TurnState.RUNNING),
+        steers=steers,
+    )
+
+
+def test_a_steer_is_claimed_once_then_settled_by_its_reply() -> None:
+    """Pending becomes sent only from pending; sent becomes delivered, with
+    its message.user, or rejected, in a running or stopping run."""
+    pending = SteerView(seq=1, state=SteerState.PENDING)
+    claimed = apply(_steering(pending), SteerClaimed(seq=1))
+    assert isinstance(claimed, Outcome)
+    assert claimed.steers == (SteerChange(1, SteerState.SENT),)
+    sent = SteerView(seq=1, state=SteerState.SENT)
+    assert isinstance(apply(_steering(sent), SteerClaimed(seq=1)), Refusal)
+    for state in (RunState.RUNNING, RunState.STOPPING):
+        delivered = apply(_steering(sent, state=state), SteerSettled(seq=1))
+        assert isinstance(delivered, Outcome)
+        assert delivered.steers == (SteerChange(1, SteerState.DELIVERED),)
+        assert delivered.events == ("message.user",)
+        rejected = apply(
+            _steering(sent, state=state), SteerSettled(seq=1, code="worker_rejected")
+        )
+        assert isinstance(rejected, Outcome)
+        assert rejected.steers == (
+            SteerChange(1, SteerState.REJECTED, "worker_rejected"),
+        )
+    assert isinstance(apply(_steering(pending), SteerSettled(seq=1)), Refusal)
+
+
+def test_stop_rejects_pending_steers_and_leaves_sent_ones() -> None:
+    view = _steering(
+        SteerView(seq=1, state=SteerState.SENT),
+        SteerView(seq=2, state=SteerState.PENDING),
+    )
+    result = apply(view, StopRequested())
+    assert isinstance(result, Outcome)
+    assert result.steers == (SteerChange(2, SteerState.REJECTED, "run_stopped"),)
+
+
+def test_a_turn_that_hands_over_to_the_next_settles_its_steers() -> None:
+    """W2 holds when the run goes back to starting, not only when it
+    settles."""
+    running = TurnView(turn_id=10, seq=1, state=TurnState.RUNNING)
+    view = RunView(
+        state=RunState.RUNNING,
+        worktree_ready=True,
+        active_turn=running,
+        queued_turns=(_queued(11, 2),),
+        steers=(
+            SteerView(seq=1, state=SteerState.PENDING),
+            SteerView(seq=2, state=SteerState.SENT),
+        ),
+    )
+    result = apply(view, TurnReported(turn_id=10))
+    assert isinstance(result, Outcome)
+    assert result.run_state is RunState.STARTING
+    assert result.steers == (
+        SteerChange(1, SteerState.REJECTED, "turn_ended"),
+        SteerChange(2, SteerState.REJECTED, "no_reply"),
+    )

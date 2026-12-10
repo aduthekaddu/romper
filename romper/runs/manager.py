@@ -25,6 +25,9 @@ from romper.runs.worktree import resolve_source_repo
 STOP_WAIT_TIMEOUT_SECONDS = 25.0
 STOP_POLL_INTERVAL_SECONDS = 0.02
 CREATE_WAIT_TIMEOUT_SECONDS = 120.0
+# How long `steer` waits for the worker's answer to a steer.
+STEER_WAIT_TIMEOUT_SECONDS = 15.0
+STEER_POLL_SECONDS = 0.1
 CREATE_WAIT_POLL_SECONDS = 0.1
 SETTLED_RUN_ERRORS = {"stopped": "run_stopped", "interrupted": "run_interrupted"}
 
@@ -214,6 +217,56 @@ class LocalRunManager:
         if wait:
             return self._wait_for_settle(run_id)
         return queued
+
+    def steer(self, *, run_id: str, prompt: str, audit_time: str) -> dict[str, object]:
+        """Store a steer of the running turn and wait for the worker's answer.
+        Only a delivered steer is a result; with no daemon nothing would ever
+        send it, so it is refused and nothing is stored."""
+        if not valid_run_id(run_id):
+            raise RunError("invalid_run_id", "run id is invalid")
+        if self._inspect_daemon_lock() is not LockState.HELD:
+            raise RunError(
+                "daemon_unavailable",
+                "no run daemon serves this local root; start "
+                "'romper run daemon' for it first",
+            )
+        stored = self.store.request_steer(
+            run_id=run_id,
+            prompt=prompt,
+            prompt_digest=digest_text(prompt),
+            created_at=_MonotonicClock(audit_time).now(),
+        )
+        seq = int(stored["steer"]["seq"])  # type: ignore[index]
+        deadline = time.monotonic() + STEER_WAIT_TIMEOUT_SECONDS
+        while True:
+            # Probe before the read: a daemon that answers and then exits is
+            # not reported lost.
+            daemon = self._inspect_daemon_lock()
+            steer = self.store.read_steer(run_id, seq)
+            if steer["state"] == "delivered":
+                return {"run_id": run_id, "steer": steer}
+            if steer["state"] == "rejected":
+                raise RunError(
+                    "steer_rejected",
+                    f"steer {seq} of run {run_id} was rejected: {steer['reason']}",
+                    run_id=run_id,
+                    run={"steer": steer},
+                )
+            if daemon is not LockState.HELD:
+                raise RunError(
+                    "daemon_unavailable",
+                    f"the run daemon stopped before steer {seq} was answered",
+                    run_id=run_id,
+                    run={"steer": steer},
+                )
+            if time.monotonic() >= deadline:
+                raise RunError(
+                    "wait_timeout",
+                    f"steer {seq} of run {run_id} is still {steer['state']}",
+                    run_id=run_id,
+                    run={"steer": steer},
+                )
+            time.sleep(STEER_POLL_SECONDS)
 
     def _wait_for_settle(self, run_id: str) -> dict[str, object]:
         """Poll a run until it settles. Only completed is a result (Q12)."""

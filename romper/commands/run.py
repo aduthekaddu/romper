@@ -214,9 +214,33 @@ def register(subparsers) -> None:
                 "run, and otherwise prints the run with the code that ended it"
             ),
         )
+        if name == "message":
+            turn.add_argument(
+                "--delivery",
+                choices=("queue", "steer"),
+                default="queue",
+                help="queue a turn (default), or steer the running turn",
+            )
         _add_local_root(turn)
         turn.add_argument("--json", action="store_true", help="print JSON")
         turn.set_defaults(run=run)
+
+    steer = actions.add_parser(
+        "steer",
+        help="[host] Send more input to a fixture run's running turn.",
+        description=(
+            "[host] Send more input to the turn a fixture run is running, in "
+            "the same worker. Waits up to 15 s for the worker's answer: exits "
+            "0 once the steer is delivered, and otherwise prints the steer "
+            "with steer_rejected and its reason, or wait_timeout. With no "
+            "daemon it is refused and nothing is stored."
+        ),
+    )
+    steer.add_argument("run_id", metavar="RUN_ID", help="run identifier")
+    steer.add_argument("--prompt", required=True, help="prompt text")
+    _add_local_root(steer)
+    steer.add_argument("--json", action="store_true", help="print JSON")
+    steer.set_defaults(run=run)
 
     diff = actions.add_parser(
         "diff",
@@ -534,7 +558,10 @@ def run(args: argparse.Namespace) -> int:
             result = manager.stop(args.run_id)
             return _emit_result(result, as_json=args.json)
 
-        if args.action in ("resume", "message"):
+        if args.action in ("resume", "message", "steer"):
+            steering = args.action == "steer" or (
+                args.action == "message" and args.delivery == "steer"
+            )
             if not valid_run_id(args.run_id):
                 raise RunError("invalid_run_id", "run id is invalid")
             layout = _open_layout(args)
@@ -542,7 +569,7 @@ def run(args: argparse.Namespace) -> int:
             repo = str(manager.show(args.run_id)["repo"])
             try:
                 audit_time = RunsAudit(layout).record_turn(
-                    action=args.action,
+                    action="steer" if steering else args.action,
                     run_id=args.run_id,
                     repo=repo,
                     prompt=args.prompt,
@@ -552,6 +579,18 @@ def run(args: argparse.Namespace) -> int:
                     "audit_unavailable",
                     "audit log could not be written safely",
                 ) from None
+            if steering:
+                result = manager.steer(
+                    run_id=args.run_id, prompt=args.prompt, audit_time=audit_time
+                )
+                steer = result["steer"]
+                assert isinstance(steer, dict)
+                print(
+                    json.dumps(result)
+                    if args.json
+                    else f"{args.run_id} steer {steer['seq']} {steer['state']}"
+                )
+                return 0
             result = manager.queue_turn(
                 action=Action(args.action),
                 run_id=args.run_id,

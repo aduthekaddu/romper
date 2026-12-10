@@ -83,6 +83,10 @@ ACTIVE_TURN_STATES = frozenset({TurnState.RUNNING, TurnState.INTERRUPTING})
 # Why a steer that never reached the worker was settled (W2).
 TURN_ENDED = "turn_ended"
 NO_REPLY = "no_reply"
+# Why a steer the worker refused was settled.
+WORKER_REJECTED = "worker_rejected"
+# How a delivered steer's input reached the turn, in its `message.user`.
+STEER_DELIVERY = "steer"
 # Why a queued turn was cancelled when its run settled stopped (W3).
 RUN_STOPPED = "run_stopped"
 # Why a daemon start or shutdown left a run interrupted. One code for both, so
@@ -203,6 +207,8 @@ class Outcome:
     # A turn this outcome appends: the first turn of a new run, or a turn a
     # command queued.
     new_turn: NewTurn | None = None
+    # True when this outcome appends a pending steer to the active turn.
+    new_steer: bool = False
     turns: tuple[TurnChange, ...] = ()
     steers: tuple[SteerChange, ...] = ()
     # The canonical event types this outcome is written with, in order.
@@ -294,6 +300,27 @@ class StopRequested:
 
 
 @dataclass(frozen=True)
+class SteerRequested:
+    """A command asked to send more input to the running turn."""
+
+
+@dataclass(frozen=True)
+class SteerClaimed:
+    """The driver took a pending steer to write to the worker."""
+
+    seq: int
+
+
+@dataclass(frozen=True)
+class SteerSettled:
+    """The worker answered a sent steer: delivered when `code` is None, else
+    rejected with it."""
+
+    seq: int
+    code: str | None = None
+
+
+@dataclass(frozen=True)
 class TurnReported:
     """The worker reported its own turn ended."""
 
@@ -329,6 +356,9 @@ Event = (
     | StartFailed
     | LaunchAborted
     | StopRequested
+    | SteerRequested
+    | SteerClaimed
+    | SteerSettled
     | TurnReported
     | DriverFailed
     | RecoveryObserved
@@ -392,16 +422,7 @@ def _settled(
         ),
         run_reason,
     )
-    # W2: a turn that ends settles the steers that never got a reply.
-    steers = tuple(
-        SteerChange(
-            seq=steer.seq,
-            state=SteerState.REJECTED,
-            reason=TURN_ENDED if steer.state is SteerState.PENDING else NO_REPLY,
-        )
-        for steer in view.steers
-        if steer.state in (SteerState.PENDING, SteerState.SENT)
-    )
+    steers = _end_steers(view)
     # W4: a run is resumable exactly when it then has a verified revision and
     # this settle was not a drain or snapshot failure. A failure with no
     # snapshot cannot say what the worktree holds, so it fails closed; a
@@ -427,6 +448,19 @@ def _settled(
         steers=steers,
         events=("run.finished",),
         cancelled_turns=behind,
+    )
+
+
+def _end_steers(view: RunView) -> tuple[SteerChange, ...]:
+    """W2: a turn that ends settles the steers that never got a reply."""
+    return tuple(
+        SteerChange(
+            seq=steer.seq,
+            state=SteerState.REJECTED,
+            reason=TURN_ENDED if steer.state is SteerState.PENDING else NO_REPLY,
+        )
+        for steer in view.steers
+        if steer.state in (SteerState.PENDING, SteerState.SENT)
     )
 
 
@@ -622,7 +656,13 @@ def _request_stop(view: RunView) -> Outcome | Refusal:
             for turn in view.queued_turns
             if launching is None or turn.turn_id != launching.turn_id
         )
-        return Outcome(run_state=RunState.STOPPING, turns=_cancel(behind, RUN_STOPPED))
+        # A pending steer never reaches the worker; a sent one stays for the
+        # driver, which settles it from the reply or at the turn's end.
+        return Outcome(
+            run_state=RunState.STOPPING,
+            turns=_cancel(behind, RUN_STOPPED),
+            steers=_reject_pending(view, RUN_STOPPED),
+        )
     if state is RunState.STOPPING:
         # The driver already has it; the caller waits for the settle.
         return Outcome()
@@ -637,6 +677,70 @@ def _request_stop(view: RunView) -> Outcome | Refusal:
     if state is RunState.INTERRUPTED:
         return Refusal("run_interrupted", "run is already interrupted")
     return Refusal(view.failure_reason or "run_failed", "run already failed")
+
+
+def _reject_pending(view: RunView, reason: str) -> tuple[SteerChange, ...]:
+    return tuple(
+        SteerChange(seq=steer.seq, state=SteerState.REJECTED, reason=reason)
+        for steer in view.steers
+        if steer.state is SteerState.PENDING
+    )
+
+
+def _steer_of(view: RunView, seq: int) -> SteerView | None:
+    return next((steer for steer in view.steers if steer.seq == seq), None)
+
+
+def _request_steer(view: RunView) -> Outcome | Refusal:
+    """More input for the turn that runs, held until the driver claims it."""
+    if view.state in (RunState.QUEUED, RunState.STARTING):
+        return Refusal("steer_unavailable", "run has no running turn to steer")
+    if view.state is RunState.STOPPING:
+        return Refusal("run_stopping", "run is stopping")
+    if view.state is not RunState.RUNNING:
+        return Refusal("run_not_active", "run is not active")
+    if view.active_turn is None or view.active_turn.state is not TurnState.RUNNING:
+        return Refusal("steer_unavailable", "the active turn is not running")
+    return Outcome(new_steer=True)
+
+
+def _claim_steer(view: RunView, event: SteerClaimed) -> Outcome | Refusal:
+    """D5: a pending steer of a running turn becomes sent before its frame
+    is written, so a stop or an interrupt that rejected it first wins."""
+    steer = _steer_of(view, event.seq)
+    if (
+        view.state is not RunState.RUNNING
+        or view.active_turn is None
+        or view.active_turn.state is not TurnState.RUNNING
+        or steer is None
+        or steer.state is not SteerState.PENDING
+    ):
+        return Refusal("invalid_transition", "no pending steer to claim")
+    return Outcome(steers=(SteerChange(seq=steer.seq, state=SteerState.SENT),))
+
+
+def _settle_steer(view: RunView, event: SteerSettled) -> Outcome | Refusal:
+    """The worker's reply to a sent steer, in a run that is running or
+    stopping: a stop leaves sent steers for their reply."""
+    steer = _steer_of(view, event.seq)
+    if (
+        view.state not in (RunState.RUNNING, RunState.STOPPING)
+        or steer is None
+        or steer.state is not SteerState.SENT
+    ):
+        return Refusal("invalid_transition", "no sent steer to settle")
+    if event.code is not None:
+        return Outcome(
+            steers=(
+                SteerChange(
+                    seq=steer.seq, state=SteerState.REJECTED, reason=event.code
+                ),
+            )
+        )
+    return Outcome(
+        steers=(SteerChange(seq=steer.seq, state=SteerState.DELIVERED),),
+        events=("message.user",),
+    )
 
 
 def _report_turn(view: RunView, event: TurnReported) -> Outcome | Refusal:
@@ -660,6 +764,7 @@ def _report_turn(view: RunView, event: TurnReported) -> Outcome | Refusal:
                     turn_id=turn.turn_id, seq=turn.seq, state=TurnState.COMPLETED
                 ),
             ),
+            steers=_end_steers(view),
         )
     return _settled(view, run_state=run_state, snapshot_status=SnapshotStatus.VERIFIED)
 
@@ -709,6 +814,12 @@ def apply(view: RunView, event: Event) -> Outcome | Refusal:
         return _start_turn(view, event)
     if isinstance(event, StopRequested):
         return _request_stop(view)
+    if isinstance(event, SteerRequested):
+        return _request_steer(view)
+    if isinstance(event, SteerClaimed):
+        return _claim_steer(view, event)
+    if isinstance(event, SteerSettled):
+        return _settle_steer(view, event)
     if isinstance(event, TurnReported):
         return _report_turn(view, event)
     if isinstance(event, DriverFailed):

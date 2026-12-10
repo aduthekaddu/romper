@@ -31,6 +31,8 @@ from romper.runs.transitions import (
     RunState,
     RunView,
     SnapshotStatus,
+    SteerState,
+    SteerView,
     TurnState,
     TurnView,
 )
@@ -734,6 +736,18 @@ def _read_view(conn: sqlite3.Connection, run_id: str) -> RunView:
     active = [turn for turn in turns if turn.state in transitions.ACTIVE_TURN_STATES]
     if len(active) > 1:
         raise _unsupported(run_id, row["state"])
+    steers = []
+    if active:
+        for steer_row in conn.execute(
+            "SELECT seq, state FROM steers WHERE run_id = ? AND turn_id = ? "
+            "ORDER BY seq",
+            (run_id, active[0].turn_id),
+        ).fetchall():
+            try:
+                steer_state = SteerState(str(steer_row["state"]))
+            except ValueError:
+                raise _unsupported(run_id, steer_row["state"]) from None
+            steers.append(SteerView(seq=int(steer_row["seq"]), state=steer_state))
     return RunView(
         state=state,
         snapshot_status=snapshot_status,
@@ -747,6 +761,7 @@ def _read_view(conn: sqlite3.Connection, run_id: str) -> RunView:
         ),
         active_turn=active[0] if active else None,
         queued_turns=tuple(turn for turn in turns if turn.state is TurnState.QUEUED),
+        steers=tuple(steers),
         turns=tuple(turns),
         failure_reason=(
             _failure_reason(conn, run_id) if state is RunState.FAILED else None
@@ -858,6 +873,58 @@ def _insert_turn(
     return int(cursor.lastrowid or 0)
 
 
+def _insert_steer(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    turn_id: int,
+    created_at: str,
+    prompt: QueuedPrompt,
+) -> int:
+    """Append one pending steer to the active turn. The only place a steer
+    row is created. Its text stays only until the driver claims it (W1)."""
+    seq = int(
+        conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM steers WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()[0]
+    )
+    conn.execute(
+        """
+        INSERT INTO steers (
+            run_id, seq, turn_id, state, prompt_length, prompt_sha256, prompt,
+            reason, created_at, settled_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)
+        """,
+        (
+            run_id,
+            seq,
+            turn_id,
+            SteerState.PENDING.value,
+            prompt.digest["length"],
+            prompt.digest["sha256"],
+            prompt.text,
+            created_at,
+        ),
+    )
+    return seq
+
+
+def _steer_row(conn: sqlite3.Connection, run_id: str, seq: int) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT seq, state, reason, prompt_length, prompt_sha256 FROM steers "
+        "WHERE run_id = ? AND seq = ?",
+        (run_id, seq),
+    ).fetchone()
+    if row is None:
+        raise RunError("store_unavailable", "steer was not found", run_id=run_id)
+    return row
+
+
+def _serialize_steer(row: sqlite3.Row) -> dict[str, object]:
+    return {"seq": int(row["seq"]), "state": str(row["state"]), "reason": row["reason"]}
+
+
 def _write_outcome(
     conn: sqlite3.Connection,
     *,
@@ -875,7 +942,7 @@ def _write_outcome(
     Every update is guarded on the state the view read, so a writer that lost
     its race writes nothing. The events the outcome names are written in the
     same transaction, so no settled run is left without its `run.finished`.
-    Returns the id of the turn it appended, if any.
+    Returns the id of the turn it appended, or the seq of the steer, if any.
 
     W1 belongs here too: a turn that leaves `queued`, and a steer that leaves
     `pending`, lose their raw prompt text, and the same transaction tells the
@@ -963,7 +1030,50 @@ def _write_outcome(
             raise RunError(
                 "store_unavailable", "turn state changed before its outcome was written"
             )
+    steers = {steer.seq: steer for steer in view.steers}
+    for steer_change in outcome.steers:
+        steer = steers.get(steer_change.seq)
+        if steer is None or view.active_turn is None:
+            raise RunError("store_unavailable", "run has no such steer")
+        steer_columns = ["state = ?", "reason = ?"]
+        steer_params: list[object] = [steer_change.state.value, steer_change.reason]
+        if at is not None and steer_change.state in (
+            SteerState.DELIVERED,
+            SteerState.REJECTED,
+        ):
+            steer_columns.append("settled_at = ?")
+            steer_params.append(at)
+        if steer.state is SteerState.PENDING:
+            # W1: the steer is no longer waiting for the driver.
+            steer_columns.append("prompt = NULL")
+            cleared_prompt = True
+        cursor = conn.execute(
+            f"UPDATE steers SET {', '.join(steer_columns)} "
+            "WHERE run_id = ? AND seq = ? AND turn_id = ? AND state = ?",
+            (
+                *steer_params,
+                run_id,
+                steer.seq,
+                view.active_turn.turn_id,
+                steer.state.value,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise RunError(
+                "store_unavailable",
+                "steer state changed before its outcome was written",
+            )
     new_turn_id: int | None = None
+    if outcome.new_steer:
+        if prompt is None or at is None or view.active_turn is None:
+            raise ValueError("a new steer needs its turn, prompt and time")
+        new_turn_id = _insert_steer(
+            conn,
+            run_id=run_id,
+            turn_id=view.active_turn.turn_id,
+            created_at=at,
+            prompt=prompt,
+        )
     if outcome.new_turn is not None:
         if prompt is None or at is None:
             raise ValueError("a new turn needs its prompt and the time it arrived")
@@ -1726,6 +1836,104 @@ class RunStore:
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
             return _serialize_run(row)
+
+    def request_steer(
+        self,
+        *,
+        run_id: str,
+        prompt: str,
+        prompt_digest: dict[str, int | str],
+        created_at: str,
+    ) -> dict[str, object]:
+        """Store a pending steer of the running turn for its driver to send."""
+        with self._write_tx() as conn:
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(view, transitions.SteerRequested())
+            if isinstance(outcome, Refusal):
+                raise RunError(outcome.code, outcome.message, run_id=run_id)
+            seq = _write_outcome(
+                conn,
+                run_id=run_id,
+                view=view,
+                outcome=outcome,
+                at=_monotonic_timestamp(conn, run_id, created_at),
+                prompt=QueuedPrompt(text=prompt, digest=prompt_digest),
+            )
+            assert seq is not None
+            return {
+                "run_id": run_id,
+                "steer": _serialize_steer(_steer_row(conn, run_id, seq)),
+            }
+
+    def read_steer(self, run_id: str, seq: int) -> dict[str, object]:
+        with self._read_conn() as conn:
+            return _serialize_steer(_steer_row(conn, run_id, seq))
+
+    def next_pending_steer(self, run_id: str) -> int | None:
+        """D5's read: the oldest pending steer of the run's running turn."""
+        with self._read_conn() as conn:
+            row = conn.execute(
+                "SELECT steers.seq FROM steers JOIN turns "
+                "ON turns.turn_id = steers.turn_id "
+                "WHERE steers.run_id = ? AND steers.state = 'pending' "
+                "AND turns.state = 'running' ORDER BY steers.seq LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            return None if row is None else int(row["seq"])
+
+    def claim_steer(self, *, run_id: str, seq: int) -> dict[str, int | str] | None:
+        """Mark a pending steer sent, which clears its text, and return the
+        digest the worker gets. None when a stop or an interrupt settled it
+        first: then nothing may be sent."""
+        with self._write_tx() as conn:
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(view, transitions.SteerClaimed(seq=seq))
+            if isinstance(outcome, Refusal):
+                return None
+            _write_outcome(conn, run_id=run_id, view=view, outcome=outcome)
+            row = _steer_row(conn, run_id, seq)
+            return {
+                "length": int(row["prompt_length"]),
+                "sha256": str(row["prompt_sha256"]),
+            }
+
+    def settle_steer(
+        self, *, run_id: str, seq: int, code: str | None, settled_at: str
+    ) -> None:
+        """Write the worker's reply to a sent steer. A steer the turn's end
+        settled already keeps its row."""
+        with self._write_tx() as conn:
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(
+                view, transitions.SteerSettled(seq=seq, code=code)
+            )
+            if isinstance(outcome, Refusal):
+                return
+            at = _monotonic_timestamp(conn, run_id, settled_at)
+            row = _steer_row(conn, run_id, seq)
+            assert view.active_turn is not None
+            _write_outcome(
+                conn,
+                run_id=run_id,
+                view=view,
+                outcome=outcome,
+                at=at,
+                events=tuple(
+                    (
+                        event_type,
+                        at,
+                        {
+                            "turn_seq": view.active_turn.seq,
+                            "delivery": transitions.STEER_DELIVERY,
+                            "prompt": {
+                                "length": int(row["prompt_length"]),
+                                "sha256": str(row["prompt_sha256"]),
+                            },
+                        },
+                    )
+                    for event_type in outcome.events
+                ),
+            )
 
     def is_stop_requested(self, run_id: str) -> bool:
         try:

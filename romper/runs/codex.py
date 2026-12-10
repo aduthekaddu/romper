@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import IO
 
 from romper.runs import THREAD_MISSING, RunError, launcher, valid_thread_id
+from romper.runs.transitions import WORKER_REJECTED
 
 _FIXTURE_SCRIPT = Path(__file__).resolve().with_name("_codex_fixture.py")
 FIXTURE_TIMEOUT_SECONDS = 10.0
@@ -30,6 +31,8 @@ INITIALIZE_ID = 1
 THREAD_OPEN_ID = 2
 TURN_START_ID = 3
 TURN_INTERRUPT_ID = 4
+# A steer's request id is this plus its seq, so its reply names the steer.
+STEER_ID_BASE = 1000
 # What a resume reply says when the thread it names has no rollout to
 # load: the measured answer is -32600 with this text (3C plan, Q32).
 NO_ROLLOUT_TEXT = "no rollout"
@@ -353,6 +356,9 @@ class CodexFixtureSession:
         on_started: Callable[[], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
         should_abandon: Callable[[], bool] | None = None,
+        claim_steer: Callable[[], tuple[int, dict[str, int | str]] | None]
+        | None = None,
+        on_steer: Callable[[int, str | None], None] | None = None,
         timeout: float = FIXTURE_TIMEOUT_SECONDS,
     ) -> str:
         """Send the turn's input and read the turn to its end.
@@ -360,7 +366,13 @@ class CodexFixtureSession:
         `on_started` runs once, when the worker reports the turn started: the
         worker has accepted the input, so the turn is its own from then on. A
         failure before that is a failed launch, not a failed turn.
+
+        While the turn runs and no cancel is wanted, each idle poll asks
+        `claim_steer` for a steer the store has already marked sent and
+        writes it as `turn/steer`; `on_steer` gets each reply, with None for
+        delivered or the code it was rejected with.
         """
+        steers_sent: dict[int, int] = {}
 
         def abandon_poll() -> bool:
             """Raise as soon as the daemon is shutting down. The turn is
@@ -370,14 +382,43 @@ class CodexFixtureSession:
                 raise WorkerAbandoned("the run daemon is shutting down")
             return False
 
+        def send_steers() -> None:
+            """D5: the claim commits first, then the frame goes out, so a
+            steer is written at most once."""
+            if claim_steer is None or self.turn_id is None:
+                return
+            claimed = claim_steer()
+            if claimed is None:
+                return
+            seq, digest = claimed
+            steers_sent[STEER_ID_BASE + seq] = seq
+            _send_frame(
+                self.proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": STEER_ID_BASE + seq,
+                    "method": "turn/steer",
+                    "params": {
+                        "threadId": self.thread_id,
+                        "expectedTurnId": self.turn_id,
+                        "input": [
+                            {"type": "text", "text": f"sha256:{digest['sha256']}"}
+                        ],
+                    },
+                },
+            )
+
         def stop_poll() -> bool:
             abandon_poll()
-            return should_stop is not None and should_stop()
+            if should_stop is not None and should_stop():
+                return True
+            send_steers()
+            return False
 
-        # While the turn runs, a poll watches for a stop and for a shutdown.
-        # After a cancel, only the shutdown is left to watch for.
+        # While the turn runs, a poll watches for a stop, a shutdown and
+        # steers to send. After a cancel, only the shutdown is left.
         running_poll: Callable[[], bool] | None = None
-        if should_stop is not None:
+        if should_stop is not None or claim_steer is not None:
             running_poll = stop_poll
         elif should_abandon is not None:
             running_poll = abandon_poll
@@ -455,6 +496,15 @@ class CodexFixtureSession:
             frames_seen += 1
             if frames_seen > MAX_FRAMES:
                 raise RunError("worker_failed", "codex fixture exceeded frame limit")
+            frame_id = frame.get("id")
+            steer_seq = (
+                steers_sent.pop(frame_id, None) if isinstance(frame_id, int) else None
+            )
+            if steer_seq is not None:
+                # A refused steer is the worker's answer, not a failed turn.
+                if on_steer is not None:
+                    on_steer(steer_seq, WORKER_REJECTED if "error" in frame else None)
+                continue
             if "error" in frame:
                 raise RunError("worker_failed", "codex fixture reported an error")
             allowed_statuses = (

@@ -1134,6 +1134,36 @@ def _install_kill_after_queue_commit(observer_path: Path) -> None:
     RunStore.queue_turn = wrapped_queue  # type: ignore[method-assign]
 
 
+def _install_steer_claim_gate(
+    observer_path: Path, fault: str, release: Path | None
+) -> None:
+    """Gate the driver's claim of a pending steer: hold before the claim, hold
+    after it commits, or kill this process after it commits, before the
+    steer's frame is written."""
+    import signal
+
+    from romper.runs.store import RunStore
+
+    original_claim = RunStore.claim_steer
+
+    def wrapped_claim(self: RunStore, **kwargs: object) -> object:
+        if fault == "hold_before_steer_claim":
+            _append_observer_line(observer_path, {"fault": fault})
+            assert release is not None
+            _hold_until(release)
+        claimed = original_claim(self, **kwargs)  # type: ignore[arg-type]
+        if claimed is None or fault == "hold_before_steer_claim":
+            return claimed
+        _append_observer_line(observer_path, {"fault": fault})
+        if fault == "kill_after_steer_claim":
+            os.kill(os.getpid(), signal.SIGKILL)
+        assert release is not None
+        _hold_until(release)
+        return claimed
+
+    RunStore.claim_steer = wrapped_claim  # type: ignore[method-assign]
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in raw_argv:
@@ -1189,6 +1219,9 @@ def main(argv: list[str] | None = None) -> int:
             "hold_between_turns",
             "hold_before_spawn",
             "kill_after_queue_commit",
+            "hold_before_steer_claim",
+            "hold_after_steer_claim",
+            "kill_after_steer_claim",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -1337,6 +1370,14 @@ def main(argv: list[str] | None = None) -> int:
         install(parsed.observer, parsed.target)
     elif parsed.fault == "kill_after_queue_commit":
         _install_kill_after_queue_commit(parsed.observer)
+    elif parsed.fault in (
+        "hold_before_steer_claim",
+        "hold_after_steer_claim",
+        "kill_after_steer_claim",
+    ):
+        if parsed.fault != "kill_after_steer_claim" and parsed.target is None:
+            raise SystemExit(f"--fault {parsed.fault} requires --target RELEASE")
+        _install_steer_claim_gate(parsed.observer, parsed.fault, parsed.target)
     else:
         if parsed.target is None:
             raise SystemExit(f"--fault {parsed.fault} requires --target")

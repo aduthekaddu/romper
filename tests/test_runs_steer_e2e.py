@@ -31,6 +31,7 @@ from test_runs_queue_e2e import (
     _release_turn,
     _seed_gate,
     _settled,
+    _spawn_stop,
     _start,
     _worktree,
 )
@@ -393,3 +394,104 @@ def test_steer_without_a_reply_is_rejected_no_reply(
         _end_cli_if_running(steer)
     _rejected(result.returncode, json.loads(result.stdout), "no_reply")
     assert _settled(runs_env, run_id)["state"] == "completed"
+
+
+def _spawn_steer(
+    runs_env: LocalRunsEnv, run_id: str, observer: Path, fault: str
+) -> subprocess.Popen[str]:
+    """Start a steer and wait until the driver reaches the gate with it."""
+    steer = _spawn_cli(runs_env, _steer_args(runs_env, run_id, P2))
+    try:
+        _wait_for_observer_line(observer, {"fault": fault})
+    except BaseException:
+        _end_cli_if_running(steer)
+        raise
+    return steer
+
+
+def test_stop_before_the_claim_rejects_the_steer_unsent(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A stop that commits after the driver read the pending steer and before
+    it claimed it rejects the steer in the stop's own transaction: the claim
+    then matches nothing, so nothing is sent and the text is gone."""
+    _seed_gate(runs_env)
+    fault = "hold_before_steer_claim"
+    _, observer, release = _gated(run_daemon, runs_env, tmp_path, fault)
+    run_id = _gated_run(runs_env)
+    steer = _spawn_steer(runs_env, run_id, observer, fault)
+    stop = None
+    try:
+        stop = _spawn_stop(runs_env, run_id)
+        release.write_text("go\n", encoding="utf-8")
+        steered = _finish_cli(steer)
+        stopped = _finish_cli(stop)
+    finally:
+        _end_cli_if_running(steer)
+        _end_cli_if_running(stop)
+    _rejected(steered.returncode, json.loads(steered.stdout), "run_stopped")
+    assert stopped.returncode == 0, _cli_output(stopped)
+    assert _logged_steers(runs_env, run_id) == []
+    [row] = _steer_rows(runs_env, run_id)
+    assert (row["state"], row["reason"], row["prompt"]) == (
+        "rejected",
+        "run_stopped",
+        None,
+    ), row
+
+
+def test_stop_after_the_claim_still_delivers_the_steer(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A stop that commits after the claim leaves the sent steer to its
+    reply: the worker gets it, the steer is delivered, and the run then
+    settles stopped."""
+    _seed_gate(runs_env)
+    fault = "hold_after_steer_claim"
+    _, observer, release = _gated(run_daemon, runs_env, tmp_path, fault)
+    run_id = _gated_run(runs_env)
+    steer = _spawn_steer(runs_env, run_id, observer, fault)
+    stop = None
+    try:
+        assert _steer_rows(runs_env, run_id)[0]["state"] == "sent"
+        stop = _spawn_stop(runs_env, run_id)
+        release.write_text("go\n", encoding="utf-8")
+        steered = _finish_cli(steer)
+        stopped = _finish_cli(stop)
+    finally:
+        _end_cli_if_running(steer)
+        _end_cli_if_running(stop)
+    assert steered.returncode == 0, _cli_output(steered)
+    assert json.loads(steered.stdout)["steer"]["state"] == "delivered"
+    assert stopped.returncode == 0, _cli_output(stopped)
+    assert json.loads(stopped.stdout)["state"] == "stopped", stopped.stdout
+    assert len(_logged_steers(runs_env, run_id)) == 1
+
+
+def test_fault_after_steer_claim_never_sends_twice(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A daemon killed after it claimed a steer and before it wrote the
+    frame leaves a sent steer no worker got. The next daemon never sends it
+    again: the settle rejects it `no_reply`."""
+    _seed_gate(runs_env)
+    fault = "kill_after_steer_claim"
+    daemon, observer, _ = _gated(run_daemon, runs_env, tmp_path, fault)
+    run_id = _gated_run(runs_env)
+    steer = _spawn_steer(runs_env, run_id, observer, fault)
+    try:
+        daemon.proc.wait(timeout=FRAME_TIMEOUT_SECONDS)
+        lost = _finish_cli(steer)
+    finally:
+        _end_cli_if_running(steer)
+    assert json.loads(lost.stdout)["error"] == "daemon_unavailable", lost.stdout
+
+    _start(run_daemon, runs_env)
+    assert _settled(runs_env, run_id)["state"] == "interrupted"
+    assert len(_logged_steers(runs_env, run_id)) <= 1
+    [row] = _steer_rows(runs_env, run_id)
+    assert (row["state"], row["reason"], row["prompt"]) == (
+        "rejected",
+        "no_reply",
+        None,
+    ), row
