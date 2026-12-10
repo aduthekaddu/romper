@@ -38,6 +38,10 @@ DRAIN_GRACE_SECONDS = 10.0
 # worker's files, a walker, a git call) starts its own bound again, so no sum
 # of their limits bounds a settle, let alone a pass of them.
 SHUTDOWN_BUDGET_SECONDS = 60.0
+# How long past the budget a settle write the budget let finish may run. At
+# budget plus this, still under TimeoutStopSec, the process exits 1 at once,
+# as a crash does, and the next start settles what is left (invariant 5).
+HARD_STOP_GRACE_SECONDS = 20.0
 # How much of that budget waits for the run threads to let their workers go.
 SHUTDOWN_JOIN_SECONDS = 20.0
 # What a settle needs when it has nothing to wait for: the drain grace, plus a
@@ -91,7 +95,7 @@ class Shutdown:
     The timer never ends a settle between its audit record and its commit:
     that would leave a record of an ending the row never took, and the next
     start would record a second one. That stretch is one append and one
-    commit, so an expiry inside it waits for its end.
+    commit, so an expiry inside it waits for its end, up to the hard stop.
     """
 
     def __init__(self, budget: float) -> None:
@@ -108,6 +112,13 @@ class Shutdown:
             return
         self.deadline = time.monotonic() + self.budget
         signal.setitimer(signal.ITIMER_REAL, self.budget)
+        # A thread, not a signal: a handler of this one runs only when the
+        # main thread is back from the write that holds it.
+        hard_stop = threading.Timer(
+            self.budget + HARD_STOP_GRACE_SECONDS, os._exit, args=(1,)
+        )
+        hard_stop.daemon = True
+        hard_stop.start()
         # The stop takes effect here, before anyone can see STOPPING=1, so no
         # turn commits after the daemon reported that it is stopping.
         with self.lock:
