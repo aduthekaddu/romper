@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from romper import runs
+
 DNS_NAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
 APP_ID = re.compile(r"[a-z][a-z0-9-]{0,30}")
@@ -210,6 +212,21 @@ def notify_section(data: dict) -> NotifyConfig | None:
     return NotifyConfig(server=server.rstrip("/"), token=token, details=details)
 
 
+def check_runs_section(data: dict) -> None:
+    """Check the shape of an optional [runs] section, and nothing else.
+
+    The owner's Mac reads this file to install a host, so this reads no path
+    from disk: every [runs.repos.SLUG] path belongs to the host. The host's own
+    run commands apply the owner, mode and ancestry rules when they use it.
+    """
+    if "runs" not in data:
+        return
+    try:
+        runs.parse_runs_table(data["runs"])
+    except runs.RunError as error:
+        raise ConfigError(error.message) from None
+
+
 def load_backup(path: Path) -> BackupConfig | None:
     try:
         return backup_section(tomllib.loads(path.read_text(encoding="utf-8")))
@@ -344,6 +361,7 @@ def parse(data: dict) -> Config:
     recording = _section(data, "recording")
     if recording.keys() - {"max_duration", "max_bytes", "max_age"}:
         raise ConfigError("recording has unknown settings")
+    check_runs_section(data)
     return Config(
         record_max_duration=_integer(
             recording, "recording", "max_duration", 3600, 1, 86400

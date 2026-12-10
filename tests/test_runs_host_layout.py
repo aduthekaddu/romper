@@ -37,7 +37,7 @@ BASE_REF = "refs/heads/main"
 
 
 def _mkdir(path: Path, mode: int) -> Path:
-    path.mkdir(mode=mode)
+    path.mkdir(mode=mode, exist_ok=True)
     path.chmod(mode)
     return path
 
@@ -96,6 +96,9 @@ def test_host_layout_accepts_traverse_only_runs_dir(tmp_path: Path) -> None:
     layout = _host_layout(root)
     run_id = "hostlayout1"
     run_dir_fd: int | None = None
+    # The run daemon's unit sets UMask=0077, so a run directory only gets the
+    # group search bit if the layout sets the mode itself.
+    previous_umask = os.umask(0o077)
     try:
         assert layout.database == _runs_dir(root) / "runs.sqlite3"
         assert layout.run_dir(run_id) == _runs_dir(root) / run_id
@@ -122,6 +125,7 @@ def test_host_layout_accepts_traverse_only_runs_dir(tmp_path: Path) -> None:
         assert len(snapshot.revision_sha) == 40
         assert len(snapshot.tree_sha) == 40
     finally:
+        os.umask(previous_umask)
         if run_dir_fd is not None:
             os.close(run_dir_fd)
         layout.close()
@@ -157,7 +161,14 @@ def test_host_layout_refuses_runs_dir_with_wrong_mode_owner_or_link(
         _host_layout(root, **changes).close()
 
     assert refusal.value.code == "store_unavailable", refusal.value.message
-    for expected in (str(runs), RUN_USER, oct(RUNS_DIR_MODE)):
+    # A refusal names the first directory that broke a rule. With another
+    # trusted owner that is the root itself, which no layout may trust.
+    expected_parts = (
+        (str(root), f"uid {TRUSTED_UID + 1}")
+        if label == "another owner"
+        else (str(runs), RUN_USER, oct(RUNS_DIR_MODE))
+    )
+    for expected in expected_parts:
         assert expected in refusal.value.message
     assert _tree(root) == before, "a refused host layout changed the root"
 
@@ -284,8 +295,6 @@ def test_host_placeholder_launcher_fails_run_before_workspace(tmp_path: Path) ->
         # The refusal comes before anything is materialized, so the run has no
         # directory at all, let alone a worktree or a snapshot store.
         assert not layout.run_dir(run_id).exists()
-        assert [
-            path.name for path in _runs_dir(root).iterdir() if path.is_dir()
-        ] == []
+        assert [path.name for path in _runs_dir(root).iterdir() if path.is_dir()] == []
     finally:
         layout.close()

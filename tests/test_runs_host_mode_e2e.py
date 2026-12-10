@@ -115,7 +115,7 @@ def test_host_mode_requires_root_and_touches_nothing(watched_home: Path) -> None
 def _settings(tmp_path: Path, extra: str) -> Path:
     path = tmp_path / "romper.toml"
     path.write_text(
-        EXAMPLE_CONFIG.read_text(encoding="utf-8") + extra, encoding="utf-8"
+        f"{EXAMPLE_CONFIG.read_text(encoding='utf-8')}\n{extra}", encoding="utf-8"
     )
     return path
 
@@ -132,22 +132,23 @@ def _run_node_env(config_path: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
+APPROVED_REPO = '[runs.repos.scratch]\npath = "/srv/repos/scratch.git"\n'
+
+
 @pytest.mark.parametrize(
     ("extra", "key"),
     [
         (
-            '\n[runs.repos.scratch]\npath = "repos/scratch"\n'
-            'base_ref = "refs/heads/main"\n',
+            '[runs.repos.scratch]\npath = "repos/scratch"\nbase_ref = "refs/heads/main"\n',
             "runs.repos.scratch.path",
         ),
         (
-            '\n[runs.repos.scratch]\npath = "/srv/repos/scratch.git"\n'
-            'base_ref = "main"\n',
+            APPROVED_REPO + 'base_ref = "main"\n',
             "runs.repos.scratch.base_ref",
         ),
         (
-            '\n[runs.repos.scratch]\npath = "/srv/repos/scratch.git"\n'
-            'base_ref = "refs/heads/main"\n[runs.sandbox]\nbwrap = "/usr/bin/bwrap"\n',
+            APPROVED_REPO
+            + 'base_ref = "refs/heads/main"\n[runs.sandbox]\nbwrap = "/usr/bin/bwrap"\n',
             "runs.repos",
         ),
     ],
@@ -171,8 +172,7 @@ def test_node_env_accepts_valid_runs_section_with_host_only_paths(
     result = _run_node_env(
         _settings(
             tmp_path,
-            f'\n[runs.repos.scratch]\npath = "{host_only}"\n'
-            'base_ref = "refs/heads/main"\n',
+            f'[runs.repos.scratch]\npath = "{host_only}"\nbase_ref = "refs/heads/main"\n',
         )
     )
     assert result.returncode == 0, _cli_output(result)

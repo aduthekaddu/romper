@@ -1,5 +1,4 @@
 import json
-import os
 import sqlite3
 import subprocess
 
@@ -349,4 +348,4 @@ def test_events_page_holds_the_cursor_and_limit_rules(runs_env: LocalRunsEnv) ->
             "has_more": True,
         }
     finally:
-        os.close(layout.root_fd)
+        layout.close()

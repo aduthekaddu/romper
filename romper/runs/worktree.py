@@ -14,12 +14,17 @@ from pathlib import Path
 
 from romper.runs import (
     RunError,
-    open_private_subdir,
     valid_base_ref,
     valid_git_ref_name,
     valid_sha40,
 )
-from romper.runs.layout import HOME, SNAPSHOTS, WORKTREE, RunsLayout
+from romper.runs.layout import (
+    HOME,
+    SHARED_WRITE_FIX,
+    SNAPSHOTS,
+    WORKTREE,
+    RunsLayout,
+)
 from romper.runs.store import ACTIVE_RUN_STATES
 
 GIT_TIMEOUT_SECONDS = 15.0
@@ -315,90 +320,12 @@ def _run_git_bytes_limited(
         proc.stdout.close()
 
 
-def _open_dir_chain(start_fd: int, parts: tuple[str, ...]) -> int:
-    euid = os.geteuid()
-    current_fd = os.dup(start_fd)
-    try:
-        for part in parts:
-            if part in ("", ".", "..") or "/" in part or "\x00" in part:
-                raise OSError("unsafe path component")
-            next_fd = os.open(
-                part,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=current_fd,
-            )
-            try:
-                info = os.fstat(next_fd)
-                entry = os.lstat(part, dir_fd=current_fd)
-                if (
-                    not stat.S_ISDIR(entry.st_mode)
-                    or not stat.S_ISDIR(info.st_mode)
-                    or info.st_uid != euid
-                    or (entry.st_dev, entry.st_ino) != (info.st_dev, info.st_ino)
-                ):
-                    raise OSError("directory must be owned by this user")
-                _refuse_shared_write(info)
-            except BaseException:
-                os.close(next_fd)
-                raise
-            os.close(current_fd)
-            current_fd = next_fd
-        return current_fd
-    except BaseException:
-        os.close(current_fd)
-        raise
-
-
-def _verify_run_dir_under_root(
-    ceiling_fd: int,
-    ceiling: Path,
-    run_dir_fd: int,
-    run_dir: Path,
-) -> None:
-    if not run_dir.is_absolute() or ".." in run_dir.parts:
-        raise RunError(
-            "invalid_local_root", "run directory path is outside the local root"
-        )
-    if not run_dir.is_relative_to(ceiling):
-        raise RunError(
-            "invalid_local_root", "run directory path is outside the local root"
-        )
-    rel_parts = run_dir.relative_to(ceiling).parts
-    if not rel_parts:
-        raise RunError(
-            "invalid_local_root", "run directory path is outside the local root"
-        )
-    try:
-        expected = os.fstat(run_dir_fd)
-    except OSError:
-        raise RunError(
-            "invalid_local_root", "run directory descriptor is no longer valid"
-        ) from None
-    current_fd = os.dup(ceiling_fd)
-    try:
-        for part in rel_parts:
-            next_fd = open_private_subdir(current_fd, part, create=False)
-            os.close(current_fd)
-            current_fd = next_fd
-        actual = os.fstat(current_fd)
-    except OSError:
-        raise RunError(
-            "invalid_local_root",
-            "run directory path could not be verified under local root",
-        ) from None
-    finally:
-        os.close(current_fd)
-    if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
-        raise RunError("invalid_local_root", "run directory path changed since opening")
-
-
 def _refuse_shared_write(info: os.stat_result) -> None:
     if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise RunError(
             "invalid_repo",
-            "approved repository has an entry, or a parent directory in the local "
-            "root, that group or others can write; run chmod -R go-w on the "
-            "repository and chmod go-w on its parent directories",
+            "approved repository has an entry that group or others can write; "
+            f"{SHARED_WRITE_FIX}",
         )
 
 
@@ -1461,24 +1388,13 @@ def _validate_source_git_dir_fd(git_dir_fd: int, *, is_bare: bool) -> None:
                 os.close(branches_fd)
 
 
-def _preflight_source_git_dir_from_root(
-    layout: RunsLayout,
-    root_fd: int,
-    src_git_dir: Path,
-) -> None:
-    if not src_git_dir.is_absolute() or ".." in src_git_dir.parts:
-        raise RunError(
-            "invalid_repo", "approved repository git directory is outside local root"
-        )
-    if not src_git_dir.is_relative_to(layout.root):
-        raise RunError(
-            "invalid_repo", "approved repository git directory is outside local root"
-        )
-    rel_parts = src_git_dir.relative_to(layout.root).parts
-    if not rel_parts or rel_parts[0] in layout.reserved_dirs:
+def _preflight_source_git_dir(layout: RunsLayout, src_git_dir: Path) -> None:
+    rel_parts = layout.repo_rel_parts(src_git_dir)
+    if rel_parts is None:
         raise RunError(
             "invalid_repo",
-            "approved repository git directory must live outside logs/ and state/",
+            f"approved repository git directory must live under {layout.root}, "
+            "outside the directories that hold run data",
         )
     is_bare = rel_parts[-1] != ".git"
     if not is_bare and len(rel_parts) < 2:
@@ -1486,12 +1402,13 @@ def _preflight_source_git_dir_from_root(
             "invalid_repo",
             "approved repository .git directory must live inside a repository directory",
         )
+    root_fd = layout.reopen_root()
     try:
-        git_dir_fd = _open_dir_chain(root_fd, rel_parts)
-    except OSError:
-        raise RunError(
-            "invalid_repo", "approved repository git directory is not accessible"
-        ) from None
+        git_dir_fd = layout.open_dir_chain(root_fd, rel_parts)
+    except OSError as error:
+        raise RunError("invalid_repo", str(error)) from None
+    finally:
+        os.close(root_fd)
     try:
         _validate_source_git_dir_fd(git_dir_fd, is_bare=is_bare)
     finally:
@@ -1512,26 +1429,17 @@ def resolve_source_repo(
 ) -> tuple[Path, str]:
     _require_base_ref(base_ref)
     layout.verify_root()
-    if not repo_path.is_absolute() or ".." in repo_path.parts:
-        raise RunError(
-            "invalid_repo", "approved repository path must be inside the local root"
-        )
-    if not repo_path.is_relative_to(layout.root):
-        raise RunError(
-            "invalid_repo", "approved repository path must be inside the local root"
-        )
-    rel_parts = repo_path.relative_to(layout.root).parts
-    if not rel_parts or rel_parts[0] in layout.reserved_dirs:
+    rel_parts = layout.repo_rel_parts(repo_path)
+    if rel_parts is None:
         raise RunError(
             "invalid_repo",
-            "approved repository path must live inside the local root outside logs/ and state/",
+            f"approved repository path must live under {layout.root}, outside the "
+            "directories that hold run data",
         )
     try:
-        repo_fd = _open_dir_chain(layout.root_fd, rel_parts)
-    except OSError:
-        raise RunError(
-            "invalid_repo", "approved repository directory is not accessible"
-        ) from None
+        repo_fd = layout.open_dir_chain(layout.root_fd, rel_parts)
+    except OSError as error:
+        raise RunError("invalid_repo", str(error)) from None
     try:
         git_dir_fd: int | None = None
         is_bare = False
@@ -1599,8 +1507,8 @@ def resolve_source_repo(
         "rev-parse",
         "--verify",
         f"{base_ref}^{{commit}}",
-        cwd=layout.root,
-        ceiling=layout.root,
+        cwd=layout.git_ceiling,
+        ceiling=layout.git_ceiling,
         error_code="invalid_repo",
         error_message=f"approved repository has no commit at {base_ref}",
     ).strip()
@@ -1642,13 +1550,9 @@ def validate_base_tree(
     *,
     preflight_source: bool = True,
 ) -> None:
-    ceiling = layout.root
-    ceiling_fd = layout.reopen_root()
-    try:
-        if preflight_source:
-            _preflight_source_git_dir_from_root(layout, ceiling_fd, src_git_dir)
-    finally:
-        os.close(ceiling_fd)
+    ceiling = layout.git_ceiling
+    if preflight_source:
+        _preflight_source_git_dir(layout, src_git_dir)
     raw = _run_git_bytes(
         "--git-dir",
         str(src_git_dir),
@@ -1709,19 +1613,14 @@ def prepare_run_workspace(
     layout: RunsLayout,
 ) -> tuple[Path, Path, Path]:
     _require_base_ref(base_ref)
-    ceiling = layout.root
-    ceiling_fd = layout.reopen_root()
-    try:
-        _verify_run_dir_under_root(ceiling_fd, ceiling, run_dir_fd, run_dir)
-        _preflight_source_git_dir_from_root(layout, ceiling_fd, src_git_dir)
-    finally:
-        os.close(ceiling_fd)
+    ceiling = layout.git_ceiling
+    layout.verify_run_dir(run_dir_fd, run_dir)
+    _preflight_source_git_dir(layout, src_git_dir)
 
-    home_fd = open_private_subdir(run_dir_fd, HOME, create=True, exclusive=True)
-    os.close(home_fd)
+    os.close(layout.open_run_subdir(run_dir_fd, HOME, create=True))
     home_dir = run_dir / HOME
 
-    os.mkdir(SNAPSHOTS, 0o700, dir_fd=run_dir_fd)
+    os.close(layout.open_run_subdir(run_dir_fd, SNAPSHOTS, create=True))
     snapshots_git = run_dir / SNAPSHOTS
     _run_git_bytes(
         "init",
@@ -1751,12 +1650,8 @@ def prepare_run_workspace(
         cwd=run_dir,
         ceiling=ceiling,
     )
-    ceiling_fd = layout.reopen_root()
-    try:
-        _verify_run_dir_under_root(ceiling_fd, ceiling, run_dir_fd, run_dir)
-        _preflight_source_git_dir_from_root(layout, ceiling_fd, src_git_dir)
-    finally:
-        os.close(ceiling_fd)
+    layout.verify_run_dir(run_dir_fd, run_dir)
+    _preflight_source_git_dir(layout, src_git_dir)
     _run_git_bytes(
         "--git-dir",
         str(snapshots_git),
@@ -2083,14 +1978,10 @@ def _verify_snapshots_store(
     *,
     unsafe_error: bool = False,
 ) -> Path:
-    ceiling_fd = layout.reopen_root()
-    try:
-        _verify_run_dir_under_root(ceiling_fd, layout.root, run_dir_fd, run_dir)
-    finally:
-        os.close(ceiling_fd)
+    layout.verify_run_dir(run_dir_fd, run_dir)
 
     try:
-        snaps_fd = open_private_subdir(run_dir_fd, SNAPSHOTS, create=False)
+        snaps_fd = layout.open_run_subdir(run_dir_fd, SNAPSHOTS)
     except OSError:
         if unsafe_error:
             raise SnapshotUnsafeError(
@@ -2110,7 +2001,7 @@ def capture_snapshot(
     parent_sha: str,
     layout: RunsLayout,
 ) -> SnapshotResult:
-    ceiling = layout.root
+    ceiling = layout.git_ceiling
     if not valid_sha40(parent_sha):
         raise SnapshotUnsafeError("trusted snapshot parent commit is invalid")
     snapshots_git = _verify_snapshots_store(
@@ -2226,7 +2117,7 @@ def publish_snapshot_refs(
     revision_sha: str,
     layout: RunsLayout,
 ) -> None:
-    ceiling = layout.root
+    ceiling = layout.git_ceiling
     if not valid_sha40(revision_sha):
         raise RunError("git_failed", "snapshot commit id is invalid")
     snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, layout)
@@ -2267,7 +2158,7 @@ def clear_snapshot_refs(
     revision_sha: str,
     layout: RunsLayout,
 ) -> None:
-    ceiling = layout.root
+    ceiling = layout.git_ceiling
     if not valid_sha40(revision_sha):
         return
     snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, layout)
@@ -2338,7 +2229,7 @@ def _verified_snapshots_git(
         SNAPSHOT_REF_BASE,
         SNAPSHOT_REF_LATEST,
         cwd=run_dir,
-        ceiling=layout.root,
+        ceiling=layout.git_ceiling,
     )
     revision_tree = _run_git_text(
         *git_dir,
@@ -2346,7 +2237,7 @@ def _verified_snapshots_git(
         "--verify",
         f"{revision_sha}^{{tree}}",
         cwd=run_dir,
-        ceiling=layout.root,
+        ceiling=layout.git_ceiling,
     ).strip()
     expected_refs = (
         f"{SNAPSHOT_REF_BASE} {base_sha}\n{SNAPSHOT_REF_LATEST} {revision_sha}\n"
@@ -2422,7 +2313,7 @@ def read_snapshot_diff(layout: RunsLayout, run: dict[str, object]) -> dict[str, 
             base_sha,
             revision_sha,
             cwd=run_dir,
-            ceiling=layout.root,
+            ceiling=layout.git_ceiling,
         )
     )
     patch = _run_git_bytes_limited(
@@ -2430,7 +2321,7 @@ def read_snapshot_diff(layout: RunsLayout, run: dict[str, object]) -> dict[str, 
         base_sha,
         revision_sha,
         cwd=run_dir,
-        ceiling=layout.root,
+        ceiling=layout.git_ceiling,
         limit=MAX_DIFF_PATCH_BYTES,
     )
     if patch is None:

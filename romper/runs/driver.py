@@ -12,7 +12,15 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from romper.runs import RepoConfig, RunError, SandboxConfig, codex, store, worktree
+from romper.runs import (
+    RepoConfig,
+    RunError,
+    SandboxConfig,
+    codex,
+    launcher,
+    store,
+    worktree,
+)
 from romper.runs.layout import HOME, WORKTREE, RunsLayout
 
 
@@ -186,6 +194,7 @@ def drive_claimed_run(
         clock = MonotonicClock(claim.created_at)
         abandon_if_stopping(stopping)
         store.check_worker(claim.worker)
+        launcher.check_worker_launch(layout)
         if repo is None:
             raise RunError(
                 "repo_not_allowed", "repository is not in the run daemon's config"

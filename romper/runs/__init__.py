@@ -537,6 +537,10 @@ def _read_local_toml(layout: "RunsLayout", local_root: Path, config_path: Path) 
         if cfg_fd >= 0:
             os.close(cfg_fd)
         raise RunError("invalid_config", "config could not be read") from None
+    return _decode_config(raw)
+
+
+def _decode_config(raw: bytes) -> dict:
     if len(raw) > MAX_CONFIG_BYTES:
         raise RunError("invalid_config", "config exceeds size limit")
     try:
@@ -546,6 +550,80 @@ def _read_local_toml(layout: "RunsLayout", local_root: Path, config_path: Path) 
     if not isinstance(data, dict):
         raise RunError("invalid_config", "config must be a TOML table")
     return data
+
+
+def _read_host_toml(layout: "RunsLayout") -> dict:
+    """Read the host's settings file. It belongs to root alone, so the check is
+    the file itself: a regular single-link file nobody else can read."""
+    path = layout.settings
+    try:
+        cfg_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise RunError(
+            "invalid_config", f"{path} must be an existing symlink-free file"
+        ) from None
+    try:
+        info = os.fstat(cfg_fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != layout.trusted_uid
+            or info.st_nlink != 1
+            or info.st_mode & 0o077
+            or info.st_size > MAX_CONFIG_BYTES
+        ):
+            raise RunError(
+                "invalid_config",
+                f"{path} must be a single-link regular file owned by uid "
+                f"{layout.trusted_uid} that nobody else can read",
+            )
+        with os.fdopen(cfg_fd, "rb") as handle:
+            cfg_fd = -1
+            raw = handle.read(MAX_CONFIG_BYTES + 1)
+    except RunError:
+        if cfg_fd >= 0:
+            os.close(cfg_fd)
+        raise
+    except OSError:
+        if cfg_fd >= 0:
+            os.close(cfg_fd)
+        raise RunError("invalid_config", f"{path} could not be read") from None
+    return _decode_config(raw)
+
+
+def load_host_config(layout: "RunsLayout") -> RunsConfig:
+    """The approved repositories of a host. The [runs] section is optional: a
+    host without one answers for the runs it already has and approves no
+    repository. Only a local root may name a sandbox binary, so a host config
+    that names one is refused with the rest of the section."""
+    data = _read_host_toml(layout)
+    if "runs" not in data:
+        return RunsConfig(repos={}, sandbox=None)
+    return RunsConfig(
+        repos={
+            slug: _host_repo(layout, repo)
+            for slug, repo in parse_runs_table(data["runs"]).items()
+        },
+        sandbox=None,
+    )
+
+
+def _host_repo(layout: "RunsLayout", repo: RepoConfig) -> RepoConfig:
+    """Hold a configured repository to the host rule: an absolute path under
+    the root, where every directory from the root down belongs to the trusted
+    user, is no symlink, and is writable by nobody else."""
+    rel_parts = layout.repo_rel_parts(repo.path)
+    if rel_parts is None:
+        raise RunError(
+            "invalid_repo",
+            f"approved repository {repo.path} must be an absolute directory "
+            f"under {layout.root}",
+        )
+    try:
+        repo_fd = layout.open_dir_chain(layout.root_fd, rel_parts)
+    except OSError as error:
+        raise RunError("invalid_repo", str(error)) from None
+    os.close(repo_fd)
+    return repo
 
 
 def load_local_config(

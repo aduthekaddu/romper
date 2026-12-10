@@ -423,7 +423,7 @@ def test_workspace_refuses_base_ref_the_config_would_refuse(
             finally:
                 os.close(run_dir_fd)
     finally:
-        os.close(layout.root_fd)
+        layout.close()
 
     assert {**outcomes, "upload-pack ran": marker.exists()} == {
         "resolve HEAD": "invalid_config",
@@ -459,7 +459,7 @@ def test_fetch_takes_an_unchecked_option_shaped_base_ref_as_a_refspec(
         finally:
             os.close(run_dir_fd)
     finally:
-        os.close(layout.root_fd)
+        layout.close()
 
     assert (outcome, marker.exists()) == ("git_failed", False)
 

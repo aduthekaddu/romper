@@ -10,6 +10,10 @@ is in a worker's reach.
 
 One builder owns the sandbox argv, because the worker and, later, the host
 snapshot walker must run inside the same sandbox.
+
+A host run needs a chain this module does not have yet: a transient systemd
+scope, setpriv to the run account, and the profiled bubblewrap copy. Until it
+lands, a host run is refused before its workspace is built.
 """
 
 import os
@@ -18,7 +22,7 @@ import sys
 from pathlib import Path
 
 from romper.runs import RunError, SandboxConfig
-from romper.runs.layout import HOME_MOUNT, WORKTREE_MOUNT
+from romper.runs.layout import HOME_MOUNT, WORKTREE_MOUNT, RunsLayout, RunsMode
 
 FIXTURE_MOUNT = "/opt/romper-fixture/codex_fixture.py"
 # The bundled scripts use the standard library alone, so they run under the
@@ -68,6 +72,19 @@ def check_sandbox_available(sandbox: SandboxConfig) -> None:
             "sandbox_unavailable",
             f"the run sandbox binary {sandbox.bwrap} does not support "
             f"{' and '.join(missing)}",
+        )
+
+
+def check_worker_launch(layout: RunsLayout) -> None:
+    """Refuse a run whose worker this launcher cannot start. A local run starts
+    its worker here, with or without a sandbox. A host run needs the scope and
+    uid chain that lands with B19, so it is refused before anything is
+    materialized and the run settles failed with nothing to clean up."""
+    if layout.mode is RunsMode.HOST:
+        raise RunError(
+            "sandbox_unavailable",
+            "a host run has no launch chain yet: it needs its own systemd scope "
+            "and the profiled run sandbox",
         )
 
 
