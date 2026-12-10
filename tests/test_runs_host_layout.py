@@ -8,6 +8,7 @@ do this, and nothing here touches /etc/romper or /var/lib/romper. The real
 modes are read back on the host at B16.
 """
 
+import fcntl
 import json
 import os
 import pwd
@@ -29,6 +30,8 @@ RUN_GID = pwd.getpwuid(os.getuid()).pw_gid
 TRUSTED_UID = os.getuid()
 # Where the host keeps runs, relative to the layout's root.
 HOST_RUNS_PARTS = ("var", "lib", "romper", "runs")
+# Where B17 installs the sandbox copy, relative to the same root.
+SANDBOX_PARTS = ("opt", "romper", "libexec", "romper-run-bwrap")
 RUNS_DIR_MODE = 0o710
 BASE_REF = "refs/heads/main"
 
@@ -132,6 +135,22 @@ def test_host_layout_accepts_traverse_only_runs_dir(tmp_path: Path) -> None:
         layout.close()
 
 
+def _account_with_another_group() -> str:
+    """One account on this machine, neither root nor this test user, whose
+    primary group is not the test user's.
+
+    Only root may give a directory away to a group it is not in, so a test
+    that runs as an ordinary user cannot put the wrong group on the runs
+    directory. It asks for a run account whose group is the wrong one instead,
+    which drives the same comparison from the other side (A7).
+    """
+    accounts = sorted(pwd.getpwall(), key=lambda account: account.pw_name != "nobody")
+    for account in accounts:
+        if account.pw_uid and account.pw_gid and account.pw_gid != RUN_GID:
+            return account.pw_name
+    pytest.skip("this machine has no second account with its own group")
+
+
 @pytest.mark.parametrize(
     "label",
     ["0700", "0750", "0711", "0770", "another owner", "another group", "a symlink"],
@@ -142,15 +161,14 @@ def test_host_layout_refuses_runs_dir_with_wrong_mode_owner_or_link(
     root = _host_root(tmp_path)
     runs = _runs_dir(root)
     changes: dict[str, object] = {}
+    account = RUN_USER
     if label.startswith("0"):
         runs.chmod(int(label, 8))
     elif label == "another owner":
         changes["trusted_uid"] = TRUSTED_UID + 1
     elif label == "another group":
-        others = [gid for gid in os.getgroups() if gid != RUN_GID]
-        assert others, "this test user needs a second group"
-        os.chown(runs, TRUSTED_UID, others[0])
-        runs.chmod(RUNS_DIR_MODE)
+        account = _account_with_another_group()
+        changes["run_user"] = account
     else:
         elsewhere = _mkdir(root / "elsewhere", 0o755)
         elsewhere.chmod(RUNS_DIR_MODE)
@@ -167,11 +185,25 @@ def test_host_layout_refuses_runs_dir_with_wrong_mode_owner_or_link(
     expected_parts = (
         (str(root), f"uid {TRUSTED_UID + 1}")
         if label == "another owner"
-        else (str(runs), RUN_USER, oct(RUNS_DIR_MODE))
+        else (str(runs), account, oct(RUNS_DIR_MODE))
     )
     for expected in expected_parts:
         assert expected in refusal.value.message
     assert _tree(root) == before, "a refused host layout changed the root"
+
+
+def test_host_layout_refuses_a_run_account_that_is_root(tmp_path: Path) -> None:
+    """A run account with uid 0 or gid 0 would run every worker with the
+    trusted user's own power, inside the sandbox and out of it."""
+    root = _host_root(tmp_path)
+    before = _tree(root)
+
+    with pytest.raises(RunError) as refusal:
+        _host_layout(root, run_user="root").close()
+
+    assert refusal.value.code == "sandbox_unavailable", refusal.value.message
+    assert "root" in refusal.value.message
+    assert _tree(root) == before
 
 
 def test_host_layout_reports_missing_run_account(tmp_path: Path) -> None:
@@ -185,6 +217,232 @@ def test_host_layout_reports_missing_run_account(tmp_path: Path) -> None:
     assert refusal.value.code == "sandbox_unavailable", refusal.value.message
     assert missing in refusal.value.message
     assert _tree(root) == before
+
+
+def _prepared_run(layout: RunsLayout, root: Path, run_id: str) -> tuple[int, Path]:
+    """One run directory with the workspace root builds before a handover."""
+    repo, base_sha = _seeded_repo(root)
+    run_dir_fd = layout.open_run_dir(run_id, create=True)
+    try:
+        run_dir = layout.run_dir(run_id)
+        src_git_dir, _ = resolve_source_repo(layout, repo, BASE_REF)
+        prepare_run_workspace(
+            run_dir_fd, run_dir, src_git_dir, BASE_REF, base_sha, layout
+        )
+        return run_dir_fd, run_dir
+    except BaseException:
+        os.close(run_dir_fd)
+        raise
+
+
+def test_host_handover_gives_each_directory_away_after_its_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Everything inside a worker directory belongs to the run account before
+    the directory that holds it does.
+
+    While a directory is still the trusted user's, no process of the run
+    account can enter it, so none can plant a hard link there for the walk
+    below to give away. The order is what makes that true, and only the order
+    of the calls can show it: on a Tier 1 host the two accounts are one.
+    """
+    root = _host_root(tmp_path)
+    layout = _host_layout(root)
+    given: list[tuple[str, int]] = []
+    real_chown, real_fchown = os.chown, os.fchown
+
+    def chown_spy(name, uid, gid, *, dir_fd=None, follow_symlinks=True):  # type: ignore[no-untyped-def]
+        assert dir_fd is not None, "an entry is only ever given away by its holder"
+        given.append(("entry", os.fstat(dir_fd).st_ino))
+        return real_chown(
+            name, uid, gid, dir_fd=dir_fd, follow_symlinks=follow_symlinks
+        )
+
+    def fchown_spy(fd, uid, gid):  # type: ignore[no-untyped-def]
+        given.append(("directory", os.fstat(fd).st_ino))
+        return real_fchown(fd, uid, gid)
+
+    run_dir_fd: int | None = None
+    try:
+        run_dir_fd, run_dir = _prepared_run(layout, root, "hostgive1")
+        monkeypatch.setattr(os, "chown", chown_spy)
+        monkeypatch.setattr(os, "fchown", fchown_spy)
+        layout.give_worker_dirs(run_dir_fd, run_dir)
+        monkeypatch.undo()
+
+        entries = [inode for kind, inode in given if kind == "entry"]
+        assert entries, "the checkout has files, so the handover must reach them"
+        for position, (kind, inode) in enumerate(given):
+            if kind != "entry":
+                continue
+            assert ("directory", inode) in given[position:], (
+                f"the directory holding entry {position} was given away first"
+            )
+    finally:
+        monkeypatch.undo()
+        if run_dir_fd is not None:
+            os.close(run_dir_fd)
+        layout.close()
+
+
+def test_host_handover_refuses_a_hard_link_inside_the_worker_dirs(
+    tmp_path: Path,
+) -> None:
+    """A second name for a file outside the run is never given away. Only root
+    has written these directories, so a hard link is something a process of the
+    run account planted, and chowning it would hand over the file it names."""
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"SYNTHETIC-HANDOVER-OUTSIDE\n")
+    root = _host_root(tmp_path)
+    layout = _host_layout(root)
+    run_dir_fd: int | None = None
+    try:
+        run_dir_fd, run_dir = _prepared_run(layout, root, "hostgive2")
+        os.link(outside, run_dir / WORKTREE / "planted.txt")
+
+        with pytest.raises(RunError) as refusal:
+            layout.give_worker_dirs(run_dir_fd, run_dir)
+
+        assert refusal.value.code == "store_unavailable", refusal.value.message
+        assert "planted.txt" in refusal.value.message
+        assert outside.stat().st_nlink == 2, "the planted name is still there"
+    finally:
+        if run_dir_fd is not None:
+            os.close(run_dir_fd)
+        layout.close()
+
+
+def test_host_worker_lock_cannot_be_written_through_its_descriptor(
+    tmp_path: Path,
+) -> None:
+    """A worker inherits this descriptor so the lock stays taken while any of
+    its processes can still write to the run. It carries nothing else: the
+    lock file is root's, and the worker cannot put a byte in it (D8)."""
+    root = _host_root(tmp_path)
+    layout = _host_layout(root)
+    run_dir_fd: int | None = None
+    lock_fd: int | None = None
+    try:
+        run_dir_fd = layout.open_run_dir("hostlock1", create=True)
+        lock_fd = layout.open_worker_lock(run_dir_fd, create=True)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        with pytest.raises(OSError):
+            os.write(lock_fd, b"SYNTHETIC-WORKER-LOCK-WRITE\n")
+
+        lock = layout.run_dir("hostlock1") / "worker.lock"
+        assert lock.read_bytes() == b""
+        assert _owner_and_mode(lock)[0] == TRUSTED_UID
+        assert _owner_and_mode(lock)[2] == 0o600
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        if run_dir_fd is not None:
+            os.close(run_dir_fd)
+        layout.close()
+
+
+@pytest.mark.parametrize("label", ["below the runs dir", "outside the runs dir"])
+def test_host_layout_refuses_a_run_dir_path_that_is_not_the_run_s_own(
+    tmp_path: Path, label: str
+) -> None:
+    """A descriptor is proof only together with the path it is supposed to be.
+    Another path that ends in the same run id names a directory the trusted
+    user's git commands must never be pointed at."""
+    root = _host_root(tmp_path)
+    layout = _host_layout(root)
+    run_id = "hostverify1"
+    run_dir_fd: int | None = None
+    try:
+        run_dir_fd = layout.open_run_dir(run_id, create=True)
+        layout.verify_run_dir(run_dir_fd, layout.run_dir(run_id))
+
+        elsewhere = (
+            _runs_dir(root) / "extra" / run_id
+            if label == "below the runs dir"
+            else root / "srv" / run_id
+        )
+        with pytest.raises(RunError) as refusal:
+            layout.verify_run_dir(run_dir_fd, elsewhere)
+
+        assert refusal.value.code == "store_unavailable", refusal.value.message
+        assert str(elsewhere) in refusal.value.message
+    finally:
+        if run_dir_fd is not None:
+            os.close(run_dir_fd)
+        layout.close()
+
+
+def _installed_sandbox(root: Path, *, mode: int = 0o750) -> Path:
+    """The sandbox copy B17 installs, as it installs it: owned by the trusted
+    user, group the run account's, and runnable by nobody else."""
+    libexec = root
+    for part in SANDBOX_PARTS[:-1]:
+        libexec = _mkdir(libexec / part, 0o755)
+    binary = libexec / SANDBOX_PARTS[-1]
+    binary.write_text("#!/bin/sh\nprintf '%s\\n' '--bind-fd --unshare-net'\n")
+    binary.chmod(mode)
+    return binary
+
+
+def test_host_layout_accepts_the_installed_sandbox_copy(tmp_path: Path) -> None:
+    root = _host_root(tmp_path)
+    binary = _installed_sandbox(root)
+    layout = _host_layout(root)
+    try:
+        assert layout.sandbox_binary == binary
+        layout.check_sandbox_binary()
+    finally:
+        layout.close()
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "0755",
+        "0770",
+        "0751",
+        "a symlink",
+        "a directory",
+        "missing",
+        "a shared parent",
+        "a linked parent",
+    ],
+)
+def test_host_layout_refuses_a_sandbox_copy_other_accounts_could_change(
+    tmp_path: Path, label: str
+) -> None:
+    """The trusted user runs this binary, so it must be one no other account
+    can replace: a copy, or a directory above it, that someone else may write
+    is a way to run their code as root before the uid switch (D2)."""
+    root = _host_root(tmp_path)
+    binary = _installed_sandbox(root)
+    if label.startswith("0"):
+        binary.chmod(int(label, 8))
+    elif label == "a symlink":
+        target = binary.with_name("elsewhere")
+        binary.rename(target)
+        binary.symlink_to(target)
+    elif label == "a directory":
+        binary.unlink()
+        _mkdir(binary, 0o750)
+    elif label == "missing":
+        binary.unlink()
+    elif label == "a shared parent":
+        binary.parent.chmod(0o775)
+    else:
+        real = binary.parent.with_name("libexec-real")
+        binary.parent.rename(real)
+        binary.parent.symlink_to(real)
+
+    layout = _host_layout(root)
+    try:
+        with pytest.raises(RunError) as refusal:
+            layout.check_sandbox_binary()
+        assert refusal.value.code == "sandbox_unavailable", refusal.value.message
+        assert str(layout.sandbox_binary) in refusal.value.message
+    finally:
+        layout.close()
 
 
 def _host_logs_dir(root: Path, *, log_mode: int) -> Path:
