@@ -1164,6 +1164,15 @@ def _install_steer_claim_gate(
     RunStore.claim_steer = wrapped_claim  # type: ignore[method-assign]
 
 
+def _install_minute_scale(observer_path: Path) -> None:
+    """Make a minute of `[runs] turn_timeout` one second, so no test waits a
+    real minute (Q27)."""
+    from romper.runs import driver as driver_mod
+
+    driver_mod.SECONDS_PER_MINUTE = 1.0
+    _append_observer_line(observer_path, {"fault": "minute_scale"})
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in raw_argv:
@@ -1222,6 +1231,7 @@ def main(argv: list[str] | None = None) -> int:
             "hold_before_steer_claim",
             "hold_after_steer_claim",
             "kill_after_steer_claim",
+            "minute_scale",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -1378,6 +1388,8 @@ def main(argv: list[str] | None = None) -> int:
         if parsed.fault != "kill_after_steer_claim" and parsed.target is None:
             raise SystemExit(f"--fault {parsed.fault} requires --target RELEASE")
         _install_steer_claim_gate(parsed.observer, parsed.fault, parsed.target)
+    elif parsed.fault == "minute_scale":
+        _install_minute_scale(parsed.observer)
     else:
         if parsed.target is None:
             raise SystemExit(f"--fault {parsed.fault} requires --target")
