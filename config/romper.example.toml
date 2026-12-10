@@ -66,7 +66,13 @@ install = "all"
 # Optional encrypted backup: append config/backup.example.toml to this file.
 # All prompts, secrets and timers stay on the host.
 
-# Optional coding runs. Each [runs.repos.SLUG] table approves one repository on
+# Optional coding runs. A turn that runs longer than turn_timeout minutes (1 to
+# 1440, 120 when unset) is interrupted, and the turns queued behind it are
+# cancelled.
+# [runs]
+# turn_timeout = 120
+#
+# Each [runs.repos.SLUG] table approves one repository on
 # the host that runs may start from, with the full ref each run checks out.
 # romper run create --repo SLUG names the slug, never a path. The path must be
 # absolute, and every directory from / down to it must belong to root, be no

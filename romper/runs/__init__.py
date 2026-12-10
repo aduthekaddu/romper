@@ -14,6 +14,10 @@ if TYPE_CHECKING:
 
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_IDEMPOTENCY_KEY_LENGTH = 128
+# `[runs] turn_timeout`, in whole minutes.
+DEFAULT_TURN_TIMEOUT_MINUTES = 120
+MIN_TURN_TIMEOUT_MINUTES = 1
+MAX_TURN_TIMEOUT_MINUTES = 1440
 REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 # A worker's own thread id, as the pinned protocol shapes it.
@@ -67,6 +71,8 @@ class RunsConfig:
 
     repos: dict[str, RepoConfig]
     sandbox: SandboxConfig | None
+    # How long one turn may run, in minutes, before the driver interrupts it.
+    turn_timeout: int = DEFAULT_TURN_TIMEOUT_MINUTES
 
 
 def valid_repo_slug(value: object) -> bool:
@@ -158,6 +164,22 @@ def _parse_sandbox_table(sandbox: object) -> SandboxConfig:
     return SandboxConfig(bwrap=Path(str(bwrap)))
 
 
+def parse_turn_timeout(runs: dict[str, object]) -> int:
+    """`[runs] turn_timeout`: whole minutes from 1 to 1440, 120 when unset."""
+    value = runs.get("turn_timeout", DEFAULT_TURN_TIMEOUT_MINUTES)
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or not MIN_TURN_TIMEOUT_MINUTES <= value <= MAX_TURN_TIMEOUT_MINUTES
+    ):
+        raise RunError(
+            "invalid_config",
+            f"runs.turn_timeout must be a whole number of minutes from "
+            f"{MIN_TURN_TIMEOUT_MINUTES} to {MAX_TURN_TIMEOUT_MINUTES}",
+        )
+    return value
+
+
 def parse_runs_table(runs: object) -> dict[str, RepoConfig]:
     """Check the shape of a [runs] table, and return its repositories. Reads
     no file, so a host path passes on any machine.
@@ -168,11 +190,17 @@ def parse_runs_table(runs: object) -> dict[str, RepoConfig]:
     """
     from romper.runs.egress import parse_egress_table
 
-    if not isinstance(runs, dict) or not set(runs) <= {"repos", "egress"}:
+    if not isinstance(runs, dict) or not set(runs) <= {
+        "repos",
+        "egress",
+        "turn_timeout",
+    }:
         raise RunError(
-            "invalid_config", "[runs] may contain only [runs.repos] and [runs.egress]"
+            "invalid_config",
+            "[runs] may contain only turn_timeout, [runs.repos] and [runs.egress]",
         )
     parse_egress_table(runs)
+    parse_turn_timeout(runs)
     if "repos" not in runs:
         raise RunError(
             "invalid_config", "[runs.repos] must declare at least one repository"
@@ -629,6 +657,7 @@ def load_host_config(layout: "RunsLayout") -> RunsConfig:
             for slug, repo in parse_runs_table(data["runs"]).items()
         },
         sandbox=None,
+        turn_timeout=parse_turn_timeout(data["runs"]),
     )
 
 
@@ -673,6 +702,7 @@ def load_local_config(
             slug: _local_repo(layout, local_root, repo) for slug, repo in repos.items()
         },
         sandbox=None if sandbox is None else _parse_sandbox_table(sandbox),
+        turn_timeout=parse_turn_timeout(runs),
     )
 
 

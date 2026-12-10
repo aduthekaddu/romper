@@ -262,6 +262,51 @@ def test_config_refuses_missing_short_or_head_base_ref(
     )
 
 
+def test_config_refuses_bad_turn_timeout(local_root: Path, run_daemon) -> None:
+    """`[runs] turn_timeout` is a whole number of minutes from 1 to 1440. Any
+    other value is refused with the key named, before anything is stored;
+    both ends of the range are accepted."""
+    repo = local_root / "repos" / "scratch"
+    main_sha = _seed_scratch_repo(repo, ceiling=local_root)
+    repo_keys = {"path": str(repo), "base_ref": "refs/heads/main"}
+
+    def write(turn_timeout: str) -> Path:
+        config = _write_config(local_root, {"scratch": repo_keys})
+        config.write_text(
+            f"[runs]\nturn_timeout = {turn_timeout}\n\n{config.read_text('utf-8')}",
+            encoding="utf-8",
+        )
+        return config
+
+    refused = ("0", "1441", "-5", "1.5", '"120"', "true", "[1]")
+    outcomes: dict[str, object] = {}
+    for value in refused:
+        result, payload = _create(local_root, write(value), "scratch")
+        message = payload.get("message")
+        outcomes[value] = {
+            "returncode": result.returncode,
+            "error": payload.get("error"),
+            "names the key": isinstance(message, str)
+            and "runs.turn_timeout" in message,
+        }
+    assert outcomes == {
+        value: {"returncode": 1, "error": "invalid_config", "names the key": True}
+        for value in refused
+    }
+    _assert_no_run_state(local_root)
+    assert not (local_root / "logs").exists()
+
+    for value in ("1", "1440"):
+        config = write(value)
+        daemon = run_daemon(local_root, config)
+        assert daemon.notify == "READY=1", daemon.output()
+        result, payload = _create(local_root, config, "scratch")
+        assert _outcome(result, payload) == _completed("scratch", main_sha), (
+            _cli_output(result)
+        )
+        assert daemon.stop() == 0, daemon.output()
+
+
 def test_create_refuses_base_ref_missing_from_repo(
     local_root: Path, run_daemon
 ) -> None:
