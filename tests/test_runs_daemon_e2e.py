@@ -612,9 +612,25 @@ def test_store_refuses_unknown_schema_version(
     assert db_path.read_bytes() == before
 
 
-def _plant_store_with_hot_wal(seed_dir: Path, database: Path, *, version: int) -> None:
+def _header_schema_version(database: Path) -> int:
+    """The schema version the database file's own header names, which is the
+    one its last checkpoint wrote."""
+    with open(database, "rb") as handle:
+        header = handle.read(100)
+    return int.from_bytes(header[60:64], "big")
+
+
+def _plant_store_with_hot_wal(
+    seed_dir: Path,
+    database: Path,
+    *,
+    version: int,
+    logged_version: int | None = None,
+) -> None:
     """Write a runs database at `version` whose write-ahead log still holds a
-    committed change, as a killed writer leaves one."""
+    committed change, as a killed writer leaves one. With `logged_version` that
+    change is the schema version itself, so the log carries a version the
+    header does not, as a killed migration leaves one."""
     seed_dir.mkdir(parents=True)
     seed = seed_dir / "runs.sqlite3"
     conn = sqlite3.connect(seed)
@@ -632,7 +648,10 @@ def _plant_store_with_hot_wal(seed_dir: Path, database: Path, *, version: int) -
     writer = sqlite3.connect(seed)
     try:
         reader.execute("SELECT COUNT(*) FROM runs").fetchone()
-        writer.execute("UPDATE runs SET repo = 'other'")
+        if logged_version is None:
+            writer.execute("UPDATE runs SET repo = 'other'")
+        else:
+            writer.execute(f"PRAGMA user_version = {logged_version}")
         writer.commit()
         writer.close()
         # The reader holds the log open, so the writer's close left it there.
@@ -679,6 +698,57 @@ def test_store_refuses_an_unknown_schema_version_before_recovering_its_wal(
     assert _observer_lines(observer) == [
         {"fault": "readonly_recovery", "open_calls": 1}
     ], "a store of an unknown version was opened for writing"
+    assert db_path.read_bytes() == before
+    assert wal_path.read_bytes() == wal_before
+
+
+def test_store_refuses_a_schema_version_its_wal_alone_carries(
+    runs_env: LocalRunsEnv, tmp_path: Path
+) -> None:
+    """A database header names the version of its last checkpoint, so a killed
+    migration can leave a newer version in the log alone. The read that would
+    rebuild the log index also checkpoints it, which writes that version into
+    the database this romper has to leave exactly as it found it (B6), so what
+    the log carries is read before anything opens the database for writing."""
+    runs_env.state_dir.mkdir(mode=0o700)
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    wal_path = db_path.with_name(f"{db_path.name}-wal")
+    _plant_store_with_hot_wal(tmp_path / "seed", db_path, version=1, logged_version=2)
+    assert _header_schema_version(db_path) == 1, "the header must still read 1"
+    before, wal_before = db_path.read_bytes(), wal_path.read_bytes()
+
+    observer = tmp_path / "readonly-recovery.jsonl"
+    listed = subprocess.run(
+        [
+            *_fault_launcher("readonly_recovery", observer),
+            "run",
+            "list",
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert (listed.returncode, _error_code(listed)) == (1, "store_unavailable"), (
+        _cli_output(listed)
+    )
+    assert _observer_lines(observer) == [
+        {"fault": "readonly_recovery", "open_calls": 1}
+    ], "a store whose log carries an unknown version was opened for writing"
+    assert db_path.read_bytes() == before
+    assert wal_path.read_bytes() == wal_before
+
+    # A create opens the store to write it, and the open that writes it
+    # checkpoints the log on its way out, so it has to refuse first as well.
+    with _held_daemon_lock(runs_env):
+        created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-WAL-VERSION"))
+    assert (created.returncode, _error_code(created)) == (1, "store_unavailable"), (
+        _cli_output(created)
+    )
     assert db_path.read_bytes() == before
     assert wal_path.read_bytes() == wal_before
 

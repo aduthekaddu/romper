@@ -8,6 +8,7 @@ The daemon applies the same rule table here as a restart applies after a crash
 import json
 import os
 import signal
+import subprocess
 import time
 from pathlib import Path
 
@@ -48,6 +49,9 @@ pytest_plugins = ["test_runs_core_e2e"]
 # A shutdown that settles one held run has nothing to wait for but the worker
 # and one snapshot, so it must not come near the 60 s budget.
 PROMPT_SHUTDOWN_SECONDS = 30.0
+# What a stop gets when the fault driver has shortened its budget to 5 s: long
+# enough to cover a slow host, far short of the 60 s hold it is racing.
+BUDGET_EXIT_SECONDS = 20.0
 # What a row records about one particular run, rather than about its ending.
 VOLATILE_COLUMNS = frozenset(
     {
@@ -319,6 +323,101 @@ def test_sigterm_during_recovery_reports_stopping_without_finishing_it(
         payload = _show(runs_env, run_id)
         assert payload["state"] == "interrupted", payload
         assert payload["snapshot_status"] == "verified", payload
+
+
+def _crashed_run_with_a_worktree_to_capture(runs_env: LocalRunsEnv, run_daemon) -> str:
+    """A run left active by a dead daemon, with work on disk, so the next
+    start has a worktree to capture for it."""
+    _seed_hold_scratch_repo(runs_env)
+    first = _start(run_daemon, runs_env)
+    assert first.notify == "READY=1", first.output()
+    run_id = _start_background_run(runs_env, "SYNTHETIC-SHUTDOWN-IN-CAPTURE")
+    pids = _wait_for_hold_ready(runs_env, run_id)
+    _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+    os.kill(first.proc.pid, signal.SIGKILL)
+    first.proc.wait(timeout=CLI_TIMEOUT_SECONDS)
+    assert _wait_group_gone(pids, timeout=CLI_TIMEOUT_SECONDS) == []
+    return run_id
+
+
+def test_sigterm_reports_stopping_while_a_capture_still_runs(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A stop reports STOPPING=1 when it is asked to stop, not when the daemon
+    next comes up for air. A capture of the start this stop interrupted is
+    still running here, and the report does not wait for it: the unit's stop
+    timeout runs from the signal, so what the daemon reports has to as well."""
+    run_id = _crashed_run_with_a_worktree_to_capture(runs_env, run_daemon)
+
+    observer = tmp_path / "hold-each-capture.jsonl"
+    release = tmp_path / "release-capture"
+    second = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("hold_each_capture", observer, release),
+        expect_ready=False,
+    )
+    _wait_for_observer_line(observer, {"fault": "hold_each_capture", "calls": 1})
+    os.kill(second.proc.pid, signal.SIGTERM)
+    second.wait_for_notify("STOPPING=1", timeout=CLI_TIMEOUT_SECONDS)
+    assert second.notified == ["STOPPING=1"], second.output()
+    # Nothing has been settled: the capture this stop interrupted is still
+    # held, and this daemon never served.
+    assert _row(runs_env, run_id)["state"] == "running", _row(runs_env, run_id)
+    assert _recovery_records(runs_env) == []
+
+    release.with_name(f"{release.name}.1").touch()
+    assert second.proc.wait(timeout=SHUTDOWN_TIMEOUT_SECONDS) == 0, second.output()
+    payload = _show(runs_env, run_id)
+    assert payload["state"] == "interrupted", payload
+    assert payload["snapshot_status"] == "verified", payload
+
+
+def test_sigterm_exits_in_budget_while_a_capture_outlasts_it(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A capture that outlasts the whole budget does not hold the stop past it.
+
+    One capture waits on a worker's files, a walker and several git calls, and
+    no sum of their own limits fits a 60 s budget. So the budget is what ends
+    the stop: the daemon exits 0 inside it and leaves the run it did not
+    settle active for the next start, which settles it by the same table
+    (invariant 5). The gate here shortens the budget and holds the capture
+    past it.
+    """
+    run_id = _crashed_run_with_a_worktree_to_capture(runs_env, run_daemon)
+
+    observer = tmp_path / "hold-capture-past-budget.jsonl"
+    gated = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("hold_capture_past_budget", observer),
+        expect_ready=False,
+    )
+    _wait_for_observer_line(observer, {"fault": "hold_capture_past_budget", "calls": 1})
+    began = time.monotonic()
+    os.kill(gated.proc.pid, signal.SIGTERM)
+    try:
+        code: int | None = gated.proc.wait(timeout=BUDGET_EXIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        code = None
+    assert code == 0, (
+        f"the stop did not finish inside {BUDGET_EXIT_SECONDS} s: {gated.output()}"
+    )
+    assert time.monotonic() - began < BUDGET_EXIT_SECONDS, gated.output()
+    gated.wait_for_notify("STOPPING=1")
+
+    row = _row(runs_env, run_id)
+    assert row["state"] == "running", row
+    assert row["revision_sha"] is None, row
+    assert _recovery_records(runs_env) == [], "a stop out of budget settled a run"
+
+    second = _start(run_daemon, runs_env)
+    assert second.notify == "READY=1", second.output()
+    payload = _show(runs_env, run_id)
+    assert payload["state"] == "interrupted", payload
+    assert payload["snapshot_status"] == "verified", payload
+    assert _latest_ref(runs_env, run_id) == payload["revision_sha"]
 
 
 def test_sigterm_kills_a_worker_that_ignores_cancel(

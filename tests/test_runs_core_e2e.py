@@ -3112,6 +3112,18 @@ def _cleanup_test_popen(proc: subprocess.Popen[str]) -> tuple[str, str]:
         return proc.communicate(timeout=5.0)
 
 
+def _end_cli_if_running(proc: subprocess.Popen[str] | None) -> None:
+    """End a CLI that a failing test left running.
+
+    A test that spawns a command and then fails before it waits for it never
+    reaches the wait that would end it, so the command outlives the test. This
+    belongs in the handler of every such test: a failure must leave no process
+    of its own behind either.
+    """
+    if proc is not None and proc.poll() is None:
+        _cleanup_test_popen(proc)
+
+
 def test_local_lifecycle_review_stop_drains_fixture_and_child_before_snapshot(
     runs_env: LocalRunsEnv,
 ) -> None:
@@ -3604,6 +3616,9 @@ def test_stop_during_starting_settles_the_run_and_its_create(
             f"stop gave up on a starting run after {SLOW_STARTUP_SECONDS} s:\n"
             f"{_cli_output(_finish_cli(stopper))}"
         )
+    except BaseException:
+        _end_cli_if_running(stopper)
+        raise
     finally:
         release.touch()
 
@@ -4593,8 +4608,7 @@ def test_replay_returns_the_existing_run_and_wait_follows_it(
             run_id
         ]
     finally:
-        if waiter is not None and waiter.poll() is None:
-            _cleanup_test_popen(waiter)
+        _end_cli_if_running(waiter)
         _kill_leftover_group(pids)
 
 

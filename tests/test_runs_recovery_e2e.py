@@ -5,6 +5,7 @@ import os
 import shutil
 import signal
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from test_runs_core_e2e import (
     LocalRunsEnv,
     _cli_output,
     _cli_payload,
+    _end_cli_if_running,
     _fault_launcher,
     _finish_cli,
     _git_store,
@@ -44,6 +46,10 @@ pytest_plugins = ["test_runs_core_e2e"]
 LATEST_REF = "refs/romper/latest"
 SENTINEL = "SYNTHETIC-OUTSIDE-SECRET"
 RECOVERY_WAIT_SECONDS = 60.0
+# How long a stop that can commit gets to commit. A stop held off by a settle's
+# own write transaction waits this long instead, which is the point of the test
+# that uses it.
+STOP_COMMIT_SECONDS = 2.0
 
 
 @pytest.fixture
@@ -217,6 +223,7 @@ def test_restart_settles_stopping_run_as_stopped(
         assert _wait_group_gone(pids, timeout=CLI_TIMEOUT_SECONDS) == []
         stopped = _finish_cli(stop)
     finally:
+        _end_cli_if_running(stop)
         _kill_leftover_group(pids)
     assert stopped.returncode == 1, _cli_output(stopped)
     assert _json_payload(stopped)["error"] == "worker_unavailable"
@@ -381,6 +388,9 @@ def test_restart_settles_a_stop_that_arrives_while_it_captures(
         assert _row(runs_env, run_id)["state"] == "running", _row(runs_env, run_id)
         stop = _spawn_cli(runs_env, _run_id_args(runs_env, "stop", run_id))
         _wait_for_run_state(runs_env, run_id, frozenset({"stopping"}))
+    except BaseException:
+        _end_cli_if_running(stop)
+        raise
     finally:
         release.with_name(f"{release.name}.1").touch()
 
@@ -486,6 +496,104 @@ def test_restart_clears_refs_a_killed_recovery_left_when_it_fails_closed(
         "a failed run kept the refs of a snapshot no row names"
     )
     assert SENTINEL.encode("utf-8") not in _all_objects(runs_env, snapshots_git)
+
+
+def test_restart_fails_a_run_whose_stale_refs_it_cannot_clear(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """Refs a killed settle left are refs no row may name. When git refuses to
+    delete them, the run still fails closed, and the reason it records says the
+    refs are still there instead of reading like a settle that cleaned up."""
+    run_id, staged = _killed_after_publishing(runs_env, run_daemon, tmp_path)
+
+    observer = tmp_path / "clear-refs-fails.jsonl"
+    second = _start(
+        run_daemon, runs_env, launcher=_fault_launcher("clear_refs_fails", observer)
+    )
+    assert second.notify == "READY=1", second.output()
+    assert _observer_lines(observer) == [{"fault": "clear_refs_fails"}]
+
+    payload = _show(runs_env, run_id)
+    assert payload["state"] == "failed", payload
+    assert payload["snapshot_status"] == "failed", payload
+    assert payload["resumable"] is False, payload
+    assert payload["revision_sha"] is None, payload
+    assert _finished_event(payload) == {
+        "status": "failed",
+        "reason": "snapshot_refs_stale",
+        "snapshot_status": "failed",
+    }
+    assert [
+        (record["outcome"], record.get("reason"))
+        for record in _recovery_records(runs_env)
+    ] == [("failed", "snapshot_refs_stale")]
+    # The refs are still there, which is what that reason says about them.
+    snapshots_git = _run_dir(runs_env, run_id) / "snapshots.git"
+    assert (
+        _git_store(runs_env, snapshots_git, "rev-parse", "--verify", LATEST_REF).strip()
+        == staged
+    )
+
+
+def test_recovery_records_the_one_outcome_its_row_takes(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """One settle writes one audit record, and that record names the state the
+    row took.
+
+    A stop can commit in the moment between what a settle decided and the
+    guarded write that lands it, which sends the settle back to decide again. A
+    settle that recorded its first decision would then say one run ended twice,
+    in two different ways, and only one of them would be in the store.
+    """
+    _seed_hold_scratch_repo(runs_env)
+    first = _start(run_daemon, runs_env)
+    assert first.notify == "READY=1", first.output()
+    run_id = _start_background_run(runs_env, "SYNTHETIC-RECOVERY-AUDIT-RACE")
+    pids = _wait_for_hold_ready(runs_env, run_id)
+    _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+    _crash(first)
+    assert _wait_group_gone(pids, timeout=CLI_TIMEOUT_SECONDS) == []
+
+    observer = tmp_path / "hold-after-recovery-audit.jsonl"
+    release = tmp_path / "release-audit"
+    stop: subprocess.Popen[str] | None = None
+    second = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("hold_after_recovery_audit", observer, release),
+        expect_ready=False,
+    )
+    try:
+        _wait_for_observer_line(
+            observer,
+            {
+                "fault": "hold_after_recovery_audit",
+                "outcome": "interrupted",
+                "run_id": run_id,
+            },
+        )
+        stop = _spawn_cli(runs_env, _run_id_args(runs_env, "stop", run_id))
+        # A stop that can commit here commits at once. One that cannot is
+        # waiting on the settle's own write, which is what keeps the two in
+        # step.
+        time.sleep(STOP_COMMIT_SECONDS)
+    except BaseException:
+        _end_cli_if_running(stop)
+        raise
+    finally:
+        release.touch()
+
+    assert second.read_notify(CLI_TIMEOUT_SECONDS) == "READY=1", second.output()
+    # The stop's own answer depends on which side of the settle it landed on,
+    # and either is allowed. What is not allowed is two endings for one run.
+    _finish_cli(stop)
+    row = _row(runs_env, run_id)
+    assert row["state"] in {"interrupted", "stopped"}, row
+    assert [
+        (record["action"], record["outcome"]) for record in _recovery_records(runs_env)
+    ] == [("recover", row["state"])], _recovery_records(runs_env)
+    assert _finished_event(_show(runs_env, run_id))["status"] == row["state"]
 
 
 def test_restart_runs_runs_left_queued(runs_env: LocalRunsEnv, run_daemon) -> None:
