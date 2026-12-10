@@ -801,6 +801,25 @@ def _install_hold_before_migrate(observer_path: Path, release: Path) -> None:
     RunStore.prepare_store = wrapped  # type: ignore[method-assign]
 
 
+def _install_hold_resume_check(observer_path: Path, release: Path) -> None:
+    """Hold each check of a resumed checkout until the release file exists,
+    then run the check."""
+    import time
+
+    from romper.runs import worktree as worktree_mod
+
+    original_check = worktree_mod.check_resumed_worktree
+
+    def wrapped_check(*args: object, **kwargs: object) -> None:
+        _append_observer_line(observer_path, {"fault": "hold_resume_check"})
+        deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        original_check(*args, **kwargs)
+
+    worktree_mod.check_resumed_worktree = wrapped_check
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in raw_argv:
@@ -842,6 +861,7 @@ def main(argv: list[str] | None = None) -> int:
             "schema_race",
             "kill_in_migration",
             "hold_before_migrate",
+            "hold_resume_check",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -935,6 +955,10 @@ def main(argv: list[str] | None = None) -> int:
                 "--fault hold_before_migrate requires --target RELEASE_FILE"
             )
         _install_hold_before_migrate(parsed.observer, parsed.target)
+    elif parsed.fault == "hold_resume_check":
+        if parsed.target is None:
+            raise SystemExit("--fault hold_resume_check requires --target RELEASE_FILE")
+        _install_hold_resume_check(parsed.observer, parsed.target)
     else:
         if parsed.target is None:
             raise SystemExit(f"--fault {parsed.fault} requires --target")
