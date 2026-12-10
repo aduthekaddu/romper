@@ -15,12 +15,14 @@ import pytest
 from conftest import CLI_TIMEOUT_SECONDS, SHUTDOWN_TIMEOUT_SECONDS
 from test_runs_core_e2e import (
     FIXTURE_PARTIAL_FILE,
+    STUBBORN_HOLD,
     LocalRunsEnv,
     _cli_output,
     _cli_payload,
     _create_args,
     _fault_launcher,
     _git_store,
+    _kill_leftover_group,
     _observer_lines,
     _ref_exists,
     _seed_hold_scratch_repo,
@@ -141,7 +143,8 @@ def test_sigterm_leaves_queued_runs_for_next_start(
     runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:
     """A stop claims nothing more and settles nothing that never started: a
-    queued run waits, untouched, for the next daemon to claim it."""
+    queued run waits, untouched, for the next daemon to claim it, and so does
+    a run claimed as the stop arrived, because no worker ever started."""
     observer = tmp_path / "hold-after-claim.jsonl"
     release = tmp_path / "release-the-claim"
     gated = _start(
@@ -165,30 +168,135 @@ def test_sigterm_leaves_queued_runs_for_next_start(
     assert gated.proc.wait(timeout=SHUTDOWN_TIMEOUT_SECONDS) == 0, gated.output()
     gated.wait_for_notify("STOPPING=1")
 
-    queued = _show(runs_env, queued_id)
-    assert queued["state"] == "queued", queued
-    assert queued["snapshot_status"] == "pending", queued
-    assert [event["type"] for event in queued["events"]] == ["run.queued"], queued
-    assert not _run_dir(runs_env, queued_id).exists(), "nothing was built for it"
-
-    # The claimed run never reached a ready worktree, so the table fails it.
-    claimed = _show(runs_env, claimed_id)
-    assert claimed["state"] == "failed", claimed
-    assert claimed["snapshot_status"] == "failed", claimed
-    assert claimed["resumable"] is False, claimed
-    assert _finished_event(claimed) == {
-        "status": "failed",
-        "reason": "daemon_stopping",
-        "snapshot_status": "failed",
-    }
-    assert [record["outcome"] for record in _recovery_records(runs_env)] == ["failed"]
+    for run_id in (queued_id, claimed_id):
+        waiting = _show(runs_env, run_id)
+        assert waiting["state"] == "queued", waiting
+        assert waiting["snapshot_status"] == "pending", waiting
+        assert [event["type"] for event in waiting["events"]] == ["run.queued"], waiting
+        assert not _run_dir(runs_env, run_id).exists(), "nothing was built for it"
+    # Nothing was settled, so the stop recorded no settlement either.
+    assert _recovery_records(runs_env) == []
 
     second = _start(run_daemon, runs_env)
     assert second.notify == "READY=1", second.output()
-    ran = _wait_for_run_state(
-        runs_env, queued_id, frozenset({"completed"}), timeout=RECOVERY_WAIT_SECONDS
+    for run_id in (queued_id, claimed_id):
+        ran = _wait_for_run_state(
+            runs_env, run_id, frozenset({"completed"}), timeout=RECOVERY_WAIT_SECONDS
+        )
+        assert ran["snapshot_status"] == "verified", ran
+
+
+def test_sigterm_exits_in_budget_with_a_run_thread_still_held(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A run thread stuck in its capture does not hold the stop up: the daemon
+    exits 0 inside the budget and leaves that run active for the next start,
+    which settles it with the same table (invariant 5)."""
+    observer = tmp_path / "hold-each-capture.jsonl"
+    release = tmp_path / "release-capture"
+    gated = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("hold_each_capture", observer, release),
     )
-    assert ran["snapshot_status"] == "verified", ran
+    assert gated.notify == "READY=1", gated.output()
+    run_id = _start_background_run(runs_env, "SYNTHETIC-SHUTDOWN-HELD-THREAD")
+    # The worker has finished its turn, and its thread is held in the capture.
+    _wait_for_observer_line(observer, {"fault": "hold_each_capture", "calls": 1})
+    assert _row(runs_env, run_id)["state"] == "running", _row(runs_env, run_id)
+
+    began = time.monotonic()
+    assert gated.stop() == 0, gated.output()
+    assert time.monotonic() - began < PROMPT_SHUTDOWN_SECONDS, gated.output()
+    gated.wait_for_notify("STOPPING=1")
+    row = _row(runs_env, run_id)
+    assert row["state"] == "running", row
+    assert row["revision_sha"] is None, row
+
+    second = _start(run_daemon, runs_env)
+    assert second.notify == "READY=1", second.output()
+    payload = _show(runs_env, run_id)
+    assert payload["state"] == "interrupted", payload
+    assert payload["snapshot_status"] == "verified", payload
+    assert _latest_ref(runs_env, run_id) == payload["revision_sha"]
+
+
+def test_sigterm_during_recovery_reports_stopping_without_finishing_it(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A stop that arrives while a start is recovering ends that pass: the
+    daemon reports STOPPING=1 without recovering the runs it will never
+    serve, and its budget starts there."""
+    _seed_hold_scratch_repo(runs_env)
+    first = _start(run_daemon, runs_env)
+    assert first.notify == "READY=1", first.output()
+    run_ids = [
+        _start_background_run(runs_env, f"SYNTHETIC-SHUTDOWN-IN-RECOVERY-{index}")
+        for index in range(2)
+    ]
+    pids = [_wait_for_hold_ready(runs_env, run_id) for run_id in run_ids]
+    for run_id in run_ids:
+        _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+    os.kill(first.proc.pid, signal.SIGKILL)
+    first.proc.wait(timeout=CLI_TIMEOUT_SECONDS)
+    for group in pids:
+        assert _wait_group_gone(group, timeout=CLI_TIMEOUT_SECONDS) == []
+
+    observer = tmp_path / "hold-each-capture.jsonl"
+    release = tmp_path / "release-capture"
+    second = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("hold_each_capture", observer, release),
+        expect_ready=False,
+    )
+    _wait_for_observer_line(observer, {"fault": "hold_each_capture", "calls": 1})
+    os.kill(second.proc.pid, signal.SIGTERM)
+    # Let the first run's recovery finish. The capture of the second run is
+    # held until this test releases it below, so a stop that waited for the
+    # rest of the recovery pass could not report STOPPING=1 here at all.
+    release.with_name(f"{release.name}.1").touch()
+    second.wait_for_notify("STOPPING=1", timeout=CLI_TIMEOUT_SECONDS)
+    # Readiness never came: this daemon served nothing.
+    assert second.notified == ["STOPPING=1"], second.output()
+
+    release.with_name(f"{release.name}.2").touch()
+    assert second.proc.wait(timeout=SHUTDOWN_TIMEOUT_SECONDS) == 0, second.output()
+    for run_id in run_ids:
+        payload = _show(runs_env, run_id)
+        assert payload["state"] == "interrupted", payload
+        assert payload["snapshot_status"] == "verified", payload
+
+
+def test_sigterm_kills_a_worker_that_ignores_cancel(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """A worker that ignores every hint to leave is killed by its own run
+    thread, so the stop still settles the run and exits 0."""
+    _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
+    pids: dict[str, int] | None = None
+    try:
+        served = _start(run_daemon, runs_env)
+        assert served.notify == "READY=1", served.output()
+        run_id = _start_background_run(runs_env, "SYNTHETIC-SHUTDOWN-STUBBORN")
+        pids = _wait_for_hold_ready(runs_env, run_id)
+        _wait_for_run_state(runs_env, run_id, frozenset({"running"}))
+        # The worker outlives a SIGTERM of its own, so only a kill ends it.
+        assert _wait_group_gone(pids, timeout=1.0) != [], pids
+
+        began = time.monotonic()
+        assert served.stop() == 0, served.output()
+        assert time.monotonic() - began < PROMPT_SHUTDOWN_SECONDS, served.output()
+        assert _wait_group_gone(pids, timeout=CLI_TIMEOUT_SECONDS) == [], (
+            f"the stubborn worker group {pids} outlived the stop"
+        )
+        payload = _show(runs_env, run_id)
+        assert payload["state"] == "interrupted", payload
+        assert payload["snapshot_status"] == "verified", payload
+        assert payload["resumable"] is True, payload
+        assert _latest_ref(runs_env, run_id) == payload["revision_sha"]
+    finally:
+        _kill_leftover_group(pids)
 
 
 def test_sigterm_and_crash_settle_runs_the_same_way(

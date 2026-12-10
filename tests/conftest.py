@@ -1,5 +1,6 @@
 """Shared fixtures for the runs tests."""
 
+import json
 import os
 import shutil
 import signal
@@ -20,6 +21,8 @@ CLI_TIMEOUT_SECONDS = 30.0
 # that for a graceful stop is waiting for something that will never come.
 SHUTDOWN_TIMEOUT_SECONDS = 75.0
 ACTIVE_RUN_STATES = frozenset({"queued", "starting", "running", "stopping"})
+# What the bundled fixture writes about itself when it holds a turn open.
+HOLD_READY_FILE = "fixture-hold-ready.txt"
 
 
 def romper_executable() -> str:
@@ -83,6 +86,35 @@ class RunDaemon:
         return self.proc.wait(timeout=timeout)
 
 
+def _recorded_worker_groups(local_root: Path) -> list[int]:
+    """Every process group a fixture of this root reported for itself."""
+    groups = []
+    for marker in local_root.rglob(HOLD_READY_FILE):
+        try:
+            reported = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        pgid = reported.get("pgid") if isinstance(reported, dict) else None
+        if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0:
+            groups.append(pgid)
+    return groups
+
+
+def _kill_worker_group(pgid: int) -> bool:
+    """Kill a worker group that is still alive, and say whether one was.
+
+    The group's leader is the worker itself, so a group whose leader is gone
+    or has been replaced is not this worker's and is never signalled.
+    """
+    try:
+        if os.getpgid(pgid) != pgid:
+            return False
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
 def assert_no_per_run_lock(local_root: Path) -> None:
     """No run takes an owner lock. The daemon lock alone says who owns a run,
     and a run's worker.lock only says whether its worker can still write, so
@@ -106,7 +138,11 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
     started: list[tuple[RunDaemon, Path]] = []
 
     def start(
-        local_root: Path, config: Path, *, launcher: Sequence[str] = ()
+        local_root: Path,
+        config: Path,
+        *,
+        launcher: Sequence[str] = (),
+        expect_ready: bool = True,
     ) -> RunDaemon:
         name = str(len(started))
         notify_path = work / f"{name}.sock"
@@ -135,6 +171,11 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
             )
         daemon = RunDaemon(proc, None, Path(out.name), Path(err.name), sock)
         started.append((daemon, local_root))
+        if not expect_ready:
+            # A test that holds this daemon before it can report anything
+            # reads the socket itself, rather than waiting for a message it
+            # has arranged never to come.
+            return daemon
         deadline = time.monotonic() + READY_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             daemon.notify = daemon.read_notify(0.1)
@@ -151,8 +192,19 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
                 except subprocess.TimeoutExpired:
                     daemon.proc.kill()
                     daemon.proc.wait(timeout=CLI_TIMEOUT_SECONDS)
+        # No worker may outlive the daemon that started it, and killing the
+        # daemon alone does not end one: each worker runs in its own session.
+        # Every daemon of every root has stopped by now, so a group still
+        # alive here is one no stop reached.
+        outlived = [
+            pgid
+            for _, local_root in started
+            for pgid in _recorded_worker_groups(local_root)
+            if _kill_worker_group(pgid)
+        ]
         for _, local_root in started:
             assert_no_per_run_lock(local_root)
+        assert outlived == [], f"worker groups outlived their daemon: {outlived}"
     finally:
         for daemon, _ in started:
             daemon.sock.close()
