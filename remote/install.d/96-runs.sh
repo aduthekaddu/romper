@@ -20,9 +20,9 @@ bwrap=/usr/bin/bwrap
 sandbox=/opt/romper/libexec/romper-run-bwrap
 
 # A record of the path is not proof that the thing at it is still the one
-# romper made. A link sends the next write or the next policy load somewhere
-# else, and a second hard link shares the file a chmod or chown would change.
-# Every check below refuses rather than touch what romper did not create.
+# romper made: a link sends the next write or the next policy load somewhere
+# else. Every check below refuses rather than touch what romper did not
+# create.
 
 # plain_file PATH succeeds when nothing is at PATH or a regular file is, and
 # fails for a link, a directory or anything else setup must not replace.
@@ -30,10 +30,6 @@ plain_file() { [[ ! -L $1 && (! -e $1 || -f $1) ]]; }
 
 # plain_dir PATH succeeds when nothing is at PATH or a directory is.
 plain_dir() { [[ ! -L $1 && (! -e $1 || -d $1) ]]; }
-
-# one_name PATH succeeds when PATH is the file's only name, so a chmod or
-# chown of PATH cannot reach a file romper did not create.
-one_name() { [[ $(stat -c '%h' "$1") == 1 ]]; }
 
 id -u romper-run >/dev/null 2>&1 ||
   die 'the romper-run account is missing, so coding runs have no account to run as. Run setup again to create it.'
@@ -49,7 +45,8 @@ own "$state"
 if [[ -e $audit || -L $audit ]]; then
   owned "$audit" || die "$audit exists but romper did not create it."
   plain_file "$audit" || die "$audit must be a regular file."
-  one_name "$audit" ||
+  # A second hard link shares the file the chown and chmod below would change.
+  [[ $(stat -c '%h' "$audit") == 1 ]] ||
     die "$audit has a second name on this host, so romper will not set its owner or mode. Remove the other name, then run setup again."
 else
   install -o root -g root -m 0600 /dev/null "$audit"
