@@ -62,13 +62,21 @@ sleep() { printf 'sleep\n' >> "$T/calls"; }
 """
 
 # The stand-in for systemctl in install.sh's and uninstall.sh's own stop hooks.
-# It answers LoadState from $LOAD and is-active from the $T/active marker, and
-# a stop ends the daemon unless $STAYS_ACTIVE says it will not go.
+# It answers LoadState from $LOAD and is-active from the $T/active marker, in
+# systemd's own words and with its own exit codes, and a stop ends the daemon
+# unless $STAYS_ACTIVE says it will not go. With $QUERY_FAILS the is-active
+# query itself fails the way it does when systemd cannot be reached: nothing on
+# stdout and exit 1, whatever the daemon is doing.
 SYSTEMCTL_STUB = r"""
 systemctl() {
   printf 'systemctl %s\n' "$*" >> "$T/calls"
   if [[ ${3:-} == LoadState ]]; then printf '%s\n' "$LOAD"; return 0; fi
-  if [[ $1 == is-active ]]; then [[ -e $T/active ]]; return; fi
+  if [[ $1 == is-active ]]; then
+    ((!QUERY_FAILS)) || return 1
+    if [[ -e $T/active ]]; then printf 'active\n'; return 0; fi
+    printf 'inactive\n'
+    return 3
+  fi
   if [[ $1 == stop ]]; then
     ((STAYS_ACTIVE)) || rm -f "$T/active"
     ((!STOP_FAILS)) || return 1
@@ -338,15 +346,21 @@ def test_runs_install_refuses_a_linked_runtime_directory(tmp_path):
     assert not any(line.startswith(("unit ", "systemctl ")) for line in calls(tmp_path))
 
 
-def test_runs_install_starts_the_daemon_over_an_empty_runtime_directory(tmp_path):
+def test_runs_install_refuses_an_empty_runtime_directory_it_did_not_create(tmp_path):
+    """install.sh stopped an earlier run daemon and systemd took its runtime
+    directory with it, so an empty directory at that path is another program's.
+    Starting the unit over it would set its owner and mode and delete it on the
+    next stop, which romper does to nothing it did not create."""
     runtime = tmp_path / "runtime" / "romper-runs"
     runtime.mkdir(parents=True)
 
     result = run_installer(tmp_path)
 
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 1
+    assert str(runtime) in result.stderr
     assert runtime.is_dir()
-    assert "systemctl restart romper-runs.service" in calls(tmp_path)
+    assert not (tmp_path / "libexec").exists()
+    assert not any(line.startswith(("unit ", "systemctl ")) for line in calls(tmp_path))
 
 
 @pytest.mark.parametrize("stage", ["active", "listing"])
@@ -379,6 +393,7 @@ def run_wheel_install(
     active: bool = True,
     stop_fails: bool = False,
     stays_active: bool = False,
+    query_fails: bool = False,
 ) -> subprocess.CompletedProcess:
     """Run install.sh's wheel step, from the uv check to the romper link.
 
@@ -387,6 +402,7 @@ def run_wheel_install(
     the daemon still owns the runs. A stop ends the daemon unless
     `stays_active`, so `stop_fails` with no `stays_active` is the error an
     unloaded unit can report after its process has already gone.
+    `query_fails` is systemd answering nothing about the state at all.
     """
     uv_version = next(
         line.split("=", 1)[1]
@@ -410,10 +426,12 @@ def run_wheel_install(
     fragment = source[start : source.index("ln -sfn ")].replace("/opt/romper", str(opt))
     if active:
         (tmp_path / "active").touch()
+    # The real lib.sh, for the helpers the hook calls, with the stubs below it.
     program = (
-        "set -euo pipefail\n"
+        f"set -euo pipefail\nsource {ROOT / 'remote/lib.sh'}\n"
         f"T={tmp_path}\nstage={stage}\nUV_VERSION={uv_version}\nLOAD={load}\n"
         f"STOP_FAILS={int(stop_fails)}\nSTAYS_ACTIVE={int(stays_active)}\n"
+        f"QUERY_FAILS={int(query_fails)}\n"
         'log() { printf "%s\\n" "$*" >> "$T/log"; }\n'
         'die() { printf "romper: %s\\n" "$*" >&2; exit 1; }\n'
         f"ours_unit() {{ [[ $1 == romper-runs.service && {int(ours)} == 1 ]]; }}\n"
@@ -474,12 +492,26 @@ def test_install_replaces_the_wheel_when_a_stop_errors_after_the_daemon_ended(tm
 
     assert result.returncode == 0, result.stderr
     recorded = calls(tmp_path)
-    assert "systemctl is-active --quiet romper-runs.service" in recorded
+    assert "systemctl is-active romper-runs.service" in recorded
     assert any(line.startswith("uv tool install") for line in recorded)
 
 
 def test_install_keeps_the_wheel_when_the_run_daemon_will_not_stop(tmp_path):
     result = run_wheel_install(tmp_path, stop_fails=True, stays_active=True)
+
+    assert result.returncode == 1
+    assert "run daemon" in result.stderr
+    assert not any(line.startswith("uv tool install") for line in calls(tmp_path))
+
+
+@pytest.mark.parametrize("load", ["loaded", "not-found"])
+def test_install_keeps_the_wheel_when_the_daemon_state_cannot_be_read(tmp_path, load):
+    # systemd answering nothing about the state is not an answer that the
+    # daemon has gone. It may still own the runs, so the code it runs stays
+    # where it is (D4).
+    result = run_wheel_install(
+        tmp_path, load=load, stop_fails=True, stays_active=True, query_fails=True
+    )
 
     assert result.returncode == 1
     assert "run daemon" in result.stderr
@@ -493,12 +525,14 @@ def run_uninstall(
     active: bool = True,
     stop_fails: bool = False,
     stays_active: bool = False,
+    query_fails: bool = False,
 ) -> subprocess.CompletedProcess:
     """Run uninstall.sh's removal phase, which starts after its ownership gate.
 
     The knobs are `run_wheel_install`'s: `load` is systemd's `LoadState`,
-    `active` whether the daemon still runs, and `stays_active` whether a stop
-    leaves it running.
+    `active` whether the daemon still runs, `stays_active` whether a stop
+    leaves it running, and `query_fails` whether systemd answers the state
+    question at all.
     """
     state = tmp_path / "lib" / "runs"
     state.mkdir(parents=True)
@@ -519,6 +553,7 @@ def run_uninstall(
         tmp_path,
         "cloudflare=0\n"
         f"LOAD={load}\nSTOP_FAILS={int(stop_fails)}\n"
+        f"QUERY_FAILS={int(query_fails)}\n"
         f"STAYS_ACTIVE={int(stays_active)}\n"
         + SYSTEMCTL_STUB
         + 'nft() { printf "nft %s\\n" "$*" >> "$T/calls"; }\n'
@@ -555,7 +590,7 @@ def test_uninstall_stops_a_live_run_daemon_whose_unit_file_is_gone(tmp_path):
     recorded = calls(tmp_path)
     assert recorded[:3] == [
         "systemctl show -P LoadState romper-runs.service",
-        "systemctl is-active --quiet romper-runs.service",
+        "systemctl is-active romper-runs.service",
         "systemctl stop romper-runs.service",
     ]
     assert (tmp_path / "lib" / "runs" / "runs.sqlite3").read_text() == "database\n"
@@ -570,8 +605,21 @@ def test_uninstall_removes_nothing_when_the_run_daemon_will_not_stop(tmp_path):
     assert calls(tmp_path) == [
         "systemctl show -P LoadState romper-runs.service",
         "systemctl stop romper-runs.service",
-        "systemctl is-active --quiet romper-runs.service",
+        "systemctl is-active romper-runs.service",
     ]
+
+
+def test_uninstall_removes_nothing_when_the_daemon_state_cannot_be_read(tmp_path):
+    # The same rule on the way out: with no answer about the state, the daemon
+    # may still own the runs and their workers, so nothing is removed (D5).
+    result = run_uninstall(
+        tmp_path, stop_fails=True, stays_active=True, query_fails=True
+    )
+
+    assert result.returncode == 1
+    assert "run daemon" in result.stderr
+    assert (tmp_path / "units" / "romper-runs.service").exists()
+    assert (tmp_path / "lib" / "runs" / "runs.sqlite3").read_text() == "database\n"
 
 
 def test_runs_service_waits_for_the_daemon_and_outlives_its_workers():
