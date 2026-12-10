@@ -528,29 +528,85 @@ def test_host_audit_log_refuses_an_audit_dir_others_may_reach(
     assert _tree(root) == before, "a refused audit write changed the root"
 
 
-def _write_host_settings(root: Path, repo_path: str) -> None:
+def _write_host_settings_for(root: Path, repos: dict[str, str]) -> None:
     etc = _mkdir(_mkdir(root / "etc", 0o755) / "romper", 0o755)
     settings = etc / "romper.toml"
+    sections = "".join(
+        f'[runs.repos.{slug}]\npath = "{path}"\nbase_ref = "{BASE_REF}"\n'
+        for slug, path in repos.items()
+    )
     settings.write_text(
-        '[access]\nhostname = "romper.example.com"\n'
-        f'[runs.repos.scratch]\npath = "{repo_path}"\nbase_ref = "{BASE_REF}"\n',
+        f'[access]\nhostname = "romper.example.com"\n{sections}',
         encoding="utf-8",
     )
     settings.chmod(0o600)
 
 
-def test_host_repo_rule_refuses_writable_or_linked_ancestors(tmp_path: Path) -> None:
-    root = _host_root(tmp_path)
-    srv = _mkdir(root / "srv", 0o755)
-    repos = _mkdir(srv / "repos", 0o755)
-    mirror = _mkdir(repos / "scratch.git", 0o755)
+def _write_host_settings(root: Path, repo_path: str) -> None:
+    _write_host_settings_for(root, {"scratch": repo_path})
 
-    # Control: every directory from the root down to the mirror is owned by
-    # the trusted user, is no symlink, and is writable by nobody else.
-    _write_host_settings(root, str(mirror))
+
+def test_host_config_serves_the_repositories_that_are_there(tmp_path: Path) -> None:
+    """A configured repository that has been moved or deleted does not stop
+    the daemon.
+
+    Reading the config holds every path to the rule that needs no disk, and
+    the ancestry and ownership rule is held where a run uses the repository.
+    So a host whose config names a repository that is gone still starts, still
+    recovers the runs it has, and still serves every other repository. Only a
+    run for the missing one is refused, with `invalid_repo`.
+    """
+    root = _host_root(tmp_path)
+    repo, base_sha = _seeded_repo(root)
+    missing = repo.with_name("gone")
+    _write_host_settings_for(root, {"scratch": str(repo), "gone": str(missing)})
     layout = _host_layout(root)
     try:
-        assert load_host_config(layout).repos["scratch"].path == mirror
+        try:
+            config = load_host_config(layout)
+        except RunError as error:
+            raise AssertionError(
+                "one missing repository refused the whole config: "
+                f"{error.code}: {error.message}"
+            ) from None
+        assert sorted(config.repos) == ["gone", "scratch"]
+
+        # The repository that is there resolves for a run, as it always did.
+        src_git_dir, resolved_sha = resolve_source_repo(
+            layout, config.repos["scratch"].path, BASE_REF
+        )
+        assert (src_git_dir, resolved_sha) == (repo / ".git", base_sha)
+
+        # The one that is gone is refused where a run reaches for it, and the
+        # refusal names the path, so an operator knows which repository it is.
+        with pytest.raises(RunError) as refusal:
+            resolve_source_repo(layout, config.repos["gone"].path, BASE_REF)
+        assert refusal.value.code == "invalid_repo", refusal.value.message
+        assert str(missing) in refusal.value.message, refusal.value.message
+    finally:
+        layout.close()
+
+
+def test_host_repo_rule_refuses_writable_or_linked_ancestors(tmp_path: Path) -> None:
+    """The host repository rule, held where a run reaches for the repository.
+
+    A path outside the root is a config error and is refused when the config
+    is read, because reading it needs no disk. Everything about the
+    directories themselves can change after the config is read, so each run
+    holds them to the rule instead.
+    """
+    root = _host_root(tmp_path)
+    repo, base_sha = _seeded_repo(root)
+    srv = root / "srv"
+    repos = srv / "repos"
+
+    # Control: every directory from the root down to the repository is owned
+    # by the trusted user, is no symlink, and is writable by nobody else.
+    _write_host_settings(root, str(repo))
+    layout = _host_layout(root)
+    try:
+        assert load_host_config(layout).repos["scratch"].path == repo
+        assert resolve_source_repo(layout, repo, BASE_REF) == (repo / ".git", base_sha)
     finally:
         layout.close()
 
@@ -576,7 +632,10 @@ def test_host_repo_rule_refuses_writable_or_linked_ancestors(tmp_path: Path) -> 
 
         layout = _host_layout(root)
         try:
-            load_host_config(layout)
+            if label == "outside the root":
+                load_host_config(layout)
+            else:
+                resolve_source_repo(layout, repo, BASE_REF)
         except RunError as error:
             outcomes[label] = {
                 "code": error.code,

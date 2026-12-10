@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import IO
 
 from romper.runs import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -21,7 +22,8 @@ from romper.runs import (
 )
 from romper.runs.layout import DATABASE, RunsLayout
 
-DB_SIDECARS = (f"{DATABASE}-wal", f"{DATABASE}-shm", f"{DATABASE}-journal")
+WAL_SUFFIX = "-wal"
+DB_SIDECARS = (f"{DATABASE}{WAL_SUFFIX}", f"{DATABASE}-shm", f"{DATABASE}-journal")
 LOCAL_CLI_ACTOR = "local-cli"
 BUSY_TIMEOUT_MS = 10_000
 BUSY_RETRY_SECONDS = 10.0
@@ -40,6 +42,16 @@ SCHEMA_VERSION = 1
 # SQLite's file header, and where it keeps user_version inside it.
 SQLITE_HEADER_BYTES = 100
 SQLITE_USER_VERSION_OFFSET = 60
+# SQLite's write-ahead log: a header, then frames of a header and one page.
+# The log header's salts are what says which frames belong to it.
+WAL_HEADER_BYTES = 32
+WAL_FRAME_HEADER_BYTES = 24
+WAL_MAGIC = frozenset({0x377F0682, 0x377F0683})
+WAL_PAGE_SIZE_OFFSET = 8
+WAL_SALT_OFFSET = 16
+WAL_SALT_BYTES = 8
+WAL_FRAME_SALT_OFFSET = 8
+WAL_MAX_PAGE_BYTES = 65536
 # The only worker 3B runs. runs.worker has no CHECK, so 3C can add one.
 FIXTURE_WORKER = "fixture"
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
@@ -245,6 +257,66 @@ def _check_header_schema_version(database: Path) -> None:
             f"runs database has schema version {version}; this romper reads "
             f"version {SCHEMA_VERSION}",
         )
+
+
+def _check_logged_schema_version(database: Path) -> None:
+    """Refuse a database whose write-ahead log carries another schema version.
+
+    The file header names the version of the last checkpoint, so a writer that
+    changed the version and died leaves the new one in the log alone. Any open
+    that may write checkpoints the log on its way out, which would put that
+    version into a database this romper must leave as it found it (B6). So the
+    log is read here as bytes: every frame this log still owns, up to the first
+    whose salts say it belongs to an earlier one, and page one of any of them
+    decides. A log this cannot read is one SQLite discards too.
+    """
+    try:
+        with open(f"{database}{WAL_SUFFIX}", "rb") as handle:
+            _refuse_logged_version(handle)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise RunError(
+            "store_unavailable", "runs database log could not be read"
+        ) from None
+
+
+def _refuse_logged_version(handle: IO[bytes]) -> None:
+    """Read one write-ahead log's frames and refuse a version in any of them
+    that this romper does not read."""
+    header = handle.read(WAL_HEADER_BYTES)
+    if (
+        len(header) < WAL_HEADER_BYTES
+        or int.from_bytes(header[:4], "big") not in WAL_MAGIC
+    ):
+        return
+    page_bytes = int.from_bytes(header[WAL_PAGE_SIZE_OFFSET:][:4], "big")
+    if not SQLITE_HEADER_BYTES <= page_bytes <= WAL_MAX_PAGE_BYTES:
+        return
+    salt = header[WAL_SALT_OFFSET:][:WAL_SALT_BYTES]
+    while True:
+        frame = handle.read(WAL_FRAME_HEADER_BYTES)
+        page = handle.read(page_bytes)
+        if len(frame) < WAL_FRAME_HEADER_BYTES or len(page) < page_bytes:
+            return
+        if frame[WAL_FRAME_SALT_OFFSET:][:WAL_SALT_BYTES] != salt:
+            return
+        if int.from_bytes(frame[:4], "big") != 1:
+            continue
+        version = int.from_bytes(page[SQLITE_USER_VERSION_OFFSET:][:4], "big")
+        if version != SCHEMA_VERSION:
+            raise RunError(
+                "store_unavailable",
+                f"runs database log has schema version {version}; this romper "
+                f"reads version {SCHEMA_VERSION}",
+            )
+
+
+def _check_schema_version_on_disk(database: Path) -> None:
+    """Refuse another schema version before anything opens this database in a
+    way that can write to it, reading only the bytes already on disk."""
+    _check_header_schema_version(database)
+    _check_logged_schema_version(database)
 
 
 def _open_read_tx(database: Path) -> sqlite3.Connection:
@@ -609,6 +681,10 @@ class RunStore:
             os.close(state_fd)
 
         self.layout.verify_root()
+        # Refuse another version before this open: it writes to the file, and
+        # closing it checkpoints the log into the file as well (B6), so a
+        # refusal that came from the connection would come too late.
+        _check_schema_version_on_disk(self.layout.database)
         try:
             conn = sqlite3.connect(
                 self.layout.database, timeout=10, isolation_level=None
@@ -692,7 +768,7 @@ class RunStore:
                     raise
                 # The version check comes first: the open that rebuilds the
                 # index writes to the file (B6).
-                _check_header_schema_version(self.layout.database)
+                _check_schema_version_on_disk(self.layout.database)
                 _recover_wal(self.layout.database)
                 conn = _open_read_tx(self.layout.database)
         except sqlite3.Error:

@@ -18,6 +18,9 @@ SHORT_WALKER_IDLE_SECONDS = 2.0
 # Long enough for a held thread to outlast the join, short enough to leave
 # the rest of the shutdown budget for the settle.
 SHORT_SHUTDOWN_JOIN_SECONDS = 1.0
+# A whole shutdown budget short enough for a test to outwait, so a stop that
+# holds its budget shows it by exiting rather than by making a test wait 60 s.
+SHORT_SHUTDOWN_BUDGET_SECONDS = 5.0
 GROUP_WRITE_HOOKS = {
     "group_write_after_resolve": "resolve_source_repo",
     "group_write_after_tree_check": "validate_base_tree",
@@ -317,6 +320,90 @@ def _install_sigkill_after_publish(observer_path: Path) -> None:
         os.kill(os.getpid(), signal.SIGKILL)
 
     worktree_mod.publish_snapshot_refs = wrapped_publish
+
+
+def _install_clear_refs_fails(observer_path: Path) -> None:
+    """Refuse every clear of the refs an unsettled snapshot left, the way git
+    refuses a ref deletion it cannot take the lock for."""
+    from romper.runs import RunError
+    from romper.runs import worktree as worktree_mod
+
+    original_clear = worktree_mod.clear_snapshot_refs
+
+    def wrapped_clear(
+        run_dir_fd: object,
+        run_dir: object,
+        revision_sha: object,
+        layout: object,
+    ) -> None:
+        if revision_sha is not None:
+            original_clear(run_dir_fd, run_dir, revision_sha, layout)  # type: ignore[arg-type]
+            return
+        _append_observer_line(observer_path, {"fault": "clear_refs_fails"})
+        raise RunError("git_failed", "could not clear unsettled snapshot references")
+
+    worktree_mod.clear_snapshot_refs = wrapped_clear
+
+
+def _install_hold_after_recovery_audit(observer_path: Path, release: Path) -> None:
+    """Hold the first settle of a recovery right after its audit record is
+    written, until the release file exists.
+
+    This is the one moment a stop can commit between what a settle recorded
+    and what it writes, so a settle that records before it has the row leaves
+    a record of an outcome the row never takes.
+    """
+    import time
+
+    from romper.runs.audit import RunsAudit
+
+    original_record = RunsAudit.record_recovery
+    held = False
+
+    def wrapped_record(self: object, **kwargs: object) -> object:
+        nonlocal held
+        timestamp = original_record(self, **kwargs)  # type: ignore[arg-type]
+        if not held:
+            held = True
+            _append_observer_line(
+                observer_path,
+                {
+                    "fault": "hold_after_recovery_audit",
+                    "outcome": kwargs.get("outcome"),
+                    "run_id": kwargs.get("run_id"),
+                },
+            )
+            deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+            while not release.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+        return timestamp
+
+    RunsAudit.record_recovery = wrapped_record  # type: ignore[method-assign]
+
+
+def _install_hold_capture_past_budget(observer_path: Path) -> None:
+    """Hold every worktree capture for longer than the whole shutdown budget,
+    which this gate shortens, so a stop that waits for one capture cannot
+    finish inside it."""
+    import time
+
+    from romper.runs import daemon
+    from romper.runs import worktree as worktree_mod
+
+    original_capture = worktree_mod.capture_snapshot
+    daemon.SHUTDOWN_BUDGET_SECONDS = SHORT_SHUTDOWN_BUDGET_SECONDS
+    calls = 0
+
+    def wrapped_capture(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        _append_observer_line(
+            observer_path, {"fault": "hold_capture_past_budget", "calls": calls}
+        )
+        time.sleep(HOLD_TIMEOUT_SECONDS)
+        return original_capture(*args, **kwargs)
+
+    worktree_mod.capture_snapshot = wrapped_capture
 
 
 def _install_hold_each_capture(observer_path: Path, release: Path) -> None:
@@ -706,6 +793,9 @@ def main(argv: list[str] | None = None) -> int:
             "sigkill_after_publish",
             "hold_each_capture",
             "hold_capture_and_exit",
+            "hold_capture_past_budget",
+            "hold_after_recovery_audit",
+            "clear_refs_fails",
             "settle_and_fail_error",
             "short_fixture_timeout",
             "ignore_stop",
@@ -769,6 +859,16 @@ def main(argv: list[str] | None = None) -> int:
                 "--fault hold_capture_and_exit requires --target RELEASE_FILE"
             )
         _install_hold_capture_and_exit(parsed.observer, parsed.target)
+    elif parsed.fault == "hold_capture_past_budget":
+        _install_hold_capture_past_budget(parsed.observer)
+    elif parsed.fault == "hold_after_recovery_audit":
+        if parsed.target is None:
+            raise SystemExit(
+                "--fault hold_after_recovery_audit requires --target RELEASE_FILE"
+            )
+        _install_hold_after_recovery_audit(parsed.observer, parsed.target)
+    elif parsed.fault == "clear_refs_fails":
+        _install_clear_refs_fails(parsed.observer)
     elif parsed.fault == "settle_and_fail_error":
         _install_settle_and_fail_error(parsed.observer)
     elif parsed.fault == "short_fixture_timeout":

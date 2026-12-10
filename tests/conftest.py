@@ -1,5 +1,6 @@
 """Shared fixtures for the runs tests."""
 
+import fcntl
 import json
 import os
 import shutil
@@ -23,6 +24,8 @@ SHUTDOWN_TIMEOUT_SECONDS = 75.0
 ACTIVE_RUN_STATES = frozenset({"queued", "starting", "running", "stopping"})
 # What the bundled fixture writes about itself when it holds a turn open.
 HOLD_READY_FILE = "fixture-hold-ready.txt"
+# The lock every worker of a run holds while it can still write to the run.
+WORKER_LOCK_FILE = "worker.lock"
 
 
 def romper_executable() -> str:
@@ -86,33 +89,85 @@ class RunDaemon:
         return self.proc.wait(timeout=timeout)
 
 
-def _recorded_worker_groups(local_root: Path) -> list[int]:
-    """Every process group a fixture of this root reported for itself."""
+def _reported_pid(value: object) -> int | None:
+    """One pid a fixture reported about itself, or None for anything else."""
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _recorded_worker_groups(local_root: Path) -> list[tuple[int, tuple[int, ...]]]:
+    """Every process group a fixture of this root reported for itself, with
+    the pids it reported in that group."""
     groups = []
     for marker in local_root.rglob(HOLD_READY_FILE):
         try:
             reported = json.loads(marker.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        pgid = reported.get("pgid") if isinstance(reported, dict) else None
-        if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0:
-            groups.append(pgid)
+        if not isinstance(reported, dict):
+            continue
+        pgid = _reported_pid(reported.get("pgid"))
+        if pgid is None:
+            continue
+        members = [pgid]
+        for key in ("worker_pid", "child_pid"):
+            pid = _reported_pid(reported.get(key))
+            if pid is not None and pid not in members:
+                members.append(pid)
+        groups.append((pgid, tuple(members)))
     return groups
 
 
-def _kill_worker_group(pgid: int) -> bool:
+def _in_group(pid: int, pgid: int) -> bool:
+    """Whether this pid is still a live member of that process group."""
+    try:
+        return os.getpgid(pid) == pgid
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _kill_worker_group(pgid: int, members: tuple[int, ...]) -> bool:
     """Kill a worker group that is still alive, and say whether one was.
 
-    The group's leader is the worker itself, so a group whose leader is gone
-    or has been replaced is not this worker's and is never signalled.
+    A group id alone does not say whose group it is: once every member of a
+    group is gone, the kernel can give that number to an unrelated process
+    that leads a group of its own. So the group is signalled only while one of
+    the pids the marker recorded is still in it, which also covers a group
+    whose leader exited while a child of it held on.
     """
+    if not any(_in_group(pid, pgid) for pid in members):
+        return False
     try:
-        if os.getpgid(pgid) != pgid:
-            return False
         os.killpg(pgid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         return False
     return True
+
+
+def _held_worker_locks(local_root: Path) -> list[str]:
+    """The runs of this root whose worker lock is still held.
+
+    Every worker holds its run's `worker.lock` through a descriptor it
+    inherited, for as long as any process of its group can write to the run.
+    So once every daemon of a root has stopped, a lock this process cannot
+    take names a worker that no stop reached, whether or not that worker ever
+    recorded a marker for itself.
+    """
+    held = []
+    for lock_path in sorted(local_root.rglob(WORKER_LOCK_FILE)):
+        try:
+            lock_fd = os.open(lock_path, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except BlockingIOError:
+            held.append(str(lock_path))
+        finally:
+            os.close(lock_fd)
+    return held
 
 
 def assert_no_per_run_lock(local_root: Path) -> None:
@@ -194,17 +249,23 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
                     daemon.proc.wait(timeout=CLI_TIMEOUT_SECONDS)
         # No worker may outlive the daemon that started it, and killing the
         # daemon alone does not end one: each worker runs in its own session.
-        # Every daemon of every root has stopped by now, so a group still
-        # alive here is one no stop reached.
+        # Every daemon of every root has stopped by now, so a run whose worker
+        # lock is still held, or a recorded group still alive, is a worker no
+        # stop reached. The locks are read before anything is killed, because
+        # killing a worker drops the lock that shows it was there.
+        locked = [
+            lock for _, local_root in started for lock in _held_worker_locks(local_root)
+        ]
         outlived = [
             pgid
             for _, local_root in started
-            for pgid in _recorded_worker_groups(local_root)
-            if _kill_worker_group(pgid)
+            for pgid, members in _recorded_worker_groups(local_root)
+            if _kill_worker_group(pgid, members)
         ]
         for _, local_root in started:
             assert_no_per_run_lock(local_root)
         assert outlived == [], f"worker groups outlived their daemon: {outlived}"
+        assert locked == [], f"workers outlived their daemon, holding: {locked}"
     finally:
         for daemon, _ in started:
             daemon.sock.close()

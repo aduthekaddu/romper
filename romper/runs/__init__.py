@@ -608,21 +608,23 @@ def load_host_config(layout: "RunsLayout") -> RunsConfig:
 
 
 def _host_repo(layout: "RunsLayout", repo: RepoConfig) -> RepoConfig:
-    """Hold a configured repository to the host rule: an absolute path under
-    the root, where every directory from the root down belongs to the trusted
-    user, is no symlink, and is writable by nobody else."""
-    rel_parts = layout.repo_rel_parts(repo.path)
-    if rel_parts is None:
+    """Hold a configured repository to the part of the host rule that is in
+    the config itself: an absolute path under the root, outside the
+    directories that hold run data.
+
+    The rest of the rule is about the directories, which can change after this
+    is read: every one of them from the root down must belong to the trusted
+    user, be no symlink, and be writable by nobody else. Each run holds them
+    to it where it reaches for the repository (`resolve_source_repo`), so a
+    repository that has been moved or deleted fails its own runs with
+    `invalid_repo` instead of stopping the daemon from serving the rest.
+    """
+    if layout.repo_rel_parts(repo.path) is None:
         raise RunError(
             "invalid_repo",
             f"approved repository {repo.path} must be an absolute directory "
             f"under {layout.root}",
         )
-    try:
-        repo_fd = layout.open_dir_chain(layout.root_fd, rel_parts)
-    except OSError as error:
-        raise RunError("invalid_repo", str(error)) from None
-    os.close(repo_fd)
     return repo
 
 

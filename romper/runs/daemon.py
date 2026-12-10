@@ -7,10 +7,11 @@ config names a sandbox, the daemon first checks that the binary can mount a
 run's directories from a descriptor and unshare the network, and refuses to
 serve the root at all when it cannot.
 
-On SIGTERM it sends STOPPING=1, claims nothing more, lets each live worker go,
-and settles what it owned with the same rule table a restart applies, inside a
-budget. A run it cannot settle in budget stays active and the next start
-settles it by the same rules (invariant 5).
+On SIGTERM it sends STOPPING=1 at once, claims nothing more, lets each live
+worker go, and settles what it owned with the same rule table a restart
+applies, inside a budget that the signal starts and a timer ends. A run it
+cannot settle in budget stays active and the next start settles it by the same
+rules (invariant 5).
 """
 
 import fcntl
@@ -32,13 +33,17 @@ POLL_INTERVAL_SECONDS = 0.1
 LOCK_WAIT_SECONDS = 1.0
 # How long a restart waits for a dead daemon's worker to drop its lock.
 DRAIN_GRACE_SECONDS = 10.0
-# The whole stop, under the unit's TimeoutStopSec of 90 s.
+# The whole stop, from the signal, under the unit's TimeoutStopSec of 90 s.
+# The budget's own timer is what holds it: every wait inside one settle (a
+# worker's files, a walker, a git call) starts its own bound again, so no sum
+# of their limits bounds a settle, let alone a pass of them.
 SHUTDOWN_BUDGET_SECONDS = 60.0
 # How much of that budget waits for the run threads to let their workers go.
 SHUTDOWN_JOIN_SECONDS = 20.0
-# What settling one run can still need when a shutdown reaches it: the drain
-# grace, plus a git call of the capture. A run the rest of the budget cannot
-# cover is left active for the next start (invariant 5).
+# What a settle needs when it has nothing to wait for: the drain grace, plus a
+# git call. A stop starts no settle it cannot cover, and the budget ends one
+# that turns out to need longer; either way the run stays active for the next
+# start (invariant 5).
 SETTLE_RESERVE_SECONDS = DRAIN_GRACE_SECONDS + worktree.GIT_TIMEOUT_SECONDS
 # How many times one settle decides a run again after its state moved. Only a
 # stop moves an active run that no thread owns, and only once.
@@ -51,24 +56,58 @@ SHUTDOWN_REASON = "daemon_stopping"
 THREAD_GONE_REASON = "run_thread_gone"
 WORKER_HELD_REASON = "worker_unavailable"
 SNAPSHOT_UNSAFE_REASON = "snapshot_unsafe"
+# Why a run failed with refs of a snapshot no row names still on disk: the
+# settle could not delete them, so it does not report that it cleaned up.
+STALE_REFS_REASON = "snapshot_refs_stale"
 # The store's own refusal: a failure of the database, not of a run.
 STORE_UNAVAILABLE = "store_unavailable"
 SNAPSHOT_STATES = frozenset({"starting", "running", "stopping"})
 
 
-class Shutdown:
-    """Whether this daemon has been asked to stop.
+class ShutdownExpired(BaseException):
+    """The stop's budget ran out before the daemon finished settling.
 
-    A signal handler assigns the flag and does nothing else, so it takes no
-    lock and cannot deadlock with the thread it interrupts. Every reader polls
-    it; nothing waits on it.
+    The budget's timer raises it wherever the main thread is, so it passes
+    through the settle it interrupts rather than being caught as a failure of
+    the run: a run this leaves active is settled by the next start, like any
+    other run a stop could not reach (invariant 5).
     """
 
-    def __init__(self) -> None:
+
+class Shutdown:
+    """Whether this daemon has been asked to stop, and what time it has left.
+
+    The handler reports STOPPING=1 and starts the budget itself, because the
+    unit's stop timeout runs from the signal: a daemon that reported when it
+    next came up for air would report by whatever it was doing. It then sets
+    the budget's timer, which is the only bound a stop has. Every reader polls
+    the flag; nothing waits on it.
+    """
+
+    def __init__(self, budget: float) -> None:
         self.requested = False
+        self.spent = False
+        self.budget = budget
+        self.deadline = 0.0
 
     def request(self, *_unused: object) -> None:
+        if self.requested:
+            return
+        self.deadline = time.monotonic() + self.budget
         self.requested = True
+        _notify("STOPPING=1")
+        signal.setitimer(signal.ITIMER_REAL, self.budget)
+
+    def expire(self, *_unused: object) -> None:
+        if self.spent:
+            return
+        raise ShutdownExpired("the shutdown budget ran out")
+
+    def disarm(self) -> None:
+        """Stop the timer once nothing is left for it to cut short. The flag
+        goes first, so a timer that fires in between ends nothing."""
+        self.spent = True
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 class Drain(Enum):
@@ -208,6 +247,39 @@ class _Publish:
             raise
 
 
+def _commit_hooks(
+    audit: RunsAudit,
+    run: store.ActiveRun,
+    *,
+    outcome: str,
+    reason: str | None,
+    before_commit: Callable[[], None] | None,
+) -> Callable[[], None]:
+    """What one settle does inside its write, before the row commits.
+
+    The refs go first, so no committed row names a snapshot that is not on
+    disk. The record goes next, so no run settles unrecorded, and it goes
+    inside the write: a settle the guarded write sends back to decide again
+    has recorded nothing to take back, so one settle leaves one record, and
+    that record names the state the row took. A record that cannot be written
+    raises, which rolls the write back and stops the daemon (B9).
+    """
+
+    def hooks() -> None:
+        if before_commit is not None:
+            before_commit()
+        try:
+            audit.record_recovery(
+                run_id=run.run_id, repo=run.repo, outcome=outcome, reason=reason
+            )
+        except (OSError, ValueError):
+            raise RunError(
+                "audit_unavailable", "audit log could not be written safely"
+            ) from None
+
+    return hooks
+
+
 def _settle(
     runs: store.RunStore,
     audit: RunsAudit,
@@ -219,15 +291,13 @@ def _settle(
     captured: worktree.SnapshotResult | None = None,
     before_commit: Callable[[], None] | None = None,
 ) -> None:
-    """Decide this run from the state the store holds now, record the
-    decision, then write it under that same state.
+    """Decide this run from the state the store holds now, then write and
+    record that decision under the same state.
 
     The row is read again here, as late as it can be, and the guarded write
     refuses any other state. So a stop that commits `stopping` while the
     worker drained or the worktree was captured settles the run stopped, not
-    interrupted, and a run that settled itself meanwhile is left alone. The
-    audit record goes first, so no run settles unrecorded; a failed audit
-    write stops the daemon.
+    interrupted, and a run that settled itself meanwhile is left alone.
     """
     for _ in range(SETTLE_ATTEMPTS):
         current = runs.read_active_run(run.run_id)
@@ -241,18 +311,6 @@ def _settle(
         )
         if settle is None:
             return
-        failed = settle.state == "failed"
-        try:
-            audit.record_recovery(
-                run_id=current.run_id,
-                repo=current.repo,
-                outcome=settle.state,
-                reason=reason if failed else None,
-            )
-        except (OSError, ValueError):
-            raise RunError(
-                "audit_unavailable", "audit log could not be written safely"
-            ) from None
         found = runs.settle_recovered_run(
             run_id=current.run_id,
             turn_id=current.turn_id,
@@ -263,8 +321,14 @@ def _settle(
             finished_at=driver.MonotonicClock().now(),
             revision_sha=None if captured is None else captured.revision_sha,
             tree_sha=None if captured is None else captured.tree_sha,
-            reason=reason if failed else None,
-            before_commit=before_commit,
+            reason=reason if settle.state == "failed" else None,
+            before_commit=_commit_hooks(
+                audit,
+                current,
+                outcome=settle.state,
+                reason=reason if settle.state == "failed" else None,
+                before_commit=before_commit,
+            ),
         )
         if found is None:
             return
@@ -349,6 +413,20 @@ def _settle_run(
             # could not publish over it (#51). A slice that carries a verified
             # revision across turns has to keep the ref its row names.
             worktree.clear_snapshot_refs(run_dir_fd, run_dir, None, layout)
+        except (RunError, OSError):
+            # They could not be deleted, so the store still holds refs no row
+            # names. The run fails closed with that as its reason, rather than
+            # one that reads like a settle which cleaned up after itself.
+            _settle(
+                runs,
+                audit,
+                run,
+                drain=drain,
+                snapshot=Snapshot.FAILED,
+                reason=STALE_REFS_REASON,
+            )
+            return
+        try:
             snapshot = worktree.capture_snapshot(
                 run_dir_fd, run_dir, run.base_sha, layout
             )
@@ -470,7 +548,7 @@ def shut_down(
     audit: RunsAudit,
     threads: dict[str, threading.Thread],
     *,
-    budget: float = SHUTDOWN_BUDGET_SECONDS,
+    deadline: float,
 ) -> None:
     """Settle the runs this daemon owns, then let the caller release the lock.
 
@@ -478,9 +556,10 @@ def shut_down(
     the settle that follows reads the same state a restart would, and applies
     the same table. A run whose thread outlasts the join, or whose settle the
     rest of the budget cannot cover, stays active for the next start.
+
+    The deadline comes from the signal, not from here: whatever the daemon was
+    doing when it was asked to stop has already spent part of the budget.
     """
-    deadline = time.monotonic() + budget
-    _notify("STOPPING=1")
     join_ends = min(deadline, time.monotonic() + SHUTDOWN_JOIN_SECONDS)
     for thread in threads.values():
         thread.join(max(0.0, join_ends - time.monotonic()))
@@ -496,6 +575,68 @@ def shut_down(
         _settle_run(layout, runs, audit, run, reason=SHUTDOWN_REASON, deadline=deadline)
 
 
+def _serve_until_stopped(
+    layout: RunsLayout,
+    runs: store.RunStore,
+    audit: RunsAudit,
+    config: RunsConfig,
+    threads: dict[str, threading.Thread],
+    shutdown: Shutdown,
+) -> None:
+    """Recover what an earlier daemon left, report ready, drive queued runs
+    until a stop arrives, then settle what this daemon owns inside the stop's
+    budget. The budget's timer can cut any of it short."""
+    recover(layout, runs, audit, stopping=lambda: shutdown.requested)
+    if not shutdown.requested:
+        _notify("READY=1")
+    while not shutdown.requested:
+        for run_id in runs.queued_run_ids():
+            if shutdown.requested:
+                break
+            claim = runs.claim_run(run_id)
+            if claim is None:
+                continue
+            if shutdown.requested:
+                # Claimed as the stop arrived. No worker started and nothing
+                # durable was built, so the claim goes back in the queue for
+                # the next daemon instead of failing work that never ran (B10).
+                runs.release_claim(claim.run_id)
+                break
+            try:
+                thread = threading.Thread(
+                    target=driver.drive_claimed_run,
+                    args=(layout, config.repos.get(claim.repo), claim),
+                    kwargs={
+                        "sandbox": config.sandbox,
+                        "stopping": lambda: shutdown.requested,
+                    },
+                    daemon=True,
+                )
+                thread.start()
+            except RuntimeError:
+                # The thread could not start, so no thread owns the claimed
+                # run. Settle it here and keep serving.
+                driver.fail_run(
+                    runs,
+                    claim.run_id,
+                    claim.turn_id,
+                    "run_failed",
+                    driver.MonotonicClock(),
+                )
+                continue
+            threads[claim.run_id] = thread
+        live = live_runs(threads)
+        dropped = [run_id for run_id in threads if run_id not in live]
+        for run_id in dropped:
+            del threads[run_id]
+        if not shutdown.requested:
+            # A stop settles what the threads left, so this pass runs only
+            # while the daemon serves.
+            _settle_dropped(layout, runs, audit, dropped)
+        time.sleep(POLL_INTERVAL_SECONDS)
+    shut_down(layout, runs, audit, threads, deadline=shutdown.deadline)
+
+
 def serve(layout: RunsLayout, config: RunsConfig) -> int:
     """Serve the root until it is asked to stop, then settle what it owns."""
     # A sandbox that cannot do what a run needs is refused before anything is
@@ -509,59 +650,18 @@ def serve(layout: RunsLayout, config: RunsConfig) -> int:
         runs = store.RunStore(layout)
         runs.check_schema()
         audit = RunsAudit(layout)
-        shutdown = Shutdown()
+        shutdown = Shutdown(SHUTDOWN_BUDGET_SECONDS)
+        signal.signal(signal.SIGALRM, shutdown.expire)
         signal.signal(signal.SIGTERM, shutdown.request)
-        recover(layout, runs, audit, stopping=lambda: shutdown.requested)
-        if not shutdown.requested:
-            _notify("READY=1")
-        while not shutdown.requested:
-            for run_id in runs.queued_run_ids():
-                if shutdown.requested:
-                    break
-                claim = runs.claim_run(run_id)
-                if claim is None:
-                    continue
-                if shutdown.requested:
-                    # Claimed as the stop arrived. No worker started and
-                    # nothing durable was built, so the claim goes back in the
-                    # queue for the next daemon instead of failing work that
-                    # never ran (B10).
-                    runs.release_claim(claim.run_id)
-                    break
-                try:
-                    thread = threading.Thread(
-                        target=driver.drive_claimed_run,
-                        args=(layout, config.repos.get(claim.repo), claim),
-                        kwargs={
-                            "sandbox": config.sandbox,
-                            "stopping": lambda: shutdown.requested,
-                        },
-                        daemon=True,
-                    )
-                    thread.start()
-                except RuntimeError:
-                    # The thread could not start, so no thread owns the claimed
-                    # run. Settle it here and keep serving.
-                    driver.fail_run(
-                        runs,
-                        claim.run_id,
-                        claim.turn_id,
-                        "run_failed",
-                        driver.MonotonicClock(),
-                    )
-                    continue
-                threads[claim.run_id] = thread
-            live = live_runs(threads)
-            dropped = [run_id for run_id in threads if run_id not in live]
-            threads = {
-                run_id: thread for run_id, thread in threads.items() if run_id in live
-            }
-            if not shutdown.requested:
-                # A stop settles what the threads left, so this pass runs only
-                # while the daemon serves.
-                _settle_dropped(layout, runs, audit, dropped)
-            time.sleep(POLL_INTERVAL_SECONDS)
-        shut_down(layout, runs, audit, threads)
+        try:
+            _serve_until_stopped(layout, runs, audit, config, threads, shutdown)
+        except ShutdownExpired:
+            # The stop's budget ran out. Every run it did not settle stays
+            # active, and the next start settles it by the same table
+            # (invariant 5).
+            pass
+        finally:
+            shutdown.disarm()
         return 0
     finally:
         if live_runs(threads):
