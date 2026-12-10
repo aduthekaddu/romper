@@ -56,14 +56,14 @@ fi
 chown root:root "$audit"
 chmod 0600 "$audit"
 
-# systemd creates the daemon's runtime directory when the service starts and
-# removes it when the service stops, so what is there must be romper's.
-# install.sh stopped an earlier run daemon, which took its directory with it.
+# systemd creates the daemon's runtime directory when the service starts, sets
+# its owner and mode, and removes it with everything in it when the service
+# stops. install.sh stopped an earlier run daemon, and systemd took that
+# directory with it, so nothing of romper's is at this path now and whatever is
+# belongs to another program: starting the unit over it would change and then
+# delete what romper did not create.
 if [[ -e $runtime || -L $runtime ]]; then
-  plain_dir "$runtime" ||
-    die "$runtime exists and is not a directory, so romper will not start the run daemon over it."
-  [[ -z $(find "$runtime" -mindepth 1 -maxdepth 1 -print -quit) ]] ||
-    die "$runtime holds state romper did not create, and stopping the run daemon would delete it. Check it and remove it, then run setup again."
+  die "$runtime already exists, and romper did not create it: starting the run daemon would take it over and delete it on the next stop. Check it and remove it, then run setup again."
 fi
 
 apt_install bubblewrap
@@ -85,6 +85,26 @@ install -D -o root -g romper-run -m 0750 "$bwrap" "$sandbox"
 
 profile=$APPARMOR_DIR/romper-run-bwrap
 profiles=/sys/kernel/security/apparmor/profiles
+name=${profile##*/}
+# AppArmor keeps one policy per profile name, whatever file carries it, and the
+# boot-time load hands $APPARMOR_DIR to apparmor_parser, which reads every
+# regular file directly in it. So another file there that names romper's
+# profile may be where the loaded policy came from, and the load below would
+# replace that administrator's policy. The kernel's list of loaded profiles
+# gives a name and a mode and never says which file loaded one, so these files
+# are the only place setup can answer the question, and it asks whether or not
+# romper's own file is already in place.
+for file in "$APPARMOR_DIR"/*; do
+  [[ -f $file && ! -L $file && $file != "$profile" ]] || continue
+  found=0
+  grep -qF -- "$name" "$file" || found=$?
+  if ((found > 1)); then
+    die "setup cannot read $file, so it cannot tell whether that file also names the AppArmor profile $name. Check that file, then run setup again."
+  fi
+  if ((found == 0)); then
+    die "$file names the AppArmor profile $name, which romper loads from $profile, so the policy loaded under that name may be that file's. romper will not replace it. Rename the profile in $file, then run setup again."
+  fi
+done
 if [[ -e $profile || -L $profile ]]; then
   owned "$profile" || die "$profile exists but romper did not create it."
   plain_file "$profile" ||
@@ -94,10 +114,10 @@ else
   # own a loaded romper-run-bwrap came from someone else's file and the load
   # below would replace it. romper apps reads this list the same way.
   [[ -r $profiles ]] ||
-    die "setup cannot read $profiles, so it cannot tell whether a profile named ${profile##*/} is someone else's. Check AppArmor, then run setup again."
+    die "setup cannot read $profiles, so it cannot tell whether a profile named $name is someone else's. Check AppArmor, then run setup again."
   while IFS= read -r loaded; do
-    [[ ${loaded% (*} != "${profile##*/}" ]] ||
-      die "a profile named ${profile##*/} is already loaded on this host from another file, so romper will not replace it. Remove it, then run setup again."
+    [[ ${loaded% (*} != "$name" ]] ||
+      die "a profile named $name is already loaded on this host from another file, so romper will not replace it. Remove it, then run setup again."
   done <"$profiles"
 fi
 put "$ROMPER_REMOTE/apparmor/romper-run-bwrap" "$profile" 0644 || true
