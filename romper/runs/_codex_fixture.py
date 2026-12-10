@@ -64,6 +64,14 @@ TURN_START_REFUSED_STATE = ".fixture-turn-start-refused"
 # instead of hanging.
 GATE_MARKER_FILE = "fixture-gate.txt"
 GATE_RELEASE_FILE = "fixture-release.txt"
+# A gated turn answers each turn/steer and logs it here. With the reject
+# marker it refuses each one as the pinned app-server refuses a steer whose
+# expected turn is not the running one; with the silent marker it never
+# replies.
+STEERS_LOG_FILE = "fixture-steers.jsonl"
+STEER_REJECT_FILE = "fixture-steer-reject.txt"
+STEER_SILENT_FILE = "fixture-steer-silent.txt"
+STEER_MISMATCH_MESSAGE = "expected turn id does not match the active turn"
 # The thread this run opened, kept in the run's own private home so the
 # next turn's process can resume it.
 THREAD_STATE_FILE = ".fixture-thread.json"
@@ -807,8 +815,54 @@ def _run_gated_turn(
             _send({"jsonrpc": "2.0", "id": frame.get("id"), "result": {}})
             _emit_interrupted(req_id)
             return 0
+        if frame.get("method") == "turn/steer":
+            try:
+                _answer_steer(frame)
+            except OSError:
+                _send_error(req_id, -32000, "fixture steer log failed")
+                return 1
+            continue
         _send_error(frame.get("id"), -32601, "method not found")
         return 1
+
+
+def _answer_steer(frame: dict[str, object]) -> None:
+    """Log one steer's input digest and this process, then reply as the
+    markers ask."""
+    params = frame.get("params")
+    steer_input = params.get("input") if isinstance(params, dict) else None
+    text = (
+        steer_input[0].get("text")
+        if isinstance(steer_input, list)
+        and steer_input
+        and isinstance(steer_input[0], dict)
+        else None
+    )
+    digest = (
+        text[len(INPUT_DIGEST_PREFIX) :]
+        if isinstance(text, str) and text.startswith(INPUT_DIGEST_PREFIX)
+        else None
+    )
+    previous = _read_marker(STEERS_LOG_FILE, MAX_TURNS_LOG_BYTES) or b""
+    _write_safe_file(
+        STEERS_LOG_FILE,
+        previous
+        + _encode_json_line(
+            {
+                "expected_turn_id": params.get("expectedTurnId")
+                if isinstance(params, dict)
+                else None,
+                "input_sha256": digest,
+                "pid": os.getpid(),
+            }
+        ),
+    )
+    if _read_marker(STEER_SILENT_FILE, MAX_HOLD_MARKER_BYTES) is not None:
+        return
+    if _read_marker(STEER_REJECT_FILE, MAX_HOLD_MARKER_BYTES) is not None:
+        _send_error(frame.get("id"), -32600, STEER_MISMATCH_MESSAGE)
+        return
+    _send({"jsonrpc": "2.0", "id": frame.get("id"), "result": {"turnId": TURN_ID}})
 
 
 def _run_held_turn(
