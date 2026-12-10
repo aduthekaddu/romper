@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -76,7 +77,7 @@ def _seed_tree(root: Path) -> None:
 
 
 def _run_walker(
-    script: Path, root: Path, **limits: int
+    script: Path, root: Path, *extra: str, **limits: int
 ) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         [
@@ -92,6 +93,7 @@ def _run_walker(
             str(limits["max_file_bytes"]),
             "--max-depth",
             str(limits["max_depth"]),
+            *extra,
         ],
         cwd=script.parent,
         capture_output=True,
@@ -191,6 +193,46 @@ def test_walker_refuses_an_unsafe_checkout_entry(tmp_path: Path, unsafe: str) ->
     assert b"SYNTHETIC-WALKER-OUTSIDE" not in result.stdout
 
 
+@pytest.mark.parametrize("label", ["another inode", "another device"])
+def test_walker_refuses_a_checkout_that_is_not_the_one_it_was_sent_to(
+    tmp_path: Path, label: str
+) -> None:
+    """The parent checks the checkout's owner through a descriptor and the
+    walker opens the path, so the walker is told which directory that was. A
+    path that names another directory by then is refused, whoever owns it."""
+    script = _installed_walker(tmp_path)
+    root = tmp_path / "worktree"
+    _seed_tree(root)
+    identity = root.stat()
+
+    # The control: the walk runs when the path still names that directory.
+    good = _run_walker(
+        script,
+        root,
+        "--expect-dev",
+        str(identity.st_dev),
+        "--expect-ino",
+        str(identity.st_ino),
+        **GENEROUS,
+    )
+    assert good.returncode == 0, good.stderr
+    assert _frames(good.stdout)[-1] == {"end": "complete", "files": len(TREE_ORDER)}
+
+    device = identity.st_dev + (label == "another device")
+    inode = identity.st_ino + (label == "another inode")
+    result = _run_walker(
+        script,
+        root,
+        "--expect-dev",
+        str(device),
+        "--expect-ino",
+        str(inode),
+        **GENEROUS,
+    )
+    assert result.returncode != 0, result.stdout
+    assert _frames(result.stdout)[-1] == {"end": "refused", "reason": "root_changed"}
+
+
 def _entry(
     path: str, content: bytes, *, mode: str = "100644", size: int | None = None
 ) -> bytes:
@@ -220,6 +262,11 @@ UNSAFE_STREAMS = {
     "wrong_count": GOOD_ENTRY + _end(end="complete", files=2),
     "no_end_frame": GOOD_ENTRY,
     "refused": GOOD_ENTRY + _end(end="refused", reason="max_files"),
+    # Every frame is checked, and nothing may follow the last one.
+    "trailing_bytes": GOOD_ENTRY
+    + _end(end="complete", files=1)
+    + GOOD_ENTRY
+    + _end(end="complete", files=2),
 }
 
 
@@ -248,6 +295,45 @@ def test_snapshot_refuses_a_stream_its_walker_should_not_send(
     assert result.returncode == 1, _cli_output(result)
     assert payload["error"] == "snapshot_unsafe", payload
     assert _observer_lines(observer) == [{"fault": "walker_sends_file"}]
+
+    run_id = str(payload["run_id"])
+    _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
+    assert shown["state"] == "failed", shown
+    assert shown["snapshot_status"] == "failed", shown
+    assert shown["revision_sha"] is None, shown
+    snapshots_git = runs_env.state_dir / "runs" / run_id / "snapshots.git"
+    assert not _ref_exists(runs_env, snapshots_git, LATEST_REF)
+
+
+def test_snapshot_fails_closed_when_the_walker_stops_sending(
+    unserved_runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A walker that sends nothing ends the snapshot, instead of holding the
+    run's thread open.
+
+    The walk is unbounded work on a tree the worker wrote: a directory with
+    enough entries keeps the walker busy without reaching any limit, and the
+    reader has no way to tell that from a walker that hangs. Either way the
+    run must settle, so the reader waits a bounded time for the next bytes.
+    """
+    runs_env = unserved_runs_env
+    observer = tmp_path / "walker-stalls.jsonl"
+    daemon = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fault_launcher("walker_stalls", observer),
+    )
+    assert daemon.notify == "READY=1", daemon.output()
+
+    started = time.monotonic()
+    result, payload = _cli_payload(
+        runs_env, _create_args(runs_env, "SYNTHETIC-WALKER-STALLED", "--wait")
+    )
+    elapsed = time.monotonic() - started
+    assert result.returncode == 1, _cli_output(result)
+    assert payload["error"] == "snapshot_unsafe", payload
+    assert _observer_lines(observer) == [{"fault": "walker_stalls"}]
+    assert elapsed < CLI_TIMEOUT_SECONDS / 2, f"the run took {elapsed:.1f}s to settle"
 
     run_id = str(payload["run_id"])
     _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))

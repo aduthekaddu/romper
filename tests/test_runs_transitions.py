@@ -22,6 +22,7 @@ from romper.runs.store import RunStore
 from romper.runs.transitions import (
     ACTIVE_TURN_STATES,
     Action,
+    ClaimReleased,
     Delivery,
     Drain,
     DriverFailed,
@@ -203,6 +204,7 @@ VIEWS: dict[str, RunView] = {
 EVENTS = {
     "created": RunCreated(),
     "claimed": RunClaimed(),
+    "claim_released": ClaimReleased(),
     "worktree_verified": WorktreeVerified(),
     "turn_started": TurnStarted(turn_id=10),
     "stop_requested": StopRequested(),
@@ -224,6 +226,7 @@ MATRIX: dict[str, dict[str, str]] = {
     "none": {
         "created": "run:queued",
         "claimed": "refuse:run_not_found",
+        "claim_released": "refuse:run_not_found",
         "worktree_verified": "refuse:run_not_found",
         "turn_started": "refuse:run_not_found",
         "stop_requested": "refuse:run_not_found",
@@ -237,6 +240,7 @@ MATRIX: dict[str, dict[str, str]] = {
     "queued": {
         "created": "refuse:run_exists",
         "claimed": "run:starting",
+        "claim_released": "refuse:not_starting",
         "worktree_verified": "refuse:store_unavailable",
         "turn_started": "refuse:store_unavailable",
         "stop_requested": "run:stopped",
@@ -250,6 +254,7 @@ MATRIX: dict[str, dict[str, str]] = {
     "starting": {
         "created": "refuse:run_exists",
         "claimed": "refuse:not_queued",
+        "claim_released": "refuse:not_starting",
         "worktree_verified": "refuse:invalid_transition",
         "turn_started": "run:running",
         "stop_requested": "run:stopping",
@@ -263,6 +268,7 @@ MATRIX: dict[str, dict[str, str]] = {
     "running": {
         "created": "refuse:run_exists",
         "claimed": "refuse:not_queued",
+        "claim_released": "refuse:not_starting",
         "worktree_verified": "refuse:store_unavailable",
         "turn_started": "refuse:store_unavailable",
         "stop_requested": "run:stopping",
@@ -276,6 +282,7 @@ MATRIX: dict[str, dict[str, str]] = {
     "stopping": {
         "created": "refuse:run_exists",
         "claimed": "refuse:not_queued",
+        "claim_released": "refuse:not_starting",
         "worktree_verified": "refuse:invalid_transition",
         "turn_started": "refuse:invalid_transition",
         "stop_requested": "unchanged",
@@ -289,6 +296,7 @@ MATRIX: dict[str, dict[str, str]] = {
     "completed": {
         "created": "refuse:run_exists",
         "claimed": "refuse:not_queued",
+        "claim_released": "refuse:not_starting",
         "worktree_verified": "refuse:store_unavailable",
         "turn_started": "refuse:store_unavailable",
         "stop_requested": "refuse:run_already_completed",
@@ -302,6 +310,7 @@ MATRIX: dict[str, dict[str, str]] = {
     "interrupted": {
         "created": "refuse:run_exists",
         "claimed": "refuse:not_queued",
+        "claim_released": "refuse:not_starting",
         "worktree_verified": "refuse:store_unavailable",
         "turn_started": "refuse:store_unavailable",
         "stop_requested": "refuse:run_interrupted",
@@ -315,6 +324,7 @@ MATRIX: dict[str, dict[str, str]] = {
     "stopped": {
         "created": "refuse:run_exists",
         "claimed": "refuse:not_queued",
+        "claim_released": "refuse:not_starting",
         "worktree_verified": "refuse:store_unavailable",
         "turn_started": "refuse:store_unavailable",
         "stop_requested": "unchanged",
@@ -328,6 +338,7 @@ MATRIX: dict[str, dict[str, str]] = {
     "failed": {
         "created": "refuse:run_exists",
         "claimed": "refuse:not_queued",
+        "claim_released": "refuse:not_starting",
         "worktree_verified": "refuse:store_unavailable",
         "turn_started": "refuse:store_unavailable",
         "stop_requested": "refuse:worker_failed",
@@ -452,6 +463,18 @@ def test_worktree_verified_moves_the_flag_from_zero(state: str) -> None:
     assert isinstance(result, Outcome)
     assert result.worktree_ready == 1
     assert result.run_state is None
+
+
+def test_claim_released_puts_a_claim_with_no_checkout_back_in_the_queue() -> None:
+    """A claim the daemon gives back as a stop arrives goes back to queued,
+    with its turn still queued, only while nothing was built for it (B10)."""
+    view = RunView(
+        state=RunState.STARTING,
+        worktree_ready=False,
+        queued_turns=(_turn(TurnState.QUEUED),),
+    )
+    result = apply(view, ClaimReleased())
+    assert result == Outcome(run_state=RunState.QUEUED)
 
 
 def test_start_failed_keeps_a_verified_snapshot_resumable() -> None:

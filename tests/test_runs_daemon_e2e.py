@@ -631,6 +631,186 @@ def test_store_refuses_unknown_schema_version(
     assert db_path.read_bytes() == before
 
 
+def _header_schema_version(database: Path) -> int:
+    """The schema version the database file's own header names, which is the
+    one its last checkpoint wrote."""
+    with open(database, "rb") as handle:
+        header = handle.read(100)
+    return int.from_bytes(header[60:64], "big")
+
+
+def _plant_store_with_hot_wal(
+    seed_dir: Path,
+    database: Path,
+    *,
+    version: int,
+    logged_version: int | None = None,
+) -> None:
+    """Write a runs database at `version` whose write-ahead log still holds a
+    committed change, as a killed writer leaves one. With `logged_version` that
+    change is the schema version itself, so the log carries a version the
+    header does not, as a killed migration leaves one."""
+    seed_dir.mkdir(parents=True)
+    seed = seed_dir / "runs.sqlite3"
+    conn = sqlite3.connect(seed)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        for statement in STORE_V0_STATEMENTS:
+            conn.execute(statement)
+        conn.execute(f"PRAGMA user_version = {version}")
+        conn.commit()
+    finally:
+        # Closing the last connection checkpoints the log, so the header this
+        # file keeps names the version.
+        conn.close()
+    reader = sqlite3.connect(seed)
+    writer = sqlite3.connect(seed)
+    try:
+        reader.execute("SELECT COUNT(*) FROM runs").fetchone()
+        if logged_version is None:
+            writer.execute("UPDATE runs SET repo = 'other'")
+        else:
+            writer.execute(f"PRAGMA user_version = {logged_version}")
+        writer.commit()
+        writer.close()
+        # The reader holds the log open, so the writer's close left it there.
+        for suffix in ("", "-wal"):
+            source = seed.with_name(f"{seed.name}{suffix}")
+            target = database.with_name(f"{database.name}{suffix}")
+            target.write_bytes(source.read_bytes())
+            target.chmod(0o600)
+    finally:
+        reader.close()
+
+
+def test_store_refuses_an_unknown_schema_version_before_recovering_its_wal(
+    runs_env: LocalRunsEnv, tmp_path: Path
+) -> None:
+    """A read that SQLite refuses until a writer rebuilds the write-ahead log
+    index checks the schema version first: that rebuild writes to a database
+    this romper has to leave exactly as it found it (B6)."""
+    runs_env.state_dir.mkdir(mode=0o700)
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    wal_path = db_path.with_name(f"{db_path.name}-wal")
+    _plant_store_with_hot_wal(tmp_path / "seed", db_path, version=2)
+    before, wal_before = db_path.read_bytes(), wal_path.read_bytes()
+
+    observer = tmp_path / "readonly-recovery.jsonl"
+    listed = subprocess.run(
+        [
+            *_fault_launcher("readonly_recovery", observer),
+            "run",
+            "list",
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert (listed.returncode, _error_code(listed)) == (1, "store_unavailable"), (
+        _cli_output(listed)
+    )
+    assert _observer_lines(observer) == [
+        {"fault": "readonly_recovery", "open_calls": 1}
+    ], "a store of an unknown version was opened for writing"
+    assert db_path.read_bytes() == before
+    assert wal_path.read_bytes() == wal_before
+
+
+def test_store_refuses_a_schema_version_its_wal_alone_carries(
+    runs_env: LocalRunsEnv, tmp_path: Path
+) -> None:
+    """A database header names the version of its last checkpoint, so a killed
+    migration can leave a newer version in the log alone. The read that would
+    rebuild the log index also checkpoints it, which writes that version into
+    the database this romper has to leave exactly as it found it (B6), so what
+    the log carries is read before anything opens the database for writing."""
+    runs_env.state_dir.mkdir(mode=0o700)
+    db_path = runs_env.state_dir / "runs.sqlite3"
+    wal_path = db_path.with_name(f"{db_path.name}-wal")
+    _plant_store_with_hot_wal(tmp_path / "seed", db_path, version=1, logged_version=2)
+    assert _header_schema_version(db_path) == 1, "the header must still read 1"
+    before, wal_before = db_path.read_bytes(), wal_path.read_bytes()
+
+    observer = tmp_path / "readonly-recovery.jsonl"
+    listed = subprocess.run(
+        [
+            *_fault_launcher("readonly_recovery", observer),
+            "run",
+            "list",
+            "--local-root",
+            str(runs_env.local_root),
+            "--json",
+        ],
+        cwd=runs_env.local_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert (listed.returncode, _error_code(listed)) == (1, "store_unavailable"), (
+        _cli_output(listed)
+    )
+    assert _observer_lines(observer) == [
+        {"fault": "readonly_recovery", "open_calls": 1}
+    ], "a store whose log carries an unknown version was opened for writing"
+    assert db_path.read_bytes() == before
+    assert wal_path.read_bytes() == wal_before
+
+    # A create opens the store to write it, and the open that writes it
+    # checkpoints the log on its way out, so it has to refuse first as well.
+    with _held_daemon_lock(runs_env):
+        created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-WAL-VERSION"))
+    assert (created.returncode, _error_code(created)) == (1, "store_unavailable"), (
+        _cli_output(created)
+    )
+    assert db_path.read_bytes() == before
+    assert wal_path.read_bytes() == wal_before
+
+
+def test_daemon_settles_a_run_its_own_thread_left_active(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A run thread that cannot settle its run, and cannot write the failure
+    either, ends with the run active and nothing owning it. The daemon settles
+    it with the recovery table and keeps serving, instead of leaving it active
+    until it stops (B8)."""
+    observer = tmp_path / "settle-and-fail-error.jsonl"
+    daemon = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("settle_and_fail_error", observer),
+    )
+    assert daemon.notify == "READY=1", daemon.output()
+    run_id = _start_background_run(runs_env, "SYNTHETIC-DAEMON-THREAD-LEFT-ACTIVE")
+    _wait_for_observer_line(observer, {"fault": "settle_and_fail_error", "settles": 1})
+    _wait_for_observer_line(observer, {"fault": "settle_and_fail_error", "failures": 1})
+
+    settled = _wait_for_run_state(
+        runs_env, run_id, frozenset({"interrupted"}), timeout=60.0
+    )
+    assert settled["snapshot_status"] == "verified", settled
+    assert settled["resumable"] is True, settled
+    _assert_trusted_snapshot(runs_env, settled)
+    _, records = _read_audit_records(runs_env.audit_log)
+    assert [
+        (record.get("action"), record.get("outcome"))
+        for record in records
+        if record.get("actor") == "daemon"
+    ] == [("recover", "interrupted")], records
+    # It settled that run while serving, and it serves the next one.
+    assert daemon.proc.poll() is None, daemon.output()
+    completed = _start_background_run(
+        runs_env, "SYNTHETIC-DAEMON-STILL-SERVING", "--wait"
+    )
+    _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", completed))
+    assert shown["state"] == "completed", shown
+
+
 def test_daemon_starts_when_another_writer_creates_the_schema_first(
     runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:

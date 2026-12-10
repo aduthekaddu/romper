@@ -14,6 +14,13 @@ SYNTHETIC_STORE_ERROR_CODE = "store_unavailable"
 SYNTHETIC_STORE_ERROR_MESSAGE = "synthetic storage error before settlement"
 HOLD_TIMEOUT_SECONDS = 60.0
 SHORT_FIXTURE_TIMEOUT_SECONDS = 2.0
+SHORT_WALKER_IDLE_SECONDS = 2.0
+# Long enough for a held thread to outlast the join, short enough to leave
+# the rest of the shutdown budget for the settle.
+SHORT_SHUTDOWN_JOIN_SECONDS = 1.0
+# A whole shutdown budget short enough for a test to outwait, so a stop that
+# holds its budget shows it by exiting rather than by making a test wait 60 s.
+SHORT_SHUTDOWN_BUDGET_SECONDS = 5.0
 GROUP_WRITE_HOOKS = {
     "group_write_after_resolve": "resolve_source_repo",
     "group_write_after_tree_check": "validate_base_tree",
@@ -144,6 +151,28 @@ def _install_walker_dies_mid_stream(observer_path: Path) -> None:
     worktree_mod._start_snapshot_walker = wrapped_start
 
 
+def _install_walker_stalls(observer_path: Path) -> None:
+    """Shorten the reader's wait for the walker's next bytes and replace the
+    walker with one that sends none, the way a walk that cannot finish looks
+    from the reader's side."""
+    import subprocess
+
+    from romper.runs import worktree as worktree_mod
+
+    worktree_mod.WALKER_IDLE_TIMEOUT_SECONDS = SHORT_WALKER_IDLE_SECONDS
+
+    def wrapped_start(*args: object, **kwargs: object) -> object:
+        _append_observer_line(observer_path, {"fault": "walker_stalls"})
+        return subprocess.Popen(
+            [sys.executable, "-I", "-c", "import time; time.sleep(300)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    worktree_mod._start_snapshot_walker = wrapped_start
+
+
 def _install_walker_sends_file(observer_path: Path, stream: Path) -> None:
     """Replace the snapshot walker with one that writes, byte for byte, a
     stream the test wrote, and exits 0."""
@@ -219,12 +248,28 @@ def _install_hold_after_claim(observer_path: Path, release: Path) -> None:
 
 
 def _install_append_event_error(observer_path: Path) -> None:
-    """Fail the first event the run thread appends, as a storage error would."""
-    from romper.runs import RunError
+    """Break the first event the run thread appends, with an error the thread
+    has no handler for, and record the worker that was running at the time.
+
+    The run reaches the thread's last resort this way, which is the rule the
+    deleted per-run owner test held: an unexpected error fails the run and
+    kills its worker. The worker's own pid is recorded because the fault can
+    fire before the fixture has written anything about itself.
+    """
+    from romper.runs import codex
     from romper.runs.store import RunStore
 
+    original_start = codex.CodexFixtureSession.start
     original_append = RunStore.append_event
     calls = 0
+
+    def wrapped_start(*args: object, **kwargs: object) -> object:
+        session = original_start(*args, **kwargs)
+        _append_observer_line(
+            observer_path,
+            {"fault": "append_event_error", "worker_pid": session.proc.pid},
+        )
+        return session
 
     def wrapped_append(self: object, **kwargs: object) -> object:
         nonlocal calls
@@ -239,8 +284,9 @@ def _install_append_event_error(observer_path: Path) -> None:
                 "event_type": kwargs.get("event_type"),
             },
         )
-        raise RunError(SYNTHETIC_STORE_ERROR_CODE, "synthetic error appending an event")
+        raise RuntimeError("synthetic unexpected error appending an event")
 
+    codex.CodexFixtureSession.start = wrapped_start
     RunStore.append_event = wrapped_append  # type: ignore[method-assign]
 
 
@@ -257,6 +303,216 @@ def _install_publish_then_raise(observer_path: Path) -> None:
         raise RunError(SYNTHETIC_STORE_ERROR_CODE, "synthetic error after the publish")
 
     worktree_mod.publish_snapshot_refs = wrapped_publish
+
+
+def _install_sigkill_after_publish(observer_path: Path) -> None:
+    """Publish the snapshot refs, then kill this process, as a crash between
+    a publish and the settle's commit does."""
+    import signal
+
+    from romper.runs import worktree as worktree_mod
+
+    original_publish = worktree_mod.publish_snapshot_refs
+
+    def wrapped_publish(*args: object, **kwargs: object) -> None:
+        original_publish(*args, **kwargs)
+        _append_observer_line(observer_path, {"fault": "sigkill_after_publish"})
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    worktree_mod.publish_snapshot_refs = wrapped_publish
+
+
+def _install_clear_refs_fails(observer_path: Path) -> None:
+    """Refuse every clear of the refs an unsettled snapshot left, the way git
+    refuses a ref deletion it cannot take the lock for."""
+    from romper.runs import RunError
+    from romper.runs import worktree as worktree_mod
+
+    original_clear = worktree_mod.clear_snapshot_refs
+
+    def wrapped_clear(
+        run_dir_fd: object,
+        run_dir: object,
+        revision_sha: object,
+        layout: object,
+    ) -> None:
+        if revision_sha is not None:
+            original_clear(run_dir_fd, run_dir, revision_sha, layout)  # type: ignore[arg-type]
+            return
+        _append_observer_line(observer_path, {"fault": "clear_refs_fails"})
+        raise RunError("git_failed", "could not clear unsettled snapshot references")
+
+    worktree_mod.clear_snapshot_refs = wrapped_clear
+
+
+def _install_hold_after_recovery_audit(observer_path: Path, release: Path) -> None:
+    """Hold the first settle of a recovery right after its audit record is
+    written, until the release file exists.
+
+    This is the one moment a stop can commit between what a settle recorded
+    and what it writes, so a settle that records before it has the row leaves
+    a record of an outcome the row never takes.
+    """
+    import time
+
+    from romper.runs.audit import RunsAudit
+
+    original_record = RunsAudit.record_recovery
+    held = False
+
+    def wrapped_record(self: object, **kwargs: object) -> object:
+        nonlocal held
+        timestamp = original_record(self, **kwargs)  # type: ignore[arg-type]
+        if not held:
+            held = True
+            _append_observer_line(
+                observer_path,
+                {
+                    "fault": "hold_after_recovery_audit",
+                    "outcome": kwargs.get("outcome"),
+                    "run_id": kwargs.get("run_id"),
+                },
+            )
+            deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+            while not release.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+        return timestamp
+
+    RunsAudit.record_recovery = wrapped_record  # type: ignore[method-assign]
+
+
+def _install_hold_capture_past_budget(observer_path: Path) -> None:
+    """Hold every worktree capture for longer than the whole shutdown budget,
+    which this gate shortens, so a stop that waits for one capture cannot
+    finish inside it."""
+    import time
+
+    from romper.runs import daemon
+    from romper.runs import worktree as worktree_mod
+
+    original_capture = worktree_mod.capture_snapshot
+    daemon.SHUTDOWN_BUDGET_SECONDS = SHORT_SHUTDOWN_BUDGET_SECONDS
+    calls = 0
+
+    def wrapped_capture(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        _append_observer_line(
+            observer_path, {"fault": "hold_capture_past_budget", "calls": calls}
+        )
+        time.sleep(HOLD_TIMEOUT_SECONDS)
+        return original_capture(*args, **kwargs)
+
+    worktree_mod.capture_snapshot = wrapped_capture
+
+
+def _install_hold_each_capture(observer_path: Path, release: Path) -> None:
+    """Hold every worktree capture, the n-th until `<release>.n` exists, and
+    shorten the shutdown's join so a held run thread outlasts it."""
+    import time
+
+    from romper.runs import daemon
+    from romper.runs import worktree as worktree_mod
+
+    original_capture = worktree_mod.capture_snapshot
+    daemon.SHUTDOWN_JOIN_SECONDS = SHORT_SHUTDOWN_JOIN_SECONDS
+    calls = 0
+
+    def wrapped_capture(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        gate = release.with_name(f"{release.name}.{calls}")
+        _append_observer_line(
+            observer_path, {"fault": "hold_each_capture", "calls": calls}
+        )
+        deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return original_capture(*args, **kwargs)
+
+    worktree_mod.capture_snapshot = wrapped_capture
+
+
+def _install_hold_capture_and_exit(observer_path: Path, release: Path) -> None:
+    """Hold a run thread inside its capture, and hold this process after the
+    serve loop returns, until `<release>.exit` exists.
+
+    The capture gate (`<release>.capture`) is never opened here, so the thread
+    can still write to its run for as long as the process lives, and the
+    shortened join leaves it alive through the shutdown. The second hold keeps
+    the process at the one moment the serve loop has finished and a thread of
+    it has not, which is the moment another daemon must not be able to take
+    the root.
+    """
+    import time
+
+    from romper.runs import daemon
+    from romper.runs import worktree as worktree_mod
+
+    daemon.SHUTDOWN_JOIN_SECONDS = SHORT_SHUTDOWN_JOIN_SECONDS
+    original_capture = worktree_mod.capture_snapshot
+    original_serve = daemon.serve
+    capture_gate = release.with_name(f"{release.name}.capture")
+    exit_gate = release.with_name(f"{release.name}.exit")
+
+    def hold(gate: Path) -> None:
+        deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    def wrapped_capture(*args: object, **kwargs: object) -> object:
+        _append_observer_line(
+            observer_path, {"fault": "hold_capture_and_exit", "step": "capture"}
+        )
+        hold(capture_gate)
+        return original_capture(*args, **kwargs)
+
+    def wrapped_serve(*args: object, **kwargs: object) -> object:
+        code = original_serve(*args, **kwargs)
+        _append_observer_line(
+            observer_path,
+            {"fault": "hold_capture_and_exit", "step": "served", "code": code},
+        )
+        hold(exit_gate)
+        return code
+
+    worktree_mod.capture_snapshot = wrapped_capture
+    daemon.serve = wrapped_serve
+
+
+def _install_settle_and_fail_error(observer_path: Path) -> None:
+    """Fail a run's own settle and the failure write that follows it, so its
+    thread ends with the run still active."""
+    from romper.runs import RunError
+    from romper.runs.store import RunStore
+
+    original_settle = RunStore.settle_background_run
+    original_fail = RunStore.fail_run
+    settles = 0
+    failures = 0
+
+    def wrapped_settle(self: object, *args: object, **kwargs: object) -> object:
+        nonlocal settles
+        settles += 1
+        _append_observer_line(
+            observer_path, {"fault": "settle_and_fail_error", "settles": settles}
+        )
+        if settles == 1:
+            raise RunError(SYNTHETIC_STORE_ERROR_CODE, SYNTHETIC_STORE_ERROR_MESSAGE)
+        return original_settle(self, *args, **kwargs)
+
+    def wrapped_fail(self: object, *args: object, **kwargs: object) -> object:
+        nonlocal failures
+        failures += 1
+        _append_observer_line(
+            observer_path, {"fault": "settle_and_fail_error", "failures": failures}
+        )
+        if failures == 1:
+            raise RunError(SYNTHETIC_STORE_ERROR_CODE, "synthetic error failing a run")
+        return original_fail(self, *args, **kwargs)
+
+    RunStore.settle_background_run = wrapped_settle  # type: ignore[method-assign]
+    RunStore.fail_run = wrapped_fail  # type: ignore[method-assign]
 
 
 def _install_short_fixture_timeout(observer_path: Path) -> None:
@@ -564,11 +820,19 @@ def main(argv: list[str] | None = None) -> int:
             "sigterm_after_settle",
             "walker_dies_mid_stream",
             "walker_sends_file",
+            "walker_stalls",
             "record_claims",
             "hold_claims",
             "hold_after_claim",
             "append_event_error",
             "publish_then_raise",
+            "sigkill_after_publish",
+            "hold_each_capture",
+            "hold_capture_and_exit",
+            "hold_capture_past_budget",
+            "hold_after_recovery_audit",
+            "clear_refs_fails",
+            "settle_and_fail_error",
             "short_fixture_timeout",
             "ignore_stop",
             "hold_in_write_tx",
@@ -605,6 +869,8 @@ def main(argv: list[str] | None = None) -> int:
         if parsed.target is None:
             raise SystemExit("--fault walker_sends_file requires --target STREAM_FILE")
         _install_walker_sends_file(parsed.observer, parsed.target)
+    elif parsed.fault == "walker_stalls":
+        _install_walker_stalls(parsed.observer)
     elif parsed.fault == "record_claims":
         _install_record_claims(parsed.observer, None)
     elif parsed.fault == "hold_claims":
@@ -619,6 +885,30 @@ def main(argv: list[str] | None = None) -> int:
         _install_append_event_error(parsed.observer)
     elif parsed.fault == "publish_then_raise":
         _install_publish_then_raise(parsed.observer)
+    elif parsed.fault == "sigkill_after_publish":
+        _install_sigkill_after_publish(parsed.observer)
+    elif parsed.fault == "hold_each_capture":
+        if parsed.target is None:
+            raise SystemExit("--fault hold_each_capture requires --target RELEASE_FILE")
+        _install_hold_each_capture(parsed.observer, parsed.target)
+    elif parsed.fault == "hold_capture_and_exit":
+        if parsed.target is None:
+            raise SystemExit(
+                "--fault hold_capture_and_exit requires --target RELEASE_FILE"
+            )
+        _install_hold_capture_and_exit(parsed.observer, parsed.target)
+    elif parsed.fault == "hold_capture_past_budget":
+        _install_hold_capture_past_budget(parsed.observer)
+    elif parsed.fault == "hold_after_recovery_audit":
+        if parsed.target is None:
+            raise SystemExit(
+                "--fault hold_after_recovery_audit requires --target RELEASE_FILE"
+            )
+        _install_hold_after_recovery_audit(parsed.observer, parsed.target)
+    elif parsed.fault == "clear_refs_fails":
+        _install_clear_refs_fails(parsed.observer)
+    elif parsed.fault == "settle_and_fail_error":
+        _install_settle_and_fail_error(parsed.observer)
     elif parsed.fault == "short_fixture_timeout":
         _install_short_fixture_timeout(parsed.observer)
     elif parsed.fault == "ignore_stop":

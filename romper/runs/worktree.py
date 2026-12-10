@@ -40,6 +40,11 @@ MAX_WALKER_FRAME_BYTES = 64 * 1024
 WALKER_CHUNK_BYTES = 1024 * 1024
 WALKER_COMPLETE = "complete"
 WALKER_EXIT_TIMEOUT_SECONDS = 5.0
+# How long the reader waits for the walker's next bytes. The walk is unbounded
+# work on a tree the worker wrote, and a walker that sends nothing looks the
+# same whether it hangs or is busy below a directory with millions of entries.
+# Either way the run must settle, so the wait between bytes is bounded.
+WALKER_IDLE_TIMEOUT_SECONDS = 60.0
 MAX_GIT_OBJECT_ID_BYTES = 64
 MAX_GIT_CONFIG_BYTES = 64 * 1024
 MAX_GIT_REF_BYTES = 4096
@@ -1810,12 +1815,21 @@ def _open_worktree(root: Path) -> int:
 
 
 def _start_snapshot_walker(
-    layout: RunsLayout, root: Path, cwd: Path
+    layout: RunsLayout, root: Path, cwd: Path, checked: os.stat_result
 ) -> subprocess.Popen[bytes]:
     """Launch the walker on one checkout, with this module's limits in its
     argv. Locally it runs on this interpreter as the same user. On a host it
     runs inside the same sandbox as the worker, as the run account, with the
-    checkout mounted read-only from a descriptor this process holds."""
+    checkout mounted read-only from a descriptor this process holds.
+
+    The caller checked the checkout through a descriptor, and this path is
+    opened again, here or inside the walker. So whoever opens it proves it is
+    still the directory that was checked: on a host this process compares the
+    descriptor bwrap then mounts from, and locally the walker compares the
+    directory it opens itself. Inside the sandbox the checkout is a mount of
+    its own, whose device number is the mount's, so the host walker is told no
+    identity to compare.
+    """
     script = ensure_snapshot_walker_available()
     limits = [
         "--max-files",
@@ -1826,8 +1840,19 @@ def _start_snapshot_walker(
         str(MAX_WALK_DEPTH),
     ]
     host = layout.mode is RunsMode.HOST
+    if not host:
+        limits += [
+            "--expect-dev",
+            str(checked.st_dev),
+            "--expect-ino",
+            str(checked.st_ino),
+        ]
     root_fd = _open_worktree(root) if host else -1
     try:
+        if host:
+            mounted = os.fstat(root_fd)
+            if (mounted.st_dev, mounted.st_ino) != (checked.st_dev, checked.st_ino):
+                raise SnapshotUnsafeError("worker checkout changed before the walk")
         argv = launcher.walker_argv(
             layout,
             script=script,
@@ -1852,14 +1877,78 @@ def _start_snapshot_walker(
             os.close(root_fd)
 
 
-def _read_walker_frame(proc: subprocess.Popen[bytes]) -> dict[str, object]:
+class _WalkerStream:
+    """One walker's output, read with a bounded wait for its next bytes.
+
+    The reader cannot tell a walker that hangs from one that is busy, and
+    waiting for either would hold the run's thread and the whole settle. So
+    every read waits at most `WALKER_IDLE_TIMEOUT_SECONDS`, and a walker that
+    sends nothing in that time fails the snapshot closed. The buffering is this
+    class's own, because a buffered reader and a timeout cannot share one
+    descriptor: bytes already in the buffer would never be polled for.
+    """
+
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        self._selector = selectors.DefaultSelector()
+        self._selector.register(fd, selectors.EVENT_READ)
+        self._buffer = bytearray()
+        self._ended = False
+
+    def close(self) -> None:
+        try:
+            self._selector.unregister(self._fd)
+        except (KeyError, ValueError):
+            pass
+        self._selector.close()
+
+    def _fill(self) -> None:
+        if self._ended:
+            return
+        if not self._selector.select(timeout=WALKER_IDLE_TIMEOUT_SECONDS):
+            raise SnapshotUnsafeError("snapshot walker stopped sending")
+        try:
+            chunk = os.read(self._fd, WALKER_CHUNK_BYTES)
+        except OSError:
+            raise SnapshotUnsafeError("snapshot walker could not be read") from None
+        if chunk:
+            self._buffer += chunk
+        else:
+            self._ended = True
+
+    def _take(self, count: int) -> bytes:
+        taken = bytes(self._buffer[:count])
+        del self._buffer[:count]
+        return taken
+
+    def readline(self, limit: int) -> bytes:
+        """One line with its newline, or up to limit bytes without one."""
+        while True:
+            end = self._buffer.find(b"\n")
+            if end >= 0:
+                return self._take(end + 1)
+            if self._ended or len(self._buffer) >= limit:
+                return self._take(min(len(self._buffer), limit))
+            self._fill()
+
+    def read(self, size: int) -> bytes:
+        """Up to size bytes, empty only at the end of the stream."""
+        while not self._buffer and not self._ended:
+            self._fill()
+        return self._take(min(size, len(self._buffer)))
+
+    def at_end(self) -> bool:
+        """Whether the stream holds nothing more. Read once the walker has
+        exited, so the end of its output arrives at once."""
+        while not self._buffer and not self._ended:
+            self._fill()
+        return not self._buffer
+
+
+def _read_walker_frame(stream: _WalkerStream) -> dict[str, object]:
     """One JSON line from the walker. A line that is missing, too long or not
     an object ends the snapshot."""
-    assert proc.stdout is not None
-    try:
-        line = proc.stdout.readline(MAX_WALKER_FRAME_BYTES + 1)
-    except OSError:
-        raise SnapshotUnsafeError("snapshot walker could not be read") from None
+    line = stream.readline(MAX_WALKER_FRAME_BYTES + 1)
     if not line.endswith(b"\n") or len(line) > MAX_WALKER_FRAME_BYTES:
         raise SnapshotUnsafeError("snapshot walker stream ended early")
     try:
@@ -1888,7 +1977,7 @@ def _checked_walker_entry(frame: dict[str, object]) -> tuple[str, str, int]:
 
 
 def _hash_walker_blob(
-    proc: subprocess.Popen[bytes],
+    stream: _WalkerStream,
     size: int,
     *,
     snapshots_git: Path,
@@ -1897,7 +1986,6 @@ def _hash_walker_blob(
 ) -> str:
     """Copy exactly size bytes from the walker into one snapshot blob, without
     holding the whole file in memory."""
-    assert proc.stdout is not None
     deadline = time.monotonic() + GIT_TIMEOUT_SECONDS
     try:
         git = subprocess.Popen(
@@ -1916,7 +2004,7 @@ def _hash_walker_blob(
         assert git.stdin is not None and git.stdout is not None
         left = size
         while left > 0:
-            chunk = proc.stdout.read(min(WALKER_CHUNK_BYTES, left))
+            chunk = stream.read(min(WALKER_CHUNK_BYTES, left))
             if not chunk:
                 raise SnapshotUnsafeError("snapshot walker stream ended early")
             git.stdin.write(chunk)
@@ -1944,6 +2032,7 @@ def _walk_worktree(
     layout: RunsLayout,
     worktree_path: Path,
     *,
+    checked: os.stat_result,
     snapshots_git: Path,
     run_dir: Path,
     ceiling: Path,
@@ -1952,15 +2041,17 @@ def _walk_worktree(
 
     The walk itself is unprivileged and reaches no path but the checkout. This
     reader trusts only the walker's end frame and its exit status: a stream
-    that ends early, repeats a path, breaks a limit or ends any other way
-    fails the snapshot closed.
+    that ends early, repeats a path, breaks a limit, carries anything after
+    its end frame, or stops arriving fails the snapshot closed.
     """
-    proc = _start_snapshot_walker(layout, worktree_path, run_dir)
+    proc = _start_snapshot_walker(layout, worktree_path, run_dir, checked)
+    assert proc.stdout is not None
+    stream = _WalkerStream(proc.stdout.fileno())
     try:
         entries: list[tuple[str, str, str]] = []
         seen: set[str] = set()
         while True:
-            frame = _read_walker_frame(proc)
+            frame = _read_walker_frame(stream)
             if "end" in frame:
                 if frame != {"end": WALKER_COMPLETE, "files": len(entries)}:
                     raise SnapshotUnsafeError("snapshot walker refused the checkout")
@@ -1975,7 +2066,7 @@ def _walk_worktree(
                 (
                     mode,
                     _hash_walker_blob(
-                        proc,
+                        stream,
                         size,
                         snapshots_git=snapshots_git,
                         run_dir=run_dir,
@@ -1990,11 +2081,16 @@ def _walk_worktree(
             raise SnapshotUnsafeError("snapshot walker did not exit") from None
         if finished != 0:
             raise SnapshotUnsafeError("snapshot walker refused the checkout")
+        if not stream.at_end():
+            # Every frame is checked, so a stream that carries anything after
+            # its end frame carries something this reader never read.
+            raise SnapshotUnsafeError("snapshot walker sent more than it ended with")
         return entries
     finally:
         # Only this thread waits on the walker, so kill() skips a reaped child.
         proc.kill()
         proc.wait()
+        stream.close()
         if proc.stdout is not None:
             proc.stdout.close()
 
@@ -2057,6 +2153,7 @@ def _write_worktree_tree(
     entries = _walk_worktree(
         layout,
         run_dir / WORKTREE,
+        checked=wt_info,
         snapshots_git=snapshots_git,
         run_dir=run_dir,
         ceiling=ceiling,
@@ -2240,16 +2337,21 @@ def publish_snapshot_refs(
 def clear_snapshot_refs(
     run_dir_fd: int,
     run_dir: Path,
-    revision_sha: str,
+    revision_sha: str | None,
     layout: RunsLayout,
     *,
     turn_seq: int = 1,
     previous_revision: str | None = None,
 ) -> None:
     """Undo a publish whose settle did not commit: this turn's ref goes, and
-    `latest` goes back to the revision the committed row still names."""
+    `latest` goes back to the revision the committed row still names. With no
+    revision, every published ref of this turn goes, whatever it names.
+
+    Each change names the commit its ref holds, so a ref that changed since
+    the read is refused instead of lost.
+    """
     ceiling = layout.git_ceiling
-    if not valid_sha40(revision_sha):
+    if revision_sha is not None and not valid_sha40(revision_sha):
         return
     snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, layout)
     published = (snapshot_ref(turn_seq), SNAPSHOT_REF_LATEST)
@@ -2266,14 +2368,18 @@ def clear_snapshot_refs(
     tx_lines: list[str] = []
     for line in existing.splitlines():
         ref_name, sep, oid = line.partition(" ")
-        if sep != " " or ref_name not in published or oid != revision_sha:
+        if sep != " " or ref_name not in published:
             continue
-        if ref_name == SNAPSHOT_REF_LATEST and previous_revision is not None:
-            tx_lines.append(
-                f"update {SNAPSHOT_REF_LATEST} {previous_revision} {revision_sha}"
-            )
+        if revision_sha is not None and oid != revision_sha:
+            continue
+        if (
+            ref_name == SNAPSHOT_REF_LATEST
+            and revision_sha is not None
+            and previous_revision is not None
+        ):
+            tx_lines.append(f"update {SNAPSHOT_REF_LATEST} {previous_revision} {oid}")
         else:
-            tx_lines.append(f"delete {ref_name} {revision_sha}")
+            tx_lines.append(f"delete {ref_name} {oid}")
     if not tx_lines:
         return
     tx_lines = ["start", *tx_lines, "prepare", "commit"]

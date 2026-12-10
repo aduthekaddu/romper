@@ -12,6 +12,8 @@ reads the host's systemd.
 
 import json
 import os
+import pwd
+import socket
 import sqlite3
 import stat
 import sys
@@ -137,10 +139,14 @@ def test_host_worker_runs_as_the_run_account_in_its_own_bound_scope(
     assert f"--property=Before={scopes.SERVICE}" in argv
     setpriv = argv.index("/usr/bin/setpriv")
     sandbox = argv.index(str(layout.sandbox_binary))
+    # The ids come from the layout, which resolved the account once. A name
+    # here would be resolved again by setpriv, and a `romper-run` group with
+    # another id than the account's would leave the worker unable to reach the
+    # directories the layout gave it.
     assert argv[setpriv:sandbox] == [
         "/usr/bin/setpriv",
-        f"--reuid={RUN_USER}",
-        f"--regid={RUN_USER}",
+        f"--reuid={pwd.getpwnam(RUN_USER).pw_uid}",
+        f"--regid={RUN_GID}",
         "--clear-groups",
         "--inh-caps=-all",
         "--no-new-privs",
@@ -211,6 +217,86 @@ def test_host_walker_reads_the_checkout_read_only_in_the_same_sandbox(
     # A local root keeps 3A's walker: this interpreter, on the real path.
     assert local[0] == sys.executable
     assert local[local.index("--root") + 1] == str(worktree)
+
+
+@pytest.mark.parametrize("label", ["a socket", "a socket below a directory"])
+def test_host_launch_refuses_a_usr_tree_that_holds_a_unix_socket(
+    tmp_path: Path, label: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`/usr` is the one host directory the sandbox mounts, and a path name
+    socket in it is reachable from inside: a Unix socket ignores the network
+    namespace, and a read-only mount still carries its traffic. So the launch
+    refuses a `/usr` that holds one, rather than mounting it."""
+    root = _host_root(tmp_path)
+    usr = _mkdir(root / "usr", 0o755)
+    _mkdir(usr / "bin", 0o755)
+    (usr / "bin" / "python3").write_text("#!/bin/sh\nexit 0\n")
+    layout = _host_layout(root)
+    try:
+        # The control: a /usr with files and directories alone is mounted.
+        launcher.check_sandbox_mounts(layout)
+
+        holder = (
+            usr
+            if label == "a socket"
+            else _mkdir(_mkdir(usr / "lib", 0o755) / "svc", 0o755)
+        )
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            # A socket address is short, so it is bound from its own directory.
+            monkeypatch.chdir(holder)
+            listener.bind("host.sock")
+            monkeypatch.undo()
+            with pytest.raises(RunError) as refusal:
+                launcher.check_sandbox_mounts(layout)
+        assert refusal.value.code == "sandbox_unavailable", refusal.value.message
+        assert str(holder / "host.sock") in refusal.value.message
+    finally:
+        layout.close()
+
+
+@pytest.mark.skipif(
+    os.geteuid() == 0, reason="root reads a directory whatever its mode says"
+)
+@pytest.mark.parametrize(
+    "label", ["a directory it cannot list", "a directory it cannot stat in"]
+)
+def test_host_launch_refuses_a_usr_tree_it_cannot_read(
+    tmp_path: Path, label: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A subtree this scan cannot read is a subtree that may hold a socket, so
+    the launch refuses it instead of walking past it. Skipping it would let one
+    unreadable directory carry a host endpoint into every worker sandbox."""
+    root = _host_root(tmp_path)
+    usr = _mkdir(root / "usr", 0o755)
+    _mkdir(usr / "bin", 0o755)
+    (usr / "bin" / "python3").write_text("#!/bin/sh\nexit 0\n")
+    closed = _mkdir(_mkdir(usr / "lib", 0o755) / "svc", 0o755)
+    layout = _host_layout(root)
+    try:
+        # The control: the same tree is mounted while the scan can read it.
+        launcher.check_sandbox_mounts(layout)
+
+        if label == "a directory it cannot list":
+            # Nothing inside can be seen, a socket included.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                monkeypatch.chdir(closed)
+                listener.bind("host.sock")
+                monkeypatch.undo()
+                closed.chmod(0o000)
+                with pytest.raises(RunError) as refusal:
+                    launcher.check_sandbox_mounts(layout)
+        else:
+            # The entries are listed, but reading what one is needs the
+            # search bit this directory no longer gives.
+            os.mkfifo(closed / "host.fifo")
+            closed.chmod(0o400)
+            with pytest.raises(RunError) as refusal:
+                launcher.check_sandbox_mounts(layout)
+        assert refusal.value.code == "sandbox_unavailable", refusal.value.message
+        assert str(closed) in refusal.value.message
+    finally:
+        closed.chmod(0o755)
+        layout.close()
 
 
 def _recorded_scope(layout: RunsLayout, run_id: str) -> list[tuple[str | None, ...]]:
@@ -318,6 +404,54 @@ def test_host_run_hands_its_worker_dirs_over_before_it_is_ready(
         assert _recorded_scope(layout, run_id) == [(_unit(run_id), None)]
         assert runs.active_runs() == []
     finally:
+        layout.close()
+
+
+def test_host_run_is_ready_only_after_the_handover_is_proven(
+    tmp_path: Path, unchecked_launch: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A3's window, read from inside it.
+
+    The test above reads the owners after the driver returned, which an order
+    that writes the row first and clears it on the way out would also satisfy.
+    This one watches the two steps themselves, because on a Tier 1 host the
+    trusted user and the run account are one and the same, so the state the row
+    promises looks the same before and after the handover. What the host run
+    must never do is write the row first: a crash in between would leave a
+    ready run whose checkout its own worker cannot write and the recovery
+    walker cannot read.
+    """
+    root = _host_root(tmp_path)
+    repo, base_sha = _seeded_repo(root)
+    layout = _host_layout(root)
+    run_id = "hostready1"
+    steps: list[str] = []
+    at_ready: list[list[tuple[int, int, int]]] = []
+    given, marked = RunsLayout.give_worker_dirs, store.RunStore.mark_worktree_ready
+
+    def give_spy(self: RunsLayout, run_dir_fd: int, run_dir: Path) -> None:
+        given(self, run_dir_fd, run_dir)
+        steps.append("handover")
+
+    def ready_spy(self: store.RunStore, ready_run_id: str) -> None:
+        run_dir = layout.run_dir(ready_run_id)
+        at_ready.append([_owner_and_mode(run_dir / name) for name in (WORKTREE, HOME)])
+        steps.append("ready")
+        marked(self, ready_run_id)
+
+    try:
+        claim = _queued_host_run(layout, run_id, base_sha)
+        monkeypatch.setattr(RunsLayout, "give_worker_dirs", give_spy)
+        monkeypatch.setattr(store.RunStore, "mark_worktree_ready", ready_spy)
+        driver.drive_claimed_run(
+            layout, RepoConfig(slug="scratch", path=repo, base_ref=BASE_REF), claim
+        )
+        monkeypatch.undo()
+        assert steps == ["handover", "ready"], steps
+        handed = (layout.worker_uid, RUN_GID, 0o700)
+        assert at_ready == [[handed, handed]], at_ready
+    finally:
+        monkeypatch.undo()
         layout.close()
 
 

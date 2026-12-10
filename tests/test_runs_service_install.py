@@ -48,6 +48,8 @@ install() {
   printf 'install %s:%s %s\n' "$owner" "$group" "${args[*]}" >> "$T/calls"
   command install "${args[@]}"
 }
+# chown needs root as well, so the test records the owner the step asked for.
+chown() { printf 'chown %s\n' "$*" >> "$T/calls"; }
 id() {
   [[ $1 == -u && $2 == romper-run && ! -e $T/no-run-account ]] || return 1
   echo 1502
@@ -59,6 +61,30 @@ systemctl() {
 sleep() { printf 'sleep\n' >> "$T/calls"; }
 """
 
+# The stand-in for systemctl in install.sh's and uninstall.sh's own stop hooks.
+# It answers LoadState from $LOAD and is-active from the $T/active marker, in
+# systemd's own words and with its own exit codes, and a stop ends the daemon
+# unless $STAYS_ACTIVE says it will not go. With $QUERY_FAILS the is-active
+# query itself fails the way it does when systemd cannot be reached: nothing on
+# stdout and exit 1, whatever the daemon is doing.
+SYSTEMCTL_STUB = r"""
+systemctl() {
+  printf 'systemctl %s\n' "$*" >> "$T/calls"
+  if [[ ${3:-} == LoadState ]]; then printf '%s\n' "$LOAD"; return 0; fi
+  if [[ $1 == is-active ]]; then
+    ((!QUERY_FAILS)) || return 1
+    if [[ -e $T/active ]]; then printf 'active\n'; return 0; fi
+    printf 'inactive\n'
+    return 3
+  fi
+  if [[ $1 == stop ]]; then
+    ((STAYS_ACTIVE)) || rm -f "$T/active"
+    ((!STOP_FAILS)) || return 1
+  fi
+  return 0
+}
+"""
+
 
 def run_installer(
     tmp_path: Path,
@@ -67,6 +93,8 @@ def run_installer(
     listing: bool = True,
     bind_fd: bool = True,
     ship_profile: bool = True,
+    loaded_profile: bool = False,
+    profiles_readable: bool = True,
 ) -> subprocess.CompletedProcess:
     remote = tmp_path / "remote"
     remote.mkdir(exist_ok=True)
@@ -99,6 +127,14 @@ def run_installer(
         (tmp_path / "listing").touch()
     # The MCP step creates /var/log/romper before this one runs.
     (tmp_path / "varlog").mkdir(exist_ok=True)
+    # The kernel's list of loaded AppArmor profiles, in its own format: the
+    # name, then the mode in brackets.
+    profiles = tmp_path / "profiles"
+    names = ["/usr/bin/man (enforce)", "romper-codex-bwrap (enforce)"]
+    if loaded_profile:
+        names.append("romper-run-bwrap (enforce)")
+    profiles.write_text("".join(f"{name}\n" for name in names))
+    profiles.chmod(0o644 if profiles_readable else 0o000)
     # No flag or environment variable moves a host path, so the test rewrites
     # the paths the step names and leaves the rest of it alone.
     assert INSTALLER.is_file(), f"{INSTALLER} does not exist"
@@ -115,12 +151,24 @@ def run_installer(
             "sandbox=/opt/romper/libexec/romper-run-bwrap",
             f"sandbox={tmp_path}/libexec/romper-run-bwrap",
         )
+        .replace("runtime=/run/romper-runs", f"runtime={tmp_path}/runtime/romper-runs")
+        .replace(
+            "profiles=/sys/kernel/security/apparmor/profiles",
+            f"profiles={profiles}",
+        )
     )
     # A path the rewrite missed would reach for the real host.
     code = "\n".join(
         line for line in program.splitlines() if not line.lstrip().startswith("#")
     )
-    for outside in ("/opt/romper", "/usr/bin/bwrap", "/var/lib/romper", "/var/log"):
+    for outside in (
+        "/opt/romper",
+        "/usr/bin/bwrap",
+        "/var/lib/romper",
+        "/var/log",
+        "/run/romper-runs",
+        "/sys/kernel",
+    ):
         assert outside not in code, f"the step still names {outside}"
     return subprocess.run(
         ["bash", "-c", program],
@@ -228,6 +276,93 @@ def test_runs_install_refuses_an_unowned_or_linked_audit_log(tmp_path, kind):
     assert not any(line.startswith(("unit ", "systemctl ")) for line in calls(tmp_path))
 
 
+def test_runs_install_resets_its_own_audit_log_to_root_only(tmp_path):
+    first = run_installer(tmp_path)
+    assert first.returncode == 0, first.stderr
+    audit = tmp_path / "varlog" / "runs-audit.jsonl"
+    audit.write_text('{"event": "earlier run"}\n')
+    # Whoever owned the file and whatever mode it carried, only root reads a
+    # run's audit log after setup.
+    audit.chmod(0o666)
+
+    second = run_installer(tmp_path)
+
+    assert second.returncode == 0, second.stderr
+    assert audit.read_text() == '{"event": "earlier run"}\n'
+    assert oct(audit.stat().st_mode & 0o777) == "0o600"
+    assert f"chown root:root {audit}" in calls(tmp_path)
+
+
+def test_runs_install_refuses_a_second_name_for_its_audit_log(tmp_path):
+    audit = tmp_path / "varlog" / "runs-audit.jsonl"
+    audit.parent.mkdir()
+    elsewhere = tmp_path / "elsewhere.jsonl"
+    elsewhere.write_text("someone else's log\n")
+    elsewhere.chmod(0o644)
+    # The record names a path, so a second name for another file passes it.
+    # The owner and the mode belong to the inode, not to the name.
+    os.link(elsewhere, audit)
+    (tmp_path / "owned").write_text(f"{audit}\n")
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 1
+    assert str(audit) in result.stderr
+    assert elsewhere.read_text() == "someone else's log\n"
+    assert oct(elsewhere.stat().st_mode & 0o777) == "0o644"
+    assert not any(line.startswith("chown ") for line in calls(tmp_path))
+    assert not any(line.startswith(("unit ", "systemctl ")) for line in calls(tmp_path))
+
+
+def test_runs_install_refuses_a_runtime_directory_holding_other_state(tmp_path):
+    runtime = tmp_path / "runtime" / "romper-runs"
+    runtime.mkdir(parents=True)
+    # Stopping the service deletes its runtime directory, so setup must not
+    # hand systemd a directory that holds another program's state.
+    (runtime / "other.sock").write_text("someone else's socket\n")
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 1
+    assert str(runtime) in result.stderr
+    assert (runtime / "other.sock").read_text() == "someone else's socket\n"
+    assert not (tmp_path / "libexec").exists()
+    assert not any(line.startswith(("unit ", "systemctl ")) for line in calls(tmp_path))
+
+
+def test_runs_install_refuses_a_linked_runtime_directory(tmp_path):
+    runtime = tmp_path / "runtime" / "romper-runs"
+    runtime.parent.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "state").write_text("someone else's state\n")
+    runtime.symlink_to(elsewhere, target_is_directory=True)
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 1
+    assert str(runtime) in result.stderr
+    assert (elsewhere / "state").read_text() == "someone else's state\n"
+    assert not any(line.startswith(("unit ", "systemctl ")) for line in calls(tmp_path))
+
+
+def test_runs_install_refuses_an_empty_runtime_directory_it_did_not_create(tmp_path):
+    """install.sh stopped an earlier run daemon and systemd took its runtime
+    directory with it, so an empty directory at that path is another program's.
+    Starting the unit over it would set its owner and mode and delete it on the
+    next stop, which romper does to nothing it did not create."""
+    runtime = tmp_path / "runtime" / "romper-runs"
+    runtime.mkdir(parents=True)
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 1
+    assert str(runtime) in result.stderr
+    assert runtime.is_dir()
+    assert not (tmp_path / "libexec").exists()
+    assert not any(line.startswith(("unit ", "systemctl ")) for line in calls(tmp_path))
+
+
 @pytest.mark.parametrize("stage", ["active", "listing"])
 def test_runs_install_fails_when_daemon_never_ready(tmp_path, stage):
     result = run_installer(tmp_path, **{stage: False})
@@ -251,9 +386,24 @@ def test_runs_install_stops_when_the_romper_run_account_is_missing(tmp_path):
 
 
 def run_wheel_install(
-    tmp_path: Path, *, ours: bool = True, load: str = "loaded", stop_fails: bool = False
+    tmp_path: Path,
+    *,
+    ours: bool = True,
+    load: str = "loaded",
+    active: bool = True,
+    stop_fails: bool = False,
+    stays_active: bool = False,
+    query_fails: bool = False,
 ) -> subprocess.CompletedProcess:
-    """Run install.sh's wheel step, from the uv check to the romper link."""
+    """Run install.sh's wheel step, from the uv check to the romper link.
+
+    `load` is systemd's `LoadState` and `active` whether the daemon is still
+    running: a unit file removed under a live daemon reads `not-found` while
+    the daemon still owns the runs. A stop ends the daemon unless
+    `stays_active`, so `stop_fails` with no `stays_active` is the error an
+    unloaded unit can report after its process has already gone.
+    `query_fails` is systemd answering nothing about the state at all.
+    """
     uv_version = next(
         line.split("=", 1)[1]
         for line in VERSIONS.read_text().splitlines()
@@ -274,21 +424,19 @@ def run_wheel_install(
     source = INSTALL.read_text()
     start = source.index("if [[ $(/opt/romper/bin/uv --version")
     fragment = source[start : source.index("ln -sfn ")].replace("/opt/romper", str(opt))
+    if active:
+        (tmp_path / "active").touch()
+    # The real lib.sh, for the helpers the hook calls, with the stubs below it.
     program = (
-        "set -euo pipefail\n"
+        f"set -euo pipefail\nsource {ROOT / 'remote/lib.sh'}\n"
         f"T={tmp_path}\nstage={stage}\nUV_VERSION={uv_version}\nLOAD={load}\n"
-        f"STOP_FAILS={int(stop_fails)}\n"
+        f"STOP_FAILS={int(stop_fails)}\nSTAYS_ACTIVE={int(stays_active)}\n"
+        f"QUERY_FAILS={int(query_fails)}\n"
         'log() { printf "%s\\n" "$*" >> "$T/log"; }\n'
         'die() { printf "romper: %s\\n" "$*" >&2; exit 1; }\n'
         f"ours_unit() {{ [[ $1 == romper-runs.service && {int(ours)} == 1 ]]; }}\n"
-        "systemctl() {\n"
-        '  printf "systemctl %s\\n" "$*" >> "$T/calls"\n'
-        '  if [[ $* == "show -P LoadState romper-runs.service" ]]; then\n'
-        '    printf "%s\\n" "$LOAD"\n'
-        "    return 0\n"
-        "  fi\n"
-        "  [[ $1 != stop ]] || ((!STOP_FAILS))\n"
-        "}\n" + fragment
+        + SYSTEMCTL_STUB
+        + fragment
     )
     return subprocess.run(
         ["bash", "-c", program], capture_output=True, text=True, check=False
@@ -309,14 +457,14 @@ def test_install_stops_owned_runs_service_before_replacing_the_wheel(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("ours", "load"),
-    [(False, "loaded"), (True, "not-found")],
-    ids=["foreign", "absent"],
+    ("ours", "load", "active"),
+    [(False, "loaded", True), (True, "not-found", False)],
+    ids=["foreign", "gone"],
 )
 def test_install_replaces_the_wheel_when_no_run_daemon_is_romper_s(
-    tmp_path, ours, load
+    tmp_path, ours, load, active
 ):
-    result = run_wheel_install(tmp_path, ours=ours, load=load)
+    result = run_wheel_install(tmp_path, ours=ours, load=load, active=active)
 
     assert result.returncode == 0, result.stderr
     recorded = calls(tmp_path)
@@ -324,8 +472,46 @@ def test_install_replaces_the_wheel_when_no_run_daemon_is_romper_s(
     assert any(line.startswith("uv tool install") for line in recorded)
 
 
+def test_install_stops_a_live_run_daemon_whose_unit_file_is_gone(tmp_path):
+    # A unit file removed under a running daemon reads not-found, and the
+    # daemon still owns the runs: the wheel must not be replaced under it.
+    result = run_wheel_install(tmp_path, load="not-found")
+
+    assert result.returncode == 0, result.stderr
+    recorded = calls(tmp_path)
+    assert "systemctl stop romper-runs.service" in recorded
+    assert recorded.index("systemctl stop romper-runs.service") < next(
+        index for index, line in enumerate(recorded) if line.startswith("uv tool")
+    )
+    assert "interrupted" in (tmp_path / "log").read_text()
+
+
+def test_install_replaces_the_wheel_when_a_stop_errors_after_the_daemon_ended(tmp_path):
+    # Stopping an unloaded unit can report an error once its process has gone.
+    result = run_wheel_install(tmp_path, load="not-found", stop_fails=True)
+
+    assert result.returncode == 0, result.stderr
+    recorded = calls(tmp_path)
+    assert "systemctl is-active romper-runs.service" in recorded
+    assert any(line.startswith("uv tool install") for line in recorded)
+
+
 def test_install_keeps_the_wheel_when_the_run_daemon_will_not_stop(tmp_path):
-    result = run_wheel_install(tmp_path, stop_fails=True)
+    result = run_wheel_install(tmp_path, stop_fails=True, stays_active=True)
+
+    assert result.returncode == 1
+    assert "run daemon" in result.stderr
+    assert not any(line.startswith("uv tool install") for line in calls(tmp_path))
+
+
+@pytest.mark.parametrize("load", ["loaded", "not-found"])
+def test_install_keeps_the_wheel_when_the_daemon_state_cannot_be_read(tmp_path, load):
+    # systemd answering nothing about the state is not an answer that the
+    # daemon has gone. It may still own the runs, so the code it runs stays
+    # where it is (D4).
+    result = run_wheel_install(
+        tmp_path, load=load, stop_fails=True, stays_active=True, query_fails=True
+    )
 
     assert result.returncode == 1
     assert "run daemon" in result.stderr
@@ -333,9 +519,21 @@ def test_install_keeps_the_wheel_when_the_run_daemon_will_not_stop(tmp_path):
 
 
 def run_uninstall(
-    tmp_path: Path, *, stop_fails: bool = False
+    tmp_path: Path,
+    *,
+    load: str = "loaded",
+    active: bool = True,
+    stop_fails: bool = False,
+    stays_active: bool = False,
+    query_fails: bool = False,
 ) -> subprocess.CompletedProcess:
-    """Run uninstall.sh's removal phase, which starts after its ownership gate."""
+    """Run uninstall.sh's removal phase, which starts after its ownership gate.
+
+    The knobs are `run_wheel_install`'s: `load` is systemd's `LoadState`,
+    `active` whether the daemon still runs, `stays_active` whether a stop
+    leaves it running, and `query_fails` whether systemd answers the state
+    question at all.
+    """
     state = tmp_path / "lib" / "runs"
     state.mkdir(parents=True)
     (state / "runs.sqlite3").write_text("database\n")
@@ -348,17 +546,17 @@ def run_uninstall(
     (tmp_path / "owned").write_text(
         f"{units}/romper-runs.service\n{state}\n{audit}\n",
     )
+    if active:
+        (tmp_path / "active").touch()
     body = UNINSTALL.read_text().split("found=$(unowned)\n", 1)[1].split("\nfi\n", 1)[1]
     return run_lib(
         tmp_path,
         "cloudflare=0\n"
-        f"STOP_FAILS={int(stop_fails)}\n"
-        "systemctl() {\n"
-        '  printf "systemctl %s\\n" "$*" >> "$T/calls"\n'
-        '  if [[ ${3:-} == LoadState ]]; then printf "loaded\\n"; return 0; fi\n'
-        "  [[ $1 != stop ]] || ((!STOP_FAILS))\n"
-        "}\n"
-        'nft() { printf "nft %s\\n" "$*" >> "$T/calls"; }\n'
+        f"LOAD={load}\nSTOP_FAILS={int(stop_fails)}\n"
+        f"QUERY_FAILS={int(query_fails)}\n"
+        f"STAYS_ACTIVE={int(stays_active)}\n"
+        + SYSTEMCTL_STUB
+        + 'nft() { printf "nft %s\\n" "$*" >> "$T/calls"; }\n'
         'apparmor_parser() { printf "apparmor_parser %s\\n" "$*" >> "$T/calls"; }\n'
         + body,
     )
@@ -384,8 +582,22 @@ def test_uninstall_stops_runs_service_first_and_keeps_run_state(tmp_path):
     assert "/var/log/romper/runs-audit.jsonl" in result.stdout
 
 
+def test_uninstall_stops_a_live_run_daemon_whose_unit_file_is_gone(tmp_path):
+    # The daemon still owns the runs, so cleanup must not start around it.
+    result = run_uninstall(tmp_path, load="not-found")
+
+    assert result.returncode == 0, result.stderr
+    recorded = calls(tmp_path)
+    assert recorded[:3] == [
+        "systemctl show -P LoadState romper-runs.service",
+        "systemctl is-active romper-runs.service",
+        "systemctl stop romper-runs.service",
+    ]
+    assert (tmp_path / "lib" / "runs" / "runs.sqlite3").read_text() == "database\n"
+
+
 def test_uninstall_removes_nothing_when_the_run_daemon_will_not_stop(tmp_path):
-    result = run_uninstall(tmp_path, stop_fails=True)
+    result = run_uninstall(tmp_path, stop_fails=True, stays_active=True)
 
     assert result.returncode == 1
     assert "run daemon" in result.stderr
@@ -393,7 +605,21 @@ def test_uninstall_removes_nothing_when_the_run_daemon_will_not_stop(tmp_path):
     assert calls(tmp_path) == [
         "systemctl show -P LoadState romper-runs.service",
         "systemctl stop romper-runs.service",
+        "systemctl is-active romper-runs.service",
     ]
+
+
+def test_uninstall_removes_nothing_when_the_daemon_state_cannot_be_read(tmp_path):
+    # The same rule on the way out: with no answer about the state, the daemon
+    # may still own the runs and their workers, so nothing is removed (D5).
+    result = run_uninstall(
+        tmp_path, stop_fails=True, stays_active=True, query_fails=True
+    )
+
+    assert result.returncode == 1
+    assert "run daemon" in result.stderr
+    assert (tmp_path / "units" / "romper-runs.service").exists()
+    assert (tmp_path / "lib" / "runs" / "runs.sqlite3").read_text() == "database\n"
 
 
 def test_runs_service_waits_for_the_daemon_and_outlives_its_workers():

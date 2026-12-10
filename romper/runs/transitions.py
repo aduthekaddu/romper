@@ -234,6 +234,12 @@ class RunClaimed:
 
 
 @dataclass(frozen=True)
+class ClaimReleased:
+    """The daemon gave back a claim it made as a stop arrived, before it built
+    anything for it."""
+
+
+@dataclass(frozen=True)
 class WorktreeVerified:
     """The run's checkout was built and verified."""
 
@@ -293,6 +299,7 @@ class RecoveryObserved:
 Event = (
     RunCreated
     | RunClaimed
+    | ClaimReleased
     | WorktreeVerified
     | TurnQueued
     | TurnStarted
@@ -559,6 +566,12 @@ def apply(view: RunView, event: Event) -> Outcome | Refusal:
         if view.state is not RunState.QUEUED:
             return Refusal("not_queued", "run is no longer queued")
         return Outcome(run_state=RunState.STARTING)
+    if isinstance(event, ClaimReleased):
+        if view.state is not RunState.STARTING or view.worktree_ready:
+            return Refusal("not_starting", "run has left its claim")
+        # No worker started and no checkout was built, so the run goes back
+        # in the queue for the next daemon (B10).
+        return Outcome(run_state=RunState.QUEUED)
     if isinstance(event, WorktreeVerified):
         if view.state not in (RunState.STARTING, RunState.STOPPING):
             return Refusal(

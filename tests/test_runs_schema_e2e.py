@@ -661,7 +661,7 @@ def test_interrupted_upgrade_leaves_v1_and_retries(
         runs_env.local_root,
         runs_env.config_path,
         launcher=_fault_launcher("kill_in_migration", observer),
-        wait_ready=False,
+        expect_ready=False,
     )
     assert killed.proc.wait(timeout=30) != 0, killed.output()
     _wait_for_observer_line(observer, {"fault": "kill_in_migration"})
@@ -692,7 +692,7 @@ def test_every_command_refuses_a_v1_store(
         runs_env.local_root,
         runs_env.config_path,
         launcher=_fault_launcher("hold_before_migrate", observer, release),
-        wait_ready=False,
+        expect_ready=False,
     )
     run_id = str(V1_RUNS["done"]["run_id"])
     try:
