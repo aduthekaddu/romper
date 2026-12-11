@@ -71,7 +71,8 @@ RUN_MARKER = "ROMPER-O4-RUN: "
 PROMPT = (
     "Run exactly this one shell command, then stop and answer with the single "
     "word done.\n"
-    "Change no file, read no other file, and ask for nothing else.\n\n"
+    "The command writes its own report file, which is what this asks for. "
+    "Run no other command, and ask for nothing.\n\n"
     f"{RUN_MARKER}{{command}}\n"
 )
 # The whole writable set of a sandbox, as the probe sorts it: shared memory,
