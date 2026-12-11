@@ -11,6 +11,7 @@ from romper.runs import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     RunError,
     RunsConfig,
+    check_idempotency_key,
     credentials,
     daemon,
     egress,
@@ -40,6 +41,13 @@ LOCAL_ROOT_HELP = (
 CONFIG_HELP = (
     "local-root TOML config naming the approved repositories; it needs "
     "--local-root, because a host reads /etc/romper/romper.toml instead"
+)
+TURN_KEY_HELP = (
+    f"optional replay key (1-{MAX_IDEMPOTENCY_KEY_LENGTH} printable "
+    "non-whitespace ASCII characters); an identical request returns what the "
+    "first one asked for, in its current state, and asks for nothing twice, "
+    "whatever state the run has reached since; the same key with any other "
+    "request exits nonzero"
 )
 
 
@@ -237,6 +245,7 @@ def register(subparsers) -> None:
                 default="queue",
                 help="queue a turn (default), or steer the running turn",
             )
+        turn.add_argument("--idempotency-key", metavar="KEY", help=TURN_KEY_HELP)
         _add_local_root(turn)
         turn.add_argument("--json", action="store_true", help="print JSON")
         turn.set_defaults(run=run)
@@ -254,6 +263,7 @@ def register(subparsers) -> None:
     )
     steer.add_argument("run_id", metavar="RUN_ID", help="run identifier")
     steer.add_argument("--prompt", required=True, help="prompt text")
+    steer.add_argument("--idempotency-key", metavar="KEY", help=TURN_KEY_HELP)
     _add_local_root(steer)
     steer.add_argument("--json", action="store_true", help="print JSON")
     steer.set_defaults(run=run)
@@ -595,21 +605,32 @@ def run(args: argparse.Namespace) -> int:
             layout = _open_layout(args)
             manager = LocalRunManager(layout)
             repo = str(manager.show(args.run_id)["repo"])
+            key = args.idempotency_key
+            invalid_key = key is not None and not valid_idempotency_key(key)
             try:
                 audit_time = RunsAudit(layout).record_turn(
                     action="steer" if steering else args.action,
                     run_id=args.run_id,
                     repo=repo,
                     prompt=args.prompt,
+                    idempotency_key=key,
+                    reason="invalid_idempotency_key" if invalid_key else None,
                 )
             except (OSError, ValueError):
                 raise RunError(
                     "audit_unavailable",
                     "audit log could not be written safely",
                 ) from None
+            # The record goes first, so even a request refused before the
+            # daemon is probed leaves one.
+            if invalid_key:
+                check_idempotency_key(key)
             if steering:
                 result = manager.steer(
-                    run_id=args.run_id, prompt=args.prompt, audit_time=audit_time
+                    run_id=args.run_id,
+                    prompt=args.prompt,
+                    audit_time=audit_time,
+                    idempotency_key=key,
                 )
                 steer = result["steer"]
                 assert isinstance(steer, dict)
@@ -625,6 +646,7 @@ def run(args: argparse.Namespace) -> int:
                 prompt=args.prompt,
                 audit_time=audit_time,
                 wait=args.wait,
+                idempotency_key=key,
             )
             return _emit_result(result, as_json=args.json)
 
@@ -690,11 +712,7 @@ def run(args: argparse.Namespace) -> int:
         if repo is None:
             raise RunError("repo_not_allowed", "repository is not allowed")
         if not key_valid:
-            raise RunError(
-                "invalid_idempotency_key",
-                f"idempotency key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} "
-                "printable non-whitespace ASCII characters",
-            )
+            check_idempotency_key(args.idempotency_key)
 
         result = LocalRunManager(layout).create(
             repo=repo,

@@ -179,21 +179,35 @@ class RunsAudit:
         self.append(record)
         return timestamp
 
-    def record_turn(self, *, action: str, run_id: str, repo: str, prompt: str) -> str:
+    def record_turn(
+        self,
+        *,
+        action: str,
+        run_id: str,
+        repo: str,
+        prompt: str,
+        idempotency_key: str | None = None,
+        reason: str | None = None,
+    ) -> str:
         """Record one more turn asked for on a run that already exists. The
-        prompt is a digest, as in every record: the text stays in the store."""
+        prompt is a digest, as in every record: the text stays in the store,
+        and a replay key is a digest too. A `reason` names why the request was
+        denied before anything was stored."""
         timestamp = datetime.now(UTC).isoformat()
-        self.append(
-            {
-                "time": timestamp,
-                "actor": "local-cli",
-                "action": action,
-                "outcome": "requested",
-                "run_id": run_id,
-                "repo": repo,
-                "prompt": digest_text(prompt),
-            }
-        )
+        record: dict[str, object] = {
+            "time": timestamp,
+            "actor": "local-cli",
+            "action": action,
+            "outcome": "requested" if reason is None else "denied",
+        }
+        if reason is not None:
+            record["reason"] = reason
+        record["run_id"] = run_id
+        record["repo"] = repo
+        record["prompt"] = digest_text(prompt)
+        if idempotency_key is not None:
+            record["idempotency_key"] = _digest_key(idempotency_key)
+        self.append(record)
         return timestamp
 
     def record_credential(self, *, operation: str, agent: str, kind: str) -> str:

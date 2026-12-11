@@ -14,12 +14,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from romper.runs import (
-    MAX_IDEMPOTENCY_KEY_LENGTH,
     THREAD_MISSING,
     RunError,
+    check_idempotency_key,
     transitions,
     usage,
-    valid_idempotency_key,
     valid_sha40,
     valid_thread_id,
 )
@@ -476,12 +475,7 @@ def _validate_idempotency_claim(
     idempotency_key: str,
     request_sha256: str | None,
 ) -> str:
-    if not valid_idempotency_key(idempotency_key):
-        raise RunError(
-            "invalid_idempotency_key",
-            f"idempotency key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} "
-            "printable non-whitespace ASCII characters",
-        )
+    check_idempotency_key(idempotency_key)
     if not isinstance(request_sha256, str) or not SHA256_HEX_RE.fullmatch(
         request_sha256
     ):
@@ -526,6 +520,77 @@ def _lookup_existing_claim(
             "idempotency record references a missing run",
         )
     return _resolve_replayed_run(existing_run, expected_repo=repo)
+
+
+@dataclass(frozen=True)
+class MessageKey:
+    """A replayable request of one run: the caller's key and the digest of
+    what it asked for. The actor scopes the key, as the table's primary key
+    (actor, run_id, key) does."""
+
+    key: str
+    request_sha256: str
+    actor: str = LOCAL_CLI_ACTOR
+
+
+def _lookup_message_key(
+    conn: sqlite3.Connection, *, run_id: str, replay: MessageKey
+) -> int | None:
+    """The seq a replay of this request returns, or None when the key is new.
+
+    Every caller runs this inside its write transaction and before it reads
+    the transition's view, so a replay never re-applies a transition and
+    never refuses on the run's state. The digest separates the two outcomes a
+    stored key has: the same request replays, any other request is refused.
+    """
+    row = conn.execute(
+        """
+        SELECT request_sha256, action, target_seq
+        FROM message_keys
+        WHERE actor = ? AND run_id = ? AND key = ?
+        """,
+        (replay.actor, run_id, replay.key),
+    ).fetchone()
+    if row is None:
+        return None
+    if not hmac.compare_digest(str(row["request_sha256"]), replay.request_sha256):
+        raise RunError(
+            "idempotency_conflict",
+            f"idempotency key is already bound to a different {row['action']} "
+            f"request on run {run_id}",
+            run_id=run_id,
+        )
+    return int(row["target_seq"])
+
+
+def _insert_message_key(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    replay: MessageKey,
+    action: str,
+    target_seq: int,
+    created_at: str,
+) -> None:
+    """Bind the key to what this transaction applied, in that transaction, so
+    no stored key names a transition that was never written. The action is
+    part of the digest, so one key can only ever name one of them."""
+    conn.execute(
+        """
+        INSERT INTO message_keys (
+            actor, run_id, key, request_sha256, action, target_seq, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            replay.actor,
+            run_id,
+            replay.key,
+            replay.request_sha256,
+            action,
+            target_seq,
+            created_at,
+        ),
+    )
 
 
 def _optional_text(value: object) -> str | None:
@@ -919,6 +984,27 @@ def _insert_steer(
         ),
     )
     return seq
+
+
+def _queued_turn(
+    conn: sqlite3.Connection, *, run_id: str, seq: int
+) -> dict[str, object]:
+    """What `message` and `resume` reply: the run and the turn the request
+    owns, as this transaction holds them. A replay reads the same shape, so
+    the caller cannot tell a first call from a replay of it."""
+    row = conn.execute(
+        "SELECT seq, state, delivery FROM turns WHERE run_id = ? AND seq = ?",
+        (run_id, seq),
+    ).fetchone()
+    run = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    return {
+        **_serialize_run(run),
+        "turn": {
+            "seq": int(row["seq"]),
+            "state": str(row["state"]),
+            "delivery": str(row["delivery"]),
+        },
+    }
 
 
 def _steer_row(conn: sqlite3.Connection, run_id: str, seq: int) -> sqlite3.Row:
@@ -1653,14 +1739,25 @@ class RunStore:
         prompt: str,
         prompt_digest: dict[str, int | str],
         created_at: str,
+        replay: MessageKey | None = None,
     ) -> dict[str, object]:
         """Queue another turn of this run, for `message` or `resume`.
 
         The raw text is stored with the turn, because the daemon that reads it
         may only start after a restart. It is cleared the moment the turn
         stops waiting (W1).
+
+        With a replay key the key decides before the run's state does: an
+        identical request returns the turn it queued and queues nothing more,
+        and any other request that carries the key is refused.
         """
+        if replay is not None:
+            _validate_idempotency_claim(replay.key, replay.request_sha256)
         with self._write_tx() as conn:
+            if replay is not None:
+                replayed_seq = _lookup_message_key(conn, run_id=run_id, replay=replay)
+                if replayed_seq is not None:
+                    return _queued_turn(conn, run_id=run_id, seq=replayed_seq)
             view = _read_view(conn, run_id)
             outcome = transitions.apply(view, transitions.TurnQueued(action=action))
             if isinstance(outcome, Refusal):
@@ -1685,20 +1782,21 @@ class RunStore:
                 ),
                 host=self._host,
             )
-            row = conn.execute(
-                "SELECT * FROM turns WHERE turn_id = ?", (turn_id,)
-            ).fetchone()
-            run = conn.execute(
-                "SELECT * FROM runs WHERE run_id = ?", (run_id,)
-            ).fetchone()
-            return {
-                **_serialize_run(run),
-                "turn": {
-                    "seq": int(row["seq"]),
-                    "state": str(row["state"]),
-                    "delivery": str(row["delivery"]),
-                },
-            }
+            seq = int(
+                conn.execute(
+                    "SELECT seq FROM turns WHERE turn_id = ?", (turn_id,)
+                ).fetchone()["seq"]
+            )
+            if replay is not None:
+                _insert_message_key(
+                    conn,
+                    run_id=run_id,
+                    replay=replay,
+                    action=action.value,
+                    target_seq=seq,
+                    created_at=effective_created_at,
+                )
+            return _queued_turn(conn, run_id=run_id, seq=seq)
 
     def prepare_store(self) -> None:
         """Build this root's store, or bring it to the current version.
@@ -1972,23 +2070,50 @@ class RunStore:
         prompt: str,
         prompt_digest: dict[str, int | str],
         created_at: str,
+        replay: MessageKey | None = None,
     ) -> dict[str, object]:
-        """Store a pending steer of the running turn for its driver to send."""
+        """Store a pending steer of the running turn for its driver to send.
+
+        With a replay key the key decides before the run's state does: an
+        identical request returns the steer it stored, whatever state that
+        steer has reached, and stores nothing more.
+        """
+        if replay is not None:
+            _validate_idempotency_claim(replay.key, replay.request_sha256)
         with self._write_tx() as conn:
+            if replay is not None:
+                replayed_seq = _lookup_message_key(conn, run_id=run_id, replay=replay)
+                if replayed_seq is not None:
+                    return {
+                        "run_id": run_id,
+                        "steer": _serialize_steer(
+                            _steer_row(conn, run_id, replayed_seq)
+                        ),
+                    }
             view = _read_view(conn, run_id)
             outcome = transitions.apply(view, transitions.SteerRequested())
             if isinstance(outcome, Refusal):
                 raise RunError(outcome.code, outcome.message, run_id=run_id)
+            effective_created_at = _monotonic_timestamp(conn, run_id, created_at)
             seq = _write_outcome(
                 conn,
                 run_id=run_id,
                 view=view,
                 outcome=outcome,
-                at=_monotonic_timestamp(conn, run_id, created_at),
+                at=effective_created_at,
                 prompt=QueuedPrompt(text=prompt, digest=prompt_digest),
                 host=self._host,
             )
             assert seq is not None
+            if replay is not None:
+                _insert_message_key(
+                    conn,
+                    run_id=run_id,
+                    replay=replay,
+                    action=transitions.STEER_DELIVERY,
+                    target_seq=seq,
+                    created_at=effective_created_at,
+                )
             return {
                 "run_id": run_id,
                 "steer": _serialize_steer(_steer_row(conn, run_id, seq)),

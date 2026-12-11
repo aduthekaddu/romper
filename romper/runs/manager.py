@@ -9,17 +9,16 @@ from datetime import UTC, datetime
 from enum import Enum
 
 from romper.runs import (
-    MAX_IDEMPOTENCY_KEY_LENGTH,
     RepoConfig,
     RunError,
-    valid_idempotency_key,
+    check_idempotency_key,
     valid_run_id,
     valid_sha40,
 )
 from romper.runs.audit import digest_text
 from romper.runs.layout import WORKTREE, RunsLayout, lock_is_held
-from romper.runs.store import RunStore
-from romper.runs.transitions import Action
+from romper.runs.store import MessageKey, RunStore
+from romper.runs.transitions import STEER_DELIVERY, Action
 from romper.runs.worktree import resolve_source_repo
 
 STOP_WAIT_TIMEOUT_SECONDS = 25.0
@@ -34,13 +33,27 @@ CREATE_WAIT_POLL_SECONDS = 0.1
 SETTLED_RUN_ERRORS = {"stopped": "run_stopped", "interrupted": "run_interrupted"}
 
 
+def _request_digest(payload: dict[str, object]) -> str:
+    """The one serialization every request digest uses: sorted keys, no
+    padding, no escaping, SHA-256 over the UTF-8 bytes. Each payload carries
+    its own version, so two kinds of request never share a digest."""
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def _create_request_digest(
     *,
     repo: RepoConfig,
     agent: str,
     prompt: str,
 ) -> str:
-    canonical = json.dumps(
+    """What a `create` request asked for (version 2)."""
+    return _request_digest(
         {
             "version": 2,
             "repo": repo.slug,
@@ -48,12 +61,34 @@ def _create_request_digest(
             "base_ref": repo.base_ref,
             "agent": agent,
             "prompt": prompt,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+        }
+    )
+
+
+def _replay_key(
+    *,
+    action: str,
+    run_id: str,
+    prompt: str,
+    idempotency_key: str | None,
+) -> MessageKey | None:
+    """The replay key a `message`, `resume` or `steer` carries (version 1),
+    or None when the caller passed none. The action is part of the digest, so
+    one key never names two of them."""
+    if idempotency_key is None:
+        return None
+    check_idempotency_key(idempotency_key)
+    return MessageKey(
+        key=idempotency_key,
+        request_sha256=_request_digest(
+            {
+                "version": 1,
+                "action": action,
+                "run_id": run_id,
+                "prompt": prompt,
+            }
+        ),
+    )
 
 
 class LockState(Enum):
@@ -117,12 +152,8 @@ class LocalRunManager:
         identical request already claimed."""
         if agent != "codex":
             raise RunError("unsupported_agent", "only the codex fixture is supported")
-        if idempotency_key is not None and not valid_idempotency_key(idempotency_key):
-            raise RunError(
-                "invalid_idempotency_key",
-                f"idempotency key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} "
-                "printable non-whitespace ASCII characters",
-            )
+        if idempotency_key is not None:
+            check_idempotency_key(idempotency_key)
 
         clock = _MonotonicClock(audit_time)
         prompt_digest = digest_text(prompt)
@@ -197,6 +228,7 @@ class LocalRunManager:
         prompt: str,
         audit_time: str,
         wait: bool,
+        idempotency_key: str | None = None,
     ) -> dict[str, object]:
         """Queue one more turn of a run for the daemon that serves this root.
         With no daemon nothing would ever claim the turn, so it is refused and
@@ -215,15 +247,29 @@ class LocalRunManager:
             prompt=prompt,
             prompt_digest=digest_text(prompt),
             created_at=_MonotonicClock(audit_time).now(),
+            replay=_replay_key(
+                action=action.value,
+                run_id=run_id,
+                prompt=prompt,
+                idempotency_key=idempotency_key,
+            ),
         )
         if wait:
             return self._wait_for_settle(run_id)
         return queued
 
-    def steer(self, *, run_id: str, prompt: str, audit_time: str) -> dict[str, object]:
+    def steer(
+        self,
+        *,
+        run_id: str,
+        prompt: str,
+        audit_time: str,
+        idempotency_key: str | None = None,
+    ) -> dict[str, object]:
         """Store a steer of the running turn and wait for the worker's answer.
         Only a delivered steer is a result; with no daemon nothing would ever
-        send it, so it is refused and nothing is stored."""
+        send it, so it is refused and nothing is stored. A replayed steer
+        waits the same way and ends by the state its own steer reached."""
         if not valid_run_id(run_id):
             raise RunError("invalid_run_id", "run id is invalid")
         if self._inspect_daemon_lock() is not LockState.HELD:
@@ -237,6 +283,12 @@ class LocalRunManager:
             prompt=prompt,
             prompt_digest=digest_text(prompt),
             created_at=_MonotonicClock(audit_time).now(),
+            replay=_replay_key(
+                action=STEER_DELIVERY,
+                run_id=run_id,
+                prompt=prompt,
+                idempotency_key=idempotency_key,
+            ),
         )
         seq = int(stored["steer"]["seq"])  # type: ignore[index]
         deadline = time.monotonic() + STEER_WAIT_TIMEOUT_SECONDS

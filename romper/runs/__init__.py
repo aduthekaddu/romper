@@ -107,6 +107,17 @@ def valid_idempotency_key(value: object) -> bool:
     )
 
 
+def check_idempotency_key(value: object) -> None:
+    """Refuse a replay key no caller may use. Every command that takes one
+    refuses it in the same words, so a caller learns the rule once."""
+    if not valid_idempotency_key(value):
+        raise RunError(
+            "invalid_idempotency_key",
+            f"idempotency key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} "
+            "printable non-whitespace ASCII characters",
+        )
+
+
 def valid_git_ref_name(ref: str) -> bool:
     if (
         not ref.startswith("refs/")
