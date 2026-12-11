@@ -20,8 +20,10 @@ from romper import config
 from romper.runs import RunError
 from romper.runs.egress import (
     DIGEST_MARKER,
+    RESOLV_OPTIONS,
     RULES_MARKER,
     EgressPlan,
+    EgressWatch,
     build_plan,
     fresh,
     host_plan,
@@ -29,6 +31,7 @@ from romper.runs.egress import (
     parse_egress_table,
     render_nft,
 )
+from romper.runs.layout import RunsLayout
 
 RUN_UID = 1502
 
@@ -420,4 +423,35 @@ def test_the_on_link_sets_merge_overlapping_prefixes() -> None:
     assert [name for name, block in blocks.items() if "flags interval" in block] == [
         "run_onlink4",
         "run_onlink6",
+    ]
+
+
+def test_a_workers_resolver_file_names_only_what_it_can_reach(
+    tmp_path: Path,
+) -> None:
+    """A sandbox reaches no IPv6 address, so an IPv6 resolver beside an IPv4
+    one stays in the rules and out of the worker's `resolv.conf`: a worker
+    that asked it would spend its resolver timeouts on a line it can never
+    reach.
+
+    The layout is built on a temporary root and the helper is a file this
+    test writes, so what is under test is which resolvers reach the file.
+    """
+    plan = build_plan(
+        listed=[PUBLIC_V6_RESOLVER, PUBLIC_RESOLVER], host_resolvers=[], routes=[]
+    )
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    layout = RunsLayout.local(root)
+    helper = layout.egress_helper
+    helper.parent.mkdir(parents=True)
+    helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    helper.chmod(0o755)
+
+    way_out = EgressWatch(layout=layout).worker(plan)
+
+    assert way_out is not None
+    assert way_out.resolv_conf.decode("ascii").splitlines() == [
+        f"nameserver {PUBLIC_RESOLVER}",
+        RESOLV_OPTIONS,
     ]
