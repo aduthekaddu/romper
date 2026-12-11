@@ -11,6 +11,11 @@ pass, so a revoked or narrowed token closes the stream within one tick instead
 of living as long as the connection. And every write has a deadline, so a
 client that stops draining its socket is dropped rather than held in the
 server's memory.
+
+A pass stops writing once it has spent a tick, even with the batch unfinished,
+so neither a long batch nor a slow client can postpone that re-read: what is
+left of the batch is sent by the next pass, after the token has been read
+again.
 """
 
 import hmac
@@ -35,6 +40,10 @@ SSE_TICK_SECONDS = 1.0
 SSE_KEEPALIVE_SECONDS = 15.0
 # How long one frame may take to reach a client before that client is dropped.
 SSE_WRITE_SECONDS = 5.0
+# How long one pass writes frames before it goes back to the top and reads the
+# token again. It is the tick, so the authorization re-check keeps the rate the
+# tick sets however many frames a batch holds.
+SSE_PASS_SECONDS = SSE_TICK_SECONDS
 # How many streams the service serves at once, and how many events one pass
 # sends before it looks again.
 SSE_MAX_STREAMS = 32
@@ -159,11 +168,18 @@ class EventStream:
                 if ending is not None:
                     return await self._end(send, {"reason": ending})
                 batch = await self._batch(cursor)
+                ends = time.monotonic() + SSE_PASS_SECONDS
+                unsent = len(batch.events)
                 for event in batch.events:
                     await self._write(send, event_frame(event))
                     cursor = int(event["seq"])
                     quiet = time.monotonic()
-                if len(batch.events) == SSE_BATCH:
+                    unsent -= 1
+                    # A pass that has spent its tick goes back to the top, so
+                    # the token is read again before the rest of the batch.
+                    if unsent and time.monotonic() >= ends:
+                        break
+                if unsent or len(batch.events) == SSE_BATCH:
                     continue
                 if settled_state(batch.state):
                     return await self._end(
