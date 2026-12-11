@@ -71,6 +71,15 @@ def _mounts(argv: list[str], option: str) -> list[tuple[str, str]]:
     ]
 
 
+def _remounts(argv: list[str]) -> list[str]:
+    """Every mount this argv remounts read-only, in the order it does."""
+    return [
+        argv[at + 1]
+        for at, part in enumerate(argv)
+        if part == "--remount-ro" and at + 1 < len(argv)
+    ]
+
+
 def _unit(run_id: str) -> str:
     return scopes.unit_name(run_id, 1)
 
@@ -161,6 +170,9 @@ def test_host_worker_runs_as_the_run_account_in_its_own_bound_scope(
         ("/usr", "/usr"),
         (str(FIXTURE), "/opt/romper-fixture/codex_fixture.py"),
     ]
+    # bubblewrap made the sandbox root and its /dev, which leaves both the
+    # worker's to write into until they are remounted, after every mount.
+    assert _remounts(argv) == ["/dev", "/"]
     assert argv[-5:] == [
         "--",
         "/usr/bin/python3",
@@ -205,6 +217,9 @@ def test_host_walker_reads_the_checkout_read_only_in_the_same_sandbox(
         ("/usr", "/usr"),
         (str(WALKER), "/opt/romper-walker/walker.py"),
     ]
+    # The walker runs in the worker's sandbox, so it writes nowhere either.
+    assert _remounts(argv) == ["/dev", "/"]
+    assert _remounts(local) == []
     assert argv[-(len(LIMITS) + 6) :] == [
         "/usr/bin/python3",
         "-I",

@@ -172,7 +172,12 @@ def test_egress_verdict_fails_what_it_must_not_accept(label: str) -> None:
     elif label == "a fifth writable mount":
         outcomes[WRITABLE_TARGET] = f"/etc {WRITABLE_MOUNTS}"
     elif label == "a marker that asks for no writable set":
-        targets[-1] = {"name": "guarded-last", "kind": "tcp", "address": "::1", "port": 1}
+        targets[-1] = {
+            "name": "guarded-last",
+            "kind": "tcp",
+            "address": "::1",
+            "port": 1,
+        }
         outcomes = _egress_outcomes(targets)
     elif label == "a missing target":
         del outcomes["guarded1"]
