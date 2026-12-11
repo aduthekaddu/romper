@@ -535,12 +535,14 @@ def _run_login(args: argparse.Namespace, layout: RunsLayout) -> int:
     """Sign one agent's own CLI in inside the run sandbox, and store what it
     wrote as that agent's credential.
 
-    The agent's own words reach the operator's terminal filtered, so the URL
-    and the code arrive and nothing else can; the account file it ends with
-    never reaches the terminal, the audit or an argv.
+    The agent's own words reach the operator on stderr, filtered, so the URL
+    and the code arrive, nothing else can, and this command's own one line of
+    result still stands alone on stdout for a caller that reads it. The
+    account file the login ends with never reaches either stream, the audit or
+    an argv.
     """
     signed_in = readiness.run_login(
-        layout, _load_config(args, layout), args.agent, output=sys.stdout.buffer
+        layout, _load_config(args, layout), args.agent, output=sys.stderr.buffer
     )
     try:
         RunsAudit(layout).record_credential(

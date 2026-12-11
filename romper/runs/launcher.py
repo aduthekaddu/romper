@@ -501,6 +501,7 @@ def _agent_sandbox_argv(
     binary: Path,
     auth_fd: int | None,
     resolv_fd: int | None,
+    mounts: Sequence[str] = (),
 ) -> list[str]:
     """The sandbox the pinned agent binary runs in with no run of its own:
     a readiness handshake or a login.
@@ -511,6 +512,10 @@ def _agent_sandbox_argv(
     home starts with the stored account login, copied in from a descriptor.
     With a way out it mounts the resolver file its plan was rendered into and
     the host's certificate store, read only, under an `/etc` of its own.
+
+    `mounts` is what the caller adds of its own, placed before the remounts
+    that close what bubblewrap made: a mount after them would need a directory
+    under a read-only root.
     """
     argv = [
         *sandbox_argv(launch.bwrap),
@@ -552,7 +557,7 @@ def _agent_sandbox_argv(
             "--remount-ro",
             ETC_MOUNT,
         ]
-    return argv + [*SANDBOX_REMOUNTS, "--chdir", HOME_MOUNT]
+    return argv + [*mounts, *SANDBOX_REMOUNTS, "--chdir", HOME_MOUNT]
 
 
 def probe_argv(
@@ -593,10 +598,13 @@ def login_argv(
     wrapper hands that file out on `result_fd`, a pipe the caller created.
     """
     argv = [
-        *_agent_sandbox_argv(launch, binary=binary, auth_fd=None, resolv_fd=resolv_fd),
-        "--ro-bind",
-        str(_CODEX_LOGIN),
-        LOGIN_MOUNT,
+        *_agent_sandbox_argv(
+            launch,
+            binary=binary,
+            auth_fd=None,
+            resolv_fd=resolv_fd,
+            mounts=("--ro-bind", str(_CODEX_LOGIN), LOGIN_MOUNT),
+        ),
         "--",
         SANDBOX_PYTHON,
         "-I",
