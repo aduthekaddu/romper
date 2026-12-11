@@ -1376,6 +1376,18 @@ def _run_deaf_turn(plan: dict[str, object], stop_state: list[bool]) -> int:
     until the driver stops this worker or the bound runs out. Every frame
     romper sends from here on waits in its queue."""
     pipe_bytes = _shrink_stdin_pipe()
+    # The report comes before the requests: once this worker is deaf it writes
+    # nothing more, so a test that waits for a request would race the file.
+    _write_safe_file(
+        DEAF_REPORT_FILE,
+        _encode_json_line(
+            {
+                "pipe_bytes": pipe_bytes,
+                "requests": int(str(plan["requests"])),
+                "pid": os.getpid(),
+            }
+        ),
+    )
     for offset in range(int(str(plan["requests"]))):
         _send(
             {
@@ -1387,16 +1399,6 @@ def _run_deaf_turn(plan: dict[str, object], stop_state: list[bool]) -> int:
                 ),
             }
         )
-    _write_safe_file(
-        DEAF_REPORT_FILE,
-        _encode_json_line(
-            {
-                "pipe_bytes": pipe_bytes,
-                "requests": int(str(plan["requests"])),
-                "pid": os.getpid(),
-            }
-        ),
-    )
     return _wait_to_be_stopped(stop_state)
 
 
