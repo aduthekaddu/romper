@@ -77,7 +77,7 @@ def codex_host(
         tmp_path, sandbox_binary, agents='[runs.agents.codex]\nworker = "codex"\n'
     )
     binary_dir = _install_catalog(root)
-    (root / "run/romper-runs").mkdir(parents=True, mode=0o750)
+    (root / "run/romper-runs").mkdir(parents=True, mode=0o700)
     (binary_dir / "unrelated").write_text("unrelated app contents", encoding="utf-8")
     shutil.copyfile(egress_binary, root.joinpath(*HOST_EGRESS_HELPER.parts[1:]))
     source = tmp_path / "source"
