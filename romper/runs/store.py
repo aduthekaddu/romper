@@ -1892,25 +1892,27 @@ class RunStore:
         may only start after a restart. It is cleared the moment the turn
         stops waiting (W1).
 
-        With a replay key the key decides before the run's state does: an
+        With a replay key the key decides before the run's state rules do: an
         identical request returns the turn it queued and queues nothing more,
         and any other request that carries the key is refused.
 
         `check_state` is asked about the state this transaction read, before
-        anything is written. It raises to refuse, and the transaction then
-        writes nothing: it is where a caller judges a run that has changed
-        since the request read it.
+        the key is looked up and before anything is written. It raises to
+        refuse, and the transaction then writes nothing: it is where a caller
+        judges a run that has changed since the request read it. It comes
+        before the key because the scope a turn needs depends on the run's
+        state, so a key may not outlive the scope its holder has lost.
         """
         if replay is not None:
             _validate_idempotency_claim(replay.key, replay.request_sha256)
         with self._write_tx() as conn:
+            view = _read_view(conn, run_id)
+            if check_state is not None and view.state is not None:
+                check_state(view.state)
             if replay is not None:
                 replayed_seq = _lookup_message_key(conn, run_id=run_id, replay=replay)
                 if replayed_seq is not None:
                     return _queued_turn(conn, run_id=run_id, seq=replayed_seq)
-            view = _read_view(conn, run_id)
-            if check_state is not None and view.state is not None:
-                check_state(view.state)
             outcome = transitions.apply(view, transitions.TurnQueued(action=action))
             if isinstance(outcome, Refusal):
                 raise RunError(outcome.code, outcome.message, run_id=run_id)
