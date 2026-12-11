@@ -10,9 +10,13 @@ import json
 
 import pytest
 from runs_host_proof import (
+    EGRESS_REACHED,
+    EGRESS_TARGETS,
     PROBE_TARGETS,
     HostError,
+    egress_verdict,
     is_active,
+    new_listeners,
     probe_verdict,
     split_cli_output,
 )
@@ -74,6 +78,102 @@ def test_probe_verdict_fails_what_it_must_not_accept(label: str) -> None:
 
     passed, detail = probe_verdict(outcomes, targets)
     assert not passed, detail
+
+
+def _egress_targets() -> list[dict[str, object]]:
+    """A marker of the shape the egress check asks for: the targets a worker
+    must reach, and refused ones up to the count the check requires."""
+    targets: list[dict[str, object]] = [
+        {"name": name, "kind": "resolve", "host": "example.com"}
+        for name in EGRESS_REACHED
+    ]
+    targets += [
+        {"name": f"guarded{index}", "kind": "tcp", "address": "127.0.0.1", "port": 443}
+        for index in range(EGRESS_TARGETS - len(EGRESS_REACHED))
+    ]
+    return targets
+
+
+def _egress_outcomes(targets: list[dict[str, object]]) -> dict[str, object]:
+    return {
+        str(target["name"]): EGRESS_REACHED.get(str(target["name"]), "ECONNREFUSED")
+        for target in targets
+    }
+
+
+def test_egress_verdict_passes_when_the_way_out_is_the_only_way_out() -> None:
+    targets = _egress_targets()
+    outcomes = _egress_outcomes(targets)
+    outcomes["guarded0"] = "ENETUNREACH"
+
+    passed, detail = egress_verdict(outcomes, targets)
+    assert passed, detail
+    assert f"targets={EGRESS_TARGETS}" in detail
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "an empty report",
+        "too few targets",
+        "a missing target",
+        "an extra target",
+        "a guarded target that was reached",
+        "a guarded target that timed out",
+        "a target that had to resolve and did not",
+        "a handshake reported as a plain connect",
+    ],
+)
+def test_egress_verdict_fails_what_it_must_not_accept(label: str) -> None:
+    targets = _egress_targets()
+    outcomes = _egress_outcomes(targets)
+    reached = sorted(EGRESS_REACHED)
+    if label == "an empty report":
+        outcomes = {}
+    elif label == "too few targets":
+        targets = targets[:-1]
+        outcomes = _egress_outcomes(targets)
+    elif label == "a missing target":
+        del outcomes["guarded1"]
+    elif label == "an extra target":
+        outcomes["guarded99"] = "ECONNREFUSED"
+    elif label == "a guarded target that was reached":
+        outcomes["guarded1"] = "connected"
+    elif label == "a guarded target that timed out":
+        outcomes["guarded1"] = "timeout"
+    elif label == "a target that had to resolve and did not":
+        outcomes[reached[0]] = "EAI_NONAME"
+    else:
+        outcomes[reached[-1]] = "connected"
+
+    passed, detail = egress_verdict(outcomes, targets)
+    assert not passed, detail
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        (["tcp 127.0.0.1:22"], ["tcp 127.0.0.1:22"], []),
+        (["tcp 127.0.0.1:22"], [], []),
+        ([], ["tcp 0.0.0.0:8080"], ["tcp 0.0.0.0:8080"]),
+        (
+            ["tcp 127.0.0.1:22"],
+            ["tcp 127.0.0.1:22", "udp 127.0.0.1:53"],
+            ["udp 127.0.0.1:53"],
+        ),
+        # A second socket on an address that already had one is a new
+        # listener, even though its line reads the same.
+        (
+            ["tcp 127.0.0.1:22"],
+            ["tcp 127.0.0.1:22", "tcp 127.0.0.1:22"],
+            ["tcp 127.0.0.1:22"],
+        ),
+    ],
+)
+def test_new_listeners_names_what_the_host_gained(
+    before: list[str], after: list[str], expected: list[str]
+) -> None:
+    assert new_listeners(before, after) == expected
 
 
 @pytest.mark.parametrize(
