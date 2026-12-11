@@ -2400,11 +2400,17 @@ class RunStore:
         written: the row is what the settle and recovery read, and no cap can
         truncate it.
         """
+        # Only a turn that is still its worker's own takes counts: the settle
+        # queues what the row holds for the outbox, so a write after it would
+        # never be sent (3C-A2-2).
+        active = ", ".join("?" for _ in transitions.ACTIVE_TURN_STATES)
+        states = tuple(sorted(transitions.ACTIVE_TURN_STATES))
         with self._write_tx() as conn:
             if counts is None:
                 cursor = conn.execute(
-                    "UPDATE turns SET usage_state = ? WHERE turn_id = ? AND run_id = ?",
-                    (state, turn_id, run_id),
+                    "UPDATE turns SET usage_state = ? WHERE turn_id = ? "
+                    f"AND run_id = ? AND state IN ({active})",
+                    (state, turn_id, run_id, *states),
                 )
             else:
                 assignments = ", ".join(
@@ -2412,8 +2418,9 @@ class RunStore:
                 )
                 cursor = conn.execute(
                     "UPDATE turns SET usage_state = ?, usage_model = ?, "
-                    f"{assignments} WHERE turn_id = ? AND run_id = ?",
-                    (state, model, *counts, turn_id, run_id),
+                    f"{assignments} WHERE turn_id = ? AND run_id = ? "
+                    f"AND state IN ({active})",
+                    (state, model, *counts, turn_id, run_id, *states),
                 )
             if cursor.rowcount != 1:
                 raise RunError(
