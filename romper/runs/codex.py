@@ -660,11 +660,19 @@ class CodexFixtureSession:
             next_control_read = now + STOP_POLL_INTERVAL_SECONDS
             return read_control() is not Control.RUN
 
+        def egress_poll() -> None:
+            """The one place the egress check is asked from. The caller bounds
+            how often it reads the kernel, so this asks on every frame and
+            every idle poll: a worker that floods frames leaves the reader no
+            idle moment, and cancelling a turn is no reason to stop watching
+            whose rules its traffic runs under (3C-B-7)."""
+            if check_egress is not None:
+                check_egress()
+
         def control_poll() -> bool:
             abandon_poll()
             self.writer.pump()
-            if check_egress is not None:
-                check_egress()
+            egress_poll()
             if cancel_asked():
                 return True
             send_steers()
@@ -673,6 +681,7 @@ class CodexFixtureSession:
         def cancelled_poll() -> bool:
             abandon_poll()
             self.writer.pump()
+            egress_poll()
             return False
 
         # While the turn runs, a poll watches for a stop, an interrupt, the
@@ -813,8 +822,10 @@ class CodexFixtureSession:
 
         while not (turn_completed and turn_responded):
             # A worker that floods frames never leaves the reader idle, so
-            # what still has to go out is written from here too.
+            # what still has to go out is written from here too, and the
+            # egress check is asked from here too.
             self.writer.pump()
+            egress_poll()
             if not cancel_wanted and cancel_asked():
                 _want_cancel()
             try:
@@ -889,9 +900,15 @@ class CodexFixtureSession:
                 turn_id = turn.get("id") if isinstance(turn, dict) else None
                 if not isinstance(turn_id, str) or not turn_id:
                     raise RunError("worker_failed", "codex fixture turn/started failed")
-                first_start = self.turn_id is None
+                if self.turn_id is not None:
+                    # One session runs one turn. A second start would move the
+                    # turn romper's own interrupt names, so it ends this turn
+                    # instead (3C-B-6).
+                    raise RunError(
+                        WORKER_PROTOCOL_ERROR, "codex fixture started a second turn"
+                    )
                 self.turn_id = turn_id
-                if first_start and on_started is not None:
+                if on_started is not None:
                     on_started()
                 _flush_cancel()
             elif method == "item/started":
@@ -939,7 +956,14 @@ class CodexFixtureSession:
         output romper keeps, whether there was more, and how much there was in
         all. The whole output never reaches the store, however long it is."""
         status = item.get("status")
-        if not isinstance(item.get("command"), str) or status not in COMMAND_STATUSES:
+        if (
+            not isinstance(item.get("command"), str)
+            # A status of its own kind is still the worker's word, so it is
+            # read as text before any lookup: an unhashable value in a set
+            # lookup raises where no caller reads a worker's error (3C-B-10).
+            or not isinstance(status, str)
+            or status not in COMMAND_STATUSES
+        ):
             raise RunError(
                 WORKER_PROTOCOL_ERROR, "codex fixture emitted invalid commandExecution"
             )
@@ -1008,6 +1032,9 @@ class CodexFixtureSession:
             if (
                 not isinstance(changes, list)
                 or not changes
+                # Read as text before the lookup, as a command's status is
+                # (3C-B-10).
+                or not isinstance(status, str)
                 or status not in ALLOWED_PATCH_STATUSES
             ):
                 raise RunError(

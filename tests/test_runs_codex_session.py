@@ -230,38 +230,44 @@ def test_a_silent_worker_fails_at_the_idle_bound(scripted_worker) -> None:
 
 
 @pytest.mark.parametrize(
-    "item",
+    ("item", "code"),
     [
-        {
-            "type": "commandExecution",
-            "id": "scripted-command",
-            "command": "true",
-            "status": [],
-            "aggregatedOutput": "out",
-        },
-        {
-            "type": "fileChange",
-            "id": "scripted-patch",
-            "status": {},
-            "changes": [
-                {"path": "a.txt", "kind": {"type": "add"}, "diff": "+a\n"},
-            ],
-        },
+        (
+            {
+                "type": "commandExecution",
+                "id": "scripted-command",
+                "command": "true",
+                "status": [],
+                "aggregatedOutput": "out",
+            },
+            "worker_protocol_error",
+        ),
+        (
+            {
+                "type": "fileChange",
+                "id": "scripted-patch",
+                "status": {},
+                "changes": [
+                    {"path": "a.txt", "kind": {"type": "add"}, "diff": "+a\n"},
+                ],
+            },
+            "worker_failed",
+        ),
     ],
     ids=["command", "patch"],
 )
 def test_an_items_status_that_is_no_string_fails_the_turn(
-    scripted_worker, item
+    scripted_worker, item, code
 ) -> None:
     """An item's status is read where it enters, so a list or an object there
-    ends the turn `worker_protocol_error` instead of raising inside the driver
-    (3C-B-10)."""
+    ends the turn with the code that path reports, instead of raising a
+    TypeError the driver reads as a failed run (3C-B-10)."""
     worker = scripted_worker(_one_turn(_item(item)))
 
     with pytest.raises(RunError) as failure:
         _run(worker)
 
-    assert failure.value.code == "worker_protocol_error"
+    assert failure.value.code == code
 
 
 def test_a_second_turn_started_fails_the_turn(scripted_worker) -> None:
