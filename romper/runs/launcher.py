@@ -51,8 +51,11 @@ WALKER_MOUNT = "/opt/romper-walker/walker.py"
 # Where a worker reads its resolvers, and the certificate store it checks a
 # public name against. The resolver file is rendered in memory and reaches no
 # disk; the store is the host's own, read only.
-RESOLV_CONF_MOUNT = "/etc/resolv.conf"
-SSL_CERTS_DIR = "/etc/ssl/certs"
+# Neither directory is part of the writable set, so both are made read only.
+ETC_MOUNT = "/etc"
+RESOLV_CONF_MOUNT = f"{ETC_MOUNT}/resolv.conf"
+SSL_DIR = f"{ETC_MOUNT}/ssl"
+SSL_CERTS_DIR = f"{SSL_DIR}/certs"
 # The launcher that attaches a worker's egress helper to its sandbox. It runs
 # outside the sandbox, as the run account, so it is read from romper's own
 # installed tree next to this module.
@@ -400,7 +403,19 @@ def worker_argv(
                 "a worker with a way out needs the resolver file its way out "
                 "was rendered with",
             )
+        # The two mounts below are under /etc, and bubblewrap makes every
+        # directory a mount needs. Each one is made here instead, with a mode
+        # that leaves it out of the worker's writable set: a directory
+        # bubblewrap makes on its own is the worker's to write into.
         inner += [
+            "--perms",
+            "0555",
+            "--tmpfs",
+            ETC_MOUNT,
+            "--perms",
+            "0555",
+            "--dir",
+            SSL_DIR,
             "--ro-bind-data",
             str(resolv_fd),
             RESOLV_CONF_MOUNT,
