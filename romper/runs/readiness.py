@@ -1,0 +1,437 @@
+"""Whether a real coding agent could run on this root, and why not.
+
+`romper run agents` answers for each agent: the worker its runs would use, the
+version of the binary behind it, which kind of credential this root holds, and
+either `ready` or every prerequisite that is missing. `create` asks the same
+question before it stores anything, so a run that could never start is refused
+where the operator asked for it rather than failing minutes later.
+
+The checks are in the order a launch needs them: the worker setting, an
+adapter for it, the pinned binary and its digest, the stored credential, the
+way out and the rules that judge it, and last a handshake with the agent
+itself. Nothing here uses the network to judge readiness: `ready` means the
+binary, the credential, the plan and a no-network handshake are good, not that
+the key works (decision 2 of "Decided in v3 and v4").
+
+The handshake runs the pinned binary inside the run sandbox, as the run
+account, with no run directory, no way out and an empty network namespace, and
+asks it to take the stored API key and say which account it belongs to. The
+credential is read under the shared lock and the lock is held until the agent
+has taken it, so a `clear` that arrives meanwhile returns only once no probe
+can still hand over the key it replaced.
+"""
+
+import hashlib
+import hmac
+import os
+import stat
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from romper import apps, catalog
+from romper.runs import (
+    AGENTS,
+    CODEX_WORKER,
+    AgentConfig,
+    RunError,
+    RunsConfig,
+    credentials,
+    egress,
+    launcher,
+)
+from romper.runs.codex import (
+    _close_stream,
+    _FrameReader,
+    _FrameWriter,
+    _reap_process_group,
+    _send_frame,
+)
+from romper.runs.layout import RunsLayout, RunsMode
+
+# How long the whole handshake may take, from the spawn to the account reply.
+# A `credential clear` that waits for a hand-off waits at most this long.
+HANDSHAKE_DEADLINE_SECONDS = 30.0
+# How long the agent has to end on its own once its stdin closes, which every
+# app-server takes as its stop, before its sandbox is signalled.
+PROBE_EXIT_GRACE_SECONDS = 2.0
+# The largest pinned binary romper will hash before it refuses to judge it.
+MAX_BINARY_BYTES = 256 * 1024 * 1024
+HASH_CHUNK_BYTES = 1024 * 1024
+# JSON-RPC ids this handshake uses, one per request.
+INITIALIZE_ID = 1
+LOGIN_ID = 2
+ACCOUNT_READ_ID = 3
+# What the handshake tells the agent about its caller.
+CLIENT_INFO = {"name": "romper", "version": "0.1.0"}
+
+
+@dataclass(frozen=True)
+class Reason:
+    """One prerequisite that is missing, as a code and the sentence an
+    operator can act on. The code is what `--json` carries."""
+
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class AgentReport:
+    """What one agent's runs would do on this root now."""
+
+    agent: str
+    worker: str
+    version: str | None
+    credential: str
+    reasons: tuple[Reason, ...] = ()
+
+    @property
+    def status(self) -> str:
+        return "not_ready" if self.reasons else "ready"
+
+    def as_json(self) -> dict[str, object]:
+        return {
+            "agent": self.agent,
+            "worker": self.worker,
+            "version": self.version,
+            "credential": self.credential,
+            "status": self.status,
+            "reasons": [reason.code for reason in self.reasons],
+        }
+
+    def headline(self) -> str:
+        version = "" if self.version is None else f" version={self.version}"
+        return (
+            f"{self.agent} worker={self.worker}{version} "
+            f"credential={self.credential} status={self.status}"
+        )
+
+
+@dataclass(frozen=True)
+class PinnedBinary:
+    """The agent binary this root runs, and the digest it must have."""
+
+    path: Path
+    sha256: str
+    version: str | None
+
+
+def report(
+    layout: RunsLayout, config: RunsConfig, *, handshake: bool = True
+) -> list[AgentReport]:
+    """Every agent's readiness, in the order the agents are named."""
+    return [
+        _agent_report(layout, config, agent, handshake=handshake) for agent in AGENTS
+    ]
+
+
+def check_ready_to_create(layout: RunsLayout, config: RunsConfig, agent: str) -> None:
+    """Refuse a run whose worker could not start on this root, before anything
+    is stored. Every check but the handshake: a failing handshake would need a
+    real agent process per `create`, and it surfaces as `start_failed` at the
+    launch instead.
+    """
+    if agent not in AGENTS:
+        return
+    ready = _agent_report(layout, config, agent, handshake=False)
+    if not ready.reasons:
+        return
+    codes = ", ".join(reason.code for reason in ready.reasons)
+    raise RunError(
+        "agent_not_ready",
+        f"{agent} cannot run on this root yet ({codes}); "
+        "'romper run agents' says what each one needs",
+    )
+
+
+def _agent_report(
+    layout: RunsLayout, config: RunsConfig, agent: str, *, handshake: bool
+) -> AgentReport:
+    setting = config.agent(agent)
+    if setting.worker != CODEX_WORKER:
+        # The bundled fixture is romper's own: no binary, no credential and no
+        # adapter stand between a root and a fixture run.
+        return AgentReport(
+            agent=agent,
+            worker=setting.worker,
+            version=None,
+            credential=_credential_kind(layout, agent),
+            reasons=(),
+        )
+    reasons: list[Reason] = [
+        Reason(
+            "adapter_unavailable",
+            f"this version of romper has no {agent} adapter, so a run on its "
+            "own worker cannot be driven yet",
+        )
+    ]
+    launch, sandbox_reason = _sandbox(layout, config)
+    pinned, binary_reason = _pinned_binary(layout, setting)
+    credential, credential_reason = _credential(layout, agent)
+    egress_reason = _egress(layout, config)
+    for reason in (sandbox_reason, binary_reason, credential_reason, egress_reason):
+        if reason is not None:
+            reasons.append(reason)
+    if handshake and len(reasons) == 1 and launch is not None and pinned is not None:
+        # Every prerequisite but the adapter is in place, so the agent itself
+        # is asked. The adapter is romper's own code, not something the agent
+        # needs to answer.
+        handshake_reason = _handshake(layout, launch, pinned, agent)
+        if handshake_reason is not None:
+            reasons.append(handshake_reason)
+    return AgentReport(
+        agent=agent,
+        worker=setting.worker,
+        version=None if pinned is None else pinned.version,
+        credential=credential,
+        reasons=tuple(reasons),
+    )
+
+
+def _credential_kind(layout: RunsLayout, agent: str) -> str:
+    """Which kind of credential this root holds, for a report that does not
+    depend on one."""
+    try:
+        return credentials.read_credential(layout, agent).status
+    except RunError:
+        return "absent"
+
+
+def _credential(layout: RunsLayout, agent: str) -> tuple[str, Reason | None]:
+    """The kind of credential this root holds, and why it cannot be handed to
+    a worker. The value itself stays inside the credentials module: a report
+    never holds it, so nothing a report prints can carry it.
+    """
+    try:
+        credential = credentials.read_credential(layout, agent)
+    except RunError as error:
+        return "absent", Reason(error.code, error.message)
+    if credential.kind is credentials.CredentialKind.NONE:
+        return credential.status, Reason(
+            "credential_missing",
+            f"no {agent} credential is stored; type one with "
+            f"'sudo romper run credential set {agent}'",
+        )
+    if credential.kind is not credentials.CredentialKind.API_KEY:
+        return credential.status, Reason(
+            "credential_unsupported",
+            f"the stored {agent} credential is an account login, which no "
+            "adapter in this version hands to a worker",
+        )
+    return credential.status, None
+
+
+def _sandbox(
+    layout: RunsLayout, config: RunsConfig
+) -> tuple[launcher.WorkerLaunch | None, Reason | None]:
+    """The sandbox a real agent would run inside. It runs under bubblewrap or
+    not at all, so a root that has none is not ready."""
+    try:
+        if layout.mode is RunsMode.HOST:
+            launcher.check_worker_launch(layout)
+            return launcher.WorkerLaunch(
+                bwrap=layout.sandbox_binary, run_ids=launcher.run_ids(layout)
+            ), None
+        if config.sandbox is None:
+            raise RunError(
+                "sandbox_unavailable",
+                "this root names no [runs.sandbox] bubblewrap copy, and a real "
+                "agent worker runs inside one or not at all",
+            )
+        launcher.check_sandbox_available(config.sandbox)
+        return launcher.local_launch(config.sandbox), None
+    except RunError as error:
+        return None, Reason(error.code, error.message)
+
+
+def _pinned_binary(
+    layout: RunsLayout, setting: AgentConfig
+) -> tuple[PinnedBinary | None, Reason | None]:
+    """The binary this root would run, once its digest is the pinned one."""
+    try:
+        pinned = _pin(layout, setting)
+        _check_digest(pinned)
+        return pinned, None
+    except RunError as error:
+        return None, Reason(error.code, error.message)
+
+
+def _pin(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
+    """What this root pins: the build its config names, or the one the app
+    catalog pins and `romper apps` installed."""
+    if setting.binary is not None and setting.binary_sha256 is not None:
+        return PinnedBinary(
+            path=setting.binary, sha256=setting.binary_sha256, version=None
+        )
+    installed = layout.host_path(catalog.HOST_CATALOG)
+    directory = installed if installed.is_dir() else catalog.REPO_CATALOG
+    try:
+        recipe = catalog.load(directory).get(setting.agent)
+    except catalog.CatalogError as error:
+        raise RunError(
+            "binary_mismatch", f"the app catalog cannot be read: {error}"
+        ) from None
+    digest = None if recipe is None else recipe.source.download
+    if recipe is None or digest is None or digest.binary_sha256 is None:
+        raise RunError(
+            "binary_mismatch",
+            f"the app catalog pins no {setting.agent} binary to run, so "
+            f"[runs.agents.{setting.agent}] has to name one with its digest",
+        )
+    return PinnedBinary(
+        path=layout.host_path(apps.binary_path(recipe)),
+        sha256=digest.binary_sha256,
+        version=recipe.version,
+    )
+
+
+def _check_digest(pinned: PinnedBinary) -> None:
+    """Refuse a pinned binary that is not the file the pin names. Opened
+    without following a link and read through that descriptor, so the file
+    checked is the file hashed."""
+    try:
+        fd = os.open(pinned.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise RunError(
+            "binary_mismatch",
+            f"the pinned agent binary {pinned.path} cannot be read ({error.strerror})",
+        ) from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BINARY_BYTES:
+            raise RunError(
+                "binary_mismatch",
+                f"the pinned agent binary {pinned.path} must be a regular file "
+                f"of at most {MAX_BINARY_BYTES} bytes",
+            )
+        digest = hashlib.sha256()
+        while chunk := os.read(fd, HASH_CHUNK_BYTES):
+            digest.update(chunk)
+    finally:
+        os.close(fd)
+    if not hmac.compare_digest(digest.hexdigest(), pinned.sha256):
+        raise RunError(
+            "binary_mismatch",
+            f"the binary at {pinned.path} is not the one this root pins, so "
+            "romper will not run it",
+        )
+
+
+def _egress(layout: RunsLayout, config: RunsConfig) -> Reason | None:
+    """The same check a launch makes: the rules this root's workers are judged
+    by enforce the plan it has now, and the helper that carries their traffic
+    can be run."""
+    try:
+        watch = egress.watch_for(layout, config.sandbox)
+        watch.worker(watch.check())
+        return None
+    except RunError as error:
+        return Reason(error.code, error.message)
+
+
+def _handshake(
+    layout: RunsLayout, launch: launcher.WorkerLaunch, pinned: PinnedBinary, agent: str
+) -> Reason | None:
+    """Ask the pinned agent to take the stored key and name the account it
+    belongs to. A failure is one reason, with the agent's own words in its
+    message; it never carries the credential, which only the login request
+    holds."""
+    try:
+        _run_handshake(layout, launch, pinned, agent)
+        return None
+    except RunError as error:
+        return Reason(
+            "handshake_failed",
+            f"the pinned {agent} binary did not take the stored credential: "
+            f"{error.message}",
+        )
+
+
+def _run_handshake(
+    layout: RunsLayout, launch: launcher.WorkerLaunch, pinned: PinnedBinary, agent: str
+) -> None:
+    deadline = time.monotonic() + HANDSHAKE_DEADLINE_SECONDS
+    with credentials.handover(layout, agent) as credential:
+        if credential.key is None:
+            raise RunError(
+                "credential_missing",
+                "the stored credential was cleared before the handshake read it",
+            )
+        proc = launcher.start_probe(launch, binary=pinned.path)
+        reader: _FrameReader | None = None
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            reader = _FrameReader(proc.stdout.fileno())
+            writer = _FrameWriter(proc.stdin)
+            _request(
+                writer,
+                reader,
+                deadline,
+                INITIALIZE_ID,
+                "initialize",
+                {"clientInfo": CLIENT_INFO},
+            )
+            _send_frame(writer, {"jsonrpc": "2.0", "method": "initialized"})
+            # The hand-off: the key reaches the agent's own memory here, over
+            # its stdin, and the shared lock is held until it replies.
+            _request(
+                writer,
+                reader,
+                deadline,
+                LOGIN_ID,
+                "account/login/start",
+                {"type": "apiKey", "apiKey": credential.key},
+            )
+            account = _request(
+                writer, reader, deadline, ACCOUNT_READ_ID, "account/read", {}
+            )
+            if not isinstance(account.get("account"), dict):
+                raise RunError(
+                    "worker_protocol_error", "the agent named no account it reads"
+                )
+        finally:
+            if reader is not None:
+                reader.close()
+            _end_probe(proc)
+
+
+def _end_probe(proc: subprocess.Popen[bytes]) -> None:
+    """End the probe's sandbox. Its stdin closes first, which every app-server
+    takes as its stop, so the agent writes what it has to and exits on its
+    own; whatever is left after the grace is signalled and reaped."""
+    _close_stream(proc.stdin)
+    try:
+        proc.wait(timeout=PROBE_EXIT_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+    _reap_process_group(proc)
+
+
+def _request(
+    writer: _FrameWriter,
+    reader: _FrameReader,
+    deadline: float,
+    request_id: int,
+    method: str,
+    params: dict[str, object],
+) -> dict[str, object]:
+    """One request and the reply that names it. Frames the agent sends in
+    between are read and dropped: a handshake asks for nothing else."""
+    _send_frame(
+        writer,
+        {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
+    )
+    while True:
+        frame = reader.read_frame(deadline, on_poll=writer.pump)
+        if frame is None or frame.get("id") != request_id:
+            continue
+        error = frame.get("error")
+        if isinstance(error, dict):
+            raise RunError(
+                "worker_failed", f"{method} was refused: {error.get('message')}"
+            )
+        result = frame.get("result")
+        if not isinstance(result, dict):
+            raise RunError("worker_protocol_error", f"{method} got no result")
+        return result

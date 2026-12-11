@@ -24,15 +24,29 @@ import secrets
 import stat
 import sys
 import termios
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 
-from romper.runs import RunError
+from romper.runs import AGENTS, RunError
 from romper.runs.layout import RunsLayout
 
-# The agents that can hold a run credential. `romper run agents` (C15) reads
-# the same names.
-AGENTS = ("codex",)
+__all__ = [
+    "AGENTS",
+    "Credential",
+    "CredentialKind",
+    "check_agent",
+    "check_store",
+    "clear_credential",
+    "credential_file",
+    "handover",
+    "harden_credential_process",
+    "parse_credential_line",
+    "read_credential",
+    "read_secret_line",
+    "set_api_key",
+]
 # A stored credential is small: an API key, or the object Codex wrote.
 MAX_CREDENTIAL_BYTES = 64 * 1024
 MAX_KEY_LENGTH = 4096
@@ -286,19 +300,35 @@ def _store(
         os.close(dir_fd)
 
 
-def read_credential(layout: RunsLayout, agent: str) -> Credential:
-    """One agent's stored credential. A shared lock holds off a write while it
-    is read."""
+@contextmanager
+def handover(layout: RunsLayout, agent: str) -> Iterator[Credential]:
+    """One agent's stored credential, with the shared lock held until the
+    hand-off inside this context is over.
+
+    A reader that gives the value to a process holds the lock from the read
+    until that process has taken it, so a `clear` returns only once no launch
+    and no probe can still hand over what it replaced. A `clear` that arrives
+    meanwhile waits for this lock, at most as long as the hand-off's own
+    deadline.
+    """
     harden_credential_process()
     check_agent(agent)
     dir_fd = layout.open_secrets_dir(create=False)
     if dir_fd is None:
-        return Credential(kind=CredentialKind.NONE, generation=0)
+        yield Credential(kind=CredentialKind.NONE, generation=0)
+        return
     try:
         fcntl.flock(dir_fd, fcntl.LOCK_SH)
-        return _read_stored(layout, dir_fd, agent)
+        yield _read_stored(layout, dir_fd, agent)
     finally:
         os.close(dir_fd)
+
+
+def read_credential(layout: RunsLayout, agent: str) -> Credential:
+    """One agent's stored credential, read and let go of at once. A shared
+    lock holds off a write while it is read."""
+    with handover(layout, agent) as credential:
+        return credential
 
 
 def set_api_key(layout: RunsLayout, agent: str, key: str) -> Credential:

@@ -32,6 +32,8 @@ SCHEMA_TIMEOUT_SECONDS = 120.0
 # What romper sends to a worker.
 CLIENT_REQUESTS = (
     "initialize",
+    "account/login/start",
+    "account/read",
     "thread/start",
     "thread/resume",
     "turn/start",

@@ -250,6 +250,29 @@ def test_agents_names_each_missing_prerequisite(
     ]
 
 
+def test_agents_refuses_an_account_login_no_adapter_can_hand_over(
+    tmp_path: Path,
+) -> None:
+    """A stored account login is named as the kind it is, and as a reason: no
+    adapter in this version hands one to a worker."""
+    root, _ = _prepared(tmp_path / "root")
+    stored = root / "etc" / "romper" / "secrets" / "runs" / "codex.json"
+    stored.write_text(
+        json.dumps({"kind": "account", "auth": {"tokens": {}}, "generation": 2}) + "\n",
+        encoding="utf-8",
+    )
+    stored.chmod(0o600)
+
+    result = _run_agents(root, "--json")
+
+    assert result.returncode == 0, _output(result)
+    report = _report(result)
+    assert report["credential"] == "account"
+    assert sorted(report["reasons"]) == sorted(
+        [*CONTROL_REASONS, "credential_unsupported"]
+    ), _output(result)
+
+
 def test_agents_reports_the_fixture_worker_as_ready(tmp_path: Path) -> None:
     """The control for the worker setting itself: the bundled fixture needs no
     binary, no credential and no adapter, so a root that runs it is ready."""

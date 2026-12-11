@@ -17,6 +17,7 @@ from romper.runs import (
     egress,
     load_host_config,
     load_local_config,
+    readiness,
     valid_idempotency_key,
     valid_repo_slug,
     valid_run_id,
@@ -310,6 +311,29 @@ def register(subparsers) -> None:
     # A credential belongs to the host alone, so there is no local-root mode.
     credential.set_defaults(run=run, local_root=None)
 
+    agents = actions.add_parser(
+        "agents",
+        help="[host] Show whether each coding agent could run here.",
+        description=(
+            "[host] Print, for each coding agent, the worker its runs would "
+            "use, the version of the binary behind it, which kind of "
+            "credential this host holds, and either ready or every "
+            "prerequisite that is missing. An agent whose worker is the "
+            "bundled fixture is always ready: it needs no binary and no "
+            "credential. One on its own CLI needs a romper adapter for it, "
+            "the pinned binary with the digest the pin names, a stored "
+            "credential, a worker egress plan the loaded firewall rules "
+            "enforce, and a handshake with the agent inside the run sandbox. "
+            "Nothing here reaches the network, and no part of a credential is "
+            "ever printed. 'create' asks the same question, without the "
+            "handshake, before it stores a run."
+        ),
+    )
+    _add_local_root(agents)
+    agents.add_argument("--config", type=Path, help=CONFIG_HELP)
+    agents.add_argument("--json", action="store_true", help="print JSON")
+    agents.set_defaults(run=run)
+
     egress_plan = actions.add_parser(
         "egress-plan",
         help="[host] Print the worker egress plan this host has.",
@@ -510,6 +534,18 @@ def run(args: argparse.Namespace) -> int:
             layout = _open_layout(args)
             return _run_credential(args, layout)
 
+        if args.action == "agents":
+            layout = _open_layout(args)
+            reports = readiness.report(layout, _load_config(args, layout))
+            if args.json:
+                print(json.dumps({"agents": [one.as_json() for one in reports]}))
+            else:
+                for one in reports:
+                    print(one.headline())
+                    for reason in one.reasons:
+                        print(f"  {reason.code}: {reason.message}")
+            return 0
+
         if args.action == "egress-plan":
             # No run layout: the firewall step loads the plan before the host
             # has a run state directory, and the plan reads neither.
@@ -670,11 +706,20 @@ def run(args: argparse.Namespace) -> int:
             raise RunError("unsupported_action", "unsupported run action")
 
         layout = _open_layout(args)
-        repo = _load_config(args, layout).repos.get(args.repo)
+        config = _load_config(args, layout)
+        repo = config.repos.get(args.repo)
         audit = RunsAudit(layout)
         key_valid = args.idempotency_key is None or valid_idempotency_key(
             args.idempotency_key
         )
+        # The worker this run would use, checked before anything is stored, so
+        # a run that could never start is refused where it was asked for.
+        not_ready: RunError | None = None
+        if repo is not None and key_valid:
+            try:
+                readiness.check_ready_to_create(layout, config, args.agent)
+            except RunError as error:
+                not_ready = error
         try:
             if repo is None:
                 audit_repo = (
@@ -697,6 +742,15 @@ def run(args: argparse.Namespace) -> int:
                     idempotency_key=args.idempotency_key,
                 )
                 audit_time = ""
+            elif not_ready is not None:
+                audit.record_denied_create(
+                    repo=repo.slug,
+                    agent=args.agent,
+                    prompt=args.prompt,
+                    reason=not_ready.code,
+                    idempotency_key=args.idempotency_key,
+                )
+                audit_time = ""
             else:
                 audit_time = audit.record_create(
                     repo=repo.slug,
@@ -713,6 +767,8 @@ def run(args: argparse.Namespace) -> int:
             raise RunError("repo_not_allowed", "repository is not allowed")
         if not key_valid:
             check_idempotency_key(args.idempotency_key)
+        if not_ready is not None:
+            raise not_ready
 
         result = LocalRunManager(layout).create(
             repo=repo,

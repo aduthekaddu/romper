@@ -499,6 +499,16 @@ class RunsLayout:
         The launcher reads it to refuse what it must not carry inside."""
         return self.root / _USR_DIR
 
+    def host_path(self, absolute: Path) -> Path:
+        """One of the host's own absolute paths, under this layout's root.
+
+        Every path a run reads is rooted here, so Tier 1 can build the whole
+        tree under a temporary directory; a host's own root is `/`, where this
+        is the path itself. Readiness reads the app catalog and the program it
+        installed through it.
+        """
+        return self.root.joinpath(*absolute.parts[1:])
+
     @property
     def secrets_dir(self) -> Path:
         """Where the host keeps one credential file per agent."""

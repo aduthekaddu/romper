@@ -184,6 +184,8 @@ def test_agents_reports_codex_handshake_through_the_sandbox(
         "HOME",
         "LC_ALL",
         "PATH",
+        # bubblewrap sets the working directory it was given.
+        "PWD",
         "TMPDIR",
     ]
     # One network namespace of its own, with nothing in it but loopback.

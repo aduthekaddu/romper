@@ -90,6 +90,17 @@ CODEX_HOME_MOUNT = "/run/codex"
 CODEX_AUTH_FILE = f"{CODEX_HOME_MOUNT}/auth.json"
 CODEX_SESSIONS_DIR = f"{HOME_MOUNT}/codex-sessions"
 CODEX_SQLITE_HOME = f"{HOME_MOUNT}/codex-state"
+# Where the verified agent binary alone is bound, read only, for a readiness
+# handshake, and what it is asked: the app-server protocol, no update check,
+# and a credential store that keeps the key in its own memory and no file.
+CODEX_BINARY_MOUNT = "/opt/codex/codex"
+CODEX_HANDSHAKE_ARGS = (
+    "-c",
+    "check_for_update_on_startup=false",
+    "-c",
+    "cli_auth_credentials_store=ephemeral",
+    "app-server",
+)
 # A sandbox that mounts /usr needs the usrmerge links as well, because the ELF
 # interpreter of every /usr binary is named under /lib64.
 USRMERGE_LINKS = ("/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32")
@@ -146,7 +157,11 @@ def check_sandbox_available(sandbox: SandboxConfig) -> None:
 class WorkerLaunch:
     """The sandbox one worker runs inside, and, on a host, the scope that owns
     it and the account it drops to. A local root with no `[runs.sandbox]` has
-    no launch at all: its worker runs as the caller in its own process group."""
+    no launch at all: its worker runs as the caller in its own process group.
+
+    A readiness probe on a host drops to the run account with no scope of its
+    own, because it owns no run, writes nothing that outlives it, and dies
+    with the command that asked for it."""
 
     bwrap: Path
     scope: scopes.ScopeRecord | None = None
@@ -154,7 +169,7 @@ class WorkerLaunch:
     egress: WorkerEgress | None = None
 
     def __post_init__(self) -> None:
-        if (self.scope is None) != (self.run_ids is None):
+        if self.scope is not None and self.run_ids is None:
             raise ValueError("only a host launch has a scope and a run account")
 
 
@@ -456,6 +471,60 @@ def worker_argv(
     if launch.scope is None or launch.run_ids is None:
         return inner
     return scopes.launch_argv(launch.scope, [*setpriv_argv(launch.run_ids), *inner])
+
+
+def probe_argv(launch: WorkerLaunch, *, binary: Path) -> list[str]:
+    """How a readiness handshake runs: the pinned agent binary, inside the
+    same sandbox a worker gets, with no run directory of its own.
+
+    Its home and its Codex home are both tmpfs of its own sandbox, so
+    everything the agent writes while it answers ends with the process and
+    nothing needs removing. It has no scope, no way out and no network but its
+    own empty one, so a start-up fetch of the agent's fails inside.
+    """
+    argv = [
+        *sandbox_argv(launch.bwrap),
+        "--setenv",
+        "CODEX_HOME",
+        CODEX_HOME_MOUNT,
+        "--setenv",
+        "CODEX_SQLITE_HOME",
+        CODEX_SQLITE_HOME,
+        "--tmpfs",
+        HOME_MOUNT,
+        "--dir",
+        CODEX_SESSIONS_DIR,
+        "--perms",
+        "0700",
+        "--tmpfs",
+        CODEX_HOME_MOUNT,
+        "--symlink",
+        CODEX_SESSIONS_DIR,
+        f"{CODEX_HOME_MOUNT}/sessions",
+        "--ro-bind",
+        str(binary),
+        CODEX_BINARY_MOUNT,
+        *SANDBOX_REMOUNTS,
+        "--chdir",
+        HOME_MOUNT,
+        "--",
+        CODEX_BINARY_MOUNT,
+        *CODEX_HANDSHAKE_ARGS,
+    ]
+    if launch.run_ids is None:
+        return argv
+    return [*setpriv_argv(launch.run_ids), *argv]
+
+
+def start_probe(launch: WorkerLaunch, *, binary: Path) -> subprocess.Popen[bytes]:
+    """Start the pinned agent binary for a readiness handshake, in its own
+    process group, so the caller can end the whole sandbox at once."""
+    return _popen(
+        probe_argv(launch, binary=binary),
+        cwd=None,
+        env={},
+        pass_fds=(),
+    )
 
 
 def walker_argv(

@@ -94,3 +94,17 @@ install = "all"
 # address, and none of this host's own neighbours on its links.
 # [runs.egress]
 # dns = ["RESOLVER"]
+
+# Which worker each coding agent's runs use. Without a table an agent runs
+# romper's own bundled fixture, which needs no binary and no credential.
+# worker = "codex" runs the agent's own CLI instead, which needs a romper
+# adapter for it, the binary the app catalog pins, a stored credential and a
+# worker egress plan the loaded firewall rules enforce.
+# [host] sudo romper run agents says which of those this host has.
+# binary and binary_sha256 name a build of the CLI to run in place of the one
+# the catalog pins; romper runs it only when its digest is the one named here,
+# so the two keys go together.
+# [runs.agents.codex]
+# worker = "fixture"
+# binary = "/opt/codex/codex"
+# binary_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"

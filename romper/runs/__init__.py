@@ -5,7 +5,7 @@ import re
 import stat
 import tempfile
 import tomllib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,7 +25,14 @@ THREAD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 # Why a launch failed when the thread it was to resume has no rollout.
 THREAD_MISSING = "thread_missing"
 SHA40_RE = re.compile(r"[0-9a-f]{40}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
 BASE_REF_PREFIXES = ("refs/heads/", "refs/tags/")
+# The coding agents a run can name, and the workers one of them can run on:
+# romper's own bundled fixture, or the agent's real CLI.
+AGENTS = ("codex",)
+FIXTURE_WORKER = "fixture"
+CODEX_WORKER = "codex"
+WORKERS = (FIXTURE_WORKER, CODEX_WORKER)
 
 
 class RunError(RuntimeError):
@@ -78,6 +85,24 @@ class SandboxConfig:
 
 
 @dataclass(frozen=True)
+class AgentConfig:
+    """One `[runs.agents.<agent>]` table: which worker that agent's runs use,
+    and the binary this root pins for it.
+
+    With no table an agent runs on the bundled fixture, as every root did
+    before this version. `binary` and `binary_sha256` name a build of the
+    agent's own CLI to run instead of the one the app catalog pins, and a root
+    that names one names its digest too: romper runs a pinned binary only when
+    it checked the digest first.
+    """
+
+    agent: str
+    worker: str = FIXTURE_WORKER
+    binary: Path | None = None
+    binary_sha256: str | None = None
+
+
+@dataclass(frozen=True)
 class RunsConfig:
     """One local runs config: the approved repositories, and the sandbox when
     the config asks for one."""
@@ -86,6 +111,12 @@ class RunsConfig:
     sandbox: SandboxConfig | None
     # How long one turn may run, in minutes, before the driver interrupts it.
     turn_timeout: int = DEFAULT_TURN_TIMEOUT_MINUTES
+    agents: dict[str, AgentConfig] = field(default_factory=dict)
+
+    def agent(self, name: str) -> AgentConfig:
+        """What this config says about one agent, named or not."""
+        configured = self.agents.get(name)
+        return AgentConfig(agent=name) if configured is None else configured
 
 
 def valid_repo_slug(value: object) -> bool:
@@ -226,6 +257,71 @@ def _parse_sandbox_table(sandbox: object) -> SandboxConfig:
     )
 
 
+def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
+    """Check the shape of the `[runs.agents]` tables, and return them.
+
+    Reads no path from disk, so a host path passes on any machine, and the
+    owner's Mac refuses a bad table before it reaches a host.
+    """
+    if not isinstance(runs, dict) or "agents" not in runs:
+        return {}
+    agents = runs["agents"]
+    if not isinstance(agents, dict) or not agents:
+        raise RunError(
+            "invalid_config", "[runs.agents] must declare at least one agent"
+        )
+    parsed: dict[str, AgentConfig] = {}
+    for name, section in agents.items():
+        key = f"runs.agents.{name}"
+        if name not in AGENTS:
+            raise RunError(
+                "invalid_config",
+                f"[runs.agents] names no agent {name!r}; the agents are "
+                f"{', '.join(AGENTS)}",
+            )
+        if not isinstance(section, dict) or not set(section) <= {
+            "worker",
+            "binary",
+            "binary_sha256",
+        }:
+            raise RunError(
+                "invalid_config",
+                f"[{key}] may set only worker, binary and binary_sha256",
+            )
+        worker = section.get("worker", FIXTURE_WORKER)
+        if worker not in WORKERS:
+            raise RunError(
+                "invalid_config",
+                f"{key}.worker must be one of {', '.join(WORKERS)}",
+            )
+        binary = section.get("binary")
+        digest = section.get("binary_sha256")
+        if (binary is None) != (digest is None):
+            raise RunError(
+                "invalid_config",
+                f"[{key}] binary and binary_sha256 go together: romper runs a "
+                f"pinned binary only when it checked its digest first "
+                f"({key}.binary_sha256)",
+            )
+        if binary is not None:
+            if not _valid_absolute_path(binary):
+                raise RunError(
+                    "invalid_config", f"{key}.binary must be an absolute binary path"
+                )
+            if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+                raise RunError(
+                    "invalid_config",
+                    f"{key}.binary_sha256 must be 64 lowercase hex characters",
+                )
+        parsed[name] = AgentConfig(
+            agent=name,
+            worker=str(worker),
+            binary=None if binary is None else Path(str(binary)),
+            binary_sha256=None if digest is None else str(digest),
+        )
+    return parsed
+
+
 def parse_turn_timeout(runs: dict[str, object]) -> int:
     """`[runs] turn_timeout`: whole minutes from 1 to 1440, 120 when unset."""
     value = runs.get("turn_timeout", DEFAULT_TURN_TIMEOUT_MINUTES)
@@ -255,13 +351,16 @@ def parse_runs_table(runs: object) -> dict[str, RepoConfig]:
     if not isinstance(runs, dict) or not set(runs) <= {
         "repos",
         "egress",
+        "agents",
         "turn_timeout",
     }:
         raise RunError(
             "invalid_config",
-            "[runs] may contain only turn_timeout, [runs.repos] and [runs.egress]",
+            "[runs] may contain only turn_timeout, [runs.repos], [runs.egress] "
+            "and [runs.agents]",
         )
     parse_egress_table(runs)
+    parse_agents_table(runs)
     parse_turn_timeout(runs)
     if "repos" not in runs:
         raise RunError(
@@ -720,6 +819,7 @@ def load_host_config(layout: "RunsLayout") -> RunsConfig:
         },
         sandbox=None,
         turn_timeout=parse_turn_timeout(data["runs"]),
+        agents=parse_agents_table(data["runs"]),
     )
 
 
@@ -765,6 +865,7 @@ def load_local_config(
         },
         sandbox=None if sandbox is None else _parse_sandbox_table(sandbox),
         turn_timeout=parse_turn_timeout(runs),
+        agents=parse_agents_table(runs),
     )
 
 
