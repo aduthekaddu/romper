@@ -121,6 +121,9 @@ jobs:
             sudo apt-get install -y --no-install-recommends slirp4netns
           fi
           slirp4netns --version
-          echo "ROMPER_TEST_EGRESS=$(command -v slirp4netns)" >> "$GITHUB_ENV"
+          # The helper is used at the path a romper host installs it at, which
+          # is where the package puts it and the one path Ubuntu's own
+          # AppArmor profile grants user namespaces to.
+          test -x /usr/bin/slirp4netns
           echo "ROMPER_REQUIRE_EGRESS=1" >> "$GITHUB_ENV"
       - run: make check
