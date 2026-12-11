@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 
 import pytest
+from _runs_egress_stubs import v4
 from conftest import RunDaemon
 from test_runs_core_e2e import (
     LocalRunsEnv,
@@ -71,7 +72,7 @@ EGRESS_BINARY_ENV = "ROMPER_TEST_EGRESS"
 REQUIRE_EGRESS_ENV = "ROMPER_REQUIRE_EGRESS"
 # The resolver a worker of these tests is given. Nothing here resolves a name:
 # every target is an address, so what this proves is the file the worker reads.
-TEST_RESOLVER = "1.1.1.1"
+TEST_RESOLVER = v4(1, 1, 1, 1)
 RENDERED_RESOLV_CONF = f"nameserver {TEST_RESOLVER}\noptions timeout:2 attempts:2\n"
 # A helper that exits at once instead of configuring the namespace. The
 # launch has to fail, and the worker has to stay unreleased.

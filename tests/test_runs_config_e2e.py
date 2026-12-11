@@ -538,23 +538,23 @@ def test_config_refuses_a_sandbox_way_out_that_is_half_named(
     def write(table: str) -> Path:
         config = _write_config(local_root, {"scratch": repo_keys})
         config.write_text(
-            f"{config.read_text('utf-8')}\n[runs.sandbox]\nbwrap = \"/usr/bin/bwrap\"\n{table}",
+            f'{config.read_text("utf-8")}\n[runs.sandbox]\nbwrap = "/usr/bin/bwrap"\n{table}',
             encoding="utf-8",
         )
         return config
 
     refused = {
         "a helper with no resolver": 'egress = "/usr/bin/slirp4netns"\n',
-        "a resolver with no helper": 'resolver = "1.1.1.1"\n',
-        "a relative helper": 'egress = "slirp4netns"\nresolver = "1.1.1.1"\n',
+        "a resolver with no helper": 'resolver = "10.0.0.53"\n',
+        "a relative helper": 'egress = "slirp4netns"\nresolver = "10.0.0.53"\n',
         "a resolver that is a name": (
             'egress = "/usr/bin/slirp4netns"\nresolver = "dns.example.com"\n'
         ),
         "a resolver with a prefix": (
-            'egress = "/usr/bin/slirp4netns"\nresolver = "1.1.1.1/32"\n'
+            'egress = "/usr/bin/slirp4netns"\nresolver = "10.0.0.53/32"\n'
         ),
         "a key of its own": (
-            'egress = "/usr/bin/slirp4netns"\nresolver = "1.1.1.1"\nhelper = "x"\n'
+            'egress = "/usr/bin/slirp4netns"\nresolver = "10.0.0.53"\nhelper = "x"\n'
         ),
     }
     outcomes: dict[str, object] = {}
