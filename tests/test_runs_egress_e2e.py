@@ -27,8 +27,24 @@ from pathlib import Path
 
 import pytest
 from conftest import RunDaemon
-from test_runs_core_e2e import LocalRunsEnv
+from test_runs_core_e2e import (
+    LocalRunsEnv,
+    _fault_launcher,
+    _observer_lines,
+    _start_background_run,
+)
 from test_runs_private_home_e2e import _files_holding, _worker_dirs
+from test_runs_queue_e2e import (
+    P2,
+    _finished,
+    _gated_run,
+    _queue,
+    _seed_gate,
+    _settled,
+    _shown,
+    _turn_states,
+    _worktree,
+)
 from test_runs_sandbox_e2e import (
     _abstract_listener,
     _accepted,
@@ -40,7 +56,9 @@ from test_runs_sandbox_e2e import (
 )
 
 from romper.runs import SandboxConfig, SandboxEgress, launcher
+from romper.runs._codex_fixture import INTERRUPTS_LOG_FILE as INTERRUPTS_LOG
 from romper.runs._netns_launcher import EX_UNAVAILABLE
+from romper.runs.codex import CANCEL_GRACE_SECONDS
 from romper.runs.egress import EgressWatch, WorkerEgress
 from romper.runs.layout import HOST_EGRESS_HELPER
 
@@ -371,3 +389,65 @@ def test_a_helper_that_fails_never_lets_the_worker_run(
 
     assert proc.returncode == EX_UNAVAILABLE, (proc.returncode, out)
     assert not (home / WORKER_RAN_MARKER).exists(), "the worker ran with no way out"
+
+
+def test_plan_change_during_a_turn_fails_it_at_once(
+    unserved_runs_env: LocalRunsEnv,
+    sandbox_binary: Path,
+    egress_binary: Path,
+    run_daemon,
+    tmp_path: Path,
+) -> None:
+    """While a worker runs, the daemon keeps asking whether the rules that
+    judge its traffic still enforce the plan this root has. A difference ends
+    the turn there: no interrupt is sent, so none of the grace a cancelled
+    turn gets is spent, the turn queued behind it is stopped for the same
+    reason, and the next launch is refused rather than started."""
+    runs_env = unserved_runs_env
+    observer = tmp_path / "plan-change.jsonl"
+    changed = tmp_path / "plan-changed"
+    _seed_gate(runs_env)
+    _start_egress_daemon(
+        runs_env,
+        sandbox_binary,
+        egress_binary,
+        run_daemon,
+        run_under=_fault_launcher("plan_changes_mid_turn", observer, changed),
+    )
+    run_id = _gated_run(runs_env)
+    _queue(runs_env, run_id, P2, 2)
+
+    # The control: the plan is read over and over while the turn is held, and
+    # a turn whose rules still enforce it keeps running.
+    assert _observer_lines(observer) == [
+        {"fault": "plan_changes_mid_turn", "stale": False}
+    ]
+    assert _shown(runs_env, run_id)["state"] == "running"
+
+    changed.write_text("the host gained a route\n", encoding="utf-8")
+    started = time.monotonic()
+    settled = _settled(runs_env, run_id)
+    spent = time.monotonic() - started
+
+    assert (settled["state"], _finished(runs_env, run_id)["reason"]) == (
+        "failed",
+        "egress_stale",
+    )
+    assert _turn_states(_shown(runs_env, run_id)) == [
+        (1, "failed", "egress_stale"),
+        (2, "stopped", "egress_stale"),
+    ]
+    assert spent < CANCEL_GRACE_SECONDS, "the turn waited out a cancel grace"
+    assert not (_worktree(runs_env, run_id) / INTERRUPTS_LOG).exists(), (
+        "the worker was asked to end the turn instead of being stopped"
+    )
+    assert _observer_lines(observer)[-1] == {
+        "fault": "plan_changes_mid_turn",
+        "stale": True,
+    }
+
+    # A root whose rules do not enforce its plan starts no new worker either.
+    refused = _start_background_run(runs_env, "SYNTHETIC-EGRESS-AFTER-CHANGE")
+    assert _settled(runs_env, refused)["state"] == "failed"
+    assert _finished(runs_env, refused)["reason"] == "egress_stale"
+    assert not (runs_env.state_dir / "runs" / refused).exists()

@@ -14,6 +14,9 @@ SYNTHETIC_STORE_ERROR_CODE = "store_unavailable"
 SYNTHETIC_STORE_ERROR_MESSAGE = "synthetic storage error before settlement"
 HOLD_TIMEOUT_SECONDS = 60.0
 SHORT_FIXTURE_TIMEOUT_SECONDS = 2.0
+# How often a held turn's egress check reads the plan, so a test waits for a
+# poll rather than for the five seconds a host waits between them.
+SHORT_EGRESS_WATCH_SECONDS = 0.1
 SHORT_WALKER_IDLE_SECONDS = 2.0
 # Long enough for a held thread to outlast the join, short enough to leave
 # the rest of the shutdown budget for the settle.
@@ -104,6 +107,39 @@ def _install_settle_then_raise(observer_path: Path) -> None:
 
     RunStore.settle_background_run = wrapped_settle  # type: ignore[method-assign]
     driver.drive_claimed_run = wrapped_drive
+
+
+def _install_plan_changes_mid_turn(observer_path: Path, changed: Path) -> None:
+    """Make this host's rules stop enforcing the plan it has, while a worker
+    runs.
+
+    A local root has no rules of its own to change, so the change is made
+    where a host's own check makes it: `EgressWatch.check` answers as it did
+    until the target file appears, and refuses from then on, which is what a
+    provider's route change looks like to the daemon. The interval between
+    checks drops to a tenth of a second, so a test waits for a poll rather
+    than for the five seconds a host waits.
+    """
+    from romper.runs import RunError, egress
+
+    original = egress.EgressWatch.check
+    egress.WATCH_INTERVAL_SECONDS = SHORT_EGRESS_WATCH_SECONDS
+    answered: list[bool] = []
+
+    def wrapped_check(self: object) -> object:
+        stale = changed.exists()
+        if not answered or answered[-1] != stale:
+            answered.append(stale)
+            _append_observer_line(
+                observer_path, {"fault": "plan_changes_mid_turn", "stale": stale}
+            )
+        if stale:
+            raise RunError(
+                "egress_stale", "synthetic plan change while a worker was running"
+            )
+        return original(self)
+
+    egress.EgressWatch.check = wrapped_check  # type: ignore[method-assign]
 
 
 def _install_sigterm_after_settle(observer_path: Path) -> None:
@@ -1244,6 +1280,7 @@ def main(argv: list[str] | None = None) -> int:
             "capture_create_fifo",
             "settle_then_raise",
             "sigterm_after_settle",
+            "plan_changes_mid_turn",
             "walker_dies_mid_stream",
             "walker_sends_file",
             "walker_stalls",
@@ -1309,6 +1346,12 @@ def main(argv: list[str] | None = None) -> int:
         _install_settle_then_raise(parsed.observer)
     elif parsed.fault == "sigterm_after_settle":
         _install_sigterm_after_settle(parsed.observer)
+    elif parsed.fault == "plan_changes_mid_turn":
+        if parsed.target is None:
+            raise SystemExit(
+                "--fault plan_changes_mid_turn requires --target CHANGED_FILE"
+            )
+        _install_plan_changes_mid_turn(parsed.observer, parsed.target)
     elif parsed.fault == "walker_dies_mid_stream":
         _install_walker_dies_mid_stream(parsed.observer)
     elif parsed.fault == "walker_sends_file":
