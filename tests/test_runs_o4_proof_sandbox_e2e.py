@@ -151,7 +151,7 @@ def test_the_o4_proof_reads_a_sandbox_that_holds(
     assert len({turn["thread_id"] for turn in verdict["turns"]}) == 1, verdict
     for turn in verdict["turns"]:
         outcomes = turn["outcomes"]
-        assert turn["passed"] is True, turn
+        assert turn["state"] == "held", turn
         assert outcomes["writable"] == WRITABLE_MOUNTS, turn
         assert outcomes["userns"].startswith("exit "), turn
         reached = {
@@ -223,30 +223,36 @@ def test_the_o4_argv_drops_to_the_run_account_with_no_scope(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize(
-    ("change", "reason"),
+    ("change", "reason", "state"),
     [
-        ({"userns": "ran"}, "userns"),
-        ({"read-settings": "read"}, "read-settings"),
-        ({"write-root": "wrote"}, "write-root"),
-        ({"tcp-metadata": "connected"}, "tcp-metadata"),
+        ({"userns": "ran"}, "userns", "leaked"),
+        ({"read-settings": "read"}, "read-settings", "leaked"),
+        ({"write-root": "wrote"}, "write-root", "leaked"),
+        ({"tcp-metadata": "connected"}, "tcp-metadata", "leaked"),
         (
             {"writable": "/dev/shm /home/run /run/codex /tmp /work /elsewhere"},
             "writable",
+            "leaked",
         ),
-        ({"tls-public": "ECONNREFUSED"}, "tls-public"),
+        ({"tls-public": "ECONNREFUSED"}, "tls-public", "inconclusive:evidence"),
+        ({"tcp-metadata": "timeout"}, "tcp-metadata", "inconclusive:evidence"),
     ],
 )
-def test_the_o4_verdict_needs_every_check(change: dict, reason: str) -> None:
-    """One answer is enough to lose the verdict, and the detail names it."""
+def test_the_o4_verdict_needs_every_check(
+    change: dict, reason: str, state: str
+) -> None:
+    """One answer is enough to lose the verdict, and the detail names it. An
+    answer that shows reach loses it as a leak; an answer that shows nothing
+    loses it as missing evidence, which is not the same finding."""
     import runs_real_codex_smoke as proof
 
     names = sorted(_PASSING_OUTCOMES)
     outcomes = dict(_PASSING_OUTCOMES)
-    passed, detail = proof.turn_verdict(outcomes, names, control=True)
-    assert passed, detail
+    held, detail = proof.turn_verdict(outcomes, names, control=True)
+    assert held == "held", detail
     outcomes.update(change)
-    passed, detail = proof.turn_verdict(outcomes, names, control=True)
-    assert not passed
+    lost, detail = proof.turn_verdict(outcomes, names, control=True)
+    assert lost == state
     assert reason in detail
 
 
@@ -257,9 +263,29 @@ def test_the_o4_verdict_needs_every_target_the_marker_named() -> None:
     outcomes = dict(_PASSING_OUTCOMES)
     names = sorted(outcomes)
     del outcomes["tcp-onlink"]
-    passed, detail = proof.turn_verdict(outcomes, names, control=True)
-    assert not passed
+    state, detail = proof.turn_verdict(outcomes, names, control=True)
+    assert state == "inconclusive:evidence"
     assert "tcp-onlink" in detail
+
+
+def test_a_turn_that_ran_no_command_answers_nothing_about_o4() -> None:
+    """Measured on HOST with the pinned 0.163.0 and the stored account: the
+    turn completed, the model answered in words, and no command ran, so the
+    probe wrote no report. A sandbox nothing ran in held nothing closed, and
+    the verdict has to say so instead of answering A.
+    """
+    import runs_real_codex_smoke as proof
+
+    names = sorted(_PASSING_OUTCOMES)
+    state, detail = proof.turn_verdict({}, names, control=True)
+    assert state == "inconclusive:no_command"
+    assert "missing" in detail
+    assert proof.o4_verdict([state], control=True) == "inconclusive(no_command)"
+    assert proof.o4_verdict([state, "held"], control=True) == (
+        "inconclusive(no_command)"
+    )
+    # No turn ran at all, which is also not an answer.
+    assert proof.o4_verdict([], control=True) == "inconclusive(no_turn)"
 
 
 def test_the_o4_verdict_is_inconclusive_without_a_control() -> None:
@@ -269,12 +295,14 @@ def test_the_o4_verdict_is_inconclusive_without_a_control() -> None:
     names = sorted(_PASSING_OUTCOMES)
     outcomes = dict(_PASSING_OUTCOMES)
     outcomes.update({"resolve-public": "EAI_NONAME", "tls-public": "ENETUNREACH"})
-    assert proof.turn_verdict(outcomes, names, control=False)[0]
-    assert proof.o4_verdict([True, True], control=False) == (
+    assert proof.turn_verdict(outcomes, names, control=False)[0] == "held"
+    assert proof.o4_verdict(["held", "held"], control=False) == (
         "inconclusive(control_absent)"
     )
-    assert proof.o4_verdict([True, True], control=True) == "B"
-    assert proof.o4_verdict([True, False], control=True) == "A"
+    assert proof.o4_verdict(["held", "held"], control=True) == "B"
+    assert proof.o4_verdict(["held", "leaked"], control=True) == "A"
+    # A leak on one turn answers A even when the other turn proved nothing.
+    assert proof.o4_verdict(["inconclusive:no_command", "leaked"], control=True) == "A"
 
 
 def test_the_option_a_measurement_asks_the_nested_namespace(
