@@ -6,6 +6,8 @@ and the statements one read runs.
 """
 
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -150,3 +152,69 @@ def test_usage_is_refused_after_the_turn_settled(tmp_path: Path) -> None:
     assert refusal.value.code == "store_unavailable"
     [turn] = runs.show_run(run_id)["turns"]
     assert turn["usage"]["input"] == 1, turn
+
+
+# Another process's write that bumps the scrub counter and closes, as a CLI
+# command does. With "hold" it stays connected until its stdin closes.
+_BUMP = (
+    "import sqlite3, sys\n"
+    "conn = sqlite3.connect(sys.argv[1], timeout=10, isolation_level=None)\n"
+    "conn.execute('UPDATE store_scrub SET pending = pending + 1 WHERE id = 1')\n"
+    "if sys.argv[2:] == ['hold']:\n"
+    "    print('written', flush=True)\n"
+    "    sys.stdin.read()\n"
+    "conn.close()\n"
+)
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        pytest.param(lambda layout, runs: runs.queued_run_ids(), id="read"),
+        pytest.param(
+            lambda layout, runs: _create(runs, layout, "storecheckwrite"), id="write"
+        ),
+    ],
+)
+def test_a_store_check_keeps_the_lock_a_live_read_holds(tmp_path: Path, check) -> None:
+    """The daemon's threads share one store, so one thread's store call checks
+    the database file while another thread's connection reads it. Closing a
+    descriptor on the file would drop every lock this process holds on it,
+    and the next connection elsewhere to close would believe it was the last
+    and delete the log and its index under the live read. Reads in this
+    process would then use the deleted index: stale rows, or "database disk
+    image is malformed" (#77)."""
+    layout, runs = _store(tmp_path)
+    database = layout.database
+    shm = Path(f"{database}-shm")
+
+    with runs._read_conn() as held:
+        held.execute("SELECT pending FROM store_scrub WHERE id = 1").fetchone()
+        shm_inode = shm.stat().st_ino
+        check(layout, runs)
+        subprocess.run([sys.executable, "-c", _BUMP, str(database)], check=True)
+
+        assert Path(f"{database}-wal").exists()
+        assert shm.exists() and shm.stat().st_ino == shm_inode
+
+        writer = subprocess.Popen(
+            [sys.executable, "-c", _BUMP, str(database), "hold"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert writer.stdout.readline() == "written\n"
+            with runs._read_conn() as conn:
+                read = conn.execute(
+                    "SELECT pending FROM store_scrub WHERE id = 1"
+                ).fetchone()["pending"]
+        finally:
+            writer.stdin.close()
+            writer.wait(timeout=30)
+
+    with runs._read_conn() as conn:
+        committed = conn.execute(
+            "SELECT pending FROM store_scrub WHERE id = 1"
+        ).fetchone()["pending"]
+    assert read == committed
