@@ -1265,6 +1265,85 @@ def _install_scale_event_cap(observer_path: Path) -> None:
     )
 
 
+def _install_kill_after_ingest(observer_path: Path, killed: Path) -> None:
+    """Log what the ledger answered for each record a delivery pass sends it,
+    and SIGKILL this daemon the first time, after that ingest has committed
+    and before the outbox row it came from is marked (C10). The marker file
+    outlives the process, so the daemon a test starts next sends the same
+    record again and lives to mark it."""
+    import signal
+
+    from romper.usage.store import Ledger
+
+    original_ingest = Ledger.ingest
+
+    def wrapped_ingest(self: Ledger, machine: str, batch: object) -> dict:
+        outcome = original_ingest(self, machine, batch)  # type: ignore[arg-type]
+        _append_observer_line(
+            observer_path, {"fault": "kill_after_ingest", "outcome": outcome}
+        )
+        if not killed.exists():
+            killed.write_text("killed\n", encoding="utf-8")
+            _append_observer_line(
+                observer_path, {"fault": "kill_after_ingest", "killed": True}
+            )
+            os.kill(os.getpid(), signal.SIGKILL)
+        return outcome
+
+    Ledger.ingest = wrapped_ingest  # type: ignore[method-assign]
+
+
+def _install_kill_after_usage(observer_path: Path) -> None:
+    """SIGKILL this daemon once a turn's first usage advance has committed to
+    its row, so a test sees what a turn nobody settled is still worth."""
+    import signal
+
+    from romper.runs.store import RunStore
+
+    original_record = RunStore.record_turn_usage
+
+    def wrapped_record(self: RunStore, **kwargs: object) -> None:
+        original_record(self, **kwargs)  # type: ignore[arg-type]
+        _append_observer_line(
+            observer_path,
+            {"fault": "kill_after_usage", "state": kwargs.get("state")},
+        )
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    RunStore.record_turn_usage = wrapped_record  # type: ignore[method-assign]
+
+
+def _install_kill_before_settle(observer_path: Path) -> None:
+    """Scale the stored-event cap as `scale_event_cap` does, then SIGKILL this
+    daemon as its turn settles, before that transaction writes anything. What
+    the turn reported past the cap is then only on its row, which is what the
+    next daemon has to settle from."""
+    import signal
+
+    from romper.runs import driver as driver_mod
+    from romper.runs.store import RunStore
+
+    driver_mod.MAX_TURN_EVENTS = SCALED_TURN_EVENT_CAP
+    original_settle = RunStore.settle_background_run
+
+    def wrapped_settle(self: RunStore, **kwargs: object) -> object:
+        _append_observer_line(
+            observer_path, {"fault": "kill_before_settle", "killed": True}
+        )
+        os.kill(os.getpid(), signal.SIGKILL)
+        return original_settle(self, **kwargs)  # type: ignore[arg-type]
+
+    RunStore.settle_background_run = wrapped_settle  # type: ignore[method-assign]
+    _append_observer_line(
+        observer_path,
+        {
+            "fault": "kill_before_settle",
+            "armed": True,
+            "cap": SCALED_TURN_EVENT_CAP,
+        },
+    )
+
+
 def _install_record_maxrss(observer_path: Path) -> None:
     """Record this process's peak resident memory when it exits, with the unit
     the platform reports it in, so a test compares one run's peak with
@@ -1380,6 +1459,9 @@ def main(argv: list[str] | None = None) -> int:
             "scale_output_limit",
             "scale_event_cap",
             "record_maxrss",
+            "kill_after_ingest",
+            "kill_after_usage",
+            "kill_before_settle",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -1546,6 +1628,14 @@ def main(argv: list[str] | None = None) -> int:
         _install_scale_event_cap(parsed.observer)
     elif parsed.fault == "record_maxrss":
         _install_record_maxrss(parsed.observer)
+    elif parsed.fault == "kill_after_ingest":
+        if parsed.target is None:
+            raise SystemExit("--fault kill_after_ingest requires --target MARKER")
+        _install_kill_after_ingest(parsed.observer, parsed.target)
+    elif parsed.fault == "kill_after_usage":
+        _install_kill_after_usage(parsed.observer)
+    elif parsed.fault == "kill_before_settle":
+        _install_kill_before_settle(parsed.observer)
     elif parsed.fault == "minute_scale":
         _install_minute_scale(parsed.observer)
     elif parsed.fault == "hold_after_timeout_decided":

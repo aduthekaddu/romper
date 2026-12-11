@@ -30,6 +30,7 @@ from romper.runs import (
     scopes,
     store,
     transitions,
+    usage,
     worktree,
 )
 from romper.runs.audit import RunsAudit
@@ -70,6 +71,9 @@ SNAPSHOT_UNSAFE_REASON = "snapshot_unsafe"
 STALE_REFS_REASON = "snapshot_refs_stale"
 # The store's own refusal: a failure of the database, not of a run.
 STORE_UNAVAILABLE = "store_unavailable"
+# How long one pass of the usage outbox may spend. A pass before READY=1 and a
+# pass at the end of a stop get the same bound, inside the stop's own budget.
+USAGE_PASS_SECONDS = 5.0
 
 
 class ShutdownExpired(BaseException):
@@ -541,6 +545,21 @@ def _settle_dropped(
         )
 
 
+def _deliver_usage(
+    layout: RunsLayout, runs: store.RunStore, *, seconds: float = USAGE_PASS_SECONDS
+) -> None:
+    """One bounded pass of the usage outbox. It is never allowed to hold up
+    readiness or a stop: a ledger another writer holds, or one that refuses the
+    write, leaves its rows pending with their backoff for a later pass."""
+    if seconds <= 0:
+        return
+    usage.deliver(
+        runs,
+        ledger=layout.usage_database,
+        deadline=time.monotonic() + seconds,
+    )
+
+
 def _notify(message: str) -> None:
     """Send one sd_notify message when NOTIFY_SOCKET names a socket path or an
     @ abstract address. Readiness is a report, so a socket nobody reads from
@@ -601,6 +620,17 @@ def shut_down(
             deadline=deadline,
             shutdown=shutdown,
         )
+    # What this stop settled goes out now, inside what is left of the budget,
+    # so a turn's cost does not wait for the next start. A store that cannot
+    # be read here changes nothing: the rows stay for that start.
+    try:
+        _deliver_usage(
+            layout,
+            runs,
+            seconds=min(USAGE_PASS_SECONDS, deadline - time.monotonic()),
+        )
+    except (RunError, OSError):
+        pass
 
 
 def _serve_until_stopped(
@@ -619,6 +649,9 @@ def _serve_until_stopped(
     # flag set, so the scrub is retried here before anything else can read
     # this store, and then on every poll.
     runs.scrub_cleared_prompts()
+    # What an earlier daemon settled but never sent goes out before this one
+    # serves, so a restart does not wait for its first poll.
+    _deliver_usage(layout, runs)
     if not shutdown.requested:
         _notify("READY=1")
     while not shutdown.requested:
@@ -668,6 +701,7 @@ def _serve_until_stopped(
             # while the daemon serves.
             _settle_dropped(layout, runs, audit, dropped, shutdown)
         runs.scrub_cleared_prompts()
+        _deliver_usage(layout, runs)
         time.sleep(POLL_INTERVAL_SECONDS)
     shut_down(layout, runs, audit, threads, shutdown)
 

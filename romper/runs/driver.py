@@ -22,6 +22,7 @@ from romper.runs import (
     launcher,
     scopes,
     store,
+    usage,
     worktree,
 )
 from romper.runs.layout import HOME, WORKTREE, RunsLayout, RunsMode
@@ -270,13 +271,19 @@ def drive_turn(
             )
             started = True
 
-        def record_event(event_type: str, payload: dict[str, object]) -> None:
+        def event_fits() -> bool:
             # C19: what the worker chose to send is capped per turn. Past the
             # cap the event is counted and dropped, so a worker can fill
             # neither the store nor the memory of this thread.
-            nonlocal events_stored, events_dropped
-            if events_stored >= MAX_TURN_EVENTS:
-                events_dropped += 1
+            nonlocal events_dropped
+            if events_stored < MAX_TURN_EVENTS:
+                return True
+            events_dropped += 1
+            return False
+
+        def record_event(event_type: str, payload: dict[str, object]) -> None:
+            nonlocal events_stored
+            if not event_fits():
                 return
             runs.append_event(
                 run_id=run_id,
@@ -286,6 +293,45 @@ def drive_turn(
                 payload=payload,
             )
             events_stored += 1
+
+        def record_usage(reported: usage.Advance | usage.Fault) -> None:
+            # The running totals are durable on the turn row, overwritten on
+            # every accepted advance, so the settle and recovery read what the
+            # worker reported however the turn ends and whatever the event cap
+            # turned away. The event that says it is written in the same
+            # transaction, while the cap allows one.
+            nonlocal events_stored
+            if isinstance(reported, usage.Fault):
+                runs.record_turn_usage(
+                    run_id=run_id,
+                    turn_id=turn_id,
+                    state=reported.state.value,
+                    model=None,
+                    counts=None,
+                    created_at=clock.now(),
+                    event=None,
+                )
+                return
+            stores_event = event_fits()
+            runs.record_turn_usage(
+                run_id=run_id,
+                turn_id=turn_id,
+                state=usage.UsageState.COUNTING.value,
+                model=reported.model,
+                counts=reported.counts.values(),
+                created_at=clock.now(),
+                event=(
+                    {
+                        "turn_seq": turn_seq,
+                        "model": reported.model,
+                        "counts": usage.counts_payload(reported.counts),
+                    }
+                    if stores_event
+                    else None
+                ),
+            )
+            if stores_event:
+                events_stored += 1
 
         def record_approval(payload: dict[str, object]) -> None:
             # D8: this commit comes before the reply the session writes. A
@@ -316,6 +362,7 @@ def drive_turn(
             on_event=record_event,
             on_started=record_started,
             on_request=record_approval,
+            on_usage=record_usage,
             read_control=lambda: runs.read_control(run_id),
             should_abandon=stopping,
             claim_steer=claim_steer,

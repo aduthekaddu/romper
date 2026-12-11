@@ -30,6 +30,11 @@ from romper.runs import (
 
 DATABASE = "runs.sqlite3"
 AUDIT_FILE = "runs-audit.jsonl"
+# The usage ledger a run's turns are recorded in. On a host it is the ledger
+# `romper usage` reads and writes, which the installer leaves root-owned with
+# group `romper` and mode 0640. A local root keeps its own beside its runs, so
+# a test reads the file its own runs wrote.
+USAGE_DATABASE = "usage.sqlite3"
 WORKTREE = "worktree"
 HOME = "home"
 SNAPSHOTS = "snapshots.git"
@@ -64,11 +69,13 @@ _DAEMON_LOCK = "daemon.lock"
 _WORKER_LOCK = "worker.lock"
 _RUNS_DIR = "runs"
 _LOGS_DIR = "logs"
+_USAGE_DIR = "usage"
 _RESERVED_DIRS = frozenset({_LOGS_DIR, _STATE_DIR})
 # The host's own places, each relative to the layout's root, so that Tier 1 can
 # build the whole tree under a temporary directory. The installer creates all
 # four; the daemon creates only the run directories inside the first.
 _HOST_STATE_PARTS = ("var", "lib", "romper", _RUNS_DIR)
+_HOST_USAGE_PARTS = ("var", "lib", "romper", _USAGE_DIR)
 _HOST_LOGS_PARTS = ("var", "log", "romper")
 _HOST_RUNTIME_PARTS = ("run", "romper-runs")
 _HOST_SETTINGS_PARTS = ("etc", "romper", "romper.toml")
@@ -370,6 +377,16 @@ class RunsLayout:
     @property
     def database(self) -> Path:
         return self.state_dir / DATABASE
+
+    @property
+    def usage_database(self) -> Path:
+        """The usage ledger this root's turns are recorded in. Its own writer
+        creates it and owns its mode; nothing here opens it."""
+        return (
+            self.root.joinpath(*_HOST_USAGE_PARTS, USAGE_DATABASE)
+            if self.mode is RunsMode.HOST
+            else self.root / _USAGE_DIR / USAGE_DATABASE
+        )
 
     @property
     def settings(self) -> Path:

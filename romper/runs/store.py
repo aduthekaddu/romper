@@ -18,11 +18,12 @@ from romper.runs import (
     THREAD_MISSING,
     RunError,
     transitions,
+    usage,
     valid_idempotency_key,
     valid_sha40,
     valid_thread_id,
 )
-from romper.runs.layout import DATABASE, RunsLayout
+from romper.runs.layout import DATABASE, RunsLayout, RunsMode
 from romper.runs.transitions import (
     Control,
     Delivery,
@@ -38,6 +39,7 @@ from romper.runs.transitions import (
     TurnState,
     TurnView,
 )
+from romper.usage.model import COUNT_FIELDS, Counts
 
 WAL_SUFFIX = "-wal"
 DB_SIDECARS = (f"{DATABASE}{WAL_SUFFIX}", f"{DATABASE}-shm", f"{DATABASE}-journal")
@@ -58,7 +60,14 @@ BUSY_RETRY_SECONDS = 10.0
 SCRUB_BUSY_TIMEOUT_MS = 100
 RUN_STATES = tuple(state.value for state in RunState)
 ACTIVE_RUN_STATES = frozenset(transitions.ACTIVE_RUN_STATES)
+# The states a turn ends in. A turn that reaches one is settled, and what it
+# cost goes to the outbox in the same transaction (D9).
+SETTLED_TURN_STATES = frozenset(TurnState) - frozenset(
+    {TurnState.QUEUED, *transitions.ACTIVE_TURN_STATES}
+)
 SCHEMA_VERSION = 2
+# The turn columns that hold what this turn has cost, in the ledger's order.
+USAGE_COUNT_COLUMNS = tuple(f"usage_{field}" for field in COUNT_FIELDS)
 # The only worker 3B runs. runs.worker has no CHECK, so 3C can add one.
 FIXTURE_WORKER = "fixture"
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
@@ -927,6 +936,78 @@ def _serialize_steer(row: sqlite3.Row) -> dict[str, object]:
     return {"seq": int(row["seq"]), "state": str(row["state"]), "reason": row["reason"]}
 
 
+def _queue_turn_usage(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    turn_id: int,
+    turn_seq: int,
+    at: str | None,
+    host: bool,
+) -> None:
+    """Write what one settling turn owes the usage ledger, in the settle's own
+    transaction, so no settled turn is left without its outbox row (D9).
+
+    The counts come from the turn row, which the driver overwrote on every
+    accepted advance, so a turn nobody drove to its end still records what its
+    worker reported.
+
+    `at` is when the turn finished, and the row is timed by it. A turn a stop
+    cancels while it is still queued has no such time and nothing to record,
+    which is the one way a turn ends without one.
+    """
+    row = conn.execute(
+        """
+        SELECT turns.usage_state AS usage_state, turns.usage_model AS usage_model,
+               turns.usage_input AS usage_input, turns.usage_output AS usage_output,
+               turns.usage_cache_read AS usage_cache_read,
+               turns.usage_cache_write AS usage_cache_write,
+               runs.worker AS worker
+        FROM turns JOIN runs ON runs.run_id = turns.run_id
+        WHERE turns.turn_id = ? AND turns.run_id = ?
+        """,
+        (turn_id, run_id),
+    ).fetchone()
+    if row is None:
+        raise RunError("store_unavailable", "run has no such turn")
+    entry = usage.outbox_entry(
+        usage_state=str(row["usage_state"]),
+        model=_optional_text(row["usage_model"]),
+        counts=Counts(
+            *(
+                0 if row[column] is None else int(row[column])
+                for column in USAGE_COUNT_COLUMNS
+            )
+        ),
+        fixture_worker=host and row["worker"] == FIXTURE_WORKER,
+    )
+    if entry is None:
+        return
+    if at is None:
+        raise ValueError("a turn that ends with counts needs the time it finished")
+    conn.execute(
+        """
+        INSERT INTO usage_outbox (
+            event_id, run_id, turn_id, agent, model, timestamp, observed_at,
+            input, output, cache_read, cache_write, state, reason
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            usage.event_id(run_id, turn_seq),
+            run_id,
+            turn_id,
+            usage.AGENT,
+            entry.model,
+            at,
+            at,
+            *entry.counts.values(),
+            entry.state,
+            entry.reason,
+        ),
+    )
+
+
 def _write_outcome(
     conn: sqlite3.Connection,
     *,
@@ -937,6 +1018,7 @@ def _write_outcome(
     revision: tuple[str, str] | None = None,
     prompt: QueuedPrompt | None = None,
     events: tuple[tuple[str, str, dict[str, object]], ...] = (),
+    host: bool,
 ) -> int | None:
     """Write one outcome of the transition table. The only place a run's or a
     turn's state changes.
@@ -949,6 +1031,13 @@ def _write_outcome(
     W1 belongs here too: a turn that leaves `queued`, and a steer that leaves
     `pending`, lose their raw prompt text, and the same transaction tells the
     daemon's scrub step that cleared bytes may still sit in the WAL.
+
+    So does the usage outbox: every turn this outcome ends leaves its row here,
+    whichever settle wrote the outcome, and a turn with counts and no time to
+    put on them is refused. `host` says this root is a host, where a synthetic
+    worker's counts are skipped rather than queued; it has no default, so an
+    outcome that ends a turn cannot be written without saying which root it is
+    on.
     """
     if tuple(event[0] for event in events) != outcome.events:
         raise ValueError(
@@ -995,6 +1084,7 @@ def _write_outcome(
         known[view.active_turn.turn_id] = view.active_turn
     settling = view.settling_turn
     cleared_prompt = False
+    settled_turns: list[tuple[int, int]] = []
     for change in outcome.turns:
         turn = known.get(change.turn_id)
         if turn is None:
@@ -1032,6 +1122,17 @@ def _write_outcome(
             raise RunError(
                 "store_unavailable", "turn state changed before its outcome was written"
             )
+        if change.state in SETTLED_TURN_STATES:
+            settled_turns.append((change.turn_id, change.seq))
+    for settled_id, settled_seq in settled_turns:
+        _queue_turn_usage(
+            conn,
+            run_id=run_id,
+            turn_id=settled_id,
+            turn_seq=settled_seq,
+            at=at,
+            host=host,
+        )
     steers = {steer.seq: steer for steer in view.steers}
     for steer_change in outcome.steers:
         steer = steers.get(steer_change.seq)
@@ -1245,6 +1346,12 @@ def _insert_event(
 class RunStore:
     def __init__(self, layout: RunsLayout) -> None:
         self.layout = layout
+
+    @property
+    def _host(self) -> bool:
+        """Whether this root is the host's own. Only the usage outbox asks it:
+        a synthetic worker's counts never reach the host's ledger."""
+        return self.layout.mode is RunsMode.HOST
 
     @contextmanager
     def _write_tx(self, *, prepare: bool = False) -> Iterator[sqlite3.Connection]:
@@ -1576,6 +1683,7 @@ class RunStore:
                     )
                     for event_type in outcome.events
                 ),
+                host=self._host,
             )
             row = conn.execute(
                 "SELECT * FROM turns WHERE turn_id = ?", (turn_id,)
@@ -1694,7 +1802,9 @@ class RunStore:
             outcome = transitions.apply(view, transitions.RunClaimed())
             if isinstance(outcome, Refusal):
                 return None
-            _write_outcome(conn, run_id=run_id, view=view, outcome=outcome)
+            _write_outcome(
+                conn, run_id=run_id, view=view, outcome=outcome, host=self._host
+            )
             return _launch(conn, run_id)
 
     def read_launch(self, run_id: str) -> RunClaim | None:
@@ -1718,7 +1828,9 @@ class RunStore:
             outcome = transitions.apply(view, transitions.ClaimReleased())
             if isinstance(outcome, Refusal):
                 return False
-            _write_outcome(conn, run_id=run_id, view=view, outcome=outcome)
+            _write_outcome(
+                conn, run_id=run_id, view=view, outcome=outcome, host=self._host
+            )
             return True
 
     def mark_worktree_ready(self, run_id: str) -> None:
@@ -1727,7 +1839,9 @@ class RunStore:
             outcome = transitions.apply(view, transitions.WorktreeVerified())
             if isinstance(outcome, Refusal):
                 raise _refuse(outcome)
-            _write_outcome(conn, run_id=run_id, view=view, outcome=outcome)
+            _write_outcome(
+                conn, run_id=run_id, view=view, outcome=outcome, host=self._host
+            )
 
     def record_scope_unit(self, *, run_id: str, turn_id: int, unit: str) -> None:
         """Name the scope this turn's worker is about to run in.
@@ -1836,6 +1950,7 @@ class RunStore:
                         },
                     ),
                 ),
+                host=self._host,
             )
             if thread_id is not None:
                 # Only the first turn that a thread accepted writes the id; a
@@ -1871,6 +1986,7 @@ class RunStore:
                 outcome=outcome,
                 at=_monotonic_timestamp(conn, run_id, created_at),
                 prompt=QueuedPrompt(text=prompt, digest=prompt_digest),
+                host=self._host,
             )
             assert seq is not None
             return {
@@ -1903,7 +2019,9 @@ class RunStore:
             outcome = transitions.apply(view, transitions.SteerClaimed(seq=seq))
             if isinstance(outcome, Refusal):
                 return None
-            _write_outcome(conn, run_id=run_id, view=view, outcome=outcome)
+            _write_outcome(
+                conn, run_id=run_id, view=view, outcome=outcome, host=self._host
+            )
             row = _steer_row(conn, run_id, seq)
             return {
                 "length": int(row["prompt_length"]),
@@ -1946,6 +2064,7 @@ class RunStore:
                     )
                     for event_type in outcome.events
                 ),
+                host=self._host,
             )
 
     def request_interrupt(self, *, run_id: str, requested_at: str) -> int:
@@ -1968,6 +2087,7 @@ class RunStore:
                 view=view,
                 outcome=outcome,
                 at=_monotonic_timestamp(conn, run_id, requested_at),
+                host=self._host,
             )
             return view.active_turn.seq
 
@@ -2044,7 +2164,9 @@ class RunStore:
                     )
                 return StopRequestResult(needs_wait=True)
             if not outcome.settles_run:
-                _write_outcome(conn, run_id=run_id, view=view, outcome=outcome)
+                _write_outcome(
+                    conn, run_id=run_id, view=view, outcome=outcome, host=self._host
+                )
                 return StopRequestResult(needs_wait=True)
             # No daemon thread holds a queued run, so the stop settles it here.
             finished_at = _monotonic_timestamp(conn, run_id, requested_at)
@@ -2064,6 +2186,7 @@ class RunStore:
                         },
                     ),
                 ),
+                host=self._host,
             )
             row = conn.execute(
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
@@ -2113,6 +2236,129 @@ class RunStore:
                 event_type=event_type,
                 created_at=created_at,
                 payload=payload,
+            )
+
+    def record_turn_usage(
+        self,
+        *,
+        run_id: str,
+        turn_id: int,
+        state: str,
+        model: str | None,
+        counts: tuple[int, int, int, int] | None,
+        created_at: str,
+        event: dict[str, object] | None,
+    ) -> None:
+        """Write what this turn's worker has reported, and the `usage.updated`
+        that says it, in one transaction.
+
+        `counts` is None for a fault, which changes the state alone and leaves
+        the last counts this turn accepted on the row. `event` is None when the
+        turn's event cap has no room left for one, so the counts are still
+        written: the row is what the settle and recovery read, and no cap can
+        truncate it.
+        """
+        with self._write_tx() as conn:
+            if counts is None:
+                cursor = conn.execute(
+                    "UPDATE turns SET usage_state = ? WHERE turn_id = ? AND run_id = ?",
+                    (state, turn_id, run_id),
+                )
+            else:
+                assignments = ", ".join(
+                    f"{column} = ?" for column in USAGE_COUNT_COLUMNS
+                )
+                cursor = conn.execute(
+                    "UPDATE turns SET usage_state = ?, usage_model = ?, "
+                    f"{assignments} WHERE turn_id = ? AND run_id = ?",
+                    (state, model, *counts, turn_id, run_id),
+                )
+            if cursor.rowcount != 1:
+                raise RunError(
+                    "store_unavailable", "turn changed before its usage was written"
+                )
+            if event is not None:
+                _insert_event(
+                    conn,
+                    run_id=run_id,
+                    turn_id=turn_id,
+                    event_type="usage.updated",
+                    created_at=created_at,
+                    payload=event,
+                )
+
+    def read_due_usage(self, *, at: str, limit: int) -> list[usage.OutboxRow]:
+        """The outbox rows the ledger is owed and may be sent now, oldest
+        first. The flag is read, not written, so a pass that has nothing to do
+        takes no write lock, as the scrub step does not."""
+        try:
+            with self._read_conn() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM usage_outbox
+                    WHERE state = ?
+                      AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                    ORDER BY rowid LIMIT ?
+                    """,
+                    (usage.PENDING, at, limit),
+                ).fetchall()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        return [
+            usage.OutboxRow(
+                event_id=str(row["event_id"]),
+                agent=str(row["agent"]),
+                model=str(row["model"]),
+                timestamp=str(row["timestamp"]),
+                observed_at=str(row["observed_at"]),
+                counts=Counts(*(int(row[field]) for field in COUNT_FIELDS)),
+            )
+            for row in rows
+        ]
+
+    def mark_usage_delivered(self, *, event_id: str, at: str) -> None:
+        """The ledger holds this row. The attempt it took was counted before
+        it was made, so nothing is counted here. Guarded on pending, so a row
+        another pass has settled keeps what it holds."""
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE usage_outbox
+                SET state = ?, delivered_at = ?, next_attempt_at = NULL
+                WHERE event_id = ? AND state = ?
+                """,
+                (usage.DELIVERED, at, event_id, usage.PENDING),
+            )
+
+    def start_usage_attempt(self, *, event_id: str, at: str) -> None:
+        """Count an attempt on this row before it is made, and say when the
+        next one may run.
+
+        The count and the backoff go in before the send, not after a failure,
+        so a send that never returns is still counted: a row whose record
+        kills the daemon that sends it waits longer each time instead of
+        being retried at once for ever."""
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT attempts FROM usage_outbox WHERE event_id = ? AND state = ?",
+                (event_id, usage.PENDING),
+            ).fetchone()
+            if row is None:
+                return
+            attempts = int(row["attempts"]) + 1
+            conn.execute(
+                """
+                UPDATE usage_outbox SET attempts = ?, next_attempt_at = ?
+                WHERE event_id = ? AND state = ?
+                """,
+                (
+                    attempts,
+                    usage.next_attempt(at, attempts),
+                    event_id,
+                    usage.PENDING,
+                ),
             )
 
     def settle_background_run(
@@ -2180,6 +2426,7 @@ class RunStore:
                     )
                     for event_type in outcome.events
                 ),
+                host=self._host,
             )
             row = conn.execute(
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
@@ -2224,6 +2471,7 @@ class RunStore:
                         },
                     ),
                 ),
+                host=self._host,
             )
 
     def fail_launch(
@@ -2273,6 +2521,7 @@ class RunStore:
                 at=effective_finished_at,
                 revision=revision,
                 events=(("run.finished", effective_finished_at, payload),),
+                host=self._host,
             )
             if code == THREAD_MISSING:
                 conn.execute(
@@ -2328,6 +2577,7 @@ class RunStore:
                 at=effective_finished_at,
                 revision=revision,
                 events=(("run.finished", effective_finished_at, payload),),
+                host=self._host,
             )
             if before_commit is not None:
                 before_commit()
@@ -2383,6 +2633,7 @@ class RunStore:
                     view=view,
                     outcome=outcome,
                     at=_monotonic_timestamp(conn, run_id, finished_at),
+                    host=self._host,
                 )
                 return
             assert outcome.run_state is not None
@@ -2414,6 +2665,7 @@ class RunStore:
                     (str(revision_sha), str(tree_sha)) if keeps_revision else None
                 ),
                 events=(("run.finished", effective_finished_at, payload),),
+                host=self._host,
             )
             if before_commit is not None:
                 before_commit(outcome.run_state, reason)

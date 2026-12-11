@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
-from romper.runs import THREAD_MISSING, RunError, launcher, valid_thread_id
+from romper.runs import THREAD_MISSING, RunError, launcher, usage, valid_thread_id
 from romper.runs.audit import digest_text
 from romper.runs.transitions import WORKER_REJECTED, Control, TurnOutcome
 
@@ -44,6 +44,10 @@ MAX_TURN_OUTPUT_BYTES = 256 * 1024 * 1024
 MAX_OPEN_ITEMS = 64
 # How much of one item's output romper keeps. The rest is counted, not kept.
 MAX_ITEM_OUTPUT_BYTES = 16 * 1024
+# How much of the model name a worker reports romper keeps. Longer than the
+# ledger accepts, so a name past its own limit is still read and refused where
+# the counts are recorded, not where the thread opened.
+MAX_MODEL_LENGTH = 1024
 # How long one frame may wait for the worker to accept it. Writes are
 # non-blocking and queued, so a worker that stops reading its stdin stops
 # nothing else; one that never reads fails its turn here.
@@ -376,10 +380,15 @@ def _open_thread(
     *,
     worktree: Path,
     thread_id: str | None,
-) -> str:
+) -> tuple[str, str | None]:
     """Open the worker's thread: resume the run's own thread when it has one,
-    else start a new one. The id the worker reports is parsed here, so a value
-    that could not be a thread id never reaches a later request."""
+    else start a new one, and return its id and the model it reports.
+
+    The id the worker reports is parsed here, so a value that could not be a
+    thread id never reaches a later request. The model is bounded here and
+    checked where it is used: a name romper will not record makes this turn's
+    counts invalid, and fails neither the launch nor the turn.
+    """
     resuming = thread_id is not None
     _send_frame(
         writer,
@@ -408,7 +417,10 @@ def _open_thread(
         )
     if resuming and opened != thread_id:
         raise RunError(WORKER_PROTOCOL_ERROR, "codex fixture opened a different thread")
-    return str(opened)
+    model = result.get("model") if isinstance(result, dict) else None
+    if not isinstance(model, str):
+        model = None
+    return str(opened), model[:MAX_MODEL_LENGTH] if model is not None else None
 
 
 class CodexFixtureSession:
@@ -418,11 +430,15 @@ class CodexFixtureSession:
         reader: _FrameReader,
         writer: _FrameWriter,
         thread_id: str,
+        model: str | None = None,
     ) -> None:
         self.proc = proc
         self.reader = reader
         self.writer = writer
         self.thread_id = thread_id
+        # The model this worker's thread reported, which every count of this
+        # turn is recorded under.
+        self.model = model
         # The turn the worker says is running. An interrupt names it, so it
         # is known only once the worker has started the turn.
         self.turn_id: str | None = None
@@ -486,10 +502,16 @@ class CodexFixtureSession:
                 raise RunError("worker_failed", "codex fixture initialize failed")
 
             _send_frame(writer, {"jsonrpc": "2.0", "method": "initialized"})
-            opened = _open_thread(
+            opened, model = _open_thread(
                 writer, reader, deadline, worktree=worktree, thread_id=thread_id
             )
-            return cls(proc=proc, reader=reader, writer=writer, thread_id=opened)
+            return cls(
+                proc=proc,
+                reader=reader,
+                writer=writer,
+                thread_id=opened,
+                model=model,
+            )
         except BaseException:
             if reader is not None:
                 reader.close()
@@ -534,6 +556,7 @@ class CodexFixtureSession:
         on_event: Callable[[str, dict[str, object]], None],
         on_started: Callable[[], None] | None = None,
         on_request: Callable[[dict[str, object]], None] | None = None,
+        on_usage: Callable[[usage.Advance | usage.Fault], None] | None = None,
         read_control: Callable[[], Control] | None = None,
         should_abandon: Callable[[], bool] | None = None,
         claim_steer: Callable[[], tuple[int, dict[str, int | str]] | None]
@@ -552,6 +575,11 @@ class CodexFixtureSession:
         (D8). It is called for every request, whatever the reply is, so no
         denial can be dropped.
 
+        `on_usage` gets every advance of the worker's token totals this turn
+        accepts, and the one fault that ends the counting. The accept rule and
+        the baseline live in the `TurnUsage` built here, so they last exactly
+        as long as the turn does.
+
         While the turn runs and no cancel is wanted, each idle poll asks
         `claim_steer` for a steer the store has already marked sent and
         writes it as `turn/steer`; `on_steer` gets each reply, with None for
@@ -564,6 +592,7 @@ class CodexFixtureSession:
         when the driver decided it, else the worker's own report.
         """
         steers_sent: dict[int, int] = {}
+        turn_usage = usage.TurnUsage(self.model)
 
         def abandon_poll() -> bool:
             """Raise as soon as the daemon is shutting down. The turn is
@@ -854,6 +883,10 @@ class CodexFixtureSession:
                     )
                 open_items.discard(self._item_id(params))
                 self._read_item(params, on_event)
+            elif method == "thread/tokenUsage/updated":
+                reported = turn_usage.report(params)
+                if reported is not None and on_usage is not None:
+                    on_usage(reported)
             elif method == "turn/completed":
                 turn = params.get("turn")
                 completed_status = self._turn_status(turn, allowed_statuses)

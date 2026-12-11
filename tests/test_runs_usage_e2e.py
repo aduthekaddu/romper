@@ -30,7 +30,10 @@ from test_runs_core_e2e import (
 )
 from test_runs_queue_e2e import (
     RUNNING,
+    _gated_run,
+    _queue,
     _release_turn,
+    _run_id_args,
     _seed_gate,
     _start,
     _turn_states,
@@ -338,7 +341,7 @@ def _completed(runs_env: LocalRunsEnv, run_id: str) -> dict[str, object]:
 
 def _usage_events(runs_env: LocalRunsEnv, run_id: str) -> list[dict[str, object]]:
     return [
-        event["payload"]
+        json.loads(event["payload_json"])
         for event in _read_events_for_run(runs_env.state_dir / "runs.sqlite3", run_id)
         if event["type"] == "usage.updated"
     ]
@@ -526,7 +529,9 @@ def test_locked_ledger_is_retried_later(runs_env: LocalRunsEnv, run_daemon) -> N
             time.sleep(0.1)
             [row] = _outbox_rows(runs_env)
         assert row["next_attempt_at"] is not None, row
-        assert _ledger_counts(runs_env) == []
+        # Read through the connection that holds the lock: no other reader can
+        # open a ledger under an exclusive write.
+        assert locked.execute("SELECT count(*) FROM events").fetchone()[0] == 0
         assert daemon.stop() == 0, daemon.output()
 
         # A daemon that starts while the lock is held still reports readiness.
@@ -627,19 +632,69 @@ def test_usage_past_the_event_cap_still_lands_whole(
     ] == [(_event_id(run_id, 1), CAPPED_ADVANCES)]
 
 
-def test_inconsistent_usage_is_not_ingested(runs_env: LocalRunsEnv, run_daemon) -> None:
-    """Totals that go backwards break the accept rule: the turn keeps what it
-    had accepted, takes no later advance, and its row is skipped rather than
-    sent."""
+def test_a_stop_leaves_no_row_for_the_turns_it_never_ran(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """A stop settles the turn that ran and the turns still queued behind it in
+    one go. The turn that ran leaves what its worker counted; a turn that never
+    ran counted nothing and leaves no row at all, not even an empty one."""
     _start(run_daemon, runs_env)
-    _seed_usage(
-        runs_env,
-        steps=[
+    _seed_gate(runs_env)
+    _seed_usage(runs_env, steps=[{"last": {"input": 60, "output": 6}}])
+    run_id = _gated_run(runs_env)
+    _queue(runs_env, run_id, P2, 2)
+
+    stopped = runs_env.run_cli(*_run_id_args(runs_env, "stop", run_id))
+    assert stopped.returncode == 0, _cli_output(stopped)
+    assert _turn_states(_shown(runs_env, run_id)) == [
+        (1, "stopped", "run_stopped"),
+        (2, "stopped", "run_stopped"),
+    ]
+
+    [row] = _wait_for_outbox(runs_env, state="delivered")
+    assert (row["event_id"], row["input"], row["output"]) == (
+        _event_id(run_id, 1),
+        60,
+        6,
+    )
+    assert [
+        (entry["event_id"], entry["input"]) for entry in _ledger_counts(runs_env)
+    ] == [(_event_id(run_id, 1), 60)]
+
+
+@pytest.mark.parametrize(
+    "steps",
+    (
+        [
             {"last": {"input": 50, "output": 5}},
             {"last": {"input": 1}, "total": {"input": 10}},
             {"last": {"input": 7, "output": 7}},
+            # Totals that grow again, and past what the turn had accepted: a
+            # turn whose fault were not durable would take this advance.
+            {"last": {"input": 7, "output": 7}, "total": {"input": 500}},
         ],
-    )
+        [
+            {"last": {"input": 50, "output": 5}},
+            # The totals grow by 5, and the worker calls 40 of that this
+            # turn's own: more than the thread advanced.
+            {
+                "last": {"input": 40, "output": 4},
+                "total": {"input": 55, "output": 6},
+            },
+            {"last": {"input": 7, "output": 7}},
+        ],
+    ),
+    ids=("backwards", "past-the-advance"),
+)
+def test_inconsistent_usage_is_not_ingested(
+    runs_env: LocalRunsEnv, run_daemon, steps: list[dict[str, object]]
+) -> None:
+    """Either half of the accept rule broken ends the counting: totals that go
+    backwards, and a `last` larger than the advance the totals made. The turn
+    keeps what it had accepted, takes no later advance, and its row is skipped
+    rather than sent."""
+    _start(run_daemon, runs_env)
+    _seed_usage(runs_env, steps=steps)
     run_id = _start_background_run(runs_env, P1)
     _completed(runs_env, run_id)
 
