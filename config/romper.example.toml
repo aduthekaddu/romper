@@ -31,6 +31,13 @@ mcp = 8782
 mcp_https = 8443
 # Protected loopback port for /romper/ browser pages.
 web = 8783
+# Reserved for the coding run service. Nothing listens on it: the service's
+# only door is a root-private Unix socket. The number is reserved so no
+# display stream takes it and the firewall already protects it.
+runs = 8786
+# Dedicated Tailscale HTTPS port for coding runs. It must be unused by other
+# Serve entries.
+runs_https = 8445
 # Ports reserved only when fast_lane.enabled is true.
 # fast_stream = 8784  # loopback TCP
 # fast_https = 8444   # Tailscale Serve HTTPS

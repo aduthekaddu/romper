@@ -226,7 +226,7 @@ class DisplayManager:
             if stream_port is not None:
                 from romper.provision import services
 
-                reserved = {8780, 8781, 8782, 8783, 8784, 8785, 8443, 8444}
+                reserved = {8780, 8781, 8782, 8783, 8784, 8785, 8443, 8444, 8445, 8786}
                 if services.ENV.exists():
                     reserved.update(
                         int(value)

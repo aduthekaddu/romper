@@ -99,6 +99,7 @@ LOCAL_ONLY: frozenset[str] = frozenset(
         "not_starting",
         "run_exists",
         "sandbox_unavailable",
+        "socket_unavailable",
         "scope_undrained",
         "thread_missing",
         "worker_failed",

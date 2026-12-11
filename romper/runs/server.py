@@ -256,7 +256,7 @@ def create_app(
     config: RunsConfig,
     tokens: RunsTokens,
     *,
-    tailnet_host: str,
+    tailnet_host: str | None,
     https_port: int,
 ):
     """The app a tailnet proxy reaches, gate and all.
@@ -264,9 +264,17 @@ def create_app(
     `layout` and `config` belong to the process that owns these runs, and the
     app holds them for its lifetime: a config change takes effect when that
     process restarts, as it already does for the daemon's own work.
+
+    With no `tailnet_host` the app answers only to `localhost`, the name the
+    proxy sends to a Unix socket target. A host whose Tailscale name romper
+    never recorded is such a host, and it refuses every other name rather
+    than accepting one nobody published.
     """
-    allowed_hosts = ["localhost", f"{tailnet_host}:{https_port}"]
-    allowed_origins = [f"https://{tailnet_host}:{https_port}"]
+    allowed_hosts = ["localhost"]
+    allowed_origins: list[str] = []
+    if tailnet_host is not None:
+        allowed_hosts.append(f"{tailnet_host}:{https_port}")
+        allowed_origins.append(f"https://{tailnet_host}:{https_port}")
     diffs = anyio.Semaphore(DIFF_LIMIT)
 
     def _check_headers(request: Request, *, body: bool) -> None:

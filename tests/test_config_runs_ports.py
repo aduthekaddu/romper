@@ -15,6 +15,7 @@ from test_display_recovery import StatefulDisplayRunner
 
 from romper import config
 from romper.display import DisplayManager
+from romper.provision import services
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config" / "romper.example.toml"
@@ -69,8 +70,11 @@ def test_config_refuses_colliding_runs_ports() -> None:
     assert (moved.runs_port, moved.runs_https_port) == (9786, 9445)
 
 
-def test_display_start_never_takes_the_runs_ports(tmp_path: Path) -> None:
+def test_display_start_never_takes_the_runs_ports(tmp_path: Path, monkeypatch) -> None:
     """A display stream cannot be given a port the run service reserves."""
+    # The allocator reads the installed host's own environment file, which
+    # this test has no business reading.
+    monkeypatch.setattr(services, "ENV", tmp_path / "romper.env")
     directory = tmp_path / "displays"
     directory.mkdir()
     x11 = tmp_path / "x11"
@@ -83,4 +87,6 @@ def test_display_start_never_takes_the_runs_ports(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="reserved by a configured service"):
             manager.start(":79", stream_port=port)
 
-    assert sorted(path.name for path in directory.iterdir()) == []
+    # The refusal came before any record was written. The state lock is the
+    # allocator's own and is all the directory holds.
+    assert sorted(path.name for path in directory.iterdir()) == [".lock"]

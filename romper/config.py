@@ -12,6 +12,14 @@ DNS_NAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
 APP_ID = re.compile(r"[a-z][a-z0-9-]{0,30}")
 
+# The run service's two reserved ports. Nothing listens on either one: the
+# service's only door is the root-private Unix socket the daemon binds, and
+# `runs_https` is the port Tailscale Serve answers on. The numbers are
+# reserved here, in `romper/display.py`'s allocator and in the firewall's
+# `@ports` set, so no display stream and no later service can take them.
+RUNS_PORT = 8786
+RUNS_HTTPS_PORT = 8445
+
 BACKUP_INCLUDES = (
     ".claude",
     ".codex",
@@ -254,6 +262,8 @@ class Config:
     mcp_port: int = 8782
     mcp_https_port: int = 8443
     web_port: int = 8783
+    runs_port: int = RUNS_PORT
+    runs_https_port: int = RUNS_HTTPS_PORT
     notify: NotifyConfig | None = None
     fast_enabled: bool = False
     fast_clipboard: bool = True
@@ -276,6 +286,8 @@ class Config:
             "ROMPER_MCP_PORT": str(self.mcp_port),
             "ROMPER_MCP_HTTPS_PORT": str(self.mcp_https_port),
             "ROMPER_WEB_PORT": str(self.web_port),
+            "ROMPER_RUNS_PORT": str(self.runs_port),
+            "ROMPER_RUNS_HTTPS_PORT": str(self.runs_https_port),
             "ROMPER_FAST_ENABLED": "true" if self.fast_enabled else "false",
             "ROMPER_FAST_CLIPBOARD": "true" if self.fast_clipboard else "false",
             "ROMPER_FAST_STREAM_PORT": str(self.fast_stream_port),
@@ -332,8 +344,20 @@ def parse(data: dict) -> Config:
     mcp_port = _integer(ports, "ports", "mcp", 8782, 1024, 65535)
     mcp_https_port = _integer(ports, "ports", "mcp_https", 8443, 1024, 65535)
     web_port = _integer(ports, "ports", "web", 8783, 1024, 65535)
-    tcp_ports = {stream_port, metrics_port, mcp_port, mcp_https_port, web_port}
-    if len(tcp_ports) != 5:
+    runs_port = _integer(ports, "ports", "runs", RUNS_PORT, 1024, 65535)
+    runs_https_port = _integer(
+        ports, "ports", "runs_https", RUNS_HTTPS_PORT, 1024, 65535
+    )
+    tcp_ports = {
+        stream_port,
+        metrics_port,
+        mcp_port,
+        mcp_https_port,
+        web_port,
+        runs_port,
+        runs_https_port,
+    }
+    if len(tcp_ports) != 7:
         raise ConfigError("romper TCP ports must differ")
     fast_lane = _section(data, "fast_lane")
     if fast_lane.keys() - {"enabled", "clipboard"}:
@@ -347,7 +371,7 @@ def parse(data: dict) -> Config:
     fast_stream_port = _integer(ports, "ports", "fast_stream", 8784, 1024, 65535)
     fast_https_port = _integer(ports, "ports", "fast_https", 8444, 1024, 65535)
     fast_media_port = _integer(ports, "ports", "fast_media", 8785, 1024, 65535)
-    if fast_enabled and len(tcp_ports | {fast_stream_port, fast_https_port}) != 7:
+    if fast_enabled and len(tcp_ports | {fast_stream_port, fast_https_port}) != 9:
         raise ConfigError("romper TCP ports must differ when the fast lane is enabled")
     install = _section(data, "apps").get("install", "all")
     if install == "all":
@@ -383,6 +407,8 @@ def parse(data: dict) -> Config:
         mcp_port=mcp_port,
         mcp_https_port=mcp_https_port,
         web_port=web_port,
+        runs_port=runs_port,
+        runs_https_port=runs_https_port,
         fast_enabled=fast_enabled,
         fast_clipboard=fast_clipboard,
         fast_stream_port=fast_stream_port,

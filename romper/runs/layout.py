@@ -32,6 +32,9 @@ DATABASE = "runs.sqlite3"
 AUDIT_FILE = "runs-audit.jsonl"
 # The socket the run service accepts on. There is no port.
 HTTP_SOCKET = "http.sock"
+# Where romper recorded this host's Tailscale name when it set the host up.
+# The run service reads the name; nothing in a run writes this file.
+TAILNET_STATE = "tailscale.json"
 # The usage ledger a run's turns are recorded in. On a host it is the ledger
 # `romper usage` reads and writes, which the installer leaves root-owned with
 # group `romper` and mode 0640. A local root keeps its own beside its runs, so
@@ -82,6 +85,7 @@ _HOST_USAGE_PARTS = ("var", "lib", "romper", _USAGE_DIR)
 _HOST_LOGS_PARTS = ("var", "log", "romper")
 _HOST_RUNTIME_PARTS = ("run", "romper-runs")
 _HOST_SETTINGS_PARTS = ("etc", "romper", "romper.toml")
+_HOST_TAILNET_PARTS = ("etc", "romper", TAILNET_STATE)
 # Beside the MCP token directory, never inside it.
 _HOST_TOKENS_PARTS = ("etc", "romper", "secrets", _TOKENS_DIR)
 # The bubblewrap copy B17 installs, and the cgroup tree a run scope lives in.
@@ -102,6 +106,7 @@ _HOST_RESOLV_CONF_PARTS = ("run", "systemd", "resolve", "resolv.conf")
 # caller reads the path it uses from its own layout.
 HOST_SECRETS_DIR = Path("/").joinpath(*_HOST_SECRETS_PARTS, RUNS_SECRETS_DIR)
 HOST_SETTINGS = Path("/").joinpath(*_HOST_SETTINGS_PARTS)
+HOST_HTTP_SOCKET = Path("/").joinpath(*_HOST_RUNTIME_PARTS, HTTP_SOCKET)
 HOST_IP_BINARY = Path("/").joinpath(*_HOST_IP_PARTS)
 HOST_NFT_BINARY = Path("/").joinpath(*_HOST_NFT_PARTS)
 HOST_EGRESS_HELPER = Path("/").joinpath(*_HOST_EGRESS_HELPER_PARTS)
@@ -418,6 +423,17 @@ class RunsLayout:
         if self.mode is RunsMode.HOST:
             return self.root.joinpath(*_HOST_RUNTIME_PARTS, HTTP_SOCKET)
         return self.state_dir / HTTP_SOCKET
+
+    @property
+    def tailnet_state(self) -> Path:
+        """The file romper recorded this host's Tailscale name in, when it set
+        the host up. The run service reads it to learn the one name and port a
+        tailnet client reaches it by; nothing here writes it, and a root whose
+        host has no Tailscale name has no file. A local root keeps its own
+        beside its state, so a test can say what name to answer for."""
+        if self.mode is RunsMode.HOST:
+            return self.root.joinpath(*_HOST_TAILNET_PARTS)
+        return self.state_dir / TAILNET_STATE
 
     @property
     def tokens_dir(self) -> Path:
@@ -774,19 +790,30 @@ class RunsLayout:
             os.close(logs_fd)
             raise
 
-    def open_daemon_lock(self, *, create: bool) -> int:
-        """Open the file the run daemon holds locked while it serves this root.
-        On a host it lives in the service's runtime directory, so a reboot
-        leaves no lock behind."""
+    def open_service_dir(self, *, create: bool) -> int:
+        """Open the directory that holds what one daemon owns while it serves:
+        its lock and its listening socket.
+
+        On a host that is the unit's runtime directory, which systemd creates
+        private to root and removes on every stop, so a reboot leaves neither
+        behind. A local root keeps both in its state directory, which is the
+        caller's own. Either way the directory is private to its owner, so
+        nobody else can reach the lock or the socket.
+        """
         if self.mode is RunsMode.HOST:
             holder_fd = self.open_dir_chain(self.root_fd, _HOST_RUNTIME_PARTS)
             try:
-                check_private_dir(holder_fd, "daemon lock directory")
+                check_private_dir(holder_fd, "run service directory")
             except BaseException:
                 os.close(holder_fd)
                 raise
-        else:
-            holder_fd = self.open_state_dir(create=create)
+            return holder_fd
+        return self.open_state_dir(create=create)
+
+    def open_daemon_lock(self, *, create: bool) -> int:
+        """Open the file the run daemon holds locked while it serves this
+        root."""
+        holder_fd = self.open_service_dir(create=create)
         try:
             return _open_lock_file(holder_fd, _DAEMON_LOCK, create=create)
         finally:

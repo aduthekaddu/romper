@@ -22,6 +22,11 @@ port_free "$ROMPER_STREAM_PORT"
 port_free "$ROMPER_TUNNEL_METRICS_PORT"
 port_free "$ROMPER_MCP_PORT"
 port_free "$ROMPER_WEB_PORT"
+# Nothing of romper's listens on the run service's port: its only door is the
+# root-private Unix socket the run daemon binds. The number is reserved and
+# protected here, so another program cannot take it and then be cut off by
+# these rules on the day a romper service does listen on it.
+port_free "$ROMPER_RUNS_PORT"
 fast_port=
 fast_rule=
 if [[ ${ROMPER_FAST_ENABLED:-false} == true ]]; then
@@ -70,7 +75,7 @@ $egress_sets
   include "/run/romper-displays/ports.nft"
   set ports {
     type inet_service
-    elements = { $ROMPER_STREAM_PORT, $ROMPER_TUNNEL_METRICS_PORT, $ROMPER_MCP_PORT, $ROMPER_WEB_PORT$fast_port }
+    elements = { $ROMPER_STREAM_PORT, $ROMPER_TUNNEL_METRICS_PORT, $ROMPER_MCP_PORT, $ROMPER_WEB_PORT, $ROMPER_RUNS_PORT$fast_port }
   }
 $fast_rule
   chain output {

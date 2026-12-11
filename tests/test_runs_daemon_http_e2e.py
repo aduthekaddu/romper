@@ -30,6 +30,7 @@ from test_runs_core_e2e import (
     _seed_hold_scratch_repo,
     _start_background_run,
     _wait_for_hold_ready,
+    _wait_for_observer_line,
     _wait_for_run_state,
     _wait_group_gone,
 )
@@ -39,9 +40,10 @@ from test_runs_rest_read_e2e import RestService
 from test_runs_rest_write_e2e import WRITER, _create_body
 from test_runs_sse_e2e import END_EVENT, REASON_SETTLED, REASON_SHUTTING_DOWN, _stream
 
+from romper import config
 from romper.runs import RunError
 from romper.runs import daemon as daemon_mod
-from romper.runs.layout import HTTP_SOCKET, RunsLayout
+from romper.runs.layout import HTTP_SOCKET, TAILNET_STATE, RunsLayout
 from romper.runs.tokens import SCOPE_READ, RunsTokens
 
 pytest_plugins = ["test_runs_core_e2e"]
@@ -51,6 +53,10 @@ pytest_plugins = ["test_runs_core_e2e"]
 # fails the read instead of arriving late.
 CLIENT_TIMEOUT_SECONDS = 10.0
 RUNNING = frozenset({"running"})
+# The Tailscale name a test records for its own root, and a Serve port moved
+# off the default, so the published endpoint is this test's and not a guess.
+TAILNET_NAME = "node.example.com"
+MOVED_HTTPS_PORT = 9445
 READER = (SCOPE_READ,)
 
 
@@ -69,17 +75,15 @@ def runs_env(unserved_runs_env: LocalRunsEnv) -> LocalRunsEnv:
 
 
 @pytest.fixture
-def serve_daemon(run_daemon):
-    """Start a daemon for a local root and open a client on its socket.
+def rest_client():
+    """A client on the socket one local root's daemon binds.
 
     Nothing here binds anything: the socket is the daemon's own, and a test
     that finds no socket has found a daemon that did not bind one.
     """
     opened: list[tuple[httpx.Client, RunsLayout]] = []
 
-    def start(env: LocalRunsEnv, **kwargs: object) -> Served:
-        daemon = run_daemon(env.local_root, env.config_path, **kwargs)
-        assert daemon.notify == "READY=1", daemon.output()
+    def connect(env: LocalRunsEnv) -> RestService:
         layout = RunsLayout.local(env.local_root)
         client = httpx.Client(
             transport=httpx.HTTPTransport(uds=str(layout.http_socket)),
@@ -87,20 +91,29 @@ def serve_daemon(run_daemon):
             timeout=CLIENT_TIMEOUT_SECONDS,
         )
         opened.append((client, layout))
-        return Served(
-            daemon=daemon,
-            rest=RestService(
-                env=env,
-                client=client,
-                tokens=RunsTokens(layout.tokens_dir),
-                socket_path=layout.http_socket,
-            ),
+        return RestService(
+            env=env,
+            client=client,
+            tokens=RunsTokens(layout.tokens_dir),
+            socket_path=layout.http_socket,
         )
 
-    yield start
+    yield connect
     for client, layout in opened:
         client.close()
         layout.close()
+
+
+@pytest.fixture
+def serve_daemon(run_daemon, rest_client):
+    """Start a daemon for a local root, ready, with a client on its socket."""
+
+    def start(env: LocalRunsEnv, **kwargs: object) -> Served:
+        daemon = run_daemon(env.local_root, env.config_path, **kwargs)
+        assert daemon.notify == "READY=1", daemon.output()
+        return Served(daemon=daemon, rest=rest_client(env))
+
+    return start
 
 
 def _listening_tcp_inodes() -> set[int]:
@@ -211,6 +224,58 @@ def test_daemon_binds_the_socket_private_and_unlinks_it_on_exit(
     assert path.parent.is_dir()
 
 
+def test_the_recorded_tailnet_name_is_the_only_other_host_accepted(
+    runs_env: LocalRunsEnv, serve_daemon, monkeypatch
+) -> None:
+    """The names a request may ask for are `localhost` and the published one.
+
+    The published one is the Tailscale name romper recorded for this host and
+    the Serve port the unit's environment carries, so a host that was never
+    published accepts no name but the proxy's own.
+    """
+    runs_env.state_dir.mkdir(mode=0o700, exist_ok=True)
+    (runs_env.state_dir / TAILNET_STATE).write_text(
+        json.dumps({"installed_by_romper": True, "tailnet_host": TAILNET_NAME}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ROMPER_RUNS_HTTPS_PORT", str(MOVED_HTTPS_PORT))
+    served = serve_daemon(runs_env)
+    bearer = served.rest.bearer(scopes=READER)
+
+    published = {"Host": f"{TAILNET_NAME}:{MOVED_HTTPS_PORT}"}
+    assert served.rest.get("/v1/runs", bearer, headers=published).status_code == 200
+
+    for host in (
+        f"{TAILNET_NAME}:{config.RUNS_HTTPS_PORT}",
+        f"other.example.com:{MOVED_HTTPS_PORT}",
+        TAILNET_NAME,
+    ):
+        refused = served.rest.get("/v1/runs", bearer, headers={"Host": host})
+        assert refused.status_code == 421, (host, refused.text)
+        assert refused.content == b"", refused.content
+    origin = {**published, "Origin": f"https://{TAILNET_NAME}:{MOVED_HTTPS_PORT}"}
+    assert served.rest.get("/v1/runs", bearer, headers=origin).status_code == 200
+    foreign = {**published, "Origin": "https://example.com"}
+    assert served.rest.get("/v1/runs", bearer, headers=foreign).status_code == 403
+
+
+def test_a_root_with_no_recorded_tailnet_name_answers_only_the_proxy(
+    runs_env: LocalRunsEnv, serve_daemon
+) -> None:
+    """No recorded name means no name is accepted but the proxy's own."""
+    served = serve_daemon(runs_env)
+    bearer = served.rest.bearer(scopes=READER)
+
+    assert not (runs_env.state_dir / TAILNET_STATE).exists()
+    assert served.rest.get("/v1/runs", bearer).status_code == 200
+    refused = served.rest.get(
+        "/v1/runs",
+        bearer,
+        headers={"Host": f"{TAILNET_NAME}:{config.RUNS_HTTPS_PORT}"},
+    )
+    assert refused.status_code == 421, refused.text
+
+
 def test_daemon_listens_on_no_tcp_port(runs_env: LocalRunsEnv, serve_daemon) -> None:
     """The service has one door, and it is not a port (O1).
 
@@ -288,12 +353,15 @@ def test_the_bind_refuses_a_path_or_a_parent_it_did_not_make(tmp_path: Path) -> 
 
 
 def test_ready_comes_after_recovery_and_after_the_socket_accepts(
-    runs_env: LocalRunsEnv, run_daemon, serve_daemon
+    runs_env: LocalRunsEnv, run_daemon, rest_client, tmp_path: Path
 ) -> None:
     """READY=1 means both: the runs are settled and the socket answers.
 
-    The read below is the first thing that happens after the message, with no
-    retry, and it must already report the ending recovery wrote.
+    The second daemon is held inside the settle of the run the first one left,
+    so "during recovery" is a state a test can read: there is no socket to
+    connect to and no readiness yet. The read after the release is the first
+    thing that happens once readiness arrives, with no retry, and it already
+    reports the ending recovery wrote.
     """
     _seed_hold_scratch_repo(runs_env)
     first = run_daemon(runs_env.local_root, runs_env.config_path)
@@ -304,20 +372,66 @@ def test_ready_comes_after_recovery_and_after_the_socket_accepts(
     _crash(first)
     _kill_leftover_group(pids)
     assert _wait_group_gone(pids, timeout=CLI_TIMEOUT_SECONDS) == []
-    layout = RunsLayout.local(runs_env.local_root)
+    rest = rest_client(runs_env)
+    bearer = rest.bearer("recovery-client", scopes=READER)
+    # A crash unlinks nothing, so the path the dead daemon bound is still
+    # there. Nothing accepts on it, which is what a client finds.
+    assert rest.socket_path.is_socket()
+    with pytest.raises(httpx.ConnectError):
+        rest.get(f"/v1/runs/{run_id}", bearer)
+
+    observer = tmp_path / "hold-recovery.jsonl"
+    release = tmp_path / "release-recovery"
+    second = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fault_launcher("hold_after_recovery_audit", observer, release),
+        expect_ready=False,
+    )
     try:
-        bearer = RunsTokens(layout.tokens_dir).add(
-            "recovery-client", READER, ("scratch",)
+        _wait_for_observer_line(
+            observer, {"fault": "hold_after_recovery_audit", "run_id": run_id}
         )
+        # Recovery is mid-settle: no readiness, and nothing accepting.
+        assert second.read_notify(0.2) is None, second.output()
+        with pytest.raises(httpx.ConnectError):
+            rest.get(f"/v1/runs/{run_id}", bearer)
     finally:
-        layout.close()
+        release.write_text("go\n", encoding="utf-8")
+    second.wait_for_notify("READY=1")
 
-    served = serve_daemon(runs_env)
-
-    shown = served.rest.get(f"/v1/runs/{run_id}", bearer)
+    shown = rest.get(f"/v1/runs/{run_id}", bearer)
     assert shown.status_code == 200, shown.text
     assert shown.json()["state"] == "interrupted", shown.text
     assert shown.json()["resumable"] is True, shown.text
+
+
+def test_the_daemon_stops_when_its_service_thread_does(
+    runs_env: LocalRunsEnv, run_daemon, rest_client, tmp_path: Path
+) -> None:
+    """A daemon whose service stopped answering stops too.
+
+    Nothing of the service is left once its thread ends, and a daemon that
+    kept claiming runs would own them with no remote door and no failure for
+    the unit to restart. It exits instead, and the next start settles what it
+    held (invariant 5).
+    """
+    observer = tmp_path / "http-thread.jsonl"
+    rest = rest_client(runs_env)
+    daemon = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fault_launcher("http_thread_dies", observer),
+    )
+    assert daemon.notify == "READY=1", daemon.output()
+    assert [line.get("fault") for line in _observer_lines(observer)] == [
+        "http_thread_dies"
+    ]
+
+    assert daemon.proc.wait(timeout=CLI_TIMEOUT_SECONDS) == 1, daemon.output()
+
+    assert json.loads(daemon.stdout())["error"] == "socket_unavailable", daemon.output()
+    assert not rest.socket_path.exists(), rest.socket_path
 
 
 def test_shutdown_closes_open_streams_before_runs_settle(

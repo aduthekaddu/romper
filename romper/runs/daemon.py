@@ -1,11 +1,21 @@
 """The run daemon: one process that owns every daemon run under a root.
 
 It holds the daemon lock while it serves, checks the store schema, settles
-every run an earlier daemon left active, sends READY=1 to NOTIFY_SOCKET, then
-claims queued runs oldest first and drives each one in its own thread. When the
-config names a sandbox, the daemon first checks that the binary can mount a
-run's directories from a descriptor and unshare the network, and refuses to
-serve the root at all when it cannot.
+every run an earlier daemon left active, binds the run service's socket and
+starts its HTTP thread, sends READY=1 to NOTIFY_SOCKET, then claims queued
+runs oldest first and drives each one in its own thread. When the config names
+a sandbox, the daemon first checks that the binary can mount a run's
+directories from a descriptor and unshare the network, and refuses to serve
+the root at all when it cannot.
+
+The HTTP service runs here, in this process, rather than beside it. The daemon
+is the only writer to the runs and the only process that can reach a worker,
+so a remote request answers from the same store transaction a command does,
+and a committed write rings an open stream's wakeup by a function call instead
+of through a channel of its own. One crash domain: a server thread that dies
+takes the daemon with it, and the next start settles every run it left
+(invariant 5). So READY=1 means both "the runs are reconciled" and "the socket
+accepts", and a stop closes every stream before it settles a run.
 
 On SIGTERM it sends STOPPING=1 at once, claims nothing more, lets each live
 worker go, and settles what it owned with the same rule table a restart
@@ -14,13 +24,17 @@ cannot settle in budget stays active and the next start settles it by the same
 rules (invariant 5).
 """
 
+import asyncio
 import fcntl
+import json
 import os
 import signal
 import socket
+import stat
 import threading
 import time
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from romper.runs import (
     RunError,
@@ -34,8 +48,11 @@ from romper.runs import (
     worktree,
 )
 from romper.runs.audit import RunsAudit
-from romper.runs.layout import RunsLayout, lock_is_held
+from romper.runs.layout import HTTP_SOCKET, RunsLayout, lock_is_held
 from romper.runs.transitions import Drain, Settle, Snapshot, needs_snapshot
+
+if TYPE_CHECKING:
+    import uvicorn
 
 POLL_INTERVAL_SECONDS = 0.1
 # A CLI probe holds a shared lock for a moment. Outwait it before refusing.
@@ -71,6 +88,23 @@ SNAPSHOT_UNSAFE_REASON = "snapshot_unsafe"
 STALE_REFS_REASON = "snapshot_refs_stale"
 # The store's own refusal: a failure of the database, not of a run.
 STORE_UNAVAILABLE = "store_unavailable"
+# What the service's listener accepts: no port, one private socket, and the
+# backlog `romper/mcp/server.py` gives its own listeners.
+HTTP_BACKLOG = 128
+# How long a start waits for the server to report that the socket accepts.
+# Past it the start fails rather than reporting a readiness it does not have.
+HTTP_START_SECONDS = 20.0
+# How long a stop waits for the server thread once every stream has closed,
+# inside the stop's own budget.
+HTTP_STOP_SECONDS = 10.0
+# The socket path, or the directory holding it, is not this service's own.
+SOCKET_UNAVAILABLE = "socket_unavailable"
+# The thread the run service serves on. A fault test names it to tell it from
+# a run's own thread.
+HTTP_THREAD_NAME = "runs-http"
+# The Serve port a tailnet client reaches this service by, as the unit's
+# environment carries it. `romper/config.py` holds the number itself.
+HTTPS_PORT_ENV = "ROMPER_RUNS_HTTPS_PORT"
 # How long one pass of the usage outbox may spend. A pass before READY=1 and a
 # pass at the end of a stop get the same bound, inside the stop's own budget.
 USAGE_PASS_SECONDS = 5.0
@@ -560,6 +594,178 @@ def _deliver_usage(
     )
 
 
+def bind_http_socket(layout: RunsLayout) -> socket.socket:
+    """Bind the socket the run service accepts on, private to its owner.
+
+    The directory is opened through the layout first, so a symlink, a
+    directory another user owns and one anyone else can write are refused
+    before anything is created. A socket already at the path is this
+    service's own, left by a daemon that died, so the path is taken back; a
+    file, a directory or a link at that path is not, and nothing is bound.
+
+    The directory is private in both modes, so no other account can reach the
+    socket between the bind and the chmod that follows it.
+    """
+    try:
+        dir_fd = layout.open_service_dir(create=True)
+    except (OSError, RunError):
+        raise RunError(
+            SOCKET_UNAVAILABLE,
+            f"{layout.http_socket.parent} must be a private directory of this "
+            "service's own",
+        ) from None
+    try:
+        try:
+            entry: os.stat_result | None = os.lstat(HTTP_SOCKET, dir_fd=dir_fd)
+        except FileNotFoundError:
+            entry = None
+        if entry is not None:
+            if not stat.S_ISSOCK(entry.st_mode):
+                raise RunError(
+                    SOCKET_UNAVAILABLE,
+                    f"{layout.http_socket} is not a socket this service made, "
+                    "so it will not be replaced",
+                )
+            os.unlink(HTTP_SOCKET, dir_fd=dir_fd)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            listener.bind(str(layout.http_socket))
+        except BaseException:
+            listener.close()
+            raise
+        try:
+            os.chmod(HTTP_SOCKET, 0o600, dir_fd=dir_fd)
+            listener.listen(HTTP_BACKLOG)
+            listener.setblocking(False)
+            return listener
+        except BaseException:
+            listener.close()
+            os.unlink(HTTP_SOCKET, dir_fd=dir_fd)
+            raise
+    except OSError:
+        raise RunError(
+            SOCKET_UNAVAILABLE,
+            f"{layout.http_socket} could not be bound as a private socket",
+        ) from None
+    finally:
+        os.close(dir_fd)
+
+
+def tailnet_endpoint(layout: RunsLayout) -> tuple[str | None, int]:
+    """The one name and port a tailnet client may ask this service by.
+
+    The name is the Tailscale name romper recorded when it set this host up,
+    and the port is the Serve port the unit's environment carries. A root with
+    no recorded name answers only to `localhost`, which is the name
+    Tailscale's proxy sends to a Unix socket target: an unpublished service
+    refuses every other Host header rather than guessing one.
+    """
+    from romper.config import DNS_NAME, RUNS_HTTPS_PORT
+
+    port = RUNS_HTTPS_PORT
+    configured = os.environ.get(HTTPS_PORT_ENV)
+    if configured is not None:
+        if not configured.isdigit() or not 1024 <= int(configured) <= 65535:
+            raise RunError(
+                "invalid_config",
+                f"{HTTPS_PORT_ENV} must be an unprivileged TCP port",
+            )
+        port = int(configured)
+    try:
+        recorded = json.loads(layout.tailnet_state.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, port
+    name = recorded.get("tailnet_host") if isinstance(recorded, dict) else None
+    if not isinstance(name, str) or not DNS_NAME.fullmatch(name):
+        return None, port
+    return name, port
+
+
+class HttpService:
+    """The run service's HTTP server, in a thread of the daemon's process.
+
+    Nothing of it is reachable until `start` returns: the socket is bound
+    here, so a path this daemon may not take stops the start before readiness
+    rather than after it.
+    """
+
+    def __init__(self, layout: RunsLayout, config: RunsConfig) -> None:
+        self._layout = layout
+        self._config = config
+        self._listener: socket.socket | None = None
+        self._server: uvicorn.Server | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        # Imported here, not at the top: every `romper run` command loads this
+        # module, and only the daemon serves HTTP.
+        import uvicorn
+
+        from romper.runs.server import create_app
+        from romper.runs.tokens import RunsTokens
+
+        tailnet_host, https_port = tailnet_endpoint(self._layout)
+        listener = bind_http_socket(self._layout)
+        self._listener = listener
+        app = create_app(
+            self._layout,
+            self._config,
+            RunsTokens(self._layout.tokens_dir),
+            tailnet_host=tailnet_host,
+            https_port=https_port,
+        )
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app, log_level="warning", access_log=False, server_header=False
+            )
+        )
+        self._server = server
+        self._thread = threading.Thread(
+            target=lambda: asyncio.run(server.serve(sockets=[listener])),
+            name=HTTP_THREAD_NAME,
+            daemon=True,
+        )
+        self._thread.start()
+        deadline = time.monotonic() + HTTP_START_SECONDS
+        while not server.started:
+            if not self._thread.is_alive() or time.monotonic() >= deadline:
+                self.close()
+                raise RunError(
+                    SOCKET_UNAVAILABLE,
+                    "the run service did not start accepting on its socket",
+                )
+            time.sleep(POLL_INTERVAL_SECONDS)
+
+    def serving(self) -> bool:
+        """Whether the server's thread can still answer a request."""
+        return self._thread is not None and self._thread.is_alive()
+
+    def stop(self, deadline: float) -> None:
+        """Close every open stream, then the server, then join its thread.
+
+        The streams go first: the server's own shutdown waits for each
+        response to end, and a stream ends only when it is told to, so a stop
+        that asked the server first would wait for every client that is still
+        reading (D7).
+        """
+        from romper.runs.sse import close_open_streams
+
+        if self._server is None or self._thread is None:
+            return
+        close_open_streams()
+        self._server.should_exit = True
+        join_ends = min(deadline, time.monotonic() + HTTP_STOP_SECONDS)
+        self._thread.join(max(0.0, join_ends - time.monotonic()))
+
+    def close(self) -> None:
+        """Drop the listener and its path, however the stop went. The next
+        daemon of this root binds the same path."""
+        if self._listener is not None:
+            self._listener.close()
+            self._listener = None
+        self._layout.http_socket.unlink(missing_ok=True)
+
+
 def _notify(message: str) -> None:
     """Send one sd_notify message when NOTIFY_SOCKET names a socket path or an
     @ abstract address. Readiness is a report, so a socket nobody reads from
@@ -652,9 +858,41 @@ def _serve_until_stopped(
     # What an earlier daemon settled but never sent goes out before this one
     # serves, so a restart does not wait for its first poll.
     _deliver_usage(layout, runs)
+    # The socket accepts only now, after every run of an earlier daemon has
+    # been settled, so no client reads a run this start is still recovering.
+    service = HttpService(layout, config)
+    service.start()
+    try:
+        _claim_until_stopped(layout, runs, audit, config, threads, shutdown, service)
+        # Every stream closes before a run settles, so a client sees the close
+        # rather than a stall, and the thread has no stream left to wait for.
+        service.stop(shutdown.deadline)
+        shut_down(layout, runs, audit, threads, shutdown)
+    finally:
+        service.close()
+
+
+def _claim_until_stopped(
+    layout: RunsLayout,
+    runs: store.RunStore,
+    audit: RunsAudit,
+    config: RunsConfig,
+    threads: dict[str, threading.Thread],
+    shutdown: Shutdown,
+    service: HttpService,
+) -> None:
+    """Report ready, then drive queued runs until a stop arrives."""
     if not shutdown.requested:
         _notify("READY=1")
     while not shutdown.requested:
+        if not service.serving():
+            # Nothing of the run service answers any more. A daemon that kept
+            # claiming runs would own them with no remote door and no failure
+            # for the unit to restart, so it stops here and the next start
+            # settles what it held (invariant 5).
+            raise RunError(
+                SOCKET_UNAVAILABLE, "the run service stopped serving its socket"
+            )
         for run_id in runs.queued_run_ids():
             if shutdown.requested:
                 break
@@ -703,7 +941,6 @@ def _serve_until_stopped(
         runs.scrub_cleared_prompts()
         _deliver_usage(layout, runs)
         time.sleep(POLL_INTERVAL_SECONDS)
-    shut_down(layout, runs, audit, threads, shutdown)
 
 
 def serve(layout: RunsLayout, config: RunsConfig) -> int:
