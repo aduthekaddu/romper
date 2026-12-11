@@ -18,6 +18,7 @@ is the only record of what it enforces.
 import hashlib
 import ipaddress
 import json
+import os
 import pwd
 import re
 import subprocess
@@ -25,16 +26,39 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from romper.runs import RunError, parse_runs_table, read_host_settings
-from romper.runs.layout import RUN_USER
+from romper.runs import (
+    RunError,
+    SandboxConfig,
+    parse_runs_table,
+    read_host_settings,
+)
+from romper.runs.layout import (
+    HOST_IP_BINARY,
+    HOST_RESOLV_CONF,
+    RUN_USER,
+    RunsLayout,
+)
 
 Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 # Where a host's own answers come from. systemd-resolved writes the first; the
-# second answers for the routes of the main table.
-RESOLV_CONF = Path("/run/systemd/resolve/resolv.conf")
-IP_BINARY = "/usr/sbin/ip"
+# second answers for the routes of the main table. The layout owns both paths,
+# so an installer helper that has no run layout yet reads the same files.
+RESOLV_CONF = HOST_RESOLV_CONF
+IP_BINARY = str(HOST_IP_BINARY)
+# How often the daemon asks whether the rules the kernel holds still enforce
+# the plan this host has, while a sandboxed worker runs.
+WATCH_INTERVAL_SECONDS = 5.0
+# The table the plan is loaded into, as nft names it.
+NFT_TABLE = ("inet", "romper")
+# What the helper is run with: its own DNS off, because a worker resolves
+# through the resolvers the plan lists, and the host's loopback closed.
+HELPER_FLAGS = ("--configure", "--disable-host-loopback", "--disable-dns")
+# The options line every worker's resolver file carries. Two tries of two
+# seconds, and never a search or domain line: a name the host's own resolver
+# would complete must not resolve inside a sandbox.
+RESOLV_OPTIONS = "options timeout:2 attempts:2"
 MAX_LISTED_RESOLVERS = 3
 MAX_RESOLV_BYTES = 64 * 1024
 MAX_ROUTE_BYTES = 4 * 1024 * 1024
@@ -124,19 +148,31 @@ def _refuse_dns(cause: str) -> RunError:
     )
 
 
-def _resolver_address(value: object) -> Address:
-    """One listed resolver, as a literal address. A name, a prefix or a zone
-    is refused: the firewall needs an address, and romper never resolves one
-    to build a rule."""
+def _refuse_resolver(cause: str, key: str) -> RunError:
+    return RunError("invalid_config", f"a resolver address is refused: {cause} ({key})")
+
+
+def plain_address(value: object, key: str = "runs.egress.dns") -> str:
+    """One literal address, as a rule and a resolv.conf can use it. A name, a
+    prefix or a zone is refused: romper never resolves a name to build a rule,
+    and neither form reaches a resolver file."""
     if not isinstance(value, str) or value != value.strip():
-        raise _refuse_dns("a resolver must be an address, written as text")
+        raise _refuse_resolver("a resolver must be an address, written as text", key)
     if "%" in value or "/" in value:
         # A zone or a prefix length reaches neither a rule nor a resolv.conf.
-        raise _refuse_dns(f"{value!r} must be one plain address")
+        raise _refuse_resolver(f"{value!r} must be one plain address", key)
     try:
-        address = ipaddress.ip_address(value)
+        return str(ipaddress.ip_address(value))
     except ValueError:
-        raise _refuse_dns(f"{value!r} is not an IPv4 or IPv6 address") from None
+        raise _refuse_resolver(
+            f"{value!r} is not an IPv4 or IPv6 address", key
+        ) from None
+
+
+def _resolver_address(value: object) -> Address:
+    """One listed resolver of the host's plan: a literal address outside the
+    ranges Slice 3B's guards already refuse."""
+    address = ipaddress.ip_address(plain_address(value))
     if _inside(_host_network(address), GUARDED_NETWORKS):
         raise _refuse_dns(
             f"{value} is inside a range Slice 3B's guards already refuse, so "
@@ -482,3 +518,93 @@ def fresh(plan: EgressPlan, ruleset: str) -> bool:
     digest the kernel holds against the plan this host has now, so rules of
     one plan on a host that has another never pass."""
     return loaded_digest(ruleset) == plan.digest
+
+
+def loaded_ruleset(nft_binary: Path) -> str:
+    """What the kernel holds in romper's own table, as nft prints it."""
+    return _read_command([str(nft_binary), "-j", "list", "table", *NFT_TABLE])
+
+
+def render_resolv_conf(resolvers: Sequence[str]) -> bytes:
+    """The resolver file one worker reads, rendered from the plan.
+
+    It never carries a search or domain line, so a short name the host's own
+    resolver would complete resolves to nothing inside a sandbox, and it never
+    reaches a disk: the launcher binds it from memory.
+    """
+    if not resolvers:
+        raise RunError(
+            "egress_unavailable",
+            "a sandboxed worker needs a resolver, and this host's plan lists "
+            "none, so no name could be resolved inside the sandbox",
+        )
+    lines = [f"nameserver {address}" for address in resolvers]
+    return "\n".join([*lines, RESOLV_OPTIONS, ""]).encode("ascii")
+
+
+@dataclass(frozen=True)
+class WorkerEgress:
+    """One sandboxed worker's way out: the helper that carries its traffic in
+    the host's network namespace, and the resolver file it reads."""
+
+    helper: Path
+    resolv_conf: bytes
+
+
+@dataclass(frozen=True)
+class EgressWatch:
+    """Whether a sandboxed worker may be launched, and whether the rules that
+    judge it still enforce the plan this host has.
+
+    A host reads its plan from its own settings, links and routes and compares
+    it with the digest the loaded ruleset carries, so rules of one plan on a
+    host that has another never pass. A local root has no rules of its own, so
+    its watch has nothing to compare and its workers get the helper and the
+    resolver its config named.
+    """
+
+    layout: RunsLayout | None = None
+    sandbox: SandboxConfig | None = None
+
+    def check(self) -> EgressPlan | None:
+        """The plan this host has now, when the loaded rules enforce it.
+
+        Called before each launch and again while a sandboxed worker runs. A
+        difference is `egress_stale`: the rules a worker is being judged by are
+        not the ones romper wrote. A table, digest or answer it cannot read is
+        `egress_unavailable`, because nothing may pass a check it cannot make.
+        """
+        if self.layout is None:
+            return None
+        plan = host_plan(
+            self.layout.settings,
+            trusted_uid=self.layout.trusted_uid,
+            resolv_conf=self.layout.resolv_conf,
+            ip_binary=str(self.layout.ip_binary),
+        )
+        if not fresh(plan, loaded_ruleset(self.layout.nft_binary)):
+            raise RunError(
+                "egress_stale",
+                "the loaded firewall rules do not enforce the worker egress "
+                "plan this host has now, so run setup again",
+            )
+        return plan
+
+    def worker(self, plan: EgressPlan | None) -> WorkerEgress | None:
+        """The way out one worker gets, or None when this root configures
+        none. `plan` is what `check` returned for this launch."""
+        if self.layout is None:
+            if self.sandbox is None or self.sandbox.egress is None:
+                return None
+            helper = self.sandbox.egress.helper
+            resolvers: Sequence[str] = (self.sandbox.egress.resolver,)
+        else:
+            helper = self.layout.egress_helper
+            resolvers = () if plan is None else plan.resolvers
+        if not os.access(helper, os.X_OK):
+            raise RunError(
+                "egress_unavailable",
+                f"the egress helper {helper} cannot be run, so a sandboxed "
+                "worker would have no way out at all",
+            )
+        return WorkerEgress(helper=helper, resolv_conf=render_resolv_conf(resolvers))

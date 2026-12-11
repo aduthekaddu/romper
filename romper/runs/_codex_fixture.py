@@ -21,6 +21,9 @@ MAX_HOLD_MARKER_BYTES = 4096
 MAX_PROBE_MARKER_BYTES = 8192
 MAX_PROBE_TARGETS = 16
 MAX_PROBE_NAME_LENGTH = 64
+# A text probe reports what it read, so the caller can compare it; anything
+# longer than this is not a file a probe target names.
+MAX_PROBE_TEXT_BYTES = 1024
 PROBE_TIMEOUT_SECONDS = 1.0
 MAX_CHILD_READY_BYTES = 64
 IDLE_TIMEOUT_SECONDS = 60.0
@@ -44,7 +47,7 @@ OUTPUT_FILE = "fixture-output.txt"
 HOLD_MARKER_FILE = "fixture-hold.txt"
 PROBE_MARKER_FILE = "fixture-probe.json"
 PROBE_RESULT_FILE = "fixture-probe-result.json"
-PROBE_KINDS = frozenset({"read", "write", "tcp", "abstract"})
+PROBE_KINDS = frozenset({"read", "write", "text", "tcp", "abstract"})
 PROBE_WRITE_CONTENT = b"romper codex fixture probe write\n"
 HOLD_READY_FILE = "fixture-hold-ready.txt"
 HOLD_CHILD_EXITED_FILE = "fixture-hold-child-exited.txt"
@@ -401,7 +404,7 @@ def _check_probe_target(target: object) -> dict[str, object]:
         raise ValueError("probe target name must be a short alphanumeric label")
     if kind not in PROBE_KINDS:
         raise ValueError(f"probe target kind must be one of {sorted(PROBE_KINDS)}")
-    if kind in ("read", "write"):
+    if kind in ("read", "write", "text"):
         path = target.get("path")
         if set(target) != {"name", "kind", "path"} or not isinstance(path, str):
             raise ValueError(f"{kind} probe target must set path alone")
@@ -453,6 +456,20 @@ def _try_probe(target: dict[str, object]) -> str:
         )
         os.close(probe_fd)
         return "read"
+    if kind == "text":
+        # What the file holds, not just that it opened: a worker's resolver
+        # file is rendered in memory, so its bytes can be read back no other
+        # way.
+        probe_fd = os.open(
+            str(target["path"]), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        )
+        try:
+            content = os.read(probe_fd, MAX_PROBE_TEXT_BYTES + 1)
+        finally:
+            os.close(probe_fd)
+        if len(content) > MAX_PROBE_TEXT_BYTES:
+            raise OSError(f"{target['path']} holds more than a probe reports")
+        return content.decode("utf-8", "replace")
     if kind == "write":
         probe_fd = os.open(
             str(target["path"]),

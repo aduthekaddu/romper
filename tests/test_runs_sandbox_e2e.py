@@ -343,6 +343,32 @@ def test_probe_reads_paths_outside_the_worktree_without_sandbox(
     }
 
 
+def test_probe_reports_what_a_text_target_holds(runs_env: LocalRunsEnv) -> None:
+    """A text target reports the file's own bytes, not just that it opened.
+
+    A worker's resolver file is rendered in memory and bound into its sandbox,
+    so its contents can be read back no other way, and the egress tests compare
+    them with what romper rendered.
+    """
+    sentinel = _write_sentinel(runs_env)
+
+    _seed_probe_marker(
+        runs_env,
+        [
+            {"name": "text", "kind": "text", "path": str(sentinel)},
+            {"name": "open", "kind": "read", "path": str(sentinel)},
+            {"name": "missing", "kind": "text", "path": str(sentinel) + ".absent"},
+        ],
+    )
+    run_id = _completed_run(runs_env, "SYNTHETIC-TEXT-PROBE")
+
+    assert _probe_report(runs_env, run_id) == {
+        "text": SENTINEL_TEXT,
+        "open": "read",
+        "missing": "ENOENT",
+    }
+
+
 def test_bwrap_worker_has_no_host_network(sandbox_runs_env: LocalRunsEnv) -> None:
     """A sandboxed worker has its own network namespace, so the abstract
     sockets and the listeners of the host it runs on are out of its reach."""

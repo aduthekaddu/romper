@@ -57,11 +57,24 @@ class RepoConfig:
 
 
 @dataclass(frozen=True)
+class SandboxEgress:
+    """The way out a local root gives its sandboxed workers: the helper that
+    carries their traffic, and the one resolver their `/etc/resolv.conf` names.
+    One value, because a worker with a way out and no resolver could reach only
+    numeric addresses. A host reads both from its own egress plan."""
+
+    helper: Path
+    resolver: str
+
+
+@dataclass(frozen=True)
 class SandboxConfig:
     """The [runs.sandbox] table: the bubblewrap copy every worker of this local
-    root runs inside. A host run uses the installed copy instead."""
+    root runs inside, and the way out those workers are given. A host run uses
+    the installed copy and the host's own egress plan instead."""
 
     bwrap: Path
+    egress: SandboxEgress | None = None
 
 
 @dataclass(frozen=True)
@@ -153,15 +166,53 @@ def _valid_absolute_path(value: object) -> bool:
 
 def _parse_sandbox_table(sandbox: object) -> SandboxConfig:
     """Check the shape of a [runs.sandbox] table. Only a local root may set
-    one, so this is not part of the shared [runs] check."""
-    if not isinstance(sandbox, dict) or set(sandbox) != {"bwrap"}:
-        raise RunError("invalid_config", "[runs.sandbox] may set only bwrap")
+    one, so this is not part of the shared [runs] check.
+
+    `egress` and `resolver` stand in for a host's egress plan: a local root has
+    no firewall rules of its own, so it names the helper and the one resolver
+    its workers get instead of reading them off this machine.
+    """
+    from romper.runs.egress import plain_address
+
+    if not isinstance(sandbox, dict) or not {"bwrap"} <= set(sandbox) <= {
+        "bwrap",
+        "egress",
+        "resolver",
+    }:
+        raise RunError(
+            "invalid_config",
+            "[runs.sandbox] must set bwrap and may set only egress and "
+            "resolver beside it",
+        )
     bwrap = sandbox["bwrap"]
     if not _valid_absolute_path(bwrap):
         raise RunError(
             "invalid_config", "[runs.sandbox].bwrap must be an absolute binary path"
         )
-    return SandboxConfig(bwrap=Path(str(bwrap)))
+    egress = sandbox.get("egress")
+    resolver = sandbox.get("resolver")
+    if (egress is None) != (resolver is None):
+        raise RunError(
+            "invalid_config",
+            "[runs.sandbox] egress and resolver go together: a worker with a "
+            "helper and no resolver resolves no name, and a resolver with no "
+            "helper is out of its reach (runs.sandbox.egress)",
+        )
+    if egress is None:
+        return SandboxConfig(bwrap=Path(str(bwrap)))
+    if not _valid_absolute_path(egress):
+        raise RunError(
+            "invalid_config",
+            "[runs.sandbox] egress must be an absolute binary path "
+            "(runs.sandbox.egress)",
+        )
+    return SandboxConfig(
+        bwrap=Path(str(bwrap)),
+        egress=SandboxEgress(
+            helper=Path(str(egress)),
+            resolver=plain_address(resolver, "runs.sandbox.resolver"),
+        ),
+    )
 
 
 def parse_turn_timeout(runs: dict[str, object]) -> int:
