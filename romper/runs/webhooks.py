@@ -98,6 +98,8 @@ def send_seconds() -> float:
     this pass is not waiting for.
     """
     return CONNECT_TIMEOUT_SECONDS + READ_TIMEOUT_SECONDS
+
+
 # The answer's own bytes are read and dropped, so a destination cannot fill
 # this process by answering with a river.
 MAX_RESPONSE_BYTES = 4096
