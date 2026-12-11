@@ -586,28 +586,41 @@ def probe_argv(
     *,
     binary: Path,
     auth_fd: int | None = None,
+    resolv_fd: int | None = None,
     code_mode_host: Path | None = None,
 ) -> list[str]:
     """How a readiness handshake runs: the pinned agent binary, inside the
     same sandbox a worker gets, with no run directory of its own.
 
-    It has no network but its own empty one, so a start-up fetch of the
-    agent's fails inside. With an account login it reads the credential from
-    the file store; with an API key the key reaches it over stdin and its store
-    keeps nothing.
+    With an account login it reads the credential from the file store; with an
+    API key the key reaches it over stdin and its store keeps nothing.
+
+    A launch with a way out runs inside the netns launcher and mounts the
+    resolver file its plan was rendered into, like a login; one without has no
+    network but its own empty one, so a start-up fetch of the agent's fails
+    inside.
     """
     argv = [
         *_agent_sandbox_argv(
             launch,
             binary=binary,
             auth_fd=auth_fd,
-            resolv_fd=None,
+            resolv_fd=resolv_fd,
             code_mode_host=code_mode_host,
         ),
         "--",
         CODEX_BINARY_MOUNT,
         *(CODEX_HANDSHAKE_ARGS if auth_fd is None else CODEX_ACCOUNT_HANDSHAKE_ARGS),
     ]
+    if launch.egress is not None:
+        if resolv_fd is None:
+            raise RunError(
+                "egress_unavailable",
+                "a handshake with a way out needs the resolver file its way "
+                "out was rendered with",
+            )
+        kept = [fd for fd in (auth_fd, resolv_fd) if fd is not None]
+        argv = [*netns_argv(launch.egress, kept), *argv]
     if launch.run_ids is None:
         return argv
     return [*setpriv_argv(launch.run_ids), *argv]
@@ -675,24 +688,33 @@ def start_probe(
     `auth_file` is the stored account login. bubblewrap copies it from a memfd
     into the private Codex home's tmpfs and closes the memfd before it execs,
     so the agent holds the file and no descriptor, and nothing of it reaches a
-    disk.
+    disk. A launch with a way out gets its resolver file the same way.
     """
-    auth_fd = None if auth_file is None else _memfd_holding(auth_file, "romper-auth")
+    opened: list[int] = []
     try:
+        auth_fd = None
+        if auth_file is not None:
+            auth_fd = _memfd_holding(auth_file, "romper-auth")
+            opened.append(auth_fd)
+        resolv_fd = None
+        if launch.egress is not None:
+            resolv_fd = _memfd_holding(launch.egress.resolv_conf, "romper-probe-resolv")
+            opened.append(resolv_fd)
         return _popen(
             probe_argv(
                 launch,
                 binary=binary,
                 auth_fd=auth_fd,
+                resolv_fd=resolv_fd,
                 code_mode_host=code_mode_host,
             ),
             cwd=None,
             env={},
-            pass_fds=() if auth_fd is None else (auth_fd,),
+            pass_fds=tuple(opened),
         )
     finally:
-        if auth_fd is not None:
-            os.close(auth_fd)
+        for fd in opened:
+            os.close(fd)
 
 
 def start_login(

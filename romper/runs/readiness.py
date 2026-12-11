@@ -211,7 +211,7 @@ def _agent_report(
     launch, sandbox_reason = _sandbox(layout, config)
     pinned, binary_reason = _pinned_binary(layout, setting)
     credential, credential_reason = _credential(layout, agent)
-    egress_reason = _egress(layout, config)
+    way_out, egress_reason = _egress(layout, config)
     for reason in (sandbox_reason, binary_reason, credential_reason, egress_reason):
         if reason is not None:
             reasons.append(reason)
@@ -219,7 +219,7 @@ def _agent_report(
         # Every prerequisite but the adapter is in place, so the agent itself
         # is asked. The adapter is romper's own code, not something the agent
         # needs to answer.
-        handshake_reason = _handshake(layout, launch, pinned, agent)
+        handshake_reason = _handshake(layout, launch, pinned, agent, way_out=way_out)
         if handshake_reason is not None:
             reasons.append(handshake_reason)
     return AgentReport(
@@ -372,27 +372,34 @@ def _check_file_digest(file: PinnedFile) -> None:
         )
 
 
-def _egress(layout: RunsLayout, config: RunsConfig) -> Reason | None:
+def _egress(
+    layout: RunsLayout, config: RunsConfig
+) -> tuple[egress.WorkerEgress | None, Reason | None]:
     """The same check a launch makes: the rules this root's workers are judged
     by enforce the plan it has now, and the helper that carries their traffic
-    can be run."""
+    can be run. The way out it returns is the one a worker would get, which an
+    account handshake runs inside."""
     try:
         watch = egress.watch_for(layout, config.sandbox)
-        watch.worker(watch.check())
-        return None
+        return watch.worker(watch.check()), None
     except RunError as error:
-        return Reason(error.code, error.message)
+        return None, Reason(error.code, error.message)
 
 
 def _handshake(
-    layout: RunsLayout, launch: launcher.WorkerLaunch, pinned: PinnedBinary, agent: str
+    layout: RunsLayout,
+    launch: launcher.WorkerLaunch,
+    pinned: PinnedBinary,
+    agent: str,
+    *,
+    way_out: egress.WorkerEgress | None,
 ) -> Reason | None:
     """Ask the pinned agent to take the stored key and name the account it
     belongs to. A failure is one reason, with the agent's own words in its
     message; it never carries the credential, which only the login request
     holds."""
     try:
-        _run_handshake(layout, launch, pinned, agent)
+        _run_handshake(layout, launch, pinned, agent, way_out=way_out)
         return None
     except RunError as error:
         return Reason(
@@ -403,7 +410,12 @@ def _handshake(
 
 
 def _run_handshake(
-    layout: RunsLayout, launch: launcher.WorkerLaunch, pinned: PinnedBinary, agent: str
+    layout: RunsLayout,
+    launch: launcher.WorkerLaunch,
+    pinned: PinnedBinary,
+    agent: str,
+    *,
+    way_out: egress.WorkerEgress | None,
 ) -> None:
     deadline = time.monotonic() + HANDSHAKE_DEADLINE_SECONDS
     with credentials.handover(layout, agent) as credential:
@@ -413,6 +425,15 @@ def _run_handshake(
                 "credential_missing",
                 "the stored credential was cleared before the handshake read it",
             )
+        if account_kind:
+            if way_out is None:
+                raise RunError(
+                    "egress_unavailable",
+                    "a handshake that hands over a stored account login has to "
+                    "reach the agent's provider, and this root gives a "
+                    "sandboxed worker no way out",
+                )
+            launch = _probe_launch(launch, way_out)
         # The hand-off for an account login is the spawn: bubblewrap copies the
         # stored file into the agent's private home from a descriptor, and the
         # shared lock is held until that call returns. For an API key it is the
@@ -465,6 +486,24 @@ def _run_handshake(
             if reader is not None:
                 reader.close()
             _end_probe(proc)
+
+
+def _probe_launch(
+    launch: launcher.WorkerLaunch, way_out: egress.WorkerEgress
+) -> launcher.WorkerLaunch:
+    """The same sandbox with the worker's way out attached, which a handshake
+    for a stored account login runs in.
+
+    The agent reads an account login through the provider: with no network at
+    all its `account/read` answers `workspace routing discovery timed out`
+    (measured on HOST at C15's Tier 2A), so an account handshake gets the way
+    out the device-code login already gets. An API key names its account
+    without reaching anything, so that handshake keeps the empty network
+    namespace it was designed with.
+    """
+    return launcher.WorkerLaunch(
+        bwrap=launch.bwrap, run_ids=launch.run_ids, egress=way_out
+    )
 
 
 def _end_probe(proc: subprocess.Popen[bytes]) -> None:
