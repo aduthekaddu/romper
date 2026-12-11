@@ -27,8 +27,12 @@ Markers in the same directory ask for one departure each:
   hold-before-login  write `held`, then wait for `release` before the frame
                      after `initialize` is read, so a test can hold the probe
                      while the credential's hand-off is still open.
-  fail-account-read  answer `account/read` with a JSON-RPC error, which is
-                     what a credential Codex will not take looks like.
+  fail-account-read  answer `account/read` with a JSON-RPC error that repeats
+                     the API key it was handed, which is what an agent that
+                     echoes a credential in its own words looks like.
+  thin-account-read  answer `account/read` with an account object that names
+                     nothing, which is a reply that says the agent read no
+                     account at all.
   login-hold         in login mode, write `held` and wait for `release` before
                      the account file is written, so a test can hold a login.
   login-body         in login mode, write this marker's own bytes as the
@@ -63,6 +67,7 @@ HOLD_MARKER = "hold-before-login"
 HELD_MARKER = "held"
 RELEASE_MARKER = "release"
 FAIL_READ_MARKER = "fail-account-read"
+THIN_READ_MARKER = "thin-account-read"
 LOGIN_HOLD_MARKER = "login-hold"
 LOGIN_BODY_MARKER = "login-body"
 LOGIN_NO_FILE_MARKER = "login-no-file"
@@ -334,6 +339,7 @@ def main() -> int:
 
 
 def _serve(seen: list[dict], held: list[bool]) -> None:
+    handed_over = None
     while True:
         line = sys.stdin.readline(MAX_LINE_BYTES)
         if not line:
@@ -344,6 +350,7 @@ def _serve(seen: list[dict], held: list[bool]) -> None:
         if method == "account/login/start":
             params = frame.get("params") or {}
             key = params.get("apiKey")
+            handed_over = key
             record["login_type"] = params.get("type")
             record["param_names"] = sorted(params)
             record["key_sha256"] = (
@@ -372,8 +379,16 @@ def _serve(seen: list[dict], held: list[bool]) -> None:
             _reply(frame, {})
         elif method == "account/read":
             if os.path.exists(_marker(FAIL_READ_MARKER)):
-                _error(frame, "fake_codex was asked to refuse account/read")
+                # The agent's own words, with the credential in them.
+                _error(
+                    frame,
+                    "fake_codex was asked to refuse account/read for "
+                    f"apiKey={handed_over}",
+                )
                 break
+            if os.path.exists(_marker(THIN_READ_MARKER)):
+                _reply(frame, {"account": {}, "requiresOpenaiAuth": True})
+                continue
             _reply(frame, {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True})
         else:
             _error(frame, f"fake_codex does not answer {method}")

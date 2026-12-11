@@ -12,6 +12,11 @@ With `--swap-to`, one synthetic fault swaps the secrets directory for a
 symlink to another directory between the open of that directory and the rename
 that commits the credential.
 
+With `--fail-after-temp`, one synthetic fault raises as soon as the temporary
+credential file has been written, which is the window a failed write or a
+failed `fsync` leaves open: the typed value is on disk under a name nothing
+publishes.
+
 With `--no-uid-switch`, the uid switch a host launch makes is dropped. This
 test user stands in for root and for the run account at once, so there is no
 other account to drop to and `setpriv` would refuse a switch it has no
@@ -52,6 +57,20 @@ def _install_no_uid_switch() -> None:
     from romper.runs import launcher
 
     launcher.setpriv_argv = lambda ids: []  # type: ignore[assignment]
+
+
+def _install_fail_after_temp() -> None:
+    """Raise right after the temporary credential file holds the value, so a
+    test can read what is left behind."""
+    from romper.runs import credentials
+
+    original_write = credentials._write_temp_credential
+
+    def wrapped_write(dir_fd: int, payload: bytes) -> str:
+        original_write(dir_fd, payload)
+        raise OSError(5, "the credential could not be written")
+
+    credentials._write_temp_credential = wrapped_write
 
 
 def _install_swap_secrets_dir(observer: Path, secrets_dir: Path, decoy: Path) -> None:
@@ -103,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--swap-to", type=Path)
     parser.add_argument("--observer", type=Path)
     parser.add_argument("--no-uid-switch", action="store_true")
+    parser.add_argument("--fail-after-temp", action="store_true")
     parsed = parser.parse_args(raw_argv[:split_index])
 
     if not parsed.romper_bin.is_file() or not os.access(parsed.romper_bin, os.X_OK):
@@ -113,6 +133,8 @@ def main(argv: list[str] | None = None) -> int:
     _install_host_root(parsed.root)
     if parsed.no_uid_switch:
         _install_no_uid_switch()
+    if parsed.fail_after_temp:
+        _install_fail_after_temp()
     if parsed.swap_to is not None:
         if parsed.observer is None:
             raise SystemExit("--swap-to requires --observer")

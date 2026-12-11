@@ -55,6 +55,7 @@ HOLD_MARKER = "hold-before-login"
 HELD_MARKER = "held"
 RELEASE_MARKER = "release"
 FAIL_READ_MARKER = "fail-account-read"
+THIN_READ_MARKER = "thin-account-read"
 HOLD_WAIT_SECONDS = 30.0
 POLL_SECONDS = 0.02
 # Long enough that a `clear` which does not wait for the hand-off finishes
@@ -256,6 +257,44 @@ def test_agents_names_a_handshake_the_agent_refuses(
     (log / REPORT_FILE).unlink()
     again = _run_agents(root, "--json", no_uid_switch=True)
     assert _report(again)["reasons"] == ["adapter_unavailable"], _output(again)
+
+
+def test_agents_never_repeats_what_the_agent_said_about_a_credential(
+    tmp_path: Path, sandbox_binary: Path
+) -> None:
+    """A refusal the agent writes is the agent's own words about a credential
+    it was just handed, so none of it is printed: the report names the request
+    that was refused and the error number, and nothing the agent chose."""
+    root, log = _probe_root(tmp_path, sandbox_binary)
+    (log / FAIL_READ_MARKER).write_text("", encoding="utf-8")
+
+    result = _run_agents(root, no_uid_switch=True)
+
+    assert result.returncode == 0, _output(result)
+    assert "handshake_failed" in result.stdout
+    assert SYNTHETIC_KEY not in result.stdout + result.stderr
+    # The agent did repeat the key in its own refusal, which is the whole
+    # point: what it says is never copied on.
+    assert "fake_codex" not in result.stdout + result.stderr
+    assert "account/read was refused" in result.stdout
+
+
+def test_agents_names_an_account_the_agent_read_nothing_for(
+    tmp_path: Path, sandbox_binary: Path
+) -> None:
+    """An agent that answers `account/read` with an account naming nothing has
+    read no account, so the handshake fails rather than passing on a reply that
+    says nothing."""
+    root, log = _probe_root(tmp_path, sandbox_binary)
+    (log / THIN_READ_MARKER).write_text("", encoding="utf-8")
+
+    result = _run_agents(root, "--json", no_uid_switch=True)
+
+    assert result.returncode == 0, _output(result)
+    assert _report(result)["reasons"] == [
+        "adapter_unavailable",
+        "handshake_failed",
+    ], _output(result)
 
 
 def test_agents_refuses_a_binary_that_is_not_the_pinned_one(
