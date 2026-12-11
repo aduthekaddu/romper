@@ -125,6 +125,29 @@ DEAF_KEYS = frozenset({"requests"})
 MAX_DEAF_REQUESTS = 20
 DEAF_WAIT_SECONDS = 45.0
 ONE_PAGE_BYTES = 4096
+# With this marker each turn reports token usage: one
+# `thread/tokenUsage/updated` per step, with the step's own `last` counts and
+# the running `total` this fixture sums from them. The total is kept in the
+# run's private home, so a later turn of the same run carries it on, which is
+# what a resumed Codex thread does. A step may name the total itself, so a
+# marker can send counts that break romper's accept rule, and the marker may
+# name the model the thread replies with, so a marker can send one romper
+# refuses. Each count is the protocol's own breakdown field, so `input` holds
+# the cached and written parts too.
+USAGE_MARKER_FILE = "fixture-usage.json"
+USAGE_REPORT_FILE = "fixture-usage-report.json"
+USAGE_STATE_FILE = ".fixture-usage.json"
+USAGE_KEYS = frozenset({"model", "steps"})
+USAGE_STEP_KEYS = frozenset({"last", "total", "repeat", "count"})
+USAGE_COUNT_KEYS = ("input", "output", "cached", "cache_write")
+MAX_USAGE_MARKER_BYTES = 8192
+MAX_USAGE_STEPS = 64
+# How many times one step may be sent. A marker crosses the stored-event cap
+# the fault driver scales down with this, not with a step per event.
+MAX_USAGE_REPEATS = 10_000
+# Larger than the ledger's own maximum count, so a marker can name one past it.
+MAX_USAGE_COUNT = 2**60
+MAX_USAGE_MODEL_LENGTH = 1024
 STEER_REJECT_FILE = "fixture-steer-reject.txt"
 STEER_SILENT_FILE = "fixture-steer-silent.txt"
 STEER_MISMATCH_MESSAGE = "expected turn id does not match the active turn"
@@ -1374,6 +1397,163 @@ def _deaf_plan() -> dict[str, object] | None:
     return plan
 
 
+def _usage_counts(value: object, *, label: str) -> dict[str, int]:
+    """One counts object of the usage marker, every field checked here."""
+    if not isinstance(value, dict) or not set(value) <= set(USAGE_COUNT_KEYS):
+        raise ValueError(f"usage marker {label} keys must be within {USAGE_COUNT_KEYS}")
+    counts = dict.fromkeys(USAGE_COUNT_KEYS, 0)
+    for key, count in value.items():
+        if (
+            isinstance(count, bool)
+            or not isinstance(count, int)
+            or not 0 <= count <= MAX_USAGE_COUNT
+        ):
+            raise ValueError(
+                f"usage marker {label} {key} must be a number from 0 to "
+                f"{MAX_USAGE_COUNT}"
+            )
+        counts[key] = count
+    return counts
+
+
+def _usage_plan() -> dict[str, object] | None:
+    """What this checkout tells the turn to report as its token usage. Every
+    field is checked here, as the flood marker's are, so a marker that gets a
+    count or a step wrong stops the turn instead of reporting nonsense."""
+    raw = _read_marker(USAGE_MARKER_FILE, MAX_USAGE_MARKER_BYTES)
+    if raw is None:
+        return None
+    marker = json.loads(raw.decode("utf-8"))
+    if not isinstance(marker, dict) or not set(marker) <= USAGE_KEYS:
+        raise ValueError(f"usage marker keys must be within {sorted(USAGE_KEYS)}")
+    model = marker.get("model", FIXTURE_MODEL)
+    if not isinstance(model, str) or len(model) > MAX_USAGE_MODEL_LENGTH:
+        raise ValueError(
+            f"usage marker model must be text of at most "
+            f"{MAX_USAGE_MODEL_LENGTH} characters"
+        )
+    raw_steps = marker.get("steps", [])
+    if not isinstance(raw_steps, list) or len(raw_steps) > MAX_USAGE_STEPS:
+        raise ValueError(
+            f"usage marker steps must be at most {MAX_USAGE_STEPS} entries"
+        )
+    steps = []
+    for index, raw_step in enumerate(raw_steps):
+        if not isinstance(raw_step, dict) or not set(raw_step) <= USAGE_STEP_KEYS:
+            raise ValueError(
+                f"usage marker step keys must be within {sorted(USAGE_STEP_KEYS)}"
+            )
+        repeat = raw_step.get("repeat", False)
+        count = raw_step.get("count", 1)
+        if type(repeat) is not bool:
+            raise ValueError("usage marker step repeat must be true or false")
+        if type(count) is not int or not 1 <= count <= MAX_USAGE_REPEATS:
+            raise ValueError(
+                f"usage marker step count must be 1 to {MAX_USAGE_REPEATS}"
+            )
+        total = raw_step.get("total")
+        steps.append(
+            {
+                "last": _usage_counts(raw_step.get("last"), label=f"step {index} last"),
+                "total": (
+                    None
+                    if total is None
+                    else _usage_counts(total, label=f"step {index} total")
+                ),
+                "repeat": repeat,
+                "count": count,
+            }
+        )
+    return {"model": model, "steps": steps}
+
+
+def _usage_model() -> str:
+    """The model every thread reply of this turn names."""
+    plan = _usage_plan()
+    return FIXTURE_MODEL if plan is None else str(plan["model"])
+
+
+def _carried_usage_total() -> dict[str, int]:
+    """The totals the turns before this one reported, from the run's own
+    private home, so a resumed thread carries its thread's totals on."""
+    home = os.environ.get("HOME", "")
+    if not home:
+        return dict.fromkeys(USAGE_COUNT_KEYS, 0)
+    try:
+        raw = _read_marker(os.path.join(home, USAGE_STATE_FILE), MAX_USAGE_MARKER_BYTES)
+    except OSError:
+        return dict.fromkeys(USAGE_COUNT_KEYS, 0)
+    if raw is None:
+        return dict.fromkeys(USAGE_COUNT_KEYS, 0)
+    stored = json.loads(raw.decode("utf-8"))
+    total = stored.get("total") if isinstance(stored, dict) else None
+    return _usage_counts(total, label="stored total")
+
+
+def _store_usage_total(total: dict[str, int]) -> None:
+    home = os.environ.get("HOME", "")
+    if home:
+        _write_safe_file(
+            os.path.join(home, USAGE_STATE_FILE), _encode_json_line({"total": total})
+        )
+
+
+def _usage_breakdown(counts: dict[str, int]) -> dict[str, object]:
+    """One `TokenUsageBreakdown`, with every field the pinned protocol
+    requires."""
+    return {
+        "inputTokens": counts["input"],
+        "outputTokens": counts["output"],
+        "cachedInputTokens": counts["cached"],
+        "cacheWriteInputTokens": counts["cache_write"],
+        "reasoningOutputTokens": 0,
+        "totalTokens": counts["input"] + counts["output"],
+    }
+
+
+def _send_usage(last: dict[str, int], total: dict[str, int]) -> None:
+    _send(
+        {
+            "jsonrpc": "2.0",
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": _thread_id(),
+                "turnId": TURN_ID,
+                "tokenUsage": {
+                    "last": _usage_breakdown(last),
+                    "total": _usage_breakdown(total),
+                    "modelContextWindow": 272_000,
+                },
+            },
+        }
+    )
+
+
+def _report_usage(plan: dict[str, object]) -> None:
+    """Send one usage notification per step, sum the running total as Codex
+    does, and leave both a report in the checkout and the total in the home."""
+    total = _carried_usage_total()
+    frames = 0
+    steps = plan["steps"]
+    assert isinstance(steps, list)
+    for step in steps:
+        last = step["last"]
+        for _ in range(int(step["count"])):
+            total = {key: total[key] + last[key] for key in USAGE_COUNT_KEYS}
+            if step["total"] is not None:
+                total = dict(step["total"])
+            _send_usage(last, total)
+            frames += 1
+            if step["repeat"]:
+                # The same totals again: an advance romper has already taken.
+                _send_usage(last, total)
+                frames += 1
+    _store_usage_total(total)
+    _write_safe_file(
+        USAGE_REPORT_FILE, _encode_json_line({"frames": frames, "total": total})
+    )
+
+
 def _shrink_stdin_pipe() -> int | str:
     """Shrink this worker's own stdin pipe to one page, so the frames romper
     queues for a worker that has stopped reading fill it at once. The size, or
@@ -1536,6 +1716,9 @@ def main(argv: list[str] | None = None) -> int:
     initialized = False
     thread_started = False
     turn_ran = False
+    # The model the thread replies name, which is the model every count of
+    # this turn is recorded under. The usage marker may name another.
+    usage_model = FIXTURE_MODEL
     reader = _StdinReader(sys.stdin.fileno())
     try:
         while True:
@@ -1584,9 +1767,10 @@ def main(argv: list[str] | None = None) -> int:
                     return 1
                 try:
                     opened_id = _marker_thread_id() or DEFAULT_THREAD_ID
+                    usage_model = _usage_model()
                     _open_thread.update(id=opened_id, opened_by="start")
                     _store_thread(opened_id)
-                except OSError:
+                except (OSError, UnicodeDecodeError, ValueError):
                     _send_error(req_id, -32000, "fixture thread state failed")
                     return 1
                 thread_started = True
@@ -1597,7 +1781,7 @@ def main(argv: list[str] | None = None) -> int:
                         "result": {
                             "thread": _thread(),
                             "cwd": os.getcwd(),
-                            "model": FIXTURE_MODEL,
+                            "model": usage_model,
                             "modelProvider": FIXTURE_MODEL,
                             "sandbox": {"type": "workspaceWrite"},
                             "approvalPolicy": "on-request",
@@ -1612,11 +1796,12 @@ def main(argv: list[str] | None = None) -> int:
                 requested = params.get("threadId")
                 try:
                     stored = _stored_thread()
+                    usage_model = _usage_model()
                     refused = (
                         _read_marker(RESUME_REJECT_FILE, MAX_HOLD_MARKER_BYTES)
                         is not None
                     )
-                except OSError:
+                except (OSError, UnicodeDecodeError, ValueError):
                     _send_error(req_id, -32000, "fixture thread state failed")
                     return 1
                 if refused or stored is None or requested != stored:
@@ -1631,7 +1816,7 @@ def main(argv: list[str] | None = None) -> int:
                         "result": {
                             "thread": _thread(),
                             "cwd": os.getcwd(),
-                            "model": FIXTURE_MODEL,
+                            "model": usage_model,
                             "modelProvider": FIXTURE_MODEL,
                             "sandbox": {"type": "workspaceWrite"},
                             "approvalPolicy": "on-request",
@@ -1682,6 +1867,11 @@ def main(argv: list[str] | None = None) -> int:
                 except (OSError, UnicodeDecodeError, ValueError):
                     _send_error(req_id, -32000, "fixture flood marker failed")
                     return 1
+                try:
+                    usage = _usage_plan()
+                except (OSError, UnicodeDecodeError, ValueError):
+                    _send_error(req_id, -32000, "fixture usage marker failed")
+                    return 1
                 if approvals is not None and approvals["when"] == "before-turn":
                     # These requests reach romper before it knows the turn id,
                     # so a refusal there ends the launch.
@@ -1702,6 +1892,14 @@ def main(argv: list[str] | None = None) -> int:
                         },
                     }
                 )
+                if usage is not None:
+                    # The totals come first, so a turn that is held, flooded or
+                    # killed later has already reported what it spent.
+                    try:
+                        _report_usage(usage)
+                    except (OSError, UnicodeDecodeError, ValueError):
+                        _send_error(req_id, -32000, "fixture usage report failed")
+                        return 1
                 if deaf is not None:
                     try:
                         return _run_deaf_turn(deaf, stop_state)
