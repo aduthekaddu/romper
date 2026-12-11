@@ -91,6 +91,7 @@ _HOST_RESOLV_CONF_PARTS = ("run", "systemd", "resolve", "resolv.conf")
 HOST_SECRETS_DIR = Path("/").joinpath(*_HOST_SECRETS_PARTS, RUNS_SECRETS_DIR)
 HOST_SETTINGS = Path("/").joinpath(*_HOST_SETTINGS_PARTS)
 HOST_IP_BINARY = Path("/").joinpath(*_HOST_IP_PARTS)
+HOST_NFT_BINARY = Path("/").joinpath(*_HOST_NFT_PARTS)
 HOST_EGRESS_HELPER = Path("/").joinpath(*_HOST_EGRESS_HELPER_PARTS)
 HOST_RESOLV_CONF = Path("/").joinpath(*_HOST_RESOLV_CONF_PARTS)
 

@@ -298,7 +298,9 @@ def test_worker_links_in_the_run_home_stay_inside_the_sandbox(
         ], argv
 
 
-def _worker_dirs(tmp_path: Path) -> tuple[Path, Path, Path, int]:
+def _worker_dirs(
+    tmp_path: Path, script_text: str = REPORT_SCRIPT
+) -> tuple[Path, Path, Path, int]:
     """A checkout and a home for one launcher-level worker, the script it runs,
     and the lock descriptor the launcher passes it."""
     worktree = tmp_path / "worktree"
@@ -306,7 +308,7 @@ def _worker_dirs(tmp_path: Path) -> tuple[Path, Path, Path, int]:
     for path in (worktree, home):
         path.mkdir(mode=0o700)
     script = tmp_path / "report.py"
-    script.write_text(REPORT_SCRIPT, encoding="utf-8")
+    script.write_text(script_text, encoding="utf-8")
     lock_fd = os.open(tmp_path / "worker.lock", os.O_RDWR | os.O_CREAT, 0o600)
     return worktree, home, script, lock_fd
 

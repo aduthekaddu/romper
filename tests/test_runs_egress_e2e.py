@@ -15,15 +15,20 @@ Without the helper they skip by name; CI installs the package and sets
 `ROMPER_REQUIRE_EGRESS=1`, which makes them fail there instead.
 """
 
+import contextlib
 import json
 import os
+import signal
 import socket
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 from conftest import RunDaemon
 from test_runs_core_e2e import LocalRunsEnv
+from test_runs_private_home_e2e import _files_holding, _worker_dirs
 from test_runs_sandbox_e2e import (
     _abstract_listener,
     _accepted,
@@ -34,6 +39,9 @@ from test_runs_sandbox_e2e import (
     _seed_probe_marker,
 )
 
+from romper.runs import SandboxConfig, SandboxEgress, launcher
+from romper.runs._netns_launcher import EX_UNAVAILABLE
+from romper.runs.egress import EgressWatch, WorkerEgress
 from romper.runs.layout import HOST_EGRESS_HELPER
 
 pytest_plugins = ["test_runs_core_e2e", "test_runs_sandbox_e2e"]
@@ -47,6 +55,29 @@ REQUIRE_EGRESS_ENV = "ROMPER_REQUIRE_EGRESS"
 # every target is an address, so what this proves is the file the worker reads.
 TEST_RESOLVER = "1.1.1.1"
 RENDERED_RESOLV_CONF = f"nameserver {TEST_RESOLVER}\noptions timeout:2 attempts:2\n"
+# A helper that exits at once instead of configuring the namespace. The
+# launch has to fail, and the worker has to stay unreleased.
+FAILING_HELPER = Path("/bin/true")
+# How long a helper may take to go after the launch that started it. It holds
+# the read end of a pipe, so the kernel ends it as the pipe closes.
+HELPER_EXIT_GRACE_SECONDS = 10.0
+# A worker that says it is running and then waits to be told to stop, so a
+# test can read the helper beside it while it lives.
+WAIT_SCRIPT = """\
+import sys
+
+sys.stdout.write("ready\\n")
+sys.stdout.flush()
+sys.stdin.readline()
+"""
+# A worker that records in its own home that it ran at all.
+WORKER_RAN_MARKER = "worker-ran.txt"
+MARKER_SCRIPT = f"""\
+import os
+from pathlib import Path
+
+Path(os.environ["HOME"], {WORKER_RAN_MARKER!r}).write_text("ran\\n")
+"""
 
 
 def _egress_unavailable() -> str | None:
@@ -177,3 +208,166 @@ def test_egress_reaches_out_while_loopback_and_abstract_sockets_stay_closed(
         abstract.close()
         loopback.close()
         outward.close()
+
+
+def _reap(proc: subprocess.Popen[bytes]) -> None:
+    """Leave nothing of a launcher-level worker behind. Each process is named
+    by its own id: the launcher is its group's leader, so its group is the
+    worker, the sandbox and the helper and nothing else."""
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=HELPER_EXIT_GRACE_SECONDS)
+    for stream in (proc.stdin, proc.stdout):
+        if stream is not None:
+            stream.close()
+
+
+def _helper_pids(helper: Path) -> list[int]:
+    """Every live process of this helper, read from /proc.
+
+    These tests run inside a pid namespace of their own on the development
+    host, so this sees the test's own processes and nothing of the machine.
+    A process is matched by the executable it runs, never by a pattern over
+    its command line.
+    """
+    target = helper.resolve()
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if Path(os.readlink(entry / "exe")).resolve() == target:
+                found.append(int(entry.name))
+        except OSError:
+            continue
+    return found
+
+
+def _wait_until_gone(pids: list[int], helper: Path) -> list[int]:
+    """The helper processes still alive after the grace, which is none when
+    the helper ends with the launch that started it."""
+    deadline = time.monotonic() + HELPER_EXIT_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        left = [pid for pid in _helper_pids(helper) if pid in pids]
+        if not left:
+            return []
+        time.sleep(0.05)
+    return [pid for pid in _helper_pids(helper) if pid in pids]
+
+
+def _way_out(bwrap: Path, helper: Path) -> WorkerEgress:
+    """The way out a local root's config gives one worker, built the way the
+    run daemon builds it."""
+    watch = EgressWatch(
+        sandbox=SandboxConfig(
+            bwrap=bwrap, egress=SandboxEgress(helper=helper, resolver=TEST_RESOLVER)
+        )
+    )
+    way_out = watch.worker(watch.check())
+    assert way_out is not None
+    return way_out
+
+
+def _started_worker(
+    tmp_path: Path, bwrap: Path, helper: Path, script_text: str
+) -> tuple[subprocess.Popen[bytes], Path, int]:
+    """One worker started through the launcher with a way out, its home, and
+    the lock descriptor the caller still has to close."""
+    worktree, home, script, lock_fd = _worker_dirs(tmp_path, script_text)
+    proc = launcher.start_worker(
+        script=script,
+        worktree=worktree,
+        home_dir=home,
+        lock_fd=lock_fd,
+        sandbox=launcher.local_launch(
+            SandboxConfig(bwrap=bwrap), _way_out(bwrap, helper)
+        ),
+    )
+    return proc, home, lock_fd
+
+
+def test_sandbox_resolver_is_rendered_from_the_plan(
+    egress_runs_env: LocalRunsEnv,
+) -> None:
+    """A worker's `/etc/resolv.conf` is the file romper rendered from the way
+    out this root configured: the resolver, the two-try options, and no search
+    line, so a short name the host's own resolver would complete resolves to
+    nothing. It is bound from memory, so no file of this root holds it."""
+    runs_env = egress_runs_env
+    _seed_probe_marker(
+        runs_env, [{"name": "resolv", "kind": "text", "path": "/etc/resolv.conf"}]
+    )
+
+    run_id = _completed_run(runs_env, "SYNTHETIC-EGRESS-RESOLVER")
+
+    assert _probe_report(runs_env, run_id) == {"resolv": RENDERED_RESOLV_CONF}
+    assert "search" not in RENDERED_RESOLV_CONF
+    assert _files_holding(runs_env.local_root, RENDERED_RESOLV_CONF.encode()) == set()
+
+
+def test_egress_helper_ends_with_the_worker(
+    sandbox_binary: Path, egress_binary: Path, tmp_path: Path
+) -> None:
+    """The helper's lifetime is the launch's. It holds the read end of a pipe
+    the launcher owns, so the worker's own exit ends it, with no pid file and
+    nothing to sweep."""
+    proc, _, lock_fd = _started_worker(
+        tmp_path, sandbox_binary, egress_binary, WAIT_SCRIPT
+    )
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        assert proc.stdout.readline() == b"ready\n", "the worker never ran"
+        running = _helper_pids(egress_binary)
+        assert running, "no helper was started beside the worker"
+
+        proc.stdin.write(b"\n")
+        proc.stdin.flush()
+        assert proc.wait(timeout=HELPER_EXIT_GRACE_SECONDS) == 0
+        assert _wait_until_gone(running, egress_binary) == []
+    finally:
+        os.close(lock_fd)
+        _reap(proc)
+
+
+def test_egress_helper_ends_when_its_launcher_is_killed(
+    sandbox_binary: Path, egress_binary: Path, tmp_path: Path
+) -> None:
+    """A launcher that is killed outright takes the helper with it: nothing
+    it closes on the way out is what ends the helper, so a worker's way out
+    cannot outlive the launch even when the launch is never cleaned up."""
+    proc, _, lock_fd = _started_worker(
+        tmp_path, sandbox_binary, egress_binary, WAIT_SCRIPT
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline() == b"ready\n", "the worker never ran"
+        running = _helper_pids(egress_binary)
+        assert running, "no helper was started beside the worker"
+
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=HELPER_EXIT_GRACE_SECONDS)
+        assert _wait_until_gone(running, egress_binary) == []
+    finally:
+        os.close(lock_fd)
+        _reap(proc)
+
+
+def test_a_helper_that_fails_never_lets_the_worker_run(
+    sandbox_binary: Path, tmp_path: Path
+) -> None:
+    """A helper that exits instead of configuring the namespace fails the
+    launch, and the worker never runs at all. bubblewrap takes the end of the
+    launcher's block pipe as its release, so the launcher kills the sandbox
+    before it closes anything: a worker with no way out is never let go."""
+    proc, home, lock_fd = _started_worker(
+        tmp_path, sandbox_binary, FAILING_HELPER, MARKER_SCRIPT
+    )
+    try:
+        out, _ = proc.communicate(timeout=HELPER_EXIT_GRACE_SECONDS)
+    finally:
+        os.close(lock_fd)
+        _reap(proc)
+
+    assert proc.returncode == EX_UNAVAILABLE, (proc.returncode, out)
+    assert not (home / WORKER_RAN_MARKER).exists(), "the worker ran with no way out"
