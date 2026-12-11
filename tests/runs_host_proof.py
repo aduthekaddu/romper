@@ -1007,7 +1007,11 @@ def check_run_service(proof: Proof, accounts: dict[str, int]) -> None:
         f"{socket_info}",
     )
 
-    record = json.loads(host.sh("serve-record", f"cat {RUN_SERVE_RECORD}"))
+    # A missing record is a failed check, not a proof that stopped early: the
+    # checks below say more about the host than this one does.
+    record = json.loads(
+        host.sh("serve-record", f"cat {RUN_SERVE_RECORD} 2>/dev/null || echo null")
+    )
     passed, detail = serve_record_verdict(record)
     proof.check(
         f"2: {RUN_SERVE_RECORD} names this host, {RUN_PUBLISHED_PORT} and the "
@@ -1057,15 +1061,19 @@ def check_run_service(proof: Proof, accounts: dict[str, int]) -> None:
         status == RUN_UNAUTHORIZED,
         f"status={status!r}",
     )
+    # The failure is the point, so the exit code is kept rather than let
+    # `set -e` end the script on it.
     as_romper = host.sh(
         "socket-denied",
-        "runuser -u romper -- curl -s -o /dev/null -w '%{http_code}' "
+        "rc=0\n"
+        "answer=$(runuser -u romper -- curl -s -o /dev/null -w '%{http_code}' "
         f"--unix-socket {RUN_SERVICE_SOCKET} http://localhost/v1/runs "
-        '2>/dev/null; echo " rc=$?"',
+        "2>/dev/null) || rc=$?\n"
+        'echo "code=${answer:-none} rc=$rc"',
     ).strip()
     proof.check(
         "3: the romper account cannot open the socket at all",
-        RUN_UNAUTHORIZED not in as_romper and "rc=0" not in as_romper,
+        f"code={RUN_UNAUTHORIZED}" not in as_romper and "rc=0" not in as_romper,
         f"answer={as_romper!r}",
     )
 
