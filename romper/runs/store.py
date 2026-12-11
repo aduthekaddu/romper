@@ -66,7 +66,7 @@ ACTIVE_RUN_STATES = frozenset(transitions.ACTIVE_RUN_STATES)
 SETTLED_TURN_STATES = frozenset(TurnState) - frozenset(
     {TurnState.QUEUED, *transitions.ACTIVE_TURN_STATES}
 )
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 # The turn columns that hold what this turn has cost, in the ledger's order.
 USAGE_COUNT_COLUMNS = tuple(f"usage_{field}" for field in COUNT_FIELDS)
 # The only worker 3B runs. runs.worker has no CHECK, so 3C can add one.
@@ -239,6 +239,36 @@ V2_TABLE_STATEMENTS = (
     )
     """,
     "INSERT OR IGNORE INTO store_scrub (id, pending) VALUES (1, 0)",
+)
+
+# v3's own tables: the outgoing webhook queue and, per run, how far the sweep
+# has read that run's events. `delivery` is identity("webhook", run_id, seq),
+# so a resend after a crash carries the id the first attempt carried, and the
+# unique key over (run_id, seq) keeps one event to one row. No column of an
+# older table changes, so this step is two tables and a version.
+V3_TABLE_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS webhook_cursor (
+        run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+        last_seq INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS webhook_outbox (
+        delivery TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        seq INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        state TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT,
+        response_status INTEGER,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        delivered_at TEXT,
+        UNIQUE (run_id, seq)
+    )
+    """,
 )
 
 # v1 kept the snapshot of its one turn on the run row. Each turn now owns its
@@ -1356,12 +1386,12 @@ def _require_preparable_version(conn: sqlite3.Connection) -> None:
     """Refuse a store the prepare step cannot bring to this version, before
     WAL changes the header of the file."""
     version, has_tables = _store_version(conn)
-    if version in (SCHEMA_VERSION, 1) or (version == 0 and not has_tables):
+    if version in MIGRATABLE_VERSIONS or (version == 0 and not has_tables):
         return
     raise _wrong_version(version)
 
 
-def _migrate_store(conn: sqlite3.Connection) -> None:
+def _migrate_to_v2(conn: sqlite3.Connection) -> None:
     """Bring a v1 store to v2: the columns it lacks, v2's own tables, and each
     v1 run's snapshot copied onto the turn it belongs to."""
     for table, columns in V2_COLUMNS.items():
@@ -1375,6 +1405,33 @@ def _migrate_store(conn: sqlite3.Connection) -> None:
     for statement in V2_TABLE_STATEMENTS:
         conn.execute(statement)
     conn.execute(V2_BACKFILL)
+
+
+def _migrate_to_v3(conn: sqlite3.Connection) -> None:
+    """Bring a v2 store to v3: the two webhook tables, and no row rewritten."""
+    for statement in V3_TABLE_STATEMENTS:
+        conn.execute(statement)
+
+
+# Each step and the version it lands on, in order. A store at a version below
+# one of these takes that step, so a v1 store and a v2 store share the last
+# leg, and one more version is one more row.
+MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
+    (2, _migrate_to_v2),
+    (3, _migrate_to_v3),
+)
+# The versions the prepare step can bring forward: the first schema, and every
+# version a step lands on.
+MIGRATABLE_VERSIONS = frozenset({1, *(version for version, _ in MIGRATIONS)})
+
+
+def _migrate_store(conn: sqlite3.Connection) -> None:
+    """Run every step this store still needs, inside the caller's
+    transaction."""
+    version, _ = _store_version(conn)
+    for target, step in MIGRATIONS:
+        if version < target:
+            step(conn)
 
 
 def _prepare_schema(conn: sqlite3.Connection) -> None:
@@ -1391,8 +1448,10 @@ def _prepare_schema(conn: sqlite3.Connection) -> None:
     if version == 0 and not has_tables:
         for statement in SCHEMA_V1_STATEMENTS:
             conn.execute(statement)
+        # The header still reads 0 until this transaction commits, and every
+        # step is above 0, so the fresh schema takes all of them.
         version = 1
-    if version != 1:
+    if version not in MIGRATABLE_VERSIONS:
         raise _wrong_version(version)
     _migrate_store(conn)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

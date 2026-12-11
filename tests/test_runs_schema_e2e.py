@@ -549,7 +549,12 @@ def _write_v1_store(runs_env: LocalRunsEnv, *, with_scope_columns: bool = True) 
 
 def _write_v2_store(runs_env: LocalRunsEnv) -> Path:
     """Build a v2 store from the frozen v2 DDL, with a row in every table a v2
-    store keeps rows in, so the step to v3 can be read against real bytes."""
+    store keeps rows in, so the step to v3 can be read against real bytes.
+
+    Each usage row is already delivered, so the daemon's own outbox flush has
+    nothing to do and every row a migration test reads afterwards changed only
+    if the migration changed it.
+    """
     runs_env.state_dir.mkdir(mode=0o700, exist_ok=True)
     db_path = runs_env.state_dir / DATABASE
     conn = sqlite3.connect(db_path)
@@ -638,10 +643,14 @@ def _write_v2_store(runs_env: LocalRunsEnv) -> Path:
                 """
                 INSERT INTO usage_outbox (
                     event_id, run_id, turn_id, agent, model, timestamp,
-                    observed_at, input, output, cache_read, cache_write, state
-                ) VALUES (?, ?, ?, 'codex', 'synthetic', ?, ?, 1, 2, 3, 4, 'pending')
+                    observed_at, input, output, cache_read, cache_write, state,
+                    delivered_at
+                ) VALUES (
+                    ?, ?, ?, 'codex', 'synthetic', ?, ?, 1, 2, 3, 4,
+                    'delivered', ?
+                )
                 """,
-                (f"usage-{run['run_id']}", run["run_id"], turn_id, AT, AT),
+                (f"usage-{run['run_id']}", run["run_id"], turn_id, AT, AT, AT),
             )
             conn.execute(
                 """
