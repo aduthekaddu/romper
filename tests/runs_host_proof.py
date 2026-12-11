@@ -28,6 +28,7 @@ back, and runs the proof again without it.
 
 import argparse
 import json
+import shlex
 import subprocess
 import sys
 import time
@@ -321,7 +322,7 @@ def is_active(line: str) -> bool:
 
 def run_cli(host: Host, label: str, *arguments: str) -> tuple[int, dict[str, object]]:
     """One `romper run` command: its exit code and its JSON."""
-    quoted = " ".join(f"'{part}'" for part in arguments)
+    quoted = shlex.join(arguments)
     text = host.sh(
         label,
         # The marker begins its own line, whether or not the command's last
