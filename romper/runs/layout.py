@@ -30,6 +30,8 @@ from romper.runs import (
 
 DATABASE = "runs.sqlite3"
 AUDIT_FILE = "runs-audit.jsonl"
+# The socket the run service accepts on. There is no port.
+HTTP_SOCKET = "http.sock"
 # The usage ledger a run's turns are recorded in. On a host it is the ledger
 # `romper usage` reads and writes, which the installer leaves root-owned with
 # group `romper` and mode 0640. A local root keeps its own beside its runs, so
@@ -406,6 +408,16 @@ class RunsLayout:
     def settings(self) -> Path:
         """The file a host run command reads its [runs] section from."""
         return self.root.joinpath(*_HOST_SETTINGS_PARTS)
+
+    @property
+    def http_socket(self) -> Path:
+        """The socket the run service listens on. A host keeps it in the
+        service's runtime directory, which root alone can enter, so only root
+        and the tailnet proxy reach it and no port is open for it. A local root
+        keeps it in its state directory, which is the caller's own."""
+        if self.mode is RunsMode.HOST:
+            return self.root.joinpath(*_HOST_RUNTIME_PARTS, HTTP_SOCKET)
+        return self.state_dir / HTTP_SOCKET
 
     @property
     def tokens_dir(self) -> Path:

@@ -26,6 +26,8 @@ MIN_TURN_TIMEOUT_MINUTES = 1
 MAX_TURN_TIMEOUT_MINUTES = 1440
 REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+# A cursor or a limit as a caller wrote it: ASCII digits, no sign, no spaces.
+COUNT_RE = re.compile(r"[0-9]{1,19}")
 # A worker's own thread id, as the pinned protocol shapes it.
 THREAD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 # Why a launch failed when the thread it was to resume has no rollout.
@@ -167,6 +169,20 @@ def valid_run_id(value: object) -> bool:
         and bool(RUN_ID_RE.fullmatch(value))
         and ".." not in value
     )
+
+
+def parse_count(text: str) -> int | None:
+    """A whole number a caller sent as text, in ASCII digits only, or None for
+    anything else.
+
+    Every surface that takes a cursor or a limit as text parses it here, so a
+    command-line argument and a query parameter are read by one rule.
+    `RunStore` holds the range each field allows; 19 digits reach past every
+    bound it has, so a longer value is refused rather than clamped.
+    """
+    if not isinstance(text, str) or COUNT_RE.fullmatch(text) is None:
+        return None
+    return int(text)
 
 
 def valid_thread_id(value: object) -> bool:

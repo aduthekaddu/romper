@@ -3,7 +3,6 @@
 import argparse
 import json
 import os
-import re
 import sys
 from pathlib import Path
 
@@ -18,6 +17,7 @@ from romper.runs import (
     load_host_config,
     load_local_config,
     operations,
+    parse_count,
     readiness,
     valid_run_id,
 )
@@ -35,6 +35,7 @@ from romper.runs.store import (
     EVENTS_MAX_CURSOR,
     EVENTS_MAX_LIMIT,
     RUN_STATES,
+    RUNS_PAGE_LIMIT,
     RunStore,
 )
 from romper.runs.tokens import SCOPES, RunsTokens
@@ -487,14 +488,6 @@ def _emit_result(result: dict[str, object], *, as_json: bool) -> int:
     return 0
 
 
-def _parse_count(text: str) -> int | None:
-    """Parse ASCII digits only. RunStore.events_page holds the range rules;
-    19 digits reach past both of its bounds."""
-    if re.fullmatch(r"[0-9]{1,19}", text) is None:
-        return None
-    return int(text)
-
-
 def _emit_events(page: dict[str, object], *, as_json: bool) -> int:
     if as_json:
         print(json.dumps(page))
@@ -699,13 +692,13 @@ def run(args: argparse.Namespace) -> int:
         if args.action == "events":
             if not valid_run_id(args.run_id):
                 raise RunError("invalid_run_id", "run id is invalid")
-            after_seq = _parse_count(args.after_seq)
+            after_seq = parse_count(args.after_seq)
             if after_seq is None:
                 raise RunError(
                     "invalid_cursor",
                     f"--after-seq must be a whole number from 0 to {EVENTS_MAX_CURSOR}",
                 )
-            limit = _parse_count(args.limit)
+            limit = parse_count(args.limit)
             if limit is None:
                 raise RunError(
                     "invalid_limit",
@@ -729,12 +722,17 @@ def run(args: argparse.Namespace) -> int:
                 repos = _load_config(args, layout).repos
                 if args.repo is not None and args.repo not in repos:
                     raise RunError("repo_not_allowed", "repository is not allowed")
-            runs = LocalRunManager(layout).list_runs(repo=args.repo, state=args.state)
+            page = RunStore(layout).list_runs(repo=args.repo, state=args.state)
             if args.json:
-                print(json.dumps({"runs": runs}))
+                print(json.dumps({"runs": page.runs}))
             else:
-                for listed in runs:
+                for listed in page.runs:
                     print(_summary(listed))
+            if page.has_more:
+                print(
+                    f"romper: only the newest {RUNS_PAGE_LIMIT} runs are shown",
+                    file=sys.stderr,
+                )
             return 0
 
         if args.action in ("stop", "interrupt"):

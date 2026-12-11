@@ -190,7 +190,7 @@ def test_missing_token_gets_401_and_reads_nothing(rest: RestService) -> None:
         "another scheme": rest.client.get(
             path, headers={"Authorization": f"Token {bearer}"}
         ),
-        "empty bearer": rest.client.get(path, headers={"Authorization": "Bearer "}),
+        "no bearer at all": rest.client.get(path, headers={"Authorization": "Bearer"}),
         "a bearer with a space": rest.client.get(
             path, headers={"Authorization": f"Bearer {bearer} extra"}
         ),

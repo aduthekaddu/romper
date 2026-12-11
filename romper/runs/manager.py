@@ -503,11 +503,6 @@ class LocalRunManager:
                 )
             time.sleep(STOP_POLL_INTERVAL_SECONDS)
 
-    def list_runs(
-        self, *, repo: str | None, state: str | None
-    ) -> list[dict[str, object]]:
-        return self.store.list_runs(repo=repo, state=state)
-
     def show(self, run_id: str) -> dict[str, object]:
         if not valid_run_id(run_id):
             raise RunError("invalid_run_id", "run id is invalid")

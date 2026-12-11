@@ -76,6 +76,8 @@ EVENTS_DEFAULT_LIMIT = 100
 EVENTS_MAX_LIMIT = 1000
 # SQLite's largest INTEGER, so every accepted cursor binds as a query value.
 EVENTS_MAX_CURSOR = 2**63 - 1
+# The most runs one listing answers with, for every surface that lists them.
+RUNS_PAGE_LIMIT = 500
 
 CANONICAL_EVENT_TYPES = frozenset(
     {
@@ -285,6 +287,14 @@ V2_BACKFILL = """
         )
     WHERE revision_sha IS NULL AND tree_sha IS NULL
 """
+
+
+@dataclass(frozen=True)
+class RunsPage:
+    """One page of runs, and whether the store holds more of them."""
+
+    runs: list[dict[str, object]]
+    has_more: bool
 
 
 @dataclass(frozen=True)
@@ -2865,22 +2875,40 @@ class RunStore:
                 before_commit(outcome.run_state, reason)
 
     def list_runs(
-        self, *, repo: str | None, state: str | None
-    ) -> list[dict[str, object]]:
+        self,
+        *,
+        repo: str | None,
+        state: str | None,
+        repos: frozenset[str] | None = None,
+        limit: int = RUNS_PAGE_LIMIT,
+    ) -> RunsPage:
+        """One page of runs, newest first.
+
+        `repos` is the set of repositories the caller may see at all, filtered
+        in SQL so a run of another repository is never read, let alone served.
+        `repo` is the caller's own filter inside that set. The page holds at
+        most `limit` runs and says whether the store has more, so the command
+        line and a route truncate alike instead of one of them silently
+        dropping the rest.
+        """
+        sql = [
+            "SELECT * FROM runs",
+            "WHERE (? IS NULL OR repo = ?) AND (? IS NULL OR state = ?)",
+        ]
+        parameters: list[object] = [repo, repo, state, state]
+        if repos is not None:
+            allowed = sorted(repos)
+            names = ",".join("?" * len(allowed))
+            sql.append(f"AND repo IN ({names})" if allowed else "AND 0")
+            parameters.extend(allowed)
+        sql.append("ORDER BY created_at DESC, run_id DESC LIMIT ?")
+        parameters.append(limit + 1)
         try:
             with self._read_conn() as conn:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM runs
-                    WHERE (:repo IS NULL OR repo = :repo)
-                      AND (:state IS NULL OR state = :state)
-                    ORDER BY created_at DESC, run_id DESC
-                    """,
-                    {"repo": repo, "state": state},
-                ).fetchall()
+                rows = conn.execute(" ".join(sql), parameters).fetchall()
         except sqlite3.OperationalError as error:
             if "no such table" in str(error).lower():
-                return []
+                return RunsPage(runs=[], has_more=False)
             raise RunError(
                 "store_unavailable", "runs database could not be read"
             ) from None
@@ -2888,7 +2916,10 @@ class RunStore:
             raise RunError(
                 "store_unavailable", "runs database could not be read"
             ) from None
-        return [_serialize_run(row) for row in rows]
+        return RunsPage(
+            runs=[_serialize_run(row) for row in rows[:limit]],
+            has_more=len(rows) > limit,
+        )
 
     def show_run(self, run_id: str) -> dict[str, object]:
         row, turns, events = self._read_run(run_id, after_seq=0, limit=None)
