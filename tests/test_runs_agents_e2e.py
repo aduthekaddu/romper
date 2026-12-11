@@ -162,6 +162,12 @@ def _prepared(parent: Path) -> tuple[Path, HostEgress]:
     return root, egress
 
 
+# How large the pinned Codex binary is, measured on HOST at Tier 2A
+# (`/opt/romper/apps/codex/0.163.0/codex`, 296,865,480 bytes). A sparse file of
+# that size costs nothing to make and is hashed in well under a second.
+PINNED_CODEX_BYTES = 296_865_480
+
+
 # What a root with every prerequisite but these two reports: this version has
 # no Codex adapter, and a root with no sandbox copy can start no handshake.
 CONTROL_REASONS = ["adapter_unavailable", "sandbox_unavailable"]
@@ -250,6 +256,32 @@ def test_agents_names_each_missing_prerequisite(
     assert [record["action"] for record in _audit_records(root)][:1] == [
         "credential_set"
     ]
+
+
+def test_agents_accepts_a_binary_as_large_as_the_pinned_codex(tmp_path: Path) -> None:
+    """The real pinned Codex is 283 MiB, measured on HOST at C15's Tier 2A,
+    where the bound this check held refused it as `binary_mismatch`. A bound
+    below the binary every host installs refuses every host."""
+    root, _ = _prepared(tmp_path / "root")
+    binary = tmp_path / "large-codex"
+    with binary.open("wb") as handle:
+        handle.truncate(PINNED_CODEX_BYTES)
+    digest = hashlib.sha256()
+    left = PINNED_CODEX_BYTES
+    while left:
+        chunk = min(left, 1024 * 1024)
+        digest.update(bytes(chunk))
+        left -= chunk
+    _write_host_settings(
+        root, _agents_table(binary=binary, binary_sha256=digest.hexdigest())
+    )
+
+    result = _run_agents(root, "--json")
+
+    assert result.returncode == 0, _output(result)
+    report = _report(result)
+    assert "binary_mismatch" not in report["reasons"], _output(result)
+    assert sorted(report["reasons"]) == sorted(CONTROL_REASONS), _output(result)
 
 
 def test_agents_reports_a_stored_account_login_as_a_credential_it_can_use(
