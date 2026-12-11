@@ -80,10 +80,20 @@ def _message(index: int) -> dict[str, object]:
     }
 
 
-def _completed(status: str = "completed") -> list[dict[str, object]]:
+def _item(item: dict[str, object]) -> dict[str, object]:
+    return {
+        "jsonrpc": "2.0",
+        "method": "item/completed",
+        "params": {"threadId": THREAD_ID, "item": item},
+    }
+
+
+def _completed(
+    status: str = "completed", turn_id: str = TURN_ID
+) -> list[dict[str, object]]:
     """The two frames that end a turn: the worker's notification and the reply
     to the request romper sent."""
-    turn = {"id": TURN_ID, "status": status, "items": []}
+    turn = {"id": turn_id, "status": status, "items": []}
     return [
         {
             "jsonrpc": "2.0",
@@ -91,6 +101,16 @@ def _completed(status: str = "completed") -> list[dict[str, object]]:
             "params": {"threadId": THREAD_ID, "turn": turn},
         },
         {"jsonrpc": "2.0", "id": TURN_START_ID, "result": {"turn": turn}},
+    ]
+
+
+def _one_turn(*frames: dict[str, object]) -> list[dict[str, object]]:
+    """A whole turn the worker writes at once: it starts, says what the test
+    names, and completes."""
+    return [
+        _send(_started(), flush=False),
+        *(_send(frame, flush=False) for frame in frames),
+        *(_send(frame, flush=False) for frame in _completed()),
     ]
 
 
@@ -207,3 +227,79 @@ def test_a_silent_worker_fails_at_the_idle_bound(scripted_worker) -> None:
         _run(worker, idle_timeout=0.3, turn_timeout=30.0)
 
     assert failure.value.code == "worker_timeout"
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {
+            "type": "commandExecution",
+            "id": "scripted-command",
+            "command": "true",
+            "status": [],
+            "aggregatedOutput": "out",
+        },
+        {
+            "type": "fileChange",
+            "id": "scripted-patch",
+            "status": {},
+            "changes": [
+                {"path": "a.txt", "kind": {"type": "add"}, "diff": "+a\n"},
+            ],
+        },
+    ],
+    ids=["command", "patch"],
+)
+def test_an_items_status_that_is_no_string_fails_the_turn(
+    scripted_worker, item
+) -> None:
+    """An item's status is read where it enters, so a list or an object there
+    ends the turn `worker_protocol_error` instead of raising inside the driver
+    (3C-B-10)."""
+    worker = scripted_worker(_one_turn(_item(item)))
+
+    with pytest.raises(RunError) as failure:
+        _run(worker)
+
+    assert failure.value.code == "worker_protocol_error"
+
+
+def test_a_second_turn_started_fails_the_turn(scripted_worker) -> None:
+    """One turn has one id. A worker that reports a second start would move
+    the turn romper's interrupt names, so it ends the turn
+    `worker_protocol_error` (3C-B-6)."""
+    other = "scripted-turn-2"
+    worker = scripted_worker(
+        [
+            _send(_started(), flush=False),
+            _send(_started(other), flush=False),
+            *(_send(frame, flush=False) for frame in _completed(turn_id=other)),
+        ]
+    )
+
+    with pytest.raises(RunError) as failure:
+        _run(worker)
+
+    assert failure.value.code == "worker_protocol_error"
+
+
+def test_the_egress_rules_are_checked_while_frames_keep_arriving(
+    scripted_worker,
+) -> None:
+    """The check that this worker's traffic is still judged by romper's own
+    rules runs from the frame loop, so a worker that leaves the reader no idle
+    moment cannot postpone it (3C-B-7)."""
+    worker = scripted_worker(_one_turn(*(_message(index) for index in range(50))))
+    events: list[tuple[str, dict[str, object]]] = []
+    checks = 0
+
+    def check_egress() -> None:
+        nonlocal checks
+        checks += 1
+        raise RunError("egress_changed", "the rules are not the ones romper wrote")
+
+    with pytest.raises(RunError) as failure:
+        _run(worker, events=events, check_egress=check_egress)
+
+    assert (failure.value.code, checks) == ("egress_changed", 1)
+    assert events == []
