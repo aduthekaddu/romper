@@ -379,6 +379,7 @@ def drive_turn(
         def settle_steer(seq: int, code: str | None) -> None:
             runs.settle_steer(run_id=run_id, seq=seq, code=code, settled_at=clock.now())
 
+        timeout_seconds = turn_timeout * SECONDS_PER_MINUTE
         outcome = session.run_turn(
             prompt=prompt or "",
             on_event=record_event,
@@ -392,8 +393,12 @@ def drive_turn(
             should_abandon=stopping,
             claim_steer=claim_steer,
             on_steer=settle_steer,
-            idle_timeout=codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS,
-            turn_timeout=turn_timeout * SECONDS_PER_MINUTE,
+            idle_timeout=(
+                codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS
+                if pin is None
+                else timeout_seconds + codex.CANCEL_GRACE_SECONDS
+            ),
+            turn_timeout=timeout_seconds,
         )
         if not session.escalated:
             # A worker the driver had to stop is reaped below instead.
