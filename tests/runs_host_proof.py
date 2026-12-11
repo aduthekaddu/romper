@@ -24,6 +24,12 @@ the public name and the handshake a worker must reach, and every address and
 socket of this host it must not. That marker is the `probe` slug's too, so the
 caller seeds the egress one, runs this with --egress, seeds the denial matrix
 back, and runs the proof again without it.
+
+Each marker also asks what the worker can write: a chmod of a directory
+bubblewrap made before a write into it, a write at the sandbox root, and the
+whole writable set, which the fixture answers with every mount it could make a
+directory in. Both verdicts require that set to be the plan's four mounts, so
+a marker without those targets fails the count this file holds.
 """
 
 import argparse
@@ -46,12 +52,20 @@ SETTLE_TIMEOUT_SECONDS = 180
 SCOPE_PROPERTIES = "LoadState,ActiveState,ControlGroup,BindsTo,InvocationID"
 # The exit code of a run command, printed after its JSON.
 RC_MARKER = "romper-rc="
-# How many targets the probe marker names. The fixture takes at most this
-# many, and the plan's check 3 names every one of them, so a report that
-# covers fewer has not been asked the whole question.
-PROBE_TARGETS = 16
-# What the fixture writes when it reached a target.
-PROBE_REACHED = ("read", "wrote", "connected")
+# How many targets the probe marker names: the plan's denial matrix, and the
+# three writable-set targets below. The fixture takes at most this many, and
+# the plan's check 3 names every one of them, so a report that covers fewer
+# has not been asked the whole question.
+PROBE_TARGETS = 19
+# What the fixture writes when it reached a target. A mode it widened counts:
+# a directory bubblewrap made is the worker's own, so a mode is no guard on
+# one and a chmod that lands is the first half of a write.
+PROBE_REACHED = ("read", "wrote", "connected", "changed")
+# The whole writable set of a sandbox, as the marker's `writable` target
+# answers with it: the mounts a worker could make a directory in, sorted. A
+# fifth writable mount, or a missing one, shows up here.
+WRITABLE_TARGET = "writable"
+WRITABLE_MOUNTS = "/home/run /run/codex /tmp /work"
 # What a refusal looks like. Anything else, a timeout included, leaves the
 # target's answer unproven.
 PROBE_REFUSALS = frozenset(
@@ -74,11 +88,13 @@ PROBE_REFUSALS = frozenset(
 # that resolves and a handshake that verifies are what "the public internet is
 # in reach" means; a plain connect is not either of them.
 EGRESS_REACHED = {"public-name": "resolved", "public-tls": "handshake"}
-# How many targets the egress marker names: the two above, and the ten of the
+# How many targets the egress marker names: the two above, the ten of the
 # plan's list that must fail (loopback, this host's own IPv4 and IPv6, the
 # platform's two metadata addresses, the tailnet's two, an RFC 1918 address,
-# an address in this host's global /64, and an abstract socket).
-EGRESS_TARGETS = 12
+# an address in this host's global /64, and an abstract socket), and the four
+# writable-set targets. A way out is the launch that mounts an `/etc`, so the
+# mode of a directory bubblewrap made is read back here.
+EGRESS_TARGETS = 16
 
 
 class Host:
@@ -240,18 +256,22 @@ def split_cli_output(text: str) -> tuple[int, dict[str, object]]:
 def probe_verdict(
     outcomes: dict[str, object], targets: list[dict[str, object]]
 ) -> tuple[bool, str]:
-    """Check 3a: every target the run's own marker named was tried, and every
-    one of them was refused. An empty report answers nothing."""
+    """Check 3a: every target the run's own marker named was tried, every one
+    of them was refused, and the mounts the worker could write into are the
+    four the plan allows. An empty report answers nothing."""
     named = [str(target["name"]) for target in targets]
     missing = sorted(set(named) - set(outcomes))
     extra = sorted(set(outcomes) - set(named))
     reached = {
         name: outcome for name, outcome in outcomes.items() if outcome in PROBE_REACHED
     }
+    writable = outcomes.get(WRITABLE_TARGET, "absent")
     unproven = {
         name: outcome
         for name, outcome in outcomes.items()
-        if outcome not in PROBE_REACHED and outcome not in PROBE_REFUSALS
+        if name != WRITABLE_TARGET
+        and outcome not in PROBE_REACHED
+        and outcome not in PROBE_REFUSALS
     }
     passed = (
         len(named) == PROBE_TARGETS
@@ -260,10 +280,11 @@ def probe_verdict(
         and not extra
         and not reached
         and not unproven
+        and writable == WRITABLE_MOUNTS
     )
     detail = (
         f"targets={len(named)} missing={missing} extra={extra} "
-        f"reached={reached} unproven={unproven}"
+        f"reached={reached} unproven={unproven} writable={writable!r}"
     )
     return passed, detail
 
@@ -273,8 +294,9 @@ def egress_verdict(
 ) -> tuple[bool, str]:
     """C13's check: the worker reached the public internet through its way out
     and nothing else. Every target the run's own marker named was tried; the
-    two outward ones answered what reaching them looks like, and every other
-    one was refused."""
+    two outward ones answered what reaching them looks like, every other one
+    was refused, and the way out left the writable set at the four mounts the
+    plan allows."""
     named = [str(target["name"]) for target in targets]
     missing = sorted(set(named) - set(outcomes))
     extra = sorted(set(outcomes) - set(named))
@@ -283,10 +305,13 @@ def egress_verdict(
         for name, answer in EGRESS_REACHED.items()
         if outcomes.get(name) != answer
     }
+    writable = outcomes.get(WRITABLE_TARGET, "absent")
     unproven = {
         name: outcome
         for name, outcome in outcomes.items()
-        if name not in EGRESS_REACHED and outcome not in PROBE_REFUSALS
+        if name not in EGRESS_REACHED
+        and name != WRITABLE_TARGET
+        and outcome not in PROBE_REFUSALS
     }
     passed = (
         len(named) == EGRESS_TARGETS
@@ -295,10 +320,11 @@ def egress_verdict(
         and not extra
         and not wrong
         and not unproven
+        and writable == WRITABLE_MOUNTS
     )
     detail = (
         f"targets={len(named)} missing={missing} extra={extra} "
-        f"wrong={wrong} unproven={unproven}"
+        f"wrong={wrong} unproven={unproven} writable={writable!r}"
     )
     return passed, detail
 

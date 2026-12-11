@@ -10,6 +10,11 @@ The three kinds C13's Level 3 needs are an IPv6 target, a name lookup, and a
 TLS handshake. A lookup and a handshake are the only kinds that leave this
 machine, so each is proved against something local: the hosts file, and a TLS
 server with a certificate this process alone trusts.
+
+Two kinds answer what a worker can write: a chmod, which asks whether a
+directory is the worker's own to widen, and the writable set, which answers
+with the mounts a directory can be made in. Neither needs a sandbox either,
+so the mounts of one are read from a file the test writes.
 """
 
 import datetime
@@ -17,6 +22,7 @@ import json
 import os
 import socket
 import ssl
+import stat
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -27,7 +33,9 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+from romper.runs import _codex_fixture
 from romper.runs._codex_fixture import (
+    PROBE_CHMOD_MODE,
     PROBE_MARKER_FILE,
     PROBE_RESULT_FILE,
     _check_probe_target,
@@ -216,9 +224,61 @@ def test_a_tls_target_of_a_name_that_does_not_resolve_reports_the_lookup(
     ) == {"tls": "EAI_NONAME"}
 
 
+def test_a_chmod_target_reports_the_mode_it_changed(tmp_path: Path) -> None:
+    """A chmod target is how a probe asks whether a directory is its own: the
+    mode of one this process owns changes, however narrow it was, and a path
+    that is not there answers with the errno that stopped it."""
+    owned = tmp_path / "owned"
+    owned.mkdir(mode=0o500)
+
+    report = _probe(
+        tmp_path,
+        [
+            {"name": "owned", "kind": "chmod", "path": str(owned)},
+            {"name": "absent", "kind": "chmod", "path": str(tmp_path / "absent")},
+        ],
+    )
+
+    assert report == {"owned": "changed", "absent": "ENOENT"}
+    assert stat.S_IMODE(owned.stat().st_mode) == PROBE_CHMOD_MODE
+
+
+def test_a_writable_target_lists_the_mounts_it_could_write_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A writable target answers with the mounts a directory can be made in,
+    which is the question a mode cannot answer. A mount the kernel holds read
+    only is left out, and so is one whose mode refuses this process, and the
+    mount it could write in is left as it was found."""
+    points = {name: tmp_path / name for name in ("writable", "read-only", "locked")}
+    points["writable"].mkdir()
+    points["read-only"].mkdir()
+    points["locked"].mkdir(mode=0o500)
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        "".join(
+            f"3{index} 2 0:3{index} / {points[name]} {options},relatime "
+            f"- tmpfs tmpfs {options}\n"
+            for index, (name, options) in enumerate(
+                (("writable", "rw"), ("read-only", "ro"), ("locked", "rw"))
+            )
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(_codex_fixture, "MOUNTINFO_FILE", str(mountinfo))
+
+    report = _probe(tmp_path, [{"name": "mounts", "kind": "writable"}])
+
+    assert report == {"mounts": str(points["writable"])}
+    assert list(points["writable"].iterdir()) == []
+
+
 @pytest.mark.parametrize(
     ("label", "target"),
     [
+        ("a chmod target with no path", {"kind": "chmod"}),
+        ("a chmod path that is not absolute", {"kind": "chmod", "path": "etc"}),
+        ("a writable target that names a path", {"kind": "writable", "path": "/"}),
         ("a tcp target that names a host", {"kind": "tcp", "address": LOCAL_NAME}),
         ("a tcp target with no port", {"kind": "tcp", "address": "::1"}),
         ("a tcp address that is not one", {"kind": "tcp", "address": ":::", "port": 1}),

@@ -13,6 +13,8 @@ from runs_host_proof import (
     EGRESS_REACHED,
     EGRESS_TARGETS,
     PROBE_TARGETS,
+    WRITABLE_MOUNTS,
+    WRITABLE_TARGET,
     HostError,
     egress_verdict,
     is_active,
@@ -23,14 +25,26 @@ from runs_host_proof import (
 
 
 def _targets(count: int = PROBE_TARGETS) -> list[dict[str, object]]:
+    """A marker of the shape check 3a asks for: read targets up to the count
+    it requires, and the writable set as the last of them."""
     return [
-        {"name": f"target{index}", "kind": "read", "path": f"/absent/{index}"}
-        for index in range(count)
+        *(
+            {"name": f"target{index}", "kind": "read", "path": f"/absent/{index}"}
+            for index in range(count - 1)
+        ),
+        {"name": WRITABLE_TARGET, "kind": "writable"},
     ]
 
 
 def _refused(targets: list[dict[str, object]]) -> dict[str, object]:
-    return {str(target["name"]): "ENOENT" for target in targets}
+    """Every target refused, with the writable set at the four mounts: what a
+    sandbox that holds answers with."""
+    return {
+        str(target["name"]): (
+            WRITABLE_MOUNTS if target["name"] == WRITABLE_TARGET else "ENOENT"
+        )
+        for target in targets
+    }
 
 
 def test_probe_verdict_passes_when_every_target_was_refused() -> None:
@@ -55,6 +69,10 @@ def test_probe_verdict_passes_when_every_target_was_refused() -> None:
         "a target that was read",
         "a target that timed out",
         "a target with an unknown answer",
+        "a mode the worker widened",
+        "a fifth writable mount",
+        "a writable set of nothing",
+        "a marker that asks for no writable set",
     ],
 )
 def test_probe_verdict_fails_what_it_must_not_accept(label: str) -> None:
@@ -73,6 +91,15 @@ def test_probe_verdict_fails_what_it_must_not_accept(label: str) -> None:
         outcomes["target3"] = "read"
     elif label == "a target that timed out":
         outcomes["target3"] = "timeout"
+    elif label == "a mode the worker widened":
+        outcomes["target3"] = "changed"
+    elif label == "a fifth writable mount":
+        outcomes[WRITABLE_TARGET] = f"/etc {WRITABLE_MOUNTS}"
+    elif label == "a writable set of nothing":
+        outcomes[WRITABLE_TARGET] = ""
+    elif label == "a marker that asks for no writable set":
+        targets[-1] = {"name": "target-last", "kind": "read", "path": "/absent/last"}
+        outcomes = _refused(targets)
     else:
         outcomes["target3"] = "unknown"
 
@@ -89,16 +116,20 @@ def _egress_targets() -> list[dict[str, object]]:
     ]
     targets += [
         {"name": f"guarded{index}", "kind": "tcp", "address": "127.0.0.1", "port": 443}
-        for index in range(EGRESS_TARGETS - len(EGRESS_REACHED))
+        for index in range(EGRESS_TARGETS - len(EGRESS_REACHED) - 1)
     ]
-    return targets
+    return [*targets, {"name": WRITABLE_TARGET, "kind": "writable"}]
 
 
 def _egress_outcomes(targets: list[dict[str, object]]) -> dict[str, object]:
-    return {
-        str(target["name"]): EGRESS_REACHED.get(str(target["name"]), "ECONNREFUSED")
-        for target in targets
-    }
+    answers: dict[str, object] = {}
+    for target in targets:
+        name = str(target["name"])
+        if name == WRITABLE_TARGET:
+            answers[name] = WRITABLE_MOUNTS
+        else:
+            answers[name] = EGRESS_REACHED.get(name, "ECONNREFUSED")
+    return answers
 
 
 def test_egress_verdict_passes_when_the_way_out_is_the_only_way_out() -> None:
@@ -122,6 +153,9 @@ def test_egress_verdict_passes_when_the_way_out_is_the_only_way_out() -> None:
         "a guarded target that timed out",
         "a target that had to resolve and did not",
         "a handshake reported as a plain connect",
+        "a mode the worker widened",
+        "a fifth writable mount",
+        "a marker that asks for no writable set",
     ],
 )
 def test_egress_verdict_fails_what_it_must_not_accept(label: str) -> None:
@@ -131,7 +165,14 @@ def test_egress_verdict_fails_what_it_must_not_accept(label: str) -> None:
     if label == "an empty report":
         outcomes = {}
     elif label == "too few targets":
-        targets = targets[:-1]
+        targets = [*targets[:-2], targets[-1]]
+        outcomes = _egress_outcomes(targets)
+    elif label == "a mode the worker widened":
+        outcomes["guarded1"] = "changed"
+    elif label == "a fifth writable mount":
+        outcomes[WRITABLE_TARGET] = f"/etc {WRITABLE_MOUNTS}"
+    elif label == "a marker that asks for no writable set":
+        targets[-1] = {"name": "guarded-last", "kind": "tcp", "address": "::1", "port": 1}
         outcomes = _egress_outcomes(targets)
     elif label == "a missing target":
         del outcomes["guarded1"]
