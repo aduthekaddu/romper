@@ -318,8 +318,13 @@ def _whole_number_in(value: object, low: int, high: int) -> bool:
     return type(value) is int and low <= value <= high
 
 
-def _check_private_db_file(fd: int, state_fd: int, name: str) -> None:
-    info = os.fstat(fd)
+def _check_private_db_file(state_fd: int, name: str) -> None:
+    """Refuse a database this user does not hold as a private single-link
+    regular file. It reads the entry and never opens the file: closing any
+    descriptor on it drops every lock this process holds on it, including the
+    one SQLite holds for each live connection, and another process's last
+    close would then delete the log under them (#77)."""
+    info = os.lstat(name, dir_fd=state_fd)
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_uid != os.geteuid()
@@ -327,12 +332,22 @@ def _check_private_db_file(fd: int, state_fd: int, name: str) -> None:
         or info.st_nlink != 1
     ):
         raise OSError("runs database must be a private single-link regular file")
-    entry = os.lstat(name, dir_fd=state_fd)
-    if not stat.S_ISREG(entry.st_mode) or (entry.st_dev, entry.st_ino) != (
-        info.st_dev,
-        info.st_ino,
-    ):
-        raise OSError("runs database path changed while opening")
+
+
+def _create_db_file(state_fd: int, name: str) -> None:
+    """Create the database file when there is none. A file this call created
+    is a new one, so closing its descriptor drops no lock a connection
+    holds."""
+    try:
+        fd = os.open(
+            name,
+            os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=state_fd,
+        )
+    except FileExistsError:
+        return
+    os.close(fd)
 
 
 def _check_sidecar(state_fd: int, name: str) -> None:
@@ -1472,22 +1487,12 @@ class RunStore:
         try:
             for sidecar in DB_SIDECARS:
                 _check_sidecar(state_fd, sidecar)
+            if prepare:
+                _create_db_file(state_fd, DATABASE)
             try:
-                db_fd = os.open(
-                    DATABASE,
-                    (os.O_CREAT if prepare else 0)
-                    | os.O_RDWR
-                    | os.O_NOFOLLOW
-                    | os.O_NONBLOCK,
-                    0o600,
-                    dir_fd=state_fd,
-                )
+                _check_private_db_file(state_fd, DATABASE)
             except FileNotFoundError:
                 raise _no_store() from None
-            try:
-                _check_private_db_file(db_fd, state_fd, DATABASE)
-            finally:
-                os.close(db_fd)
         finally:
             os.close(state_fd)
 
@@ -1562,17 +1567,9 @@ class RunStore:
             for sidecar in DB_SIDECARS:
                 _check_sidecar(state_fd, sidecar)
             try:
-                db_fd = os.open(
-                    DATABASE,
-                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                    dir_fd=state_fd,
-                )
+                _check_private_db_file(state_fd, DATABASE)
             except FileNotFoundError:
                 raise _no_store() from None
-            try:
-                _check_private_db_file(db_fd, state_fd, DATABASE)
-            finally:
-                os.close(db_fd)
         finally:
             os.close(state_fd)
 
