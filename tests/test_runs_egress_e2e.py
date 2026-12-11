@@ -325,6 +325,36 @@ def test_sandbox_resolver_is_rendered_from_the_plan(
     assert _files_holding(runs_env.local_root, RENDERED_RESOLV_CONF.encode()) == set()
 
 
+def test_a_worker_cannot_write_into_the_etc_its_way_out_needs(
+    egress_runs_env: LocalRunsEnv,
+) -> None:
+    """A way out mounts two things under `/etc`, so a worker with one has that
+    directory where a worker without one has nothing. It is no part of the
+    writable set B12 names, so nothing can be added to it, to the directory
+    the certificates are under, or to the certificates themselves."""
+    runs_env = egress_runs_env
+    _seed_probe_marker(
+        runs_env,
+        [
+            {"name": "etc", "kind": "write", "path": "/etc/romper-egress-write"},
+            {"name": "ssl", "kind": "write", "path": "/etc/ssl/romper-egress-write"},
+            {
+                "name": "certs",
+                "kind": "write",
+                "path": "/etc/ssl/certs/romper-egress-write",
+            },
+        ],
+    )
+
+    run_id = _completed_run(runs_env, "SYNTHETIC-EGRESS-ETC-READ-ONLY")
+
+    assert _probe_report(runs_env, run_id) == {
+        "etc": "EACCES",
+        "ssl": "EACCES",
+        "certs": "EROFS",
+    }
+
+
 def test_egress_helper_ends_with_the_worker(
     sandbox_binary: Path, egress_binary: Path, tmp_path: Path
 ) -> None:
