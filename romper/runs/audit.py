@@ -7,6 +7,7 @@ import os
 import stat
 from datetime import UTC, datetime
 
+from romper.runs import Caller
 from romper.runs.layout import AUDIT_FILE, RunsLayout
 
 MAX_BYTES = 10 * 1024 * 1024
@@ -120,12 +121,14 @@ class RunsAudit:
         repo: str,
         agent: str,
         prompt: str,
+        caller: Caller,
         idempotency_key: str | None = None,
     ) -> str:
         timestamp = datetime.now(UTC).isoformat()
         record: dict[str, object] = {
             "time": timestamp,
-            "actor": "local-cli",
+            "actor": caller.actor,
+            "transport": caller.transport.value,
             "action": "create",
             "outcome": "requested",
             "repo": repo,
@@ -144,11 +147,13 @@ class RunsAudit:
         agent: str,
         prompt: str,
         reason: str,
+        caller: Caller,
         idempotency_key: str | None = None,
     ) -> None:
         record: dict[str, object] = {
             "time": datetime.now(UTC).isoformat(),
-            "actor": "local-cli",
+            "actor": caller.actor,
+            "transport": caller.transport.value,
             "action": "create",
             "outcome": "denied",
             "reason": reason,
@@ -186,6 +191,7 @@ class RunsAudit:
         run_id: str,
         repo: str,
         prompt: str,
+        caller: Caller,
         idempotency_key: str | None = None,
         reason: str | None = None,
     ) -> str:
@@ -196,7 +202,8 @@ class RunsAudit:
         timestamp = datetime.now(UTC).isoformat()
         record: dict[str, object] = {
             "time": timestamp,
-            "actor": "local-cli",
+            "actor": caller.actor,
+            "transport": caller.transport.value,
             "action": action,
             "outcome": "requested" if reason is None else "denied",
         }
@@ -229,7 +236,9 @@ class RunsAudit:
         )
         return timestamp
 
-    def record_control(self, *, action: str, run_id: str, repo: str) -> str:
+    def record_control(
+        self, *, action: str, run_id: str, repo: str, caller: Caller
+    ) -> str:
         """Record a stop or an interrupt of a run before it is asked for."""
         if action not in ("stop", "interrupt"):
             raise ValueError("a control record names only stop or interrupt")
@@ -237,7 +246,8 @@ class RunsAudit:
         self.append(
             {
                 "time": timestamp,
-                "actor": "local-cli",
+                "actor": caller.actor,
+                "transport": caller.transport.value,
                 "action": action,
                 "outcome": "requested",
                 "run_id": run_id,

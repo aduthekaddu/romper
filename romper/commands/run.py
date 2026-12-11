@@ -8,21 +8,21 @@ import sys
 from pathlib import Path
 
 from romper.runs import (
+    LOCAL_CLI,
     MAX_IDEMPOTENCY_KEY_LENGTH,
     RunError,
     RunsConfig,
-    check_idempotency_key,
     credentials,
     daemon,
     egress,
     load_host_config,
     load_local_config,
+    operations,
     readiness,
-    valid_idempotency_key,
-    valid_repo_slug,
     valid_run_id,
 )
-from romper.runs.audit import RunsAudit, digest_text
+from romper.runs.audit import RunsAudit
+from romper.runs.errors import error_body
 from romper.runs.layout import (
     HOST_SECRETS_DIR,
     HOST_SETTINGS,
@@ -39,7 +39,7 @@ from romper.runs.store import (
 )
 from romper.runs.tokens import SCOPES, RunsTokens
 from romper.runs.transitions import Action
-from romper.runs.worktree import DiffTooLargeError, read_snapshot_diff
+from romper.runs.worktree import read_snapshot_diff
 
 LOCAL_ROOT_HELP = (
     "private temporary local root directory; with no --local-root the command "
@@ -468,19 +468,7 @@ def _emit_error(error: RunError, *, as_json: bool) -> int:
     # Q12: a refusal that knows the run prints all of it as JSON in either
     # mode, so the caller needs no second command.
     if as_json or error.run is not None:
-        payload: dict[str, object] = {
-            "error": error.code,
-            "message": error.message,
-        }
-        if error.run is not None:
-            payload.update(error.run)
-        if error.run_id is not None:
-            payload["run_id"] = error.run_id
-        if error.state is not None:
-            payload["state"] = error.state
-        if isinstance(error, DiffTooLargeError):
-            payload["files"] = error.files
-        print(json.dumps(payload))
+        print(json.dumps(error_body(error)))
         if not as_json:
             print(f"romper: {error.code}: {error.message}", file=sys.stderr)
     else:
@@ -750,23 +738,13 @@ def run(args: argparse.Namespace) -> int:
             return 0
 
         if args.action in ("stop", "interrupt"):
-            if not valid_run_id(args.run_id):
-                raise RunError("invalid_run_id", "run id is invalid")
             layout = _open_layout(args)
-            manager = LocalRunManager(layout)
-            repo = str(manager.show(args.run_id)["repo"])
-            try:
-                audit_time = RunsAudit(layout).record_control(
-                    action=args.action, run_id=args.run_id, repo=repo
-                )
-            except (OSError, ValueError):
-                raise RunError(
-                    "audit_unavailable",
-                    "audit log could not be written safely",
-                ) from None
             if args.action == "stop":
-                return _emit_result(manager.stop(args.run_id), as_json=args.json)
-            result = manager.interrupt(args.run_id, audit_time=audit_time)
+                return _emit_result(
+                    operations.stop(layout, run_id=args.run_id, caller=LOCAL_CLI),
+                    as_json=args.json,
+                )
+            result = operations.interrupt(layout, run_id=args.run_id, caller=LOCAL_CLI)
             turn = result["turn"]
             assert isinstance(turn, dict)
             print(
@@ -781,37 +759,14 @@ def run(args: argparse.Namespace) -> int:
             steering = args.action == "steer" or (
                 args.action == "message" and args.delivery == "steer"
             )
-            if not valid_run_id(args.run_id):
-                raise RunError("invalid_run_id", "run id is invalid")
             layout = _open_layout(args)
-            manager = LocalRunManager(layout)
-            repo = str(manager.show(args.run_id)["repo"])
-            key = args.idempotency_key
-            invalid_key = key is not None and not valid_idempotency_key(key)
-            try:
-                audit_time = RunsAudit(layout).record_turn(
-                    action="steer" if steering else args.action,
-                    run_id=args.run_id,
-                    repo=repo,
-                    prompt=args.prompt,
-                    idempotency_key=key,
-                    reason="invalid_idempotency_key" if invalid_key else None,
-                )
-            except (OSError, ValueError):
-                raise RunError(
-                    "audit_unavailable",
-                    "audit log could not be written safely",
-                ) from None
-            # The record goes first, so even a request refused before the
-            # daemon is probed leaves one.
-            if invalid_key:
-                check_idempotency_key(key)
             if steering:
-                result = manager.steer(
+                result = operations.steer(
+                    layout,
                     run_id=args.run_id,
                     prompt=args.prompt,
-                    audit_time=audit_time,
-                    idempotency_key=key,
+                    idempotency_key=args.idempotency_key,
+                    caller=LOCAL_CLI,
                 )
                 steer = result["steer"]
                 assert isinstance(steer, dict)
@@ -821,13 +776,14 @@ def run(args: argparse.Namespace) -> int:
                     else f"{args.run_id} steer {steer['seq']} {steer['state']}"
                 )
                 return 0
-            result = manager.queue_turn(
+            result = operations.queue_turn(
+                layout,
                 action=Action(args.action),
                 run_id=args.run_id,
                 prompt=args.prompt,
-                audit_time=audit_time,
+                idempotency_key=args.idempotency_key,
                 wait=args.wait,
-                idempotency_key=key,
+                caller=LOCAL_CLI,
             )
             return _emit_result(result, as_json=args.json)
 
@@ -865,77 +821,15 @@ def run(args: argparse.Namespace) -> int:
             raise RunError("unsupported_action", "unsupported run action")
 
         layout = _open_layout(args)
-        config = _load_config(args, layout)
-        repo = config.repos.get(args.repo)
-        audit = RunsAudit(layout)
-        key_valid = args.idempotency_key is None or valid_idempotency_key(
-            args.idempotency_key
-        )
-        # The worker this run would use, checked before anything is stored, so
-        # a run that could never start is refused where it was asked for.
-        not_ready: RunError | None = None
-        if repo is not None and key_valid:
-            try:
-                readiness.check_ready_to_create(layout, config, args.agent)
-            except RunError as error:
-                not_ready = error
-        try:
-            if repo is None:
-                audit_repo = (
-                    args.repo if valid_repo_slug(args.repo) else digest_text(args.repo)
-                )
-                audit.record_denied_create(
-                    repo=audit_repo,
-                    agent=args.agent,
-                    prompt=args.prompt,
-                    reason="repo_not_allowed",
-                    idempotency_key=args.idempotency_key,
-                )
-                audit_time = ""
-            elif not key_valid:
-                audit.record_denied_create(
-                    repo=repo.slug,
-                    agent=args.agent,
-                    prompt=args.prompt,
-                    reason="invalid_idempotency_key",
-                    idempotency_key=args.idempotency_key,
-                )
-                audit_time = ""
-            elif not_ready is not None:
-                audit.record_denied_create(
-                    repo=repo.slug,
-                    agent=args.agent,
-                    prompt=args.prompt,
-                    reason=not_ready.code,
-                    idempotency_key=args.idempotency_key,
-                )
-                audit_time = ""
-            else:
-                audit_time = audit.record_create(
-                    repo=repo.slug,
-                    agent=args.agent,
-                    prompt=args.prompt,
-                    idempotency_key=args.idempotency_key,
-                )
-        except (OSError, ValueError):
-            raise RunError(
-                "audit_unavailable",
-                "audit log could not be written safely",
-            ) from None
-        if repo is None:
-            raise RunError("repo_not_allowed", "repository is not allowed")
-        if not key_valid:
-            check_idempotency_key(args.idempotency_key)
-        if not_ready is not None:
-            raise not_ready
-
-        result = LocalRunManager(layout).create(
-            repo=repo,
+        result = operations.create(
+            layout,
+            _load_config(args, layout),
+            repo=args.repo,
             agent=args.agent,
             prompt=args.prompt,
-            audit_time=audit_time,
             idempotency_key=args.idempotency_key,
             wait=args.wait,
+            caller=LOCAL_CLI,
         )
         return _emit_result(result, as_json=args.json)
     except RunError as error:

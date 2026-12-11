@@ -6,6 +6,7 @@ import stat
 import tempfile
 import tomllib
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -56,6 +57,30 @@ class RunError(RuntimeError):
         self.state = state
         # The whole run, for a refusal that has one to report (Q12).
         self.run = run
+
+
+class Transport(StrEnum):
+    """The door a mutation came through. Every mutation's audit record names
+    one, so the log says which surface asked for a change."""
+
+    CLI = "cli"
+    REST = "rest"
+    MCP = "mcp"
+
+
+@dataclass(frozen=True)
+class Caller:
+    """Who asked for a mutation, and through which door. The actor scopes a
+    replay key and names the audit record: `local-cli` for the command line
+    (3A's value, unchanged) and `token:<name>` for a run token."""
+
+    actor: str
+    transport: Transport
+
+
+# The command line's own caller. There is one, because a local command has no
+# other principal to be.
+LOCAL_CLI = Caller(actor="local-cli", transport=Transport.CLI)
 
 
 @dataclass(frozen=True)

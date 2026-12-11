@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from romper.runs import (
+    LOCAL_CLI,
     THREAD_MISSING,
     RunError,
     check_idempotency_key,
@@ -52,7 +53,8 @@ DRIVEN_TURN_SQL = """
     ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END, seq
     LIMIT 1
 """
-LOCAL_CLI_ACTOR = "local-cli"
+# The command line's actor, from the one place that names it.
+LOCAL_CLI_ACTOR = LOCAL_CLI.actor
 BUSY_TIMEOUT_MS = 10_000
 BUSY_RETRY_SECONDS = 10.0
 # The scrub step never blocks the daemon's poll loop: it retries on the next one.
