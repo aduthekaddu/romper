@@ -88,6 +88,8 @@ SQLITE_HOME_ENV = "CODEX_SQLITE_HOME"
 STATE_FILE = "fake-state.db"
 TURN_COMMAND_TIMEOUT_SECONDS = 120.0
 NO_ROLLOUT_TEXT = "no rollout found"
+# With this marker every frame names a protocol version romper must refuse.
+BAD_JSONRPC_MARKER = "bad-jsonrpc"
 # The device-code block a login prints, with a placeholder host and a
 # synthetic code: nothing here is a real endpoint or a real secret.
 DEVICE_URL = "https://example.com/device"
@@ -416,6 +418,18 @@ def _run_turn(thread_id: str, asked: object, record: dict) -> None:
 
 
 def _send(payload: dict) -> None:
+    """One frame, in the envelope the pinned binary was measured to write.
+
+    Codex 0.163.0 writes no `jsonrpc` member at all (measured on HOST at
+    C15's Tier 2A: `{"id":1,"result":{...}}` and
+    `{"method":"remoteControl/status/changed","params":{...},
+    "emittedAtMs":...}`), so this stand-in writes none either. With the
+    `bad-jsonrpc` marker it names another version instead, which is the one
+    envelope romper must refuse.
+    """
+    payload = {name: value for name, value in payload.items() if name != "jsonrpc"}
+    if os.path.exists(_marker(BAD_JSONRPC_MARKER)):
+        payload = {"jsonrpc": "1.0", **payload}
     sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
     sys.stdout.flush()
 
