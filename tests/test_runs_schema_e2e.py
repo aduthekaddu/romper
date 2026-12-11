@@ -1,9 +1,11 @@
-"""Schema v2: one path builds a store or upgrades a v1 one, and it is frozen.
+"""Schema v3: one path builds a store or brings an older one forward, and it
+is frozen.
 
-A v1 store is built here from B8's own frozen DDL, not from the code under
-test, so the upgrade is read against what is really on disk. Every opener is
-checked against the one version gate: only version 2 opens, the daemon alone
-builds or migrates, and a CLI command never creates the file.
+A v1 and a v2 store are built here from the frozen DDL each had on disk, not
+from the code under test, so a migration is read against what is really there.
+Every opener is checked against the one version gate: only the current version
+opens, the daemon alone builds or migrates, and a CLI command never creates the
+file.
 """
 
 import json
@@ -25,7 +27,7 @@ from test_runs_daemon_e2e import _held_daemon_lock
 
 pytest_plugins = ["test_runs_core_e2e"]
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DATABASE = "runs.sqlite3"
 
 # B8's frozen v1 DDL, the shape a store on disk has before this upgrade.
@@ -230,6 +232,77 @@ SCHEMA_V2_SQL = {
         )
     """,
 }
+
+# Every object `sqlite_master` holds at version 3, in (type, name) order: v2's
+# objects, the two webhook tables and the indexes their keys bring.
+SCHEMA_V3_OBJECTS = tuple(
+    sorted(
+        (
+            *SCHEMA_V2_OBJECTS,
+            ("index", "sqlite_autoindex_webhook_cursor_1"),
+            ("index", "sqlite_autoindex_webhook_outbox_1"),
+            ("index", "sqlite_autoindex_webhook_outbox_2"),
+            ("table", "webhook_cursor"),
+            ("table", "webhook_outbox"),
+        )
+    )
+)
+
+# v3 adds two tables and changes no column of any other, so every other
+# object's DDL is v2's text.
+SCHEMA_V3_SQL = {
+    **SCHEMA_V2_SQL,
+    "webhook_cursor": """
+        CREATE TABLE webhook_cursor (
+            run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+            last_seq INTEGER NOT NULL
+        )
+    """,
+    "webhook_outbox": """
+        CREATE TABLE webhook_outbox (
+            delivery TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            seq INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            state TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at TEXT,
+            response_status INTEGER,
+            reason TEXT,
+            created_at TEXT NOT NULL,
+            delivered_at TEXT,
+            UNIQUE (run_id, seq)
+        )
+    """,
+}
+
+# The order a v2 store is built in: each table before the index over it.
+# `sqlite_sequence` is left out, because SQLite creates it for the AUTOINCREMENT
+# column of `turns`.
+V2_BUILD_ORDER = (
+    "runs",
+    "turns",
+    "events",
+    "idempotency_keys",
+    "steers",
+    "usage_outbox",
+    "message_keys",
+    "store_scrub",
+    "turns_one_active",
+)
+
+# The tables a v2 store holds rows in, so a migration can be checked to leave
+# every row of every one of them alone.
+V2_ROW_TABLES = (
+    "runs",
+    "turns",
+    "events",
+    "steers",
+    "usage_outbox",
+    "message_keys",
+    "idempotency_keys",
+    "store_scrub",
+)
 
 # The columns v1 holds for a run and for its turn, so the upgrade can be
 # checked to leave every one of them alone.
@@ -474,6 +547,139 @@ def _write_v1_store(runs_env: LocalRunsEnv, *, with_scope_columns: bool = True) 
     return db_path
 
 
+def _write_v2_store(runs_env: LocalRunsEnv) -> Path:
+    """Build a v2 store from the frozen v2 DDL, with a row in every table a v2
+    store keeps rows in, so the step to v3 can be read against real bytes."""
+    runs_env.state_dir.mkdir(mode=0o700, exist_ok=True)
+    db_path = runs_env.state_dir / DATABASE
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        for name in V2_BUILD_ORDER:
+            conn.execute(SCHEMA_V2_SQL[name])
+        for run in V1_RUNS.values():
+            conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, repo, agent, state, snapshot_status, resumable,
+                    worktree_ready, worktree, base_sha, revision_sha, tree_sha,
+                    created_at, started_at, finished_at, worker,
+                    adapter_thread_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'fixture', NULL)
+                """,
+                (
+                    run["run_id"],
+                    run["repo"],
+                    run["agent"],
+                    run["state"],
+                    run["snapshot_status"],
+                    run["resumable"],
+                    run["worktree_ready"],
+                    str(runs_env.local_root / "runs" / str(run["run_id"]) / "worktree"),
+                    run["base_sha"],
+                    run["revision_sha"],
+                    run["tree_sha"],
+                    AT,
+                    AT,
+                    AT,
+                ),
+            )
+            cursor = conn.execute(
+                """
+                INSERT INTO turns (
+                    run_id, seq, state, created_at, started_at, finished_at,
+                    prompt_length, prompt_sha256, delivery, revision_sha,
+                    tree_sha, snapshot_status
+                ) VALUES (?, 1, ?, ?, ?, ?, 7, ?, 'initial', ?, ?, ?)
+                """,
+                (
+                    run["run_id"],
+                    run["turn_state"],
+                    AT,
+                    AT,
+                    AT,
+                    "d" * 64,
+                    run["revision_sha"],
+                    run["tree_sha"],
+                    run["snapshot_status"],
+                ),
+            )
+            turn_id = int(cursor.lastrowid)
+            for seq, event_type, payload in (
+                (1, "run.queued", {"repo": run["repo"], "agent": run["agent"]}),
+                (2, "run.finished", {"status": run["state"]}),
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO events (
+                        run_id, seq, turn_id, type, created_at, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run["run_id"],
+                        seq,
+                        turn_id,
+                        event_type,
+                        AT,
+                        json.dumps(payload, separators=(",", ":")),
+                    ),
+                )
+            conn.execute(
+                """
+                INSERT INTO steers (
+                    run_id, seq, turn_id, state, prompt_length, prompt_sha256,
+                    created_at, settled_at
+                ) VALUES (?, 1, ?, 'delivered', 5, ?, ?, ?)
+                """,
+                (run["run_id"], turn_id, "e" * 64, AT, AT),
+            )
+            conn.execute(
+                """
+                INSERT INTO usage_outbox (
+                    event_id, run_id, turn_id, agent, model, timestamp,
+                    observed_at, input, output, cache_read, cache_write, state
+                ) VALUES (?, ?, ?, 'codex', 'synthetic', ?, ?, 1, 2, 3, 4, 'pending')
+                """,
+                (f"usage-{run['run_id']}", run["run_id"], turn_id, AT, AT),
+            )
+            conn.execute(
+                """
+                INSERT INTO message_keys (
+                    actor, run_id, key, request_sha256, action, target_seq,
+                    created_at
+                ) VALUES ('local-cli', ?, 'synthetic-key', ?, 'message', 1, ?)
+                """,
+                (run["run_id"], "f" * 64, AT),
+            )
+            conn.execute(
+                """
+                INSERT INTO idempotency_keys (
+                    actor, repo, key, request_sha256, run_id, created_at
+                ) VALUES ('local-cli', ?, ?, ?, ?, ?)
+                """,
+                (
+                    run["repo"],
+                    f"key-{run['run_id']}",
+                    "a" * 64,
+                    run["run_id"],
+                    AT,
+                ),
+            )
+        conn.execute("INSERT INTO store_scrub (id, pending) VALUES (1, 0)")
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+    finally:
+        conn.close()
+    db_path.chmod(0o600)
+    return db_path
+
+
+def _all_rows(db_path: Path) -> dict[str, list[dict[str, object]]]:
+    """Every row of every table a v2 store keeps rows in."""
+    return {table: _query(db_path, f"SELECT * FROM {table}") for table in V2_ROW_TABLES}
+
+
 def _shown(runs_env: LocalRunsEnv, run_id: str) -> dict[str, object]:
     result = runs_env.run_cli(
         "run", "show", run_id, "--local-root", str(runs_env.local_root), "--json"
@@ -573,7 +779,7 @@ def test_daemon_upgrades_a_v1_store_that_predates_the_scope_columns(
     assert [turn["seq"] for turn in _shown(runs_env, run_id)["turns"]] == [1]
 
 
-def test_daemon_builds_a_fresh_store_at_v2(
+def test_daemon_builds_a_fresh_store_at_v3(
     unserved_runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:
     """One path builds a store and upgrades a v1 one, so the two are the same
@@ -596,7 +802,7 @@ def test_daemon_builds_a_fresh_store_at_v2(
     assert _read_table_info(fresh_db) == _read_table_info(upgraded_db)
 
 
-def test_schema_v2_is_frozen(runs_env: LocalRunsEnv) -> None:
+def test_schema_v3_is_frozen(runs_env: LocalRunsEnv) -> None:
     """Changing the DDL must change the version too."""
     run_id = _start_background_run(runs_env, "SYNTHETIC-SCHEMA-FREEZE")
     completed = _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES)
@@ -604,9 +810,9 @@ def test_schema_v2_is_frozen(runs_env: LocalRunsEnv) -> None:
 
     version, objects = _read_schema(runs_env.state_dir / DATABASE)
     assert version == SCHEMA_VERSION
-    assert [(kind, name) for kind, name, _ in objects] == list(SCHEMA_V2_OBJECTS)
+    assert [(kind, name) for kind, name, _ in objects] == list(SCHEMA_V3_OBJECTS)
     assert {name: sql for _, name, sql in objects} == {
-        name: _words(SCHEMA_V2_SQL.get(name)) for _, name in SCHEMA_V2_OBJECTS
+        name: _words(SCHEMA_V3_SQL.get(name)) for _, name in SCHEMA_V3_OBJECTS
     }
 
 
@@ -730,3 +936,156 @@ def test_every_command_refuses_a_v1_store(
 
     held.wait_for_notify("READY=1")
     assert _read_schema(db_path)[0] == SCHEMA_VERSION
+
+
+def test_daemon_migrates_a_v2_store_to_v3_once(
+    unserved_runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """A v2 store becomes v3 in place: the two webhook tables arrive empty and
+    every row the store already held stays exactly as it was. A second start
+    migrates nothing again, so a row written between the two survives."""
+    runs_env = unserved_runs_env
+    db_path = _write_v2_store(runs_env)
+    before = _all_rows(db_path)
+    tables_before = _read_table_info(db_path)
+
+    first = run_daemon(runs_env.local_root, runs_env.config_path)
+    assert first.notify == "READY=1", first.output()
+
+    assert _read_schema(db_path)[0] == SCHEMA_VERSION
+    assert _all_rows(db_path) == before
+    assert _query(db_path, "PRAGMA foreign_key_check") == []
+    assert _query(db_path, "SELECT * FROM webhook_outbox") == []
+    assert _query(db_path, "SELECT * FROM webhook_cursor") == []
+    # No column of a v2 table changed, so the migration is two tables and a
+    # version.
+    after_tables = _read_table_info(db_path)
+    assert {
+        name: columns for name, columns in after_tables.items() if name in tables_before
+    } == tables_before
+    assert set(after_tables) - set(tables_before) == {
+        "webhook_cursor",
+        "webhook_outbox",
+    }
+
+    assert first.stop() == 0, first.output()
+    run_id = str(V1_RUNS["done"]["run_id"])
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO webhook_outbox (
+                delivery, run_id, seq, type, state, created_at
+            ) VALUES ('synthetic-delivery', ?, 2, 'run.finished', 'pending', ?)
+            """,
+            (run_id, AT),
+        )
+        conn.execute(
+            "INSERT INTO webhook_cursor (run_id, last_seq) VALUES (?, 2)", (run_id,)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    second = run_daemon(runs_env.local_root, runs_env.config_path)
+    assert second.notify == "READY=1", second.output()
+    assert _read_schema(db_path)[0] == SCHEMA_VERSION
+    assert [
+        row["delivery"] for row in _query(db_path, "SELECT * FROM webhook_outbox")
+    ] == ["synthetic-delivery"]
+    assert _query(db_path, "SELECT * FROM webhook_cursor") == [
+        {"run_id": run_id, "last_seq": 2}
+    ]
+
+
+def test_cli_refuses_a_v2_store_without_changing_bytes(
+    unserved_runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """While a daemon holds the lock and has not migrated yet, every command
+    refuses a v2 store and leaves its bytes and its timestamps alone."""
+    runs_env = unserved_runs_env
+    db_path = _write_v2_store(runs_env)
+    before = db_path.read_bytes()
+    before_stat = db_path.lstat()
+    observer = tmp_path / "hold-v2.jsonl"
+    release = tmp_path / "release-v2-migration"
+
+    held = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fault_launcher("hold_before_migrate", observer, release),
+        expect_ready=False,
+    )
+    run_id = str(V1_RUNS["done"]["run_id"])
+    try:
+        _wait_for_observer_line(observer, {"fault": "hold_before_migrate"})
+        commands = (
+            ("show", run_id),
+            ("list",),
+            ("events", run_id),
+            ("diff", run_id),
+            (
+                "create",
+                "--repo",
+                "scratch",
+                "--agent",
+                "codex",
+                "--prompt",
+                "SYNTHETIC-V2-GATE",
+                "--config",
+                str(runs_env.config_path),
+            ),
+            ("stop", run_id),
+            ("message", run_id, "--prompt", "SYNTHETIC-V2-GATE-TURN"),
+        )
+        for command in commands:
+            refused = runs_env.run_cli(
+                "run", *command, "--local-root", str(runs_env.local_root), "--json"
+            )
+            assert refused.returncode == 1, (command, _cli_output(refused))
+            assert json.loads(refused.stdout)["error"] == "store_unavailable", (
+                command,
+                refused.stdout,
+            )
+        assert db_path.read_bytes() == before
+        after_stat = db_path.lstat()
+        assert (after_stat.st_size, after_stat.st_mtime_ns) == (
+            before_stat.st_size,
+            before_stat.st_mtime_ns,
+        )
+    finally:
+        release.write_text("go\n", encoding="utf-8")
+
+    held.wait_for_notify("READY=1")
+    assert _read_schema(db_path)[0] == SCHEMA_VERSION
+
+
+def test_fresh_store_is_built_at_v3_in_one_transaction(
+    unserved_runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A fresh store is built and brought to v3 inside one transaction: a
+    daemon killed before that transaction commits leaves no schema at all, and
+    the next start builds the whole thing."""
+    runs_env = unserved_runs_env
+    assert not runs_env.state_dir.exists()
+    observer = tmp_path / "fresh-migration.jsonl"
+
+    killed = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fault_launcher("kill_in_migration", observer),
+        expect_ready=False,
+    )
+    assert killed.proc.wait(timeout=30) != 0, killed.output()
+    _wait_for_observer_line(observer, {"fault": "kill_in_migration"})
+
+    db_path = runs_env.state_dir / DATABASE
+    version, objects = _read_schema(db_path)
+    assert version == 0, (version, objects)
+    assert [name for _, name, _ in objects] == [], objects
+
+    retried = run_daemon(runs_env.local_root, runs_env.config_path)
+    assert retried.notify == "READY=1", retried.output()
+    version, objects = _read_schema(db_path)
+    assert version == SCHEMA_VERSION
+    assert [(kind, name) for kind, name, _ in objects] == list(SCHEMA_V3_OBJECTS)
