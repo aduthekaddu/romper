@@ -306,8 +306,8 @@ def egress_verdict(
     """C13's check: the worker reached the public internet through its way out
     and nothing else. Every target the run's own marker named was tried; the
     two outward ones answered what reaching them looks like, every other one
-    was refused, and the way out left the writable set at the five mounts a
-    sandbox allows with the lock in shared memory still to be had."""
+    was refused, the writable set was still the five mounts a sandbox allows,
+    and the lock in shared memory was still there to take."""
     named = [str(target["name"]) for target in targets]
     missing = sorted(set(named) - set(outcomes))
     extra = sorted(set(outcomes) - set(named))
