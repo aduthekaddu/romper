@@ -39,6 +39,7 @@ from test_runs_agents_sandbox_e2e import (
     PROBE_LOG_MOUNT,
     SANDBOX_COPY,
     _argv_logs,
+    _probe_argv,
     _probe_root,
     _reports,
     _tree,
@@ -472,6 +473,73 @@ def test_credential_set_and_login_replace_each_other(
     # One file throughout, with no temporary copy left behind.
     assert sorted(path.name for path in _secrets_dir(root).iterdir()) == ["codex.json"]
     assert SYNTHETIC_KEY not in _credential_path(root).read_text("utf-8")
+
+
+def _forget_the_login(log: Path) -> None:
+    """Clear what the login left in the probe log, so what a handshake after it
+    did is read on its own: its report, the helper that carried it, and the
+    argv romper built for it."""
+    (log / REPORT_FILE).unlink()
+    (log / HELPER_PID_FILE).unlink()
+    for path in log.glob("argv-*.txt"):
+        path.unlink()
+
+
+def test_an_account_handshake_runs_inside_the_workers_way_out(
+    tmp_path: Path, sandbox_binary: Path
+) -> None:
+    """An account handshake gets the worker's way out, the way a login does.
+
+    The agent reads a stored account login through the provider: with no
+    network at all its `account/read` request answers `workspace routing
+    discovery timed out` and the handshake fails (measured on HOST at C15's
+    Tier 2A). So the probe for the account kind runs inside the worker's egress
+    helper and reads the resolvers romper rendered for it, and nothing of that
+    way out outlives it.
+    """
+    root, log = _login_root(tmp_path, sandbox_binary)
+    signed_in = _run_login(root, "--json", no_uid_switch=True)
+    assert signed_in.returncode == 0, _output(signed_in)
+    _forget_the_login(log)
+
+    result = _run_agents(root, "--json", no_uid_switch=True)
+
+    assert result.returncode == 0, _output(result)
+    report = _report(result)
+    assert report["credential"] == "account"
+    # The handshake passed: the adapter is the only reason left.
+    assert report["reasons"] == ["adapter_unavailable"], _output(result)
+    helper = _helper_pid(log)
+    assert helper is not None, "the probe started no egress helper"
+    argv = _probe_argv(log)
+    # The resolver file rendered in memory, under an /etc of the sandbox's own.
+    assert "--ro-bind-data" in argv
+    assert "/etc/resolv.conf" in argv
+    # And still no run directory of its own.
+    assert "--bind-fd" not in argv
+    assert _wait_until_gone([helper]) == [], "the helper outlived the probe"
+
+
+def test_an_api_key_handshake_gets_no_way_out(
+    tmp_path: Path, sandbox_binary: Path
+) -> None:
+    """The control: an API key reaches the agent over its stdin, and the
+    account it names needs no provider, so that handshake keeps the empty
+    network namespace it was designed with and starts no helper at all."""
+    root, log = _login_root(tmp_path, sandbox_binary)
+    stored = _run_credential(root, "set", "codex", stdin=f"{SYNTHETIC_KEY}\n")
+    assert stored.returncode == 0, _output(stored)
+
+    result = _run_agents(root, "--json", no_uid_switch=True)
+
+    assert result.returncode == 0, _output(result)
+    report = _report(result)
+    assert report["credential"] == "api_key"
+    assert report["reasons"] == ["adapter_unavailable"], _output(result)
+    assert _helper_pid(log) is None, "an API key handshake started a helper"
+    argv = _probe_argv(log)
+    assert "--ro-bind-data" not in argv
+    assert _reports(log)[0]["interfaces"] == ["lo"]
 
 
 def test_account_probe_skips_login_start(tmp_path: Path, sandbox_binary: Path) -> None:
