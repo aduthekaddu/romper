@@ -19,6 +19,7 @@ from romper.runs import (
     RunError,
     SandboxConfig,
     codex,
+    egress,
     launcher,
     scopes,
     store,
@@ -194,6 +195,7 @@ def drive_turn(
     clock: MonotonicClock,
     lock_fd: int,
     sandbox: SandboxConfig | None = None,
+    egress_watch: egress.EgressWatch | None = None,
     stopping: Callable[[], bool] | None = None,
     stop_lock: AbstractContextManager[bool] | None = None,
     turn_timeout: int = DEFAULT_TURN_TIMEOUT_MINUTES,
@@ -208,14 +210,13 @@ def drive_turn(
     turn `failed` with the checkout the worker left. Returns the state the
     settle left the run in: `starting` when another turn is queued behind
     this one.
+
+    `egress_watch` says what way out this turn's worker gets, and whether the
+    rules that judge it still enforce the plan this root has. Each turn asks
+    again, because a turn that waited behind another may have waited a while.
     """
     run_dir = layout.run_dir(run_id)
     scope = start_scope(layout, runs, run_id=run_id, turn_id=turn_id, turn_seq=turn_seq)
-    launch = (
-        launcher.local_launch(sandbox)
-        if scope is None
-        else launcher.host_launch(layout, scope)
-    )
     session: codex.CodexFixtureSession | None = None
     undrained: str | None = None
     started = False
@@ -224,6 +225,14 @@ def drive_turn(
     failure: str | None = None
     outcome = TurnOutcome.COMPLETED
     try:
+        way_out = (
+            None if egress_watch is None else egress_watch.worker(egress_watch.check())
+        )
+        launch = (
+            launcher.local_launch(sandbox, way_out)
+            if scope is None
+            else launcher.host_launch(layout, scope, way_out)
+        )
         session = codex.CodexFixtureSession.start(
             worktree=run_dir / WORKTREE,
             home_dir=run_dir / HOME,
@@ -301,6 +310,9 @@ def drive_turn(
             on_started=record_started,
             on_request=record_approval,
             read_control=lambda: runs.read_control(run_id),
+            check_egress=(
+                None if egress_watch is None else egress.EgressPoll(egress_watch)
+            ),
             should_abandon=stopping,
             claim_steer=claim_steer,
             on_steer=settle_steer,
@@ -385,6 +397,10 @@ def drive_claimed_run(
         abandon_if_stopping(stopping)
         store.check_worker(claim.worker)
         launcher.check_worker_launch(layout)
+        egress_watch = egress.watch_for(layout, sandbox)
+        # Asked before a workspace exists, so a root whose rules do not
+        # enforce the plan it has now builds nothing at all.
+        egress_watch.check()
         if repo is None:
             raise RunError(
                 "repo_not_allowed", "repository is not in the run daemon's config"
@@ -460,6 +476,7 @@ def drive_claimed_run(
                 clock=clock,
                 lock_fd=lock_fd,
                 sandbox=sandbox,
+                egress_watch=egress_watch,
                 stopping=stopping,
                 stop_lock=stop_lock,
                 turn_timeout=turn_timeout,

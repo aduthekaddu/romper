@@ -445,6 +445,7 @@ class CodexFixtureSession:
         on_started: Callable[[], None] | None = None,
         on_request: Callable[[dict[str, object]], None] | None = None,
         read_control: Callable[[], Control] | None = None,
+        check_egress: Callable[[], None] | None = None,
         should_abandon: Callable[[], bool] | None = None,
         claim_steer: Callable[[], tuple[int, dict[str, int | str]] | None]
         | None = None,
@@ -466,6 +467,11 @@ class CodexFixtureSession:
         `claim_steer` for a steer the store has already marked sent and
         writes it as `turn/steer`; `on_steer` gets each reply, with None for
         delivered or the code it was rejected with.
+
+        Each poll asks `check_egress` whether the rules this worker's traffic
+        is judged by are still the ones romper wrote. It raises when they are
+        not, which fails the turn at once: a worker reaching out under rules
+        romper did not write is not given a grace to finish in.
 
         Each poll reads `read_control` once. A stop or an interrupt, or a turn
         past `turn_timeout` seconds, sends `turn/interrupt` once; a worker
@@ -529,6 +535,8 @@ class CodexFixtureSession:
 
         def control_poll() -> bool:
             abandon_poll()
+            if check_egress is not None:
+                check_egress()
             if cancel_asked():
                 return True
             send_steers()

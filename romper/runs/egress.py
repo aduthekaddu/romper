@@ -22,6 +22,7 @@ import os
 import pwd
 import re
 import subprocess
+import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,6 +38,7 @@ from romper.runs.layout import (
     HOST_RESOLV_CONF,
     RUN_USER,
     RunsLayout,
+    RunsMode,
 )
 
 Address = ipaddress.IPv4Address | ipaddress.IPv6Address
@@ -608,3 +610,35 @@ class EgressWatch:
                 "worker would have no way out at all",
             )
         return WorkerEgress(helper=helper, resolv_conf=render_resolv_conf(resolvers))
+
+
+def watch_for(layout: RunsLayout, sandbox: SandboxConfig | None) -> EgressWatch:
+    """The watch one root's workers are judged by. A host reads its own plan
+    and the rules the kernel holds; a local root has only what its config
+    named."""
+    if layout.mode is RunsMode.LOCAL:
+        return EgressWatch(sandbox=sandbox)
+    return EgressWatch(layout=layout)
+
+
+class EgressPoll:
+    """One running worker's repeated check, asked no more often than the
+    interval.
+
+    The driver polls many times a second while a turn runs, so the kernel is
+    read at most once every `WATCH_INTERVAL_SECONDS`. The first ask is due at
+    once, because the launch's own check may have been long ago on a turn that
+    waited.
+    """
+
+    def __init__(self, watch: EgressWatch) -> None:
+        self._watch = watch
+        self._interval = WATCH_INTERVAL_SECONDS
+        self._due = time.monotonic()
+
+    def __call__(self) -> None:
+        now = time.monotonic()
+        if now < self._due:
+            return
+        self._due = now + self._interval
+        self._watch.check()
