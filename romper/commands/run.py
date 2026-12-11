@@ -5,6 +5,8 @@ import json
 import os
 import re
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from romper.runs import (
@@ -414,6 +416,47 @@ def _emit_result(result: dict[str, object], *, as_json: bool) -> int:
     return 0
 
 
+@contextmanager
+def _recording_denial(
+    audit: RunsAudit, *, action: str, run_id: str, repo: str | None
+) -> Iterator[None]:
+    """Record the code a refused request was refused for, then let it exit 1.
+
+    Every refusal of a mutating request leaves a denied record beside the
+    request's own one. The denial is written after the attempt, because only
+    the attempt knows the code (3C-A1-7).
+
+    An error that carries the run's own state is how the run or the turn
+    ended, not a refusal of this request: `--wait`, `steer` and `interrupt`
+    report that after the request was accepted and stored.
+    """
+    try:
+        yield
+    except RunError as error:
+        if error.run is None:
+            try:
+                audit.record_denied(
+                    action=action, run_id=run_id, repo=repo, reason=error.code
+                )
+            except (OSError, ValueError):
+                raise RunError(
+                    "audit_unavailable", "audit log could not be written safely"
+                ) from None
+        raise
+
+
+def _run_repo(
+    manager: LocalRunManager, audit: RunsAudit, *, action: str, run_id: str
+) -> str:
+    """The repository every record of this request names.
+
+    A request for a run this host does not hold is recorded as a denial of its
+    own, so no mutating request goes unrecorded (3C-A1-pre).
+    """
+    with _recording_denial(audit, action=action, run_id=run_id, repo=None):
+        return str(manager.show(run_id)["repo"])
+
+
 def _parse_count(text: str) -> int | None:
     """Parse ASCII digits only. RunStore.events_page holds the range rules;
     19 digits reach past both of its bounds."""
@@ -609,9 +652,10 @@ def run(args: argparse.Namespace) -> int:
                 raise RunError("invalid_run_id", "run id is invalid")
             layout = _open_layout(args)
             manager = LocalRunManager(layout)
-            repo = str(manager.show(args.run_id)["repo"])
+            audit = RunsAudit(layout)
+            repo = _run_repo(manager, audit, action=args.action, run_id=args.run_id)
             try:
-                audit_time = RunsAudit(layout).record_control(
+                audit_time = audit.record_control(
                     action=args.action, run_id=args.run_id, repo=repo
                 )
             except (OSError, ValueError):
@@ -619,9 +663,12 @@ def run(args: argparse.Namespace) -> int:
                     "audit_unavailable",
                     "audit log could not be written safely",
                 ) from None
-            if args.action == "stop":
-                return _emit_result(manager.stop(args.run_id), as_json=args.json)
-            result = manager.interrupt(args.run_id, audit_time=audit_time)
+            with _recording_denial(
+                audit, action=args.action, run_id=args.run_id, repo=repo
+            ):
+                if args.action == "stop":
+                    return _emit_result(manager.stop(args.run_id), as_json=args.json)
+                result = manager.interrupt(args.run_id, audit_time=audit_time)
             turn = result["turn"]
             assert isinstance(turn, dict)
             print(
@@ -640,12 +687,14 @@ def run(args: argparse.Namespace) -> int:
                 raise RunError("invalid_run_id", "run id is invalid")
             layout = _open_layout(args)
             manager = LocalRunManager(layout)
-            repo = str(manager.show(args.run_id)["repo"])
+            audit = RunsAudit(layout)
+            recorded_action = "steer" if steering else args.action
+            repo = _run_repo(manager, audit, action=recorded_action, run_id=args.run_id)
             key = args.idempotency_key
             invalid_key = key is not None and not valid_idempotency_key(key)
             try:
-                audit_time = RunsAudit(layout).record_turn(
-                    action="steer" if steering else args.action,
+                audit_time = audit.record_turn(
+                    action=recorded_action,
                     run_id=args.run_id,
                     repo=repo,
                     prompt=args.prompt,
@@ -661,29 +710,32 @@ def run(args: argparse.Namespace) -> int:
             # daemon is probed leaves one.
             if invalid_key:
                 check_idempotency_key(key)
-            if steering:
-                result = manager.steer(
+            with _recording_denial(
+                audit, action=recorded_action, run_id=args.run_id, repo=repo
+            ):
+                if steering:
+                    result = manager.steer(
+                        run_id=args.run_id,
+                        prompt=args.prompt,
+                        audit_time=audit_time,
+                        idempotency_key=key,
+                    )
+                    steer = result["steer"]
+                    assert isinstance(steer, dict)
+                    print(
+                        json.dumps(result)
+                        if args.json
+                        else f"{args.run_id} steer {steer['seq']} {steer['state']}"
+                    )
+                    return 0
+                result = manager.queue_turn(
+                    action=Action(args.action),
                     run_id=args.run_id,
                     prompt=args.prompt,
                     audit_time=audit_time,
+                    wait=args.wait,
                     idempotency_key=key,
                 )
-                steer = result["steer"]
-                assert isinstance(steer, dict)
-                print(
-                    json.dumps(result)
-                    if args.json
-                    else f"{args.run_id} steer {steer['seq']} {steer['state']}"
-                )
-                return 0
-            result = manager.queue_turn(
-                action=Action(args.action),
-                run_id=args.run_id,
-                prompt=args.prompt,
-                audit_time=audit_time,
-                wait=args.wait,
-                idempotency_key=key,
-            )
             return _emit_result(result, as_json=args.json)
 
         if args.action == "diff":
