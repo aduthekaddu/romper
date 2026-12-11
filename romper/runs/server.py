@@ -16,6 +16,7 @@ make runs in a worker thread, so one slow read cannot stall the loop.
 """
 
 import json
+import logging
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -23,6 +24,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 import anyio
+from mcp import types
+from mcp.server.lowlevel import Server
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -38,9 +44,10 @@ from romper.runs import (
     valid_run_id,
     wakeup,
 )
-from romper.runs.authz import RunAction, authorize
+from romper.runs.authz import RunAction
 from romper.runs.errors import error_body, error_status
 from romper.runs.layout import RunsLayout
+from romper.runs.mcp_tools import TOOLS, ToolCall
 from romper.runs.sse import (
     SSE_MAX_STREAMS,
     EventStream,
@@ -50,13 +57,10 @@ from romper.runs.store import (
     EVENTS_DEFAULT_LIMIT,
     EVENTS_MAX_CURSOR,
     EVENTS_MAX_LIMIT,
-    RUN_STATES,
-    RUNS_PAGE_LIMIT,
     RunStore,
 )
 from romper.runs.tokens import Grant, RunsTokens
 from romper.runs.transitions import STEER_DELIVERY, Action, Delivery
-from romper.runs.worktree import read_snapshot_diff
 
 BASE_PATH = "/v1"
 # The grant of the request being served. The gate sets it, and a handler reads
@@ -85,6 +89,11 @@ JSON_TYPE = "application/json"
 # its own, so it is the cursor when both it and the query are sent.
 STREAM_TYPE = "text/event-stream"
 LAST_EVENT_ID = "last-event-id"
+# Where a tool client talks to this service, through the official SDK's
+# transport. The REST routes and the mount take one pair of host and origin
+# lists, so there is one guard and not two.
+MCP_PATH = "/mcp"
+MCP_METHODS = ["GET", "POST", "DELETE"]
 # How a message is delivered: behind the turns the run has, or into the turn it
 # is running now. Both words are the store's own, so one vocabulary reaches a
 # client, the command line and the rows.
@@ -307,43 +316,29 @@ def create_app(
 
         return endpoint
 
-    async def _authorized_run(action: RunAction, request: Request) -> dict[str, object]:
-        """The run a per-run route names, once its caller may act on it.
-
-        The scope is checked first, because it needs no read. Then the run is
-        resolved, and its own repository is checked: a run of another
-        repository answers `repo_not_allowed` and one that does not exist
-        answers `run_not_found`, so a caller that already holds an id can tell
-        the two apart (5.3).
-        """
-        caller = _caller()
-        authorize(caller, action, None)
-        run_id = _run_id(request)
-        run = await _in_thread(lambda: RunStore(layout).show_run(run_id))
-        authorize(caller, action, str(run["repo"]))
-        return run
-
     async def list_runs(request: Request) -> Response:
         caller = _caller()
         query = _only_query(request, LIST_FILTERS)
-        state = query.get(STATE_FILTER)
-        if state is not None and state not in RUN_STATES:
-            raise RunError("invalid_request", "state is not a run state")
-        repo = query.get(REPO_FILTER)
-        authorize(caller, RunAction.LIST, repo)
-        grant = GRANT.get()
-        page = await _in_thread(
-            lambda: RunStore(layout).list_runs(
-                repo=repo, state=state, repos=grant.repos, limit=RUNS_PAGE_LIMIT
-            )
-        )
         return JSONResponse(
-            {"runs": page.runs, "has_more": page.has_more}, headers=NO_STORE
+            await _in_thread(
+                lambda: operations.read_runs(
+                    layout,
+                    repo=query.get(REPO_FILTER),
+                    state=query.get(STATE_FILTER),
+                    caller=caller,
+                )
+            ),
+            headers=NO_STORE,
         )
 
     async def get_run(request: Request) -> Response:
+        caller = _caller()
+        run_id = _run_id(request)
         return JSONResponse(
-            await _authorized_run(RunAction.GET, request), headers=NO_STORE
+            await _in_thread(
+                lambda: operations.read_run(layout, run_id=run_id, caller=caller)
+            ),
+            headers=NO_STORE,
         )
 
     async def run_events(request: Request) -> Reply:
@@ -370,14 +365,20 @@ def create_app(
             low=1,
             high=EVENTS_MAX_LIMIT,
         )
-        run = await _authorized_run(RunAction.EVENTS, request)
-        run_id = str(run["run_id"])
-        page = await _in_thread(
-            lambda: RunStore(layout).events_page(
-                run_id, after_seq=after_seq, limit=limit
-            )
+        caller = _caller()
+        run_id = _run_id(request)
+        return JSONResponse(
+            await _in_thread(
+                lambda: operations.read_events(
+                    layout,
+                    run_id=run_id,
+                    after_seq=after_seq,
+                    limit=limit,
+                    caller=caller,
+                )
+            ),
+            headers=NO_STORE,
         )
-        return JSONResponse(page, headers=NO_STORE)
 
     async def _event_stream(request: Request) -> Reply:
         query = _only_query(request, frozenset({"after_seq"}))
@@ -390,7 +391,15 @@ def create_app(
             low=0,
             high=EVENTS_MAX_CURSOR,
         )
-        run = await _authorized_run(RunAction.EVENTS, request)
+        caller = _caller()
+        run = await _in_thread(
+            lambda: operations.authorized_run(
+                layout,
+                action=RunAction.EVENTS,
+                run_id=_run_id(request),
+                caller=caller,
+            )
+        )
         # The ticket is taken before the first read, so no event committed
         # between that read and the registration can be missed, and it is this
         # stream's claim on one of the service's slots.
@@ -407,11 +416,14 @@ def create_app(
         )
 
     async def run_diff(request: Request) -> Response:
-        run = await _authorized_run(RunAction.DIFF, request)
+        caller = _caller()
+        run_id = _run_id(request)
         # One token cannot fill the thread pool with large patches: the git
         # subprocesses a diff runs are capped for the whole app.
         async with diffs:
-            result = await _in_thread(lambda: read_snapshot_diff(layout, run))
+            result = await _in_thread(
+                lambda: operations.read_diff(layout, run_id=run_id, caller=caller)
+            )
         return JSONResponse(result, headers=NO_STORE)
 
     async def create_run(request: Request) -> Response:
@@ -542,6 +554,80 @@ def create_app(
             headers=NO_STORE,
         )
 
+    def _tool_refusal(error: RunError) -> types.CallToolResult:
+        """A refused tool call: the code and the fixed message a route would
+        answer with, and nothing else. Never the prompt, never a path."""
+        return types.CallToolResult(
+            content=[
+                types.TextContent(type="text", text=json.dumps(error_body(error)))
+            ],
+            isError=True,
+        )
+
+    mcp = Server("romper-runs")
+
+    @mcp.list_tools()
+    async def list_tools() -> list[types.Tool]:
+        return [
+            types.Tool(
+                name=name,
+                description=tool.description,
+                inputSchema=tool.arguments.model_json_schema(),
+            )
+            for name, tool in TOOLS.items()
+        ]
+
+    @mcp.call_tool(validate_input=False)
+    async def call_tool(name: str, arguments: dict):
+        """One tool call: the registry's row, then the operation it names.
+
+        The grant is the gate's, read from the context the request set, so a
+        tool and a route act for the same principal. Every refusal is an
+        error result holding the service's own body, because a tool call has
+        no status line to carry one.
+        """
+        try:
+            tool = TOOLS.get(name)
+            if tool is None:
+                raise RunError(
+                    "invalid_request", "this service has no tool of that name"
+                )
+            try:
+                values = tool.arguments.model_validate(arguments)
+            except ValidationError:
+                raise RunError(
+                    "invalid_request", "arguments are not the fields this tool takes"
+                ) from None
+            call = ToolCall(layout, config, GRANT.get().caller(Transport.MCP))
+            if tool.action is RunAction.DIFF:
+                # The same cap the diff route takes: a token cannot fill the
+                # thread pool with large patches.
+                async with diffs:
+                    result = await _in_thread(lambda: tool.call(call, values))
+            else:
+                result = await _in_thread(lambda: tool.call(call, values))
+            return [types.TextContent(type="text", text=json.dumps(result))]
+        except RunError as error:
+            return _tool_refusal(error)
+        except (OSError, ValueError):
+            return _tool_refusal(RunError("run_failed", "run operation failed"))
+
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+    )
+    sessions = StreamableHTTPSessionManager(
+        mcp, json_response=True, stateless=True, security_settings=security
+    )
+
+    class Mount:
+        """The mount the SDK's transport serves. It is inside the app, so the
+        bearer gate outside the app covers it."""
+
+        async def __call__(self, scope, receive, send) -> None:
+            await sessions.handle_request(scope, receive, send)
+
     handlers: dict[RunAction, Callable[[Request], Awaitable[Reply]]] = {
         RunAction.LIST: list_runs,
         RunAction.GET: get_run,
@@ -557,16 +643,20 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: Starlette):
         anyio.to_thread.current_default_thread_limiter().total_tokens = THREAD_LIMIT
-        yield
+        async with sessions.run():
+            yield
 
     app = Starlette(
         routes=[
-            Route(
-                f"{BASE_PATH}{route.path}",
-                _guarded(handlers[route.action], body=route.body),
-                methods=[route.method],
-            )
-            for route in ROUTES
+            *(
+                Route(
+                    f"{BASE_PATH}{route.path}",
+                    _guarded(handlers[route.action], body=route.body),
+                    methods=[route.method],
+                )
+                for route in ROUTES
+            ),
+            Route(MCP_PATH, Mount(), methods=MCP_METHODS),
         ],
         exception_handlers={
             # A path or a method the app does not serve says nothing about what
@@ -576,6 +666,7 @@ def create_app(
         },
         lifespan=lifespan,
     )
+    logging.getLogger("mcp").setLevel(logging.WARNING)
     return RunsBearerGate(app, tokens)
 
 

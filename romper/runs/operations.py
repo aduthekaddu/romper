@@ -1,10 +1,15 @@
-"""One path for every run mutation, whoever asked for it.
+"""One path for every run action, whoever asked for it.
 
 A mutation is the same sequence every time: write the audit record before
 anything happens, refuse what the request itself got wrong, then let the
 manager probe the daemon's lock and commit. The command line, a REST route and
 an MCP tool each call one function here and print or serialize what it returns,
 so the three surfaces cannot drift apart and the audit log keeps one shape.
+
+A read is the same shape without the record: the caller's scope first, because
+it needs no read at all, then the run, then the run's own repository. The two
+remote transports share these functions for the same reason they share the
+mutations, and a read writes nothing, so it leaves no audit record.
 
 Every function takes the caller, so the record names who asked and through
 which door. Nothing here opens a layout, loads a config or writes to a
@@ -32,7 +37,9 @@ from romper.runs.authz import (
 )
 from romper.runs.layout import RunsLayout
 from romper.runs.manager import Created, LocalRunManager
+from romper.runs.store import RUN_STATES, RUNS_PAGE_LIMIT, RunStore
 from romper.runs.transitions import Action, RunState
+from romper.runs.worktree import read_snapshot_diff
 
 PROMPT_TOO_LONG = "prompt_too_long"
 
@@ -53,6 +60,70 @@ def _prompt_refusal() -> RunError:
         PROMPT_TOO_LONG,
         f"prompt is longer than {MAX_PROMPT_BYTES} bytes",
     )
+
+
+def authorized_run(
+    layout: RunsLayout, *, action: RunAction, run_id: str, caller: Caller
+) -> dict[str, object]:
+    """The run a read names, once its caller may read it.
+
+    The scope is checked first, because it needs no read. Then the run is
+    resolved, and its own repository is checked: a run of another repository
+    answers `repo_not_allowed` and one that does not exist answers
+    `run_not_found`, so a caller that already holds an id can tell the two
+    apart (5.3).
+
+    It is public because an event stream resolves its run here too, and then
+    reads the events itself for as long as the connection lasts.
+    """
+    authorize(caller, action, None)
+    _check_run_id(run_id)
+    run = RunStore(layout).show_run(run_id)
+    authorize(caller, action, str(run["repo"]))
+    return run
+
+
+def read_run(layout: RunsLayout, *, run_id: str, caller: Caller) -> dict[str, object]:
+    """One run with its turns and its events, as `run show --json` prints
+    it."""
+    return authorized_run(layout, action=RunAction.GET, run_id=run_id, caller=caller)
+
+
+def read_events(
+    layout: RunsLayout, *, run_id: str, after_seq: int, limit: int, caller: Caller
+) -> dict[str, object]:
+    """One page of a run's events, as `run events --json` prints it. The
+    store holds the range each of the two numbers may take."""
+    run = authorized_run(layout, action=RunAction.EVENTS, run_id=run_id, caller=caller)
+    return RunStore(layout).events_page(
+        str(run["run_id"]), after_seq=after_seq, limit=limit
+    )
+
+
+def read_diff(layout: RunsLayout, *, run_id: str, caller: Caller) -> dict[str, object]:
+    """The file changes and the patch of a settled run, read from the trusted
+    snapshot and never from a worker's checkout."""
+    run = authorized_run(layout, action=RunAction.DIFF, run_id=run_id, caller=caller)
+    return read_snapshot_diff(layout, run)
+
+
+def read_runs(
+    layout: RunsLayout, *, repo: str | None, state: str | None, caller: Caller
+) -> dict[str, object]:
+    """One page of runs, newest first, filtered in SQL to the repositories
+    this caller may see at all. A filter outside them is `repo_not_allowed`,
+    so a caller cannot learn which repositories the host has."""
+    if state is not None and state not in RUN_STATES:
+        raise RunError("invalid_request", "state is not a run state")
+    authorize(caller, RunAction.LIST, repo)
+    grant = caller.grant
+    page = RunStore(layout).list_runs(
+        repo=repo,
+        state=state,
+        repos=None if grant is None else grant.repos,
+        limit=RUNS_PAGE_LIMIT,
+    )
+    return {"runs": page.runs, "has_more": page.has_more}
 
 
 def create(

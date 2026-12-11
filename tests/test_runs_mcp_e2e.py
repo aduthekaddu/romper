@@ -14,7 +14,6 @@ the desktop.
 import json
 
 import httpx
-from romper.runs.mcp_tools import TOOLS
 from test_runs_core_e2e import (
     TERMINAL_RUN_STATES,
     _read_audit_records,
@@ -27,6 +26,7 @@ from test_runs_rest_write_e2e import WRITER
 from test_runs_resume_e2e import _completed_run
 
 from romper.runs.authz import ACTIONS, RunAction
+from romper.runs.mcp_tools import TOOLS
 from romper.runs.server import ROUTES
 from romper.runs.tokens import SCOPE_READ, SCOPES
 
@@ -79,6 +79,15 @@ def _tool(
     [content] = result["content"]
     assert content["type"] == "text", content
     return bool(result.get("isError", False)), json.loads(content["text"])
+
+
+def _audit(rest: RestService) -> tuple[str, list[dict[str, object]]]:
+    """The audit log as it stands, or nothing at all: the first record of a
+    local root creates the file, so a test that reads before any mutation has
+    no file to read."""
+    if not rest.env.audit_log.exists():
+        return "", []
+    return _read_audit_records(rest.env.audit_log)
 
 
 def _runs(rest: RestService) -> list[dict[str, object]]:
@@ -148,7 +157,7 @@ def test_run_get_tool_returns_the_cli_json(rest: RestService) -> None:
 
 def test_run_create_tool_completes_one_run(rest: RestService) -> None:
     bearer = rest.bearer(scopes=WRITER)
-    records_before = len(_read_audit_records(rest.env.audit_log)[1])
+    records_before = len(_audit(rest)[1])
 
     refused, run = _tool(
         rest,
@@ -164,7 +173,7 @@ def test_run_create_tool_completes_one_run(rest: RestService) -> None:
     settled = _wait_for_run_state(rest.env, run_id, TERMINAL_RUN_STATES)
     assert settled["state"] == "completed", settled
 
-    raw, records = _read_audit_records(rest.env.audit_log)
+    raw, records = _audit(rest)
     assert PROMPT not in raw
     [record] = [
         one for one in records[records_before:] if one.get("action") == "create"
@@ -193,9 +202,11 @@ def test_tool_without_scope_returns_an_error_result_carrying_no_prompt_text(
     }
     assert _runs(rest) == []
     assert _worktrees(rest) == []
-    raw, records = _read_audit_records(rest.env.audit_log)
+    raw, records = _audit(rest)
     assert PROMPT not in raw
-    assert records[-1]["outcome"] == "denied(insufficient_scope)", records[-1]
+    assert records[-1]["outcome"] == "denied", records[-1]
+    assert records[-1]["reason"] == "insufficient_scope", records[-1]
+    assert records[-1]["transport"] == "mcp", records[-1]
 
 
 def test_tool_idempotency_key_replays_without_a_second_worker(
