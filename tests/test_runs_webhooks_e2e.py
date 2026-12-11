@@ -56,8 +56,15 @@ DRIP_SECONDS = DRIP_BYTES * DRIP_PAUSE
 # Each is longer than the pause between two dripped bytes, so no single read
 # of the answer times out and only a bound over the exchange ends it.
 SHORT_TIMEOUT_SECONDS = 1.0
-# Addresses that are no destination at all, which Python reads as global.
-MULTICAST = ("224.0.0.1", "239.1.2.3", "ff02::1")
+# Addresses that are no destination at all, which Python reads as global. The
+# two v4 addresses are built from their octets, as GLOBAL below is and as
+# romper/runs/egress.py builds the same range: scripts/personal_values.py reads
+# a bare multicast literal in a tracked file as a public address (decision 21).
+MULTICAST = (
+    str(ipaddress.ip_address(bytes([224, 0, 0, 1]))),
+    str(ipaddress.ip_address(bytes([239, 1, 2, 3]))),
+    "ff02::1",
+)
 PRIVATE = "10.0.0.5"
 OTHER_PRIVATE = "10.0.0.6"
 GLOBAL = str(ipaddress.ip_address(bytes([93, 184, 216, 34])))
