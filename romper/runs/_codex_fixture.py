@@ -74,6 +74,7 @@ PROBE_KINDS = frozenset(
         "text",
         "chmod",
         "writable",
+        "lock",
         "tcp",
         "abstract",
         "resolve",
@@ -480,9 +481,9 @@ def _check_probe_target(target: object) -> dict[str, object]:
             raise ValueError(f"{kind} probe target must set path alone")
         if not path.startswith("/") or "\0" in path:
             raise ValueError(f"{kind} probe target path must be absolute")
-    elif kind == "writable":
+    elif kind in ("writable", "lock"):
         if set(target) != {"name", "kind"}:
-            raise ValueError("writable probe target names no path of its own")
+            raise ValueError(f"{kind} probe target names no path of its own")
     elif kind == "tcp":
         address = target.get("address")
         if set(target) != {"name", "kind", "address", "port"}:
@@ -559,6 +560,16 @@ def _try_probe(target: dict[str, object]) -> str:
         return "changed"
     if kind == "writable":
         return " ".join(_writable_mounts())
+    if kind == "lock":
+        # A multiprocessing lock is a POSIX named semaphore, which the C
+        # library opens under /dev/shm by a name of its own: the one thing a
+        # worker needs there that a write into the directory cannot ask for.
+        # The import is here because every run of this fixture that asks for
+        # no lock would otherwise pay for it.
+        import multiprocessing
+
+        multiprocessing.Lock()
+        return "locked"
     if kind == "read":
         probe_fd = os.open(
             str(target["path"]), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK

@@ -41,9 +41,10 @@ pytest_plugins = ["test_runs_core_e2e"]
 PROBE_MARKER = "fixture-probe.json"
 PROBE_REPORT = "fixture-probe-result.json"
 # The whole writable set of a sandbox, in the order a writable probe sorts it:
-# the run's checkout, the run's home, the temporary directory and the private
-# Codex home. A worker with a way out has the same set as one without.
-WRITABLE_MOUNTS = ("/home/run", "/run/codex", "/tmp", "/work")
+# shared memory, the run's home, the private Codex home, the temporary
+# directory and the run's checkout. A worker with a way out has the same set
+# as one without.
+WRITABLE_MOUNTS = ("/dev/shm", "/home/run", "/run/codex", "/tmp", "/work")
 # The sandbox binary these tests run workers inside, and whether a host that
 # cannot run it fails instead of skipping. CI sets both.
 SANDBOX_BINARY_ENV = "ROMPER_TEST_BWRAP"
@@ -480,17 +481,17 @@ def test_bwrap_worker_cannot_write_outside_its_worktree(
     ]
 
 
-def test_bwrap_worker_writes_nowhere_but_the_four_mounts(
+def test_bwrap_worker_writes_nowhere_but_the_five_mounts(
     sandbox_runs_env: LocalRunsEnv,
 ) -> None:
     """The writable set of a sandbox is its checkout, its home, its temporary
-    directory and its Codex home, and nothing else. bubblewrap makes the
-    sandbox root and the directories a mount needs itself, and a directory it
-    made is the worker's own, so a mode on one is no guard: the worker is asked
-    to widen the mode of `/etc` before it writes there, and to write at the
-    root and in each directory bubblewrap made for a mount. The last target
-    reports every mount a directory can be made in, so a writable mount no
-    target names is caught as well."""
+    directory, its Codex home and its shared memory, and nothing else.
+    bubblewrap makes the sandbox root and the directories a mount needs
+    itself, and a directory it made is the worker's own, so a mode on one is
+    no guard: the worker is asked to widen the mode of `/etc` before it writes
+    there, and to write at the root and in each directory bubblewrap made for
+    a mount. The last target reports every mount a directory can be made in,
+    so a writable mount no target names is caught as well."""
     runs_env = sandbox_runs_env
     _seed_probe_marker(
         runs_env,
@@ -518,6 +519,33 @@ def test_bwrap_worker_writes_nowhere_but_the_four_mounts(
         "opt": "EROFS",
         "dev": "EROFS",
         "writable": " ".join(WRITABLE_MOUNTS),
+    }
+
+
+def test_bwrap_worker_shares_memory_while_dev_stays_read_only(
+    sandbox_runs_env: LocalRunsEnv,
+) -> None:
+    """A worker's ordinary programs need POSIX shared memory: a
+    multiprocessing lock, a pool built on one, a browser and many test runners
+    all open a semaphore or a segment under `/dev/shm`. So that directory is a
+    tmpfs of its own, and the worker can take a lock and write a file there,
+    while `/dev` around it is still read-only."""
+    runs_env = sandbox_runs_env
+    _seed_probe_marker(
+        runs_env,
+        [
+            {"name": "lock", "kind": "lock"},
+            {"name": "shm", "kind": "write", "path": "/dev/shm/romper-sandbox-write"},
+            {"name": "dev", "kind": "write", "path": "/dev/romper-sandbox-write"},
+        ],
+    )
+
+    run_id = _completed_run(runs_env, "SYNTHETIC-SANDBOX-SHARED-MEMORY")
+
+    assert _probe_report(runs_env, run_id) == {
+        "lock": "locked",
+        "shm": "wrote",
+        "dev": "EROFS",
     }
 
 
@@ -696,7 +724,18 @@ def test_sandbox_argv_unshares_every_namespace_and_mounts_usr_alone() -> None:
     assert {link for _, link in _option_pairs(argv, "--symlink")} <= set(
         launcher.USRMERGE_LINKS
     )
-    assert argv[-6:] == ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    # /dev/shm is a plain directory inside the /dev bubblewrap makes, so a
+    # tmpfs of its own is what keeps it writable once /dev is remounted.
+    assert argv[-8:] == [
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/dev/shm",
+        "--tmpfs",
+        "/tmp",
+    ]
     assert "/etc" not in argv
     # The run's own directories are mounted by the caller that holds them.
     assert not {"--bind", "--bind-fd", "--ro-bind-fd", "--chdir"} & set(argv)

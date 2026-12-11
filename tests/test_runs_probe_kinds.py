@@ -15,6 +15,10 @@ Two kinds answer what a worker can write: a chmod, which asks whether a
 directory is the worker's own to widen, and the writable set, which answers
 with the mounts a directory can be made in. Neither needs a sandbox either,
 so the mounts of one are read from a file the test writes.
+
+A third kind, the lock, answers whether POSIX shared memory works, which no
+path a marker names can ask: the semaphore behind a multiprocessing lock is
+opened by the C library under `/dev/shm`, by a name of its own.
 """
 
 import datetime
@@ -273,9 +277,20 @@ def test_a_writable_target_lists_the_mounts_it_could_write_in(
     assert list(points["writable"].iterdir()) == []
 
 
+def test_a_lock_target_takes_a_lock_in_shared_memory(tmp_path: Path) -> None:
+    """A lock target reports that it took a multiprocessing lock, and leaves
+    nothing behind: the semaphore it opened is unlinked while it is held, so a
+    second lock in the same place answers the same way."""
+    assert _probe(tmp_path, [{"name": "first", "kind": "lock"}]) == {"first": "locked"}
+    assert _probe(tmp_path, [{"name": "second", "kind": "lock"}]) == {
+        "second": "locked"
+    }
+
+
 @pytest.mark.parametrize(
     ("label", "target"),
     [
+        ("a lock target that names a path", {"kind": "lock", "path": "/dev/shm"}),
         ("a chmod target with no path", {"kind": "chmod"}),
         ("a chmod path that is not absolute", {"kind": "chmod", "path": "etc"}),
         ("a writable target that names a path", {"kind": "writable", "path": "/"}),
