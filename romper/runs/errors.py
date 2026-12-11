@@ -123,6 +123,9 @@ def error_body(error: RunError) -> dict[str, object]:
         body["run_id"] = error.run_id
     if error.state is not None:
         body["state"] = error.state
+    # `DiffTooLargeError` carries the file list its patch was too large to
+    # hold. It is read by attribute, so this module needs no import of the
+    # module that raises it.
     files = getattr(error, "files", None)
     if files is not None:
         body["files"] = files
