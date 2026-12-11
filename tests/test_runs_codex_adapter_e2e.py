@@ -21,7 +21,7 @@ from test_runs_private_home_e2e import _files_holding
 
 from romper.runs.layout import HOST_EGRESS_HELPER
 
-pytest_plugins = ["test_runs_core_e2e"]
+pytest_plugins = ["test_runs_core_e2e", "test_runs_sandbox_e2e", "test_runs_egress_e2e"]
 
 PRINT = "ROMPER-O4-RUN: /usr/bin/printf c16-command-output"
 ROLLOUT = "fake-thread-1.rollout.jsonl"
