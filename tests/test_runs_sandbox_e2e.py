@@ -10,6 +10,7 @@ reach anything cannot pass for isolation.
 import fcntl
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -35,6 +36,7 @@ from test_runs_core_e2e import (
 )
 
 from romper.runs import launcher
+from romper.runs.egress import WorkerEgress
 
 pytest_plugins = ["test_runs_core_e2e"]
 
@@ -374,6 +376,38 @@ def test_probe_reports_what_a_text_target_holds(runs_env: LocalRunsEnv) -> None:
     }
 
 
+def test_sandbox_refuses_new_user_namespaces(
+    sandbox_runs_env: LocalRunsEnv, sandbox_binary: Path
+) -> None:
+    # The minimal wrapper supplies CI's AppArmor profile. It leaves the
+    # user namespace limit alone so the same command can run outside romper.
+    control = subprocess.run(
+        [
+            str(sandbox_binary),
+            "--unshare-user",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/usr/bin/unshare",
+            "-U",
+            "/usr/bin/true",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=CLI_TIMEOUT_SECONDS,
+        check=False,
+    )
+    assert control.returncode == 0, control.stderr
+
+    _seed_probe_marker(sandbox_runs_env, [{"name": "userns", "kind": "userns"}])
+    run_id = _completed_run(sandbox_runs_env, "SYNTHETIC-SANDBOX-USERNS")
+
+    assert _probe_report(sandbox_runs_env, run_id) == {
+        "userns": "exit 1: unshare: unshare failed: No space left on device"
+    }
+
+
 def test_bwrap_worker_has_no_host_network(sandbox_runs_env: LocalRunsEnv) -> None:
     """A sandboxed worker has its own network namespace, so the abstract
     sockets and the listeners of the host it runs on are out of its reach."""
@@ -690,6 +724,74 @@ def _option_pairs(argv: list[str], option: str) -> list[tuple[str, str]]:
         (argv[index + 1], argv[index + 2])
         for index, part in enumerate(argv)
         if part == option
+    ]
+
+
+def test_argv_matches_the_o4_proof(monkeypatch: pytest.MonkeyPatch) -> None:
+    links = {
+        "/bin": "usr/bin",
+        "/sbin": "usr/sbin",
+        "/lib": "usr/lib",
+        "/lib64": "usr/lib64",
+    }
+    launch = launcher.WorkerLaunch(
+        bwrap=Path("/usr/bin/bwrap"),
+        egress=WorkerEgress(helper=Path("/usr/bin/slirp4netns"), resolv_conf=b""),
+    )
+    with monkeypatch.context() as recorded_host:
+        recorded_host.setattr(launcher.os.path, "islink", links.__contains__)
+        recorded_host.setattr(launcher.os, "readlink", links.__getitem__)
+        argv = launcher.worker_argv(
+            launch,
+            script=Path("/opt/fixture.py"),
+            worktree_fd=11,
+            home_fd=12,
+            auth_fd=13,
+            resolv_fd=14,
+            code_mode_host=Path("/opt/code-mode-host"),
+        )
+
+    # C15's c15-codemode/o4/argv-turn{1,2}.txt, with synthetic paths and
+    # descriptors. Its host identity wrapper and Codex command are replaced
+    # by the corresponding parts of a local fixture launch.
+    netns_launcher = Path(launcher.__file__).with_name("_netns_launcher.py")
+    assert argv == [
+        "/usr/bin/python3",
+        "-I",
+        "-B",
+        str(netns_launcher),
+        *shlex.split("""
+            --helper /usr/bin/slirp4netns
+            --helper-flag --configure
+            --helper-flag --disable-host-loopback
+            --helper-flag --disable-dns
+            --keep-fd 11 --keep-fd 12 --keep-fd 13 --keep-fd 14
+            -- /usr/bin/bwrap
+            --unshare-user --disable-userns --unshare-ipc --unshare-pid
+            --unshare-net --unshare-uts --unshare-cgroup-try
+            --die-with-parent --new-session --clearenv
+            --setenv HOME /home/run --setenv TMPDIR /tmp
+            --setenv PATH /usr/bin:/bin --setenv LC_ALL C
+            --ro-bind /usr /usr
+            --symlink usr/bin /bin --symlink usr/sbin /sbin
+            --symlink usr/lib /lib --symlink usr/lib64 /lib64
+            --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /tmp
+            --setenv CODEX_HOME /run/codex
+            --setenv CODEX_SQLITE_HOME /home/run/codex-state
+            --bind-fd 11 /work --bind-fd 12 /home/run
+            --ro-bind /opt/fixture.py /opt/romper-fixture/codex_fixture.py
+            --perms 0700 --tmpfs /run/codex
+            --dir /home/run/codex-sessions
+            --symlink /home/run/codex-sessions /run/codex/sessions
+            --ro-bind /opt/code-mode-host /opt/codex/codex-code-mode-host
+            --perms 0600 --file 13 /run/codex/auth.json
+            --tmpfs /etc --dir /etc/ssl
+            --ro-bind-data 14 /etc/resolv.conf
+            --ro-bind /etc/ssl/certs /etc/ssl/certs
+            --remount-ro /etc --remount-ro /dev --remount-ro /
+            --chdir /work
+            -- /usr/bin/python3 -I -B /opt/romper-fixture/codex_fixture.py
+        """),
     ]
 
 

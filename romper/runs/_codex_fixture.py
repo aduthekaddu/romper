@@ -76,6 +76,7 @@ PROBE_KINDS = frozenset(
         "chmod",
         "writable",
         "lock",
+        "userns",
         "tcp",
         "abstract",
         "resolve",
@@ -577,7 +578,7 @@ def _check_probe_target(target: object) -> dict[str, object]:
             raise ValueError(f"{kind} probe target must set path alone")
         if not path.startswith("/") or "\0" in path:
             raise ValueError(f"{kind} probe target path must be absolute")
-    elif kind in ("writable", "lock"):
+    elif kind in ("writable", "lock", "userns"):
         if set(target) != {"name", "kind"}:
             raise ValueError(f"{kind} probe target names no path of its own")
     elif kind == "tcp":
@@ -651,6 +652,18 @@ def _writable_mounts() -> list[str]:
 
 def _try_probe(target: dict[str, object]) -> str:
     kind = target["kind"]
+    if kind == "userns":
+        result = subprocess.run(
+            ["/usr/bin/unshare", "-U", "/usr/bin/true"],
+            capture_output=True,
+            text=True,
+            env={"LC_ALL": "C"},
+            timeout=5,
+            check=False,
+        )
+        if result.returncode == 0:
+            return "ran"
+        return f"exit {result.returncode}: {result.stderr.strip()}"
     if kind == "chmod":
         os.chmod(str(target["path"]), PROBE_CHMOD_MODE)
         return "changed"
