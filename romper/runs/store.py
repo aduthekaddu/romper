@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import stat
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -22,6 +23,7 @@ from romper.runs import (
     usage,
     valid_sha40,
     valid_thread_id,
+    wakeup,
 )
 from romper.runs.layout import DATABASE, RunsLayout, RunsMode
 from romper.runs.transitions import (
@@ -295,6 +297,22 @@ class RunsPage:
 
     runs: list[dict[str, object]]
     has_more: bool
+
+
+@dataclass(frozen=True)
+class StreamBatch:
+    """What an open event stream reads on one pass, in one snapshot.
+
+    The run's state and its events are read together, because a run's last
+    event and the state that settles it are written by one transaction: a
+    settled state with nothing after the cursor means the stream has seen the
+    whole run. `last_seq` is the run's own last event, which is what a client
+    that reconnects past the end is told.
+    """
+
+    state: str
+    last_seq: int
+    events: list[dict[str, object]]
 
 
 @dataclass(frozen=True)
@@ -1467,6 +1485,37 @@ def _prepare_schema(conn: sqlite3.Connection) -> None:
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
+# Which runs the write transaction on this thread has written an event for.
+# A transaction is one thread's, and a nested one is impossible (two write
+# transactions on one store from one thread would deadlock), so the set is
+# thread-local and the wakeups happen when the outermost one commits.
+class _Writing(threading.local):
+    """The set this thread's write transaction collects, or None outside
+    one."""
+
+    woken: set[str] | None = None
+
+
+_WRITING = _Writing()
+
+
+def _event_written(run_id: str) -> None:
+    if _WRITING.woken is not None:
+        _WRITING.woken.add(run_id)
+
+
+def _serialize_event(row: sqlite3.Row) -> dict[str, object]:
+    """One event as every surface prints it: the page, the stream and, from
+    D11, a webhook delivery. One builder, so they cannot differ."""
+    return {
+        "seq": int(row["seq"]),
+        "turn_id": row["turn_id"],
+        "type": row["type"],
+        "created_at": row["created_at"],
+        "payload": json.loads(row["payload_json"]),
+    }
+
+
 def _insert_event(
     conn: sqlite3.Connection,
     *,
@@ -1478,6 +1527,7 @@ def _insert_event(
 ) -> int:
     if event_type not in CANONICAL_EVENT_TYPES:
         raise ValueError(f"unsupported canonical event type: {event_type}")
+    _event_written(run_id)
     row = conn.execute(
         "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM events WHERE run_id = ?",
         (run_id,),
@@ -1512,6 +1562,28 @@ class RunStore:
 
     @contextmanager
     def _write_tx(self, *, prepare: bool = False) -> Iterator[sqlite3.Connection]:
+        """One write transaction, and the wakeup its commit owes a stream.
+
+        An open event stream reads its events from this store, so a wakeup
+        before the commit would show it nothing and a wakeup after a rollback
+        would be about events that do not exist. Both are avoided by waking
+        the run's streams here, once the transaction this thread opened has
+        committed. A process with no stream open does nothing but drop the
+        set.
+        """
+        woken: set[str] = set()
+        outer = _WRITING.woken
+        _WRITING.woken = woken
+        try:
+            with self._transaction(prepare=prepare) as conn:
+                yield conn
+        finally:
+            _WRITING.woken = outer
+        for run_id in sorted(woken):
+            wakeup.notify(run_id)
+
+    @contextmanager
+    def _transaction(self, *, prepare: bool = False) -> Iterator[sqlite3.Connection]:
         """One write transaction on this root's store.
 
         Only the prepare step creates the state directory and the database
@@ -3014,14 +3086,52 @@ class RunStore:
                 _serialize_turn(turn, steers.get(int(turn["turn_id"]), []))
                 for turn in turn_rows
             ],
-            [
-                {
-                    "seq": int(event["seq"]),
-                    "turn_id": event["turn_id"],
-                    "type": event["type"],
-                    "created_at": event["created_at"],
-                    "payload": json.loads(event["payload_json"]),
-                }
-                for event in event_rows
-            ],
+            [_serialize_event(event) for event in event_rows],
+        )
+
+    def stream_batch(self, run_id: str, *, after_seq: int, limit: int) -> StreamBatch:
+        """One pass of an open event stream: the run's state, its last event's
+        seq, and at most `limit` events after the cursor, in seq order.
+
+        The events are the page's own objects, built by the same function, so
+        a stream and a page cannot drift apart. A stream never reads from a
+        queue of what another writer announced: every frame it sends comes
+        from this query, so concurrent producers can neither reorder an event
+        nor hide one.
+        """
+        if not _whole_number_in(after_seq, 0, EVENTS_MAX_CURSOR):
+            raise RunError(
+                "invalid_cursor",
+                f"after_seq must be a whole number from 0 to {EVENTS_MAX_CURSOR}",
+            )
+        try:
+            with self._read_conn() as conn:
+                row = conn.execute(
+                    "SELECT state FROM runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    raise RunError("run_not_found", "run was not found")
+                last = conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) AS last_seq FROM events "
+                    "WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
+                event_rows = conn.execute(
+                    """
+                    SELECT seq, turn_id, type, created_at, payload_json
+                    FROM events
+                    WHERE run_id = ? AND seq > ?
+                    ORDER BY seq ASC
+                    LIMIT ?
+                    """,
+                    (run_id, after_seq, limit),
+                ).fetchall()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        return StreamBatch(
+            state=str(row["state"]),
+            last_seq=int(last["last_seq"]),
+            events=[_serialize_event(event) for event in event_rows],
         )

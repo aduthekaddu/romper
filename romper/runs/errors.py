@@ -59,6 +59,7 @@ HTTP_STATUS: Mapping[str, int] = {
     "audit_unavailable": 503,
     "daemon_unavailable": 503,
     "store_unavailable": 503,
+    "too_many_streams": 503,
 }
 
 # Codes no route and no tool can answer: a refusal of a command-line argument,

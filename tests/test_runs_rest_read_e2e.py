@@ -31,9 +31,10 @@ from test_runs_core_e2e import (
 )
 from test_runs_resume_e2e import _completed_run
 
-from romper.runs import load_local_config
+from romper.runs import load_local_config, wakeup
 from romper.runs.layout import RunsLayout
 from romper.runs.server import create_app
+from romper.runs.sse import close_open_streams
 from romper.runs.store import RUNS_PAGE_LIMIT
 from romper.runs.tokens import (
     SCOPE_CREATE,
@@ -167,9 +168,13 @@ def rest(rest_env: LocalRunsEnv):
             )
         finally:
             client.close()
+            # What the daemon's own shutdown does: every open stream closes
+            # before the server stops, so the thread has none to wait for.
+            close_open_streams()
             server.should_exit = True
             thread.join(timeout=START_TIMEOUT_SECONDS)
             assert not thread.is_alive(), "the run service did not stop"
+            assert wakeup.open_streams() == 0, "a stream kept its ticket"
     finally:
         listener.close()
         path.unlink(missing_ok=True)

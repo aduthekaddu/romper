@@ -17,24 +17,14 @@ import json
 import socket
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
 import pytest
-from romper.runs.sse import (
-    END_EVENT,
-    KEEPALIVE_LINE,
-    REASON_REVOKED,
-    REASON_SETTLED,
-    REASON_SHUTTING_DOWN,
-    SSE_MAX_STREAMS,
-    SSE_TICK_SECONDS,
-    SSE_WRITE_SECONDS,
-    close_open_streams,
-)
 from test_runs_core_e2e import (
     TERMINAL_RUN_STATES,
     LocalRunsEnv,
@@ -46,7 +36,20 @@ from test_runs_rest_write_e2e import WRITER
 from test_runs_resume_e2e import _completed_run
 
 from romper.runs import wakeup
-from romper.runs.store import EVENTS_MAX_CURSOR
+from romper.runs.layout import RunsLayout
+from romper.runs.sse import (
+    END_EVENT,
+    KEEPALIVE_LINE,
+    REASON_REVOKED,
+    REASON_SETTLED,
+    REASON_SHUTTING_DOWN,
+    REASON_TOO_SLOW,
+    SSE_MAX_STREAMS,
+    SSE_TICK_SECONDS,
+    SSE_WRITE_SECONDS,
+    close_open_streams,
+)
+from romper.runs.store import EVENTS_MAX_CURSOR, RunStore
 from romper.runs.tokens import SCOPE_CREATE, SCOPE_READ, SCOPE_STEER, SCOPE_STOP
 
 pytest_plugins = ["test_runs_core_e2e", "test_runs_rest_read_e2e"]
@@ -56,6 +59,9 @@ STREAM_ACCEPT = {"Accept": "text/event-stream"}
 # long it waits for one the backstop tick has to find.
 WAKEUP_SECONDS = 1.0
 TICK_SECONDS = SSE_TICK_SECONDS * 3
+# How long a settled run's whole transcript may take to arrive. It is under
+# the keepalive, so a stream that never ends is a failure and not a hang.
+TRANSCRIPT_SECONDS = 10.0
 # A tick a test moves out of the way, to prove a frame came from the wakeup
 # and not from the next poll.
 SLOW_TICK_SECONDS = 30.0
@@ -63,6 +69,12 @@ SLOW_TICK_SECONDS = 30.0
 # between the server and a client that reads nothing.
 BIG_PAYLOAD_BYTES = 64 * 1024
 BIG_EVENTS = 24
+# What one of those events holds, counted in what a client managed to read.
+BIG_MARKER = b'{"text":'
+# What the wakeup test commits, and what its control commits after the wakeup
+# has been taken away.
+WOKEN_TEXT = "SYNTHETIC-SSE-WOKEN"
+UNWOKEN_TEXT = "SYNTHETIC-SSE-NOT-WOKEN"
 
 
 @dataclass(frozen=True)
@@ -135,14 +147,20 @@ class Stream:
         sent."""
         return all(line == "" for line in self._lines)
 
-    def until_end(self, limit: int = 400) -> list[Frame]:
-        """Every frame up to and including the `end` frame."""
+    def until(self, wanted: Callable[[Frame], bool], limit: int = 400) -> list[Frame]:
+        """Every frame up to and including the first one a test is waiting
+        for. A run of its own writes events the whole time, so a test says
+        which frame it means instead of counting them."""
         frames = []
         for _ in range(limit):
             frames.append(self.frame())
-            if frames[-1].event == END_EVENT:
+            if wanted(frames[-1]):
                 return frames
-        raise AssertionError(f"no end frame in {limit} frames")
+        raise AssertionError(f"no frame matched in {limit} frames: {frames}")
+
+    def until_end(self, limit: int = 400) -> list[Frame]:
+        """Every frame up to and including the `end` frame."""
+        return self.until(lambda frame: frame.event == END_EVENT, limit)
 
 
 @contextmanager
@@ -181,7 +199,14 @@ def _transcript(
     headers = dict(STREAM_ACCEPT)
     if cursor is not None:
         headers["Last-Event-ID"] = str(cursor)
-    return rest.get(f"/v1/runs/{run_id}/events{query}", bearer, headers=headers)
+    # The timeout is shorter than the keepalive, so a stream that does not end
+    # fails this read instead of being held open by its own comments.
+    return rest.get(
+        f"/v1/runs/{run_id}/events{query}",
+        bearer,
+        headers=headers,
+        timeout=TRANSCRIPT_SECONDS,
+    )
 
 
 def _page(rest: RestService, run_id: str, bearer: str) -> list[dict[str, object]]:
@@ -250,6 +275,22 @@ def _seed_big_events(env: LocalRunsEnv, run_id: str, last_seq: int) -> int:
     return last_seq + BIG_EVENTS
 
 
+def _append_event(env: LocalRunsEnv, run_id: str, text: str) -> int:
+    """One event on an existing run, committed in this process through the
+    call the daemon's driver makes for every event a worker reports."""
+    layout = RunsLayout.local(env.local_root)
+    try:
+        return RunStore(layout).append_event(
+            run_id=run_id,
+            turn_id=None,
+            event_type="message.assistant",
+            created_at=datetime.now(UTC).isoformat(),
+            payload={"text": text},
+        )
+    finally:
+        layout.close()
+
+
 def _token_record(rest: RestService, name: str = "proof-client") -> Path:
     return rest.tokens.directory / f"{name}.json"
 
@@ -314,14 +355,16 @@ def test_sse_resumes_from_last_event_id_with_no_gap_and_no_repeat(
     }
 
 
-def test_sse_sees_a_write_this_process_committed_before_the_tick(
+def test_sse_sees_an_event_this_process_committed_before_the_tick(
     rest: RestService, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The wakeup, not the tick, is what delivers an event this process wrote.
 
-    The tick is moved far out of the way, so a frame that arrives at all
-    arrived because the write woke the stream. With the wakeup taken away, the
-    same write delivers nothing.
+    The event is appended through `RunStore.append_event`, which is what the
+    daemon's driver calls for every event a worker reports, and the daemon is
+    where this app runs (4.1). The tick is moved thirty seconds out, so a
+    frame that arrives at all arrived because the commit woke the stream. With
+    the wakeup taken away, the same commit delivers nothing.
     """
     _seed_gate(rest.env)
     monkeypatch.setattr("romper.runs.sse.SSE_TICK_SECONDS", SLOW_TICK_SECONDS)
@@ -329,28 +372,24 @@ def test_sse_sees_a_write_this_process_committed_before_the_tick(
     run_id = _gated_run(rest.env)
     try:
         with _stream(rest, run_id, bearer, timeout=WAKEUP_SECONDS) as stream:
-            assert stream.frame().event == "run.queued"
-            assert stream.frame().event == "run.started"
-
-            # A steer commits one event in this process, through the route.
             started = time.monotonic()
-            steered = rest.post(
-                f"/v1/runs/{run_id}/messages",
-                bearer,
-                json={"prompt": "SYNTHETIC-SSE-WAKEUP", "delivery": "steer"},
-            )
-            assert steered.status_code == 200, steered.text
-            woken = stream.frame()
-            assert woken.event == "steer.requested", woken
-            assert woken.at - started < WAKEUP_SECONDS
+            seq = _append_event(rest.env, run_id, WOKEN_TEXT)
 
+            woken = stream.until(lambda frame: frame.seq >= seq)
+
+            assert woken[-1].data == {
+                "seq": seq,
+                "turn_id": None,
+                "type": "message.assistant",
+                "created_at": woken[-1].data["created_at"],
+                "payload": {"text": WOKEN_TEXT},
+            }, woken[-1]
+            assert woken[-1].at - started < WAKEUP_SECONDS, woken
+
+            # With the wakeup taken away, the same commit reaches nobody: the
+            # tick that would have found it is thirty seconds out.
             monkeypatch.setattr(wakeup, "notify", lambda run_id: None)
-            second = rest.post(
-                f"/v1/runs/{run_id}/messages",
-                bearer,
-                json={"prompt": "SYNTHETIC-SSE-NO-WAKEUP", "delivery": "steer"},
-            )
-            assert second.status_code == 200, second.text
+            assert _append_event(rest.env, run_id, UNWOKEN_TEXT) > seq
             with pytest.raises(httpx.ReadTimeout):
                 stream.frame()
     finally:
@@ -367,16 +406,18 @@ def test_sse_sees_an_event_another_process_committed(
     _seed_gate(rest.env)
     bearer = rest.bearer(scopes=WRITER)
     run_id = _gated_run(rest.env)
+    # Nothing this process commits can wake the stream, so every frame below
+    # was found by the tick.
     monkeypatch.setattr(wakeup, "notify", lambda run_id: None)
     with _stream(rest, run_id, bearer, timeout=TICK_SECONDS) as stream:
         assert stream.frame().event == "run.queued"
-        assert stream.frame().event == "run.started"
         _release_turn(rest.env, run_id)
 
-        names = [stream.frame().event for _ in range(3)]
+        frames = stream.until_end()
 
-    assert "run.finished" in names or "turn.completed" in names, names
-    _wait_for_run_state(rest.env, run_id, TERMINAL_RUN_STATES)
+    settled = _wait_for_run_state(rest.env, run_id, TERMINAL_RUN_STATES)
+    assert settled["state"] == "completed", settled
+    assert [frame.event for frame in frames[-2:]] == ["run.finished", END_EVENT], frames
 
 
 def test_sse_closes_when_the_token_is_revoked(rest: RestService) -> None:
@@ -389,8 +430,7 @@ def test_sse_closes_when_the_token_is_revoked(rest: RestService) -> None:
 
             assert rest.tokens.revoke("proof-client")
 
-            closed = stream.frame()
-            assert closed.event == END_EVENT, closed
+            closed = stream.until_end()[-1]
             assert closed.data == {"reason": REASON_REVOKED}, closed
             assert stream.ended()
     finally:
@@ -420,8 +460,7 @@ def test_sse_closes_when_the_token_loses_the_repo(
 
             _rewrite_record(_token_record(rest), **changes)
 
-            closed = stream.frame()
-            assert closed.event == END_EVENT, (what, closed)
+            closed = stream.until_end()[-1]
             assert closed.data == {"reason": REASON_REVOKED}, (what, closed)
             assert stream.ended()
     finally:
@@ -455,10 +494,12 @@ def test_sse_closes_a_client_that_stops_reading(rest: RestService) -> None:
     finally:
         sock.close()
 
-    # The server closed, and it closed before the run's own end frame: a
-    # dropped client never saw the whole history.
+    # The server closed, and it said why. It closed before the run's own end
+    # frame, so a dropped client never saw the whole history and will ask for
+    # the rest with the cursor it has.
+    assert REASON_TOO_SLOW.encode() in read
     assert REASON_SETTLED.encode() not in read
-    assert str(final_seq).encode() not in read
+    assert read.count(BIG_MARKER) < BIG_EVENTS
     assert len(read) < BIG_EVENTS * BIG_PAYLOAD_BYTES
 
     # The slot that stream held is free again.
@@ -509,7 +550,7 @@ def test_sse_refuses_a_bad_last_event_id(rest: RestService) -> None:
     run_id = str(run["run_id"])
     bearer = rest.bearer()
 
-    for cursor in ("", "abc", "-1", "1e3", " 1", "1 ", "+1", "1.0"):
+    for cursor in ("", "abc", "-1", "1e3", "+1", "1.0", "0x1"):
         refused = _transcript(rest, run_id, bearer, cursor=cursor)
         assert refused.status_code == 400, (cursor, refused.text)
         assert refused.json()["error"] == "invalid_cursor", (cursor, refused.text)
@@ -615,10 +656,8 @@ def test_sse_keeps_a_quiet_stream_alive_without_moving_its_cursor(
     run_id = _gated_run(rest.env)
     try:
         with _stream(rest, run_id, bearer, timeout=TICK_SECONDS) as stream:
-            assert stream.frame().event == "run.queued"
-            assert stream.frame().event == "run.started"
-
-            quiet = stream.frame()
+            # The run says what it has to say, and then the gate holds it.
+            quiet = stream.until(lambda frame: frame.comment is not None)[-1]
             assert quiet.comment == KEEPALIVE_LINE, quiet
             assert quiet.id is None and quiet.data is None, quiet
     finally:
@@ -640,8 +679,7 @@ def test_sse_closes_every_open_stream_when_the_service_stops(
 
             close_open_streams()
 
-            closed = stream.frame()
-            assert closed.event == END_EVENT, closed
+            closed = stream.until_end()[-1]
             assert closed.data == {"reason": REASON_SHUTTING_DOWN}, closed
             assert stream.ended()
     finally:

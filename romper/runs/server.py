@@ -36,10 +36,16 @@ from romper.runs import (
     operations,
     parse_count,
     valid_run_id,
+    wakeup,
 )
 from romper.runs.authz import RunAction, authorize
 from romper.runs.errors import error_body, error_status
 from romper.runs.layout import RunsLayout
+from romper.runs.sse import (
+    SSE_MAX_STREAMS,
+    EventStream,
+    too_many_streams,
+)
 from romper.runs.store import (
     EVENTS_DEFAULT_LIMIT,
     EVENTS_MAX_CURSOR,
@@ -74,10 +80,20 @@ SCOPE_STATE = "state"
 MAX_REQUEST_BYTES = 256 * 1024
 IDEMPOTENCY_HEADER = "idempotency-key"
 JSON_TYPE = "application/json"
+# What a client asks for to get the live stream instead of one page, and the
+# header it resumes with. `Last-Event-ID` is what an `EventSource` resends on
+# its own, so it is the cursor when both it and the query are sent.
+STREAM_TYPE = "text/event-stream"
+LAST_EVENT_ID = "last-event-id"
 # How a message is delivered: behind the turns the run has, or into the turn it
 # is running now. Both words are the store's own, so one vocabulary reaches a
 # client, the command line and the rows.
 QUEUE_DELIVERY = Delivery.QUEUE.value
+
+
+# What a handler answers with: one JSON response, or the event stream, which
+# writes its frames as they are committed instead of a body.
+type Reply = Response | EventStream
 
 
 @dataclass(frozen=True)
@@ -161,10 +177,15 @@ def _only_query(request: Request, allowed: frozenset[str]) -> dict[str, str]:
 
 
 def _count(text: str, *, code: str, low: int, high: int) -> int:
-    """A whole number a client sent, by the rule the command line uses for the
-    same field. The store holds the range; this names the field's own code."""
+    """A whole number a client sent, in the range the field allows, by the
+    rule the command line uses for the same field.
+
+    The range is checked here and not left to the store, because a stream
+    reads the store after its 200 has been sent: a cursor out of range has to
+    be refused before anything is answered.
+    """
     value = parse_count(text)
-    if value is None:
+    if value is None or not low <= value <= high:
         raise RunError(code, f"value must be a whole number from {low} to {high}")
     return value
 
@@ -173,6 +194,12 @@ async def _in_thread[T](work: Callable[[], T]) -> T:
     """Every store, git and token call goes through here, so no handler blocks
     the loop that serves the other requests."""
     return await anyio.to_thread.run_sync(work)
+
+
+def _wants_stream(request: Request) -> bool:
+    """Whether this request asked for the stream. Anything else, including a
+    request with no `Accept` at all, gets the JSON page."""
+    return STREAM_TYPE in ",".join(request.headers.getlist("accept"))
 
 
 def _idempotency_key(request: Request) -> str | None:
@@ -264,8 +291,8 @@ def create_app(
         if length > MAX_REQUEST_BYTES:
             raise _Bodiless(413)
 
-    def _guarded(handler: Callable[[Request], Awaitable[Response]], *, body: bool):
-        async def endpoint(request: Request) -> Response:
+    def _guarded(handler: Callable[[Request], Awaitable[Reply]], *, body: bool):
+        async def endpoint(request: Request) -> Reply:
             try:
                 _check_headers(request, body=body)
                 return await handler(request)
@@ -319,7 +346,17 @@ def create_app(
             await _authorized_run(RunAction.GET, request), headers=NO_STORE
         )
 
-    async def run_events(request: Request) -> Response:
+    async def run_events(request: Request) -> Reply:
+        """One run's events: the page by default, the live stream for a client
+        that asks for one.
+
+        Both forms are this one route, because they answer from the same store
+        reader with the same event objects. The stream takes its cursor from
+        `Last-Event-ID` first, which is what an `EventSource` resends, and
+        reads no `limit`: it sends every event there is.
+        """
+        if _wants_stream(request):
+            return await _event_stream(request)
         query = _only_query(request, frozenset({"after_seq", "limit"}))
         after_seq = _count(
             query.get("after_seq", "0"),
@@ -341,6 +378,33 @@ def create_app(
             )
         )
         return JSONResponse(page, headers=NO_STORE)
+
+    async def _event_stream(request: Request) -> Reply:
+        query = _only_query(request, frozenset({"after_seq"}))
+        cursor = request.headers.getlist(LAST_EVENT_ID)
+        if len(cursor) > 1:
+            raise RunError("invalid_cursor", f"send one {LAST_EVENT_ID} header or none")
+        after_seq = _count(
+            cursor[0] if cursor else query.get("after_seq", "0"),
+            code="invalid_cursor",
+            low=0,
+            high=EVENTS_MAX_CURSOR,
+        )
+        run = await _authorized_run(RunAction.EVENTS, request)
+        # The ticket is taken before the first read, so no event committed
+        # between that read and the registration can be missed, and it is this
+        # stream's claim on one of the service's slots.
+        ticket = wakeup.register(str(run["run_id"]), limit=SSE_MAX_STREAMS)
+        if ticket is None:
+            raise too_many_streams()
+        return EventStream(
+            RunStore(layout),
+            tokens,
+            ticket=ticket,
+            grant=GRANT.get(),
+            repo=str(run["repo"]),
+            after_seq=after_seq,
+        )
 
     async def run_diff(request: Request) -> Response:
         run = await _authorized_run(RunAction.DIFF, request)
@@ -478,7 +542,7 @@ def create_app(
             headers=NO_STORE,
         )
 
-    handlers: dict[RunAction, Callable[[Request], Awaitable[Response]]] = {
+    handlers: dict[RunAction, Callable[[Request], Awaitable[Reply]]] = {
         RunAction.LIST: list_runs,
         RunAction.GET: get_run,
         RunAction.EVENTS: run_events,

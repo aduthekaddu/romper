@@ -156,6 +156,12 @@ class RunsTokens:
             return None
         return parse_record(name, raw)
 
+    def read(self, name: str) -> Grant | None:
+        """The grant one named record holds now, or None when it is gone or
+        fails the rules. An open stream reads its own record this way on every
+        pass, so a revoked or narrowed token reaches it within one tick."""
+        return self._read(self._path(name))
+
     def grants(self) -> list[Grant]:
         """Every record that passes the rules, by name. A refused record is
         skipped and never stops another from being read."""
