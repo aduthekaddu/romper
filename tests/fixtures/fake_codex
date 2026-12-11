@@ -3,18 +3,24 @@
 
 The readiness probe runs the binary `[runs.agents.codex]` pins, inside the run
 sandbox, and speaks the app-server handshake to it: `initialize`, then
-`account/login/start` with the stored API key, then `account/read`. No Tier 1
-machine has the pinned Codex, so these tests pin this file instead, with its
-own digest, and read back what the sandbox gave it.
+`account/login/start` with the stored API key, then `account/read`. With an
+account login stored there is no login frame: the credential is already a file
+in the Codex home. No Tier 1 machine has the pinned Codex, so these tests pin
+this file instead, with its own digest, and read back what the sandbox gave it.
+
+`login --device-auth` is the other mode: it prints a device-code block the way
+the real CLI does and writes the account file into its Codex home, which is
+what `romper run credential login` keeps.
 
 It answers only the frames the handshake sends, and only for the argv the
-plan's handshake builds; anything else exits nonzero, so a changed argv or an
-extra frame fails the test that asked for it rather than passing quietly.
+plan's handshake and login build; anything else exits nonzero, so a changed
+argv or an extra frame fails the test that asked for it rather than passing
+quietly.
 
 What it saw goes to one JSON line in `/romper-probe-log`, which exists only
 when a test binds it in: the sandbox the probe builds has no writable mount of
-the host at all. The API key reaches the line as a SHA-256 digest and a length,
-never as itself.
+the host at all. The API key and the account file reach the line as a SHA-256
+digest and a length, never as themselves.
 
 Markers in the same directory ask for one departure each:
 
@@ -23,10 +29,21 @@ Markers in the same directory ask for one departure each:
                      while the credential's hand-off is still open.
   fail-account-read  answer `account/read` with a JSON-RPC error, which is
                      what a credential Codex will not take looks like.
+  login-hold         in login mode, write `held` and wait for `release` before
+                     the account file is written, so a test can hold a login.
+  login-body         in login mode, write this marker's own bytes as the
+                     account file, which is how a test asks for output the
+                     login must refuse.
+  login-no-file      in login mode, exit 0 having written no account file.
+  login-fail         in login mode, exit nonzero, as a login the operator
+                     never finished does.
+  login-escape       in login mode, print an escape sequence and a NUL byte
+                     around the URL line, which the operator must never see.
 
 Standard library only, like every other bundled fixture.
 """
 
+import errno
 import hashlib
 import json
 import os
@@ -46,6 +63,27 @@ HOLD_MARKER = "hold-before-login"
 HELD_MARKER = "held"
 RELEASE_MARKER = "release"
 FAIL_READ_MARKER = "fail-account-read"
+LOGIN_HOLD_MARKER = "login-hold"
+LOGIN_BODY_MARKER = "login-body"
+LOGIN_NO_FILE_MARKER = "login-no-file"
+LOGIN_FAIL_MARKER = "login-fail"
+LOGIN_ESCAPE_MARKER = "login-escape"
+# The device-code block a login prints, with a placeholder host and a
+# synthetic code: nothing here is a real endpoint or a real secret.
+DEVICE_URL = "https://example.com/device"
+DEVICE_CODE = "SYNTHETIC-DEVICE-CODE"
+# What a finished login leaves in its Codex home. Every value is synthetic.
+AUTH_FILE = "auth.json"
+SYNTHETIC_AUTH = {
+    "tokens": {
+        "id_token": "SYNTHETIC-ID-TOKEN",
+        "access_token": "SYNTHETIC-ACCESS-TOKEN",
+        "refresh_token": "SYNTHETIC-REFRESH-TOKEN",
+    },
+    "last_refresh": "2026-12-11T00:00:00Z",
+}
+# What a login exits with when it was asked to fail.
+LOGIN_FAILURE_CODE = 7
 # Long enough for a test to see the hold and release it, short enough that a
 # test that never does ends instead of waiting out the suite.
 HOLD_TIMEOUT_SECONDS = 60.0
@@ -106,10 +144,50 @@ def _interfaces() -> list[str]:
         return []
 
 
+def _codex_home() -> str:
+    return os.environ.get("CODEX_HOME", "/nonexistent")
+
+
+def _auth_digest() -> dict | None:
+    """The account file this process was given, as a digest and a length. The
+    file itself never reaches the report."""
+    path = os.path.join(_codex_home(), AUTH_FILE)
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(MAX_LINE_BYTES)
+    except OSError:
+        return None
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw)}
+
+
+def _terminal() -> dict:
+    """Whether this process has a terminal of any kind. A login must have
+    none: no descriptor of its own is one, and it has no controlling terminal
+    to open either."""
+    found = {}
+    try:
+        found["tty"] = os.readlink("/proc/self/fd/0")
+    except OSError as error:
+        found["tty"] = f"errno {error.errno}"
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError as error:
+        found["dev_tty"] = errno.errorcode.get(error.errno, str(error.errno))
+    else:
+        os.close(fd)
+        found["dev_tty"] = "opened"
+    return found
+
+
 def _world() -> dict:
+    terminal = _terminal()
     return {
         "argv": sys.argv,
         "cwd": os.getcwd(),
+        "isatty": [os.isatty(fd) for fd in (0, 1, 2)],
+        "stdin": terminal["tty"],
+        "dev_tty": terminal["dev_tty"],
+        "auth": _auth_digest(),
         "env": {
             name: os.environ.get(name)
             for name in (
@@ -137,9 +215,12 @@ def _world() -> dict:
     }
 
 
-def _settings(argv: list[str]) -> dict:
-    """The `-c key=value` settings and the subcommand, or exit nonzero. The
-    real binary takes far more; the handshake sends exactly this."""
+COMMANDS = (["app-server"], ["login", "--device-auth"])
+
+
+def _settings(argv: list[str]) -> tuple[dict, list[str]]:
+    """The `-c key=value` settings and the command, or exit nonzero. The real
+    binary takes far more; the handshake and the login send exactly these."""
     settings: dict[str, str] = {}
     rest = list(argv)
     while rest and rest[0] == "-c":
@@ -148,9 +229,48 @@ def _settings(argv: list[str]) -> dict:
         key, value = rest[1].split("=", 1)
         settings[key] = value
         rest = rest[2:]
-    if rest != ["app-server"]:
+    if rest not in COMMANDS:
         sys.exit(f"fake_codex: unexpected arguments: {rest}")
-    return settings
+    return settings, rest
+
+
+def _login(settings: dict, held: list) -> int:
+    """The device-code login, as the real CLI runs it with
+    `cli_auth_credentials_store=file`: print the URL and the code for the
+    operator, wait for them, then write the account file into the Codex home.
+
+    Nothing of the account file is printed: the only way out of the sandbox
+    for it is the file itself, which romper copies from a pipe.
+    """
+    if settings.get("cli_auth_credentials_store") != "file":
+        sys.exit(f"fake_codex: a login needs the file store: {settings}")
+    if os.path.exists(_marker(LOGIN_ESCAPE_MARKER)):
+        # An escape sequence, a NUL byte and a line that must arrive whole.
+        sys.stdout.buffer.write(b"\x1b[31mred\x1b[0m\x00")
+        sys.stdout.buffer.flush()
+    print(f"Open {DEVICE_URL} and enter the code {DEVICE_CODE}", flush=True)
+    print("waiting for the browser", file=sys.stderr, flush=True)
+    if os.path.exists(_marker(LOGIN_HOLD_MARKER)):
+        held[0] = True
+        _hold()
+    if os.path.exists(_marker(LOGIN_FAIL_MARKER)):
+        print("login was not completed", file=sys.stderr, flush=True)
+        return LOGIN_FAILURE_CODE
+    if os.path.exists(_marker(LOGIN_NO_FILE_MARKER)):
+        return 0
+    body = SYNTHETIC_AUTH
+    path = os.path.join(_codex_home(), AUTH_FILE)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        if os.path.exists(_marker(LOGIN_BODY_MARKER)):
+            with open(_marker(LOGIN_BODY_MARKER), "rb") as handle:
+                os.write(fd, handle.read())
+        else:
+            os.write(fd, (json.dumps(body) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    print("signed in", flush=True)
+    return 0
 
 
 def _hold() -> None:
@@ -191,14 +311,26 @@ def _on_sigterm(signum: object, frame: object) -> None:
 
 def main() -> int:
     signal.signal(signal.SIGTERM, _on_sigterm)
-    settings = _settings(sys.argv[1:])
+    settings, command = _settings(sys.argv[1:])
     seen: list[dict] = []
     held = [False]
+    status = 0
     try:
-        _serve(seen, held)
+        if command[0] == "login":
+            status = _login(settings, held)
+        else:
+            _serve(seen, held)
     finally:
-        _report({"settings": settings, "frames": seen, "held": held[0], **_world()})
-    return 0
+        _report(
+            {
+                "settings": settings,
+                "command": command,
+                "frames": seen,
+                "held": held[0],
+                **_world(),
+            }
+        )
+    return status
 
 
 def _serve(seen: list[dict], held: list[bool]) -> None:

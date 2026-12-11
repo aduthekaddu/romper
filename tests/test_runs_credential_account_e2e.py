@@ -163,9 +163,7 @@ def test_credential_login_refuses_a_binary_the_digest_does_not_name(
     """The digest is checked before anything else a login needs, so a binary
     that is not the pinned one is refused on a root that could otherwise start
     no sandbox either: the refusal names the binary, not the sandbox."""
-    root, _ = _agents_root(
-        tmp_path / "root", _agents_table(binary_sha256="f" * 64)
-    )
+    root, _ = _agents_root(tmp_path / "root", _agents_table(binary_sha256="f" * 64))
 
     result = _run_login(root, "--json")
 
