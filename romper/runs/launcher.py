@@ -4,10 +4,18 @@ Without a sandbox the worker runs as the caller, in its own process group, with
 the run's directories where they live. With one it runs inside bubblewrap: its
 own user, IPC, PID, network, UTS and cgroup namespaces, a read-only /usr, and
 only two directories of the host, its own checkout and its own home, mounted
-from descriptors the caller already holds. The sandbox has no network at all
-in 3B, so no abstract socket, no loopback listener and no address of the host
-is in a worker's reach. A path name socket needs no network, so the one host
-directory the sandbox mounts is checked for sockets before a host run starts.
+from descriptors the caller already holds. The sandbox's network namespace is
+its own and starts empty, so no abstract socket, no loopback listener and no
+address of the host is in a worker's reach. A path name socket needs no
+network, so the one host directory the sandbox mounts is checked for sockets
+before a host run starts.
+
+A root that configures a way out gives the worker one: a helper beside the
+sandbox carries its traffic, and a resolver file rendered in memory names who
+answers. The helper runs as the worker's own account in the host's namespace,
+so the firewall judges its sockets like any other of that account, and it is
+attached before the worker can send a byte. Without that configuration a
+worker still has no network at all.
 
 Each worker's Codex home is a tmpfs of its own sandbox, so a credential and
 whatever Codex writes beside it end with the sandbox. Only the thread rollouts
@@ -30,14 +38,28 @@ import shutil
 import stat
 import subprocess
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from romper.runs import RunError, SandboxConfig, scopes
+from romper.runs.egress import HELPER_FLAGS, WorkerEgress
 from romper.runs.layout import HOME_MOUNT, WORKTREE_MOUNT, RunsLayout, RunsMode
 
 FIXTURE_MOUNT = "/opt/romper-fixture/codex_fixture.py"
 WALKER_MOUNT = "/opt/romper-walker/walker.py"
+# Where a worker reads its resolvers, and the certificate store it checks a
+# public name against. The resolver file is rendered in memory and reaches no
+# disk; the store is the host's own, read only.
+# Neither directory is part of the writable set, so both are made read only.
+ETC_MOUNT = "/etc"
+RESOLV_CONF_MOUNT = f"{ETC_MOUNT}/resolv.conf"
+SSL_DIR = f"{ETC_MOUNT}/ssl"
+SSL_CERTS_DIR = f"{SSL_DIR}/certs"
+# The launcher that attaches a worker's egress helper to its sandbox. It runs
+# outside the sandbox, as the run account, so it is read from romper's own
+# installed tree next to this module.
+_NETNS_LAUNCHER = Path(__file__).resolve().with_name("_netns_launcher.py")
 # The uid switch. setpriv runs as root, drops every supplementary group, sets
 # the gid and then the uid, clears the inheritable capabilities and sets
 # NO_NEW_PRIVS, which still allows the AppArmor transition out of unconfined.
@@ -71,6 +93,12 @@ CODEX_SQLITE_HOME = f"{HOME_MOUNT}/codex-state"
 # A sandbox that mounts /usr needs the usrmerge links as well, because the ELF
 # interpreter of every /usr binary is named under /lib64.
 USRMERGE_LINKS = ("/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32")
+# bubblewrap makes the sandbox root and its /dev itself, and a directory it
+# makes belongs to the worker, which can widen any mode it was given. So both
+# are remounted read only, after every other mount is in place: a remount
+# reaches one mount alone, which leaves the five writable mounts writable and
+# every directory bubblewrap made along the way read only.
+SANDBOX_REMOUNTS = ("--remount-ro", "/dev", "--remount-ro", "/")
 SANDBOX_ENV = {
     "HOME": HOME_MOUNT,
     "TMPDIR": "/tmp",
@@ -123,19 +151,31 @@ class WorkerLaunch:
     bwrap: Path
     scope: scopes.ScopeRecord | None = None
     run_ids: tuple[int, int] | None = None
+    egress: WorkerEgress | None = None
 
     def __post_init__(self) -> None:
         if (self.scope is None) != (self.run_ids is None):
             raise ValueError("only a host launch has a scope and a run account")
 
 
-def local_launch(sandbox: SandboxConfig | None) -> WorkerLaunch | None:
-    return None if sandbox is None else WorkerLaunch(bwrap=sandbox.bwrap)
+def local_launch(
+    sandbox: SandboxConfig | None, egress: WorkerEgress | None = None
+) -> WorkerLaunch | None:
+    if sandbox is None:
+        return None
+    return WorkerLaunch(bwrap=sandbox.bwrap, egress=egress)
 
 
-def host_launch(layout: RunsLayout, scope: scopes.ScopeRecord) -> WorkerLaunch:
+def host_launch(
+    layout: RunsLayout,
+    scope: scopes.ScopeRecord,
+    egress: WorkerEgress | None = None,
+) -> WorkerLaunch:
     return WorkerLaunch(
-        bwrap=layout.sandbox_binary, scope=scope, run_ids=run_ids(layout)
+        bwrap=layout.sandbox_binary,
+        scope=scope,
+        run_ids=run_ids(layout),
+        egress=egress,
     )
 
 
@@ -286,8 +326,32 @@ def sandbox_argv(bwrap: Path) -> list[str]:
     for link in USRMERGE_LINKS:
         if os.path.islink(link):
             argv += ["--symlink", os.readlink(link), link]
-    argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    # /dev/shm is a plain directory inside the /dev bubblewrap makes, so the
+    # remount below would leave it read only and a worker's ordinary programs
+    # with no POSIX shared memory. A tmpfs of its own keeps it writable,
+    # because a remount reaches one mount alone.
+    argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/dev/shm"]
+    argv += ["--tmpfs", "/tmp"]
     return argv
+
+
+def netns_argv(egress: WorkerEgress, keep_fds: Sequence[int]) -> list[str]:
+    """The launcher that attaches a worker's way out, and what it starts the
+    helper with. It spawns bubblewrap itself, so every descriptor the sandbox
+    mounts from has to travel through it by name."""
+    argv = [
+        SANDBOX_PYTHON,
+        "-I",
+        "-B",
+        str(_NETNS_LAUNCHER),
+        "--helper",
+        str(egress.helper),
+    ]
+    for flag in HELPER_FLAGS:
+        argv += ["--helper-flag", flag]
+    for fd in keep_fds:
+        argv += ["--keep-fd", str(fd)]
+    return [*argv, "--"]
 
 
 def worker_argv(
@@ -297,13 +361,21 @@ def worker_argv(
     worktree_fd: int,
     home_fd: int,
     auth_fd: int | None = None,
+    resolv_fd: int | None = None,
+    keep_fds: Sequence[int] = (),
 ) -> list[str]:
     """How one sandboxed worker runs. Its checkout and its home are mounted
     from descriptors the caller already holds, and the bundled fixture is
     mounted read-only; nothing else of the host is in its reach. Its Codex
     home is a tmpfs, with a credential copied in from `auth_fd` when the
     launch carries one. A host launch wraps the same sandbox in its own scope
-    and drops to the run account first."""
+    and drops to the run account first.
+
+    A launch with a way out mounts its resolver file from `resolv_fd` and the
+    host's certificate store read-only, and runs inside the netns launcher,
+    which starts the helper. `keep_fds` names the descriptors the worker
+    inherits that no mount names, the run's worker lock, because that launcher
+    spawns bubblewrap and would otherwise close them."""
     inner = [
         *sandbox_argv(launch.bwrap),
         "--setenv",
@@ -335,7 +407,35 @@ def worker_argv(
     ]
     if auth_fd is not None:
         inner += ["--perms", "0600", "--file", str(auth_fd), CODEX_AUTH_FILE]
+    if launch.egress is not None:
+        if resolv_fd is None:
+            raise RunError(
+                "egress_unavailable",
+                "a worker with a way out needs the resolver file its way out "
+                "was rendered with",
+            )
+        # The two mounts below are under /etc, so bubblewrap needs that
+        # directory and the one the certificates are under. Both are the
+        # worker's own, because bubblewrap made them, so the /etc that holds
+        # them is remounted read only once its two mounts are in place. That
+        # remount is the whole guard: a mode would leave them the worker's to
+        # widen, and once /etc is read only no mode can be widened at all.
+        inner += [
+            "--tmpfs",
+            ETC_MOUNT,
+            "--dir",
+            SSL_DIR,
+            "--ro-bind-data",
+            str(resolv_fd),
+            RESOLV_CONF_MOUNT,
+            "--ro-bind",
+            SSL_CERTS_DIR,
+            SSL_CERTS_DIR,
+            "--remount-ro",
+            ETC_MOUNT,
+        ]
     inner += [
+        *SANDBOX_REMOUNTS,
         "--chdir",
         WORKTREE_MOUNT,
         "--",
@@ -344,6 +444,15 @@ def worker_argv(
         "-B",
         FIXTURE_MOUNT,
     ]
+    if launch.egress is not None:
+        mounted = [worktree_fd, home_fd, auth_fd, resolv_fd]
+        inner = [
+            *netns_argv(
+                launch.egress,
+                [*(fd for fd in mounted if fd is not None), *keep_fds],
+            ),
+            *inner,
+        ]
     if launch.scope is None or launch.run_ids is None:
         return inner
     return scopes.launch_argv(launch.scope, [*setpriv_argv(launch.run_ids), *inner])
@@ -379,6 +488,7 @@ def walker_argv(
         "--ro-bind",
         str(script),
         WALKER_MOUNT,
+        *SANDBOX_REMOUNTS,
         "--chdir",
         WORKTREE_MOUNT,
         "--",
@@ -426,10 +536,10 @@ def _popen(
         raise RunError("worker_failed", "could not launch codex fixture") from None
 
 
-def _memfd_holding(content: bytes) -> int:
+def _memfd_holding(content: bytes, name: str) -> int:
     """A memfd that holds these bytes, read from its start. It has no path,
     so the bytes reach no disk."""
-    fd = os.memfd_create("romper-codex-auth", os.MFD_CLOEXEC)
+    fd = os.memfd_create(name, os.MFD_CLOEXEC)
     try:
         view = memoryview(content)
         while view:
@@ -488,9 +598,16 @@ def start_worker(
         opened.append(worktree_fd)
         home_fd = _open_worker_dir(home_dir)
         opened.append(home_fd)
-        auth_fd = None if auth_file is None else _memfd_holding(auth_file)
-        if auth_fd is not None:
+        auth_fd = None
+        if auth_file is not None:
+            auth_fd = _memfd_holding(auth_file, "romper-codex-auth")
             opened.append(auth_fd)
+        resolv_fd = None
+        if sandbox.egress is not None:
+            resolv_fd = _memfd_holding(
+                sandbox.egress.resolv_conf, "romper-worker-resolv"
+            )
+            opened.append(resolv_fd)
         return _popen(
             worker_argv(
                 sandbox,
@@ -498,6 +615,8 @@ def start_worker(
                 worktree_fd=worktree_fd,
                 home_fd=home_fd,
                 auth_fd=auth_fd,
+                resolv_fd=resolv_fd,
+                keep_fds=(lock_fd,),
             ),
             cwd=None,
             env={} if sandbox.scope is None else dict(HOST_LAUNCH_ENV),

@@ -523,3 +523,51 @@ def _outcome_of(call: Callable[..., object], *args: object) -> str:
     except RunError as error:
         return error.code
     return "accepted"
+
+
+def test_config_refuses_a_sandbox_way_out_that_is_half_named(
+    local_root: Path,
+) -> None:
+    """`[runs.sandbox]` egress and resolver are one way out, so one without the
+    other is refused with the key named, and so is a resolver that is not a
+    plain address or an egress path that is not absolute. Nothing is stored."""
+    repo = local_root / "repos" / "scratch"
+    _seed_scratch_repo(repo, ceiling=local_root)
+    repo_keys = {"path": str(repo), "base_ref": "refs/heads/main"}
+
+    def write(table: str) -> Path:
+        config = _write_config(local_root, {"scratch": repo_keys})
+        config.write_text(
+            f'{config.read_text("utf-8")}\n[runs.sandbox]\nbwrap = "/usr/bin/bwrap"\n{table}',
+            encoding="utf-8",
+        )
+        return config
+
+    refused = {
+        "a helper with no resolver": 'egress = "/usr/bin/slirp4netns"\n',
+        "a resolver with no helper": 'resolver = "10.0.0.53"\n',
+        "a relative helper": 'egress = "slirp4netns"\nresolver = "10.0.0.53"\n',
+        "a resolver that is a name": (
+            'egress = "/usr/bin/slirp4netns"\nresolver = "dns.example.com"\n'
+        ),
+        "a resolver with a prefix": (
+            'egress = "/usr/bin/slirp4netns"\nresolver = "10.0.0.53/32"\n'
+        ),
+        "a key of its own": (
+            'egress = "/usr/bin/slirp4netns"\nresolver = "10.0.0.53"\nhelper = "x"\n'
+        ),
+    }
+    outcomes: dict[str, object] = {}
+    for label, table in refused.items():
+        result, payload = _create(local_root, write(table), "scratch")
+        message = payload.get("message")
+        outcomes[label] = {
+            "returncode": result.returncode,
+            "error": payload.get("error"),
+            "names the table": isinstance(message, str) and "runs.sandbox" in message,
+        }
+    assert outcomes == {
+        label: {"returncode": 1, "error": "invalid_config", "names the table": True}
+        for label in refused
+    }
+    _assert_no_run_state(local_root)

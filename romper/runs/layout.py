@@ -85,11 +85,22 @@ _HOST_CGROUP_PARTS = ("sys", "fs", "cgroup")
 # The only host directory a worker's sandbox mounts.
 _USR_DIR = "usr"
 _HOST_SECRETS_PARTS = ("etc", "romper", "secrets")
-# A real host's own two paths, for help text, documentation, and the installer
+# The egress helper B16's run step installs, and the two commands and one file
+# the worker egress plan is read from. A sandboxed worker's only way out is the
+# helper, and the plan is what the loaded rules are checked against.
+_HOST_EGRESS_HELPER_PARTS = ("usr", "bin", "slirp4netns")
+_HOST_NFT_PARTS = ("usr", "sbin", "nft")
+_HOST_IP_PARTS = ("usr", "sbin", "ip")
+_HOST_RESOLV_CONF_PARTS = ("run", "systemd", "resolve", "resolv.conf")
+# A real host's own paths, for help text, documentation, and the installer
 # helpers that run before the host has a run state directory. Every other
 # caller reads the path it uses from its own layout.
 HOST_SECRETS_DIR = Path("/").joinpath(*_HOST_SECRETS_PARTS, RUNS_SECRETS_DIR)
 HOST_SETTINGS = Path("/").joinpath(*_HOST_SETTINGS_PARTS)
+HOST_IP_BINARY = Path("/").joinpath(*_HOST_IP_PARTS)
+HOST_NFT_BINARY = Path("/").joinpath(*_HOST_NFT_PARTS)
+HOST_EGRESS_HELPER = Path("/").joinpath(*_HOST_EGRESS_HELPER_PARTS)
+HOST_RESOLV_CONF = Path("/").joinpath(*_HOST_RESOLV_CONF_PARTS)
 
 
 class RunsMode(Enum):
@@ -399,6 +410,30 @@ class RunsLayout:
         Only this copy carries the AppArmor profile that lets it create a user
         namespace, and only root and the run account may run it."""
         return self.root.joinpath(*_HOST_SANDBOX_PARTS)
+
+    @property
+    def egress_helper(self) -> Path:
+        """The helper that carries a host worker's traffic out of its own
+        network namespace (host mode only). It runs as the run account, so
+        every socket it opens is judged by the rules that judge the account."""
+        return self.root.joinpath(*_HOST_EGRESS_HELPER_PARTS)
+
+    @property
+    def nft_binary(self) -> Path:
+        """What the loaded firewall ruleset is read with (host mode only), so
+        the plan a launch is checked against is the one the kernel holds."""
+        return self.root.joinpath(*_HOST_NFT_PARTS)
+
+    @property
+    def ip_binary(self) -> Path:
+        """What this host's own routes are read with (host mode only)."""
+        return self.root.joinpath(*_HOST_IP_PARTS)
+
+    @property
+    def resolv_conf(self) -> Path:
+        """The file this host's own resolvers are read from (host mode only).
+        A worker never gets this file: its own is rendered from the plan."""
+        return self.root.joinpath(*_HOST_RESOLV_CONF_PARTS)
 
     def check_sandbox_binary(self) -> None:
         """Prove the installed sandbox copy is the file D2 describes, before

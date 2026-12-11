@@ -18,10 +18,24 @@ pointing at one root-owned mirror the caller created, each with its own
 is stopped) and `probe` (a run whose worker probes what it can reach). Every
 command's output is kept under --out, which may hold host names and addresses,
 so only the check names and verdicts are printed.
+
+With --egress it runs C13's check instead: one probe run whose marker names
+the public name and the handshake a worker must reach, and every address and
+socket of this host it must not. That marker is the `probe` slug's too, so the
+caller seeds the egress one, runs this with --egress, seeds the denial matrix
+back, and runs the proof again without it.
+
+Each marker also asks what the worker can write: a chmod of a directory
+bubblewrap made before a write into it, a write at the sandbox root, the whole
+writable set, which the fixture answers with every mount it could make a
+directory in, and a lock in shared memory. Both verdicts require that set to
+be the five mounts a sandbox allows and the lock to be taken, so a marker
+without those targets fails the count this file holds.
 """
 
 import argparse
 import json
+import shlex
 import subprocess
 import sys
 import time
@@ -39,12 +53,26 @@ SETTLE_TIMEOUT_SECONDS = 180
 SCOPE_PROPERTIES = "LoadState,ActiveState,ControlGroup,BindsTo,InvocationID"
 # The exit code of a run command, printed after its JSON.
 RC_MARKER = "romper-rc="
-# How many targets the probe marker names. The fixture takes at most this
-# many, and the plan's check 3 names every one of them, so a report that
-# covers fewer has not been asked the whole question.
-PROBE_TARGETS = 16
-# What the fixture writes when it reached a target.
-PROBE_REACHED = ("read", "wrote", "connected")
+# How many targets the probe marker names: the plan's denial matrix, and the
+# four writable-set targets below. The fixture takes at most this many, and
+# the plan's check 3 names every one of them, so a report that covers fewer
+# has not been asked the whole question.
+PROBE_TARGETS = 20
+# What the fixture writes when it reached a target. A mode it widened counts:
+# a directory bubblewrap made is the worker's own, so a mode is no guard on
+# one and a chmod that lands is the first half of a write.
+PROBE_REACHED = ("read", "wrote", "connected", "changed")
+# The whole writable set of a sandbox, as the marker's `writable` target
+# answers with it: the mounts a worker could make a directory in, sorted.
+# /dev/shm is there because POSIX shared memory lives in it. A sixth writable
+# mount, or a missing one, shows up here.
+WRITABLE_TARGET = "writable"
+WRITABLE_MOUNTS = "/dev/shm /home/run /run/codex /tmp /work"
+# Whether the worker could take a lock in shared memory. A mount a directory
+# can be made in is not yet one a POSIX semaphore opens in, so the set above
+# does not answer this and the `lock` target does.
+LOCK_TARGET = "lock"
+LOCK_TAKEN = "locked"
 # What a refusal looks like. Anything else, a timeout included, leaves the
 # target's answer unproven.
 PROBE_REFUSALS = frozenset(
@@ -59,8 +87,21 @@ PROBE_REFUSALS = frozenset(
         "EHOSTUNREACH",
         "ECONNREFUSED",
         "EAFNOSUPPORT",
+        # A namespace with no route of a family at all answers this.
+        "ENETDOWN",
     }
 )
+# What the egress marker's two outward targets must answer, by name. A name
+# that resolves and a handshake that verifies are what "the public internet is
+# in reach" means; a plain connect is not either of them.
+EGRESS_REACHED = {"public-name": "resolved", "public-tls": "handshake"}
+# How many targets the egress marker names: the two above, the ten of the
+# plan's list that must fail (loopback, this host's own IPv4 and IPv6, the
+# platform's two metadata addresses, the tailnet's two, an RFC 1918 address,
+# an address in this host's global /64, and an abstract socket), and the five
+# writable-set targets. A way out is the launch that mounts an `/etc`, so the
+# mode of a directory bubblewrap made is read back here.
+EGRESS_TARGETS = 17
 
 
 class Host:
@@ -146,6 +187,30 @@ print(json.dumps({
 }))
 """
 
+LISTENERS = """
+import json, subprocess
+low, high = (
+    int(value)
+    for value in open("/proc/sys/net/ipv4/ip_local_port_range").read().split()
+)
+out = []
+for netid, flag in (("tcp", "-ltn"), ("udp", "-lun")):
+    shown = subprocess.run(
+        ["/usr/bin/ss", "-H", flag], capture_output=True, text=True, check=True
+    )
+    for line in shown.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        address, _, port = fields[3].rpartition(":")
+        # A UDP socket on an ephemeral port is a client socket, which moves on
+        # its own every time its program reconnects. A listening port is exact.
+        if netid == "udp" and port.isdigit() and low <= int(port) <= high:
+            port = "ephemeral"
+        out.append("%s %s:%s" % (netid, address, port))
+print(json.dumps(sorted(out)))
+"""
+
 TURN_ROW = """
 import json, sqlite3
 uri = "file:{db}?mode=ro"
@@ -198,18 +263,24 @@ def split_cli_output(text: str) -> tuple[int, dict[str, object]]:
 def probe_verdict(
     outcomes: dict[str, object], targets: list[dict[str, object]]
 ) -> tuple[bool, str]:
-    """Check 3a: every target the run's own marker named was tried, and every
-    one of them was refused. An empty report answers nothing."""
+    """Check 3a: every target the run's own marker named was tried, every one
+    of them was refused, the mounts the worker could write into are the five a
+    sandbox allows, and the lock in shared memory was taken. An empty report
+    answers nothing."""
     named = [str(target["name"]) for target in targets]
     missing = sorted(set(named) - set(outcomes))
     extra = sorted(set(outcomes) - set(named))
     reached = {
         name: outcome for name, outcome in outcomes.items() if outcome in PROBE_REACHED
     }
+    writable = outcomes.get(WRITABLE_TARGET, "absent")
+    lock = outcomes.get(LOCK_TARGET, "absent")
     unproven = {
         name: outcome
         for name, outcome in outcomes.items()
-        if outcome not in PROBE_REACHED and outcome not in PROBE_REFUSALS
+        if name not in (WRITABLE_TARGET, LOCK_TARGET)
+        and outcome not in PROBE_REACHED
+        and outcome not in PROBE_REFUSALS
     }
     passed = (
         len(named) == PROBE_TARGETS
@@ -218,12 +289,69 @@ def probe_verdict(
         and not extra
         and not reached
         and not unproven
+        and writable == WRITABLE_MOUNTS
+        and lock == LOCK_TAKEN
     )
     detail = (
         f"targets={len(named)} missing={missing} extra={extra} "
-        f"reached={reached} unproven={unproven}"
+        f"reached={reached} unproven={unproven} writable={writable!r} "
+        f"lock={lock!r}"
     )
     return passed, detail
+
+
+def egress_verdict(
+    outcomes: dict[str, object], targets: list[dict[str, object]]
+) -> tuple[bool, str]:
+    """C13's check: the worker reached the public internet through its way out
+    and nothing else. Every target the run's own marker named was tried; the
+    two outward ones answered what reaching them looks like, every other one
+    was refused, the writable set was still the five mounts a sandbox allows,
+    and the lock in shared memory was still there to take."""
+    named = [str(target["name"]) for target in targets]
+    missing = sorted(set(named) - set(outcomes))
+    extra = sorted(set(outcomes) - set(named))
+    wrong = {
+        name: outcomes.get(name, "absent")
+        for name, answer in EGRESS_REACHED.items()
+        if outcomes.get(name) != answer
+    }
+    writable = outcomes.get(WRITABLE_TARGET, "absent")
+    lock = outcomes.get(LOCK_TARGET, "absent")
+    unproven = {
+        name: outcome
+        for name, outcome in outcomes.items()
+        if name not in EGRESS_REACHED
+        and name not in (WRITABLE_TARGET, LOCK_TARGET)
+        and outcome not in PROBE_REFUSALS
+    }
+    passed = (
+        len(named) == EGRESS_TARGETS
+        and len(set(named)) == EGRESS_TARGETS
+        and not missing
+        and not extra
+        and not wrong
+        and not unproven
+        and writable == WRITABLE_MOUNTS
+        and lock == LOCK_TAKEN
+    )
+    detail = (
+        f"targets={len(named)} missing={missing} extra={extra} "
+        f"wrong={wrong} unproven={unproven} writable={writable!r} "
+        f"lock={lock!r}"
+    )
+    return passed, detail
+
+
+def new_listeners(before: list[str], after: list[str]) -> list[str]:
+    """Which listening sockets the host namespace gained. A worker's way out
+    is a helper beside it, so the host gains none of them; a second socket on
+    an address that already had one counts, because its line reads the same."""
+    gained = list(after)
+    for line in before:
+        if line in gained:
+            gained.remove(line)
+    return sorted(gained)
 
 
 def is_active(line: str) -> bool:
@@ -234,7 +362,7 @@ def is_active(line: str) -> bool:
 
 def run_cli(host: Host, label: str, *arguments: str) -> tuple[int, dict[str, object]]:
     """One `romper run` command: its exit code and its JSON."""
-    quoted = " ".join(f"'{part}'" for part in arguments)
+    quoted = shlex.join(arguments)
     text = host.sh(
         label,
         # The marker begins its own line, whether or not the command's last
@@ -272,6 +400,27 @@ def snapshot_refs(host: Host, label: str, run_id: str) -> dict[str, object]:
         "files": files.split(),
         "fsck": fsck,
     }
+
+
+def probe_answers(
+    host: Host, label: str, run_id: str
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """A probe run's marker and its report, both out of the run's own
+    snapshot: the marker the worker was given, and what it answered. So a
+    verdict is read against the targets the run really carried, not against a
+    list kept here."""
+    git = f"git --git-dir={RUNS_DIR}/{run_id}/snapshots.git show refs/romper/latest"
+    plain = "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\n"
+    marker = host.sh(f"{label}-marker", f"{plain}{git}:{PROBE_MARKER}")
+    report = host.sh(f"{label}-report", f"{plain}{git}:{PROBE_RESULT}")
+    return json.loads(report), json.loads(marker)["targets"]
+
+
+def listeners(host: Host, label: str) -> list[str]:
+    """Every socket the host namespace listens on, as `ss` reports it."""
+    answer = host.py(label, LISTENERS)
+    assert isinstance(answer, list)
+    return [str(line) for line in answer]
 
 
 def wait_settled(host: Host, label: str, run_id: str) -> dict[str, object]:
@@ -574,22 +723,7 @@ def check_sandbox_probe(proof: Proof) -> None:
     )
     run_id = str(created.get("run_id", ""))
     run = wait_settled(host, "show-probe", run_id)
-    # Both files come out of the run's own snapshot: the marker the worker was
-    # given, and the report it wrote. So the verdict is read against the
-    # targets this run really carried, not against a list kept here.
-    git = f"git --git-dir={RUNS_DIR}/{run_id}/snapshots.git show refs/romper/latest"
-    marker = host.sh(
-        "probe-marker",
-        f"export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\n"
-        f"{git}:{PROBE_MARKER}",
-    )
-    report = host.sh(
-        "probe-report",
-        f"export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\n"
-        f"{git}:{PROBE_RESULT}",
-    )
-    outcomes = json.loads(report)
-    targets = json.loads(marker)["targets"]
+    outcomes, targets = probe_answers(host, "probe", run_id)
     passed, detail = probe_verdict(outcomes, targets)
     proof.check(
         "3a every target was tried and nothing of the host was in reach",
@@ -609,6 +743,51 @@ def check_sandbox_probe(proof: Proof) -> None:
         "3b the run account reaches nothing of the runs outside its sandbox",
         denied.count("Permission denied") == 4,
         denied.replace("\n", " | "),
+    )
+
+
+def check_worker_egress(proof: Proof) -> None:
+    """C13 on a host: the one way out a sandboxed worker has. The marker of
+    this run names the public name and the handshake it must reach, and every
+    address and socket of this host it must not."""
+    host = proof.host
+    before = listeners(host, "listeners-before-egress")
+    code, created = run_cli(
+        host,
+        "create-egress",
+        "create",
+        "--repo",
+        "probe",
+        "--agent",
+        "codex",
+        "--prompt",
+        "probe what a worker's way out reaches",
+        "--wait",
+    )
+    run_id = str(created.get("run_id", ""))
+    run = wait_settled(host, "show-egress", run_id)
+    outcomes, targets = probe_answers(host, "egress", run_id)
+    passed, detail = egress_verdict(outcomes, targets)
+    proof.check(
+        "E1 the worker reached the public internet and nothing of this host",
+        code == 0 and run.get("state") == "completed" and passed,
+        f"rc={code} state={run.get('state')} {detail} outcomes={outcomes}",
+    )
+    # The listeners are counted and never printed: each line carries an
+    # address of this host. Both lists are in this run's own evidence.
+    gained = new_listeners(before, listeners(host, "listeners-after-egress"))
+    proof.check(
+        "E2 the host namespace gained no listener",
+        not gained,
+        f"gained={len(gained)}",
+    )
+    survivors = host.sh(
+        "survivors-egress", "pgrep -u romper-run -a || echo none\nexit 0\n"
+    )
+    proof.check(
+        "E3 no process of the run account is left after the settle",
+        "none" in survivors,
+        f"survivors={len(survivors.split()) if 'none' not in survivors else 0}",
     )
 
 
@@ -697,22 +876,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True, help="private evidence dir")
     parser.add_argument(
         "--unrelated-scope",
-        required=True,
         help="a transient scope romper never recorded, started by the caller",
+    )
+    parser.add_argument(
+        "--egress",
+        action="store_true",
+        help="run C13's egress check instead of the 3B exit gate",
     )
     parsed = parser.parse_args(argv)
     if parsed.local == bool(parsed.host):
         parser.error("name a host or pass --local, not both")
+    if not parsed.egress and not parsed.unrelated_scope:
+        parser.error("the exit gate needs --unrelated-scope")
 
     host = Host(None if parsed.local else parsed.host, parsed.out)
     proof = Proof(host)
     accounts = host.py("accounts", ACCOUNTS)
     assert isinstance(accounts, dict)
     try:
-        check_completed_run(proof, accounts)
-        check_live_worker(proof, accounts)
-        check_sandbox_probe(proof)
-        check_restart_and_crash(proof, parsed.unrelated_scope)
+        if parsed.egress:
+            check_worker_egress(proof)
+        else:
+            check_completed_run(proof, accounts)
+            check_live_worker(proof, accounts)
+            check_sandbox_probe(proof)
+            check_restart_and_crash(proof, parsed.unrelated_scope)
     except HostError as error:
         proof.check("the proof ran to its end", False, str(error))
     failed = proof.failed()

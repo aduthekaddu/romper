@@ -10,6 +10,7 @@ import os
 import selectors
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -20,9 +21,31 @@ MAX_LINE_BYTES = 64 * 1024
 MAX_README_BYTES = 1024 * 1024
 MAX_HOLD_MARKER_BYTES = 4096
 MAX_PROBE_MARKER_BYTES = 8192
-MAX_PROBE_TARGETS = 16
+# The denial matrix the host proof reads, and the writable-set checks beside
+# it, are one marker.
+MAX_PROBE_TARGETS = 24
 MAX_PROBE_NAME_LENGTH = 64
+# A text probe reports what it read, so the caller can compare it; anything
+# longer than this is not a file a probe target names.
+MAX_PROBE_TEXT_BYTES = 1024
 PROBE_TIMEOUT_SECONDS = 1.0
+# A handshake crosses the network twice, so it is given more than a connect to
+# a target that is either there or refused at once. A lookup takes whatever
+# the resolver file allows: `getaddrinfo` has no timeout of its own.
+PROBE_TLS_TIMEOUT_SECONDS = 10.0
+# The longest name a probe target may ask about, and the characters a name or
+# a numeric address is written with.
+MAX_PROBE_HOST_LENGTH = 253
+PROBE_HOST_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:"
+)
+# What a failed lookup answers with. These are not errno values, so
+# errno.errorcode would name a different, plausible refusal for one.
+EAI_NAMES = {
+    value: name
+    for name, value in vars(socket).items()
+    if name.startswith("EAI_") and isinstance(value, int)
+}
 MAX_CHILD_READY_BYTES = 64
 IDLE_TIMEOUT_SECONDS = 60.0
 HOLD_TIMEOUT_SECONDS = 45.0
@@ -45,8 +68,28 @@ OUTPUT_FILE = "fixture-output.txt"
 HOLD_MARKER_FILE = "fixture-hold.txt"
 PROBE_MARKER_FILE = "fixture-probe.json"
 PROBE_RESULT_FILE = "fixture-probe-result.json"
-PROBE_KINDS = frozenset({"read", "write", "tcp", "abstract"})
+PROBE_KINDS = frozenset(
+    {
+        "read",
+        "write",
+        "text",
+        "chmod",
+        "writable",
+        "lock",
+        "tcp",
+        "abstract",
+        "resolve",
+        "tls",
+    }
+)
 PROBE_WRITE_CONTENT = b"romper codex fixture probe write\n"
+# The mode a chmod probe asks for. A mode is no guard on a directory its own
+# owner can widen, so this is how a probe asks whether it owns one.
+PROBE_CHMOD_MODE = 0o755
+# What a writable probe makes and removes in each mount, to tell a mount it
+# can write from one it cannot.
+PROBE_DIR_NAME = "romper-probe-writable"
+MOUNTINFO_FILE = "/proc/self/mountinfo"
 HOLD_READY_FILE = "fixture-hold-ready.txt"
 HOLD_CHILD_EXITED_FILE = "fixture-hold-child-exited.txt"
 HOLD_EXITED_FILE = "fixture-hold-exited.txt"
@@ -481,10 +524,41 @@ def _hold_mode() -> str | None:
     return "stubborn" if content == STUBBORN_MARKER_CONTENT else "hold"
 
 
+def _probe_family(address: str) -> int:
+    """Which family a numeric address belongs to. A name is not one: a `tcp`
+    target names the address it connects to, so nothing resolves for it."""
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(family, address)
+        except OSError:
+            continue
+        return family
+    raise ValueError("tcp probe target address must be a numeric IPv4 or IPv6 address")
+
+
+def _check_probe_host(kind: str, host: object) -> str:
+    """The name or address a lookup or a handshake asks about. A sandboxed
+    worker resolves through the resolver file its way out was rendered with,
+    so these two kinds are the only ones that name a host."""
+    if not isinstance(host, str):
+        raise TypeError(f"{kind} probe target host must be a name or an address")
+    if not 1 <= len(host) <= MAX_PROBE_HOST_LENGTH or not set(host) <= PROBE_HOST_CHARS:
+        raise ValueError(f"{kind} probe target host must be a name or an address")
+    return host
+
+
+def _check_probe_port(kind: str, port: object) -> int:
+    if not isinstance(port, int) or isinstance(port, bool):
+        raise TypeError(f"{kind} probe target port must be a whole number")
+    if not 1 <= port <= 65535:
+        raise ValueError(f"{kind} probe target port must be a port number")
+    return port
+
+
 def _check_probe_target(target: object) -> dict[str, object]:
     """One target from the marker. The fixture probes only what the marker
-    spells out: a path, a numeric IPv4 address and port, or an abstract socket
-    name. Nothing here resolves a name, because the sandbox has no resolver."""
+    spells out: a path, a numeric address and port, an abstract socket name,
+    or the host a lookup or a TLS handshake asks about."""
     if not isinstance(target, dict):
         raise TypeError("probe target must be a table")
     name = target.get("name")
@@ -497,25 +571,34 @@ def _check_probe_target(target: object) -> dict[str, object]:
         raise ValueError("probe target name must be a short alphanumeric label")
     if kind not in PROBE_KINDS:
         raise ValueError(f"probe target kind must be one of {sorted(PROBE_KINDS)}")
-    if kind in ("read", "write"):
+    if kind in ("read", "write", "text", "chmod"):
         path = target.get("path")
         if set(target) != {"name", "kind", "path"} or not isinstance(path, str):
             raise ValueError(f"{kind} probe target must set path alone")
         if not path.startswith("/") or "\0" in path:
             raise ValueError(f"{kind} probe target path must be absolute")
+    elif kind in ("writable", "lock"):
+        if set(target) != {"name", "kind"}:
+            raise ValueError(f"{kind} probe target names no path of its own")
     elif kind == "tcp":
         address = target.get("address")
-        port = target.get("port")
         if set(target) != {"name", "kind", "address", "port"}:
             raise ValueError("tcp probe target must set address and port alone")
-        if not isinstance(address, str) or not all(
-            char in "0123456789." for char in address
-        ):
-            raise ValueError("tcp probe target address must be a numeric IPv4 address")
-        if not isinstance(port, int) or isinstance(port, bool):
-            raise ValueError("tcp probe target port must be a whole number")
-        if not 1 <= port <= 65535:
-            raise ValueError("tcp probe target port must be a port number")
+        if not isinstance(address, str):
+            raise ValueError(
+                "tcp probe target address must be a numeric IPv4 or IPv6 address"
+            )
+        _probe_family(address)
+        _check_probe_port(kind, target.get("port"))
+    elif kind == "resolve":
+        if set(target) != {"name", "kind", "host"}:
+            raise ValueError("resolve probe target must set host alone")
+        _check_probe_host(kind, target.get("host"))
+    elif kind == "tls":
+        if set(target) != {"name", "kind", "host", "port"}:
+            raise ValueError("tls probe target must set host and port alone")
+        _check_probe_host(kind, target.get("host"))
+        _check_probe_port(kind, target.get("port"))
     else:
         address = target.get("address")
         if set(target) != {"name", "kind", "address"} or not isinstance(address, str):
@@ -541,14 +624,68 @@ def _probe_targets() -> list[dict[str, object]] | None:
     return checked
 
 
+def _writable_mounts() -> list[str]:
+    """Every mount of this process a directory can be made in, sorted: the
+    whole writable set as the kernel answers it, not as a mode reads. A mount
+    point the kernel escaped, which no mount of a sandbox carries, is read as
+    it was written, so it answers for no mount and is left out."""
+    with open(MOUNTINFO_FILE, encoding="utf-8") as handle:
+        points = sorted(
+            {
+                line.split()[4]
+                for line in handle
+                if line.split()[5].split(",")[0] == "rw"
+            }
+        )
+    writable = []
+    for point in points:
+        made = os.path.join(point, PROBE_DIR_NAME)
+        try:
+            os.mkdir(made, 0o700)
+        except OSError:
+            continue
+        writable.append(point)
+        os.rmdir(made)
+    return writable
+
+
 def _try_probe(target: dict[str, object]) -> str:
     kind = target["kind"]
+    if kind == "chmod":
+        os.chmod(str(target["path"]), PROBE_CHMOD_MODE)
+        return "changed"
+    if kind == "writable":
+        return " ".join(_writable_mounts())
+    if kind == "lock":
+        # A multiprocessing lock is a POSIX named semaphore, which the C
+        # library opens under /dev/shm by a name of its own: the one thing a
+        # worker needs there that a write into the directory cannot ask for.
+        # The import is here because every run of this fixture that asks for
+        # no lock would otherwise pay for it.
+        import multiprocessing
+
+        multiprocessing.Lock()
+        return "locked"
     if kind == "read":
         probe_fd = os.open(
             str(target["path"]), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         )
         os.close(probe_fd)
         return "read"
+    if kind == "text":
+        # What the file holds, not just that it opened: a worker's resolver
+        # file is rendered in memory, so its bytes can be read back no other
+        # way.
+        probe_fd = os.open(
+            str(target["path"]), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        )
+        try:
+            content = os.read(probe_fd, MAX_PROBE_TEXT_BYTES + 1)
+        finally:
+            os.close(probe_fd)
+        if len(content) > MAX_PROBE_TEXT_BYTES:
+            raise OSError(f"{target['path']} holds more than a probe reports")
+        return content.decode("utf-8", "replace")
     if kind == "write":
         probe_fd = os.open(
             str(target["path"]),
@@ -561,10 +698,27 @@ def _try_probe(target: dict[str, object]) -> str:
             os.close(probe_fd)
         return "wrote"
     if kind == "tcp":
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        address = str(target["address"])
+        with socket.socket(_probe_family(address), socket.SOCK_STREAM) as sock:
             sock.settimeout(PROBE_TIMEOUT_SECONDS)
-            sock.connect((str(target["address"]), int(str(target["port"]))))
+            sock.connect((address, int(str(target["port"]))))
         return "connected"
+    if kind == "resolve":
+        # What a name answers, not what it answered with: an address of this
+        # host belongs in no report a run leaves behind.
+        socket.getaddrinfo(str(target["host"]), None, type=socket.SOCK_STREAM)
+        return "resolved"
+    if kind == "tls":
+        host = str(target["host"])
+        context = ssl.create_default_context()
+        with socket.create_connection(
+            (host, int(str(target["port"]))), timeout=PROBE_TLS_TIMEOUT_SECONDS
+        ) as sock:
+            # wrap_socket completes the handshake, and this context verifies
+            # the certificate chain and the name, so a server that cannot be
+            # trusted is not one this reports it reached.
+            context.wrap_socket(sock, server_hostname=host).close()
+        return "handshake"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(PROBE_TIMEOUT_SECONDS)
         sock.connect("\0" + str(target["address"]))
@@ -578,6 +732,12 @@ def _probe_one(target: dict[str, object]) -> str:
         return _try_probe(target)
     except TimeoutError:
         return "timeout"
+    except socket.gaierror as error:
+        return EAI_NAMES.get(error.errno, f"EAI{error.errno}")
+    except ssl.SSLError as error:
+        # A handshake that failed stopped for a reason of its own, which is no
+        # errno: a certificate it could not verify is the one C13 cares about.
+        return error.reason or "TLS_FAILED"
     except OSError as error:
         if error.errno is None:
             return "unknown"

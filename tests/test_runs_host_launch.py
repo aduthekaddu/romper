@@ -71,6 +71,24 @@ def _mounts(argv: list[str], option: str) -> list[tuple[str, str]]:
     ]
 
 
+def _remounts(argv: list[str]) -> list[str]:
+    """Every mount this argv remounts read-only, in the order it does."""
+    return [
+        argv[at + 1]
+        for at, part in enumerate(argv)
+        if part == "--remount-ro" and at + 1 < len(argv)
+    ]
+
+
+def _tmpfs(argv: list[str]) -> list[str]:
+    """Every tmpfs this argv mounts, in the order it does."""
+    return [
+        argv[at + 1]
+        for at, part in enumerate(argv)
+        if part == "--tmpfs" and at + 1 < len(argv)
+    ]
+
+
 def _unit(run_id: str) -> str:
     return scopes.unit_name(run_id, 1)
 
@@ -161,6 +179,12 @@ def test_host_worker_runs_as_the_run_account_in_its_own_bound_scope(
         ("/usr", "/usr"),
         (str(FIXTURE), "/opt/romper-fixture/codex_fixture.py"),
     ]
+    # bubblewrap made the sandbox root and its /dev, which leaves both the
+    # worker's to write into until they are remounted, after every mount.
+    # /dev/shm is a plain directory inside that /dev, so it gets a tmpfs of
+    # its own: a remount reaches one mount alone, which leaves it writable.
+    assert _tmpfs(argv) == ["/dev/shm", "/tmp", "/run/codex"]
+    assert _remounts(argv) == ["/dev", "/"]
     assert argv[-5:] == [
         "--",
         "/usr/bin/python3",
@@ -205,6 +229,12 @@ def test_host_walker_reads_the_checkout_read_only_in_the_same_sandbox(
         ("/usr", "/usr"),
         (str(WALKER), "/opt/romper-walker/walker.py"),
     ]
+    # The walker runs in the worker's sandbox, so it shares its shared memory
+    # and writes nowhere else either.
+    assert _tmpfs(argv) == ["/dev/shm", "/tmp"]
+    assert _remounts(argv) == ["/dev", "/"]
+    assert _tmpfs(local) == []
+    assert _remounts(local) == []
     assert argv[-(len(LIMITS) + 6) :] == [
         "/usr/bin/python3",
         "-I",
