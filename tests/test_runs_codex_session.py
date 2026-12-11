@@ -178,6 +178,7 @@ def _run(
     worker: _ScriptedWorker,
     *,
     events: list[tuple[str, dict[str, object]]] | None = None,
+    requests: list[dict[str, object]] | None = None,
     idle_timeout: float = 0.5,
     turn_timeout: float | None = 30.0,
     check_egress=None,
@@ -186,9 +187,14 @@ def _run(
         if events is not None:
             events.append((event_type, payload))
 
+    def on_request(payload: dict[str, object]) -> None:
+        if requests is not None:
+            requests.append(payload)
+
     return worker.session.run_turn(
         prompt_digest=digest_text("scripted prompt"),
         on_event=on_event,
+        on_request=on_request,
         check_egress=check_egress,
         idle_timeout=idle_timeout,
         turn_timeout=turn_timeout,
@@ -309,3 +315,29 @@ def test_the_egress_rules_are_checked_while_frames_keep_arriving(
 
     assert (failure.value.code, checks) == ("egress_changed", 1)
     assert events == []
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["x" * 2000, "SYNTHETIC-SECRET sk-0123456789 in a method"],
+    ids=["long", "text"],
+)
+def test_a_request_record_keeps_no_text_of_the_workers_own(
+    scripted_worker, method
+) -> None:
+    """A worker names the method of every request it sends, and romper records
+    it. Only a method-shaped name is kept, so that key cannot carry a frame of
+    the worker's own text into the event store (3C-B-3)."""
+    worker = scripted_worker(
+        [
+            _send(_started(), flush=False),
+            _send({"jsonrpc": "2.0", "id": 7, "method": method, "params": {}}),
+        ]
+    )
+    requests: list[dict[str, object]] = []
+
+    with pytest.raises(RunError) as failure:
+        _run(worker, requests=requests)
+
+    assert failure.value.code == "approval_refused"
+    assert [record["method"] for record in requests] == ["unknown"]
