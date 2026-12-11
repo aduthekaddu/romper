@@ -56,6 +56,8 @@ DRIP_SECONDS = DRIP_BYTES * DRIP_PAUSE
 # Each is longer than the pause between two dripped bytes, so no single read
 # of the answer times out and only a bound over the exchange ends it.
 SHORT_TIMEOUT_SECONDS = 1.0
+# Addresses that are no destination at all, which Python reads as global.
+MULTICAST = ("224.0.0.1", "239.1.2.3", "ff02::1")
 PRIVATE = "10.0.0.5"
 OTHER_PRIVATE = "10.0.0.6"
 GLOBAL = str(ipaddress.ip_address(bytes([93, 184, 216, 34])))
@@ -410,6 +412,33 @@ def test_webhook_payload_carries_no_prompt_text_and_no_host_path(
         assert "/tmp/" not in body
         assert LOCAL_NAME not in body
         assert key not in body
+
+
+def test_webhook_refuses_a_multicast_destination() -> None:
+    """A multicast address is no destination, and Python's own `is_global`
+    says nothing about that: every multicast address reads as global, so the
+    policy refuses one by name. An operator cannot opt one in either, because
+    a listed address is for a host of the operator's own."""
+    config = _config(f"https://{LOCAL_NAME}/romper", allow_addresses=list(MULTICAST))
+
+    for address in MULTICAST:
+        assert ipaddress.ip_address(address).is_global
+        with pytest.raises(webhooks.Refused):
+            webhooks.allowed_addresses(config, resolve=_answers(address))
+
+
+def _answers(address: str):
+    """A resolver that answers with one address, whatever it is asked."""
+
+    def resolve(_host: str, port: int, *_unused: object) -> list:
+        family = (
+            socket.AF_INET6
+            if isinstance(ipaddress.ip_address(address), ipaddress.IPv6Address)
+            else socket.AF_INET
+        )
+        return [(family, socket.SOCK_STREAM, 6, "", (address, port))]
+
+    return resolve
 
 
 def test_webhook_refuses_a_non_global_destination_without_opening_a_socket(
