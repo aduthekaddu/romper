@@ -34,9 +34,9 @@ Run tokens are a separate store, under `/etc/romper/secrets/runs-tokens`, owned 
 
 `runs:read` reads code. A run's events carry the worker's own output and a settled run's diff carries the patch, so a read-only run token sees the contents of every repository it lists. Treat it as read access to those repositories, not as a status token.
 
-A run token reaches a root process, and it is not a fourth door to root. Its requests act on run rows and on sandboxed workers of the repositories it lists, and no route reaches the desktop account, `agent_root`'s sudo, or a file outside the run tree. Every request that changes a run records the token's name in `/var/log/romper/runs-audit.jsonl` before it acts. A read is not recorded, so the audit says who started, steered and stopped a run, not who read it.
+A run token reaches a root process, and it is not another door to root. Its requests act on run rows and on sandboxed workers of the repositories it lists, and no route reaches the desktop account, `agent_root`'s sudo, or a file outside the run tree. Every request that changes a run records the token's name in `/var/log/romper/runs-audit.jsonl` before it acts. A read is not recorded, so the audit says who started, steered and stopped a run, not who read it.
 
-Every request reads the current token record, so revoking a run token takes effect on its next request. An open event stream rechecks the same record each tick and closes within a second of a revoked, renamed or narrowed token. A turn already running keeps running: stop the run to end it.
+Every request reads the current token record, so revoking a run token takes effect on its next request. An open event stream rechecks the same record every second and closes when the token is revoked, replaced by a new bearer of the same name, or narrowed so it no longer covers the run it is watching. A turn already running keeps running: stop the run to end it.
 
 ## Audit records
 
@@ -57,7 +57,7 @@ The wall at `https://HOSTNAME/romper/` shows a live thumbnail of the desktop. `r
 
 ## Outgoing webhooks
 
-This is the one thing romper sends out of the host on its own. It is off until `[runs.webhooks] url` is set in `romper.toml` and a signing key exists; with either one missing, nothing is queued and no socket is opened.
+romper's run manager makes no outward request of its own until this is configured. It stays off until `[runs.webhooks] url` is set in `romper.toml` and a signing key exists; with either one missing nothing is queued, so no socket is opened and no event waits to go out.
 
 Each request carries one run event: a version, a delivery id, the run id, the repository slug, and the same event object the event page and the stream carry. A worker's own output is in that payload, so a destination sees the code and the text of the runs whose events you asked for. `events` in the config chooses which of the twelve event types go out, and it defaults to `run.queued`, `run.started` and `run.finished`. No host name, no tailnet name and no path to this host is in the body.
 
@@ -65,7 +65,7 @@ The destination is config, never an argument. Nothing a client, a token holder o
 
 `X-Romper-Signature-256: sha256=<hex>` is an HMAC-SHA256 over `<timestamp>.<body>`, keyed with the 64 characters of `/etc/romper/secrets/runs-webhook.key`, which is `0600 root:root` and never leaves the host except to the receiver you give it to. `X-Romper-Timestamp` carries that timestamp and `X-Romper-Delivery` a stable id for the event. The signature proves the body came from a holder of the key and that neither the body nor its timestamp changed. It proves nothing about which host sent it, and anyone with the key can mint one.
 
-A receiver must compare the signature with a constant-time compare, refuse a timestamp more than 300 seconds old, and discard a repeated `X-Romper-Delivery`: a delivery romper retries after a crash carries the id the receiver already saw. `[host] sudo romper run webhook key rotate` prints a new key once; deliveries signed with the old key fail at the receiver from that moment, so give it the new key first. `romper run webhook status` reports the counts and the last failure without printing the key or the destination.
+A receiver must compare the signature with a constant-time compare, refuse a timestamp more than 300 seconds old, and discard a repeated `X-Romper-Delivery`: a delivery romper retries after a crash carries the id the receiver already saw. `[host] sudo romper run webhook key rotate` prints a new key once. Every delivery after it is signed with the new key, so a receiver still holding the old one rejects them: give it the new key first. `romper run webhook status` reports the counts and the last failure without printing the key or the destination.
 
 ## What a run worker can reach
 

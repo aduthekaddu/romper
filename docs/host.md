@@ -81,7 +81,7 @@ sudo romper run token revoke claude-mac
 
 ### Tools a run client gets
 
-A token holding every scope sees these ten tools at `/mcp`. Each one takes `run_id` unless the table says otherwise, and each is judged by the same scope its REST route is.
+Every run token lists these ten tools at `/mcp`, whatever its scopes, and a call is refused when the token lacks the scope its action needs. Each tool calls the same code its REST route calls, so the two cannot authorize differently.
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
@@ -119,4 +119,4 @@ sudo romper run webhook key rotate
 sudo romper run webhook status
 ```
 
-`key rotate` prints one new signing key and refuses redirected input or output. Give the receiver the new key before the next event goes out: every later delivery is signed with it. `status` prints whether a destination and a key are configured, how many deliveries are pending, delivered and failed, and why the last failure failed. It never prints the key or the destination's path. Read [the threat model](threat-model.md) for what leaves the host and what a receiver must check.
+`key rotate` prints one new signing key and refuses redirected input or output. Give the receiver the new key before the next event goes out: every later delivery is signed with it. `status` prints whether a destination and a key are configured, how many deliveries are pending, delivered and failed, and the reason the last failure gave. It never prints the key or the destination's path. Read [the threat model](threat-model.md) for what leaves the host and what a receiver must check.
