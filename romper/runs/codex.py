@@ -1107,6 +1107,14 @@ class CodexSession:
                 if output is not None:
                     output.append(delta)
             elif method == "thread/tokenUsage/updated":
+                if self.turn_id is None:
+                    # A resumed thread reports what it has already counted
+                    # before it starts the turn. Those tokens belong to the
+                    # turns that spent them, so this report is the turn's
+                    # baseline alone: it reaches no row, and the store has no
+                    # turn of this worker's to take counts for yet.
+                    turn_usage.thread_total(params)
+                    continue
                 reported = turn_usage.report(params)
                 if reported is not None and on_usage is not None:
                     on_usage(reported)
