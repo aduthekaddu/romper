@@ -703,6 +703,25 @@ def _steer_the_deaf_worker(
                 # A turn that has ended takes no more steers, and the test
                 # asserts how it ended.
                 if ended or time.monotonic() >= deadline:
+                    if ended:
+                        said = _finish_cli(steer)
+                        seen = subprocess.run(
+                            ["ps", "-eo", "pid,ppid,pgid,stat,etimes,cmd"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        ).stdout
+                        alive = [
+                            line
+                            for line in seen.splitlines()
+                            if "run daemon" in line or "codex_fixture" in line
+                        ]
+                        print(
+                            f"DEBUG-7f31 steer {index} stored nothing: "
+                            f"{_cli_output(said)}\nalive:\n" + "\n".join(alive)
+                        )
+                    else:
+                        print(f"DEBUG-7f31 steer {index} timed out unstored")
                     return stored
                 time.sleep(0.02)
         finally:

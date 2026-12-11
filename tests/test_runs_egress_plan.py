@@ -68,12 +68,24 @@ def _host_plan(
     servers: list[str],
     routes4: list[dict] | None = None,
     routes6: list[dict] | None = None,
+    held: list[str] | None = None,
 ) -> EgressPlan:
+    """The plan a host with these answers has. `held` is what `ip -j addr`
+    says this host's own links carry."""
+    links = [
+        {
+            "ifname": "ens5",
+            "addr_info": [
+                {"family": "inet", "local": address, "scope": "global"}
+                for address in held or []
+            ],
+        }
+    ]
     return host_plan(
         _settings(tmp_path / "romper.toml", body),
         trusted_uid=os.getuid(),
         resolv_conf=resolv_conf(tmp_path / "resolv.conf", servers),
-        ip_binary=str(stub_ip(tmp_path / "ip", routes4 or [], routes6 or [])),
+        ip_binary=str(stub_ip(tmp_path / "ip", routes4 or [], routes6 or [], links)),
     )
 
 
@@ -455,3 +467,23 @@ def test_a_workers_resolver_file_names_only_what_it_can_reach(
         f"nameserver {PUBLIC_RESOLVER}",
         RESOLV_OPTIONS,
     ]
+
+
+def test_a_host_resolver_on_an_address_this_host_holds_is_dropped(
+    tmp_path: Path,
+) -> None:
+    """The firewall refuses every worker socket to this host's own addresses
+    (`fib daddr type { local, broadcast }`), so a nameserver on one of them
+    would leave a worker with no DNS at all. It is dropped as a private one
+    is, whatever the route table says, and a host whose only upstream server
+    is its own address is refused by name (3C-C-4)."""
+    with pytest.raises(RunError) as refusal:
+        _host_plan(
+            tmp_path,
+            body=REPO_SECTION,
+            servers=[PUBLIC_RESOLVER],
+            held=[PUBLIC_RESOLVER],
+        )
+
+    assert refusal.value.code == "invalid_config"
+    assert "[runs.egress] dns" in refusal.value.message

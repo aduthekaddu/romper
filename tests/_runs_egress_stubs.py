@@ -43,18 +43,27 @@ def resolv_conf(path: Path, servers: list[str]) -> Path:
     return path
 
 
-def stub_ip(path: Path, routes4: list[dict], routes6: list[dict]) -> Path:
-    """A stub `ip` that answers the two route questions the plan asks and
-    nothing else, so a changed argv fails here."""
+def stub_ip(
+    path: Path,
+    routes4: list[dict],
+    routes6: list[dict],
+    links: list[dict] | None = None,
+) -> Path:
+    """A stub `ip` that answers the three questions the plan asks and nothing
+    else, so a changed argv fails here. `links` is what `ip -j addr` answers:
+    the addresses this host holds."""
     script = (
         "#!/usr/bin/env python3\n"
         "import json, sys\n"
         f"v4 = {json.dumps(routes4)}\n"
         f"v6 = {json.dumps(routes6)}\n"
+        f"links = {json.dumps(links or [])}\n"
         'if sys.argv[1:] == ["-j", "route", "show", "table", "main"]:\n'
         "    print(json.dumps(v4))\n"
         'elif sys.argv[1:] == ["-6", "-j", "route", "show", "table", "main"]:\n'
         "    print(json.dumps(v6))\n"
+        'elif sys.argv[1:] == ["-j", "addr", "show", "scope", "global"]:\n'
+        "    print(json.dumps(links))\n"
         "else:\n"
         '    sys.exit("stub ip: unexpected arguments: " + " ".join(sys.argv[1:]))\n'
     )
@@ -153,10 +162,16 @@ class HostEgress:
         helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         helper.chmod(0o755)
 
-    def routes(self, *, routes4: list[dict], routes6: list[dict]) -> None:
+    def routes(
+        self,
+        *,
+        routes4: list[dict],
+        routes6: list[dict],
+        links: list[dict] | None = None,
+    ) -> None:
         """What this host's links say now. A route the loaded plan does not
         cover is what a provider's own change looks like to romper."""
-        stub_ip(_under(self.root, HOST_IP_BINARY), routes4, routes6)
+        stub_ip(_under(self.root, HOST_IP_BINARY), routes4, routes6, links)
 
     def plan(self) -> EgressPlan:
         """The plan this host has now, read the way the daemon reads it."""
