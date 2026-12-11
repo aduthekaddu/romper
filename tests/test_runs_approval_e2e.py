@@ -32,8 +32,8 @@ from test_runs_queue_e2e import (
     _queue,
     _seed_gate,
     _settled,
-    _spawn_stop,
     _start,
+    _stop_in_background,
     _turn_states,
     _worktree,
 )
@@ -538,14 +538,21 @@ def test_stop_does_not_hide_an_approval_limit(
     runs_env: LocalRunsEnv, run_daemon
 ) -> None:
     """A failure romper found outranks a stop that arrived first: the run
-    fails with the limit and `stop` exits 1 with that code."""
+    fails with the limit and `stop` exits 1 with that code.
+
+    The queued turn's reason is what shows the stop arrived first. Only the
+    stop's own transaction cancels a queued turn with `run_stopped`; a limit
+    that landed before the stop would cancel it with `approval_limit`, as the
+    operator-interrupt case above does, and refuse the stop instead.
+    """
     _start(run_daemon, runs_env)
     _seed_gate(runs_env)
     _seed_approval(
         runs_env, when="after-interrupt", methods=(COMMAND_APPROVAL,), loop=True
     )
     run_id = _gated_run(runs_env)
-    stop = _spawn_stop(runs_env, run_id)
+    _queue(runs_env, run_id, P2, 2)
+    stop = _stop_in_background(runs_env, run_id)
     try:
         stopped = _finish_cli(stop)
     finally:
@@ -554,7 +561,10 @@ def test_stop_does_not_hide_an_approval_limit(
     assert json.loads(stopped.stdout)["error"] == "approval_limit", stopped.stdout
 
     _failed_with(runs_env, run_id, "approval_limit")
-    assert _turn_states(_shown(runs_env, run_id)) == [(1, "failed", "approval_limit")]
+    assert _turn_states(_shown(runs_env, run_id)) == [
+        (1, "failed", "approval_limit"),
+        (2, "stopped", "run_stopped"),
+    ]
     _limited(_approval_records(runs_env, run_id))
 
 
