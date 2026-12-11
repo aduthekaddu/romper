@@ -84,6 +84,7 @@ LOCAL_ONLY: frozenset[str] = frozenset(
         "invalid_token_name",
         "terminal_required",
         "token_exists",
+        "token_too_large",
         # `run credential` and `run agents`: no route manages either.
         "binary_mismatch",
         "credential_missing",

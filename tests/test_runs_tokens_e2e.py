@@ -500,9 +500,7 @@ def test_token_add_refuses_a_record_its_reader_would_refuse(tmp_path: Path) -> N
 
     assert refusal.value.code == "token_too_large"
     assert str(MAX_RECORD_BYTES) in refusal.value.message
-    assert [
-        path.name for path in tokens.directory.iterdir() if path.name != ".lock"
-    ] == []
+    assert not (tokens.directory / "too-big.json").exists()
     # The bound the writer holds is the reader's own: one more repository than
     # a record can hold is refused, and the record just inside it is kept.
     fits = many[: len(many) // 2]

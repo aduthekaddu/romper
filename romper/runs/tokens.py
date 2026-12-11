@@ -135,6 +135,15 @@ class RunsTokens:
         }
         bearer = secrets.token_urlsafe(32)
         text = json.dumps({"sha256": digest(bearer), **record}) + "\n"
+        # The reader refuses a record past this bound whole, and a bearer is
+        # printed once, so a record that would authenticate nothing is refused
+        # here instead of written and shown.
+        if len(text.encode("utf-8")) > MAX_RECORD_BYTES:
+            raise RunError(
+                "token_too_large",
+                f"a token record holds at most {MAX_RECORD_BYTES} bytes; name "
+                "fewer repositories",
+            )
         with locked(self.directory):
             try:
                 create(path, text)
