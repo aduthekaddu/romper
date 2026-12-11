@@ -35,6 +35,7 @@ import re
 import secrets
 import socket
 import ssl
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -84,6 +85,19 @@ REJECTED_PREFIX = "rejected_"
 # costs one pass of the sender thread and nothing else.
 CONNECT_TIMEOUT_SECONDS = 5.0
 READ_TIMEOUT_SECONDS = 10.0
+
+
+def send_seconds() -> float:
+    """How long one whole exchange may take: connect, handshake, request and
+    answer together.
+
+    Each read has its own timeout, which a destination that answers a byte at
+    a time refreshes for as long as it likes, so the bound that holds is this
+    one over all of them. It is the two timeouts added, because an exchange
+    that needs longer than a full connect and a full answer is an exchange
+    this pass is not waiting for.
+    """
+    return CONNECT_TIMEOUT_SECONDS + READ_TIMEOUT_SECONDS
 # The answer's own bytes are read and dropped, so a destination cannot fill
 # this process by answering with a river.
 MAX_RESPONSE_BYTES = 4096
@@ -350,8 +364,14 @@ def send(
     The socket is connected to that exact address and TLS is wrapped over it
     with the configured host as `server_hostname`, so the destination is the
     address the policy allowed and the certificate still has to name the host.
+
+    The whole exchange is held to one deadline. A destination that drips its
+    answer has the socket shut down under it and fails like any other
+    unanswered send, so one row can never hold this thread past the pass it
+    belongs to.
     """
     tls = ssl.create_default_context() if context is None else context
+    ends = time.monotonic() + send_seconds()
     raw = socket.create_connection(
         (address, config.port), timeout=CONNECT_TIMEOUT_SECONDS
     )
@@ -365,6 +385,12 @@ def send(
         config.host, config.port, timeout=READ_TIMEOUT_SECONDS
     )
     connection.sock = wrapped
+    abandoned = threading.Event()
+    guard = threading.Timer(
+        max(0.0, ends - time.monotonic()), _abandon, (wrapped, abandoned)
+    )
+    guard.daemon = True
+    guard.start()
     try:
         connection.request(
             "POST", config.target, body=body.encode("utf-8"), headers=request_headers
@@ -372,9 +398,29 @@ def send(
         response = connection.getresponse()
         status = response.status
         response.read(MAX_RESPONSE_BYTES)
-        return status
     finally:
+        guard.cancel()
         connection.close()
+    if abandoned.is_set():
+        # A cut-short answer is no answer: what the destination meant to say
+        # is unknown, so the row is recorded as unanswered and tried again.
+        raise TimeoutError("the destination did not answer inside its deadline")
+    return status
+
+
+def _abandon(connection: socket.socket, abandoned: threading.Event) -> None:
+    """End one exchange that has run past its deadline.
+
+    This runs on the timer's own thread, so it neither reads nor writes the
+    connection: it shuts the socket down, which makes the read the sender is
+    blocked in return at once. A read that ends that way returns what it has
+    rather than raising, so the flag is set first and the sender reads it.
+    """
+    abandoned.set()
+    try:
+        connection.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
 
 
 def next_attempt(failed_at: str, attempts: int) -> str:
@@ -428,6 +474,12 @@ def deliver(
     Each row has its attempt counted and its next attempt set before the send,
     so a send that never returns leaves the row waiting its backoff instead of
     being tried again at once.
+
+    The deadline is read between rows and each exchange carries its own, so a
+    pass ends within its deadline plus one exchange however the destination
+    behaves. That is what keeps the sweep this thread also runs on its tick:
+    a sweep that waited longer than `SETTLED_WINDOW_SECONDS` would stop
+    queueing the last events of a run that had settled meanwhile.
     """
     if config is None or key is None:
         return 0
