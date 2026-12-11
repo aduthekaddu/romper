@@ -174,6 +174,7 @@ _BUMP = (
         pytest.param(
             lambda layout, runs: _create(runs, layout, "storecheckwrite"), id="write"
         ),
+        pytest.param(lambda layout, runs: runs.prepare_store(), id="prepare"),
     ],
 )
 def test_a_store_check_keeps_the_lock_a_live_read_holds(tmp_path: Path, check) -> None:
