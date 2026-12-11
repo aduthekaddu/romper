@@ -124,12 +124,38 @@ class AgentReport:
 
 
 @dataclass(frozen=True)
+class PinnedFile:
+    """One executable this root pins, and the digest it must have."""
+
+    path: Path
+    sha256: str
+
+
+@dataclass(frozen=True)
 class PinnedBinary:
-    """The agent binary this root runs, and the digest it must have."""
+    """The agent binary this root runs, the digest it must have, and the
+    code-mode host beside it when the pin names one.
+
+    The code-mode host is the second executable the agent spawns to run an
+    agent's commands, so it is pinned and checked the way the binary is. The
+    app catalog installs it beside the binary; a root that names a build of its
+    own in `[runs.agents.<agent>]` names one file, and an agent that finds no
+    code-mode host beside itself runs no command at all.
+    """
 
     path: Path
     sha256: str
     version: str | None
+    code_mode_host: PinnedFile | None = None
+
+    @property
+    def files(self) -> tuple[PinnedFile, ...]:
+        """Every file this pin covers, each of which has to be the file the pin
+        names before any of them is mounted."""
+        binary = PinnedFile(path=self.path, sha256=self.sha256)
+        if self.code_mode_host is None:
+            return (binary,)
+        return (binary, self.code_mode_host)
 
 
 def report(
@@ -280,30 +306,57 @@ def _pin(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
             f"the app catalog pins no {setting.agent} binary to run, so "
             f"[runs.agents.{setting.agent}] has to name one with its digest",
         )
+    binary = layout.host_path(apps.binary_path(recipe))
     return PinnedBinary(
-        path=layout.host_path(apps.binary_path(recipe)),
+        path=binary,
         sha256=digest.binary_sha256,
         version=recipe.version,
+        code_mode_host=_code_mode_host(recipe, binary, setting.agent),
     )
 
 
+def _code_mode_host(recipe: catalog.Recipe, binary: Path, agent: str) -> PinnedFile:
+    """The code-mode host the catalog installs beside the binary, with the
+    digest the catalog pins it by.
+
+    A catalog that pins no such file pins an agent that can run no command, so
+    it is refused here rather than left to fail inside a turn.
+    """
+    extras = {extra.path: extra for extra in recipe.extras}
+    extra = extras.get(launcher.CODEX_CODE_MODE_HOST)
+    digest = None if extra is None else extra.download.binary_sha256
+    if extra is None or digest is None:
+        raise RunError(
+            "binary_mismatch",
+            f"the app catalog pins no {launcher.CODEX_CODE_MODE_HOST} for "
+            f"{agent}, and an agent that finds none beside its own binary runs "
+            "no command at all",
+        )
+    return PinnedFile(path=binary.parent / extra.path, sha256=digest)
+
+
 def _check_digest(pinned: PinnedBinary) -> None:
-    """Refuse a pinned binary that is not the file the pin names. Opened
-    without following a link and read through that descriptor, so the file
-    checked is the file hashed."""
+    """Refuse a pinned file that is not the file the pin names, for every file
+    the pin covers. Each is opened without following a link and read through
+    that descriptor, so the file checked is the file hashed."""
+    for file in pinned.files:
+        _check_file_digest(file)
+
+
+def _check_file_digest(file: PinnedFile) -> None:
     try:
-        fd = os.open(pinned.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(file.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as error:
         raise RunError(
             "binary_mismatch",
-            f"the pinned agent binary {pinned.path} cannot be read ({error.strerror})",
+            f"the pinned agent file {file.path} cannot be read ({error.strerror})",
         ) from None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BINARY_BYTES:
             raise RunError(
                 "binary_mismatch",
-                f"the pinned agent binary {pinned.path} must be a regular file "
+                f"the pinned agent file {file.path} must be a regular file "
                 f"of at most {MAX_BINARY_BYTES} bytes",
             )
         digest = hashlib.sha256()
@@ -311,10 +364,10 @@ def _check_digest(pinned: PinnedBinary) -> None:
             digest.update(chunk)
     finally:
         os.close(fd)
-    if not hmac.compare_digest(digest.hexdigest(), pinned.sha256):
+    if not hmac.compare_digest(digest.hexdigest(), file.sha256):
         raise RunError(
             "binary_mismatch",
-            f"the binary at {pinned.path} is not the one this root pins, so "
+            f"the file at {file.path} is not the one this root pins, so "
             "romper will not run it",
         )
 
@@ -368,6 +421,9 @@ def _run_handshake(
             launch,
             binary=pinned.path,
             auth_file=credentials.account_file(credential) if account_kind else None,
+            code_mode_host=(
+                None if pinned.code_mode_host is None else pinned.code_mode_host.path
+            ),
         )
         reader: _FrameReader | None = None
         try:

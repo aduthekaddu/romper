@@ -270,6 +270,7 @@ def sandbox_argv(
     launch: launcher.WorkerLaunch,
     *,
     binary: Path,
+    code_mode_host: Path | None = None,
     program: list[str],
     disable_userns: bool,
     worktree_fd: int,
@@ -293,6 +294,7 @@ def sandbox_argv(
         home_fd=home_fd,
         auth_fd=auth_fd,
         resolv_fd=resolv_fd,
+        code_mode_host=code_mode_host,
         keep_fds=keep_fds,
     )
     # The program at the end first: the mount and the program name the same
@@ -322,6 +324,7 @@ def o4_argv(
     launch: launcher.WorkerLaunch,
     *,
     binary: Path,
+    code_mode_host: Path | None = None,
     worktree_fd: int,
     home_fd: int,
     auth_fd: int | None = None,
@@ -332,6 +335,7 @@ def o4_argv(
     return sandbox_argv(
         launch,
         binary=binary,
+        code_mode_host=code_mode_host,
         program=[
             launcher.CODEX_BINARY_MOUNT,
             *launcher.CODEX_ACCOUNT_HANDSHAKE_ARGS,
@@ -359,6 +363,7 @@ def start_sandbox(
     launch: launcher.WorkerLaunch,
     *,
     binary: Path,
+    code_mode_host: Path | None = None,
     worktree: Path,
     home_dir: Path,
     program: list[str],
@@ -390,6 +395,7 @@ def start_sandbox(
         argv = sandbox_argv(
             launch,
             binary=binary,
+            code_mode_host=code_mode_host,
             program=program,
             disable_userns=disable_userns,
             worktree_fd=worktree_fd,
@@ -746,16 +752,29 @@ class Proof:
         return [name for name, passed, _ in self.results if not passed]
 
 
-def pinned_binary(layout: RunsLayout, options: argparse.Namespace) -> Path:
-    """The binary this host pins, with its digest checked, unless the caller
-    named one (Tier 1, where no machine has the pinned Codex)."""
-    if options.binary is not None:
-        return options.binary
-    config = load_host_config(layout)
-    pin = readiness._pin(layout, config.agent(AGENT))
-    readiness._check_digest(pin)
-    print(f"pinned {AGENT} {pin.version} at {pin.path}")
-    return pin.path
+def pinned_files(
+    layout: RunsLayout, options: argparse.Namespace
+) -> tuple[Path, Path | None]:
+    """The two executables this proof runs, with their digests checked: the
+    agent's binary, and the code-mode host it spawns to run a command.
+
+    A caller may name either of its own, which is how Tier 1 runs, where no
+    machine has the pinned Codex and no catalog pins the host beside it. What
+    the caller names is not hashed: it is a stand-in, not a pin.
+    """
+    binary = options.binary
+    host: Path | None = None
+    if binary is None:
+        config = load_host_config(layout)
+        pin = readiness._pin(layout, config.agent(AGENT))
+        readiness._check_digest(pin)
+        print(f"pinned {AGENT} {pin.version} at {pin.path}")
+        binary = pin.path
+        if pin.code_mode_host is not None:
+            host = pin.code_mode_host.path
+    if options.code_mode_host is not None:
+        host = options.code_mode_host
+    return binary, host
 
 
 def require_account(layout: RunsLayout) -> None:
@@ -795,6 +814,7 @@ def run_turn(
     layout: RunsLayout,
     launch: launcher.WorkerLaunch,
     binary: Path,
+    code_mode_host: Path,
     worktree: Path,
     home: Path,
     turn: int,
@@ -821,6 +841,7 @@ def run_turn(
             proc, argv = start_sandbox(
                 launch,
                 binary=binary,
+                code_mode_host=code_mode_host,
                 worktree=worktree,
                 home_dir=home,
                 program=[
@@ -921,7 +942,13 @@ def run_o4_proof(proof: Proof, options: argparse.Namespace) -> dict[str, object]
         root=options.root, trusted_uid=os.geteuid(), run_user=options.run_user
     )
     try:
-        binary = pinned_binary(layout, options)
+        binary, code_mode_host = pinned_files(layout, options)
+        if code_mode_host is None:
+            raise ProofError(
+                "this proof needs the code-mode host beside the binary: "
+                "without it the agent's code mode fails closed and a turn "
+                "runs no command at all"
+            )
         launch = worker_launch(layout, options)
         require_account(layout)
         work_root = options.work_root / f"romper-o4-{os.getpid()}"
@@ -946,6 +973,7 @@ def run_o4_proof(proof: Proof, options: argparse.Namespace) -> dict[str, object]
                     layout=layout,
                     launch=launch,
                     binary=binary,
+                    code_mode_host=code_mode_host,
                     worktree=worktree,
                     home=home,
                     turn=turn,
@@ -1012,7 +1040,7 @@ def run_option_a(proof: Proof, options: argparse.Namespace) -> dict[str, object]
         root=options.root, trusted_uid=os.geteuid(), run_user=options.run_user
     )
     try:
-        binary = pinned_binary(layout, options)
+        binary, _ = pinned_files(layout, options)
         launch = worker_launch(layout, options)
         work_root = options.work_root / f"romper-o4a-{os.getpid()}"
         worktree, home = make_work_tree(work_root, launch.run_ids)
@@ -1090,6 +1118,11 @@ def main(argv: list[str] | None = None) -> int:
         "--run-user", default="romper-run", help="the run account (Tier 1)"
     )
     parser.add_argument("--binary", type=Path, help="the agent binary to run (Tier 1)")
+    parser.add_argument(
+        "--code-mode-host",
+        type=Path,
+        help="the code-mode host to mount beside it (Tier 1)",
+    )
     parser.add_argument(
         "--work-root",
         type=Path,

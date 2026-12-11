@@ -87,6 +87,14 @@ The kernel can write pages of `/run/codex`, and of any romper process that holds
 
 The run daemon refuses to start unless its bubblewrap lists `--bind-fd`, `--unshare-net`, `--file`, `--perms`, `--symlink` and `--ro-bind-data` in its help.
 
+## The agent's own executables
+
+A sandboxed Codex has two executables, not one. Its binary is bound read-only at `/opt/codex/codex`, and the code-mode host it spawns to run an agent's commands is bound read-only beside it at `/opt/codex/codex-code-mode-host`, where Codex looks for it. Without that second file Codex's code mode fails closed: the agent gets no way to run a command at all, which is what the first real turn measured before romper installed it.
+
+Both files come from one pinned release, the app catalog installs each with the digest it pins, and romper hashes both before it mounts either. A file that is not the one this host pins is `binary_mismatch`, and no sandbox starts. Both are owned by root and read-only inside the sandbox, and neither is in a mount a worker can write, so a worker can replace neither and leave nothing behind in them.
+
+The second executable adds one root-owned program of the pinned release to what runs inside a worker's sandbox, and nothing else. It runs as `romper-run`, in the worker's own namespaces, with the same five writable mounts, the same way out, and no new user namespace. It is the agent's own code running the commands the agent chose, which is what the agent does with or without it; the boundary around it is unchanged.
+
 ## Display and recording access
 
 Each extra display has its own Xauthority cookie, session bus, clipboard, pointer, focused window, and accessibility state. The server serializes actions within a display. A sequence of calls can still interleave with another client on that display or your browser session on `:77`. Use one driver per display for tasks that depend on focus. Accessibility references become stale when the active window or tree changes.

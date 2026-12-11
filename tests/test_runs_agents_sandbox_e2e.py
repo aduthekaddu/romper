@@ -254,9 +254,7 @@ def test_the_handshake_binds_the_code_mode_host_beside_the_binary(
     this is the mount as a process inside the sandbox sees it, not only the
     argv romper built.
     """
-    root, log = _probe_root(
-        tmp_path, sandbox_binary, agents=_agents_table(binary=None)
-    )
+    root, log = _probe_root(tmp_path, sandbox_binary, agents=_agents_table(binary=None))
     installed = _install_catalog(root)
 
     result = _run_agents(root, "--json", no_uid_switch=True)
@@ -265,6 +263,17 @@ def test_the_handshake_binds_the_code_mode_host_beside_the_binary(
     # The handshake passed with the catalog's own pin: the adapter is the only
     # reason left.
     assert _report(result)["reasons"] == ["adapter_unavailable"], _output(result)
+    # What a process inside the sandbox found beside its own program: the file
+    # is there, it can be run, and it cannot be written.
+    world = _reports(log)[0]
+    assert world["argv"][0] == CODEX_BINARY_MOUNT
+    assert world["code_mode_host"] == {
+        "executable": True,
+        "writable": False,
+        "size": len(CODE_MODE_HOST_BYTES),
+    }
+    # And the argv that put it there: the catalog's own two files, each bound
+    # read-only at the path the agent looks in.
     argv = _probe_argv(log)
     assert _holds(argv, ["--ro-bind", str(installed / "codex"), CODEX_BINARY_MOUNT])
     assert _holds(
@@ -275,13 +284,6 @@ def test_the_handshake_binds_the_code_mode_host_beside_the_binary(
             CODEX_CODE_MODE_HOST_MOUNT,
         ],
     ), argv
-    world = _reports(log)[0]
-    assert world["argv"][0] == CODEX_BINARY_MOUNT
-    assert world["code_mode_host"] == {
-        "executable": True,
-        "writable": False,
-        "size": len(CODE_MODE_HOST_BYTES),
-    }
 
 
 def test_a_root_that_pins_its_own_build_mounts_one_file(

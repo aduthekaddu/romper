@@ -174,9 +174,25 @@ CODE_MODE_HOST_BYTES = b"#!/bin/sh\nexit 0\n"
 OTHER_HOST_BYTES = b"#!/bin/sh\nexit 1\n"
 
 
-def _catalog_text(*, binary_sha256: str, host_sha256: str) -> str:
+def _catalog_text(*, binary_sha256: str, host_sha256: str | None) -> str:
     """One catalog recipe for Codex, shaped like the one romper ships, pinning
-    the stand-in files this root installed."""
+    the stand-in files this root installed. `host_sha256` of None is a catalog
+    that pins no code-mode host at all."""
+    extra = (
+        ""
+        if host_sha256 is None
+        else (
+            "\n[[extra]]\n"
+            f'path = "{CODEX_CODE_MODE_HOST}"\n'
+            f'member = "{CODEX_CODE_MODE_HOST}-x86_64-unknown-linux-musl"\n'
+            'mode = "0755"\n'
+            'group = "root"\n'
+            "\n[extra.x86_64]\n"
+            'url = "https://example.com/code-mode-host.tar.gz"\n'
+            f'sha256 = "{"1" * 64}"\n'
+            f'binary_sha256 = "{host_sha256}"\n'
+        )
+    )
     return (
         'name = "Codex"\n'
         'kind = "cli"\n'
@@ -191,28 +207,29 @@ def _catalog_text(*, binary_sha256: str, host_sha256: str) -> str:
         'url = "https://example.com/codex.tar.gz"\n'
         f'sha256 = "{"0" * 64}"\n'
         f'binary_sha256 = "{binary_sha256}"\n'
-        "\n[[extra]]\n"
-        f'path = "{CODEX_CODE_MODE_HOST}"\n'
-        f'member = "{CODEX_CODE_MODE_HOST}-x86_64-unknown-linux-musl"\n'
-        'mode = "0755"\n'
-        'group = "root"\n'
-        "\n[extra.x86_64]\n"
-        'url = "https://example.com/code-mode-host.tar.gz"\n'
-        f'sha256 = "{"1" * 64}"\n'
-        f'binary_sha256 = "{host_sha256}"\n'
+        f"{extra}"
     )
 
 
-def _install_catalog(root: Path, *, host: bytes | None = CODE_MODE_HOST_BYTES) -> Path:
+def _install_catalog(
+    root: Path,
+    *,
+    host: bytes | None = CODE_MODE_HOST_BYTES,
+    pinned: bytes | None = CODE_MODE_HOST_BYTES,
+) -> Path:
     """Pin Codex through the app catalog on this root, the way a host does:
     the recipe under romper's own catalog directory, and the files
-    `romper apps install codex` places beside each other. `host` of None is a
-    root whose code-mode host was never installed.
+    `romper apps install codex` places beside each other.
+
+    `host` is what the installed code-mode host holds, and None is a root
+    where it was never installed at all. `pinned` is what the catalog pins it
+    by, so a caller can ask for a root whose installed file is not the one its
+    own catalog names; None is a catalog that pins no code-mode host.
 
     Returns the directory the two files are in.
     """
     binary_sha256 = _fake_codex_sha256()
-    host_sha256 = hashlib.sha256(host or b"").hexdigest()
+    host_sha256 = None if pinned is None else hashlib.sha256(pinned).hexdigest()
     text = _catalog_text(binary_sha256=binary_sha256, host_sha256=host_sha256)
     recipe = catalog.parse("codex", tomllib.loads(text))
     binary = root.joinpath(*apps.binary_path(recipe).parts[1:])
@@ -230,15 +247,14 @@ def _install_catalog(root: Path, *, host: bytes | None = CODE_MODE_HOST_BYTES) -
     return binary.parent
 
 
-def _catalog_prepared(
-    parent: Path, *, host: bytes | None = CODE_MODE_HOST_BYTES
-) -> tuple[Path, Path]:
+def _catalog_prepared(parent: Path, **installed: bytes | None) -> tuple[Path, Path]:
     """A root whose Codex is the one the app catalog pins, with every other
-    prerequisite but the sandbox copy and the adapter in place."""
+    prerequisite but the sandbox copy and the adapter in place. `installed` is
+    what `_install_catalog` places."""
     root, _ = _agents_root(parent, _agents_table(binary=None))
     stored = _run_credential(root, "set", "codex", stdin=f"{SYNTHETIC_KEY}\n")
     assert stored.returncode == 0, _output(stored)
-    return root, _install_catalog(root, host=host)
+    return root, _install_catalog(root, **installed)
 
 
 # How large the pinned Codex binary is, measured on HOST at Tier 2A
@@ -363,18 +379,20 @@ def test_agents_accepts_a_binary_as_large_as_the_pinned_codex(tmp_path: Path) ->
     assert sorted(report["reasons"]) == sorted(CONTROL_REASONS), _output(result)
 
 
+MISMATCH = [*CONTROL_REASONS, "binary_mismatch"]
+
+
 @pytest.mark.parametrize(
-    ("host", "reasons"),
+    ("installed", "reasons"),
     [
-        pytest.param(CODE_MODE_HOST_BYTES, CONTROL_REASONS, id="control"),
-        pytest.param(
-            OTHER_HOST_BYTES, [*CONTROL_REASONS, "binary_mismatch"], id="host_digest"
-        ),
-        pytest.param(None, [*CONTROL_REASONS, "binary_mismatch"], id="host_absent"),
+        pytest.param({}, CONTROL_REASONS, id="control"),
+        pytest.param({"host": OTHER_HOST_BYTES}, MISMATCH, id="host_digest"),
+        pytest.param({"host": None}, MISMATCH, id="host_absent"),
+        pytest.param({"pinned": None}, MISMATCH, id="catalog_pins_none"),
     ],
 )
 def test_agents_checks_the_code_mode_host_the_catalog_pins(
-    tmp_path: Path, host: bytes | None, reasons: list[str]
+    tmp_path: Path, installed: dict[str, bytes | None], reasons: list[str]
 ) -> None:
     """A root that pins Codex through the catalog pins two executables: the
     binary and the code-mode host it spawns to run an agent's commands. Both
@@ -384,7 +402,7 @@ def test_agents_checks_the_code_mode_host_the_catalog_pins(
     The version the catalog names is reported either way: the binary is the
     pin's own, and only the file beside it differs.
     """
-    root, _ = _catalog_prepared(tmp_path / "root", host=host)
+    root, _ = _catalog_prepared(tmp_path / "root", **installed)
 
     result = _run_agents(root, "--json")
 

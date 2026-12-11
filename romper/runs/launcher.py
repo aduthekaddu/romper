@@ -406,6 +406,7 @@ def worker_argv(
     home_fd: int,
     auth_fd: int | None = None,
     resolv_fd: int | None = None,
+    code_mode_host: Path | None = None,
     keep_fds: Sequence[int] = (),
 ) -> list[str]:
     """How one sandboxed worker runs. Its checkout and its home are mounted
@@ -419,7 +420,11 @@ def worker_argv(
     host's certificate store read-only, and runs inside the netns launcher,
     which starts the helper. `keep_fds` names the descriptors the worker
     inherits that no mount names, the run's worker lock, because that launcher
-    spawns bubblewrap and would otherwise close them."""
+    spawns bubblewrap and would otherwise close them.
+
+    With `code_mode_host` the second executable the agent spawns to run a
+    command is mounted read only beside the agent's own binary, where the
+    agent looks for it."""
     inner = [
         *sandbox_argv(launch.bwrap),
         "--setenv",
@@ -449,6 +454,8 @@ def worker_argv(
         CODEX_SESSIONS_DIR,
         f"{CODEX_HOME_MOUNT}/sessions",
     ]
+    if code_mode_host is not None:
+        inner += ["--ro-bind", str(code_mode_host), CODEX_CODE_MODE_HOST_MOUNT]
     if auth_fd is not None:
         inner += ["--perms", "0600", "--file", str(auth_fd), CODEX_AUTH_FILE]
     if launch.egress is not None:
@@ -508,6 +515,7 @@ def _agent_sandbox_argv(
     binary: Path,
     auth_fd: int | None,
     resolv_fd: int | None,
+    code_mode_host: Path | None = None,
     mounts: Sequence[str] = (),
 ) -> list[str]:
     """The sandbox the pinned agent binary runs in with no run of its own:
@@ -519,6 +527,10 @@ def _agent_sandbox_argv(
     home starts with the stored account login, copied in from a descriptor.
     With a way out it mounts the resolver file its plan was rendered into and
     the host's certificate store, read only, under an `/etc` of its own.
+
+    With `code_mode_host` the second executable the agent spawns to run a
+    command is mounted read only beside the binary, where the agent looks for
+    it.
 
     `mounts` is what the caller adds of its own, placed before the remounts
     that close what bubblewrap made: a mount after them would need a directory
@@ -547,6 +559,8 @@ def _agent_sandbox_argv(
         str(binary),
         CODEX_BINARY_MOUNT,
     ]
+    if code_mode_host is not None:
+        argv += ["--ro-bind", str(code_mode_host), CODEX_CODE_MODE_HOST_MOUNT]
     if auth_fd is not None:
         argv += ["--perms", "0600", "--file", str(auth_fd), CODEX_AUTH_FILE]
     if resolv_fd is not None:
@@ -568,18 +582,28 @@ def _agent_sandbox_argv(
 
 
 def probe_argv(
-    launch: WorkerLaunch, *, binary: Path, auth_fd: int | None = None
+    launch: WorkerLaunch,
+    *,
+    binary: Path,
+    auth_fd: int | None = None,
+    code_mode_host: Path | None = None,
 ) -> list[str]:
     """How a readiness handshake runs: the pinned agent binary, inside the
     same sandbox a worker gets, with no run directory of its own.
 
-    It has no way out and no network but its own empty one, so a start-up
-    fetch of the agent's fails inside. With an account login it reads the
-    credential from the file store; with an API key the key reaches it over
-    stdin and its store keeps nothing.
+    It has no network but its own empty one, so a start-up fetch of the
+    agent's fails inside. With an account login it reads the credential from
+    the file store; with an API key the key reaches it over stdin and its store
+    keeps nothing.
     """
     argv = [
-        *_agent_sandbox_argv(launch, binary=binary, auth_fd=auth_fd, resolv_fd=None),
+        *_agent_sandbox_argv(
+            launch,
+            binary=binary,
+            auth_fd=auth_fd,
+            resolv_fd=None,
+            code_mode_host=code_mode_host,
+        ),
         "--",
         CODEX_BINARY_MOUNT,
         *(CODEX_HANDSHAKE_ARGS if auth_fd is None else CODEX_ACCOUNT_HANDSHAKE_ARGS),
@@ -639,7 +663,11 @@ def login_argv(
 
 
 def start_probe(
-    launch: WorkerLaunch, *, binary: Path, auth_file: bytes | None = None
+    launch: WorkerLaunch,
+    *,
+    binary: Path,
+    auth_file: bytes | None = None,
+    code_mode_host: Path | None = None,
 ) -> subprocess.Popen[bytes]:
     """Start the pinned agent binary for a readiness handshake, in its own
     process group, so the caller can end the whole sandbox at once.
@@ -652,7 +680,12 @@ def start_probe(
     auth_fd = None if auth_file is None else _memfd_holding(auth_file, "romper-auth")
     try:
         return _popen(
-            probe_argv(launch, binary=binary, auth_fd=auth_fd),
+            probe_argv(
+                launch,
+                binary=binary,
+                auth_fd=auth_fd,
+                code_mode_host=code_mode_host,
+            ),
             cwd=None,
             env={},
             pass_fds=() if auth_fd is None else (auth_fd,),

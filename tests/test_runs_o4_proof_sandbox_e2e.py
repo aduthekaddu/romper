@@ -164,9 +164,7 @@ def test_the_o4_proof_reads_a_sandbox_that_holds(
     # is what lets the agent run a command at all.
     argv = (out / "argv-turn1.txt").read_text("utf-8").splitlines()
     pair = ["--ro-bind", str(host), CODEX_CODE_MODE_HOST_MOUNT]
-    assert any(
-        argv[index : index + 3] == pair for index in range(len(argv) - 2)
-    ), argv
+    assert any(argv[index : index + 3] == pair for index in range(len(argv) - 2)), argv
     verdict = _verdict(out)
     assert verdict["verdict"] == "inconclusive(control_absent)", verdict
     assert [turn["thread"] for turn in verdict["turns"]] == ["started", "resumed"]
