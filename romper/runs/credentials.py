@@ -36,20 +36,29 @@ __all__ = [
     "AGENTS",
     "Credential",
     "CredentialKind",
+    "account_file",
     "check_agent",
     "check_store",
     "clear_credential",
     "credential_file",
+    "filter_login_output",
     "handover",
     "harden_credential_process",
     "parse_credential_line",
+    "parse_login_result",
     "read_credential",
     "read_secret_line",
+    "set_account",
     "set_api_key",
 ]
 # A stored credential is small: an API key, or the object Codex wrote.
 MAX_CREDENTIAL_BYTES = 64 * 1024
 MAX_KEY_LENGTH = 4096
+# The largest account file a login may hand back, and the most of a login's
+# own output the operator is shown. Both are the same bound the wrapper
+# inside the sandbox holds itself to.
+MAX_AUTH_BYTES = 64 * 1024
+MAX_LOGIN_OUTPUT_BYTES = 64 * 1024
 # prctl(PR_SET_DUMPABLE, 0) from <linux/prctl.h>.
 PR_SET_DUMPABLE = 4
 
@@ -268,17 +277,33 @@ def _write_temp_credential(dir_fd: int, payload: bytes) -> str:
 
 
 def _store(
-    layout: RunsLayout, agent: str, kind: CredentialKind, key: str | None
+    layout: RunsLayout,
+    agent: str,
+    kind: CredentialKind,
+    key: str | None = None,
+    auth: dict[str, object] | None = None,
+    expect_generation: int | None = None,
 ) -> Credential:
-    """Write the next generation of one agent's credential, under the lock."""
+    """Write the next generation of one agent's credential, under the lock.
+
+    `expect_generation` makes the write conditional: a writer that read the
+    credential before it started, a login, commits only while that is still
+    what the host holds.
+    """
     harden_credential_process()
     dir_fd = layout.open_secrets_dir(create=True)
     assert dir_fd is not None, "a created secrets directory is always opened"
     try:
         fcntl.flock(dir_fd, fcntl.LOCK_EX)
         current = _read_stored(layout, dir_fd, agent)
+        if expect_generation is not None and current.generation != expect_generation:
+            raise RunError(
+                "credential_changed",
+                f"the stored {agent} credential changed while this one was "
+                "being made, so nothing was stored",
+            )
         written = Credential(
-            kind=kind, generation=current.generation + 1, key=key, auth=None
+            kind=kind, generation=current.generation + 1, key=key, auth=auth
         )
         name = _write_temp_credential(dir_fd, _serialize(written))
         try:
@@ -335,6 +360,79 @@ def set_api_key(layout: RunsLayout, agent: str, key: str) -> Credential:
     """Store an API key as this agent's credential."""
     check_agent(agent)
     return _store(layout, agent, CredentialKind.API_KEY, key)
+
+
+def set_account(
+    layout: RunsLayout,
+    agent: str,
+    auth: dict[str, object],
+    *,
+    expect_generation: int,
+) -> Credential:
+    """Store an account login as this agent's credential, but only while the
+    stored credential is still the generation the login started from.
+
+    A `set` or a `clear` during the login wins: the login that was asked for
+    the credential it replaced stores nothing and says so, so the last thing
+    the operator asked for is what the host holds.
+    """
+    check_agent(agent)
+    return _store(
+        layout,
+        agent,
+        CredentialKind.ACCOUNT,
+        auth=auth,
+        expect_generation=expect_generation,
+    )
+
+
+def account_file(credential: Credential) -> bytes:
+    """The bytes one agent's private Codex home starts with, for a stored
+    account login. bubblewrap copies them in from a descriptor, so they reach
+    the turn's tmpfs and no disk."""
+    if credential.kind is not CredentialKind.ACCOUNT or credential.auth is None:
+        raise RunError(
+            "credential_missing", "no account login is stored for this agent"
+        )
+    return (json.dumps(credential.auth) + "\n").encode("utf-8")
+
+
+def parse_login_result(raw: bytes) -> dict[str, object]:
+    """The account file a login handed back, parsed where it enters.
+
+    It is what a `romper-run` process wrote, so nothing about it is trusted
+    before this: the bound, the encoding, the JSON and the shape are all
+    checked here, and a refusal never repeats what arrived.
+    """
+    if not raw:
+        raise RunError("invalid_login", "the login handed back no account file at all")
+    if len(raw) > MAX_AUTH_BYTES:
+        raise RunError(
+            "invalid_login",
+            f"the login handed back more than {MAX_AUTH_BYTES} bytes, which no "
+            "account file is",
+        )
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise RunError("invalid_login", "the login handed back no valid JSON") from None
+    if not isinstance(data, dict) or not data:
+        raise RunError(
+            "invalid_login",
+            "the login handed back no JSON object with anything in it",
+        )
+    return data
+
+
+def filter_login_output(raw: bytes) -> bytes:
+    """What the operator is shown of a login's own output.
+
+    A login prints the URL and the code the operator needs, from inside the
+    sandbox, so its bytes reach a terminal. Every byte but printable ASCII,
+    tab and newline is dropped, which leaves nothing that could move the
+    cursor, clear the screen or hide what is being asked for.
+    """
+    return bytes(byte for byte in raw if byte in (9, 10) or 32 <= byte <= 126)
 
 
 def clear_credential(layout: RunsLayout, agent: str) -> Credential:

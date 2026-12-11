@@ -212,10 +212,12 @@ class RunsAudit:
 
     def record_credential(self, *, operation: str, agent: str, kind: str) -> str:
         """Record a credential change before it happens. The record names the
-        action, the agent and the kind that is being stored. The value never
+        action, the agent and the kind that is being stored. A login is
+        recorded once the agent has signed in and before the account file is
+        stored, so a login that never got that far records nothing. The value never
         appears, here or anywhere else, not even as a digest."""
-        if operation not in ("set", "clear"):
-            raise ValueError("a credential record names only set or clear")
+        if operation not in ("set", "login", "clear"):
+            raise ValueError("a credential record names only set, login or clear")
         timestamp = datetime.now(UTC).isoformat()
         self.append(
             {

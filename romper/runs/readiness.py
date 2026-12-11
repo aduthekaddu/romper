@@ -24,11 +24,13 @@ can still hand over the key it replaced.
 import hashlib
 import hmac
 import os
+import selectors
 import stat
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from romper import apps, catalog
 from romper.runs import (
@@ -59,6 +61,15 @@ PROBE_EXIT_GRACE_SECONDS = 2.0
 # The largest pinned binary romper will hash before it refuses to judge it.
 MAX_BINARY_BYTES = 256 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
+# How long a device-code login may take, from the spawn to the account file.
+# The operator has to open a URL and type a code, so it is minutes, not
+# seconds; a login that never finishes is ended rather than left running.
+LOGIN_DEADLINE_SECONDS = 15 * 60.0
+# How often the login's two pipes are asked for more, and how long the
+# sandbox has to end on its own once they close.
+LOGIN_POLL_SECONDS = 0.1
+LOGIN_EXIT_GRACE_SECONDS = 2.0
+LOGIN_CHUNK_BYTES = 16 * 1024
 # JSON-RPC ids this handshake uses, one per request.
 INITIALIZE_ID = 1
 LOGIN_ID = 2
@@ -205,12 +216,6 @@ def _credential(layout: RunsLayout, agent: str) -> tuple[str, Reason | None]:
             f"no {agent} credential is stored; type one with "
             f"'sudo romper run credential set {agent}'",
         )
-    if credential.kind is not credentials.CredentialKind.API_KEY:
-        return credential.status, Reason(
-            "credential_unsupported",
-            f"the stored {agent} credential is an account login, which no "
-            "adapter in this version hands to a worker",
-        )
     return credential.status, None
 
 
@@ -345,12 +350,21 @@ def _run_handshake(
 ) -> None:
     deadline = time.monotonic() + HANDSHAKE_DEADLINE_SECONDS
     with credentials.handover(layout, agent) as credential:
-        if credential.key is None:
+        account_kind = credential.kind is credentials.CredentialKind.ACCOUNT
+        if credential.kind is credentials.CredentialKind.NONE:
             raise RunError(
                 "credential_missing",
                 "the stored credential was cleared before the handshake read it",
             )
-        proc = launcher.start_probe(launch, binary=pinned.path)
+        # The hand-off for an account login is the spawn: bubblewrap copies the
+        # stored file into the agent's private home from a descriptor, and the
+        # shared lock is held until that call returns. For an API key it is the
+        # login request below, over the agent's stdin.
+        proc = launcher.start_probe(
+            launch,
+            binary=pinned.path,
+            auth_file=credentials.account_file(credential) if account_kind else None,
+        )
         reader: _FrameReader | None = None
         try:
             assert proc.stdin is not None and proc.stdout is not None
@@ -365,16 +379,16 @@ def _run_handshake(
                 {"clientInfo": CLIENT_INFO},
             )
             _send_frame(writer, {"jsonrpc": "2.0", "method": "initialized"})
-            # The hand-off: the key reaches the agent's own memory here, over
-            # its stdin, and the shared lock is held until it replies.
-            _request(
-                writer,
-                reader,
-                deadline,
-                LOGIN_ID,
-                "account/login/start",
-                {"type": "apiKey", "apiKey": credential.key},
-            )
+            if not account_kind:
+                assert credential.key is not None
+                _request(
+                    writer,
+                    reader,
+                    deadline,
+                    LOGIN_ID,
+                    "account/login/start",
+                    {"type": "apiKey", "apiKey": credential.key},
+                )
             account = _request(
                 writer, reader, deadline, ACCOUNT_READ_ID, "account/read", {}
             )
@@ -427,3 +441,145 @@ def _request(
         if not isinstance(result, dict):
             raise RunError("worker_protocol_error", f"{method} got no result")
         return result
+
+
+@dataclass(frozen=True)
+class LoginResult:
+    """What a finished login hands its caller: the account file the agent
+    wrote, and the generation of the credential the login started from.
+
+    The caller commits it against that generation, so a `set` or a `clear`
+    made while the operator was signing in wins and the login stores nothing.
+    """
+
+    auth: dict[str, object]
+    generation: int
+
+
+def run_login(
+    layout: RunsLayout, config: RunsConfig, agent: str, *, output: BinaryIO
+) -> LoginResult:
+    """Sign one agent's own CLI in, inside the run sandbox, and hand back what
+    it wrote.
+
+    The digest is checked first, so a binary that is not the pinned one is
+    refused before any process starts. Then the stored credential's generation
+    is recorded, the sandbox is built the way a worker's is, with the worker's
+    own way out, because a login is the one agent process that has to reach
+    the provider, and the agent runs under romper's login wrapper with no
+    terminal of any kind.
+
+    `output` is where the login's own words reach the operator: the URL and
+    the code it prints, with every byte but printable ASCII, tab and newline
+    removed, and at most `MAX_LOGIN_OUTPUT_BYTES` of it in all.
+    """
+    setting = config.agent(agent)
+    if setting.worker != CODEX_WORKER:
+        raise RunError(
+            "login_unsupported",
+            f"[runs.agents.{agent}] runs the {setting.worker} worker, and a "
+            f'login signs in the agent\'s own CLI; set worker = "{CODEX_WORKER}" '
+            "first",
+        )
+    pinned = _pin(layout, setting)
+    _check_digest(pinned)
+    started_from = credentials.read_credential(layout, agent).generation
+    launch, reason = _sandbox(layout, config)
+    if launch is None:
+        assert reason is not None
+        raise RunError(reason.code, reason.message)
+    watch = egress.watch_for(layout, config.sandbox)
+    way_out = watch.worker(watch.check())
+    if way_out is None:
+        raise RunError(
+            "egress_unavailable",
+            "a login has to reach the agent's provider, and this root gives a "
+            "sandboxed worker no way out",
+        )
+    proc, result_fd = launcher.start_login(
+        launcher.WorkerLaunch(
+            bwrap=launch.bwrap, run_ids=launch.run_ids, egress=way_out
+        ),
+        binary=pinned.path,
+    )
+    try:
+        raw = _watch_login(proc, result_fd, output)
+    finally:
+        os.close(result_fd)
+        _end_login(proc)
+    if proc.returncode != 0:
+        raise RunError(
+            "login_failed",
+            f"the {agent} login ended with status {proc.returncode}, so "
+            "nothing was stored",
+        )
+    return LoginResult(
+        auth=credentials.parse_login_result(raw), generation=started_from
+    )
+
+
+def _watch_login(
+    proc: subprocess.Popen[bytes], result_fd: int, output: BinaryIO
+) -> bytes:
+    """Carry a login's own output to the operator and collect what it hands
+    back, until both of its pipes end.
+
+    Both are drained together, so a login that writes more than the account
+    file bound cannot fill a pipe and sit there: the bytes past the bound are
+    read and dropped, and what is kept is one byte over the bound, which is
+    what makes the refusal certain.
+    """
+    deadline = time.monotonic() + LOGIN_DEADLINE_SECONDS
+    assert proc.stdout is not None
+    result = bytearray()
+    shown = 0
+    with selectors.DefaultSelector() as selector:
+        for fd in (proc.stdout.fileno(), result_fd):
+            os.set_blocking(fd, False)
+            selector.register(fd, selectors.EVENT_READ)
+        while selector.get_map():
+            if time.monotonic() > deadline:
+                raise RunError(
+                    "login_timeout",
+                    f"the login did not finish within "
+                    f"{int(LOGIN_DEADLINE_SECONDS)} seconds, so nothing was "
+                    "stored",
+                )
+            for key, _ in selector.select(timeout=LOGIN_POLL_SECONDS):
+                chunk = os.read(key.fd, LOGIN_CHUNK_BYTES)
+                if not chunk:
+                    selector.unregister(key.fd)
+                    continue
+                if key.fd == result_fd:
+                    if len(result) <= credentials.MAX_AUTH_BYTES:
+                        result += chunk
+                else:
+                    shown = _show_login_output(output, chunk, shown)
+    return bytes(result)
+
+
+def _show_login_output(output: BinaryIO, chunk: bytes, shown: int) -> int:
+    """Copy one piece of a login's output on, filtered, and say how much of
+    the operator's allowance is spent. Past it nothing more is shown: a login
+    that floods the terminal cannot bury what it asked for."""
+    room = credentials.MAX_LOGIN_OUTPUT_BYTES - shown
+    if room <= 0:
+        return shown
+    safe = credentials.filter_login_output(chunk)[:room]
+    if not safe:
+        return shown
+    output.write(safe)
+    output.flush()
+    return shown + len(safe)
+
+
+def _end_login(proc: subprocess.Popen[bytes]) -> None:
+    """End a login's sandbox. Its output pipe is closed, it is given the grace
+    every sandbox gets to exit on its own, and whatever is left is signalled
+    and reaped, so no login leaves a process behind."""
+    _close_stream(proc.stdout)
+    try:
+        proc.wait(timeout=LOGIN_EXIT_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+    _reap_process_group(proc)

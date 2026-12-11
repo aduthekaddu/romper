@@ -252,11 +252,12 @@ def test_agents_names_each_missing_prerequisite(
     ]
 
 
-def test_agents_refuses_an_account_login_no_adapter_can_hand_over(
+def test_agents_reports_a_stored_account_login_as_a_credential_it_can_use(
     tmp_path: Path,
 ) -> None:
-    """A stored account login is named as the kind it is, and as a reason: no
-    adapter in this version hands one to a worker."""
+    """A stored account login is named as the kind it is, and stands in the way
+    of nothing: a worker and a probe both receive it as a file in their own
+    Codex home."""
     root, _ = _prepared(tmp_path / "root")
     stored = root / "etc" / "romper" / "secrets" / "runs" / "codex.json"
     stored.write_text(
@@ -270,9 +271,7 @@ def test_agents_refuses_an_account_login_no_adapter_can_hand_over(
     assert result.returncode == 0, _output(result)
     report = _report(result)
     assert report["credential"] == "account"
-    assert sorted(report["reasons"]) == sorted(
-        [*CONTROL_REASONS, "credential_unsupported"]
-    ), _output(result)
+    assert sorted(report["reasons"]) == sorted(CONTROL_REASONS), _output(result)
 
 
 def test_agents_reports_the_fixture_worker_as_ready(tmp_path: Path) -> None:

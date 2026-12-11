@@ -291,25 +291,32 @@ def register(subparsers) -> None:
             "agent. 'set' reads one line at a prompt without echo and keeps it "
             f"in {HOST_SECRETS_DIR}, which root alone can read; it is never "
             "printed, logged or passed in a command line. "
+            "'login' signs the agent's own CLI in inside the run sandbox with "
+            "a device code and keeps what it wrote. Use a separate account for "
+            "it, one you use for nothing else: a worker holds that account's "
+            "refresh token while its turn runs and can send it anywhere it can "
+            "reach, so a run that goes wrong costs you the whole account until "
+            "you revoke it. "
             "'status' prints api_key, account or absent, never the value. "
             "'clear' stores an empty credential, so no later worker or "
             "readiness probe receives the one it replaces; a turn already "
             "running keeps the copy it holds until it ends, so stop the runs or "
-            "revoke the key at the provider for an immediate cut."
+            "revoke the key or the login at the provider for an immediate cut."
         ),
     )
     credential.add_argument(
         "operation",
         metavar="OPERATION",
-        choices=("set", "status", "clear"),
-        help="set, status or clear",
+        choices=("set", "login", "status", "clear"),
+        help="set, login, status or clear",
     )
     credential.add_argument(
         "agent", metavar="AGENT", help=f"coding agent ({', '.join(credentials.AGENTS)})"
     )
     credential.add_argument("--json", action="store_true", help="print JSON")
-    # A credential belongs to the host alone, so there is no local-root mode.
-    credential.set_defaults(run=run, local_root=None)
+    # A credential belongs to the host alone, so there is no local-root mode,
+    # and a login reads the host's own settings for the binary it signs in.
+    credential.set_defaults(run=run, local_root=None, config=None)
 
     agents = actions.add_parser(
         "agents",
@@ -495,9 +502,11 @@ def _run_credential(args: argparse.Namespace, layout: RunsLayout) -> int:
             credentials.read_credential(layout, args.agent),
             as_json=args.json,
         )
-    # Refuse an unsafe store before anything is typed, so a value is never
-    # asked for when it could not be stored safely.
+    # Refuse an unsafe store before anything is typed or signed in, so a
+    # credential is never asked for when it could not be stored safely.
     credentials.check_store(layout)
+    if args.operation == "login":
+        return _run_login(args, layout)
     key = (
         credentials.parse_credential_line(
             credentials.read_secret_line(f"{args.agent} API key (not shown): ")
@@ -518,6 +527,34 @@ def _run_credential(args: argparse.Namespace, layout: RunsLayout) -> int:
         credentials.set_api_key(layout, args.agent, key)
         if key is not None
         else credentials.clear_credential(layout, args.agent)
+    )
+    return _emit_credential(args.agent, stored, as_json=args.json)
+
+
+def _run_login(args: argparse.Namespace, layout: RunsLayout) -> int:
+    """Sign one agent's own CLI in inside the run sandbox, and store what it
+    wrote as that agent's credential.
+
+    The agent's own words reach the operator's terminal filtered, so the URL
+    and the code arrive and nothing else can; the account file it ends with
+    never reaches the terminal, the audit or an argv.
+    """
+    signed_in = readiness.run_login(
+        layout, _load_config(args, layout), args.agent, output=sys.stdout.buffer
+    )
+    try:
+        RunsAudit(layout).record_credential(
+            operation="login", agent=args.agent, kind="account"
+        )
+    except (OSError, ValueError):
+        raise RunError(
+            "audit_unavailable", "audit log could not be written safely"
+        ) from None
+    stored = credentials.set_account(
+        layout,
+        args.agent,
+        signed_in.auth,
+        expect_generation=signed_in.generation,
     )
     return _emit_credential(args.agent, stored, as_json=args.json)
 

@@ -48,6 +48,7 @@ from romper.runs.layout import HOME_MOUNT, WORKTREE_MOUNT, RunsLayout, RunsMode
 
 FIXTURE_MOUNT = "/opt/romper-fixture/codex_fixture.py"
 WALKER_MOUNT = "/opt/romper-walker/walker.py"
+LOGIN_MOUNT = "/opt/romper-login/codex_login.py"
 # Where a worker reads its resolvers, and the certificate store it checks a
 # public name against. The resolver file is rendered in memory and reaches no
 # disk; the store is the host's own, read only.
@@ -94,13 +95,34 @@ CODEX_SQLITE_HOME = f"{HOME_MOUNT}/codex-state"
 # handshake, and what it is asked: the app-server protocol, no update check,
 # and a credential store that keeps the key in its own memory and no file.
 CODEX_BINARY_MOUNT = "/opt/codex/codex"
+CODEX_UPDATE_ARGS = ("-c", "check_for_update_on_startup=false")
 CODEX_HANDSHAKE_ARGS = (
-    "-c",
-    "check_for_update_on_startup=false",
+    *CODEX_UPDATE_ARGS,
     "-c",
     "cli_auth_credentials_store=ephemeral",
     "app-server",
 )
+# What an account handshake is asked instead: the credential is already a file
+# in the private Codex home, so the agent reads its login from the file store.
+CODEX_ACCOUNT_HANDSHAKE_ARGS = (
+    *CODEX_UPDATE_ARGS,
+    "-c",
+    "cli_auth_credentials_store=file",
+    "app-server",
+)
+# The device-code login, which writes its own account file into that home.
+CODEX_LOGIN_ARGS = (
+    *CODEX_UPDATE_ARGS,
+    "-c",
+    "cli_auth_credentials_store=file",
+    "login",
+    "--device-auth",
+)
+# The login wrapper, mounted read-only like the fixture. It hands the account
+# file out on a pipe the caller created and named on its argv: the number is
+# whatever `pass_fds` kept it at, and nothing inside the sandbox can redirect
+# a descriptor it was handed.
+_CODEX_LOGIN = Path(__file__).resolve().with_name("_codex_login.py")
 # A sandbox that mounts /usr needs the usrmerge links as well, because the ELF
 # interpreter of every /usr binary is named under /lib64.
 USRMERGE_LINKS = ("/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32")
@@ -473,14 +495,22 @@ def worker_argv(
     return scopes.launch_argv(launch.scope, [*setpriv_argv(launch.run_ids), *inner])
 
 
-def probe_argv(launch: WorkerLaunch, *, binary: Path) -> list[str]:
-    """How a readiness handshake runs: the pinned agent binary, inside the
-    same sandbox a worker gets, with no run directory of its own.
+def _agent_sandbox_argv(
+    launch: WorkerLaunch,
+    *,
+    binary: Path,
+    auth_fd: int | None,
+    resolv_fd: int | None,
+) -> list[str]:
+    """The sandbox the pinned agent binary runs in with no run of its own:
+    a readiness handshake or a login.
 
     Its home and its Codex home are both tmpfs of its own sandbox, so
-    everything the agent writes while it answers ends with the process and
-    nothing needs removing. It has no scope, no way out and no network but its
-    own empty one, so a start-up fetch of the agent's fails inside.
+    everything the agent writes ends with the process and nothing needs
+    removing. It has no scope and no run directory. With `auth_fd` the Codex
+    home starts with the stored account login, copied in from a descriptor.
+    With a way out it mounts the resolver file its plan was rendered into and
+    the host's certificate store, read only, under an `/etc` of its own.
     """
     argv = [
         *sandbox_argv(launch.bwrap),
@@ -504,27 +534,164 @@ def probe_argv(launch: WorkerLaunch, *, binary: Path) -> list[str]:
         "--ro-bind",
         str(binary),
         CODEX_BINARY_MOUNT,
-        *SANDBOX_REMOUNTS,
-        "--chdir",
-        HOME_MOUNT,
+    ]
+    if auth_fd is not None:
+        argv += ["--perms", "0600", "--file", str(auth_fd), CODEX_AUTH_FILE]
+    if resolv_fd is not None:
+        argv += [
+            "--tmpfs",
+            ETC_MOUNT,
+            "--dir",
+            SSL_DIR,
+            "--ro-bind-data",
+            str(resolv_fd),
+            RESOLV_CONF_MOUNT,
+            "--ro-bind",
+            SSL_CERTS_DIR,
+            SSL_CERTS_DIR,
+            "--remount-ro",
+            ETC_MOUNT,
+        ]
+    return argv + [*SANDBOX_REMOUNTS, "--chdir", HOME_MOUNT]
+
+
+def probe_argv(
+    launch: WorkerLaunch, *, binary: Path, auth_fd: int | None = None
+) -> list[str]:
+    """How a readiness handshake runs: the pinned agent binary, inside the
+    same sandbox a worker gets, with no run directory of its own.
+
+    It has no way out and no network but its own empty one, so a start-up
+    fetch of the agent's fails inside. With an account login it reads the
+    credential from the file store; with an API key the key reaches it over
+    stdin and its store keeps nothing.
+    """
+    argv = [
+        *_agent_sandbox_argv(launch, binary=binary, auth_fd=auth_fd, resolv_fd=None),
         "--",
         CODEX_BINARY_MOUNT,
-        *CODEX_HANDSHAKE_ARGS,
+        *(CODEX_HANDSHAKE_ARGS if auth_fd is None else CODEX_ACCOUNT_HANDSHAKE_ARGS),
     ]
     if launch.run_ids is None:
         return argv
     return [*setpriv_argv(launch.run_ids), *argv]
 
 
-def start_probe(launch: WorkerLaunch, *, binary: Path) -> subprocess.Popen[bytes]:
+def login_argv(
+    launch: WorkerLaunch,
+    *,
+    binary: Path,
+    result_fd: int,
+    resolv_fd: int | None = None,
+) -> list[str]:
+    """How a device-code login runs: the pinned agent binary under romper's
+    own login wrapper, inside the same sandbox, with a way out.
+
+    A login is the one agent process that has to reach the provider, so it
+    gets the worker's egress helper and resolver. It writes its account file
+    into the private Codex home, a tmpfs that ends with the sandbox, and the
+    wrapper hands that file out on `result_fd`, a pipe the caller created.
+    """
+    argv = [
+        *_agent_sandbox_argv(launch, binary=binary, auth_fd=None, resolv_fd=resolv_fd),
+        "--ro-bind",
+        str(_CODEX_LOGIN),
+        LOGIN_MOUNT,
+        "--",
+        SANDBOX_PYTHON,
+        "-I",
+        "-B",
+        LOGIN_MOUNT,
+        "--auth-file",
+        CODEX_AUTH_FILE,
+        "--result-fd",
+        str(result_fd),
+        "--",
+        CODEX_BINARY_MOUNT,
+        *CODEX_LOGIN_ARGS,
+    ]
+    if launch.egress is not None:
+        if resolv_fd is None:
+            raise RunError(
+                "egress_unavailable",
+                "a login with a way out needs the resolver file its way out "
+                "was rendered with",
+            )
+        argv = [*netns_argv(launch.egress, [resolv_fd, result_fd]), *argv]
+    if launch.run_ids is None:
+        return argv
+    return [*setpriv_argv(launch.run_ids), *argv]
+
+
+def start_probe(
+    launch: WorkerLaunch, *, binary: Path, auth_file: bytes | None = None
+) -> subprocess.Popen[bytes]:
     """Start the pinned agent binary for a readiness handshake, in its own
-    process group, so the caller can end the whole sandbox at once."""
-    return _popen(
-        probe_argv(launch, binary=binary),
-        cwd=None,
-        env={},
-        pass_fds=(),
-    )
+    process group, so the caller can end the whole sandbox at once.
+
+    `auth_file` is the stored account login. bubblewrap copies it from a memfd
+    into the private Codex home's tmpfs and closes the memfd before it execs,
+    so the agent holds the file and no descriptor, and nothing of it reaches a
+    disk.
+    """
+    auth_fd = None if auth_file is None else _memfd_holding(auth_file, "romper-auth")
+    try:
+        return _popen(
+            probe_argv(launch, binary=binary, auth_fd=auth_fd),
+            cwd=None,
+            env={},
+            pass_fds=() if auth_fd is None else (auth_fd,),
+        )
+    finally:
+        if auth_fd is not None:
+            os.close(auth_fd)
+
+
+def start_login(
+    launch: WorkerLaunch, *, binary: Path
+) -> tuple[subprocess.Popen[bytes], int]:
+    """Start a device-code login, in its own session, with two pipes the
+    caller owns: its whole output on stdout, and the account file it ends with
+    on the descriptor its argv names.
+
+    The login gets no terminal. Its stdin is `/dev/null`, its output is a
+    pipe, the sandbox is started in a session of its own, and bubblewrap's
+    `--new-session` leaves it no controlling terminal to open, so nothing
+    inside it can read a keystroke or write to the operator's terminal.
+
+    The read end of the result pipe comes back beside the process; the caller
+    closes it.
+    """
+    opened: list[int] = []
+    result_read, result_write = os.pipe()
+    opened.append(result_write)
+    try:
+        resolv_fd = None
+        if launch.egress is not None:
+            resolv_fd = _memfd_holding(launch.egress.resolv_conf, "romper-login-resolv")
+            opened.append(resolv_fd)
+        argv = login_argv(
+            launch, binary=binary, result_fd=result_write, resolv_fd=resolv_fd
+        )
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                env={},
+                pass_fds=tuple(opened),
+            )
+        except OSError:
+            raise RunError("worker_failed", "could not start the agent login") from None
+    except BaseException:
+        os.close(result_read)
+        raise
+    finally:
+        for fd in opened:
+            os.close(fd)
+    return proc, result_read
 
 
 def walker_argv(
