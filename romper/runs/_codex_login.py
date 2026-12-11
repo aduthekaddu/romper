@@ -46,7 +46,7 @@ def _read_auth(path: str) -> bytes:
 
     It follows no link, so a path the login replaced with a link to somewhere
     else is refused rather than followed, and it checks the open file itself:
-    a regular file of at most the bound above.
+    a regular file, and at most the bound above of what it actually holds.
     """
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
@@ -56,8 +56,6 @@ def _read_auth(path: str) -> bytes:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise LoginError(f"{path} is not a regular file")
-        if info.st_size > MAX_AUTH_BYTES:
-            raise LoginError(f"{path} is larger than {MAX_AUTH_BYTES} bytes")
         chunks = []
         size = 0
         while size <= MAX_AUTH_BYTES:
@@ -69,6 +67,8 @@ def _read_auth(path: str) -> bytes:
     finally:
         os.close(fd)
     raw = b"".join(chunks)
+    # One bound, read from the file itself rather than from what it said its
+    # size was: a file that grew between the two would pass the other check.
     if len(raw) > MAX_AUTH_BYTES:
         raise LoginError(f"{path} is larger than {MAX_AUTH_BYTES} bytes")
     return raw

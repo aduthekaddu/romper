@@ -278,7 +278,11 @@ def test_credential_login_refuses_a_binary_with_the_wrong_digest(
         # The wrapper inside the sandbox refuses a file past the bound before
         # it hands anything out, so the login ends with its own failure; root
         # holds the same bound for what does arrive.
-        ("oversized", b"{}" + b" " * (MAX_AUTH_BYTES + 1), "login_failed"),
+        (
+            "oversized",
+            b'{"tokens": {"refresh_token": "' + b"x" * MAX_AUTH_BYTES + b'"}}',
+            "login_failed",
+        ),
         ("not json", b"this is not json at all\n", "invalid_login"),
         ("a json array", b'["tokens"]\n', "invalid_login"),
         ("an empty object", b"{}\n", "invalid_login"),
