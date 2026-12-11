@@ -2,14 +2,14 @@
 
 `tests/runs_real_codex_smoke.py --o4-proof` is C15's Tier 2A tool: it starts
 the pinned Codex app-server inside the run sandbox a worker gets, with
-`--disable-userns` where C21 will put it, asks for one turn under
+`--disable-userns`, asks for one turn under
 `dangerFullAccess`, and reads back what the agent's own command could reach.
 Its answer decides O4, so its logic is proven here first, against the stand-in
 `tests/fixtures/fake_codex` and real bubblewrap, with no credential and no
 model call of any kind.
 
-What Tier 1 can show: the argv the proof builds is the worker's own argv plus
-`--disable-userns`; both turns run, the second resumes the thread through the
+What Tier 1 can show: the proof uses the worker's sandbox arguments. Both turns
+run, the second resumes the thread through the
 private home's sessions link; the writable set inside is the five mounts a
 sandbox allows; a nested user namespace is refused; every path and address of
 this machine the proof names is refused; and the verdict is nothing but every
@@ -202,11 +202,10 @@ def test_the_o4_proof_refuses_a_sandbox_with_no_code_mode_host(
     assert not (out / VERDICT_FILE).exists()
 
 
-def test_the_o4_proof_argv_is_the_worker_argv_plus_disable_userns(
+def test_the_o4_proof_uses_the_worker_sandbox_argv(
     tmp_path: Path,
 ) -> None:
-    """The one difference from B12's builder is the option C21 adds, and the
-    program at the end is the pinned agent instead of the bundled fixture."""
+    """The proof runs the pinned agent with the worker's sandbox settings."""
     import runs_real_codex_smoke as proof
 
     from romper.runs import launcher
@@ -217,7 +216,7 @@ def test_the_o4_proof_argv_is_the_worker_argv_plus_disable_userns(
     host = _code_mode_host(tmp_path)
     worker = launcher.worker_argv(
         launch,
-        script=Path("/opt/fixture.py"),
+        script=binary,
         worktree_fd=11,
         home_fd=12,
         auth_fd=13,
@@ -231,27 +230,14 @@ def test_the_o4_proof_argv_is_the_worker_argv_plus_disable_userns(
         home_fd=12,
         auth_fd=13,
     )
-    asked = [launcher.CODEX_BINARY_MOUNT, *launcher.CODEX_ACCOUNT_HANDSHAKE_ARGS]
-    assert "--disable-userns" in built
-    assert built.index("--disable-userns") == built.index("--unshare-user") + 1
-    assert built[-len(asked) :] == asked
-    # Every mount the worker's own argv names, in its own order, is in the
-    # proof's argv too, the code-mode host beside the binary included.
-    without = [word for word in built if word != "--disable-userns"]
-    assert "--ro-bind" in without and str(binary) in without
-    for option in (
-        "--ro-bind",
-        "--bind-fd",
-        "--tmpfs",
-        "--symlink",
-        "--file",
-        "--remount-ro",
-    ):
-        assert without.count(option) == worker.count(option), option
-    pair = ["--ro-bind", str(host), launcher.CODEX_CODE_MODE_HOST_MOUNT]
-    assert any(
-        without[index : index + 3] == pair for index in range(len(without) - 2)
-    ), without
+    mount = worker.index(launcher.FIXTURE_MOUNT)
+    assert built == [
+        *worker[:mount],
+        launcher.CODEX_BINARY_MOUNT,
+        *worker[mount + 1 : worker.index("--") + 1],
+        launcher.CODEX_BINARY_MOUNT,
+        *launcher.CODEX_ACCOUNT_HANDSHAKE_ARGS,
+    ]
 
 
 def test_the_o4_argv_drops_to_the_run_account_with_no_scope(tmp_path: Path) -> None:

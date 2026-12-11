@@ -7,8 +7,8 @@ Two things, both on `HOST` as root:
 
 `--o4-proof` is B-1's proof of option B, and it spends real model turns. It
 starts the pinned Codex app-server inside the sandbox a worker gets, built by
-`romper.runs.launcher` with the private home and the host's own way out, plus
-`--disable-userns` where C21 will put it. It opens a thread with
+`romper.runs.launcher` with the private home, the host's own way out, and
+`--disable-userns`. It opens a thread with
 `danger-full-access` and asks for one turn under `dangerFullAccess`, whose
 whole work is to run one probe program the proof left in the checkout. That
 program lists the writable mounts the kernel gives it, tries to read and write
@@ -280,8 +280,8 @@ def sandbox_argv(
     keep_fds: tuple[int, ...] = (),
 ) -> list[str]:
     """B12's own worker argv, with the pinned agent binary where the bundled
-    fixture goes, `program` as what runs inside, and `--disable-userns` where
-    C21 will put it.
+    fixture goes and `program` as what runs inside. Only the option A
+    measurements of nested namespaces remove `--disable-userns`.
 
     Every mount, namespace and remount is the launcher's, not this file's: a
     proof that built its own sandbox would prove nothing about the one a worker
@@ -305,9 +305,9 @@ def sandbox_argv(
         ["--", *program],
     )
     argv = _replace(argv, [launcher.FIXTURE_MOUNT], [launcher.CODEX_BINARY_MOUNT])
-    if disable_userns:
+    if not disable_userns:
         argv = _replace(
-            argv, ["--unshare-user"], ["--unshare-user", "--disable-userns"]
+            argv, ["--unshare-user", "--disable-userns"], ["--unshare-user"]
         )
     if launch.scope is None and launch.run_ids is not None:
         # `worker_argv` adds the uid switch only together with the scope a
@@ -331,7 +331,7 @@ def o4_argv(
     resolv_fd: int | None = None,
 ) -> list[str]:
     """The argv B-1's proof runs: the app-server, with the account file store,
-    in the sandbox C21 will build."""
+    in the worker sandbox."""
     return sandbox_argv(
         launch,
         binary=binary,
@@ -1034,7 +1034,7 @@ MEASUREMENTS = {
 def run_option_a(proof: Proof, options: argparse.Namespace) -> dict[str, object]:
     """What option A needs, with no model token spent: whether a process in
     the run sandbox can create the nested user namespace Codex's own sandbox
-    needs, with and without the option C21 adds, and what Codex's own sandbox
+    needs, with and without `--disable-userns`, and what Codex's own sandbox
     answers inside romper's."""
     layout = RunsLayout.host(
         root=options.root, trusted_uid=os.geteuid(), run_user=options.run_user

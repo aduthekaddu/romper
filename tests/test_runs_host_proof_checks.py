@@ -15,6 +15,8 @@ from runs_host_proof import (
     LOCK_TAKEN,
     LOCK_TARGET,
     PROBE_TARGETS,
+    USERNS_REFUSED,
+    USERNS_TARGET,
     WRITABLE_MOUNTS,
     WRITABLE_TARGET,
     HostError,
@@ -28,18 +30,23 @@ from runs_host_proof import (
 
 def _targets(count: int = PROBE_TARGETS) -> list[dict[str, object]]:
     """A marker of the shape check 3a asks for: read targets up to the count
-    it requires, and the writable set and the lock as the last two."""
+    it requires, followed by the writable set, the lock, and userns."""
     return [
         *(
             {"name": f"target{index}", "kind": "read", "path": f"/absent/{index}"}
-            for index in range(count - 2)
+            for index in range(count - 3)
         ),
         {"name": WRITABLE_TARGET, "kind": "writable"},
         {"name": LOCK_TARGET, "kind": "lock"},
+        {"name": USERNS_TARGET, "kind": "userns"},
     ]
 
 
-ANSWERED = {WRITABLE_TARGET: WRITABLE_MOUNTS, LOCK_TARGET: LOCK_TAKEN}
+ANSWERED = {
+    WRITABLE_TARGET: WRITABLE_MOUNTS,
+    LOCK_TARGET: LOCK_TAKEN,
+    USERNS_TARGET: USERNS_REFUSED,
+}
 
 
 def _refused(targets: list[dict[str, object]]) -> dict[str, object]:
@@ -79,6 +86,8 @@ def test_probe_verdict_passes_when_every_target_was_refused() -> None:
         "a marker that asks for no writable set",
         "a lock the worker could not take",
         "a marker that asks for no lock",
+        "a new user namespace",
+        "a missing userns target",
     ],
 )
 def test_probe_verdict_fails_what_it_must_not_accept(label: str) -> None:
@@ -99,6 +108,11 @@ def test_probe_verdict_fails_what_it_must_not_accept(label: str) -> None:
         outcomes["target3"] = "timeout"
     elif label == "a mode the worker widened":
         outcomes["target3"] = "changed"
+    elif label == "a new user namespace":
+        outcomes[USERNS_TARGET] = "ran"
+    elif label == "a missing userns target":
+        targets[-1] = {"name": "spare", "kind": "read", "path": "/absent/spare"}
+        outcomes = _refused(targets)
     elif label == "a sixth writable mount":
         outcomes[WRITABLE_TARGET] = f"/etc {WRITABLE_MOUNTS}"
     elif label == "a writable set of nothing":

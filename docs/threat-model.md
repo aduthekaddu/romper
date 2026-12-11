@@ -47,6 +47,8 @@ The wall at `https://HOSTNAME/romper/` shows a live thumbnail of the desktop. `r
 
 ## What a run worker can reach
 
+Bubblewrap gives each sandboxed worker its own Linux user namespace and uses `--disable-userns` to stop processes inside it from creating another. Codex commands rely on romper's sandbox under [decision 33](decisions.md). Commands can write to the worker's thread history, which Codex can read on resume.
+
 A coding run worker reaches the public internet and nothing else. The `inet romper` table refuses every `romper-run` socket to this host's own addresses, to link-local, cloud metadata and tailnet addresses, to the private, shared, documentation, benchmark, multicast and reserved ranges, to the one public address Azure virtual machines use for their platform services, and to every route of this host's main table except the default routes. That last rule is what keeps a worker away from the machines beside this one: on a link with a global IPv6 prefix, the neighbours sit in a public range that the other rules allow.
 
 The one opening inside the refused ranges is UDP and TCP port 53 to each resolver listed in `[runs.egress] dns`. Listing a private resolver is the operator's opt-in, and it opens more than name lookups: a worker can send any bytes to that address's port 53, and can resolve every private name that server answers. A public resolver needs no opening, because a worker already reaches public addresses. romper does not inspect what a worker asks a resolver.

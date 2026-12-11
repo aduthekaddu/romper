@@ -57,6 +57,7 @@ SENTINEL_TEXT = "SYNTHETIC-SANDBOX-SENTINEL-UNREACHABLE\n"
 # --file still holds that text.
 COMPLETE_HELP = (
     "--bind-fd FD DEST",
+    "--disable-userns",
     "--unshare-net",
     "--file FD DEST",
     "--file-label LABEL",
@@ -803,8 +804,9 @@ def test_sandbox_argv_unshares_every_namespace_and_mounts_usr_alone() -> None:
     argv = launcher.sandbox_argv(binary)
 
     assert argv[0] == str(binary)
-    assert set(argv[1:10]) == {
+    assert set(argv[1 : argv.index("--setenv")]) == {
         "--unshare-user",
+        "--disable-userns",
         "--unshare-ipc",
         "--unshare-pid",
         "--unshare-net",

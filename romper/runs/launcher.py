@@ -76,9 +76,10 @@ SANDBOX_PYTHON = "/usr/bin/python3"
 # from a descriptor, and without --unshare-net the worker would share the host
 # network. The private Codex home needs a tmpfs with a mode, a file copied from
 # a descriptor and a link, and a resolver file rendered in memory needs
-# --ro-bind-data.
+# --ro-bind-data. --disable-userns prevents workers from creating user namespaces.
 REQUIRED_SANDBOX_OPTIONS = (
     "--bind-fd",
+    "--disable-userns",
     "--unshare-net",
     "--file",
     "--perms",
@@ -355,6 +356,7 @@ def sandbox_argv(bwrap: Path) -> list[str]:
     argv = [
         str(bwrap),
         "--unshare-user",
+        "--disable-userns",
         "--unshare-ipc",
         "--unshare-pid",
         "--unshare-net",
