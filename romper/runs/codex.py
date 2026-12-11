@@ -22,6 +22,9 @@ from romper.runs.transitions import WORKER_REJECTED, Control, TurnOutcome
 
 _FIXTURE_SCRIPT = Path(__file__).resolve().with_name("_codex_fixture.py")
 FIXTURE_TIMEOUT_SECONDS = 10.0
+# How long a background turn's worker may say nothing before romper fails the
+# turn. It bounds one read, never the turn: `[runs] turn_timeout` is the turn's
+# own bound, so a worker that keeps reporting runs until that fires (3C-B-8).
 BACKGROUND_FIXTURE_TIMEOUT_SECONDS = 50.0
 # How long the driver waits for `turn/completed` after it asked the worker to
 # end the turn, before it stops the worker itself.
@@ -563,7 +566,7 @@ class CodexFixtureSession:
         claim_steer: Callable[[], tuple[int, dict[str, int | str]] | None]
         | None = None,
         on_steer: Callable[[int, str | None], None] | None = None,
-        timeout: float = FIXTURE_TIMEOUT_SECONDS,
+        idle_timeout: float = FIXTURE_TIMEOUT_SECONDS,
         turn_timeout: float | None = None,
     ) -> TurnOutcome:
         """Send the turn's input and read the turn to its end.
@@ -596,6 +599,11 @@ class CodexFixtureSession:
         that does not end the turn within the grace is left for the caller to
         stop, with `escalated` set. Returns how the turn ended: the timeout
         when the driver decided it, else the worker's own report.
+
+        `idle_timeout` is how long the worker may say nothing before its turn
+        fails `worker_timeout`. It bounds one read, not the whole turn:
+        `turn_timeout` is the turn's own bound, and a worker that keeps
+        reporting runs until it (3C-B-8).
         """
         steers_sent: dict[int, int] = {}
         turn_usage = usage.TurnUsage(self.model)
@@ -673,7 +681,6 @@ class CodexFixtureSession:
         # left: the interrupt is one of them.
         running_poll: Callable[[], bool] = control_poll
         started = time.monotonic()
-        deadline = started + timeout
         abandon_poll()
         # A stop that is already pending still sends the turn: the run's
         # driver read the run before it spawned this worker, so the turn
@@ -699,7 +706,9 @@ class CodexFixtureSession:
 
         cancel_wanted = False
         cancel_sent = False
-        active_deadline = deadline
+        # When the worker must have ended a turn romper asked it to end. Until
+        # then every read is bounded by the idle timeout alone.
+        cancel_deadline: float | None = None
         turn_completed = False
         turn_responded = False
         completed_status: str | None = None
@@ -709,13 +718,25 @@ class CodexFixtureSession:
         # neither this set nor what each item holds can grow without end.
         open_items: set[str] = set()
 
+        def read_deadline() -> float:
+            """When the read about to start gives up: the idle bound, and the
+            cancel's grace once romper has asked for the turn to end.
+
+            The whole turn is bounded by `turn_timeout`, which the poll decides
+            and the settle writes. A read deadline measured from the turn's
+            start would end every turn before the configured timeout could ever
+            fire (3C-B-8).
+            """
+            idle = time.monotonic() + idle_timeout
+            return idle if cancel_deadline is None else min(idle, cancel_deadline)
+
         def _want_cancel() -> None:
             """Cancel this turn. The interrupt names the turn it ends, so it
             goes out as soon as the worker has said which turn is running."""
-            nonlocal cancel_wanted, active_deadline
+            nonlocal cancel_wanted, cancel_deadline
             if not cancel_wanted:
                 cancel_wanted = True
-                active_deadline = min(deadline, time.monotonic() + CANCEL_GRACE_SECONDS)
+                cancel_deadline = time.monotonic() + CANCEL_GRACE_SECONDS
             _flush_cancel()
 
         def _flush_cancel() -> None:
@@ -798,7 +819,7 @@ class CodexFixtureSession:
                 _want_cancel()
             try:
                 frame = self.reader.read_frame(
-                    active_deadline,
+                    read_deadline(),
                     on_poll=running_poll if not cancel_wanted else cancelled_poll,
                 )
             except RunError as error:
@@ -904,7 +925,7 @@ class CodexFixtureSession:
             raise RunError("worker_failed", "codex fixture never started the turn")
         if completed_status != response_status or completed_status is None:
             raise RunError("worker_failed", "codex fixture turn status mismatched")
-        self._finish_process(active_deadline)
+        self._finish_process(read_deadline())
         if timed_out:
             return TurnOutcome.TURN_TIMEOUT
         return OUTCOME_BY_STATUS[completed_status]

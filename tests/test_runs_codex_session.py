@@ -170,7 +170,7 @@ def _run(
         prompt_digest=digest_text("scripted prompt"),
         on_event=on_event,
         check_egress=check_egress,
-        timeout=idle_timeout,
+        idle_timeout=idle_timeout,
         turn_timeout=turn_timeout,
     )
 

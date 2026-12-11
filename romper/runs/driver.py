@@ -379,7 +379,7 @@ def drive_turn(
             should_abandon=stopping,
             claim_steer=claim_steer,
             on_steer=settle_steer,
-            timeout=codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS,
+            idle_timeout=codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS,
             turn_timeout=turn_timeout * SECONDS_PER_MINUTE,
         )
         if not session.escalated:
