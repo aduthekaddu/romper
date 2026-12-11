@@ -96,6 +96,8 @@ DEVICE_URL = "https://example.com/device"
 DEVICE_CODE = "SYNTHETIC-DEVICE-CODE"
 # What a finished login leaves in its Codex home. Every value is synthetic.
 AUTH_FILE = "auth.json"
+# The code-mode host the real binary looks for beside its own program.
+CODE_MODE_HOST = "codex-code-mode-host"
 SYNTHETIC_AUTH = {
     "tokens": {
         "id_token": "SYNTHETIC-ID-TOKEN",
@@ -170,6 +172,28 @@ def _codex_home() -> str:
     return os.environ.get("CODEX_HOME", "/nonexistent")
 
 
+def _code_mode_host() -> dict | None:
+    """The second executable the real binary spawns to run an agent's
+    commands, as this process can see it: beside its own program, where the
+    real one looks for it. None when nothing is there.
+
+    The real binary knows this name itself, so this stand-in names it too
+    rather than being handed it. What a test reads here is the mount from
+    inside the sandbox: that the file is there, that it can be run, and that
+    it cannot be written.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), CODE_MODE_HOST)
+    try:
+        size = os.stat(path).st_size
+    except OSError:
+        return None
+    return {
+        "executable": os.access(path, os.X_OK),
+        "writable": os.access(path, os.W_OK),
+        "size": size,
+    }
+
+
 def _auth_digest() -> dict | None:
     """The account file this process was given, as a digest and a length. The
     file itself never reaches the report."""
@@ -210,6 +234,7 @@ def _world() -> dict:
         "stdin": terminal["tty"],
         "dev_tty": terminal["dev_tty"],
         "auth": _auth_digest(),
+        "code_mode_host": _code_mode_host(),
         "env": {
             name: os.environ.get(name)
             for name in (

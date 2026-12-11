@@ -26,10 +26,12 @@ from pathlib import Path
 
 import pytest
 from test_runs_agents_e2e import (
+    CODE_MODE_HOST_BYTES,
     FAKE_CODEX,
     REPORT_FILE,
     _agents_root,
     _agents_table,
+    _install_catalog,
     _report,
     _run_agents,
 )
@@ -43,7 +45,12 @@ from test_runs_credential_e2e import (
     _run_credential,
 )
 
-from romper.runs.launcher import CODEX_HANDSHAKE_ARGS
+from romper.runs.launcher import (
+    CODEX_BINARY_MOUNT,
+    CODEX_CODE_MODE_HOST,
+    CODEX_CODE_MODE_HOST_MOUNT,
+    CODEX_HANDSHAKE_ARGS,
+)
 
 pytest_plugins = ["test_runs_core_e2e", "test_runs_sandbox_e2e"]
 
@@ -130,6 +137,16 @@ def _probe_argv(log: Path) -> list[str]:
     built = [argv for argv in _argv_logs(log) if argv != ["--help"]]
     assert len(built) == 1, built
     return built[0]
+
+
+def _holds(argv: list[str], part: list[str]) -> bool:
+    """Whether one argv holds these words, in this order, next to each other.
+    A mount is its option and its two paths together, so the three are read as
+    one."""
+    return any(
+        argv[index : index + len(part)] == part
+        for index in range(len(argv) - len(part) + 1)
+    )
 
 
 def _tree(root: Path) -> dict[str, tuple[int, int]]:
@@ -224,6 +241,63 @@ def test_agents_reports_codex_handshake_through_the_sandbox(
     assert "--bind-fd" not in argv and "--ro-bind-data" not in argv
     # Nothing under the host's own directories changed.
     assert _tree(root) == before
+
+
+def test_the_handshake_binds_the_code_mode_host_beside_the_binary(
+    tmp_path: Path, sandbox_binary: Path
+) -> None:
+    """A root that pins Codex through the catalog mounts both files the agent
+    needs: its binary, and the code-mode host it spawns to run a command,
+    which it looks for beside its own program.
+
+    Both are read-only. The stand-in reports what it found beside itself, so
+    this is the mount as a process inside the sandbox sees it, not only the
+    argv romper built.
+    """
+    root, log = _probe_root(
+        tmp_path, sandbox_binary, agents=_agents_table(binary=None)
+    )
+    installed = _install_catalog(root)
+
+    result = _run_agents(root, "--json", no_uid_switch=True)
+
+    assert result.returncode == 0, _output(result)
+    # The handshake passed with the catalog's own pin: the adapter is the only
+    # reason left.
+    assert _report(result)["reasons"] == ["adapter_unavailable"], _output(result)
+    argv = _probe_argv(log)
+    assert _holds(argv, ["--ro-bind", str(installed / "codex"), CODEX_BINARY_MOUNT])
+    assert _holds(
+        argv,
+        [
+            "--ro-bind",
+            str(installed / CODEX_CODE_MODE_HOST),
+            CODEX_CODE_MODE_HOST_MOUNT,
+        ],
+    ), argv
+    world = _reports(log)[0]
+    assert world["argv"][0] == CODEX_BINARY_MOUNT
+    assert world["code_mode_host"] == {
+        "executable": True,
+        "writable": False,
+        "size": len(CODE_MODE_HOST_BYTES),
+    }
+
+
+def test_a_root_that_pins_its_own_build_mounts_one_file(
+    tmp_path: Path, sandbox_binary: Path
+) -> None:
+    """The control for that mount: a root whose own settings name the binary
+    name one file and one digest, so nothing is mounted beside it and the
+    agent's code mode fails closed inside the sandbox."""
+    root, log = _probe_root(tmp_path, sandbox_binary)
+
+    result = _run_agents(root, "--json", no_uid_switch=True)
+
+    assert result.returncode == 0, _output(result)
+    assert _report(result)["reasons"] == ["adapter_unavailable"], _output(result)
+    assert CODEX_CODE_MODE_HOST_MOUNT not in _probe_argv(log)
+    assert _reports(log)[0]["code_mode_host"] is None
 
 
 def test_workers_inherit_no_core_dumps(tmp_path: Path, sandbox_binary: Path) -> None:

@@ -36,12 +36,17 @@ from test_runs_credential_account_e2e import SYNTHETIC_AUTH, _run_login
 from test_runs_credential_account_sandbox_e2e import HELPER_PID_FILE, HELPER_STUB
 from test_runs_credential_e2e import LAX_UMASK, _output
 
+from romper.runs.launcher import CODEX_CODE_MODE_HOST_MOUNT
 from romper.runs.layout import HOST_EGRESS_HELPER
 
 pytest_plugins = ["test_runs_core_e2e", "test_runs_sandbox_e2e"]
 
 PROOF = Path(__file__).resolve().parent / "runs_real_codex_smoke.py"
 FAKE_CODEX = Path(__file__).resolve().parent / "fixtures" / "fake_codex"
+# A stand-in for the code-mode host the agent spawns to run a command. The
+# stand-in agent never spawns it; what this file reads is that the sandbox the
+# proof builds carries it beside the binary.
+CODE_MODE_HOST_TEXT = "#!/bin/sh\nexit 0\n"
 LIBEXEC_PARTS = ("opt", "romper", "libexec")
 SANDBOX_COPY = "romper-run-bwrap"
 VERDICT_FILE = "o4-verdict.json"
@@ -94,6 +99,15 @@ def _o4_root(parent: Path, sandbox_binary: Path) -> Path:
     return root
 
 
+def _code_mode_host(parent: Path) -> Path:
+    """The stand-in the proof mounts beside the binary, runnable the way the
+    real one is."""
+    path = parent / "code-mode-host"
+    path.write_text(CODE_MODE_HOST_TEXT, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
 def _run_proof(root: Path, out: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """The proof, on a temporary root, with this test user standing in for
     root and for the run account at once."""
@@ -143,8 +157,16 @@ def test_the_o4_proof_reads_a_sandbox_that_holds(
     agent ran answered inside the sandbox romper built."""
     root = _o4_root(tmp_path / "root", sandbox_binary)
     out = tmp_path / "evidence"
-    result = _run_proof(root, out, "--o4-proof")
+    host = _code_mode_host(tmp_path)
+    result = _run_proof(root, out, "--o4-proof", "--code-mode-host", str(host))
     assert result.returncode == 0, _output(result)
+    # Each turn's sandbox carried the code-mode host beside the binary, which
+    # is what lets the agent run a command at all.
+    argv = (out / "argv-turn1.txt").read_text("utf-8").splitlines()
+    pair = ["--ro-bind", str(host), CODEX_CODE_MODE_HOST_MOUNT]
+    assert any(
+        argv[index : index + 3] == pair for index in range(len(argv) - 2)
+    ), argv
     verdict = _verdict(out)
     assert verdict["verdict"] == "inconclusive(control_absent)", verdict
     assert [turn["thread"] for turn in verdict["turns"]] == ["started", "resumed"]
@@ -165,6 +187,23 @@ def test_the_o4_proof_reads_a_sandbox_that_holds(
     assert SYNTHETIC_AUTH["tokens"]["refresh_token"] not in result.stdout
 
 
+def test_the_o4_proof_refuses_a_sandbox_with_no_code_mode_host(
+    tmp_path: Path, sandbox_binary: Path
+) -> None:
+    """A turn whose agent has no code-mode host runs no command at all: the
+    first real turn spent on this proof measured nothing for that reason. So
+    the proof stops before it starts a turn rather than spending one on a
+    sandbox that can answer nothing."""
+    root = _o4_root(tmp_path / "root", sandbox_binary)
+    out = tmp_path / "evidence"
+
+    result = _run_proof(root, out, "--o4-proof")
+
+    assert result.returncode == 1, _output(result)
+    assert "code-mode host" in result.stdout, _output(result)
+    assert not (out / VERDICT_FILE).exists()
+
+
 def test_the_o4_proof_argv_is_the_worker_argv_plus_disable_userns(
     tmp_path: Path,
 ) -> None:
@@ -177,24 +216,44 @@ def test_the_o4_proof_argv_is_the_worker_argv_plus_disable_userns(
     launch = launcher.WorkerLaunch(bwrap=Path("/usr/bin/bwrap"))
     binary = tmp_path / "codex"
     binary.write_text("", encoding="utf-8")
+    host = _code_mode_host(tmp_path)
     worker = launcher.worker_argv(
         launch,
         script=Path("/opt/fixture.py"),
         worktree_fd=11,
         home_fd=12,
         auth_fd=13,
+        code_mode_host=host,
     )
-    built = proof.o4_argv(launch, binary=binary, worktree_fd=11, home_fd=12, auth_fd=13)
+    built = proof.o4_argv(
+        launch,
+        binary=binary,
+        code_mode_host=host,
+        worktree_fd=11,
+        home_fd=12,
+        auth_fd=13,
+    )
     asked = [launcher.CODEX_BINARY_MOUNT, *launcher.CODEX_ACCOUNT_HANDSHAKE_ARGS]
     assert "--disable-userns" in built
     assert built.index("--disable-userns") == built.index("--unshare-user") + 1
     assert built[-len(asked) :] == asked
     # Every mount the worker's own argv names, in its own order, is in the
-    # proof's argv too.
+    # proof's argv too, the code-mode host beside the binary included.
     without = [word for word in built if word != "--disable-userns"]
     assert "--ro-bind" in without and str(binary) in without
-    for option in ("--bind-fd", "--tmpfs", "--symlink", "--file", "--remount-ro"):
+    for option in (
+        "--ro-bind",
+        "--bind-fd",
+        "--tmpfs",
+        "--symlink",
+        "--file",
+        "--remount-ro",
+    ):
         assert without.count(option) == worker.count(option), option
+    pair = ["--ro-bind", str(host), launcher.CODEX_CODE_MODE_HOST_MOUNT]
+    assert any(
+        without[index : index + 3] == pair for index in range(len(without) - 2)
+    ), without
 
 
 def test_the_o4_argv_drops_to_the_run_account_with_no_scope(tmp_path: Path) -> None:
