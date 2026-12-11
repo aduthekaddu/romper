@@ -220,6 +220,17 @@ class EgressPlan:
         return self.resolvers4 + self.resolvers6 or self.host_resolvers
 
     @property
+    def reachable_resolvers(self) -> tuple[str, ...]:
+        """The resolvers a sandboxed worker could actually ask.
+
+        The egress helper gives a sandbox IPv4 only, so an IPv6 resolver is of
+        no use to a worker however the rules read (3C-C-1).
+        """
+        return tuple(
+            one for one in self.resolvers if ipaddress.ip_address(one).version == 4
+        )
+
+    @property
     def digest(self) -> str:
         canonical = json.dumps(
             {
@@ -401,13 +412,13 @@ def host_plan(
         host_resolvers=read_host_resolvers(resolv_conf) if configured else (),
         routes=read_routes(ip_binary),
     )
-    if configured and not plan.resolvers:
+    if configured and not plan.reachable_resolvers:
         raise RunError(
             "invalid_config",
             "coding runs are configured, but this host has no resolver a "
-            "worker may use: its own are private, so name a public resolver, "
-            "or a private one you accept opening port 53 to, in "
-            "[runs.egress] dns",
+            "worker may use: its own are private and a sandbox reaches no "
+            "IPv6 address, so name a public IPv4 resolver, or a private one "
+            "you accept opening port 53 to, in [runs.egress] dns",
         )
     return plan
 
@@ -448,6 +459,11 @@ def render_nft(plan: EgressPlan, *, run_uid: int) -> str:
         lines.append(f"    type {kind}")
         if interval:
             lines.append("    flags interval")
+            # Routes overlap: a subnet and a host route inside it both belong
+            # to the main table. nftables refuses a whole ruleset whose
+            # interval set holds conflicting intervals, so the set merges them
+            # itself (3C-C-2).
+            lines.append("    auto-merge")
         if elements:
             lines.append(f"    elements = {{ {_elements(elements)} }}")
         lines.append("  }")
