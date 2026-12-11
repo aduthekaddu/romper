@@ -262,6 +262,18 @@ shown = subprocess.run(
 print(json.dumps(sorted(line.strip() for line in shown.stdout.split() if line.strip())))
 """
 
+TAILNET_NAME = """
+import json, subprocess
+shown = subprocess.run(
+    ["/usr/bin/tailscale", "status", "--json"],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+self = json.loads(shown.stdout).get("Self") or {}
+print(json.dumps(str(self.get("DNSName") or "").rstrip(".")))
+"""
+
 
 def store_version(host: Host, label: str) -> object:
     return host.py(label, STORE_VERSION.format(db=f"{RUNS_DIR}/runs.sqlite3"))
@@ -273,14 +285,23 @@ def tailnet_addresses(host: Host, label: str) -> list[str]:
     return [str(address) for address in answer]
 
 
-def serve_record_verdict(record: object) -> tuple[bool, str]:
-    """2. The record of the owned Serve entry names this host, the published
-    port and the run service's own socket. A record that names the desktop's
-    socket, or another port, is the wrong entry however well formed it is."""
+def tailnet_name(host: Host, label: str) -> str:
+    """This host's own tailnet name, from Tailscale rather than from any file
+    romper wrote."""
+    answer = host.py(label, TAILNET_NAME)
+    assert isinstance(answer, str)
+    return answer
+
+
+def serve_record_verdict(record: object, hostname: str) -> tuple[bool, str]:
+    """2. The record of the owned Serve entry names this host's own tailnet
+    name, the published port and the run service's own socket. The name comes
+    from `tailscale status`, not from the record, so a record that names
+    another host fails. A record that names the desktop's socket, or another
+    port, is the wrong entry however well formed it is."""
     if not isinstance(record, dict):
         return False, f"record is {type(record).__name__}"
-    hostname = record.get("hostname")
-    named = isinstance(hostname, str) and bool(hostname) and "." in hostname
+    named = bool(hostname) and record.get("hostname") == hostname
     passed = (
         named
         and record.get("port") == RUN_PUBLISHED_PORT
@@ -1014,7 +1035,7 @@ def check_run_service(proof: Proof, accounts: dict[str, int]) -> None:
     record = json.loads(
         host.sh("serve-record", f"cat {RUN_SERVE_RECORD} 2>/dev/null || echo null")
     )
-    passed, detail = serve_record_verdict(record)
+    passed, detail = serve_record_verdict(record, tailnet_name(host, "tailnet-name"))
     proof.check(
         f"2: {RUN_SERVE_RECORD} names this host, {RUN_PUBLISHED_PORT} and the "
         "run service's socket",

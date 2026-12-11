@@ -35,15 +35,16 @@ PUBLISHED = [
     f"tcp {TAILNET[0]}:{RUN_PUBLISHED_PORT}",
     f"tcp [{TAILNET[1]}]:{RUN_PUBLISHED_PORT}",
 ]
+TAILNET_HOST = "TAILNET_HOST"
 SERVE_RECORD = {
-    "hostname": "HOSTNAME.example.com",
+    "hostname": TAILNET_HOST,
     "port": RUN_PUBLISHED_PORT,
     "target": RUN_SERVE_TARGET,
 }
 
 
 def test_serve_record_verdict_passes_the_entry_romper_owns() -> None:
-    assert serve_record_verdict(SERVE_RECORD)[0] is True
+    assert serve_record_verdict(SERVE_RECORD, TAILNET_HOST)[0] is True
 
 
 @pytest.mark.parametrize(
@@ -53,15 +54,22 @@ def test_serve_record_verdict_passes_the_entry_romper_owns() -> None:
         None,
         "unix:/run/romper-runs/http.sock",
         {**SERVE_RECORD, "hostname": ""},
-        {**SERVE_RECORD, "hostname": "localhost"},
+        # Another host's entry, however well formed.
+        {**SERVE_RECORD, "hostname": f"other-{TAILNET_HOST}"},
         {**SERVE_RECORD, "port": 8443},
         {**SERVE_RECORD, "port": str(RUN_PUBLISHED_PORT)},
         {**SERVE_RECORD, "target": "unix:/run/romper-mcp/http.sock"},
-        {"hostname": SERVE_RECORD["hostname"], "port": RUN_PUBLISHED_PORT},
+        {"hostname": TAILNET_HOST, "port": RUN_PUBLISHED_PORT},
     ],
 )
 def test_serve_record_verdict_fails_what_it_must_not_accept(record: object) -> None:
-    assert serve_record_verdict(record)[0] is False
+    assert serve_record_verdict(record, TAILNET_HOST)[0] is False
+
+
+def test_serve_record_verdict_fails_when_tailscale_names_no_host() -> None:
+    """A host Tailscale has no name for cannot be the host a record names,
+    whatever the record says."""
+    assert serve_record_verdict(SERVE_RECORD, "")[0] is False
 
 
 def test_service_listener_verdict_passes_a_tailnet_only_listener() -> None:
