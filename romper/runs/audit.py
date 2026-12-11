@@ -237,21 +237,29 @@ class RunsAudit:
         return timestamp
 
     def record_control(
-        self, *, action: str, run_id: str, repo: str, caller: Caller
+        self,
+        *,
+        action: str,
+        run_id: str,
+        repo: str,
+        caller: Caller,
+        reason: str | None = None,
     ) -> str:
-        """Record a stop or an interrupt of a run before it is asked for."""
+        """Record a stop or an interrupt of a run before it is asked for. A
+        `reason` names why the request was denied before anything happened."""
         if action not in ("stop", "interrupt"):
             raise ValueError("a control record names only stop or interrupt")
         timestamp = datetime.now(UTC).isoformat()
-        self.append(
-            {
-                "time": timestamp,
-                "actor": caller.actor,
-                "transport": caller.transport.value,
-                "action": action,
-                "outcome": "requested",
-                "run_id": run_id,
-                "repo": repo,
-            }
-        )
+        record: dict[str, object] = {
+            "time": timestamp,
+            "actor": caller.actor,
+            "transport": caller.transport.value,
+            "action": action,
+            "outcome": "requested" if reason is None else "denied",
+        }
+        if reason is not None:
+            record["reason"] = reason
+        record["run_id"] = run_id
+        record["repo"] = repo
+        self.append(record)
         return timestamp

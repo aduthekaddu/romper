@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import Enum
 
@@ -18,7 +19,7 @@ from romper.runs import (
 from romper.runs.audit import digest_text
 from romper.runs.layout import WORKTREE, RunsLayout, lock_is_held
 from romper.runs.store import MessageKey, RunStore
-from romper.runs.transitions import STEER_DELIVERY, Action
+from romper.runs.transitions import STEER_DELIVERY, Action, RunState
 from romper.runs.worktree import resolve_source_repo
 
 STOP_WAIT_TIMEOUT_SECONDS = 25.0
@@ -229,10 +230,15 @@ class LocalRunManager:
         audit_time: str,
         wait: bool,
         idempotency_key: str | None = None,
+        check_state: Callable[[RunState], None] | None = None,
     ) -> dict[str, object]:
         """Queue one more turn of a run for the daemon that serves this root.
         With no daemon nothing would ever claim the turn, so it is refused and
-        nothing is stored."""
+        nothing is stored.
+
+        `check_state` is asked about the run the write transaction read, before
+        that transaction writes anything.
+        """
         if not valid_run_id(run_id):
             raise RunError("invalid_run_id", "run id is invalid")
         if self._inspect_daemon_lock() is not LockState.HELD:
@@ -253,6 +259,7 @@ class LocalRunManager:
                 prompt=prompt,
                 idempotency_key=idempotency_key,
             ),
+            check_state=check_state,
         )
         if wait:
             return self._wait_for_settle(run_id)

@@ -23,8 +23,9 @@ HTTP_STATUS: Mapping[str, int] = {
     "invalid_request": 400,
     "invalid_run_id": 400,
     "prompt_too_long": 400,
-    # The caller may not reach this repository, and may not learn whether the
-    # host has it.
+    # The caller's token does not allow the action, or does not reach this
+    # repository; it may not learn whether the host has it either.
+    "insufficient_scope": 403,
     "repo_not_allowed": 403,
     "run_not_found": 404,
     # The run's own state refuses the action. A different request, or the same

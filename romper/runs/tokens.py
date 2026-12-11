@@ -16,12 +16,22 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from romper.runs import RunError, valid_repo_slug
+from romper.runs import Caller, RunError, Transport, valid_repo_slug
 from romper.token_files import DIGEST, NAME, create, digest, locked, read_private
 
-SCOPES = frozenset(
-    {"runs:read", "runs:create", "runs:steer", "runs:stop", "runs:publish"}
-)
+# What an audit record and a replay key call a token's holder.
+ACTOR_PREFIX = "token:"
+
+# The five scopes a record may name. `romper/runs/authz.py` is the only other
+# file that names one: it holds which action needs which.
+SCOPE_READ = "runs:read"
+SCOPE_CREATE = "runs:create"
+SCOPE_STEER = "runs:steer"
+SCOPE_STOP = "runs:stop"
+# Reserved for Slice 4. It authorizes no action here, and is accepted so a
+# token written today needs no migration then.
+SCOPE_PUBLISH = "runs:publish"
+SCOPES = frozenset({SCOPE_READ, SCOPE_CREATE, SCOPE_STEER, SCOPE_STOP, SCOPE_PUBLISH})
 MAX_RECORD_BYTES = 4096
 MAX_BEARER_LENGTH = 256
 SUFFIX = ".json"
@@ -37,6 +47,13 @@ class Grant:
     digest: str
     scopes: frozenset[str]
     repos: frozenset[str]
+
+    def caller(self, transport: Transport) -> Caller:
+        """Who this bearer is to a mutation: an actor that names the token, and
+        the grant every action is judged against."""
+        return Caller(
+            actor=f"{ACTOR_PREFIX}{self.name}", transport=transport, grant=self
+        )
 
 
 def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:

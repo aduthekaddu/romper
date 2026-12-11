@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from romper.runs.layout import RunsLayout
+    from romper.runs.tokens import Grant
 
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_IDEMPOTENCY_KEY_LENGTH = 128
@@ -76,6 +77,10 @@ class Caller:
 
     actor: str
     transport: Transport
+    # What this caller's bearer may do, for a caller that holds one. A local
+    # command holds none: it is root, or it owns the local root it names, so
+    # the scope matrix has nothing to judge it by (`romper/runs/authz.py`).
+    grant: "Grant | None" = None
 
 
 # The command line's own caller. There is one, because a local command has no

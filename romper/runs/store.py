@@ -1801,6 +1801,7 @@ class RunStore:
         prompt_digest: dict[str, int | str],
         created_at: str,
         replay: MessageKey | None = None,
+        check_state: Callable[[RunState], None] | None = None,
     ) -> dict[str, object]:
         """Queue another turn of this run, for `message` or `resume`.
 
@@ -1811,6 +1812,11 @@ class RunStore:
         With a replay key the key decides before the run's state does: an
         identical request returns the turn it queued and queues nothing more,
         and any other request that carries the key is refused.
+
+        `check_state` is asked about the state this transaction read, before
+        anything is written. It raises to refuse, and the transaction then
+        writes nothing: it is where a caller judges a run that has changed
+        since the request read it.
         """
         if replay is not None:
             _validate_idempotency_claim(replay.key, replay.request_sha256)
@@ -1820,6 +1826,8 @@ class RunStore:
                 if replayed_seq is not None:
                     return _queued_turn(conn, run_id=run_id, seq=replayed_seq)
             view = _read_view(conn, run_id)
+            if check_state is not None and view.state is not None:
+                check_state(view.state)
             outcome = transitions.apply(view, transitions.TurnQueued(action=action))
             if isinstance(outcome, Refusal):
                 raise RunError(outcome.code, outcome.message, run_id=run_id)
