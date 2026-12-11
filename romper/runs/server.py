@@ -45,7 +45,7 @@ from romper.runs import (
     wakeup,
 )
 from romper.runs.authz import RunAction
-from romper.runs.errors import error_body, error_status
+from romper.runs.errors import error_status, remote_body
 from romper.runs.layout import RunsLayout
 from romper.runs.mcp_tools import TOOLS, ToolCall
 from romper.runs.sse import (
@@ -152,7 +152,7 @@ def _refused(error: RunError) -> Response:
     """What a refusal sends: the code, the fixed message, and the run where the
     refusal knows one. Never the prompt, never a path."""
     return JSONResponse(
-        error_body(error), status_code=error_status(error.code), headers=NO_STORE
+        remote_body(error), status_code=error_status(error.code), headers=NO_STORE
     )
 
 
@@ -567,7 +567,7 @@ def create_app(
         answer with, and nothing else. Never the prompt, never a path."""
         return types.CallToolResult(
             content=[
-                types.TextContent(type="text", text=json.dumps(error_body(error)))
+                types.TextContent(type="text", text=json.dumps(remote_body(error)))
             ],
             isError=True,
         )

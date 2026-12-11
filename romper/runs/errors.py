@@ -118,6 +118,10 @@ LOCAL_ONLY: frozenset[str] = frozenset(
 )
 # What a refusal with no row answers: the host failed and says no more.
 FALLBACK_STATUS = 500
+# What a remote caller is told when the host's own work failed. The messages
+# romper raises are written for the operator's terminal, and some of them name
+# a path or a program of this host, so a client gets this text and the code.
+HOST_FAILED_MESSAGE = "the host could not complete this request"
 
 
 def error_body(error: RunError) -> dict[str, object]:
@@ -137,6 +141,22 @@ def error_body(error: RunError) -> dict[str, object]:
     files = getattr(error, "files", None)
     if files is not None:
         body["files"] = files
+    return body
+
+
+def remote_body(error: RunError) -> dict[str, object]:
+    """What a refusal tells a caller on another machine.
+
+    It is `error_body` with one change: a refusal the host answers 500 for
+    carries this module's own message instead of the one it was raised with.
+    A 500 says that the host's own work failed, which is the one class whose
+    messages are written for the operator in front of the machine; the codes
+    no route is supposed to answer at all are in that class too. The command
+    line keeps the full message, because that is who it was written for.
+    """
+    body = error_body(error)
+    if error_status(error.code) == FALLBACK_STATUS:
+        body["message"] = HOST_FAILED_MESSAGE
     return body
 
 

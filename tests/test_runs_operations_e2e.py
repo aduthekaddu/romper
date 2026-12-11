@@ -22,12 +22,23 @@ from test_runs_core_e2e import (
 )
 from test_runs_resume_e2e import _completed_run, _turn_rows
 
-from romper.runs import MAX_PROMPT_BYTES
-from romper.runs.errors import HTTP_STATUS, LOCAL_ONLY
+from romper.runs import MAX_PROMPT_BYTES, RunError
+from romper.runs.errors import (
+    FALLBACK_STATUS,
+    HOST_FAILED_MESSAGE,
+    HTTP_STATUS,
+    LOCAL_ONLY,
+    error_status,
+    remote_body,
+)
 
 pytest_plugins = ["test_runs_core_e2e"]
 
 PACKAGE = Path(__file__).resolve().parent.parent / "romper"
+# A run id of the right shape, and a path of this host's as a message the
+# daemon's own work carries one.
+RUN_ID = "0123456789abcdef"
+HOST_PATH_MARKER = "/usr/bin/synthetic-host-program"
 # What a mutation writes before it acts. Only the operations layer may write
 # one, so that every transport's record carries the same fields.
 MUTATION_RECORDS = (
@@ -255,6 +266,42 @@ def test_every_run_error_code_has_a_status() -> None:
     both = sorted(set(HTTP_STATUS) & set(LOCAL_ONLY))
     assert not both, f"a code answers either a status or nothing: {both}"
     assert all(100 <= status <= 599 for status in HTTP_STATUS.values())
+
+
+def test_every_five_hundred_answers_one_fixed_message() -> None:
+    """Every code the host answers 500 for, read from romper's own source.
+
+    A 500 is the host saying that its own work failed. Those messages are
+    written for the operator's terminal and some name a path or a program of
+    this host; the daemon's own codes, which no route answers on purpose, are
+    500 as well. So a remote answer carries the code, this module's own
+    message, and only the fields that name what the client asked about.
+    """
+    codes, _ = _error_codes()
+    fixed = sorted(code for code in codes if error_status(code) == FALLBACK_STATUS)
+    assert fixed, "the scan read no code the host answers 500 for"
+    assert set(LOCAL_ONLY) <= set(fixed), "a code no route answers must answer 500"
+    for code in fixed:
+        error = RunError(
+            code,
+            f"{HOST_PATH_MARKER} could not answer",
+            run_id=RUN_ID,
+            state="failed",
+        )
+        assert remote_body(error) == {
+            "error": code,
+            "message": HOST_FAILED_MESSAGE,
+            "run_id": RUN_ID,
+            "state": "failed",
+        }, code
+    # Every other class still says what it refused, which is what a client
+    # acts on: a request it got wrong, a scope it lacks, or a state to wait
+    # out. Those messages are romper's own fixed text.
+    told = RunError("run_not_found", "no run of this root has that id")
+    assert remote_body(told) == {
+        "error": "run_not_found",
+        "message": "no run of this root has that id",
+    }
 
 
 def test_only_operations_writes_mutation_audit_records() -> None:
