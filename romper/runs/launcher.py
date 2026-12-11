@@ -96,8 +96,8 @@ USRMERGE_LINKS = ("/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32")
 # bubblewrap makes the sandbox root and its /dev itself, and a directory it
 # makes belongs to the worker, which can widen any mode it was given. So both
 # are remounted read only, after every other mount is in place: a remount
-# reaches one mount alone, which leaves the four writable mounts the plan
-# names writable and every directory bubblewrap made along the way read only.
+# reaches one mount alone, which leaves the five writable mounts writable and
+# every directory bubblewrap made along the way read only.
 SANDBOX_REMOUNTS = ("--remount-ro", "/dev", "--remount-ro", "/")
 SANDBOX_ENV = {
     "HOME": HOME_MOUNT,
@@ -326,7 +326,12 @@ def sandbox_argv(bwrap: Path) -> list[str]:
     for link in USRMERGE_LINKS:
         if os.path.islink(link):
             argv += ["--symlink", os.readlink(link), link]
-    argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    # /dev/shm is a plain directory inside the /dev bubblewrap makes, so the
+    # remount below would leave it read only and a worker's ordinary programs
+    # with no POSIX shared memory. A tmpfs of its own keeps it writable,
+    # because a remount reaches one mount alone.
+    argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/dev/shm"]
+    argv += ["--tmpfs", "/tmp"]
     return argv
 
 

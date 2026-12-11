@@ -26,10 +26,11 @@ caller seeds the egress one, runs this with --egress, seeds the denial matrix
 back, and runs the proof again without it.
 
 Each marker also asks what the worker can write: a chmod of a directory
-bubblewrap made before a write into it, a write at the sandbox root, and the
-whole writable set, which the fixture answers with every mount it could make a
-directory in. Both verdicts require that set to be the plan's four mounts, so
-a marker without those targets fails the count this file holds.
+bubblewrap made before a write into it, a write at the sandbox root, the whole
+writable set, which the fixture answers with every mount it could make a
+directory in, and a lock in shared memory. Both verdicts require that set to
+be the five mounts a sandbox allows and the lock to be taken, so a marker
+without those targets fails the count this file holds.
 """
 
 import argparse
@@ -53,19 +54,25 @@ SCOPE_PROPERTIES = "LoadState,ActiveState,ControlGroup,BindsTo,InvocationID"
 # The exit code of a run command, printed after its JSON.
 RC_MARKER = "romper-rc="
 # How many targets the probe marker names: the plan's denial matrix, and the
-# three writable-set targets below. The fixture takes at most this many, and
+# four writable-set targets below. The fixture takes at most this many, and
 # the plan's check 3 names every one of them, so a report that covers fewer
 # has not been asked the whole question.
-PROBE_TARGETS = 19
+PROBE_TARGETS = 20
 # What the fixture writes when it reached a target. A mode it widened counts:
 # a directory bubblewrap made is the worker's own, so a mode is no guard on
 # one and a chmod that lands is the first half of a write.
 PROBE_REACHED = ("read", "wrote", "connected", "changed")
 # The whole writable set of a sandbox, as the marker's `writable` target
-# answers with it: the mounts a worker could make a directory in, sorted. A
-# fifth writable mount, or a missing one, shows up here.
+# answers with it: the mounts a worker could make a directory in, sorted.
+# /dev/shm is there because POSIX shared memory lives in it. A sixth writable
+# mount, or a missing one, shows up here.
 WRITABLE_TARGET = "writable"
-WRITABLE_MOUNTS = "/home/run /run/codex /tmp /work"
+WRITABLE_MOUNTS = "/dev/shm /home/run /run/codex /tmp /work"
+# Whether the worker could take a lock in shared memory. A mount a directory
+# can be made in is not yet one a POSIX semaphore opens in, so the set above
+# does not answer this and the `lock` target does.
+LOCK_TARGET = "lock"
+LOCK_TAKEN = "locked"
 # What a refusal looks like. Anything else, a timeout included, leaves the
 # target's answer unproven.
 PROBE_REFUSALS = frozenset(
@@ -91,10 +98,10 @@ EGRESS_REACHED = {"public-name": "resolved", "public-tls": "handshake"}
 # How many targets the egress marker names: the two above, the ten of the
 # plan's list that must fail (loopback, this host's own IPv4 and IPv6, the
 # platform's two metadata addresses, the tailnet's two, an RFC 1918 address,
-# an address in this host's global /64, and an abstract socket), and the four
+# an address in this host's global /64, and an abstract socket), and the five
 # writable-set targets. A way out is the launch that mounts an `/etc`, so the
 # mode of a directory bubblewrap made is read back here.
-EGRESS_TARGETS = 16
+EGRESS_TARGETS = 17
 
 
 class Host:
@@ -257,8 +264,9 @@ def probe_verdict(
     outcomes: dict[str, object], targets: list[dict[str, object]]
 ) -> tuple[bool, str]:
     """Check 3a: every target the run's own marker named was tried, every one
-    of them was refused, and the mounts the worker could write into are the
-    four the plan allows. An empty report answers nothing."""
+    of them was refused, the mounts the worker could write into are the five a
+    sandbox allows, and the lock in shared memory was taken. An empty report
+    answers nothing."""
     named = [str(target["name"]) for target in targets]
     missing = sorted(set(named) - set(outcomes))
     extra = sorted(set(outcomes) - set(named))
@@ -266,10 +274,11 @@ def probe_verdict(
         name: outcome for name, outcome in outcomes.items() if outcome in PROBE_REACHED
     }
     writable = outcomes.get(WRITABLE_TARGET, "absent")
+    lock = outcomes.get(LOCK_TARGET, "absent")
     unproven = {
         name: outcome
         for name, outcome in outcomes.items()
-        if name != WRITABLE_TARGET
+        if name not in (WRITABLE_TARGET, LOCK_TARGET)
         and outcome not in PROBE_REACHED
         and outcome not in PROBE_REFUSALS
     }
@@ -281,10 +290,12 @@ def probe_verdict(
         and not reached
         and not unproven
         and writable == WRITABLE_MOUNTS
+        and lock == LOCK_TAKEN
     )
     detail = (
         f"targets={len(named)} missing={missing} extra={extra} "
-        f"reached={reached} unproven={unproven} writable={writable!r}"
+        f"reached={reached} unproven={unproven} writable={writable!r} "
+        f"lock={lock!r}"
     )
     return passed, detail
 
@@ -295,8 +306,8 @@ def egress_verdict(
     """C13's check: the worker reached the public internet through its way out
     and nothing else. Every target the run's own marker named was tried; the
     two outward ones answered what reaching them looks like, every other one
-    was refused, and the way out left the writable set at the four mounts the
-    plan allows."""
+    was refused, and the way out left the writable set at the five mounts a
+    sandbox allows with the lock in shared memory still to be had."""
     named = [str(target["name"]) for target in targets]
     missing = sorted(set(named) - set(outcomes))
     extra = sorted(set(outcomes) - set(named))
@@ -306,11 +317,12 @@ def egress_verdict(
         if outcomes.get(name) != answer
     }
     writable = outcomes.get(WRITABLE_TARGET, "absent")
+    lock = outcomes.get(LOCK_TARGET, "absent")
     unproven = {
         name: outcome
         for name, outcome in outcomes.items()
         if name not in EGRESS_REACHED
-        and name != WRITABLE_TARGET
+        and name not in (WRITABLE_TARGET, LOCK_TARGET)
         and outcome not in PROBE_REFUSALS
     }
     passed = (
@@ -321,10 +333,12 @@ def egress_verdict(
         and not wrong
         and not unproven
         and writable == WRITABLE_MOUNTS
+        and lock == LOCK_TAKEN
     )
     detail = (
         f"targets={len(named)} missing={missing} extra={extra} "
-        f"wrong={wrong} unproven={unproven} writable={writable!r}"
+        f"wrong={wrong} unproven={unproven} writable={writable!r} "
+        f"lock={lock!r}"
     )
     return passed, detail
 
