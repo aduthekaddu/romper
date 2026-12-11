@@ -265,6 +265,15 @@ def _failed_with(runs_env: LocalRunsEnv, run_id: str, code: str) -> dict[str, ob
         "verified",
         True,
     ), shown
+    # The run reason a caller reads, so a test that names a code proves that
+    # code and not just that something failed.
+    finished = [
+        event for event in _events(runs_env, run_id) if event["type"] == "run.finished"
+    ]
+    assert len(finished) == 1, finished
+    payload = finished[0]["payload"]
+    assert isinstance(payload, dict)
+    assert (payload["status"], payload["reason"]) == ("failed", code), payload
     assert _shown(runs_env, run_id)["last_verified_revision"] is not None
     return shown
 
