@@ -8,6 +8,7 @@ import json
 import os
 import selectors
 import signal
+import string
 import subprocess
 import time
 from collections import deque
@@ -151,12 +152,33 @@ DENIALS: dict[str, Denial] = {
 # (`item/tool/requestUserInput`, `item/tool/call`, `attestation/generate`),
 # the token refresh romper never answers, and anything romper has not seen.
 NO_DENIAL = Denial("other", None, None)
+# What a record keeps of a request's method: a name of this shape and length,
+# or `UNNAMED_METHOD`. Every method the protocol defines is shorter and holds
+# only these characters.
+MAX_METHOD_LENGTH = 64
+METHOD_CHARS = frozenset(string.ascii_letters + string.digits + "/._-")
+UNNAMED_METHOD = "unknown"
 
 
 def request_digest(params: object) -> dict[str, int | str]:
     """What romper keeps of a server request: its length and its digest. The
     request's own text is never stored, logged or reported (O8)."""
     return digest_text(json.dumps(params, sort_keys=True, separators=(",", ":")))
+
+
+def recorded_method(method: str) -> str:
+    """What a record keeps of the method a worker named: a method-shaped name,
+    or a fixed word.
+
+    The worker writes this string, and a frame holds up to a mebibyte of it.
+    Without this the record is a place for a worker to store its own text
+    (3C-B-3). An unknown method is already reported by `kind` and by the
+    request's digest, so a name romper will not keep costs a reader nothing it
+    could act on.
+    """
+    if 0 < len(method) <= MAX_METHOD_LENGTH and set(method) <= METHOD_CHARS:
+        return method
+    return UNNAMED_METHOD
 
 
 class WorkerAbandoned(Exception):
@@ -786,7 +808,7 @@ class CodexFixtureSession:
             if on_request is not None:
                 on_request(
                     {
-                        "method": method,
+                        "method": recorded_method(method),
                         "kind": denial.kind,
                         "decision": DECLINED if code is None else REFUSED,
                         **(
