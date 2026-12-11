@@ -342,3 +342,82 @@ def test_the_owner_s_mac_refuses_a_resolver_it_could_never_reach(
         config.load(settings)
 
     assert "runs.egress.dns" in str(refusal.value)
+
+
+PUBLIC_V6_RESOLVER = v6(0x2620, 0xFE, 0, 0, 0, 0, 0, 10)
+# Two routes that overlap: a subnet and a host inside it, the shape a DHCP
+# lease leaves behind (this host's own main table holds one).
+OVERLAPPING_NETWORK = f"{v4(93, 184, 216, 0)}/24"
+OVERLAPPING_HOST = f"{v4(93, 184, 216, 1)}/32"
+
+
+def test_setup_refuses_a_resolver_list_a_sandbox_could_not_reach(
+    tmp_path: Path,
+) -> None:
+    """A sandbox gets IPv4 only from the egress helper, so a worker can reach
+    no IPv6 resolver. A list of IPv6 resolvers alone is refused, naming the
+    key to set, as a list of private ones is (3C-C-1)."""
+    with pytest.raises(RunError) as refusal:
+        _host_plan(
+            tmp_path,
+            body=f'{REPO_SECTION}\n[runs.egress]\ndns = ["{PUBLIC_V6_RESOLVER}"]\n',
+            servers=[PUBLIC_RESOLVER],
+        )
+
+    assert refusal.value.code == "invalid_config"
+    assert "[runs.egress] dns" in refusal.value.message
+
+
+def test_a_resolver_list_with_both_families_is_kept(tmp_path: Path) -> None:
+    """The paired case: an IPv6 resolver beside an IPv4 one is kept, so a
+    worker reaches the first and the rules hold both."""
+    plan = _host_plan(
+        tmp_path,
+        body=f"{REPO_SECTION}\n[runs.egress]\n"
+        f'dns = ["{PUBLIC_V6_RESOLVER}", "{PUBLIC_RESOLVER}"]\n',
+        servers=[],
+    )
+
+    assert (plan.resolvers4, plan.resolvers6) == (
+        (PUBLIC_RESOLVER,),
+        (str(PUBLIC_V6_RESOLVER),),
+    )
+
+
+def test_the_on_link_sets_merge_overlapping_prefixes() -> None:
+    """Routes overlap, and nftables refuses a whole ruleset whose interval set
+    holds conflicting intervals ("Error: conflicting intervals specified").
+    Both on-link sets carry `auto-merge`, so the rules load (3C-C-2)."""
+    plan = build_plan(
+        listed=[PUBLIC_RESOLVER],
+        host_resolvers=[],
+        routes=[
+            OVERLAPPING_NETWORK,
+            OVERLAPPING_HOST,
+            GLOBAL_V6_PREFIX,
+            GLOBAL_V6_HOST,
+        ],
+    )
+
+    sets, _, _ = render_nft(plan, run_uid=RUN_UID).partition(f"\n{RULES_MARKER}\n")
+    blocks = {
+        name: block
+        for name, block in (
+            (part.split("{", 1)[0].strip(), part) for part in sets.split("  set ")[1:]
+        )
+    }
+
+    assert sorted(blocks) == [
+        "run_onlink4",
+        "run_onlink6",
+        "run_resolvers4",
+        "run_resolvers6",
+    ]
+    assert [name for name, block in blocks.items() if "auto-merge" in block] == [
+        "run_onlink4",
+        "run_onlink6",
+    ]
+    assert [name for name, block in blocks.items() if "flags interval" in block] == [
+        "run_onlink4",
+        "run_onlink6",
+    ]
