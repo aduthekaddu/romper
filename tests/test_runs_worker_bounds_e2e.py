@@ -86,6 +86,9 @@ WAIT_SECONDS = 60.0
 # Enough steers to overfill a one-page stdin pipe, and how long one of them
 # may take to reach the store.
 MAX_DEAF_STEERS = 24
+# Why a steer is refused once the turn it would steer is over. Every other
+# refusal is a run that broke, which is a failure of the test's own premise.
+TURN_OVER_CODES = frozenset({"steer_unavailable", "run_stopping", "run_not_active"})
 STEER_STORE_SECONDS = 10.0
 
 
@@ -700,28 +703,19 @@ def _steer_the_deaf_worker(
                 ended = steer.poll() is not None
                 if len(_steer_rows(runs_env, run_id)) > stored:
                     break
-                # A turn that has ended takes no more steers, and the test
-                # asserts how it ended.
+                # A turn that has ended takes no more steers, so that is
+                # where this stops, and the test asserts how it ended. Any
+                # other refusal means the run broke for a reason this test is
+                # not about, and the command's own words say which.
                 if ended or time.monotonic() >= deadline:
-                    if ended:
-                        said = _finish_cli(steer)
-                        seen = subprocess.run(
-                            ["ps", "-eo", "pid,ppid,pgid,stat,etimes,cmd"],
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        ).stdout
-                        alive = [
-                            line
-                            for line in seen.splitlines()
-                            if "run daemon" in line or "codex_fixture" in line
-                        ]
-                        print(
-                            f"DEBUG-7f31 steer {index} stored nothing: "
-                            f"{_cli_output(said)}\nalive:\n" + "\n".join(alive)
-                        )
-                    else:
-                        print(f"DEBUG-7f31 steer {index} timed out unstored")
+                    assert ended, (
+                        f"steer {index} neither stored a row nor ended in "
+                        f"{STEER_STORE_SECONDS} s"
+                    )
+                    said = _finish_cli(steer)
+                    assert json.loads(said.stdout).get("error") in TURN_OVER_CODES, (
+                        _cli_output(said)
+                    )
                     return stored
                 time.sleep(0.02)
         finally:
