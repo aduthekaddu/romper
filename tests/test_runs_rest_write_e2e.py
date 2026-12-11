@@ -10,6 +10,7 @@ The replay key is the token's own: `idempotency_keys` and `message_keys` are
 keyed by the actor, so one client's key never reaches another client's run.
 """
 
+import hashlib
 import json
 
 from test_runs_core_e2e import (
@@ -38,6 +39,46 @@ WRITER = (SCOPE_READ, SCOPE_CREATE, SCOPE_STEER, SCOPE_STOP)
 PROMPT = "SYNTHETIC-REST-WRITE-PROMPT"
 # What one chunk of a body with no length holds, when a test sends one.
 CHUNK_BYTES = 16 * 1024
+
+
+# A run id of the right shape that no run of this root has, and one that is
+# not a run id at all.
+UNKNOWN_RUN_ID = "0123456789abcdef"
+MALFORMED_RUN_ID = "not a run id"
+# Every mutation of one named run, as a client sends it.
+_MUTATIONS = (
+    ("stop", lambda rest, bearer, run_id: rest.post(f"/v1/runs/{run_id}/stop", bearer)),
+    (
+        "interrupt",
+        lambda rest, bearer, run_id: rest.post(f"/v1/runs/{run_id}/interrupt", bearer),
+    ),
+    (
+        "message",
+        lambda rest, bearer, run_id: rest.post(
+            f"/v1/runs/{run_id}/messages", bearer, json={"prompt": PROMPT}
+        ),
+    ),
+    (
+        "steer",
+        lambda rest, bearer, run_id: rest.post(
+            f"/v1/runs/{run_id}/messages",
+            bearer,
+            json={"prompt": PROMPT, "delivery": "steer"},
+        ),
+    ),
+    (
+        "resume",
+        lambda rest, bearer, run_id: rest.post(
+            f"/v1/runs/{run_id}/resume", bearer, json={"prompt": PROMPT}
+        ),
+    ),
+)
+
+
+def _digest(text: str) -> dict[str, object]:
+    """One string as an audit record holds it when it is a caller's own."""
+    raw = text.encode("utf-8")
+    return {"length": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def _create_body(prompt: str = PROMPT) -> dict[str, str]:
@@ -232,6 +273,44 @@ def test_rest_create_audits_before_it_writes(rest: RestService) -> None:
     assert sentinel.read_bytes() == before
     assert _runs(rest) == runs_before
     assert _worktrees(rest) == worktrees_before
+
+
+def test_a_mutation_of_a_run_the_host_has_not_got_is_recorded(
+    rest: RestService,
+) -> None:
+    """Every mutating request leaves a record, the ones with no run too.
+
+    An unknown id and a malformed one are both refusals of the request, so
+    each writes a denied record before it is answered. The record names no
+    repository, because a run the host has not got belongs to none, and a
+    malformed id is a caller's own string, so it is recorded as a digest.
+    """
+    bearer = rest.bearer(scopes=WRITER)
+    records_before = len(_audit(rest)[1])
+
+    for run_id, expected in ((UNKNOWN_RUN_ID, 404), (MALFORMED_RUN_ID, 400)):
+        for action, send in _MUTATIONS:
+            refused = send(rest, bearer, run_id)
+            assert refused.status_code == expected, (action, run_id, refused.text)
+
+    written = _audit(rest)[1][records_before:]
+    assert [record["action"] for record in written] == [
+        action for _ in range(2) for action, _send in _MUTATIONS
+    ]
+    unknown = written[: len(_MUTATIONS)]
+    malformed = written[len(_MUTATIONS) :]
+    for record in written:
+        assert record["outcome"] == "denied", record
+        assert record["actor"] == "token:proof-client", record
+        assert record["transport"] == "rest", record
+        assert "repo" not in record, record
+    for record in unknown:
+        assert record["reason"] == "run_not_found", record
+        assert record["run_id"] == UNKNOWN_RUN_ID, record
+    for record in malformed:
+        assert record["reason"] == "invalid_run_id", record
+        assert record["run_id"] == _digest(MALFORMED_RUN_ID), record
+    assert MALFORMED_RUN_ID not in _audit(rest)[0]
 
 
 def test_message_queues_a_turn_and_resume_restarts_a_settled_run(
