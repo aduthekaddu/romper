@@ -1,0 +1,252 @@
+#!/usr/bin/python3 -I
+"""A stand-in for the pinned Codex binary, for Tier 1 readiness tests.
+
+The readiness probe runs the binary `[runs.agents.codex]` pins, inside the run
+sandbox, and speaks the app-server handshake to it: `initialize`, then
+`account/login/start` with the stored API key, then `account/read`. No Tier 1
+machine has the pinned Codex, so these tests pin this file instead, with its
+own digest, and read back what the sandbox gave it.
+
+It answers only the frames the handshake sends, and only for the argv the
+plan's handshake builds; anything else exits nonzero, so a changed argv or an
+extra frame fails the test that asked for it rather than passing quietly.
+
+What it saw goes to one JSON line in `/romper-probe-log`, which exists only
+when a test binds it in: the sandbox the probe builds has no writable mount of
+the host at all. The API key reaches the line as a SHA-256 digest and a length,
+never as itself.
+
+Markers in the same directory ask for one departure each:
+
+  hold-before-login  write `held`, then wait for `release` before the frame
+                     after `initialize` is read, so a test can hold the probe
+                     while the credential's hand-off is still open.
+  fail-account-read  answer `account/read` with a JSON-RPC error, which is
+                     what a credential Codex will not take looks like.
+
+Standard library only, like every other bundled fixture.
+"""
+
+import hashlib
+import json
+import os
+import resource
+import signal
+import socket
+import sys
+import time
+
+LOG_DIR_ENV = "ROMPER_FAKE_CODEX_LOG"
+# Where the report goes inside the sandbox, which clears the environment: a
+# test binds its own directory here. Outside a sandbox the variable above
+# names it instead, so this fixture can be driven on its own.
+LOG_DIR = os.environ.get(LOG_DIR_ENV) or "/romper-probe-log"
+REPORT_FILE = "fake-codex.jsonl"
+HOLD_MARKER = "hold-before-login"
+HELD_MARKER = "held"
+RELEASE_MARKER = "release"
+FAIL_READ_MARKER = "fail-account-read"
+# Long enough for a test to see the hold and release it, short enough that a
+# test that never does ends instead of waiting out the suite.
+HOLD_TIMEOUT_SECONDS = 60.0
+HOLD_POLL_SECONDS = 0.02
+MAX_LINE_BYTES = 1024 * 1024
+
+
+def _marker(name: str) -> str:
+    return os.path.join(LOG_DIR, name)
+
+
+def _report(payload: dict) -> None:
+    """Append one JSON line, when a test bound a directory to write it in."""
+    if not os.path.isdir(LOG_DIR):
+        return
+    line = json.dumps(payload, sort_keys=True) + "\n"
+    fd = os.open(_marker(REPORT_FILE), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, line.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _core_limit() -> list[int]:
+    soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
+    return [soft, hard]
+
+
+def _limits_line() -> str:
+    """The core-dump line of this process's own limits, as the kernel prints
+    it, beside the numbers the C library reports."""
+    try:
+        with open("/proc/self/limits", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("Max core file size"):
+                    return line.rstrip("\n")
+    except OSError:
+        pass
+    return ""
+
+
+def _status_field(name: str) -> str:
+    try:
+        with open("/proc/self/status", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith(f"{name}:"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _interfaces() -> list[str]:
+    try:
+        return sorted(name for _, name in socket.if_nameindex())
+    except OSError:
+        return []
+
+
+def _world() -> dict:
+    return {
+        "argv": sys.argv,
+        "cwd": os.getcwd(),
+        "env": {
+            name: os.environ.get(name)
+            for name in (
+                "CODEX_HOME",
+                "CODEX_SQLITE_HOME",
+                "HOME",
+                "PATH",
+                "TMPDIR",
+                "LC_ALL",
+            )
+        },
+        "env_names": sorted(os.environ),
+        "interfaces": _interfaces(),
+        "core_limit": _core_limit(),
+        "core_limit_line": _limits_line(),
+        "no_new_privs": _status_field("NoNewPrivs"),
+        "uid": os.getuid(),
+        "gid": os.getgid(),
+        "groups": sorted(os.getgroups()),
+        "codex_home_entries": sorted(
+            os.listdir(os.environ.get("CODEX_HOME", "/nonexistent"))
+        )
+        if os.path.isdir(os.environ.get("CODEX_HOME", "/nonexistent"))
+        else None,
+    }
+
+
+def _settings(argv: list[str]) -> dict:
+    """The `-c key=value` settings and the subcommand, or exit nonzero. The
+    real binary takes far more; the handshake sends exactly this."""
+    settings: dict[str, str] = {}
+    rest = list(argv)
+    while rest and rest[0] == "-c":
+        if len(rest) < 2 or "=" not in rest[1]:
+            sys.exit(f"fake_codex: bad setting: {rest[1:2]}")
+        key, value = rest[1].split("=", 1)
+        settings[key] = value
+        rest = rest[2:]
+    if rest != ["app-server"]:
+        sys.exit(f"fake_codex: unexpected arguments: {rest}")
+    return settings
+
+
+def _hold() -> None:
+    """Wait for a test to release this process, and say so once it has."""
+    with open(_marker(HELD_MARKER), "w", encoding="utf-8") as handle:
+        handle.write(f"{os.getpid()}\n")
+    deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+    while not os.path.exists(_marker(RELEASE_MARKER)):
+        if time.monotonic() >= deadline:
+            sys.exit("fake_codex: nothing released the hold")
+        time.sleep(HOLD_POLL_SECONDS)
+
+
+def _send(payload: dict) -> None:
+    sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def _reply(frame: dict, result: dict) -> None:
+    _send({"jsonrpc": "2.0", "id": frame["id"], "result": result})
+
+
+def _error(frame: dict, message: str) -> None:
+    _send(
+        {
+            "jsonrpc": "2.0",
+            "id": frame["id"],
+            "error": {"code": -32600, "message": message},
+        }
+    )
+
+
+def _on_sigterm(signum: object, frame: object) -> None:
+    """Leave through the report, so what this process saw survives the reap
+    the probe ends every handshake with."""
+    raise SystemExit(0)
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    settings = _settings(sys.argv[1:])
+    seen: list[dict] = []
+    held = [False]
+    try:
+        _serve(seen, held)
+    finally:
+        _report({"settings": settings, "frames": seen, "held": held[0], **_world()})
+    return 0
+
+
+def _serve(seen: list[dict], held: list[bool]) -> None:
+    while True:
+        line = sys.stdin.readline(MAX_LINE_BYTES)
+        if not line:
+            break
+        frame = json.loads(line)
+        method = frame.get("method")
+        record: dict = {"method": method}
+        if method == "account/login/start":
+            params = frame.get("params") or {}
+            key = params.get("apiKey")
+            record["login_type"] = params.get("type")
+            record["param_names"] = sorted(params)
+            record["key_sha256"] = (
+                hashlib.sha256(key.encode("utf-8")).hexdigest()
+                if isinstance(key, str)
+                else None
+            )
+            record["key_length"] = len(key) if isinstance(key, str) else None
+        seen.append(record)
+        if method == "initialize":
+            _reply(
+                frame,
+                {
+                    "codexHome": os.environ.get("CODEX_HOME", ""),
+                    "platformFamily": "unix",
+                    "platformOs": "linux",
+                    "userAgent": "fake_codex",
+                },
+            )
+            if os.path.exists(_marker(HOLD_MARKER)):
+                held[0] = True
+                _hold()
+        elif method == "initialized":
+            continue
+        elif method == "account/login/start":
+            _reply(frame, {})
+        elif method == "account/read":
+            if os.path.exists(_marker(FAIL_READ_MARKER)):
+                _error(frame, "fake_codex was asked to refuse account/read")
+                break
+            _reply(frame, {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True})
+        else:
+            _error(frame, f"fake_codex does not answer {method}")
+            break
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
