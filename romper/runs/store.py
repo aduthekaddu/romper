@@ -1031,8 +1031,7 @@ def _queued_turn(
 
 def _steer_row(conn: sqlite3.Connection, run_id: str, seq: int) -> sqlite3.Row:
     row = conn.execute(
-        "SELECT seq, state, reason, prompt_length, prompt_sha256 FROM steers "
-        "WHERE run_id = ? AND seq = ?",
+        "SELECT seq, state, reason, prompt, prompt_length, prompt_sha256 FROM steers WHERE run_id = ? AND seq = ?",
         (run_id, seq),
     ).fetchone()
     if row is None:
@@ -1642,6 +1641,7 @@ class RunStore:
         base_sha: str,
         created_at: str,
         prompt_digest: dict[str, int | str],
+        prompt: str | None = None,
         idempotency_key: str | None = None,
         request_sha256: str | None = None,
         actor: str = LOCAL_CLI_ACTOR,
@@ -1701,15 +1701,12 @@ class RunStore:
                     FIXTURE_WORKER,
                 ),
             )
-            # The first turn's raw text never reaches the store: the daemon
-            # claims the run while the command that holds the text is still
-            # waiting, and only a turn queued behind a settle needs it stored.
             turn_id, turn_seq = _insert_turn(
                 conn,
                 run_id=run_id,
                 new_turn=created.new_turn,
                 created_at=created_at,
-                prompt=QueuedPrompt(text=None, digest=prompt_digest),
+                prompt=QueuedPrompt(text=prompt, digest=prompt_digest),
             )
             _insert_event(
                 conn,
@@ -2154,23 +2151,20 @@ class RunStore:
             ).fetchone()
             return None if row is None else int(row["seq"])
 
-    def claim_steer(self, *, run_id: str, seq: int) -> dict[str, int | str] | None:
-        """Mark a pending steer sent, which clears its text, and return the
-        digest the worker gets. None when a stop or an interrupt settled it
-        first: then nothing may be sent."""
+    def claim_steer(self, *, run_id: str, seq: int) -> str | None:
+        """Return a pending steer's text and clear it in the claim transaction."""
         with self._write_tx() as conn:
             view = _read_view(conn, run_id)
             outcome = transitions.apply(view, transitions.SteerClaimed(seq=seq))
             if isinstance(outcome, Refusal):
                 return None
+            text = _steer_row(conn, run_id, seq)["prompt"]
+            if not isinstance(text, str):
+                raise RunError("store_unavailable", "pending steer has no prompt")
             _write_outcome(
                 conn, run_id=run_id, view=view, outcome=outcome, host=self._host
             )
-            row = _steer_row(conn, run_id, seq)
-            return {
-                "length": int(row["prompt_length"]),
-                "sha256": str(row["prompt_sha256"]),
-            }
+            return text
 
     def settle_steer(
         self, *, run_id: str, seq: int, code: str | None, settled_at: str

@@ -17,7 +17,6 @@ from pathlib import Path
 import pytest
 
 from romper.runs import RunError
-from romper.runs.audit import digest_text
 from romper.runs.codex import (
     TURN_START_ID,
     CodexFixtureSession,
@@ -192,7 +191,7 @@ def _run(
             requests.append(payload)
 
     return worker.session.run_turn(
-        prompt_digest=digest_text("scripted prompt"),
+        prompt="scripted prompt",
         on_event=on_event,
         on_request=on_request,
         check_egress=check_egress,

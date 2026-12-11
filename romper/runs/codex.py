@@ -69,6 +69,7 @@ NO_ROLLOUT_TEXT = "no rollout"
 # How a turn ends, from the pinned protocol's TurnStatus.
 TURN_COMPLETED = "completed"
 TURN_INTERRUPTED = "interrupted"
+TURN_IN_PROGRESS = "inProgress"
 # What this session reports to the driver for the worker's own report. The
 # run's state then ranks it below a stop, a timeout and an operator interrupt.
 OUTCOME_BY_STATUS = {
@@ -583,7 +584,7 @@ class CodexFixtureSession:
     def run_turn(
         self,
         *,
-        prompt_digest: dict[str, int | str],
+        prompt: str,
         on_event: Callable[[str, dict[str, object]], None],
         on_started: Callable[[], None] | None = None,
         on_request: Callable[[dict[str, object]], None] | None = None,
@@ -591,8 +592,7 @@ class CodexFixtureSession:
         read_control: Callable[[], Control] | None = None,
         check_egress: Callable[[], None] | None = None,
         should_abandon: Callable[[], bool] | None = None,
-        claim_steer: Callable[[], tuple[int, dict[str, int | str]] | None]
-        | None = None,
+        claim_steer: Callable[[], tuple[int, str] | None] | None = None,
         on_steer: Callable[[int, str | None], None] | None = None,
         idle_timeout: float = FIXTURE_TIMEOUT_SECONDS,
         turn_timeout: float | None = None,
@@ -652,7 +652,7 @@ class CodexFixtureSession:
             claimed = claim_steer()
             if claimed is None:
                 return
-            seq, digest = claimed
+            seq, text = claimed
             steers_sent[STEER_ID_BASE + seq] = seq
             _send_frame(
                 self.writer,
@@ -663,9 +663,7 @@ class CodexFixtureSession:
                     "params": {
                         "threadId": self.thread_id,
                         "expectedTurnId": self.turn_id,
-                        "input": [
-                            {"type": "text", "text": f"sha256:{digest['sha256']}"}
-                        ],
+                        "input": [{"type": "text", "text": text}],
                     },
                 },
             )
@@ -731,12 +729,7 @@ class CodexFixtureSession:
                 "method": "turn/start",
                 "params": {
                     "threadId": self.thread_id,
-                    "input": [
-                        {
-                            "type": "text",
-                            "text": f"sha256:{prompt_digest['sha256']}",
-                        }
-                    ],
+                    "input": [{"type": "text", "text": prompt}],
                 },
             },
         )
@@ -750,6 +743,7 @@ class CodexFixtureSession:
         turn_responded = False
         completed_status: str | None = None
         response_status: str | None = None
+        response_turn: str | None = None
         # The items the worker has started and not finished. A worker that
         # keeps more than the bound open at once has its turn failed, so
         # neither this set nor what each item holds can grow without end.
@@ -911,8 +905,9 @@ class CodexFixtureSession:
             if frame.get("id") == TURN_START_ID:
                 result = frame.get("result")
                 turn = result.get("turn") if isinstance(result, dict) else None
-                status = self._turn_status(turn, allowed_statuses)
-                response_status = status
+                response_turn, response_status = self._turn_identity(
+                    turn, allowed_statuses | {TURN_IN_PROGRESS}
+                )
                 turn_responded = True
                 continue
             method = frame.get("method")
@@ -963,12 +958,16 @@ class CodexFixtureSession:
                     on_usage(reported)
             elif method == "turn/completed":
                 turn = params.get("turn")
-                completed_status = self._turn_status(turn, allowed_statuses)
+                _, completed_status = self._turn_identity(turn, allowed_statuses)
                 turn_completed = True
 
         if self.turn_id is None:
             raise RunError("worker_failed", "codex fixture never started the turn")
-        if completed_status != response_status or completed_status is None:
+        if (
+            response_turn != self.turn_id
+            or completed_status is None
+            or response_status not in (TURN_IN_PROGRESS, completed_status)
+        ):
             raise RunError("worker_failed", "codex fixture turn status mismatched")
         self._finish_process(read_deadline())
         if timed_out:
@@ -1014,22 +1013,21 @@ class CodexFixtureSession:
             },
         )
 
-    def _turn_status(self, turn: object, allowed: frozenset[str]) -> str:
-        """The status of a turn object the worker sent, for a turn this
-        session owns."""
+    def _turn_identity(self, turn: object, allowed: frozenset[str]) -> tuple[str, str]:
         if not isinstance(turn, dict):
             raise RunError("worker_failed", "codex fixture turn was invalid")
         turn_id = turn.get("id")
         status = turn.get("status")
         if (
             not isinstance(turn_id, str)
+            or not turn_id
             or (self.turn_id is not None and turn_id != self.turn_id)
             or not isinstance(turn.get("items"), list)
             or not isinstance(status, str)
             or status not in allowed
         ):
             raise RunError("worker_failed", "codex fixture turn did not complete")
-        return status
+        return turn_id, status
 
     def _item_id(self, params: dict[str, object]) -> str:
         """The id of the item one notification names, parsed where it enters:

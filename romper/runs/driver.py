@@ -197,6 +197,7 @@ def drive_turn(
     base_sha: str,
     parent_sha: str | None = None,
     thread_id: str | None = None,
+    prompt: str | None,
     prompt_digest: dict[str, int | str],
     clock: MonotonicClock,
     lock_fd: int,
@@ -354,20 +355,20 @@ def drive_turn(
                 payload={"turn_seq": turn_seq, **payload},
             )
 
-        def claim_steer() -> tuple[int, dict[str, int | str]] | None:
+        def claim_steer() -> tuple[int, str] | None:
             # D5: read, then claim. A stop or an interrupt that settles the
             # steer in between makes the claim match nothing.
             seq = runs.next_pending_steer(run_id)
             if seq is None:
                 return None
-            digest = runs.claim_steer(run_id=run_id, seq=seq)
-            return None if digest is None else (seq, digest)
+            text = runs.claim_steer(run_id=run_id, seq=seq)
+            return None if text is None else (seq, text)
 
         def settle_steer(seq: int, code: str | None) -> None:
             runs.settle_steer(run_id=run_id, seq=seq, code=code, settled_at=clock.now())
 
         outcome = session.run_turn(
-            prompt_digest=prompt_digest,
+            prompt=prompt or "",
             on_event=record_event,
             on_started=record_started,
             on_request=record_approval,
@@ -536,6 +537,7 @@ def drive_claimed_run(
                 base_sha=claim.base_sha,
                 parent_sha=claim.revision_sha,
                 thread_id=claim.thread_id,
+                prompt=claim.prompt,
                 prompt_digest=claim.prompt_digest,
                 clock=clock,
                 lock_fd=lock_fd,

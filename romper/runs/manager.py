@@ -181,6 +181,7 @@ class LocalRunManager:
             base_sha=base_sha,
             created_at=clock.now(),
             prompt_digest=prompt_digest,
+            prompt=prompt,
             idempotency_key=idempotency_key,
             request_sha256=request_sha256,
             # The daemon may have stopped since the first probe, so probe again
