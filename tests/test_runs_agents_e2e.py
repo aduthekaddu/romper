@@ -20,7 +20,21 @@ import json
 import subprocess
 from pathlib import Path
 
-from test_runs_credential_e2e import CLI_TIMEOUT_SECONDS, SYNTHETIC_KEY, _output
+import pytest
+from _runs_egress_stubs import ADDED_ONLINK, HOST_SETTINGS_BODY, HostEgress
+from test_runs_core_e2e import LocalRunsEnv, _cli_output, _cli_payload, _create_args
+from test_runs_credential_e2e import (
+    CLI_TIMEOUT_SECONDS,
+    LAX_UMASK,
+    SYNTHETIC_KEY,
+    _audit_records,
+    _credential_root,
+    _host_command,
+    _output,
+    _run_credential,
+)
+
+pytest_plugins = ["test_runs_core_e2e"]
 
 FAKE_CODEX = Path(__file__).resolve().parent / "fixtures" / "fake_codex"
 LOG_DIR_ENV = "ROMPER_FAKE_CODEX_LOG"
@@ -64,6 +78,331 @@ def _reports(log_dir: Path) -> list[dict]:
     if not path.is_file():
         return []
     return [json.loads(line) for line in path.read_text("utf-8").splitlines() if line]
+
+
+def _fake_codex_sha256() -> str:
+    return hashlib.sha256(FAKE_CODEX.read_bytes()).hexdigest()
+
+
+def _agents_table(
+    *,
+    worker: str = "codex",
+    binary: Path | str | None = FAKE_CODEX,
+    binary_sha256: str | None = None,
+    extra: str = "",
+) -> str:
+    """The `[runs.agents.codex]` table a root under test carries."""
+    lines = ["[runs.agents.codex]", f'worker = "{worker}"']
+    if binary is not None:
+        lines.append(f"binary = {json.dumps(str(binary))}")
+        lines.append(f'binary_sha256 = "{binary_sha256 or _fake_codex_sha256()}"')
+    return "\n".join(lines) + "\n" + extra
+
+
+def _write_host_settings(root: Path, agents: str) -> None:
+    """The host settings file a readiness report is read against: the egress
+    stubs' own body, with one agent table after it."""
+    path = root / "etc" / "romper" / "romper.toml"
+    path.write_text(f"{HOST_SETTINGS_BODY}\n{agents}", encoding="utf-8")
+    path.chmod(0o600)
+
+
+def _agents_root(parent: Path, agents: str) -> tuple[Path, HostEgress]:
+    """A root laid out the way setup leaves a host, with this agent table and
+    the egress plan it has now loaded. No sandbox copy: nothing here starts a
+    handshake."""
+    parent.mkdir(parents=True, exist_ok=True)
+    root = _credential_root(parent)
+    egress = HostEgress(root)
+    _write_host_settings(root, agents)
+    egress.loads_the_plan()
+    return root, egress
+
+
+def _run_agents(
+    root: Path, *args: str, no_uid_switch: bool = False
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        _host_command(root, "agents", *args, no_uid_switch=no_uid_switch),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=CLI_TIMEOUT_SECONDS,
+        umask=LAX_UMASK,
+    )
+
+
+def _report(result: subprocess.CompletedProcess[str]) -> dict:
+    """The one agent a readiness report names."""
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        raise AssertionError(f"command printed no JSON: {_output(result)}") from None
+    assert isinstance(payload, dict) and list(payload) == ["agents"], _output(result)
+    assert len(payload["agents"]) == 1, _output(result)
+    return payload["agents"][0]
+
+
+def _prepared(parent: Path) -> tuple[Path, HostEgress]:
+    """A root whose every prerequisite but the sandbox copy and the adapter is
+    in place: the pinned stand-in binary, a stored API key, and rules that
+    enforce the plan this root has."""
+    root, egress = _agents_root(parent, _agents_table())
+    stored = _run_credential(root, "set", "codex", stdin=f"{SYNTHETIC_KEY}\n")
+    assert stored.returncode == 0, _output(stored)
+    return root, egress
+
+
+# What a root with every prerequisite but these two reports: this version has
+# no Codex adapter, and a root with no sandbox copy can start no handshake.
+CONTROL_REASONS = ["adapter_unavailable", "sandbox_unavailable"]
+
+
+def _clear_credential(root: Path, egress: HostEgress) -> None:
+    cleared = _run_credential(root, "clear", "codex")
+    assert cleared.returncode == 0, _output(cleared)
+
+
+def _unpin_the_binary(root: Path, egress: HostEgress) -> None:
+    _write_host_settings(root, _agents_table(binary=root / "etc" / "no-codex"))
+
+
+def _change_the_binary(root: Path, egress: HostEgress) -> None:
+    _write_host_settings(root, _agents_table(binary_sha256="0" * 64))
+
+
+def _break_the_helper(root: Path, egress: HostEgress) -> None:
+    (root / "usr" / "bin" / "slirp4netns").chmod(0o644)
+
+
+def _add_a_route(root: Path, egress: HostEgress) -> None:
+    """A route the loaded rules do not cover: a provider's own change."""
+    egress.routes(routes4=[], routes6=[{"dst": ADDED_ONLINK, "dev": "ens5"}])
+
+
+def _load_no_plan(root: Path, egress: HostEgress) -> None:
+    egress.load(None)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "reasons"),
+    [
+        pytest.param(None, CONTROL_REASONS, id="control"),
+        pytest.param(
+            _clear_credential,
+            [*CONTROL_REASONS, "credential_missing"],
+            id="credential_missing",
+        ),
+        pytest.param(
+            _unpin_the_binary,
+            [*CONTROL_REASONS, "binary_mismatch"],
+            id="binary_absent",
+        ),
+        pytest.param(
+            _change_the_binary,
+            [*CONTROL_REASONS, "binary_mismatch"],
+            id="binary_digest",
+        ),
+        pytest.param(
+            _break_the_helper,
+            [*CONTROL_REASONS, "egress_unavailable"],
+            id="egress_unavailable",
+        ),
+        pytest.param(
+            _load_no_plan,
+            [*CONTROL_REASONS, "egress_unavailable"],
+            id="egress_unreadable",
+        ),
+        pytest.param(
+            _add_a_route, [*CONTROL_REASONS, "egress_stale"], id="egress_stale"
+        ),
+    ],
+)
+def test_agents_names_each_missing_prerequisite(
+    tmp_path: Path, mutate: object, reasons: list[str]
+) -> None:
+    """Each prerequisite a real Codex worker needs is named when it is
+    missing, and absent from the control that has it."""
+    root, egress = _prepared(tmp_path / "root")
+    if mutate is not None:
+        mutate(root, egress)  # type: ignore[operator]
+
+    result = _run_agents(root, "--json")
+
+    assert result.returncode == 0, _output(result)
+    report = _report(result)
+    assert sorted(report["reasons"]) == sorted(reasons), _output(result)
+    assert report["status"] == "not_ready"
+    assert report["worker"] == "codex"
+    assert report["credential"] == (
+        "absent" if "credential_missing" in reasons else "api_key"
+    )
+    # A report reads; it never stores or runs anything.
+    assert [record["action"] for record in _audit_records(root)][:1] == [
+        "credential_set"
+    ]
+
+
+def test_agents_reports_the_fixture_worker_as_ready(tmp_path: Path) -> None:
+    """The control for the worker setting itself: the bundled fixture needs no
+    binary, no credential and no adapter, so a root that runs it is ready."""
+    root, _ = _agents_root(tmp_path / "root", _agents_table(worker="fixture"))
+
+    result = _run_agents(root, "--json")
+
+    assert result.returncode == 0, _output(result)
+    assert _report(result) == {
+        "agent": "codex",
+        "worker": "fixture",
+        "version": None,
+        "credential": "absent",
+        "status": "ready",
+        "reasons": [],
+    }
+    plain = _run_agents(root)
+    assert plain.returncode == 0, _output(plain)
+    assert plain.stdout == "codex worker=fixture credential=absent status=ready\n"
+
+
+def test_agents_reports_the_fixture_worker_when_no_table_names_one(
+    tmp_path: Path,
+) -> None:
+    """A host that configures no agent runs the fixture, as every host before
+    this version did."""
+    root, _ = _agents_root(tmp_path / "root", "")
+
+    result = _run_agents(root, "--json")
+
+    assert result.returncode == 0, _output(result)
+    assert _report(result)["worker"] == "fixture"
+    assert _report(result)["status"] == "ready"
+
+
+def test_agents_never_prints_the_credential(tmp_path: Path) -> None:
+    """The report names the kind of credential the host holds and no part of
+    its value, in either form, and writes none of it to the audit log."""
+    root, _ = _prepared(tmp_path / "root")
+
+    for args in (("--json",), ()):
+        result = _run_agents(root, *args)
+        assert result.returncode == 0, _output(result)
+        assert SYNTHETIC_KEY not in result.stdout
+        assert SYNTHETIC_KEY not in result.stderr
+        assert "api_key" in result.stdout
+
+    assert (
+        SYNTHETIC_KEY.encode("utf-8")
+        not in (root / "var" / "log" / "romper" / "runs-audit.jsonl").read_bytes()
+    )
+    text = _run_agents(root)
+    assert text.stdout.splitlines()[0] == (
+        "codex worker=codex credential=api_key status=not_ready"
+    )
+
+
+def test_create_refuses_codex_until_ready(runs_env: LocalRunsEnv) -> None:
+    """A run that would use a real Codex worker is refused before anything is
+    stored, with the reasons the readiness report names, and the refusal is in
+    the audit log. The control is the same request on the fixture worker."""
+    allowed, created = _cli_payload(runs_env, _create_args(runs_env, "fixture run"))
+    assert allowed.returncode == 0, _cli_output(allowed)
+    assert created["state"] in ("queued", "running", "completed")
+
+    with runs_env.config_path.open("a", encoding="utf-8") as handle:
+        handle.write(f"\n{_agents_table(binary=None)}")
+
+    refused, payload = _cli_payload(runs_env, _create_args(runs_env, "codex run"))
+
+    assert refused.returncode == 1, _cli_output(refused)
+    assert payload["error"] == "agent_not_ready", _cli_output(refused)
+    listed, runs = _cli_payload(
+        runs_env,
+        ["run", "list", "--local-root", str(runs_env.local_root), "--json"],
+    )
+    assert listed.returncode == 0, _cli_output(listed)
+    assert [run["run_id"] for run in runs["runs"]] == [created["run_id"]]
+    denied = [
+        record for record in _local_audit(runs_env) if record["outcome"] == "denied"
+    ]
+    assert [record["action"] for record in denied] == ["create"]
+    assert denied[0]["reason"] == "agent_not_ready"
+
+
+def _local_audit(runs_env: LocalRunsEnv) -> list[dict]:
+    return [
+        json.loads(line)
+        for line in runs_env.audit_log.read_text("utf-8").splitlines()
+        if line
+    ]
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        pytest.param(
+            '[runs.agents.codex]\nworker = "wrench"\n', "worker", id="unknown-worker"
+        ),
+        pytest.param(
+            '[runs.agents.codex]\nworker = "codex"\nbinary = "relative/codex"\n'
+            f'binary_sha256 = "{"a" * 64}"\n',
+            "absolute",
+            id="relative-binary",
+        ),
+        pytest.param(
+            '[runs.agents.codex]\nworker = "codex"\nbinary = "/opt/codex/codex"\n',
+            "binary_sha256",
+            id="binary-without-digest",
+        ),
+        pytest.param(
+            '[runs.agents.codex]\nworker = "codex"\nmodel = "o4"\n',
+            "runs.agents.codex",
+            id="unknown-key",
+        ),
+        pytest.param(
+            '[runs.agents.wrench]\nworker = "fixture"\n', "wrench", id="unknown-agent"
+        ),
+    ],
+)
+def test_config_refuses_a_bad_agent_table(
+    tmp_path: Path, table: str, message: str
+) -> None:
+    root, _ = _agents_root(tmp_path / "root", "")
+    _write_host_settings(root, table)
+
+    result = _run_agents(root, "--json")
+
+    assert result.returncode == 1, _output(result)
+    payload = json.loads(result.stdout)
+    assert payload["error"] == "invalid_config", _output(result)
+    assert message in payload["message"], _output(result)
+
+
+def test_agents_refuses_a_local_root_that_holds_no_credential(
+    runs_env: LocalRunsEnv,
+) -> None:
+    """A local root keeps no credential, so a report on one names that as the
+    reason rather than pretending the host's is absent."""
+    with runs_env.config_path.open("a", encoding="utf-8") as handle:
+        handle.write(f"\n{_agents_table(binary=None)}")
+
+    result, payload = _cli_payload(
+        runs_env,
+        [
+            "run",
+            "agents",
+            "--local-root",
+            str(runs_env.local_root),
+            "--config",
+            str(runs_env.config_path),
+            "--json",
+        ],
+    )
+
+    assert result.returncode == 0, _cli_output(result)
+    agent = payload["agents"][0]
+    assert agent["status"] == "not_ready"
+    assert "credential_store_unsafe" in agent["reasons"]
 
 
 def test_fake_codex_answers_the_handshake_and_reports_what_it_saw(

@@ -80,12 +80,15 @@ def _audit_bytes(root: Path) -> bytes:
     return path.read_bytes() if path.is_file() else b""
 
 
-def _credential_command(
+def _host_command(
     root: Path,
     *args: str,
     swap_to: Path | None = None,
     observer: Path | None = None,
+    no_uid_switch: bool = False,
 ) -> list[str]:
+    """One host run command on a temporary root, through the bootstrap that
+    stands in for root. `args` is what follows `romper run`."""
     assert DRIVER.is_file() and not DRIVER.is_symlink()
     return [
         sys.executable,
@@ -97,11 +100,20 @@ def _credential_command(
         str(_romper_executable()),
         *(["--swap-to", str(swap_to)] if swap_to is not None else []),
         *(["--observer", str(observer)] if observer is not None else []),
+        *(["--no-uid-switch"] if no_uid_switch else []),
         "--",
         "run",
-        "credential",
         *args,
     ]
+
+
+def _credential_command(
+    root: Path,
+    *args: str,
+    swap_to: Path | None = None,
+    observer: Path | None = None,
+) -> list[str]:
+    return _host_command(root, "credential", *args, swap_to=swap_to, observer=observer)
 
 
 def _run_credential(
