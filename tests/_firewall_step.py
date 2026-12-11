@@ -32,7 +32,7 @@ DIE = "die() { printf 'romper: %s\\n' \"$*\" >&2; exit 1; }\n"
 def empty_plan_block(run_uid: int = RUN_UID) -> str:
     """The block the step splices in where no resolver is listed and the host
     has no route of its own: the plan's shape, with nothing in its lists."""
-    plan = build_plan(listed=[], host_resolvers=[], routes=[])
+    plan = build_plan(listed=[], host_resolvers=[], routes=[], host_addresses=[])
     return render_nft(plan, run_uid=run_uid)
 
 

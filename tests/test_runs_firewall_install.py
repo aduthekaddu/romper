@@ -116,7 +116,9 @@ OTHER_NETWORK = f"{_v4(93, 184, 217, 0)}/24"
 
 
 def _plan(listed: list[str], routes: list[str]):
-    return build_plan(listed=listed, host_resolvers=[], routes=routes)
+    return build_plan(
+        listed=listed, host_resolvers=[], routes=routes, host_addresses=[]
+    )
 
 
 def run_firewall(

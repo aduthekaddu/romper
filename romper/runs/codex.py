@@ -8,6 +8,7 @@ import json
 import os
 import selectors
 import signal
+import string
 import subprocess
 import time
 from collections import deque
@@ -22,6 +23,9 @@ from romper.runs.transitions import WORKER_REJECTED, Control, TurnOutcome
 
 _FIXTURE_SCRIPT = Path(__file__).resolve().with_name("_codex_fixture.py")
 FIXTURE_TIMEOUT_SECONDS = 10.0
+# How long a background turn's worker may say nothing before romper fails the
+# turn. It bounds one read, never the turn: `[runs] turn_timeout` is the turn's
+# own bound, so a worker that keeps reporting runs until that fires (3C-B-8).
 BACKGROUND_FIXTURE_TIMEOUT_SECONDS = 50.0
 # How long the driver waits for `turn/completed` after it asked the worker to
 # end the turn, before it stops the worker itself.
@@ -148,12 +152,33 @@ DENIALS: dict[str, Denial] = {
 # (`item/tool/requestUserInput`, `item/tool/call`, `attestation/generate`),
 # the token refresh romper never answers, and anything romper has not seen.
 NO_DENIAL = Denial("other", None, None)
+# What a record keeps of a request's method: a name of this shape and length,
+# or `UNNAMED_METHOD`. Every method the protocol defines is shorter and holds
+# only these characters.
+MAX_METHOD_LENGTH = 64
+METHOD_CHARS = frozenset(string.ascii_letters + string.digits + "/._-")
+UNNAMED_METHOD = "unknown"
 
 
 def request_digest(params: object) -> dict[str, int | str]:
     """What romper keeps of a server request: its length and its digest. The
     request's own text is never stored, logged or reported (O8)."""
     return digest_text(json.dumps(params, sort_keys=True, separators=(",", ":")))
+
+
+def recorded_method(method: str) -> str:
+    """What a record keeps of the method a worker named: a method-shaped name,
+    or a fixed word.
+
+    The worker writes this string, and a frame holds up to a mebibyte of it.
+    Without this the record is a place for a worker to store its own text
+    (3C-B-3). A record whose name romper drops still says what kind of request
+    it was and carries the request's digest, so a reader loses nothing it could
+    act on.
+    """
+    if 0 < len(method) <= MAX_METHOD_LENGTH and set(method) <= METHOD_CHARS:
+        return method
+    return UNNAMED_METHOD
 
 
 class WorkerAbandoned(Exception):
@@ -569,7 +594,7 @@ class CodexFixtureSession:
         claim_steer: Callable[[], tuple[int, dict[str, int | str]] | None]
         | None = None,
         on_steer: Callable[[int, str | None], None] | None = None,
-        timeout: float = FIXTURE_TIMEOUT_SECONDS,
+        idle_timeout: float = FIXTURE_TIMEOUT_SECONDS,
         turn_timeout: float | None = None,
     ) -> TurnOutcome:
         """Send the turn's input and read the turn to its end.
@@ -602,6 +627,11 @@ class CodexFixtureSession:
         that does not end the turn within the grace is left for the caller to
         stop, with `escalated` set. Returns how the turn ended: the timeout
         when the driver decided it, else the worker's own report.
+
+        `idle_timeout` is how long the worker may say nothing before its turn
+        fails `worker_timeout`. It bounds one read, not the whole turn:
+        `turn_timeout` is the turn's own bound, and a worker that keeps
+        reporting runs until it (3C-B-8).
         """
         steers_sent: dict[int, int] = {}
         turn_usage = usage.TurnUsage(self.model)
@@ -658,11 +688,19 @@ class CodexFixtureSession:
             next_control_read = now + STOP_POLL_INTERVAL_SECONDS
             return read_control() is not Control.RUN
 
+        def egress_poll() -> None:
+            """The one place the egress check is asked from. The caller bounds
+            how often it reads the kernel, so this asks on every frame and
+            every idle poll: a worker that floods frames leaves the reader no
+            idle moment, and cancelling a turn is no reason to stop watching
+            whose rules its traffic runs under (3C-B-7)."""
+            if check_egress is not None:
+                check_egress()
+
         def control_poll() -> bool:
             abandon_poll()
             self.writer.pump()
-            if check_egress is not None:
-                check_egress()
+            egress_poll()
             if cancel_asked():
                 return True
             send_steers()
@@ -671,6 +709,7 @@ class CodexFixtureSession:
         def cancelled_poll() -> bool:
             abandon_poll()
             self.writer.pump()
+            egress_poll()
             return False
 
         # While the turn runs, a poll watches for a stop, an interrupt, the
@@ -679,7 +718,6 @@ class CodexFixtureSession:
         # left: the interrupt is one of them.
         running_poll: Callable[[], bool] = control_poll
         started = time.monotonic()
-        deadline = started + timeout
         abandon_poll()
         # A stop that is already pending still sends the turn: the run's
         # driver read the run before it spawned this worker, so the turn
@@ -705,7 +743,9 @@ class CodexFixtureSession:
 
         cancel_wanted = False
         cancel_sent = False
-        active_deadline = deadline
+        # When the worker must have ended a turn romper asked it to end. Until
+        # then every read is bounded by the idle timeout alone.
+        cancel_deadline: float | None = None
         turn_completed = False
         turn_responded = False
         completed_status: str | None = None
@@ -715,13 +755,25 @@ class CodexFixtureSession:
         # neither this set nor what each item holds can grow without end.
         open_items: set[str] = set()
 
+        def read_deadline() -> float:
+            """When the read about to start gives up: the idle bound, and the
+            cancel's grace once romper has asked for the turn to end.
+
+            The whole turn is bounded by `turn_timeout`, which the poll decides
+            and the settle writes. A read deadline measured from the turn's
+            start would end every turn before the configured timeout could ever
+            fire (3C-B-8).
+            """
+            idle = time.monotonic() + idle_timeout
+            return idle if cancel_deadline is None else min(idle, cancel_deadline)
+
         def _want_cancel() -> None:
             """Cancel this turn. The interrupt names the turn it ends, so it
             goes out as soon as the worker has said which turn is running."""
-            nonlocal cancel_wanted, active_deadline
+            nonlocal cancel_wanted, cancel_deadline
             if not cancel_wanted:
                 cancel_wanted = True
-                active_deadline = min(deadline, time.monotonic() + CANCEL_GRACE_SECONDS)
+                cancel_deadline = time.monotonic() + CANCEL_GRACE_SECONDS
             _flush_cancel()
 
         def _flush_cancel() -> None:
@@ -762,7 +814,7 @@ class CodexFixtureSession:
             if on_request is not None:
                 on_request(
                     {
-                        "method": method,
+                        "method": recorded_method(method),
                         "kind": denial.kind,
                         "decision": DECLINED if code is None else REFUSED,
                         **(
@@ -798,13 +850,15 @@ class CodexFixtureSession:
 
         while not (turn_completed and turn_responded):
             # A worker that floods frames never leaves the reader idle, so
-            # what still has to go out is written from here too.
+            # what still has to go out is written from here too, and the
+            # egress check is asked from here too.
             self.writer.pump()
+            egress_poll()
             if not cancel_wanted and cancel_asked():
                 _want_cancel()
             try:
                 frame = self.reader.read_frame(
-                    active_deadline,
+                    read_deadline(),
                     on_poll=running_poll if not cancel_wanted else cancelled_poll,
                 )
             except RunError as error:
@@ -874,9 +928,15 @@ class CodexFixtureSession:
                 turn_id = turn.get("id") if isinstance(turn, dict) else None
                 if not isinstance(turn_id, str) or not turn_id:
                     raise RunError("worker_failed", "codex fixture turn/started failed")
-                first_start = self.turn_id is None
+                if self.turn_id is not None:
+                    # One session runs one turn. A second start would move the
+                    # turn romper's own interrupt names, so it ends this turn
+                    # instead (3C-B-6).
+                    raise RunError(
+                        WORKER_PROTOCOL_ERROR, "codex fixture started a second turn"
+                    )
                 self.turn_id = turn_id
-                if first_start and on_started is not None:
+                if on_started is not None:
                     on_started()
                 _flush_cancel()
             elif method == "item/started":
@@ -910,7 +970,7 @@ class CodexFixtureSession:
             raise RunError("worker_failed", "codex fixture never started the turn")
         if completed_status != response_status or completed_status is None:
             raise RunError("worker_failed", "codex fixture turn status mismatched")
-        self._finish_process(active_deadline)
+        self._finish_process(read_deadline())
         if timed_out:
             return TurnOutcome.TURN_TIMEOUT
         return OUTCOME_BY_STATUS[completed_status]
@@ -924,7 +984,14 @@ class CodexFixtureSession:
         output romper keeps, whether there was more, and how much there was in
         all. The whole output never reaches the store, however long it is."""
         status = item.get("status")
-        if not isinstance(item.get("command"), str) or status not in COMMAND_STATUSES:
+        if (
+            not isinstance(item.get("command"), str)
+            # A status of its own kind is still the worker's word, so it is
+            # read as text before any lookup: an unhashable value in a set
+            # lookup raises where no caller reads a worker's error (3C-B-10).
+            or not isinstance(status, str)
+            or status not in COMMAND_STATUSES
+        ):
             raise RunError(
                 WORKER_PROTOCOL_ERROR, "codex fixture emitted invalid commandExecution"
             )
@@ -993,6 +1060,9 @@ class CodexFixtureSession:
             if (
                 not isinstance(changes, list)
                 or not changes
+                # Read as text before the lookup, as a command's status is
+                # (3C-B-10).
+                or not isinstance(status, str)
                 or status not in ALLOWED_PATCH_STATUSES
             ):
                 raise RunError(

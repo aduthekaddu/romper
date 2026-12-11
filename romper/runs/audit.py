@@ -11,6 +11,9 @@ from romper.runs.layout import AUDIT_FILE, RunsLayout
 
 MAX_BYTES = 10 * 1024 * 1024
 PREVIOUS_FILE = f"{AUDIT_FILE}.1"
+# Every request that asks to change a run that already exists. A refusal of
+# one of these is recorded as a denial of that action.
+MUTATING_ACTIONS = frozenset({"stop", "interrupt", "message", "resume", "steer"})
 
 
 def digest_text(value: str) -> dict[str, int | str]:
@@ -247,3 +250,28 @@ class RunsAudit:
             }
         )
         return timestamp
+
+    def record_denied(
+        self, *, action: str, run_id: str, repo: str | None, reason: str
+    ) -> None:
+        """Record that a request on an existing run was refused, with the code
+        it was refused for.
+
+        Every refusal leaves a denial, whoever refused it. A request the store
+        refused has the request's own record before this one; one for a run
+        this host does not hold is refused before any request and names no
+        repository, because only the run it asked for could name one.
+        """
+        if action not in MUTATING_ACTIONS:
+            raise ValueError(f"a denial record names one of {sorted(MUTATING_ACTIONS)}")
+        record: dict[str, object] = {
+            "time": datetime.now(UTC).isoformat(),
+            "actor": "local-cli",
+            "action": action,
+            "outcome": "denied",
+            "reason": reason,
+            "run_id": run_id,
+        }
+        if repo is not None:
+            record["repo"] = repo
+        self.append(record)
