@@ -29,6 +29,9 @@ EXPIRING_SHUTDOWN_BUDGET_SECONDS = 1.0
 # How long past that budget a held settle write may run before the process
 # ends, short enough for a test to outwait.
 SHORT_HARD_STOP_GRACE_SECONDS = 2.0
+# How far out a test moves the event stream's backstop tick, so only the
+# in-process wakeup can deliver a frame inside the test's own wait.
+SLOW_SSE_TICK_SECONDS = 30.0
 # A turn's stdout byte bound, scaled so a test crosses it in a second.
 SCALED_TURN_OUTPUT_BYTES = 1024 * 1024
 # A turn's stored-event cap, scaled so a test crosses it without paying for
@@ -1430,6 +1433,21 @@ def _install_hold_after_timeout_decided(observer_path: Path, release: Path) -> N
     codex.turn_timed_out = wrapped
 
 
+def _install_slow_sse_tick(observer_path: Path) -> None:
+    """Move the event stream's backstop tick out of the way.
+
+    With the tick this far out, a frame that arrives inside a test's own wait
+    came from the wakeup a committed write rang in this process, which is what
+    says the HTTP app runs in the daemon that drives the run.
+    """
+    from romper.runs import sse
+
+    sse.SSE_TICK_SECONDS = SLOW_SSE_TICK_SECONDS
+    _append_observer_line(
+        observer_path, {"fault": "slow_sse_tick", "tick": SLOW_SSE_TICK_SECONDS}
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in raw_argv:
@@ -1499,6 +1517,7 @@ def main(argv: list[str] | None = None) -> int:
             "kill_after_ingest",
             "kill_after_usage",
             "kill_before_settle",
+            "slow_sse_tick",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -1679,6 +1698,8 @@ def main(argv: list[str] | None = None) -> int:
         _install_kill_after_usage(parsed.observer)
     elif parsed.fault == "kill_before_settle":
         _install_kill_before_settle(parsed.observer)
+    elif parsed.fault == "slow_sse_tick":
+        _install_slow_sse_tick(parsed.observer)
     elif parsed.fault == "minute_scale":
         _install_minute_scale(parsed.observer)
     elif parsed.fault == "hold_after_timeout_decided":
