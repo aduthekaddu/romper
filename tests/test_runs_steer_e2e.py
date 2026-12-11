@@ -118,7 +118,7 @@ def _request(req_id: int, method: str, params: dict[str, object]) -> dict[str, o
 
 
 def _text(prompt: str) -> list[dict[str, object]]:
-    return [{"type": "text", "text": f"sha256:{digest_text(prompt)['sha256']}"}]
+    return [{"type": "text", "text": prompt}]
 
 
 @pytest.mark.parametrize("mode", ("answer", "reject", "silent"))

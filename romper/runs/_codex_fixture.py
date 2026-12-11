@@ -5,6 +5,7 @@ Trusted same-user local-root test fixture only; not an OS-enforced sandbox.
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import selectors
@@ -212,7 +213,7 @@ MAX_THREAD_FILE_BYTES = 1024
 MAX_TURNS_LOG_BYTES = 64 * 1024
 # What the pinned app-server answers when a thread id names no rollout.
 NO_ROLLOUT_MESSAGE = "no rollout found for thread id"
-INPUT_DIGEST_PREFIX = "sha256:"
+EARLY_TURN_REPLY_FILE = "fixture-early-turn-reply.txt"
 HOLD_CHILD_ARG = "--hold-child"
 STUBBORN_ARG = "--stubborn"
 STUBBORN_MARKER_CONTENT = b"stubborn\n"
@@ -456,9 +457,11 @@ def _log_turn(input_text: object) -> None:
     """Append what this turn ran as to the checkout's turn log: its number,
     the thread it ran on, how that thread was opened, the digest it accepted
     as input, and the process that ran it."""
-    digest = ""
-    if isinstance(input_text, str) and input_text.startswith(INPUT_DIGEST_PREFIX):
-        digest = input_text[len(INPUT_DIGEST_PREFIX) :]
+    digest = (
+        hashlib.sha256(input_text.encode()).hexdigest()
+        if isinstance(input_text, str)
+        else ""
+    )
     previous = _read_marker(TURNS_LOG_FILE, MAX_TURNS_LOG_BYTES) or b""
     line = _encode_json_line(
         {
@@ -1168,9 +1171,7 @@ def _answer_steer(frame: dict[str, object]) -> None:
         else None
     )
     digest = (
-        text[len(INPUT_DIGEST_PREFIX) :]
-        if isinstance(text, str) and text.startswith(INPUT_DIGEST_PREFIX)
-        else None
+        hashlib.sha256(text.encode()).hexdigest() if isinstance(text, str) else None
     )
     previous = _read_marker(STEERS_LOG_FILE, MAX_TURNS_LOG_BYTES) or b""
     _write_safe_file(
@@ -2017,6 +2018,10 @@ def main(argv: list[str] | None = None) -> int:
                     _send_error(req_id, -32600, "turn/start refused by the fixture")
                     return 1
                 turn_ran = True
+                early_reply = (
+                    _read_marker(EARLY_TURN_REPLY_FILE, MAX_HOLD_MARKER_BYTES)
+                    is not None
+                )
                 first_input = params.get("input")
                 try:
                     _log_turn(
@@ -2055,6 +2060,14 @@ def main(argv: list[str] | None = None) -> int:
                         return 1
                     if asked is not None:
                         return asked
+                if early_reply:
+                    _send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"turn": _turn("inProgress")},
+                        }
+                    )
                 _send(
                     {
                         "jsonrpc": "2.0",
@@ -2160,13 +2173,14 @@ def main(argv: list[str] | None = None) -> int:
                         },
                     }
                 )
-                _send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {"turn": _turn(TURN_COMPLETED)},
-                    }
-                )
+                if not early_reply:
+                    _send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"turn": _turn(TURN_COMPLETED)},
+                        }
+                    )
             elif method == "turn/interrupt":
                 # An interrupt that arrives outside a turn is answered and
                 # ends the worker, which is what closing stdin would do.
