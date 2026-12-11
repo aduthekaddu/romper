@@ -55,6 +55,7 @@ HOLD_MARKER = "hold-before-login"
 HELD_MARKER = "held"
 RELEASE_MARKER = "release"
 FAIL_READ_MARKER = "fail-account-read"
+BAD_JSONRPC_MARKER = "bad-jsonrpc"
 THIN_READ_MARKER = "thin-account-read"
 HOLD_WAIT_SECONDS = 30.0
 POLL_SECONDS = 0.02
@@ -237,6 +238,24 @@ def test_workers_inherit_no_core_dumps(tmp_path: Path, sandbox_binary: Path) -> 
     world = _reports(log)[0]
     assert world["core_limit"] == [0, 0]
     assert world["core_limit_line"].split()[-3:-1] == ["0", "0"]
+
+
+def test_agents_refuses_a_frame_of_another_protocol_version(
+    tmp_path: Path, sandbox_binary: Path
+) -> None:
+    """The pinned binary names no protocol version, and romper reads its
+    frames; a binary that names another version is a worker speaking a
+    protocol this driver does not read, and its handshake fails."""
+    root, log = _probe_root(tmp_path / "root", sandbox_binary)
+    (log / BAD_JSONRPC_MARKER).write_text("", encoding="utf-8")
+
+    result = _run_agents(root, "--json", no_uid_switch=True)
+
+    assert result.returncode == 0, _output(result)
+    report = _report(result)
+    assert sorted(report["reasons"]) == sorted(
+        ["adapter_unavailable", "handshake_failed"]
+    ), _output(result)
 
 
 def test_agents_names_a_handshake_the_agent_refuses(

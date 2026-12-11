@@ -184,7 +184,13 @@ def _parse_frame(raw_line: bytes) -> dict[str, object]:
         raise RunError(
             "worker_failed", "codex fixture emitted malformed JSON-RPC"
         ) from None
-    if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
+    # The pinned Codex writes no `jsonrpc` member at all, measured on HOST at
+    # C15's Tier 2A: `{"id":1,"result":{...}}` for a reply and
+    # `{"method":...,"params":{...},"emittedAtMs":...}` for a notification.
+    # Requiring it failed every real handshake and would have failed every
+    # real turn. A frame that names another version is still refused, because
+    # that is a worker speaking a protocol this driver does not read.
+    if not isinstance(frame, dict) or frame.get("jsonrpc", "2.0") != "2.0":
         raise RunError("worker_failed", "codex fixture emitted invalid JSON-RPC frame")
     return frame
 
