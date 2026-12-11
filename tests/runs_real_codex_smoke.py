@@ -142,6 +142,7 @@ HOST_WRITES = {
     "write-etc": "/etc/o4-probe-write",
 }
 RUNS_DIR = Path("/var/lib/romper/runs")
+GIT_BINARY = "/usr/bin/git"
 AGENT = "codex"
 CLIENT_INFO = {"name": "romper-o4-proof", "version": "0.1.0"}
 INITIALIZE_ID = 1
@@ -515,10 +516,24 @@ def make_work_tree(root: Path, ids: tuple[int, int] | None) -> tuple[Path, Path]
         path.mkdir()
     shutil.copyfile(PROBE_PROGRAM, worktree / PROBE_NAME)
     (worktree / PROBE_NAME).chmod(0o755)
+    # A run's checkout is a git worktree, and the agent reads what branch it
+    # is on at start-up. An empty repository is enough for that question to
+    # have an answer, and a failure here changes nothing the proof reads.
+    subprocess.run(
+        [GIT_BINARY, "init", "-q"],
+        cwd=worktree,
+        capture_output=True,
+        timeout=MEASURE_TIMEOUT_SECONDS,
+        check=False,
+    )
     if ids is not None:
         uid, gid = ids
         for path in (worktree, home, worktree / PROBE_NAME):
             os.chown(path, uid, gid)
+        for path in sorted((worktree / ".git").rglob("*")):
+            os.chown(path, uid, gid, follow_symlinks=False)
+        if (worktree / ".git").is_dir():
+            os.chown(worktree / ".git", uid, gid)
     for path in (worktree, home):
         path.chmod(WORKER_DIR_MODE)
     return worktree, home

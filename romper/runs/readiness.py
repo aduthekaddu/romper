@@ -59,7 +59,11 @@ HANDSHAKE_DEADLINE_SECONDS = 30.0
 # app-server takes as its stop, before its sandbox is signalled.
 PROBE_EXIT_GRACE_SECONDS = 2.0
 # The largest pinned binary romper will hash before it refuses to judge it.
-MAX_BINARY_BYTES = 256 * 1024 * 1024
+# The pinned Codex is 283 MiB (296,865,480 bytes, measured on HOST at C15's
+# Tier 2A), which a bound of 256 MiB refused: the binary every host installs
+# read as `binary_mismatch`. The bound keeps a hash from reading a file without
+# end; it is not a statement about how large an agent may be.
+MAX_BINARY_BYTES = 1024 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 # How long a device-code login may take, from the spawn to the account file.
 # The operator has to open a URL and type a code, so it is minutes, not
