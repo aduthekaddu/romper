@@ -4,6 +4,7 @@ Trusted same-user local-root test fixture only; not an OS-enforced sandbox.
 """
 
 import errno
+import fcntl
 import json
 import os
 import selectors
@@ -85,6 +86,45 @@ APPROVAL_REPLY_TIMEOUT_SECONDS = 10.0
 # direction on its own, so these ids collide with romper's own on purpose: a
 # reply and a request are told apart by the method, never by the id.
 APPROVAL_ID_BASE = 1
+# With this marker the turn floods romper with what a worker controls: frames,
+# thread items, stdout bytes, stderr bytes, one over-long line. The marker is
+# JSON and every count and size in it is bounded, so a broken test cannot ask
+# the fixture for an unbounded run.
+FLOOD_MARKER_FILE = "fixture-flood.json"
+FLOOD_REPORT_FILE = "fixture-flood-report.json"
+# What each 64 KiB write of an unterminated line had accepted by the time it
+# returned, one line per write. romper stops reading over its line limit, so
+# the last count in here is what it accepted before it refused the line.
+FLOOD_WRITES_FILE = "fixture-flood-writes.jsonl"
+FLOOD_KEYS = frozenset(
+    {
+        "when",
+        "items",
+        "messages",
+        "open_items",
+        "pad_bytes",
+        "command_output_bytes",
+        "line_bytes",
+        "unterminated_bytes",
+        "stderr_bytes",
+    }
+)
+FLOOD_WHENS = frozenset({"in-turn", "after-interrupt"})
+MAX_FLOOD_MARKER_BYTES = 4096
+MAX_FLOOD_COUNT = 200_000
+MAX_FLOOD_BYTES = 128 * 1024 * 1024
+FLOOD_WRITE_BYTES = 64 * 1024
+# With this marker the turn stops reading its stdin while romper still has
+# frames to send it: the deaf worker of the write-deadline bound. It shrinks
+# its own stdin pipe to one page first, so the frames romper queues fill it
+# within a test's patience, and it asks for the approvals the marker names
+# without ever reading the replies.
+DEAF_MARKER_FILE = "fixture-deaf.txt"
+DEAF_REPORT_FILE = "fixture-deaf.json"
+DEAF_KEYS = frozenset({"requests"})
+MAX_DEAF_REQUESTS = 20
+DEAF_WAIT_SECONDS = 45.0
+ONE_PAGE_BYTES = 4096
 STEER_REJECT_FILE = "fixture-steer-reject.txt"
 STEER_SILENT_FILE = "fixture-steer-silent.txt"
 STEER_MISMATCH_MESSAGE = "expected turn id does not match the active turn"
@@ -185,6 +225,39 @@ def _item_completed(item: dict[str, object]) -> None:
             },
         }
     )
+
+
+def _item_started(item: dict[str, object]) -> None:
+    _send(
+        {
+            "jsonrpc": "2.0",
+            "method": "item/started",
+            "params": {
+                "threadId": _thread_id(),
+                "turnId": TURN_ID,
+                "startedAtMs": _now_ms(),
+                "item": item,
+            },
+        }
+    )
+
+
+def _command_item(
+    item_id: str, *, command_pad: int = 0, output_bytes: int = 0
+) -> dict[str, object]:
+    """One commandExecution item, with every key the pinned protocol requires.
+    The padding sits in `command`, which romper stores nowhere, so a frame can
+    be made any size without filling the run's events."""
+    return {
+        "type": "commandExecution",
+        "id": item_id,
+        "command": "c" * command_pad if command_pad else "/bin/true",
+        "commandActions": [],
+        "cwd": os.getcwd(),
+        "status": "completed",
+        "exitCode": 0,
+        "aggregatedOutput": "o" * output_bytes if output_bytes else None,
+    }
 
 
 def _file_change(item_id: str, path: str, kind: str) -> dict[str, object]:
@@ -793,6 +866,7 @@ def _run_gated_turn(
     req_id: object,
     stop_state: list[bool],
     approvals: dict[str, object] | None = None,
+    flood: dict[str, object] | None = None,
 ) -> int | None:
     """Wait for the release file, answering the frames that arrive meanwhile.
     None lets the turn complete as usual; a number ends the worker with it."""
@@ -836,6 +910,15 @@ def _run_gated_turn(
             except OSError:
                 return 1
             _send({"jsonrpc": "2.0", "id": frame.get("id"), "result": {}})
+            if flood is not None and flood["when"] == "after-interrupt":
+                # The turn is ending, so this flood asks romper to hold its
+                # bounds while it is already cancelling the turn.
+                try:
+                    flooded = _run_flood(flood, stop_state)
+                except (OSError, ValueError):
+                    return 1
+                if flooded is not None:
+                    return flooded
             if approvals is not None and approvals["when"] == "after-interrupt":
                 # The turn is being interrupted, so these requests ask romper
                 # for an approval it can no longer grant.
@@ -1090,6 +1173,231 @@ def _await_approval_reply(
             _answer_steer(frame)
             continue
         return 1
+
+
+def _flood_plan() -> dict[str, object] | None:
+    """What this checkout tells the turn to flood romper with. Every field is
+    checked here, as the probe marker's are: a count or a size the marker gets
+    wrong stops the turn instead of running unbounded."""
+    raw = _read_marker(FLOOD_MARKER_FILE, MAX_FLOOD_MARKER_BYTES)
+    if raw is None:
+        return None
+    marker = json.loads(raw.decode("utf-8"))
+    if not isinstance(marker, dict) or not set(marker) <= FLOOD_KEYS:
+        raise ValueError(f"flood marker keys must be within {sorted(FLOOD_KEYS)}")
+    plan: dict[str, object] = {"when": "in-turn"}
+    for key in FLOOD_KEYS - {"when"}:
+        plan[key] = 0
+    for key, value in marker.items():
+        if key == "when":
+            if value not in FLOOD_WHENS:
+                raise ValueError(f"flood marker when must be one of {FLOOD_WHENS}")
+            plan["when"] = value
+            continue
+        limit = (
+            MAX_FLOOD_COUNT
+            if key in ("items", "messages", "open_items")
+            else MAX_FLOOD_BYTES
+        )
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 0 <= value <= limit
+        ):
+            raise ValueError(f"flood marker {key} must be a number from 0 to {limit}")
+        plan[key] = value
+    return plan
+
+
+def _append_log_line(filename: str, payload: dict[str, object]) -> None:
+    """Append one JSON line to a log in the checkout and sync it, so a worker
+    the driver kills still leaves what it had written."""
+    log_fd = os.open(
+        filename, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600
+    )
+    try:
+        info = os.fstat(log_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(f"{filename} is not a safe regular file")
+        os.write(log_fd, _encode_json_line(payload))
+        os.fsync(log_fd)
+    finally:
+        os.close(log_fd)
+
+
+def _flood_stderr(total: int) -> None:
+    """Bytes romper never reads. The launcher sends worker stderr to
+    /dev/null, so this can neither block the turn nor fill memory."""
+    chunk = b"e" * FLOOD_WRITE_BYTES
+    written = 0
+    while written < total:
+        part = chunk[: min(FLOOD_WRITE_BYTES, total - written)]
+        sys.stderr.buffer.write(part)
+        written += len(part)
+    sys.stderr.buffer.flush()
+
+
+def _flood_line(line_bytes: int) -> None:
+    """One whole frame of exactly this many bytes before its newline: a line
+    romper reads in 64 KiB chunks and keeps or refuses by its length alone."""
+    item = _command_item("fixture-flood-line")
+    frame = {
+        "jsonrpc": "2.0",
+        "method": "item/started",
+        "params": {
+            "threadId": _thread_id(),
+            "turnId": TURN_ID,
+            "startedAtMs": _now_ms(),
+            "item": item,
+        },
+    }
+    bare = len(json.dumps(frame, separators=(",", ":")).encode("utf-8"))
+    item["command"] = "c" * max(1, line_bytes - bare + len(str(item["command"])))
+    encoded = json.dumps(frame, separators=(",", ":")).encode("utf-8")
+    if len(encoded) != line_bytes:
+        raise ValueError(f"flood line is {len(encoded)} bytes, not {line_bytes}")
+    sys.stdout.buffer.write(encoded + b"\n")
+    sys.stdout.buffer.flush()
+
+
+def _flood_unterminated(total: int) -> None:
+    """One line with no newline at all, written 64 KiB at a time. Each write
+    returns once romper and the pipe have accepted it, so the log says how far
+    romper read before it refused the line."""
+    chunk = b"u" * FLOOD_WRITE_BYTES
+    written = 0
+    while written < total:
+        part = chunk[: min(FLOOD_WRITE_BYTES, total - written)]
+        sys.stdout.buffer.write(part)
+        sys.stdout.buffer.flush()
+        written += len(part)
+        _append_log_line(FLOOD_WRITES_FILE, {"accepted": written})
+
+
+def _wait_to_be_stopped(stop_state: list[bool]) -> int:
+    """Wait for the driver to stop this worker, reading nothing. The bound is
+    its own, so a worker the driver never stops still ends."""
+    deadline = time.monotonic() + DEAF_WAIT_SECONDS
+    while time.monotonic() < deadline and not stop_state[0]:
+        time.sleep(POLL_INTERVAL_SECONDS)
+    return 1
+
+
+def _run_flood(plan: dict[str, object], stop_state: list[bool]) -> int | None:
+    """Send everything the marker asks for, then report what went out, so a
+    test reads the counts from the worker itself. None lets the turn carry on;
+    a number ends the worker with it, which is what an unterminated line does:
+    nothing it wrote after that could be read as a frame."""
+    items = int(str(plan["items"]))
+    messages = int(str(plan["messages"]))
+    open_items = int(str(plan["open_items"]))
+    pad_bytes = int(str(plan["pad_bytes"]))
+    output_bytes = int(str(plan["command_output_bytes"]))
+    frames = 0
+    if int(str(plan["stderr_bytes"])):
+        _flood_stderr(int(str(plan["stderr_bytes"])))
+    for index in range(messages):
+        _item_completed(
+            {
+                "type": "agentMessage",
+                "id": f"fixture-flood-message-{index}",
+                "text": f"flood {index}",
+            }
+        )
+        frames += 1
+    for index in range(items):
+        item = _command_item(
+            f"fixture-flood-item-{index}",
+            command_pad=pad_bytes,
+            output_bytes=output_bytes,
+        )
+        _item_started(item)
+        _item_completed(item)
+        frames += 2
+    for index in range(open_items):
+        _item_started(_command_item(f"fixture-flood-open-{index}"))
+        frames += 1
+    _write_safe_file(
+        FLOOD_REPORT_FILE,
+        _encode_json_line(
+            {
+                "frames": frames,
+                "items": items,
+                "messages": messages,
+                "open_items": open_items,
+                "pid": os.getpid(),
+            }
+        ),
+    )
+    if int(str(plan["line_bytes"])):
+        _flood_line(int(str(plan["line_bytes"])))
+    if int(str(plan["unterminated_bytes"])):
+        _flood_unterminated(int(str(plan["unterminated_bytes"])))
+        return _wait_to_be_stopped(stop_state)
+    return None
+
+
+def _deaf_plan() -> dict[str, object] | None:
+    """How many server requests the deaf turn asks for before it stops reading
+    its stdin. The marker's own lines are settings, as the approval marker's
+    are."""
+    content = _read_marker(DEAF_MARKER_FILE, MAX_HOLD_MARKER_BYTES)
+    if content is None:
+        return None
+    plan: dict[str, object] = {"requests": 0}
+    for raw_line in content.decode("utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        key, separator, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not separator or key not in DEAF_KEYS:
+            raise ValueError(f"deaf marker line is not a setting: {raw_line!r}")
+        requests = int(value)
+        if not 0 <= requests <= MAX_DEAF_REQUESTS:
+            raise ValueError(f"deaf marker requests must be 0 to {MAX_DEAF_REQUESTS}")
+        plan["requests"] = requests
+    return plan
+
+
+def _shrink_stdin_pipe() -> int | str:
+    """Shrink this worker's own stdin pipe to one page, so the frames romper
+    queues for a worker that has stopped reading fill it at once. The size, or
+    why the kernel refused."""
+    try:
+        fcntl.fcntl(sys.stdin.fileno(), fcntl.F_SETPIPE_SZ, ONE_PAGE_BYTES)
+        return int(fcntl.fcntl(sys.stdin.fileno(), fcntl.F_GETPIPE_SZ))
+    except OSError as error:
+        return errno.errorcode.get(error.errno or 0, "unknown")
+
+
+def _run_deaf_turn(plan: dict[str, object], stop_state: list[bool]) -> int:
+    """Ask for the requests the marker names and then read nothing at all,
+    until the driver stops this worker or the bound runs out. Every frame
+    romper sends from here on waits in its queue."""
+    pipe_bytes = _shrink_stdin_pipe()
+    for offset in range(int(str(plan["requests"]))):
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": APPROVAL_ID_BASE + offset,
+                "method": "item/commandExecution/requestApproval",
+                "params": _approval_params(
+                    "item/commandExecution/requestApproval", "deaf"
+                ),
+            }
+        )
+    _write_safe_file(
+        DEAF_REPORT_FILE,
+        _encode_json_line(
+            {
+                "pipe_bytes": pipe_bytes,
+                "requests": int(str(plan["requests"])),
+                "pid": os.getpid(),
+            }
+        ),
+    )
+    return _wait_to_be_stopped(stop_state)
 
 
 def _run_held_turn(
@@ -1352,6 +1660,12 @@ def main(argv: list[str] | None = None) -> int:
                 except (OSError, UnicodeDecodeError, ValueError):
                     _send_error(req_id, -32000, "fixture approval marker failed")
                     return 1
+                try:
+                    flood = _flood_plan()
+                    deaf = _deaf_plan()
+                except (OSError, UnicodeDecodeError, ValueError):
+                    _send_error(req_id, -32000, "fixture flood marker failed")
+                    return 1
                 if approvals is not None and approvals["when"] == "before-turn":
                     # These requests reach romper before it knows the turn id,
                     # so a refusal there ends the launch.
@@ -1372,6 +1686,19 @@ def main(argv: list[str] | None = None) -> int:
                         },
                     }
                 )
+                if deaf is not None:
+                    try:
+                        return _run_deaf_turn(deaf, stop_state)
+                    except (OSError, ValueError):
+                        return 1
+                if flood is not None and flood["when"] == "in-turn":
+                    try:
+                        flooded = _run_flood(flood, stop_state)
+                    except (OSError, ValueError):
+                        _send_error(req_id, -32000, "fixture flood failed")
+                        return 1
+                    if flooded is not None:
+                        return flooded
                 if approvals is not None and approvals["when"] == "in-turn":
                     try:
                         asked = _ask_approvals(reader, approvals, stop_state)
@@ -1403,7 +1730,9 @@ def main(argv: list[str] | None = None) -> int:
                     _send_error(req_id, -32000, "fixture gate marker check failed")
                     return 1
                 if gated:
-                    ended = _run_gated_turn(reader, req_id, stop_state, approvals)
+                    ended = _run_gated_turn(
+                        reader, req_id, stop_state, approvals, flood
+                    )
                     if ended is not None:
                         return ended
                 try:
