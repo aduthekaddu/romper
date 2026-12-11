@@ -54,6 +54,7 @@ import os
 import resource
 import signal
 import socket
+import subprocess
 import sys
 import time
 
@@ -73,6 +74,20 @@ LOGIN_BODY_MARKER = "login-body"
 LOGIN_NO_FILE_MARKER = "login-no-file"
 LOGIN_FAIL_MARKER = "login-fail"
 LOGIN_ESCAPE_MARKER = "login-escape"
+# What one turn of the app-server mode answers with: a thread whose rollout
+# file outlives the process, and the line the command to run stands on.
+THREAD_ID = "fake-thread-1"
+TURN_ID = "fake-turn-1"
+ITEM_ID = "fake-item-1"
+FAKE_MODEL = "fake-model"
+CLI_VERSION = "0.163.0"
+RUN_MARKER = "ROMPER-O4-RUN: "
+SESSIONS_DIR = "sessions"
+ROLLOUT_SUFFIX = ".jsonl"
+SQLITE_HOME_ENV = "CODEX_SQLITE_HOME"
+STATE_FILE = "fake-state.db"
+TURN_COMMAND_TIMEOUT_SECONDS = 120.0
+NO_ROLLOUT_TEXT = "no rollout found"
 # The device-code block a login prints, with a placeholder host and a
 # synthetic code: nothing here is a real endpoint or a real secret.
 DEVICE_URL = "https://example.com/device"
@@ -289,6 +304,117 @@ def _hold() -> None:
         time.sleep(HOLD_POLL_SECONDS)
 
 
+def _sessions_dir() -> str:
+    return os.path.join(_codex_home(), SESSIONS_DIR)
+
+
+def _rollout_path(thread_id: str) -> str | None:
+    """The rollout file of this thread, when its Codex home still holds one.
+    It lives through the link romper puts in the private home, so a resume
+    that finds it is a resume through that link."""
+    path = os.path.join(_sessions_dir(), thread_id + ROLLOUT_SUFFIX)
+    return path if os.path.isfile(path) else None
+
+
+def _write_rollout(thread_id: str) -> None:
+    """What the real binary leaves for a later resume: a rollout file under
+    the sessions link, and a database under CODEX_SQLITE_HOME."""
+    path = os.path.join(_sessions_dir(), thread_id + ROLLOUT_SUFFIX)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"thread": thread_id, "at": time.time()}) + "\n")
+    state = os.environ.get(SQLITE_HOME_ENV)
+    if state:
+        os.makedirs(state, mode=0o700, exist_ok=True)
+        with open(os.path.join(state, STATE_FILE), "a", encoding="utf-8") as handle:
+            handle.write(thread_id + "\n")
+
+
+def _thread_result(thread_id: str) -> dict:
+    return {
+        "thread": {
+            "id": thread_id,
+            "cliVersion": CLI_VERSION,
+            "createdAt": int(time.time()),
+            "cwd": os.getcwd(),
+            "ephemeral": False,
+            "model": FAKE_MODEL,
+        },
+        "model": FAKE_MODEL,
+        "modelProvider": "fake",
+        "cwd": os.getcwd(),
+    }
+
+
+def _turn(status: str) -> dict:
+    return {"id": TURN_ID, "items": [], "status": status}
+
+
+def _turn_command(asked: object) -> str | None:
+    """The one command the prompt asks for. A real agent reads the whole
+    prompt; this one reads the line romper puts the command on."""
+    if not isinstance(asked, list):
+        return None
+    for part in asked:
+        text = part.get("text") if isinstance(part, dict) else None
+        if not isinstance(text, str):
+            continue
+        for line in text.splitlines():
+            if line.startswith(RUN_MARKER):
+                return line[len(RUN_MARKER) :].strip()
+    return None
+
+
+def _run_turn(thread_id: str, asked: object, record: dict) -> None:
+    """One turn: run the command the prompt names, as an agent with
+    `dangerFullAccess` runs one, and report it."""
+    command = _turn_command(asked)
+    record["command"] = command
+    _write_rollout(thread_id)
+    if command is None:
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": {"threadId": thread_id, "turn": _turn("failed")},
+            }
+        )
+        return
+    item = {"id": ITEM_ID, "type": "commandExecution", "command": command}
+    _send(
+        {
+            "jsonrpc": "2.0",
+            "method": "item/started",
+            "params": {"threadId": thread_id, "turnId": TURN_ID, "item": item},
+        }
+    )
+    done = subprocess.run(
+        command.split(),
+        capture_output=True,
+        timeout=TURN_COMMAND_TIMEOUT_SECONDS,
+        check=False,
+    )
+    record["command_exit"] = done.returncode
+    _send(
+        {
+            "jsonrpc": "2.0",
+            "method": "item/completed",
+            "params": {
+                "threadId": thread_id,
+                "turnId": TURN_ID,
+                "completedAtMs": int(time.time() * 1000),
+                "item": {**item, "exitCode": done.returncode, "status": "completed"},
+            },
+        }
+    )
+    _send(
+        {
+            "jsonrpc": "2.0",
+            "method": "turn/completed",
+            "params": {"threadId": thread_id, "turn": _turn("completed")},
+        }
+    )
+
+
 def _send(payload: dict) -> None:
     sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
     sys.stdout.flush()
@@ -377,6 +503,30 @@ def _serve(seen: list[dict], held: list[bool]) -> None:
             continue
         elif method == "account/login/start":
             _reply(frame, {})
+        elif method == "thread/start":
+            params = frame.get("params") or {}
+            record["thread_params"] = {
+                name: params.get(name) for name in ("cwd", "sandbox", "approvalPolicy")
+            }
+            _write_rollout(THREAD_ID)
+            _reply(frame, _thread_result(THREAD_ID))
+        elif method == "thread/resume":
+            params = frame.get("params") or {}
+            asked = params.get("threadId")
+            record["thread_id"] = asked
+            if not isinstance(asked, str) or not _rollout_path(asked):
+                _error(frame, f"{NO_ROLLOUT_TEXT} for {asked}")
+                break
+            record["resumed"] = True
+            _reply(frame, _thread_result(asked))
+        elif method == "turn/start":
+            params = frame.get("params") or {}
+            record["turn_params"] = {
+                name: params.get(name)
+                for name in ("threadId", "sandboxPolicy", "approvalPolicy")
+            }
+            _reply(frame, {"turn": _turn("inProgress")})
+            _run_turn(str(params.get("threadId")), params.get("input"), record)
         elif method == "account/read":
             if os.path.exists(_marker(FAIL_READ_MARKER)):
                 # The agent's own words, with the credential in them.

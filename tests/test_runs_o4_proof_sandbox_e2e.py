@@ -24,6 +24,8 @@ Real bubblewrap only, so this file runs in the pid-namespace jail, never bare.
 """
 
 import json
+import os
+import pwd
 import subprocess
 import sys
 from pathlib import Path
@@ -105,6 +107,8 @@ def _run_proof(root: Path, out: Path, *args: str) -> subprocess.CompletedProcess
             str(out),
             "--work-root",
             str(out.parent / "work"),
+            "--run-user",
+            pwd.getpwuid(os.getuid()).pw_name,
             "--no-uid-switch",
             "--no-public-control",
             *args,
