@@ -812,7 +812,10 @@ def _report_turn(view: RunView, event: TurnReported) -> Outcome | Refusal:
     failure the driver found, then a stop, then the timeout, then an operator
     interrupt, then the worker's own report. Only an operator interrupt and a
     completed turn let the queue go on."""
-    turn = view.settling_turn
+    # The turn a worker accepted, never the one the driver is still
+    # launching: only an accepted turn ends with a snapshot of its own work
+    # (3C-A1-3).
+    turn = view.active_turn
     if turn is None or turn.turn_id != event.turn_id:
         return Refusal("store_unavailable", "turn state changed before settlement")
     if view.state not in (RunState.RUNNING, RunState.STOPPING):
@@ -923,6 +926,12 @@ def apply(view: RunView, event: Event) -> Outcome | Refusal:
     if isinstance(event, DriverFailed):
         if view.state not in ACTIVE_RUN_STATES:
             return Refusal("store_unavailable", "run settled before it failed")
+        settling = view.settling_turn
+        if settling is not None and settling.turn_id != event.turn_id:
+            # A driver reports the turn it drives. A report that names another
+            # turn comes from a turn that already ended, so it fails neither
+            # the run nor the turn that is running now (3C-A1-2).
+            return Refusal("store_unavailable", "turn changed before it failed")
         return _settled(
             view,
             run_state=RunState.FAILED,
