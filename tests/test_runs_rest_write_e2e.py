@@ -36,10 +36,21 @@ pytest_plugins = ["test_runs_core_e2e", "test_runs_rest_read_e2e"]
 
 WRITER = (SCOPE_READ, SCOPE_CREATE, SCOPE_STEER, SCOPE_STOP)
 PROMPT = "SYNTHETIC-REST-WRITE-PROMPT"
+# What one chunk of a body with no length holds, when a test sends one.
+CHUNK_BYTES = 16 * 1024
 
 
 def _create_body(prompt: str = PROMPT) -> dict[str, str]:
     return {"repo": "scratch", "agent": "codex", "prompt": prompt}
+
+
+def _audit(rest: RestService) -> tuple[str, list[dict[str, object]]]:
+    """The audit log as it stands, or nothing at all: the first record of a
+    local root creates the file, so a test that reads before any mutation has
+    no file to read."""
+    if not rest.env.audit_log.exists():
+        return "", []
+    return _read_audit_records(rest.env.audit_log)
 
 
 def _runs(rest: RestService) -> list[dict[str, object]]:
@@ -53,7 +64,7 @@ def _worktrees(rest: RestService) -> list[str]:
 
 def test_create_over_rest_completes_one_run(rest: RestService) -> None:
     bearer = rest.bearer(scopes=WRITER)
-    records_before = len(_read_audit_records(rest.env.audit_log)[1])
+    records_before = len(_audit(rest)[1])
 
     created = rest.post("/v1/runs", bearer, json=_create_body())
 
@@ -69,7 +80,7 @@ def test_create_over_rest_completes_one_run(rest: RestService) -> None:
     assert settled["state"] == "completed", settled
     assert settled["snapshot_status"] == "verified", settled
 
-    raw, records = _read_audit_records(rest.env.audit_log)
+    raw, records = _audit(rest)
     assert PROMPT not in raw
     [record] = [
         one for one in records[records_before:] if one.get("action") == "create"
@@ -174,7 +185,7 @@ def test_create_without_the_create_scope_gets_403_and_writes_no_row(
     assert _runs(rest) == runs_before
     assert _worktrees(rest) == worktrees_before
     # The refusal is recorded, with the prompt as a digest and nothing else.
-    raw, records = _read_audit_records(rest.env.audit_log)
+    raw, records = _audit(rest)
     assert PROMPT not in raw
     denied = records[-1]
     assert denied["outcome"] == "denied"
@@ -196,20 +207,22 @@ def test_rest_create_audits_before_it_writes(rest: RestService) -> None:
     runs_before = _runs(rest)
     worktrees_before = _worktrees(rest)
     audit = rest.env.audit_log
-    saved = audit.read_bytes()
+    saved = audit.read_bytes() if audit.exists() else None
     sentinel = rest.env.local_root.parent / "audit-sentinel.txt"
     sentinel.write_text("SYNTHETIC-AUDIT-SENTINEL-UNCHANGED\n", encoding="utf-8")
     sentinel.chmod(0o600)
     before = sentinel.read_bytes()
 
-    audit.unlink()
+    audit.parent.mkdir(mode=0o700, exist_ok=True)
+    audit.unlink(missing_ok=True)
     audit.symlink_to(sentinel)
     try:
         refused = rest.post("/v1/runs", bearer, json=_create_body())
     finally:
         audit.unlink()
-        audit.write_bytes(saved)
-        audit.chmod(0o600)
+        if saved is not None:
+            audit.write_bytes(saved)
+            audit.chmod(0o600)
 
     assert refused.status_code == 503, refused.text
     assert refused.json() == {
@@ -417,3 +430,92 @@ def test_body_idempotency_key_field_gets_400(rest: RestService) -> None:
     assert twice.status_code == 400, twice.text
     assert twice.json()["error"] == "invalid_request"
     assert _runs(rest) == runs_before
+
+
+def test_a_bodiless_route_refuses_a_body(rest: RestService) -> None:
+    """`interrupt` and `stop` read nothing from the request, so a body is the
+    caller's mistake and not a field the route quietly dropped."""
+    bearer = rest.bearer(scopes=WRITER)
+    run_id = str(_completed_run(rest.env, "SYNTHETIC-REST-BODILESS")["run_id"])
+
+    for route in ("interrupt", "stop"):
+        refused = rest.post(f"/v1/runs/{run_id}/{route}", bearer, json={"prompt": "x"})
+        assert refused.status_code == 400, (route, refused.text)
+        assert refused.json()["error"] == "invalid_request", route
+        # The control: the same route with no body reaches the run's own state.
+        control = rest.post(f"/v1/runs/{run_id}/{route}", bearer)
+        assert control.json().get("error") != "invalid_request", (
+            route,
+            control.text,
+        )
+
+
+def test_a_chunked_body_over_the_limit_gets_413(rest: RestService) -> None:
+    """A client may send a body with no `Content-Length`, so the read itself is
+    bounded. The header and the read are two rungs: a length a client sent is a
+    claim, and the bytes it then sends are the fact."""
+    bearer = rest.bearer(scopes=WRITER)
+    runs_before = _runs(rest)
+
+    def chunks():
+        for _ in range(MAX_REQUEST_BYTES // CHUNK_BYTES + 2):
+            yield b"x" * CHUNK_BYTES
+
+    refused = rest.client.post(
+        "/v1/runs",
+        content=chunks(),
+        headers={
+            "Authorization": f"Bearer {bearer}",
+            "Content-Type": "application/json",
+        },
+    )
+
+    assert refused.status_code == 413, refused.text
+    assert refused.content == b""
+    assert _runs(rest) == runs_before
+
+
+def test_a_turn_key_belongs_to_the_caller_that_sent_it(rest: RestService) -> None:
+    """`message_keys` is keyed by the actor as well, so one key from the
+    command line and from a token queues two turns of the same run, and each
+    replays only its own."""
+    bearer = rest.bearer(scopes=WRITER)
+    run_id = str(_completed_run(rest.env, "SYNTHETIC-REST-TURN-KEY")["run_id"])
+    prompt = "SYNTHETIC-REST-TURN-KEY-TOKEN"
+
+    from_cli = rest.env.run_cli(
+        "run",
+        "message",
+        run_id,
+        "--prompt",
+        "SYNTHETIC-REST-TURN-KEY-CLI",
+        "--idempotency-key",
+        "shared-turn-key",
+        "--local-root",
+        str(rest.env.local_root),
+        "--json",
+    )
+    assert from_cli.returncode == 0, _cli_output(from_cli)
+    cli_seq = json.loads(from_cli.stdout)["turn"]["seq"]
+    _wait_for_run_state(rest.env, run_id, TERMINAL_RUN_STATES)
+
+    queued = rest.post(
+        f"/v1/runs/{run_id}/messages",
+        bearer,
+        json={"prompt": prompt},
+        key="shared-turn-key",
+    )
+    assert queued.status_code == 200, queued.text
+    token_seq = queued.json()["turn"]["seq"]
+    assert token_seq != cli_seq
+    _wait_for_run_state(rest.env, run_id, TERMINAL_RUN_STATES)
+
+    # The token's own key replays the turn it queued, settled run and all.
+    again = rest.post(
+        f"/v1/runs/{run_id}/messages",
+        bearer,
+        json={"prompt": prompt},
+        key="shared-turn-key",
+    )
+    assert again.status_code == 200, again.text
+    assert again.json()["turn"]["seq"] == token_seq

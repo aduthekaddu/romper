@@ -15,6 +15,7 @@ the daemon that owns the runs passes those in, and every blocking call they
 make runs in a worker thread, so one slow read cannot stall the loop.
 """
 
+import json
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -32,6 +33,7 @@ from romper.runs import (
     RunError,
     RunsConfig,
     Transport,
+    operations,
     parse_count,
     valid_run_id,
 )
@@ -47,6 +49,7 @@ from romper.runs.store import (
     RunStore,
 )
 from romper.runs.tokens import Grant, RunsTokens
+from romper.runs.transitions import STEER_DELIVERY, Action, Delivery
 from romper.runs.worktree import read_snapshot_diff
 
 BASE_PATH = "/v1"
@@ -67,6 +70,14 @@ STATE_FILTER = "state"
 LIST_FILTERS = frozenset({REPO_FILTER, STATE_FILTER})
 # Where the gate leaves the request's grant for the app behind it.
 SCOPE_STATE = "state"
+# The largest body any route reads, and the header that carries a replay key.
+MAX_REQUEST_BYTES = 256 * 1024
+IDEMPOTENCY_HEADER = "idempotency-key"
+JSON_TYPE = "application/json"
+# How a message is delivered: behind the turns the run has, or into the turn it
+# is running now. Both words are the store's own, so one vocabulary reaches a
+# client, the command line and the rows.
+QUEUE_DELIVERY = Delivery.QUEUE.value
 
 
 @dataclass(frozen=True)
@@ -81,14 +92,35 @@ class RestRoute:
     path: str
     method: str
     action: RunAction
+    # Whether the route reads a JSON body. One that does not takes none: a
+    # request that carries one is the caller's own mistake, not a body to
+    # ignore.
+    body: bool = False
 
 
 ROUTES: tuple[RestRoute, ...] = (
     RestRoute("/runs", "GET", RunAction.LIST),
+    RestRoute("/runs", "POST", RunAction.CREATE, body=True),
     RestRoute("/runs/{run_id}", "GET", RunAction.GET),
     RestRoute("/runs/{run_id}/events", "GET", RunAction.EVENTS),
     RestRoute("/runs/{run_id}/diff", "GET", RunAction.DIFF),
+    # `messages` reaches the steer row through its `delivery`, and the resume
+    # row when the run it names has settled: the matrix judges what the
+    # request turns out to be, not what the path is called.
+    RestRoute("/runs/{run_id}/messages", "POST", RunAction.MESSAGE, body=True),
+    RestRoute("/runs/{run_id}/resume", "POST", RunAction.RESUME, body=True),
+    RestRoute("/runs/{run_id}/interrupt", "POST", RunAction.INTERRUPT),
+    RestRoute("/runs/{run_id}/stop", "POST", RunAction.STOP),
 )
+
+
+class _Bodiless(Exception):
+    """A refusal with no body, raised where the header or the body ladder finds
+    it and carried out by the one handler that answers for a route."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(status)
+        self.status = status
 
 
 def _refused(error: RunError) -> Response:
@@ -143,6 +175,46 @@ async def _in_thread[T](work: Callable[[], T]) -> T:
     return await anyio.to_thread.run_sync(work)
 
 
+def _idempotency_key(request: Request) -> str | None:
+    """The replay key of a write request. The header is the only place one
+    comes from: a body field named `idempotency_key` is refused with the rest
+    of an unknown field, so a key is never read from two places."""
+    keys = request.headers.getlist(IDEMPOTENCY_HEADER)
+    if len(keys) > 1:
+        raise RunError(
+            "invalid_request", f"send one {IDEMPOTENCY_HEADER} header or none"
+        )
+    return keys[0] if keys else None
+
+
+async def _json_body(
+    request: Request, *, allowed: frozenset[str], required: frozenset[str]
+) -> dict[str, str]:
+    """The fields a write route takes, and nothing else.
+
+    The body is read with a bound, because a `Content-Length` a client sent is
+    a claim and not a fact. Every field this slice takes is a string, so a
+    field of any other type is refused with the fields the route does not know.
+    """
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_REQUEST_BYTES:
+            raise _Bodiless(413)
+        body.extend(chunk)
+    try:
+        payload = json.loads(bytes(body).decode("utf-8"))
+    except (UnicodeError, ValueError, RecursionError):
+        raise RunError("invalid_request", "body is not JSON") from None
+    if (
+        not isinstance(payload, dict)
+        or not payload.keys() <= allowed
+        or not required <= payload.keys()
+        or not all(isinstance(value, str) for value in payload.values())
+    ):
+        raise RunError("invalid_request", "body is not the fields this route takes")
+    return payload
+
+
 def create_app(
     layout: RunsLayout,
     config: RunsConfig,
@@ -161,29 +233,44 @@ def create_app(
     allowed_origins = [f"https://{tailnet_host}:{https_port}"]
     diffs = anyio.Semaphore(DIFF_LIMIT)
 
-    def _check_headers(request: Request) -> Response | None:
+    def _check_headers(request: Request, *, body: bool) -> None:
         """The ladder every route answers before it reads anything.
 
         `localhost` is an allowed host because a tailnet proxy sends it to a
         Unix socket target. There is no loopback listener, so no address and
         port of this host is in either list.
+
+        A route that reads a body also holds the request to one media type and
+        one length it will accept. A route that reads none refuses a body
+        outright, so a field it would have ignored is the caller's mistake.
         """
         headers = request.headers
         hosts = headers.getlist("host")
         if len(hosts) != 1 or hosts[0] not in allowed_hosts:
-            return _empty(421)
+            raise _Bodiless(421)
         origins = headers.getlist("origin")
         if len(origins) > 1 or (origins and origins[0] not in allowed_origins):
-            return _empty(403)
-        return None
+            raise _Bodiless(403)
+        lengths = headers.getlist("content-length")
+        if len(lengths) > 1 or any(not one.isdigit() for one in lengths):
+            raise RunError("invalid_request", "send one Content-Length or none")
+        length = int(lengths[0]) if lengths else 0
+        if not body:
+            if length:
+                raise RunError("invalid_request", "this route takes no body")
+            return
+        if headers.get("content-type", "").split(";", 1)[0].strip() != JSON_TYPE:
+            raise _Bodiless(415)
+        if length > MAX_REQUEST_BYTES:
+            raise _Bodiless(413)
 
-    def _guarded(handler: Callable[[Request], Awaitable[Response]]):
+    def _guarded(handler: Callable[[Request], Awaitable[Response]], *, body: bool):
         async def endpoint(request: Request) -> Response:
-            refused = _check_headers(request)
-            if refused is not None:
-                return refused
             try:
+                _check_headers(request, body=body)
                 return await handler(request)
+            except _Bodiless as refused:
+                return _empty(refused.status)
             except RunError as error:
                 return _refused(error)
             except (OSError, ValueError):
@@ -263,11 +350,144 @@ def create_app(
             result = await _in_thread(lambda: read_snapshot_diff(layout, run))
         return JSONResponse(result, headers=NO_STORE)
 
+    async def create_run(request: Request) -> Response:
+        """Queue a run, and answer with the run as the request committed it.
+
+        A replay of the same key and the same payload answers 200 with the run
+        that key already named; a run this request created answers 201. No
+        route waits for a run to settle, so a client learns the rest from the
+        events it reads (O2).
+        """
+        caller = _caller()
+        fields = frozenset({"repo", "agent", "prompt"})
+        body = await _json_body(request, allowed=fields, required=fields)
+        key = _idempotency_key(request)
+        created = await _in_thread(
+            lambda: operations.create(
+                layout,
+                config,
+                repo=body["repo"],
+                agent=body["agent"],
+                prompt=body["prompt"],
+                idempotency_key=key,
+                wait=False,
+                caller=caller,
+            )
+        )
+        return JSONResponse(
+            created.run,
+            status_code=200 if created.replayed else 201,
+            headers=NO_STORE,
+        )
+
+    async def run_message(request: Request) -> Response:
+        """One more turn of a run, or a steer of the turn it runs now.
+
+        `delivery` says which, and the run's state says whether a queued turn
+        is a message or a resume. Both answer with what the write committed.
+        """
+        caller = _caller()
+        body = await _json_body(
+            request,
+            allowed=frozenset({"prompt", "delivery"}),
+            required=frozenset({"prompt"}),
+        )
+        delivery = body.get("delivery", QUEUE_DELIVERY)
+        if delivery not in (QUEUE_DELIVERY, STEER_DELIVERY):
+            raise RunError(
+                "invalid_delivery",
+                f"delivery is {QUEUE_DELIVERY} or {STEER_DELIVERY}",
+            )
+        run_id = _run_id(request)
+        key = _idempotency_key(request)
+        prompt = body["prompt"]
+        if delivery == STEER_DELIVERY:
+            return JSONResponse(
+                await _in_thread(
+                    lambda: operations.steer(
+                        layout,
+                        run_id=run_id,
+                        prompt=prompt,
+                        idempotency_key=key,
+                        wait=False,
+                        caller=caller,
+                    )
+                ),
+                headers=NO_STORE,
+            )
+        return JSONResponse(
+            await _in_thread(
+                lambda: operations.queue_turn(
+                    layout,
+                    action=Action.MESSAGE,
+                    run_id=run_id,
+                    prompt=prompt,
+                    idempotency_key=key,
+                    wait=False,
+                    caller=caller,
+                )
+            ),
+            headers=NO_STORE,
+        )
+
+    async def run_resume(request: Request) -> Response:
+        caller = _caller()
+        body = await _json_body(
+            request,
+            allowed=frozenset({"prompt"}),
+            required=frozenset({"prompt"}),
+        )
+        run_id = _run_id(request)
+        key = _idempotency_key(request)
+        return JSONResponse(
+            await _in_thread(
+                lambda: operations.queue_turn(
+                    layout,
+                    action=Action.RESUME,
+                    run_id=run_id,
+                    prompt=body["prompt"],
+                    idempotency_key=key,
+                    wait=False,
+                    caller=caller,
+                )
+            ),
+            headers=NO_STORE,
+        )
+
+    async def run_interrupt(request: Request) -> Response:
+        caller = _caller()
+        run_id = _run_id(request)
+        return JSONResponse(
+            await _in_thread(
+                lambda: operations.interrupt(
+                    layout, run_id=run_id, caller=caller, wait=False
+                )
+            ),
+            headers=NO_STORE,
+        )
+
+    async def run_stop(request: Request) -> Response:
+        caller = _caller()
+        run_id = _run_id(request)
+        return JSONResponse(
+            await _in_thread(
+                lambda: operations.stop(
+                    layout, run_id=run_id, caller=caller, wait=False
+                )
+            ),
+            headers=NO_STORE,
+        )
+
     handlers: dict[RunAction, Callable[[Request], Awaitable[Response]]] = {
         RunAction.LIST: list_runs,
         RunAction.GET: get_run,
         RunAction.EVENTS: run_events,
         RunAction.DIFF: run_diff,
+        RunAction.CREATE: create_run,
+        RunAction.MESSAGE: run_message,
+        RunAction.RESUME: run_resume,
+        RunAction.INTERRUPT: run_interrupt,
+        RunAction.STOP: run_stop,
     }
 
     @asynccontextmanager
@@ -279,7 +499,7 @@ def create_app(
         routes=[
             Route(
                 f"{BASE_PATH}{route.path}",
-                _guarded(handlers[route.action]),
+                _guarded(handlers[route.action], body=route.body),
                 methods=[route.method],
             )
             for route in ROUTES

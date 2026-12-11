@@ -739,10 +739,14 @@ def run(args: argparse.Namespace) -> int:
             layout = _open_layout(args)
             if args.action == "stop":
                 return _emit_result(
-                    operations.stop(layout, run_id=args.run_id, caller=LOCAL_CLI),
+                    operations.stop(
+                        layout, run_id=args.run_id, caller=LOCAL_CLI, wait=True
+                    ),
                     as_json=args.json,
                 )
-            result = operations.interrupt(layout, run_id=args.run_id, caller=LOCAL_CLI)
+            result = operations.interrupt(
+                layout, run_id=args.run_id, caller=LOCAL_CLI, wait=True
+            )
             turn = result["turn"]
             assert isinstance(turn, dict)
             print(
@@ -764,6 +768,7 @@ def run(args: argparse.Namespace) -> int:
                     run_id=args.run_id,
                     prompt=args.prompt,
                     idempotency_key=args.idempotency_key,
+                    wait=True,
                     caller=LOCAL_CLI,
                 )
                 steer = result["steer"]
@@ -819,7 +824,7 @@ def run(args: argparse.Namespace) -> int:
             raise RunError("unsupported_action", "unsupported run action")
 
         layout = _open_layout(args)
-        result = operations.create(
+        created = operations.create(
             layout,
             _load_config(args, layout),
             repo=args.repo,
@@ -829,7 +834,7 @@ def run(args: argparse.Namespace) -> int:
             wait=args.wait,
             caller=LOCAL_CLI,
         )
-        return _emit_result(result, as_json=args.json)
+        return _emit_result(created.run, as_json=args.json)
     except RunError as error:
         return _emit_error(error, as_json=args.json)
     except (OSError, ValueError):

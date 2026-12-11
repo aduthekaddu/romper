@@ -18,6 +18,7 @@ from romper.runs import RunError
 HTTP_STATUS: Mapping[str, int] = {
     # The request's own shape: what the caller sent cannot be acted on.
     "invalid_cursor": 400,
+    "invalid_delivery": 400,
     "invalid_idempotency_key": 400,
     "invalid_limit": 400,
     "invalid_request": 400,

@@ -31,7 +31,7 @@ from romper.runs.authz import (
     turn_action,
 )
 from romper.runs.layout import RunsLayout
-from romper.runs.manager import LocalRunManager
+from romper.runs.manager import Created, LocalRunManager
 from romper.runs.transitions import Action, RunState
 
 PROMPT_TOO_LONG = "prompt_too_long"
@@ -65,7 +65,7 @@ def create(
     idempotency_key: str | None,
     wait: bool,
     caller: Caller,
-) -> dict[str, object]:
+) -> Created:
     """Queue a new run of one configured repository.
 
     Every refusal is recorded before it is raised, so a request that stored
@@ -141,6 +141,7 @@ def create(
         audit_time=audit_time,
         idempotency_key=idempotency_key,
         wait=wait,
+        actor=caller.actor,
     )
 
 
@@ -178,24 +179,29 @@ def _record_control(
     return audit_time
 
 
-def stop(layout: RunsLayout, *, run_id: str, caller: Caller) -> dict[str, object]:
-    """Ask the run to stop and wait for it to settle."""
+def stop(
+    layout: RunsLayout, *, run_id: str, caller: Caller, wait: bool
+) -> dict[str, object]:
+    """Ask the run to stop. With `wait` the answer is the settled run."""
     _check_run_id(run_id)
     manager = LocalRunManager(layout)
     _record_control(
         layout, manager, action=RunAction.STOP, run_id=run_id, caller=caller
     )
-    return manager.stop(run_id)
+    return manager.stop(run_id, wait=wait)
 
 
-def interrupt(layout: RunsLayout, *, run_id: str, caller: Caller) -> dict[str, object]:
-    """Ask the active turn to end and wait for it to settle."""
+def interrupt(
+    layout: RunsLayout, *, run_id: str, caller: Caller, wait: bool
+) -> dict[str, object]:
+    """Ask the active turn to end. With `wait` the answer is the settled
+    turn."""
     _check_run_id(run_id)
     manager = LocalRunManager(layout)
     audit_time = _record_control(
         layout, manager, action=RunAction.INTERRUPT, run_id=run_id, caller=caller
     )
-    return manager.interrupt(run_id, audit_time=audit_time)
+    return manager.interrupt(run_id, audit_time=audit_time, wait=wait)
 
 
 def _record_turn(
@@ -296,6 +302,7 @@ def queue_turn(
         prompt=prompt,
         audit_time=audit_time,
         wait=wait,
+        actor=caller.actor,
         idempotency_key=idempotency_key,
         check_state=check_state,
     )
@@ -307,9 +314,11 @@ def steer(
     run_id: str,
     prompt: str,
     idempotency_key: str | None,
+    wait: bool,
     caller: Caller,
 ) -> dict[str, object]:
-    """Steer the turn that runs now, and wait for the worker's answer."""
+    """Steer the turn that runs now. With `wait` the answer is the worker's,
+    and without it the steer this request committed."""
     _check_run_id(run_id)
     manager = LocalRunManager(layout)
     audit_time = _record_turn(
@@ -325,5 +334,7 @@ def steer(
         run_id=run_id,
         prompt=prompt,
         audit_time=audit_time,
+        wait=wait,
+        actor=caller.actor,
         idempotency_key=idempotency_key,
     )
