@@ -102,12 +102,13 @@ DAEMON_RESTART = "daemon_restart"
 
 
 class TurnOutcome(StrEnum):
-    """How the driver saw a turn end: the worker's own report, or the
-    timeout the driver decided."""
+    """How the driver saw a turn end: the worker's own report, the timeout the
+    driver decided, or a failure the driver found while the turn ran."""
 
     COMPLETED = "completed"
     INTERRUPTED = "interrupted"
     TURN_TIMEOUT = "turn_timeout"
+    FAILED = "failed"
 
 
 class Control(StrEnum):
@@ -351,10 +352,21 @@ class SteerSettled:
 
 @dataclass(frozen=True)
 class TurnReported:
-    """The active turn ended, with how the driver saw it end."""
+    """The active turn ended, with how the driver saw it end.
+
+    `failure` is the code of a failure the driver found while the turn ran: a
+    cap, a protocol error, a refused request, an unresponsive worker. It
+    belongs to the `failed` outcome and to no other, so a caller cannot report
+    a failure without saying what it was, or a code without a failure.
+    """
 
     turn_id: int
     outcome: TurnOutcome = TurnOutcome.COMPLETED
+    failure: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.outcome is TurnOutcome.FAILED) != (self.failure is not None):
+            raise ValueError("a failed turn reports its code, and only it")
 
 
 @dataclass(frozen=True)
@@ -796,19 +808,29 @@ def _settle_steer(view: RunView, event: SteerSettled) -> Outcome | Refusal:
 
 
 def _report_turn(view: RunView, event: TurnReported) -> Outcome | Refusal:
-    """A turn that ended with a verified snapshot, settled by the ranking
-    below a failure: a stop, then the timeout, then an operator interrupt,
-    then the worker's own report. Only an operator interrupt and a completed
-    turn let the queue go on."""
+    """A turn that ended with a verified snapshot, settled by the ranking: a
+    failure the driver found, then a stop, then the timeout, then an operator
+    interrupt, then the worker's own report. Only an operator interrupt and a
+    completed turn let the queue go on."""
     turn = view.settling_turn
     if turn is None or turn.turn_id != event.turn_id:
         return Refusal("store_unavailable", "turn state changed before settlement")
+    if view.state not in (RunState.RUNNING, RunState.STOPPING):
+        return Refusal("store_unavailable", "run state changed before settlement")
+    if event.failure is not None:
+        # Rank 2: a failure the driver found outranks a stop that arrived
+        # first, so the run reports what ended the turn. The checkout the
+        # worker left is captured and kept, so the run is still resumable.
+        return _settled(
+            view,
+            run_state=RunState.FAILED,
+            snapshot_status=SnapshotStatus.VERIFIED,
+            reason=event.failure,
+        )
     if view.state is RunState.STOPPING:
         return _settled(
             view, run_state=RunState.STOPPED, snapshot_status=SnapshotStatus.VERIFIED
         )
-    if view.state is not RunState.RUNNING:
-        return Refusal("store_unavailable", "run state changed before settlement")
     if event.outcome is TurnOutcome.TURN_TIMEOUT:
         reason: str | None = TURN_TIMEOUT
     elif turn.state is TurnState.INTERRUPTING:

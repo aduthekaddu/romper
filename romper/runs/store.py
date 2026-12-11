@@ -2113,14 +2113,23 @@ class RunStore:
         tree_sha: str,
         finished_at: str,
         turn_outcome: TurnOutcome = TurnOutcome.COMPLETED,
+        failure: str | None = None,
         before_commit: Callable[[], None] | None = None,
     ) -> dict[str, object]:
+        """Settle the turn the driver drove, with the snapshot it captured.
+
+        `failure` is the code of a failure the driver found while the turn ran;
+        the ranking puts it above a stop that arrived first.
+        """
         if not valid_sha40(revision_sha) or not valid_sha40(tree_sha):
             raise RunError("git_failed", "snapshot identifiers are invalid")
         with self._write_tx() as conn:
             view = _read_view(conn, run_id)
             outcome = transitions.apply(
-                view, transitions.TurnReported(turn_id=turn_id, outcome=turn_outcome)
+                view,
+                transitions.TurnReported(
+                    turn_id=turn_id, outcome=turn_outcome, failure=failure
+                ),
             )
             if isinstance(outcome, Refusal):
                 raise _refuse(outcome)

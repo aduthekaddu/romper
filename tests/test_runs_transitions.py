@@ -234,6 +234,9 @@ EVENTS = {
     "steer_settled": SteerSettled(seq=1),
     "interrupt_requested": InterruptRequested(),
     "turn_timed_out": TurnReported(turn_id=10, outcome=TurnOutcome.TURN_TIMEOUT),
+    "turn_failed": TurnReported(
+        turn_id=10, outcome=TurnOutcome.FAILED, failure="approval_limit"
+    ),
 }
 
 
@@ -261,6 +264,7 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_settled": "refuse:run_not_found",
         "interrupt_requested": "refuse:run_not_found",
         "turn_timed_out": "refuse:run_not_found",
+        "turn_failed": "refuse:run_not_found",
     },
     "queued": {
         "created": "refuse:run_exists",
@@ -281,6 +285,7 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_settled": "refuse:invalid_transition",
         "interrupt_requested": "refuse:no_active_turn",
         "turn_timed_out": "refuse:store_unavailable",
+        "turn_failed": "refuse:store_unavailable",
     },
     "starting": {
         "created": "refuse:run_exists",
@@ -301,6 +306,7 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_settled": "refuse:invalid_transition",
         "interrupt_requested": "refuse:no_active_turn",
         "turn_timed_out": "refuse:store_unavailable",
+        "turn_failed": "refuse:store_unavailable",
     },
     "running": {
         "created": "refuse:run_exists",
@@ -321,6 +327,7 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_settled": "refuse:invalid_transition",
         "interrupt_requested": "turn:interrupting",
         "turn_timed_out": "run:interrupted",
+        "turn_failed": "run:failed",
     },
     "interrupting": {
         "created": "refuse:run_exists",
@@ -341,6 +348,7 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_settled": "refuse:invalid_transition",
         "interrupt_requested": "unchanged",
         "turn_timed_out": "run:interrupted",
+        "turn_failed": "run:failed",
     },
     "stopping": {
         "created": "refuse:run_exists",
@@ -361,6 +369,7 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_settled": "refuse:invalid_transition",
         "interrupt_requested": "refuse:run_stopping",
         "turn_timed_out": "run:stopped",
+        "turn_failed": "run:failed",
     },
     "completed": {
         "created": "refuse:run_exists",
@@ -381,6 +390,7 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_settled": "refuse:invalid_transition",
         "interrupt_requested": "refuse:no_active_turn",
         "turn_timed_out": "refuse:store_unavailable",
+        "turn_failed": "refuse:store_unavailable",
     },
     "interrupted": {
         "created": "refuse:run_exists",
@@ -401,6 +411,7 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_settled": "refuse:invalid_transition",
         "interrupt_requested": "refuse:no_active_turn",
         "turn_timed_out": "refuse:store_unavailable",
+        "turn_failed": "refuse:store_unavailable",
     },
     "stopped": {
         "created": "refuse:run_exists",
@@ -421,6 +432,7 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_settled": "refuse:invalid_transition",
         "interrupt_requested": "refuse:no_active_turn",
         "turn_timed_out": "refuse:store_unavailable",
+        "turn_failed": "refuse:store_unavailable",
     },
     "failed": {
         "created": "refuse:run_exists",
@@ -441,6 +453,7 @@ MATRIX: dict[str, dict[str, str]] = {
         "steer_settled": "refuse:invalid_transition",
         "interrupt_requested": "refuse:no_active_turn",
         "turn_timed_out": "refuse:store_unavailable",
+        "turn_failed": "refuse:store_unavailable",
     },
 }
 
@@ -863,6 +876,7 @@ SEQUENCE_EVENTS = (
     "start_failed",
     "interrupt_requested",
     "turn_timed_out",
+    "turn_failed",
 )
 
 
@@ -1176,3 +1190,59 @@ def test_a_turn_end_is_ranked_and_only_an_operator_interrupt_keeps_the_queue(
         changes[1].reason,
         cancelled.reason if cancelled else None,
     ) == expected
+
+
+@pytest.mark.parametrize(
+    ("run_state", "turn_state"),
+    [
+        (RunState.RUNNING, TurnState.RUNNING),
+        (RunState.RUNNING, TurnState.INTERRUPTING),
+        (RunState.STOPPING, TurnState.RUNNING),
+        (RunState.STOPPING, TurnState.INTERRUPTING),
+    ],
+)
+def test_a_driver_failure_outranks_a_stop_and_an_interrupt(
+    run_state: RunState, turn_state: TurnState
+) -> None:
+    """Rank 2: a failure the driver found while the turn ran settles the turn
+    and the run with its own code, above a stop and an operator interrupt. The
+    checkout the worker left is kept, so the run is still resumable, and the
+    turn queued behind it is cancelled with the same code."""
+    active = TurnView(turn_id=10, seq=1, state=turn_state)
+    queued = _queued(11, 2)
+    view = RunView(
+        state=run_state,
+        worktree_ready=True,
+        active_turn=active,
+        queued_turns=(queued,),
+        turns=(active, queued),
+    )
+    result = apply(
+        view,
+        TurnReported(
+            turn_id=10, outcome=TurnOutcome.FAILED, failure="worker_output_limit"
+        ),
+    )
+    assert isinstance(result, Outcome)
+    assert result.run_state is RunState.FAILED
+    assert result.reason == "worker_output_limit"
+    assert result.snapshot_status is SnapshotStatus.VERIFIED
+    assert result.resumable == 1
+    assert result.turns == (
+        TurnChange(
+            turn_id=10, seq=1, state=TurnState.FAILED, reason="worker_output_limit"
+        ),
+        TurnChange(
+            turn_id=11, seq=2, state=TurnState.STOPPED, reason="worker_output_limit"
+        ),
+    )
+    assert result.cancelled_turns == (2,)
+
+
+def test_a_turn_end_names_its_failure_or_none() -> None:
+    """A failed outcome carries its code, and no other outcome does: a caller
+    cannot report a failure the run has no reason for."""
+    with pytest.raises(ValueError):
+        TurnReported(turn_id=10, outcome=TurnOutcome.FAILED)
+    with pytest.raises(ValueError):
+        TurnReported(turn_id=10, failure="worker_output_limit")

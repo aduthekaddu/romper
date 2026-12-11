@@ -11,10 +11,12 @@ import signal
 import subprocess
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
 from romper.runs import THREAD_MISSING, RunError, launcher, valid_thread_id
+from romper.runs.audit import digest_text
 from romper.runs.transitions import WORKER_REJECTED, Control, TurnOutcome
 
 _FIXTURE_SCRIPT = Path(__file__).resolve().with_name("_codex_fixture.py")
@@ -52,6 +54,77 @@ OUTCOME_BY_STATUS = {
 ALLOWED_PATCH_STATUSES = frozenset({"inProgress", "completed", "failed", "declined"})
 # What each change of a completed patch did, as romper's events name it.
 CHANGE_STATUS_BY_KIND = {"add": "added", "update": "modified", "delete": "deleted"}
+
+
+# Why a turn ends when a worker asked for something romper cannot refuse in
+# the protocol's own words, and when it asked past the limit below.
+APPROVAL_REFUSED = "approval_refused"
+APPROVAL_LIMIT = "approval_limit"
+# How many server requests romper records and answers in one turn, and in one
+# launch. The last of them is refused and fails it, whatever it asked for, so
+# a worker can neither keep a run waiting nor fill its event log.
+MAX_SERVER_REQUESTS = 21
+# What a record says romper did with one request.
+DECLINED = "declined"
+REFUSED = "refused"
+# Why a request was refused instead of declined.
+NO_REFUSAL_REPLY = "no_refusal_reply"
+# The JSON-RPC error romper answers a request it has no refusal for with.
+REFUSAL_ERROR_CODE = -32601
+REFUSAL_ERROR_MESSAGE = "romper grants no approval"
+# What the pinned protocol's ReviewDecision says for a denial: an object with
+# the rejection, not a bare value (3C plan, departure recorded in C9).
+LEGACY_DENIED: dict[str, object] = {"denied": {"rejection": REFUSAL_ERROR_MESSAGE}}
+
+
+@dataclass(frozen=True)
+class Denial:
+    """How romper answers one kind of server request (Decision 16).
+
+    `before` is the reply while the turn may still run, `after` the reply once
+    romper has asked the worker to end it. A reply of None means the protocol
+    gives no way to refuse this request, so it is answered with a JSON-RPC
+    error and the turn fails: romper has no surface that grants anything.
+    """
+
+    kind: str
+    before: dict[str, object] | None
+    after: dict[str, object] | None
+
+
+# Every server request the pinned protocol defines that romper answers, with
+# the denial it answers. One table instead of a branch per method, so a
+# request romper has never seen takes the last row and stays bounded.
+DENIALS: dict[str, Denial] = {
+    "item/commandExecution/requestApproval": Denial(
+        "command", {"decision": "decline"}, {"decision": "cancel"}
+    ),
+    "item/fileChange/requestApproval": Denial(
+        "file_change", {"decision": "decline"}, {"decision": "cancel"}
+    ),
+    "execCommandApproval": Denial(
+        "command", {"decision": LEGACY_DENIED}, {"decision": "abort"}
+    ),
+    "applyPatchApproval": Denial(
+        "file_change", {"decision": LEGACY_DENIED}, {"decision": "abort"}
+    ),
+    "item/permissions/requestApproval": Denial(
+        "permissions", {"permissions": {}}, {"permissions": {}}
+    ),
+    "mcpServer/elicitation/request": Denial(
+        "elicitation", {"action": "decline"}, {"action": "decline"}
+    ),
+}
+# A request with no refusal reply: the three the protocol defines
+# (`item/tool/requestUserInput`, `item/tool/call`, `attestation/generate`),
+# the token refresh romper never answers, and anything romper has not seen.
+NO_DENIAL = Denial("other", None, None)
+
+
+def request_digest(params: object) -> dict[str, int | str]:
+    """What romper keeps of a server request: its length and its digest. The
+    request's own text is never stored, logged or reported (O8)."""
+    return digest_text(json.dumps(params, sort_keys=True, separators=(",", ":")))
 
 
 class WorkerAbandoned(Exception):
@@ -267,6 +340,9 @@ class CodexFixtureSession:
         # True when the worker did not end a turn it was asked to end within
         # the grace, so the driver stops it: an exit romper caused.
         self.escalated = False
+        # How many server requests this worker has had answered. The count is
+        # this process's, so it bounds the turn and the launch alike.
+        self.requests_answered = 0
         self._closed = False
         self._verified_exit = False
 
@@ -367,6 +443,7 @@ class CodexFixtureSession:
         prompt_digest: dict[str, int | str],
         on_event: Callable[[str, dict[str, object]], None],
         on_started: Callable[[], None] | None = None,
+        on_request: Callable[[dict[str, object]], None] | None = None,
         read_control: Callable[[], Control] | None = None,
         should_abandon: Callable[[], bool] | None = None,
         claim_steer: Callable[[], tuple[int, dict[str, int | str]] | None]
@@ -380,6 +457,10 @@ class CodexFixtureSession:
         `on_started` runs once, when the worker reports the turn started: the
         worker has accepted the input, so the turn is its own from then on. A
         failure before that is a failed launch, not a failed turn.
+
+        `on_request` records one server request, before its reply is written
+        (D8). It is called for every request, whatever the reply is, so no
+        denial can be dropped.
 
         While the turn runs and no cancel is wanted, each idle poll asks
         `claim_steer` for a steer the store has already marked sent and
@@ -519,6 +600,60 @@ class CodexFixtureSession:
                 },
             )
 
+        def answer_request(frame: dict[str, object], method: str) -> None:
+            """Record one server request, then deny it (Decision 16).
+
+            The record commits before the reply is written (D8), so a crash in
+            between leaves a record with no reply and never a grant. A request
+            with no refusal reply, and the last request the limit allows, are
+            answered with a JSON-RPC error and end the turn.
+            """
+            denial = DENIALS.get(method, NO_DENIAL)
+            reply = denial.after if cancel_sent else denial.before
+            self.requests_answered += 1
+            at_limit = self.requests_answered >= MAX_SERVER_REQUESTS
+            code = (
+                APPROVAL_LIMIT
+                if at_limit
+                else (APPROVAL_REFUSED if reply is None else None)
+            )
+            if on_request is not None:
+                on_request(
+                    {
+                        "method": method,
+                        "kind": denial.kind,
+                        "decision": DECLINED if code is None else REFUSED,
+                        **(
+                            {}
+                            if code is None
+                            else {
+                                "reason": APPROVAL_LIMIT
+                                if at_limit
+                                else NO_REFUSAL_REPLY
+                            }
+                        ),
+                        "request": request_digest(frame.get("params")),
+                    }
+                )
+            if code is None:
+                _send_frame(
+                    self.proc,
+                    {"jsonrpc": "2.0", "id": frame["id"], "result": reply},
+                )
+                return
+            _send_frame(
+                self.proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "error": {
+                        "code": REFUSAL_ERROR_CODE,
+                        "message": REFUSAL_ERROR_MESSAGE,
+                    },
+                },
+            )
+            raise RunError(code, f"codex fixture request {method} was refused")
+
         while not (turn_completed and turn_responded):
             if not cancel_wanted and cancel_asked():
                 _want_cancel()
@@ -547,6 +682,13 @@ class CodexFixtureSession:
             if frames_seen > MAX_FRAMES:
                 raise RunError("worker_failed", "codex fixture exceeded frame limit")
             frame_id = frame.get("id")
+            requested = frame.get("method")
+            if frame_id is not None and isinstance(requested, str):
+                # A server request, told apart from a reply by its method:
+                # JSON-RPC numbers each direction on its own, so a worker's
+                # request ids collide with the ones romper sends.
+                answer_request(frame, requested)
+                continue
             steer_seq = (
                 steers_sent.pop(frame_id, None) if isinstance(frame_id, int) else None
             )

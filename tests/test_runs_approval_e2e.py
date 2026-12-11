@@ -17,6 +17,7 @@ from test_runs_core_e2e import (
     LocalRunsEnv,
     _cli_output,
     _end_cli_if_running,
+    _fault_launcher,
     _finish_cli,
     _read_audit_records,
     _run_git,
@@ -546,3 +547,36 @@ def test_stop_does_not_hide_an_approval_limit(
     _failed_with(runs_env, run_id, "approval_limit")
     assert _turn_states(_shown(runs_env, run_id)) == [(1, "failed", "approval_limit")]
     _limited(_approval_records(runs_env, run_id))
+
+
+def test_approval_record_commits_before_the_reply(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """The record goes first (D8). A daemon killed between the commit and the
+    reply leaves the request recorded and unanswered, and the next daemon
+    settles the run as any restart would: nothing was granted."""
+    _seed_approval(runs_env, when="in-turn", methods=(COMMAND_APPROVAL,))
+    observer = tmp_path / "kill-after-approval-record.jsonl"
+    killed = _start(
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("kill_after_approval_record", observer),
+    )
+    run_id = _start_background_run(runs_env, P1)
+    _wait_for_observer_line(observer, {"fault": "kill_after_approval_record"})
+    assert killed.proc.wait(timeout=WAIT_SECONDS) == -9, killed.output()
+
+    [record] = _approval_records(runs_env, run_id)
+    assert _answered(record) == (COMMAND_APPROVAL, "command", "declined"), record
+    assert [
+        entry
+        for entry in _logged_approvals(_worktree(runs_env, run_id))
+        if "result" in entry
+    ] == []
+
+    _start(run_daemon, runs_env)
+    shown = _settled(runs_env, run_id)
+    assert (shown["state"], shown["resumable"]) == ("interrupted", True), shown
+    assert _turn_states(_shown(runs_env, run_id)) == [
+        (1, "interrupted", "daemon_restart")
+    ]

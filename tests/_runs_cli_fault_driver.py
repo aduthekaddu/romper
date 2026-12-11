@@ -1172,6 +1172,32 @@ def _install_steer_claim_gate(
     RunStore.claim_steer = wrapped_claim  # type: ignore[method-assign]
 
 
+def _install_kill_after_approval_record(observer_path: Path) -> None:
+    """SIGKILL the daemon once an approval record has committed and before its
+    reply is written (D8), so a test can see what the record is worth without
+    the reply."""
+    import signal
+
+    from romper.runs.store import RunStore
+
+    original_append = RunStore.append_event
+
+    def wrapped_append(self: RunStore, **kwargs: object) -> object:
+        appended = original_append(self, **kwargs)  # type: ignore[arg-type]
+        if kwargs.get("event_type") == "approval.requested":
+            _append_observer_line(
+                observer_path,
+                {
+                    "fault": "kill_after_approval_record",
+                    "run_id": kwargs.get("run_id"),
+                },
+            )
+            os.kill(os.getpid(), signal.SIGKILL)
+        return appended
+
+    RunStore.append_event = wrapped_append  # type: ignore[method-assign]
+
+
 def _install_minute_scale(observer_path: Path) -> None:
     """Make a minute of `[runs] turn_timeout` one second, so no test waits a
     real minute (Q27)."""
@@ -1261,6 +1287,7 @@ def main(argv: list[str] | None = None) -> int:
             "kill_after_steer_claim",
             "minute_scale",
             "hold_after_timeout_decided",
+            "kill_after_approval_record",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -1417,6 +1444,8 @@ def main(argv: list[str] | None = None) -> int:
         if parsed.fault != "kill_after_steer_claim" and parsed.target is None:
             raise SystemExit(f"--fault {parsed.fault} requires --target RELEASE")
         _install_steer_claim_gate(parsed.observer, parsed.fault, parsed.target)
+    elif parsed.fault == "kill_after_approval_record":
+        _install_kill_after_approval_record(parsed.observer)
     elif parsed.fault == "minute_scale":
         _install_minute_scale(parsed.observer)
     elif parsed.fault == "hold_after_timeout_decided":

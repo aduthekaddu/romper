@@ -4447,7 +4447,12 @@ def test_create_wait_reports_the_fixture_timeout_that_kills_the_group(
     tmp_path: Path,
 ) -> None:
     """A held turn that ignores cancel reaches the run thread's fixture
-    timeout: the group is killed, the run fails, and create --wait reports it."""
+    timeout: the group is killed, the run fails, and create --wait reports it.
+
+    The timeout is a failure the driver found while the turn ran, so the
+    ranking settles it with the checkout the killed worker left: the run
+    reports `worker_timeout` and stays resumable from that revision (rank 2
+    of the settle ranking)."""
     runs_env = unserved_runs_env
     _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
     observer = tmp_path / "short-fixture-timeout.jsonl"
@@ -4468,9 +4473,9 @@ def test_create_wait_reports_the_fixture_timeout_that_kills_the_group(
         assert result.returncode == 1, _cli_output(result)
         assert payload.get("error") == "worker_timeout", payload
         assert payload.get("state") == "failed", payload
-        assert payload.get("snapshot_status") == "failed", payload
-        assert payload.get("resumable") is False, payload
-        assert payload.get("revision_sha") is None, payload
+        assert payload.get("snapshot_status") == "verified", payload
+        assert payload.get("resumable") is True, payload
+        assert SHA40_RE.fullmatch(str(payload.get("revision_sha"))), payload
         run_id = payload.get("run_id")
         assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), payload
         pids = _wait_for_hold_ready(runs_env, run_id, timeout=0.0)

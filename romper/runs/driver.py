@@ -25,7 +25,7 @@ from romper.runs import (
     worktree,
 )
 from romper.runs.layout import HOME, WORKTREE, RunsLayout, RunsMode
-from romper.runs.transitions import RunState, Snapshot
+from romper.runs.transitions import RunState, Snapshot, TurnOutcome
 
 # The scope's own TimeoutStopSec, so a stop here never outlasts systemd's.
 SCOPE_GRACE_SECONDS = 5.0
@@ -204,7 +204,8 @@ def drive_turn(
     `parent_sha` is the revision this turn builds on: the run's base commit
     for its first turn, and the revision the last verified turn left for a
     later one. A failure before the worker accepts the input raises
-    `LaunchFailed`, because the turn never started. Returns the state the
+    `LaunchFailed`, because the turn never started; one after it settles the
+    turn `failed` with the checkout the worker left. Returns the state the
     settle left the run in: `starting` when another turn is queued behind
     this one.
     """
@@ -218,6 +219,10 @@ def drive_turn(
     session: codex.CodexFixtureSession | None = None
     undrained: str | None = None
     started = False
+    # The code of a failure this driver found while the turn ran. The settle
+    # ranks it above a stop, so the run reports what ended the turn.
+    failure: str | None = None
+    outcome = TurnOutcome.COMPLETED
     try:
         session = codex.CodexFixtureSession.start(
             worktree=run_dir / WORKTREE,
@@ -266,6 +271,18 @@ def drive_turn(
                 payload=payload,
             )
 
+        def record_approval(payload: dict[str, object]) -> None:
+            # D8: this commit comes before the reply the session writes. A
+            # crash in between leaves a record with no reply, and the worker
+            # dies with the daemon having been granted nothing.
+            runs.append_event(
+                run_id=run_id,
+                turn_id=turn_id,
+                event_type="approval.requested",
+                created_at=clock.now(),
+                payload={"turn_seq": turn_seq, **payload},
+            )
+
         def claim_steer() -> tuple[int, dict[str, int | str]] | None:
             # D5: read, then claim. A stop or an interrupt that settles the
             # steer in between makes the claim match nothing.
@@ -282,6 +299,7 @@ def drive_turn(
             prompt_digest=prompt_digest,
             on_event=record_event,
             on_started=record_started,
+            on_request=record_approval,
             read_control=lambda: runs.read_control(run_id),
             should_abandon=stopping,
             claim_steer=claim_steer,
@@ -293,9 +311,13 @@ def drive_turn(
             # A worker the driver had to stop is reaped below instead.
             session.verify_exited()
     except RunError as error:
-        if started:
-            raise
-        raise LaunchFailed(error.code) from error
+        if not started:
+            raise LaunchFailed(error.code) from error
+        # The worker had accepted the input, so this is the turn's own
+        # failure: it settles with the checkout the worker left, by the
+        # ranking, instead of failing the run with no snapshot.
+        failure = error.code
+        outcome = TurnOutcome.FAILED
     finally:
         # Nothing of this turn may still write to the run before it is read,
         # and a launch that never finished its handshake leaves a scope too.
@@ -332,6 +354,7 @@ def drive_turn(
                 tree_sha=snapshot.tree_sha,
                 finished_at=clock.now(),
                 turn_outcome=outcome,
+                failure=failure,
                 before_commit=publish_refs,
             )
     return str(settled["state"])
