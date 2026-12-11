@@ -17,7 +17,9 @@ back is read against a fixture whose own behaviour is pinned here.
 
 import hashlib
 import json
+import resource
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -328,6 +330,56 @@ def test_agents_never_prints_the_credential(tmp_path: Path) -> None:
     assert text.stdout.splitlines()[0] == (
         "codex worker=codex credential=api_key status=not_ready"
     )
+
+
+# A child of a process that read a credential, run with a core limit raised
+# first, so what it inherits is what the reader's own hardening left it. The
+# jail the sandbox tests run in starts every process at a core limit of 0, so
+# this half of the rule is measured here, outside it.
+INHERITED_LIMIT_SCRIPT = """\
+import json
+import resource
+import subprocess
+import sys
+
+resource.setrlimit(resource.RLIMIT_CORE, (4096, resource.RLIM_INFINITY))
+from romper.runs.credentials import harden_credential_process
+
+before = resource.getrlimit(resource.RLIMIT_CORE)
+harden_credential_process()
+child = subprocess.run(
+    [
+        sys.executable,
+        "-c",
+        "import resource;print(resource.getrlimit(resource.RLIMIT_CORE))",
+    ],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+print(json.dumps({"before": list(before), "inherited": child.stdout.strip()}))
+"""
+
+
+def test_credential_readers_start_their_children_with_no_core_dumps(
+    tmp_path: Path,
+) -> None:
+    """A process that read a credential leaves every process it starts a hard
+    core limit of 0, which is what the readiness probe inherits."""
+    result = subprocess.run(
+        [sys.executable, "-c", INHERITED_LIMIT_SCRIPT],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=CLI_TIMEOUT_SECONDS,
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 0, _output(result)
+    reported = json.loads(result.stdout)
+    assert reported["before"] == [4096, resource.RLIM_INFINITY], _output(result)
+    assert reported["inherited"] == "(0, 0)", _output(result)
 
 
 def test_create_refuses_codex_until_ready(runs_env: LocalRunsEnv) -> None:
