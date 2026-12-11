@@ -193,16 +193,19 @@ def test_digest_ignores_host_resolvers_and_order() -> None:
         listed=[],
         host_resolvers=[PUBLIC_RESOLVER],
         routes=[PUBLIC_NETWORK, GLOBAL_V6_HOST, GLOBAL_V6_PREFIX],
+        host_addresses=[],
     )
     other = build_plan(
         listed=[],
         host_resolvers=[OTHER_PUBLIC_RESOLVER],
         routes=[GLOBAL_V6_PREFIX, PUBLIC_NETWORK, GLOBAL_V6_HOST],
+        host_addresses=[],
     )
     changed = build_plan(
         listed=[PUBLIC_RESOLVER],
         host_resolvers=[],
         routes=[PUBLIC_NETWORK, GLOBAL_V6_HOST, GLOBAL_V6_PREFIX],
+        host_addresses=[],
     )
 
     assert one.host_resolvers != other.host_resolvers
@@ -215,7 +218,7 @@ def test_the_refused_rules_carry_azure_s_platform_address() -> None:
     """Decision 21: neither the module nor this test may hold the address as a
     literal, so both build it from its octets and this looks for the module's
     copy among the rules that refuse a private destination."""
-    plan = build_plan(listed=[], host_resolvers=[], routes=[])
+    plan = build_plan(listed=[], host_resolvers=[], routes=[], host_addresses=[])
 
     refusals = [
         line
@@ -230,9 +233,14 @@ def test_the_refused_rules_carry_azure_s_platform_address() -> None:
 
 
 def test_fresh_reads_the_loaded_digest() -> None:
-    plan_a = build_plan(listed=[PUBLIC_RESOLVER], host_resolvers=[], routes=[])
+    plan_a = build_plan(
+        listed=[PUBLIC_RESOLVER], host_resolvers=[], routes=[], host_addresses=[]
+    )
     plan_b = build_plan(
-        listed=[PUBLIC_RESOLVER], host_resolvers=[], routes=[PUBLIC_NETWORK]
+        listed=[PUBLIC_RESOLVER],
+        host_resolvers=[],
+        routes=[PUBLIC_NETWORK],
+        host_addresses=[],
     )
 
     assert fresh(plan_a, nft_table(plan_a.digest))
@@ -254,7 +262,9 @@ def test_fresh_reads_the_loaded_digest() -> None:
     ids=["no-table", "no-comment", "bad-digest", "not-json", "not-a-list"],
 )
 def test_fresh_refuses_a_ruleset_with_no_readable_digest(ruleset: str) -> None:
-    plan = build_plan(listed=[PUBLIC_RESOLVER], host_resolvers=[], routes=[])
+    plan = build_plan(
+        listed=[PUBLIC_RESOLVER], host_resolvers=[], routes=[], host_addresses=[]
+    )
 
     with pytest.raises(RunError) as refusal:
         fresh(plan, ruleset)
@@ -293,6 +303,7 @@ def test_the_rendered_block_carries_the_sets_the_digest_and_the_rules() -> None:
         listed=[PRIVATE_RESOLVER],
         host_resolvers=[],
         routes=[PUBLIC_NETWORK, GLOBAL_V6_PREFIX],
+        host_addresses=[],
     )
 
     rendered = render_nft(plan, run_uid=RUN_UID)
@@ -412,6 +423,7 @@ def test_the_on_link_sets_merge_overlapping_prefixes() -> None:
             GLOBAL_V6_PREFIX,
             GLOBAL_V6_HOST,
         ],
+        host_addresses=[],
     )
 
     sets, _, _ = render_nft(plan, run_uid=RUN_UID).partition(f"\n{RULES_MARKER}\n")
@@ -450,7 +462,10 @@ def test_a_workers_resolver_file_names_only_what_it_can_reach(
     test writes, so what is under test is which resolvers reach the file.
     """
     plan = build_plan(
-        listed=[PUBLIC_V6_RESOLVER, PUBLIC_RESOLVER], host_resolvers=[], routes=[]
+        listed=[PUBLIC_V6_RESOLVER, PUBLIC_RESOLVER],
+        host_resolvers=[],
+        routes=[],
+        host_addresses=[],
     )
     root = tmp_path / "root"
     root.mkdir(mode=0o700)
