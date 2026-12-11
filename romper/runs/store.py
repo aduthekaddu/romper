@@ -924,8 +924,9 @@ def _insert_turn(
     new_turn: NewTurn,
     created_at: str,
     prompt: QueuedPrompt,
-) -> int:
-    """Append one turn to this run. The only place a turn row is created."""
+) -> tuple[int, int]:
+    """Append one turn to this run, and answer its id and its seq. The only
+    place a turn row is created."""
     cursor = conn.execute(
         """
         INSERT INTO turns (
@@ -946,7 +947,13 @@ def _insert_turn(
             run_id,
         ),
     )
-    return int(cursor.lastrowid or 0)
+    turn_id = int(cursor.lastrowid or 0)
+    seq = int(
+        conn.execute("SELECT seq FROM turns WHERE turn_id = ?", (turn_id,)).fetchone()[
+            "seq"
+        ]
+    )
+    return turn_id, seq
 
 
 def _insert_steer(
@@ -1253,6 +1260,7 @@ def _write_outcome(
                 "steer state changed before its outcome was written",
             )
     new_turn_id: int | None = None
+    new_turn_seq: int | None = None
     if outcome.new_steer:
         if prompt is None or at is None or view.active_turn is None:
             raise ValueError("a new steer needs its turn, prompt and time")
@@ -1266,7 +1274,7 @@ def _write_outcome(
     if outcome.new_turn is not None:
         if prompt is None or at is None:
             raise ValueError("a new turn needs its prompt and the time it arrived")
-        new_turn_id = _insert_turn(
+        new_turn_id, new_turn_seq = _insert_turn(
             conn,
             run_id=run_id,
             new_turn=outcome.new_turn,
@@ -1284,14 +1292,18 @@ def _write_outcome(
     elif outcome.turns:
         event_turn, event_seq = outcome.turns[0].turn_id, outcome.turns[0].seq
     elif new_turn_id is not None:
-        event_turn = new_turn_id
+        event_turn, event_seq = new_turn_id, new_turn_seq
     for event_type, created_at, payload in events:
+        if event_seq is not None:
+            # Every payload names the turn it belongs to, so a client can map
+            # an event to a turn it has read: the row's own turn id is in no
+            # reply (3C-A2-3). A caller that named the seq itself keeps it.
+            payload = {"turn_seq": event_seq, **payload}
         if event_type == "run.finished":
-            # Every settle says which turn the run ended on and which turns
-            # behind it never ran, whichever path settled it.
+            # Every settle says which turns behind the one the run ended on
+            # never ran, whichever path settled it.
             payload = {
                 **payload,
-                **({} if event_seq is None else {"turn_seq": event_seq}),
                 "cancelled_turns": list(outcome.cancelled_turns),
             }
         _insert_event(
@@ -1690,7 +1702,7 @@ class RunStore:
             # The first turn's raw text never reaches the store: the daemon
             # claims the run while the command that holds the text is still
             # waiting, and only a turn queued behind a settle needs it stored.
-            turn_id = _insert_turn(
+            turn_id, turn_seq = _insert_turn(
                 conn,
                 run_id=run_id,
                 new_turn=created.new_turn,
@@ -1703,7 +1715,12 @@ class RunStore:
                 turn_id=turn_id,
                 event_type="run.queued",
                 created_at=created_at,
-                payload={"repo": repo, "agent": agent, "base_sha": base_sha},
+                payload={
+                    "turn_seq": turn_seq,
+                    "repo": repo,
+                    "agent": agent,
+                    "base_sha": base_sha,
+                },
             )
             if idempotency_key is not None and validated_digest is not None:
                 conn.execute(
@@ -2822,7 +2839,9 @@ class RunStore:
         return [_serialize_run(row) for row in rows]
 
     def show_run(self, run_id: str) -> dict[str, object]:
-        row, turns, events = self._read_run(run_id, after_seq=0, limit=None)
+        row, turns, events = self._read_run(
+            run_id, after_seq=0, limit=None, with_turns=True
+        )
         return {
             **_serialize_run(row),
             "turns": turns,
@@ -2847,7 +2866,9 @@ class RunStore:
                 "invalid_limit",
                 f"limit must be a whole number from 1 to {EVENTS_MAX_LIMIT}",
             )
-        _, _, events = self._read_run(run_id, after_seq=after_seq, limit=limit + 1)
+        _, _, events = self._read_run(
+            run_id, after_seq=after_seq, limit=limit + 1, with_turns=False
+        )
         page = events[:limit]
         return {
             "run_id": run_id,
@@ -2857,11 +2878,16 @@ class RunStore:
         }
 
     def _read_run(
-        self, run_id: str, *, after_seq: int, limit: int | None
+        self, run_id: str, *, after_seq: int, limit: int | None, with_turns: bool
     ) -> tuple[sqlite3.Row, list[dict[str, object]], list[dict[str, object]]]:
-        """Read the run's row, its turns with their steers, and its events
-        after after_seq in seq order, at most limit of them, in one read
-        transaction."""
+        """Read the run's row, its events after after_seq in seq order, at
+        most limit of them, and with `with_turns` its turns and their steers,
+        in one read transaction.
+
+        A caller that answers with events alone asks for no turn: a stream
+        reads a page on every tick, so reading every turn and every steer of
+        the run for it is a cost that repeats per tick per stream (3C-A2-4).
+        """
         try:
             with self._read_conn() as conn:
                 row = conn.execute(
@@ -2869,16 +2895,24 @@ class RunStore:
                 ).fetchone()
                 if row is None:
                     raise RunError("run_not_found", "run was not found")
-                turn_rows = conn.execute(
-                    "SELECT * FROM turns WHERE run_id = ? ORDER BY seq", (run_id,)
-                ).fetchall()
-                steer_rows = conn.execute(
-                    """
-                    SELECT turn_id, seq, state, reason
-                    FROM steers WHERE run_id = ? ORDER BY seq
-                    """,
-                    (run_id,),
-                ).fetchall()
+                turn_rows = (
+                    conn.execute(
+                        "SELECT * FROM turns WHERE run_id = ? ORDER BY seq", (run_id,)
+                    ).fetchall()
+                    if with_turns
+                    else []
+                )
+                steer_rows = (
+                    conn.execute(
+                        """
+                        SELECT turn_id, seq, state, reason
+                        FROM steers WHERE run_id = ? ORDER BY seq
+                        """,
+                        (run_id,),
+                    ).fetchall()
+                    if with_turns
+                    else []
+                )
                 event_rows = conn.execute(
                     """
                     SELECT seq, turn_id, type, created_at, payload_json
