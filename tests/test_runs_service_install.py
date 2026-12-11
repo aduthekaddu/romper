@@ -170,8 +170,10 @@ def run_installer(
     if (tmp_path / "runtime-by-stub").exists():
         shutil.rmtree(tmp_path / "runtime", ignore_errors=True)
         (tmp_path / "runtime-by-stub").unlink()
-    # The MCP step creates /var/log/romper before this one runs.
+    # The MCP step creates /var/log/romper and /etc/romper/secrets before
+    # this one runs.
     (tmp_path / "varlog").mkdir(exist_ok=True)
+    (tmp_path / "etc" / "secrets").mkdir(parents=True, exist_ok=True)
     # The kernel's list of loaded AppArmor profiles, in its own format: the
     # name, then the mode in brackets.
     profiles = tmp_path / "profiles"
@@ -205,6 +207,10 @@ def run_installer(
             "audit=/var/log/romper/runs-audit.jsonl",
             f"audit={tmp_path}/varlog/runs-audit.jsonl",
         )
+        .replace(
+            "tokens=/etc/romper/secrets/runs-tokens",
+            f"tokens={tmp_path}/etc/secrets/runs-tokens",
+        )
         .replace("romper=/opt/romper/bin/romper", f"romper={romper}")
         .replace("bwrap=/usr/bin/bwrap", f"bwrap={bwrap}")
         .replace(
@@ -226,6 +232,7 @@ def run_installer(
         line for line in program.splitlines() if not line.lstrip().startswith("#")
     )
     for outside in (
+        "/etc/romper",
         "/opt/romper",
         "/usr/bin/bwrap",
         "/var/lib/romper",
@@ -279,6 +286,39 @@ def test_runs_install_creates_traverse_only_owned_state_and_waits_for_ready(tmp_
         probe(tmp_path),
         "romper run serve enable",
     ]
+
+
+def test_runs_install_creates_and_records_the_run_token_store(tmp_path):
+    """Setup leaves the run token directory there, empty, and recorded.
+
+    `romper run token add` makes the directory itself on a host that has
+    none, with the same owner and mode, but no ownership record then covers
+    it, and the uninstaller and the host comparator both read that record to
+    tell what romper made.
+    """
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    tokens = tmp_path / "etc" / "secrets" / "runs-tokens"
+    assert tokens.is_dir() and not tokens.is_symlink()
+    assert oct(tokens.stat().st_mode & 0o777) == "0o700"
+    assert sorted(path.name for path in tokens.iterdir()) == []
+    assert str(tokens) in (tmp_path / "owned").read_text().splitlines()
+    assert f"install root:root -d -m 0700 {tokens}" in calls(tmp_path)
+
+
+def test_runs_install_refuses_a_token_store_romper_did_not_create(tmp_path):
+    """A directory at that path with no record of romper's is somebody
+    else's, and setup refuses rather than take a bearer store over."""
+    tokens = tmp_path / "etc" / "secrets" / "runs-tokens"
+    tokens.mkdir(parents=True)
+    tokens.chmod(0o700)
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 1
+    assert "romper did not create it" in result.stderr
+    assert str(tokens) not in (tmp_path / "owned").read_text().splitlines()
 
 
 def probe(tmp_path: Path) -> str:
