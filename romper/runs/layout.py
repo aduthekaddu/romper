@@ -109,6 +109,7 @@ _HOST_RESOLV_CONF_PARTS = ("run", "systemd", "resolve", "resolv.conf")
 # caller reads the path it uses from its own layout.
 HOST_SECRETS_DIR = Path("/").joinpath(*_HOST_SECRETS_PARTS, RUNS_SECRETS_DIR)
 HOST_SETTINGS = Path("/").joinpath(*_HOST_SETTINGS_PARTS)
+HOST_TOKENS_DIR = Path("/").joinpath(*_HOST_TOKENS_PARTS)
 HOST_HTTP_SOCKET = Path("/").joinpath(*_HOST_RUNTIME_PARTS, HTTP_SOCKET)
 HOST_WEBHOOK_KEY = Path("/").joinpath(*_HOST_WEBHOOK_KEY_PARTS)
 HOST_IP_BINARY = Path("/").joinpath(*_HOST_IP_PARTS)

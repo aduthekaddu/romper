@@ -15,6 +15,9 @@ from runs_host_proof import (
     LOCK_TAKEN,
     LOCK_TARGET,
     PROBE_TARGETS,
+    RUN_PUBLISHED_PORT,
+    RUN_RESERVED_PORT,
+    RUN_SERVE_TARGET,
     WRITABLE_MOUNTS,
     WRITABLE_TARGET,
     HostError,
@@ -22,8 +25,70 @@ from runs_host_proof import (
     is_active,
     new_listeners,
     probe_verdict,
+    serve_record_verdict,
+    service_listener_verdict,
     split_cli_output,
 )
+
+TAILNET = ["100.64.0.1", "fd7a:115c::1"]
+PUBLISHED = [
+    f"tcp {TAILNET[0]}:{RUN_PUBLISHED_PORT}",
+    f"tcp [{TAILNET[1]}]:{RUN_PUBLISHED_PORT}",
+]
+SERVE_RECORD = {
+    "hostname": "HOSTNAME.example.com",
+    "port": RUN_PUBLISHED_PORT,
+    "target": RUN_SERVE_TARGET,
+}
+
+
+def test_serve_record_verdict_passes_the_entry_romper_owns() -> None:
+    assert serve_record_verdict(SERVE_RECORD)[0] is True
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {},
+        None,
+        "unix:/run/romper-runs/http.sock",
+        {**SERVE_RECORD, "hostname": ""},
+        {**SERVE_RECORD, "hostname": "localhost"},
+        {**SERVE_RECORD, "port": 8443},
+        {**SERVE_RECORD, "port": str(RUN_PUBLISHED_PORT)},
+        {**SERVE_RECORD, "target": "unix:/run/romper-mcp/http.sock"},
+        {"hostname": SERVE_RECORD["hostname"], "port": RUN_PUBLISHED_PORT},
+    ],
+)
+def test_serve_record_verdict_fails_what_it_must_not_accept(record: object) -> None:
+    assert serve_record_verdict(record)[0] is False
+
+
+def test_service_listener_verdict_passes_a_tailnet_only_listener() -> None:
+    assert (
+        service_listener_verdict(["tcp 127.0.0.1:8782", *PUBLISHED], TAILNET)[0] is True
+    )
+
+
+@pytest.mark.parametrize(
+    "listeners",
+    [
+        # Nothing published: the endpoint a client is given answers nowhere.
+        ["tcp 127.0.0.1:8782"],
+        # The reserved port must stay unused, whoever holds it.
+        [*PUBLISHED, f"tcp 127.0.0.1:{RUN_RESERVED_PORT}"],
+        [*PUBLISHED, f"tcp 0.0.0.0:{RUN_RESERVED_PORT}"],
+        # A wildcard answers off the tailnet too, so it is not the entry.
+        [f"tcp 0.0.0.0:{RUN_PUBLISHED_PORT}"],
+        [f"tcp [::]:{RUN_PUBLISHED_PORT}"],
+        # One address of this host that the tailnet does not hold.
+        [*PUBLISHED, f"tcp 127.0.0.1:{RUN_PUBLISHED_PORT}"],
+    ],
+)
+def test_service_listener_verdict_fails_what_it_must_not_accept(
+    listeners: list[str],
+) -> None:
+    assert service_listener_verdict(listeners, TAILNET)[0] is False
 
 
 def _targets(count: int = PROBE_TARGETS) -> list[dict[str, object]]:

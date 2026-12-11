@@ -30,6 +30,7 @@ from romper.runs.errors import error_body
 from romper.runs.layout import (
     HOST_SECRETS_DIR,
     HOST_SETTINGS,
+    HOST_TOKENS_DIR,
     HOST_WEBHOOK_KEY,
     RunsLayout,
     RunsMode,
@@ -495,9 +496,10 @@ def _register_token(actions) -> None:
         "token",
         help="[host] Add, list or revoke a run service token.",
         description=(
-            "[host] Manage the bearer tokens that reach the run service. They "
-            "are a store of their own: a run token drives no desktop tool, and "
-            "a desktop MCP token reaches no run."
+            "[host] Manage the bearer tokens that reach the run service. One "
+            f"record per token lives in {HOST_TOKENS_DIR}, a store of its own: "
+            "a run token drives no desktop tool, and a desktop MCP token "
+            "reaches no run."
         ),
     )
     token_actions = token.add_subparsers(

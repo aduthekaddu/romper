@@ -27,6 +27,7 @@
 - The `romper-web` service, its protected loopback port, the host-only `romper-usage` service and timer, and the usage ledger under `/var/lib/romper/usage`. The existing Tailscale entry also carries usage sync. Uninstall preserves the ledger.
 - With `[notify]`, the root `romper-notify` service and its Unix socket in `/run/romper-notify`. The ntfy topic and token stay in `/etc/romper/secrets`. Uninstall removes the service and keeps the secrets.
 - The root `romper-runs` service, which owns coding runs, and its lock in `/run/romper-runs`. Runs live in `/var/lib/romper/runs`, owned by `root` with group `romper-run` and mode 0710: a run worker passes through it to the two directories of its own run and cannot list any other run. The runs database, the snapshot repositories, the locks and the audit log `/var/log/romper/runs-audit.jsonl` stay readable by root alone. Setup stops the daemon before it replaces romper's code, which interrupts the runs going at the time, and starts it again at the end. systemd creates `/run/romper-runs` with the service and deletes it with everything in it on the next stop, so setup stops when anything is already at that path: remove it, then run setup again. Setup and uninstall also stop when systemd will not say whether the daemon is still running, because it may still own the runs. Each run's worker runs in its own transient scope, `romper-run-<run id>-<turn>.scope`, bound to the service and ordered before it, as the `romper-run` account inside the sandbox copy below. The two directories the worker writes, `worktree` and `home`, belong to that account; nothing else of the run does. A stop, a restart and a crash recovery each signal that one scope by name. `romper run create --agent codex` runs romper's bundled Codex fixture, never a vendor coding CLI. Uninstall stops the daemon and removes the service; it keeps the runs and the audit log.
+- The run service inside that daemon, which answers over the tailnet. It listens on the root-private Unix socket `/run/romper-runs/http.sock`, mode 0600 in a directory only root can enter, and setup publishes one owned Tailscale Serve entry for it on `ports.runs_https`, 8445 by default. The record of that entry is `/etc/romper/runs-serve.json`, with `runs-serve.lock` beside it, and uninstall removes the entry it recorded and both files. `ports.runs`, 8786 by default, is reserved and nothing listens on it: the number keeps a display stream off it and the firewall table already protects it. Run token records live in `/etc/romper/secrets/runs-tokens`, owned by root with mode 0700, and the webhook signing key in `/etc/romper/secrets/runs-webhook.key`, mode 0600. Uninstall keeps the token records and removes the key with romper's other secrets. See [Drive runs over the tailnet](#drive-runs-over-the-tailnet).
 - One credential per coding agent, under `/etc/romper/secrets/runs/`, owned by root with mode 0600. `[host] sudo romper run credential set codex` asks for the value at a prompt and shows nothing as you type it. `[host] sudo romper run credential status codex` prints `api_key`, `account` or `absent`, never the value. `[host] sudo romper run credential clear codex` stores an empty credential, so no later worker or readiness check receives the one it replaces; a turn already running keeps the copy it holds until it ends, so stop the runs or revoke the key at the provider when you need an immediate cut. The audit log records the action, the agent and the kind, never the value. Uninstall removes the credential with romper's other secrets.
 - A readiness report per coding agent. `[host] sudo romper run agents` prints, for each agent, the worker its runs would use, the version of the binary behind it, which kind of credential this host holds, and either `ready` or every prerequisite that is missing. With no `[runs.agents.AGENT]` table an agent runs romper's bundled fixture and is always ready. With `worker = "codex"` its runs would use the agent's own CLI, which needs a romper adapter for it, the binary the app catalog pins with the digest it pins, a stored credential, a worker egress plan the loaded rules enforce, and a handshake with the agent inside the run sandbox. Nothing in the report reaches the network, and no part of a credential is printed. `romper run create` asks the same question, without the handshake, and refuses `agent_not_ready` before it stores anything. This version of romper has no Codex adapter, so `codex` on its own worker always reports `adapter_unavailable`.
 - The `bubblewrap` package, which runs each run's worker in a sandbox, and a copy of it at `/opt/romper/libexec/romper-run-bwrap`, owned by `root` with group `romper-run` and mode 0750. A third AppArmor profile, `romper-run-bwrap`, lets that copy alone create user namespaces, so only root and `romper-run` can reach the grant. Setup stops when the installed bubblewrap has no `--bind-fd` option, because without it a run's directories cannot be mounted safely. It stops as well when another file in `/etc/apparmor.d` names the `romper-run-bwrap` profile, because AppArmor keeps one policy per profile name and the policy loaded under that name could be that file's: rename the profile in that file, then run setup again. The copy stays as it is until the next setup, so a bubblewrap security update reaches it only when you run setup again. Uninstall unloads and removes the profile and the copy and keeps the package.
@@ -50,3 +51,72 @@ bash remote/host-diff.sh compare before.txt after.txt deps.txt expected.txt
 ```
 
 `compare` exits 1 when Tailscale Serve changed. An owned Serve entry shows up as an unexpected `tailscale-serve` line. Read that line and confirm it is the entry romper recorded. Every other added or removed line must be a unit, package, firewall table, or socket romper owns. A second unexpected Serve line is a failure.
+
+## Drive runs over the tailnet
+
+The run service answers at `https://TAILNET_HOST:8445` for a client that is on the same tailnet and holds a run token. REST routes are under `/v1`, and the same actions are MCP tools at `/mcp`. Nothing listens on a TCP port of the host: Tailscale Serve reaches the service through its root-private socket, and the service is never added to the Cloudflare Tunnel.
+
+### Give a client a run token
+
+Run tokens are their own store. A run token drives no desktop tool, and a desktop MCP token reaches no run.
+
+```sh
+# [host]
+sudo romper run token add claude-mac --scope runs:read,runs:create,runs:steer --repo scratch
+sudo romper run token list
+sudo romper run token revoke claude-mac
+```
+
+`add` prints the bearer once and refuses redirected input or output, so no file and no log keeps it. The record holds only the bearer's SHA-256 digest, so a lost bearer is replaced, never read back. `list` shows each name with its scopes and repositories, never a digest. `revoke` takes effect on the token's next request and closes an open event stream within a second. `--all` revokes every run token.
+
+`--repo` is a comma list of the `[runs.repos.SLUG]` names this token may reach, and there is no wildcard. `--scope` is a comma list of these five.
+
+| Scope | What it allows |
+| --- | --- |
+| `runs:read` | List and read runs, read their events, and read a settled run's diff. The diff and the events carry the repository's code. |
+| `runs:create` | Start a run, and start a settled one again with one more turn. |
+| `runs:steer` | Queue one more turn of a run, steer the turn it runs now, and interrupt that turn. |
+| `runs:stop` | Stop a run, and interrupt the turn it runs now. |
+| `runs:publish` | Nothing yet. It is accepted so a token written today needs no change when publishing arrives. |
+
+### Tools a run client gets
+
+A token holding every scope sees these ten tools at `/mcp`. Each one takes `run_id` unless the table says otherwise, and each is judged by the same scope its REST route is.
+
+| Tool | Arguments | What it does |
+| --- | --- | --- |
+| `run_create` | `repo`, `agent`, `prompt`, `idempotency_key` | Queue a run of one approved repository and answer at once. |
+| `run_list` | `repo`, `state` | List the runs this token may see, newest first. |
+| `run_get` | `run_id` | Read one run with its turns and its events. |
+| `run_events` | `run_id`, `after_seq`, `limit` | Read one page of a run's events, from a cursor. |
+| `run_diff` | `run_id` | Read the file changes and patch of a settled run. |
+| `run_message` | `run_id`, `prompt`, `delivery`, `idempotency_key` | Queue one more turn, or steer the turn running now. |
+| `run_steer` | `run_id`, `prompt`, `idempotency_key` | Steer the turn a run is running now. |
+| `run_resume` | `run_id`, `prompt`, `idempotency_key` | Start a settled run again with one more turn. |
+| `run_interrupt` | `run_id` | End the turn a run is running now. |
+| `run_stop` | `run_id` | Stop a run and let it settle. |
+
+There is no streaming tool. A tool client follows a run by calling `run_events` again with the `next_cursor` of the last page it read as its `after_seq`, while `has_more` is true and until the run settles. A client that wants the live stream asks the REST route `GET /v1/runs/ID/events` for `text/event-stream` and resumes it with `Last-Event-ID`. A tool client sends no headers either, so the replay key is the `idempotency_key` argument instead of the `Idempotency-Key` header.
+
+### Publish and remove the endpoint
+
+```sh
+# [host]
+sudo romper run serve status
+sudo romper run serve enable
+sudo romper run serve disable
+```
+
+Setup publishes the entry itself once the socket answers, so these are for repairing or removing it. `enable` refuses a port another Serve entry holds. `disable` removes only the entry romper recorded and leaves every other one alone, the desktop MCP entry included. `status` prints the endpoint, whether it is published, and the port it read from the settings. Each takes `--json`.
+
+### Send run events to a receiver
+
+With `[runs.webhooks]` set in `romper.toml`, romper posts one signed HTTPS request per run event you asked for. Nothing is queued until both a destination and a key exist.
+
+```sh
+# [host]
+sudo romper run webhook key rotate
+sudo romper run webhook status
+```
+
+`key rotate` prints one new signing key and refuses redirected input or output. Give the receiver the new key before the next event goes out: every later delivery is signed with it. `status` prints whether a destination and a key are configured, how many deliveries are pending, delivered and failed, and why the last failure failed. It never prints the key or the destination's path. Read [the threat model](threat-model.md) for what leaves the host and what a receiver must check.

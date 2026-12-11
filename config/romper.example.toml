@@ -76,6 +76,10 @@ install = "all"
 # Optional coding runs. A turn that runs longer than turn_timeout minutes (1 to
 # 1440, 120 when unset) is interrupted, and the turns queued behind it are
 # cancelled.
+# With a repository approved below, the run service also answers on the tailnet
+# at ports.runs_https, through a socket only root can reach. The tokens that
+# reach it are not settings: make one in a private terminal with
+# [host] sudo romper run token add NAME --scope LIST --repo LIST.
 # [runs]
 # turn_timeout = 120
 #
