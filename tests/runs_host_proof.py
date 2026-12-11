@@ -1000,8 +1000,8 @@ def check_run_service(proof: Proof, accounts: dict[str, int]) -> None:
         ],
     )
     root = (accounts["root_uid"], accounts["root_gid"])
-    # The token store appears when `run token add` first runs, so on a host
-    # with no client yet this check belongs after the plan's step 4.
+    # Setup creates the token store, empty, so this reads it back where the
+    # plan's step 2 puts it, before any token is added.
     for path, mode, kind in (
         (RUN_SERVICE_RUNTIME, "0o700", "dir"),
         (RUN_TOKENS_DIR, "0o700", "dir"),

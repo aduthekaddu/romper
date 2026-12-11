@@ -13,6 +13,7 @@ set -euo pipefail
 source "$ROMPER_REMOTE/lib.sh"
 
 state=/var/lib/romper/runs
+tokens=/etc/romper/secrets/runs-tokens
 audit=/var/log/romper/runs-audit.jsonl
 runtime=/run/romper-runs
 romper=/opt/romper/bin/romper
@@ -40,6 +41,21 @@ if [[ -e $state || -L $state ]]; then
 fi
 install -d -o root -g romper-run -m 0710 "$state"
 own "$state"
+
+# The run service's bearer tokens, empty until the operator adds one.
+#
+# `romper run token add` creates this directory itself on a host that has
+# none, with the same owner and mode, but nothing then records that romper
+# made it, and that record is what the uninstaller and the host comparator
+# read. So setup makes it, under the same two checks as the state directory
+# above: a path romper did not record is somebody else's, and a bearer store
+# is the last thing to take over.
+if [[ -e $tokens || -L $tokens ]]; then
+  owned "$tokens" || die "$tokens exists but romper did not create it."
+  plain_dir "$tokens" || die "$tokens must be a regular directory."
+fi
+install -d -o root -g root -m 0700 "$tokens"
+own "$tokens"
 
 # The MCP step created /var/log/romper, root-owned and 0700, before this one.
 if [[ -e $audit || -L $audit ]]; then
