@@ -82,6 +82,10 @@ install = "all"
 # [host] sudo romper run token add NAME --scope LIST --repo LIST.
 # [runs]
 # turn_timeout = 120
+# max_concurrent = 2
+#
+# Both concurrency limits take whole numbers from 1 to 16. Starting, running
+# and stopping runs each use a slot. Each agent's queue starts in arrival order.
 #
 # Each [runs.repos.SLUG] table approves one repository on
 # the host that runs may start from, with the full ref each run checks out.
@@ -117,8 +121,13 @@ install = "all"
 # so the two keys go together.
 # [runs.agents.codex]
 # worker = "fixture"
+# max_concurrent = 1
 # binary = "/opt/codex/codex"
 # binary_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+# Set each agent's limit at or below the global limit.
+# For a queued run, [host] romper run show RUN_ID --json reports how many
+# runs of that agent are ahead and which limit, if any, is full. With
+# --local-root, pass the daemon's --config if it sets custom limits.
 
 # Where romper posts a signed request for each run event you asked for. One
 # destination, https only, with a host and no query or fragment. Each request

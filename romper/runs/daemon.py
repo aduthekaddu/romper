@@ -1023,7 +1023,7 @@ def serve(layout: RunsLayout, config: RunsConfig) -> int:
     lock_fd = layout.open_daemon_lock(create=True)
     try:
         _take_lock(lock_fd)
-        runs = store.RunStore(layout)
+        runs = store.RunStore(layout, scheduler=config)
         runs.prepare_store()
         audit = RunsAudit(layout)
         shutdown = Shutdown(SHUTDOWN_BUDGET_SECONDS)

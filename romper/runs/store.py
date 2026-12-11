@@ -13,11 +13,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal, TypedDict
 
 from romper.runs import (
     LOCAL_CLI,
     THREAD_MISSING,
     RunError,
+    RunsConfig,
     check_idempotency_key,
     transitions,
     usage,
@@ -918,6 +920,40 @@ ACTIVE_RUN_QUERY = f"""
 """
 
 
+class QueueStatus(TypedDict):
+    position: int
+    blocked_by: Literal["agent_limit", "global_limit"] | None
+
+
+def _queue_status(
+    conn: sqlite3.Connection, run_id: str, config: RunsConfig
+) -> QueueStatus | None:
+    row = conn.execute(
+        """
+        WITH active AS (
+            SELECT agent FROM runs WHERE state IN ('starting', 'running', 'stopping')
+        )
+        SELECT waiting.agent,
+               (SELECT COUNT(*) FROM active) AS global_active,
+               (SELECT COUNT(*) FROM active WHERE agent = waiting.agent) AS agent_active,
+               (SELECT COUNT(*) FROM runs AS earlier
+                WHERE earlier.state = 'queued' AND earlier.agent = waiting.agent
+                  AND earlier.rowid < waiting.rowid) AS position
+        FROM runs AS waiting
+        WHERE waiting.run_id = ? AND waiting.state = 'queued'
+        """,
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    blocked_by: Literal["agent_limit", "global_limit"] | None = None
+    if row["agent_active"] >= config.agent(row["agent"]).max_concurrent:
+        blocked_by = "agent_limit"
+    elif row["global_active"] >= config.max_concurrent:
+        blocked_by = "global_limit"
+    return {"position": int(row["position"]), "blocked_by": blocked_by}
+
+
 def _active_run(row: sqlite3.Row) -> ActiveRun:
     return ActiveRun(
         run_id=str(row["run_id"]),
@@ -1552,8 +1588,11 @@ def _insert_event(
 
 
 class RunStore:
-    def __init__(self, layout: RunsLayout) -> None:
+    def __init__(
+        self, layout: RunsLayout, *, scheduler: RunsConfig | None = None
+    ) -> None:
         self.layout = layout
+        self._scheduler = scheduler
 
     @property
     def _host(self) -> bool:
@@ -2048,8 +2087,16 @@ class RunStore:
         return None if row is None else _active_run(row)
 
     def claim_run(self, run_id: str) -> RunClaim | None:
-        """Move a queued daemon run to starting. None if it is no longer queued."""
+        """Move the first eligible run of its agent to starting."""
         with self._write_tx() as conn:
+            if self._scheduler is not None:
+                queue = _queue_status(conn, run_id, self._scheduler)
+                if (
+                    queue is None
+                    or queue["blocked_by"] is not None
+                    or queue["position"]
+                ):
+                    return None
             view = _read_view(conn, run_id)
             outcome = transitions.apply(view, transitions.RunClaimed())
             if isinstance(outcome, Refusal):
@@ -3213,14 +3260,21 @@ class RunStore:
             has_more=len(rows) > limit,
         )
 
-    def show_run(self, run_id: str) -> dict[str, object]:
-        row, turns, events = self._read_run(run_id, after_seq=0, limit=None)
-        return {
+    def show_run(
+        self, run_id: str, *, queue_config: RunsConfig | None = None
+    ) -> dict[str, object]:
+        row, turns, events, queue = self._read_run(
+            run_id, after_seq=0, limit=None, queue_config=queue_config
+        )
+        result = {
             **_serialize_run(row),
             "turns": turns,
             "last_verified_revision": _last_verified_revision(turns),
             "events": events,
         }
+        if queue is not None:
+            result["queue"] = queue
+        return result
 
     def events_page(
         self,
@@ -3239,7 +3293,7 @@ class RunStore:
                 "invalid_limit",
                 f"limit must be a whole number from 1 to {EVENTS_MAX_LIMIT}",
             )
-        _, _, events = self._read_run(run_id, after_seq=after_seq, limit=limit + 1)
+        _, _, events, _ = self._read_run(run_id, after_seq=after_seq, limit=limit + 1)
         page = events[:limit]
         return {
             "run_id": run_id,
@@ -3249,8 +3303,18 @@ class RunStore:
         }
 
     def _read_run(
-        self, run_id: str, *, after_seq: int, limit: int | None
-    ) -> tuple[sqlite3.Row, list[dict[str, object]], list[dict[str, object]]]:
+        self,
+        run_id: str,
+        *,
+        after_seq: int,
+        limit: int | None,
+        queue_config: RunsConfig | None = None,
+    ) -> tuple[
+        sqlite3.Row,
+        list[dict[str, object]],
+        list[dict[str, object]],
+        QueueStatus | None,
+    ]:
         """Read the run's row, its turns with their steers, and its events
         after after_seq in seq order, at most limit of them, in one read
         transaction."""
@@ -3261,6 +3325,11 @@ class RunStore:
                 ).fetchone()
                 if row is None:
                     raise RunError("run_not_found", "run was not found")
+                queue = (
+                    _queue_status(conn, run_id, queue_config)
+                    if queue_config is not None and row["state"] == "queued"
+                    else None
+                )
                 turn_rows = conn.execute(
                     "SELECT * FROM turns WHERE run_id = ? ORDER BY seq", (run_id,)
                 ).fetchall()
@@ -3307,6 +3376,7 @@ class RunStore:
                 for turn in turn_rows
             ],
             [_serialize_event(event) for event in event_rows],
+            queue,
         )
 
     def stream_batch(self, run_id: str, *, after_seq: int, limit: int) -> StreamBatch:

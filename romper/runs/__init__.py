@@ -25,6 +25,9 @@ MAX_PROMPT_BYTES = 64 * 1024
 DEFAULT_TURN_TIMEOUT_MINUTES = 120
 MIN_TURN_TIMEOUT_MINUTES = 1
 MAX_TURN_TIMEOUT_MINUTES = 1440
+DEFAULT_MAX_CONCURRENT = 2
+DEFAULT_AGENT_MAX_CONCURRENT = 1
+MAX_CONCURRENCY_LIMIT = 16
 REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 # A cursor or a limit as a caller wrote it: ASCII digits, no sign, no spaces.
@@ -137,6 +140,7 @@ class AgentConfig:
     worker: str = FIXTURE_WORKER
     binary: Path | None = None
     binary_sha256: str | None = None
+    max_concurrent: int = DEFAULT_AGENT_MAX_CONCURRENT
 
 
 @dataclass(frozen=True)
@@ -152,6 +156,7 @@ class RunsConfig:
     # The one destination signed event deliveries go to, when the config
     # names one. Nothing a client sends can reach this field.
     webhooks: "webhooks.WebhookConfig | None" = None
+    max_concurrent: int = DEFAULT_MAX_CONCURRENT
 
     def agent(self, name: str) -> AgentConfig:
         """What this config says about one agent, named or not."""
@@ -319,6 +324,7 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
     """
     if not isinstance(runs, dict) or "agents" not in runs:
         return {}
+    global_limit = _parse_max_concurrent(runs)
     agents = runs["agents"]
     if not isinstance(agents, dict) or not agents:
         raise RunError(
@@ -337,10 +343,20 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
             "worker",
             "binary",
             "binary_sha256",
+            "max_concurrent",
         }:
             raise RunError(
                 "invalid_config",
-                f"[{key}] may set only worker, binary and binary_sha256",
+                f"[{key}] may set only worker, binary, binary_sha256 and "
+                "max_concurrent",
+            )
+        limit_key = f"{key}.max_concurrent"
+        max_concurrent = _concurrency_limit(
+            section.get("max_concurrent", DEFAULT_AGENT_MAX_CONCURRENT), limit_key
+        )
+        if max_concurrent > global_limit:
+            raise RunError(
+                "invalid_config", f"{limit_key} must not exceed runs.max_concurrent"
             )
         worker = section.get("worker", FIXTURE_WORKER)
         if worker not in WORKERS:
@@ -372,8 +388,28 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
             worker=str(worker),
             binary=None if binary is None else Path(str(binary)),
             binary_sha256=None if digest is None else str(digest),
+            max_concurrent=max_concurrent,
         )
     return parsed
+
+
+def _concurrency_limit(value: object, key: str) -> int:
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or not 1 <= value <= MAX_CONCURRENCY_LIMIT
+    ):
+        raise RunError(
+            "invalid_config",
+            f"{key} must be a whole number from 1 to {MAX_CONCURRENCY_LIMIT}",
+        )
+    return value
+
+
+def _parse_max_concurrent(runs: dict[str, object]) -> int:
+    return _concurrency_limit(
+        runs.get("max_concurrent", DEFAULT_MAX_CONCURRENT), "runs.max_concurrent"
+    )
 
 
 def parse_turn_timeout(runs: dict[str, object]) -> int:
@@ -409,16 +445,18 @@ def parse_runs_table(runs: object) -> dict[str, RepoConfig]:
         "agents",
         "turn_timeout",
         "webhooks",
+        "max_concurrent",
     }:
         raise RunError(
             "invalid_config",
-            "[runs] may contain only turn_timeout, [runs.repos], [runs.egress], "
-            "[runs.agents] and [runs.webhooks]",
+            "[runs] may contain only turn_timeout, max_concurrent, [runs.repos], "
+            "[runs.egress], [runs.agents] and [runs.webhooks]",
         )
     parse_egress_table(runs)
     parse_webhooks_table(runs)
     parse_agents_table(runs)
     parse_turn_timeout(runs)
+    _parse_max_concurrent(runs)
     if "repos" not in runs:
         raise RunError(
             "invalid_config", "[runs.repos] must declare at least one repository"
@@ -878,6 +916,7 @@ def load_host_config(layout: "RunsLayout") -> RunsConfig:
         turn_timeout=parse_turn_timeout(data["runs"]),
         agents=parse_agents_table(data["runs"]),
         webhooks=_webhooks(data["runs"]),
+        max_concurrent=_parse_max_concurrent(data["runs"]),
     )
 
 
@@ -925,6 +964,7 @@ def load_local_config(
         turn_timeout=parse_turn_timeout(runs),
         agents=parse_agents_table(runs),
         webhooks=_webhooks(runs),
+        max_concurrent=_parse_max_concurrent(runs),
     )
 
 

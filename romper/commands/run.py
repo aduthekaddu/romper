@@ -143,6 +143,11 @@ def register(subparsers) -> None:
         description="[host] Show a fixture run.",
     )
     show.add_argument("run_id", metavar="RUN_ID", help="run identifier")
+    show.add_argument(
+        "--config",
+        type=Path,
+        help=f"{CONFIG_HELP}, used for queue limits in JSON (defaults if omitted)",
+    )
     _add_local_root(show)
     show.add_argument("--json", action="store_true", help="print JSON")
     show.set_defaults(run=run)
@@ -867,7 +872,15 @@ def run(args: argparse.Namespace) -> int:
             if not valid_run_id(args.run_id):
                 raise RunError("invalid_run_id", "run id is invalid")
             layout = _open_layout(args)
-            result = LocalRunManager(layout).show(args.run_id)
+            if args.json:
+                config = (
+                    RunsConfig(repos={}, sandbox=None)
+                    if args.local_root is not None and args.config is None
+                    else _load_config(args, layout)
+                )
+                result = RunStore(layout).show_run(args.run_id, queue_config=config)
+            else:
+                result = LocalRunManager(layout).show(args.run_id)
             return _emit_result(result, as_json=args.json)
 
         if args.action == "events":
