@@ -156,7 +156,8 @@ def _agent_report(
             agent=agent,
             worker=setting.worker,
             version=None,
-            credential=_credential_kind(layout, agent),
+            # Which kind it holds, if any; the fixture needs none.
+            credential=_credential(layout, agent)[0],
             reasons=(),
         )
     reasons: list[Reason] = [
@@ -187,15 +188,6 @@ def _agent_report(
         credential=credential,
         reasons=tuple(reasons),
     )
-
-
-def _credential_kind(layout: RunsLayout, agent: str) -> str:
-    """Which kind of credential this root holds, for a report that does not
-    depend on one."""
-    try:
-        return credentials.read_credential(layout, agent).status
-    except RunError:
-        return "absent"
 
 
 def _credential(layout: RunsLayout, agent: str) -> tuple[str, Reason | None]:
