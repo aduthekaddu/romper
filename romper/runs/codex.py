@@ -172,9 +172,9 @@ def recorded_method(method: str) -> str:
 
     The worker writes this string, and a frame holds up to a mebibyte of it.
     Without this the record is a place for a worker to store its own text
-    (3C-B-3). An unknown method is already reported by `kind` and by the
-    request's digest, so a name romper will not keep costs a reader nothing it
-    could act on.
+    (3C-B-3). A record whose name romper drops still says what kind of request
+    it was and carries the request's digest, so a reader loses nothing it could
+    act on.
     """
     if 0 < len(method) <= MAX_METHOD_LENGTH and set(method) <= METHOD_CHARS:
         return method
