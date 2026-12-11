@@ -1846,6 +1846,7 @@ def test_show_uses_coherent_read_snapshot(
         "snapshot_status": "verified",
         "revision_sha": revision_sha,
         "tree_sha": tree_sha,
+        "events_dropped": 0,
     }
     completed_event_times = [
         _parse_utc(event.get("created_at")) for event in completed_events
@@ -2263,6 +2264,7 @@ def test_create_idempotency_replay_and_conflict(
         "snapshot_status": "verified",
         "revision_sha": revision_sha,
         "tree_sha": tree_sha,
+        "events_dropped": 0,
     }
     event_times = [_parse_utc(row["created_at"]) for row in event_rows]
     assert event_times == sorted(event_times)
@@ -3487,6 +3489,7 @@ def test_local_lifecycle_review_stop_drains_fixture_and_child_before_snapshot(
         "snapshot_status": "verified",
         "revision_sha": revision_sha,
         "tree_sha": tree_sha,
+        "events_dropped": 0,
     }
 
     db_path = runs_env.state_dir / "runs.sqlite3"

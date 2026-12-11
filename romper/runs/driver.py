@@ -39,6 +39,11 @@ WORKTREE_CHANGED = "worktree_changed"
 # How long one minute of `[runs] turn_timeout` is. The fault driver scales it
 # down, so no test waits a real minute.
 SECONDS_PER_MINUTE = 60.0
+# How many events one turn's worker may have stored (C19). Past it the event
+# is counted and dropped, and `run.finished` says how many were dropped. A
+# denial romper owes a record goes through `record_approval`, which this never
+# touches, so no approval record can be dropped.
+MAX_TURN_EVENTS = 5000
 
 
 class LaunchFailed(Exception):
@@ -223,6 +228,9 @@ def drive_turn(
     # ranks it above a stop, so the run reports what ended the turn.
     failure: str | None = None
     outcome = TurnOutcome.COMPLETED
+    # What this turn's worker had stored, and what the cap turned away.
+    events_stored = 0
+    events_dropped = 0
     try:
         session = codex.CodexFixtureSession.start(
             worktree=run_dir / WORKTREE,
@@ -263,6 +271,13 @@ def drive_turn(
             started = True
 
         def record_event(event_type: str, payload: dict[str, object]) -> None:
+            # C19: what the worker chose to send is capped per turn. Past the
+            # cap the event is counted and dropped, so a worker can fill
+            # neither the store nor the memory of this thread.
+            nonlocal events_stored, events_dropped
+            if events_stored >= MAX_TURN_EVENTS:
+                events_dropped += 1
+                return
             runs.append_event(
                 run_id=run_id,
                 turn_id=turn_id,
@@ -270,6 +285,7 @@ def drive_turn(
                 created_at=clock.now(),
                 payload=payload,
             )
+            events_stored += 1
 
         def record_approval(payload: dict[str, object]) -> None:
             # D8: this commit comes before the reply the session writes. A
@@ -355,6 +371,7 @@ def drive_turn(
                 finished_at=clock.now(),
                 turn_outcome=outcome,
                 failure=failure,
+                events_dropped=events_dropped,
                 before_commit=publish_refs,
             )
     return str(settled["state"])

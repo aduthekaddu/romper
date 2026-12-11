@@ -1260,13 +1260,18 @@ def _flood_line(line_bytes: int) -> None:
     sys.stdout.buffer.flush()
 
 
-def _flood_unterminated(total: int) -> None:
+def _flood_unterminated(total: int, stop_state: list[bool]) -> None:
     """One line with no newline at all, written 64 KiB at a time. Each write
     returns once romper and the pipe have accepted it, so the log says how far
-    romper read before it refused the line."""
+    romper read before it refused the line.
+
+    The writing stops on SIGTERM: romper discards what is still in the pipe
+    while it waits for this worker to exit, and bytes thrown away then are not
+    bytes it read as a frame.
+    """
     chunk = b"u" * FLOOD_WRITE_BYTES
     written = 0
-    while written < total:
+    while written < total and not stop_state[0]:
         part = chunk[: min(FLOOD_WRITE_BYTES, total - written)]
         sys.stdout.buffer.write(part)
         sys.stdout.buffer.flush()
@@ -1287,7 +1292,10 @@ def _run_flood(plan: dict[str, object], stop_state: list[bool]) -> int | None:
     """Send everything the marker asks for, then report what went out, so a
     test reads the counts from the worker itself. None lets the turn carry on;
     a number ends the worker with it, which is what an unterminated line does:
-    nothing it wrote after that could be read as a frame."""
+    nothing it wrote after that could be read as a frame.
+
+    A SIGTERM ends the flood where it stands and writes no report, so a test
+    sees from the report's absence that romper stopped this worker partway."""
     items = int(str(plan["items"]))
     messages = int(str(plan["messages"]))
     open_items = int(str(plan["open_items"]))
@@ -1297,6 +1305,8 @@ def _run_flood(plan: dict[str, object], stop_state: list[bool]) -> int | None:
     if int(str(plan["stderr_bytes"])):
         _flood_stderr(int(str(plan["stderr_bytes"])))
     for index in range(messages):
+        if stop_state[0]:
+            return 1
         _item_completed(
             {
                 "type": "agentMessage",
@@ -1306,6 +1316,8 @@ def _run_flood(plan: dict[str, object], stop_state: list[bool]) -> int | None:
         )
         frames += 1
     for index in range(items):
+        if stop_state[0]:
+            return 1
         item = _command_item(
             f"fixture-flood-item-{index}",
             command_pad=pad_bytes,
@@ -1315,6 +1327,8 @@ def _run_flood(plan: dict[str, object], stop_state: list[bool]) -> int | None:
         _item_completed(item)
         frames += 2
     for index in range(open_items):
+        if stop_state[0]:
+            return 1
         _item_started(_command_item(f"fixture-flood-open-{index}"))
         frames += 1
     _write_safe_file(
@@ -1332,7 +1346,7 @@ def _run_flood(plan: dict[str, object], stop_state: list[bool]) -> int | None:
     if int(str(plan["line_bytes"])):
         _flood_line(int(str(plan["line_bytes"])))
     if int(str(plan["unterminated_bytes"])):
-        _flood_unterminated(int(str(plan["unterminated_bytes"])))
+        _flood_unterminated(int(str(plan["unterminated_bytes"])), stop_state)
         return _wait_to_be_stopped(stop_state)
     return None
 

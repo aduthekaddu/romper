@@ -2125,12 +2125,18 @@ class RunStore:
         finished_at: str,
         turn_outcome: TurnOutcome = TurnOutcome.COMPLETED,
         failure: str | None = None,
+        events_dropped: int = 0,
         before_commit: Callable[[], None] | None = None,
     ) -> dict[str, object]:
         """Settle the turn the driver drove, with the snapshot it captured.
 
         `failure` is the code of a failure the driver found while the turn ran;
         the ranking puts it above a stop that arrived first.
+
+        `events_dropped` is how many of the worker's events this turn's cap
+        turned away (C19). Only a driver counts them, so only this settle
+        carries the count; the launch, recovery and shutdown settles write a
+        `run.finished` without it.
         """
         if not valid_sha40(revision_sha) or not valid_sha40(tree_sha):
             raise RunError("git_failed", "snapshot identifiers are invalid")
@@ -2169,6 +2175,7 @@ class RunStore:
                             "snapshot_status": "verified",
                             "revision_sha": revision_sha,
                             "tree_sha": tree_sha,
+                            "events_dropped": events_dropped,
                         },
                     )
                     for event_type in outcome.events
