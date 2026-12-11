@@ -690,7 +690,9 @@ def test_create_wait_reports_daemon_loss(runs_env: LocalRunsEnv, run_daemon) -> 
 
 
 @pytest.mark.parametrize(
-    "version", [0, 3], ids=["version_zero_with_tables", "unknown_version"]
+    "version",
+    [0, SCHEMA_VERSION + 1],
+    ids=["version_zero_with_tables", "unknown_version"],
 )
 def test_store_refuses_unknown_schema_version(
     runs_env: LocalRunsEnv, run_daemon, version: int
@@ -1122,7 +1124,7 @@ def test_daemon_starts_when_another_writer_creates_the_schema_first(
     # The other writer committed the current schema version right after this
     # daemon read the version of the new, empty store.
     assert _observer_lines(observer) == [
-        {"fault": "schema_race", "committed_version": 2}
+        {"fault": "schema_race", "committed_version": SCHEMA_VERSION}
     ], daemon.output()
     assert daemon.notify == "READY=1", daemon.output()
 
