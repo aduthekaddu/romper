@@ -32,8 +32,8 @@ from test_runs_queue_e2e import (
     _queue,
     _seed_gate,
     _settled,
-    _spawn_stop,
     _start,
+    _stop_in_background,
     _turn_states,
     _worktree,
 )
@@ -552,7 +552,7 @@ def test_stop_does_not_hide_an_approval_limit(
     )
     run_id = _gated_run(runs_env)
     _queue(runs_env, run_id, P2, 2)
-    stop = _spawn_stop(runs_env, run_id)
+    stop = _stop_in_background(runs_env, run_id)
     try:
         stopped = _finish_cli(stop)
     finally:

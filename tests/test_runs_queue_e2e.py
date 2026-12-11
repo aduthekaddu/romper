@@ -147,9 +147,19 @@ def _settled(runs_env: LocalRunsEnv, run_id: str) -> dict[str, object]:
     return _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES)
 
 
+def _stop_in_background(runs_env: LocalRunsEnv, run_id: str) -> subprocess.Popen[str]:
+    """Start a stop, which waits for the settle. The caller proves the stop
+    committed from the rows it wrote, not from the `stopping` state: a run the
+    driver fails straight after that commit has left the state before a poll
+    of `show` can read it."""
+    return _spawn_cli(runs_env, _run_id_args(runs_env, "stop", run_id))
+
+
 def _spawn_stop(runs_env: LocalRunsEnv, run_id: str) -> subprocess.Popen[str]:
-    """Start a stop, which waits for the settle, and wait for its commit."""
-    proc = _spawn_cli(runs_env, _run_id_args(runs_env, "stop", run_id))
+    """Start a stop and wait for its commit. Only for a run that stays
+    `stopping` until the test releases it; otherwise use
+    `_stop_in_background`."""
+    proc = _stop_in_background(runs_env, run_id)
     _wait_for_run_state(runs_env, run_id, STOPPING)
     return proc
 
