@@ -70,6 +70,7 @@ _WORKER_LOCK = "worker.lock"
 _RUNS_DIR = "runs"
 _LOGS_DIR = "logs"
 _USAGE_DIR = "usage"
+_TOKENS_DIR = "runs-tokens"
 _RESERVED_DIRS = frozenset({_LOGS_DIR, _STATE_DIR})
 # The host's own places, each relative to the layout's root, so that Tier 1 can
 # build the whole tree under a temporary directory. The installer creates all
@@ -79,6 +80,8 @@ _HOST_USAGE_PARTS = ("var", "lib", "romper", _USAGE_DIR)
 _HOST_LOGS_PARTS = ("var", "log", "romper")
 _HOST_RUNTIME_PARTS = ("run", "romper-runs")
 _HOST_SETTINGS_PARTS = ("etc", "romper", "romper.toml")
+# Beside the MCP token directory, never inside it.
+_HOST_TOKENS_PARTS = ("etc", "romper", "secrets", _TOKENS_DIR)
 # The bubblewrap copy B17 installs, and the cgroup tree a run scope lives in.
 _HOST_SANDBOX_PARTS = ("opt", "romper", "libexec", "romper-run-bwrap")
 _HOST_CGROUP_PARTS = ("sys", "fs", "cgroup")
@@ -403,6 +406,14 @@ class RunsLayout:
     def settings(self) -> Path:
         """The file a host run command reads its [runs] section from."""
         return self.root.joinpath(*_HOST_SETTINGS_PARTS)
+
+    @property
+    def tokens_dir(self) -> Path:
+        """Where the run service's bearer token records live. A host keeps
+        them with its other secrets; a local root keeps them in its state."""
+        if self.mode is RunsMode.HOST:
+            return self.root.joinpath(*_HOST_TOKENS_PARTS)
+        return self.state_dir / _TOKENS_DIR
 
     @property
     def sandbox_binary(self) -> Path:

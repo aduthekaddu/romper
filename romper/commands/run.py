@@ -23,7 +23,12 @@ from romper.runs import (
     valid_run_id,
 )
 from romper.runs.audit import RunsAudit, digest_text
-from romper.runs.layout import HOST_SECRETS_DIR, HOST_SETTINGS, RunsLayout
+from romper.runs.layout import (
+    HOST_SECRETS_DIR,
+    HOST_SETTINGS,
+    RunsLayout,
+    RunsMode,
+)
 from romper.runs.manager import CREATE_WAIT_TIMEOUT_SECONDS, LocalRunManager
 from romper.runs.store import (
     EVENTS_DEFAULT_LIMIT,
@@ -32,6 +37,7 @@ from romper.runs.store import (
     RUN_STATES,
     RunStore,
 )
+from romper.runs.tokens import SCOPES, RunsTokens
 from romper.runs.transitions import Action
 from romper.runs.worktree import DiffTooLargeError, read_snapshot_diff
 
@@ -378,6 +384,85 @@ def register(subparsers) -> None:
     )
     daemon_parser.set_defaults(run=run)
 
+    _register_token(actions)
+
+
+def _register_token(actions) -> None:
+    """`run token add|list|revoke`: the bearer tokens that reach the run
+    service, in their own store. A run token drives no desktop tool, and a
+    desktop MCP token reaches no run."""
+    token = actions.add_parser(
+        "token",
+        help="[host] Add, list or revoke a run service token.",
+        description=(
+            "[host] Manage the bearer tokens that reach the run service. They "
+            "are a store of their own: a run token drives no desktop tool, and "
+            "a desktop MCP token reaches no run."
+        ),
+    )
+    token_actions = token.add_subparsers(
+        dest="token_action", metavar="TOKEN_ACTION", required=True
+    )
+
+    add = token_actions.add_parser(
+        "add",
+        help="[host] Show one new run token in a private terminal.",
+        description=(
+            "[host] Write one token record and print its bearer once. The "
+            "record keeps only the bearer's SHA-256 digest, so a lost bearer is "
+            "replaced, never read back. Redirected input or output is refused, "
+            "so no file and no log captures the bearer. A name that is already "
+            "taken is refused and the record it names is left alone."
+        ),
+    )
+    add.add_argument("name", metavar="NAME", help="client name")
+    add.add_argument(
+        "--scope",
+        required=True,
+        metavar="LIST",
+        help=f"comma list of scopes, each one of {', '.join(sorted(SCOPES))}",
+    )
+    add.add_argument(
+        "--repo",
+        required=True,
+        metavar="LIST",
+        help=(
+            "comma list of approved repository slugs this token may reach; "
+            "there is no wildcard"
+        ),
+    )
+    add.add_argument("--config", type=Path, help=CONFIG_HELP)
+    _add_local_root(add)
+    add.add_argument("--json", action="store_true", help="print a refusal as JSON")
+    add.set_defaults(run=run)
+
+    listing = token_actions.add_parser(
+        "list",
+        help="[host] List run tokens with their scopes and repositories.",
+        description=(
+            "[host] List each run token by name with its scopes and its "
+            "repositories, never a digest. A record that breaks the format is "
+            "left out of the list and authenticates nothing."
+        ),
+    )
+    _add_local_root(listing)
+    listing.add_argument("--json", action="store_true", help="print JSON")
+    listing.set_defaults(run=run)
+
+    revoke = token_actions.add_parser(
+        "revoke",
+        help="[host] Revoke a run token on its next request.",
+        description=(
+            "[host] Remove one run token record, or every one with --all. The "
+            "desktop's MCP tokens live in another store and are untouched."
+        ),
+    )
+    revoke.add_argument("name", nargs="?", metavar="NAME", help="client name")
+    revoke.add_argument("--all", action="store_true", help="revoke every run token")
+    _add_local_root(revoke)
+    revoke.add_argument("--json", action="store_true", help="print JSON")
+    revoke.set_defaults(run=run)
+
 
 def _emit_error(error: RunError, *, as_json: bool) -> int:
     # Q12: a refusal that knows the run prints all of it as JSON in either
@@ -520,6 +605,66 @@ def _run_credential(args: argparse.Namespace, layout: RunsLayout) -> int:
         else credentials.clear_credential(layout, args.agent)
     )
     return _emit_credential(args.agent, stored, as_json=args.json)
+
+
+def _open_tokens(layout: RunsLayout) -> RunsTokens:
+    """This layout's run token store. A local root's state directory is the
+    caller's own, so it is created private here; a host's secrets directory
+    belongs to the installer and is never created by a command."""
+    if layout.mode is RunsMode.LOCAL:
+        os.close(layout.open_state_dir(create=True))
+    return RunsTokens(layout.tokens_dir)
+
+
+def _run_token(args: argparse.Namespace, layout: RunsLayout) -> int:
+    tokens = _open_tokens(layout)
+    if args.token_action == "list":
+        grants = tokens.grants()
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "tokens": [
+                            {
+                                "name": grant.name,
+                                "scopes": sorted(grant.scopes),
+                                "repos": sorted(grant.repos),
+                            }
+                            for grant in grants
+                        ]
+                    }
+                )
+            )
+            return 0
+        for grant in grants:
+            print(
+                f"{grant.name} scopes={','.join(sorted(grant.scopes))} "
+                f"repos={','.join(sorted(grant.repos))}"
+            )
+        return 0
+
+    if args.token_action == "revoke":
+        if args.all:
+            revoked = tokens.revoke_all()
+            text = f"Revoked {revoked} run tokens."
+        else:
+            revoked = int(tokens.revoke(args.name))
+            text = "Revoked." if revoked else "Already revoked."
+        print(json.dumps({"revoked": revoked}) if args.json else text)
+        return 0
+
+    # Every comma part is kept, so a trailing comma is refused as an empty
+    # scope or an empty slug rather than dropped.
+    repos = args.repo.split(",")
+    approved = _load_config(args, layout).repos
+    if not all(repo in approved for repo in repos):
+        # Not configured and not asked for both answer the same way, so this
+        # refusal tells the caller nothing about the host's repositories.
+        raise RunError("repo_not_allowed", "repository is not allowed")
+    # The only copy of the bearer, on the terminal that asked for it. The
+    # record holds its digest, so this line is never printed again.
+    print(tokens.add(args.name, scopes=args.scope.split(","), repos=repos))
+    return 0
 
 
 def run(args: argparse.Namespace) -> int:
@@ -701,6 +846,20 @@ def run(args: argparse.Namespace) -> int:
         if args.action == "daemon":
             layout = _open_layout(args)
             return daemon.serve(layout, _load_config(args, layout))
+
+        if args.action == "token":
+            if args.token_action == "add" and not (
+                sys.stdin.isatty() and sys.stdout.isatty()
+            ):
+                raise RunError(
+                    "terminal_required",
+                    "run token add shows the bearer once, so it needs a private "
+                    "terminal on both input and output",
+                )
+            if args.token_action == "revoke" and bool(args.name) == args.all:
+                raise RunError("invalid_request", "name one run token or pass --all")
+            layout = _open_layout(args)
+            return _run_token(args, layout)
 
         if args.action != "create":
             raise RunError("unsupported_action", "unsupported run action")

@@ -1,0 +1,483 @@
+"""Run tokens: a private record per client, printed once, and a store that
+shares no directory and no file format with the MCP tokens."""
+
+import hashlib
+import json
+import os
+import pty
+import select
+import shutil
+import stat
+import subprocess
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+from conftest import CLI_TIMEOUT_SECONDS, romper_executable
+
+from romper.mcp.tokens import AUTH_SCOPES, Tokens
+from romper.runs.tokens import RunsTokens
+
+ALL_SCOPES = ("runs:create", "runs:publish", "runs:read", "runs:steer", "runs:stop")
+# Where a local root keeps its run tokens; a host keeps them in
+# /etc/romper/secrets/runs-tokens.
+LOCAL_TOKENS_PARTS = ("state", "runs-tokens")
+
+
+@pytest.fixture
+def local_root(tmp_path: Path) -> Path:
+    root = tmp_path.resolve() / "local-root"
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    lines: list[str] = []
+    for slug in ("scratch", "other"):
+        (root / slug).mkdir(mode=0o700)
+        lines += [
+            f"[runs.repos.{slug}]",
+            f"path = {json.dumps(str(root / slug))}",
+            'base_ref = "refs/heads/main"',
+            "",
+        ]
+    config = root / "romper.toml"
+    config.write_text("\n".join(lines), encoding="utf-8")
+    config.chmod(0o600)
+    return root
+
+
+def _tokens_dir(local_root: Path) -> Path:
+    return local_root.joinpath(*LOCAL_TOKENS_PARTS)
+
+
+def _records(local_root: Path) -> list[str]:
+    directory = _tokens_dir(local_root)
+    if not directory.exists():
+        return []
+    return sorted(path.name for path in directory.iterdir() if path.name != ".lock")
+
+
+def _token_args(local_root: Path, action: str, *args: str) -> list[str]:
+    extra = ["--config", str(local_root / "romper.toml")] if action == "add" else []
+    return [
+        "run",
+        "token",
+        action,
+        *args,
+        *extra,
+        "--local-root",
+        str(local_root),
+        "--json",
+    ]
+
+
+def _in_terminal(local_root: Path, *args: str) -> tuple[int, str]:
+    """Run romper with stdin, stdout and stderr on one pseudo-terminal, and
+    return its exit code and everything it wrote there.
+
+    The umask is the loose one an operator's shell usually has, so the private
+    mode of a token record and of its directory is the command's own doing and
+    not the umask's.
+    """
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        [romper_executable(), *args],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        cwd=local_root,
+        umask=0o022,
+    )
+    os.close(slave)
+    raw = bytearray()
+    try:
+        deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if not select.select([master], [], [], 0.1)[0]:
+                if proc.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            raw.extend(chunk)
+        returncode = proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+    return returncode, raw.decode("utf-8").replace("\r\n", "\n")
+
+
+def _piped(local_root: Path, *args: str, **kwargs) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [romper_executable(), *args],
+        cwd=local_root,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=CLI_TIMEOUT_SECONDS,
+        **kwargs,
+    )
+
+
+def _add(local_root: Path, name: str, *args: str) -> tuple[int, str]:
+    return _in_terminal(local_root, *_token_args(local_root, "add", name, *args))
+
+
+def _name(grant) -> str | None:
+    return None if grant is None else grant.name
+
+
+def _grant_fields(grant) -> tuple:
+    return (grant.name, grant.digest, grant.scopes, grant.repos)
+
+
+def test_token_add_prints_one_bearer_and_writes_a_private_record(local_root):
+    returncode, output = _add(
+        local_root,
+        "proof",
+        "--scope",
+        "runs:steer,runs:read,runs:read",
+        "--repo",
+        "scratch",
+    )
+    assert returncode == 0, output
+    lines = output.split()
+    assert len(lines) == 1, output
+    bearer = lines[0]
+    assert len(bearer) >= 43
+    digest = hashlib.sha256(bearer.encode()).hexdigest()
+
+    directory = _tokens_dir(local_root)
+    assert stat.S_IMODE(directory.lstat().st_mode) == 0o700
+    assert _records(local_root) == ["proof.json"]
+    record = directory / "proof.json"
+    info = record.lstat()
+    assert stat.S_ISREG(info.st_mode)
+    assert stat.S_IMODE(info.st_mode) == 0o600
+    assert info.st_nlink == 1
+    assert json.loads(record.read_text(encoding="utf-8")) == {
+        "sha256": digest,
+        "scopes": ["runs:read", "runs:steer"],
+        "repos": ["scratch"],
+    }
+    for path in local_root.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            assert bearer.encode() not in path.read_bytes(), path
+
+    grant = RunsTokens(directory).authenticate(bearer)
+    assert grant is not None and _grant_fields(grant) == (
+        "proof",
+        digest,
+        frozenset({"runs:read", "runs:steer"}),
+        frozenset({"scratch"}),
+    )
+
+    before = record.read_bytes()
+    again, refusal = _add(
+        local_root, "proof", "--scope", "runs:read", "--repo", "scratch"
+    )
+    assert again == 1, refusal
+    assert json.loads(refusal.strip().splitlines()[-1])["error"] == "token_exists"
+    assert record.read_bytes() == before
+    assert RunsTokens(directory).authenticate(bearer) is not None
+
+
+@pytest.mark.parametrize("redirected", ["stdout", "stdin"])
+def test_token_add_refuses_redirected_output(local_root, redirected):
+    args = _token_args(
+        local_root, "add", "proof", "--scope", "runs:read", "--repo", "scratch"
+    )
+    if redirected == "stdout":
+        result = _piped(local_root, *args, stdin=subprocess.DEVNULL)
+        returncode, output = result.returncode, result.stdout + result.stderr
+    else:
+        returncode, output = _in_terminal_with_stdin_null(local_root, *args)
+    assert returncode == 1, output
+    assert json.loads(output.strip().splitlines()[-1])["error"] == "terminal_required"
+    assert _records(local_root) == []
+
+
+def _in_terminal_with_stdin_null(local_root: Path, *args: str) -> tuple[int, str]:
+    master, slave = pty.openpty()
+    try:
+        result = subprocess.run(
+            [romper_executable(), *args],
+            stdin=subprocess.DEVNULL,
+            stdout=slave,
+            stderr=slave,
+            cwd=local_root,
+            check=False,
+            timeout=CLI_TIMEOUT_SECONDS,
+        )
+        os.close(slave)
+        slave = -1
+        raw = bytearray()
+        while select.select([master], [], [], 0.1)[0]:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            raw.extend(chunk)
+        return result.returncode, raw.decode("utf-8").replace("\r\n", "\n")
+    finally:
+        if slave >= 0:
+            os.close(slave)
+        os.close(master)
+
+
+@pytest.mark.parametrize(
+    ("scope", "repo", "code"),
+    [
+        ("runs:admin", "scratch", "invalid_scope"),
+        ("runs:*", "scratch", "invalid_scope"),
+        ("*", "scratch", "invalid_scope"),
+        ("mcp", "scratch", "invalid_scope"),
+        ("RUNS:READ", "scratch", "invalid_scope"),
+        ("", "scratch", "invalid_scope"),
+        ("runs:read,", "scratch", "invalid_scope"),
+        ("runs:read", "missing", "repo_not_allowed"),
+        ("runs:read", "scratch,missing", "repo_not_allowed"),
+        ("runs:read", "*", "repo_not_allowed"),
+        ("runs:read", "Scratch", "repo_not_allowed"),
+        ("runs:read", "../scratch", "repo_not_allowed"),
+        ("runs:read", "", "repo_not_allowed"),
+        ("runs:read", "scratch,", "repo_not_allowed"),
+    ],
+)
+def test_token_add_refuses_an_unknown_scope_or_repo(local_root, scope, repo, code):
+    returncode, output = _add(local_root, "proof", "--scope", scope, "--repo", repo)
+    assert returncode == 1, output
+    assert json.loads(output.strip().splitlines()[-1])["error"] == code
+    assert _records(local_root) == []
+
+
+def test_token_list_never_prints_a_digest(local_root):
+    first_code, first = _add(
+        local_root, "first", "--scope", "runs:read", "--repo", "scratch,other"
+    )
+    second_code, second = _add(
+        local_root, "second", "--scope", "runs:stop,runs:create", "--repo", "other"
+    )
+    assert (first_code, second_code) == (0, 0), (first, second)
+    digests = [
+        hashlib.sha256(bearer.strip().encode()).hexdigest()
+        for bearer in (first, second)
+    ]
+
+    listed = _piped(local_root, *_token_args(local_root, "list"))
+    assert listed.returncode == 0, listed.stderr
+    assert json.loads(listed.stdout) == {
+        "tokens": [
+            {"name": "first", "scopes": ["runs:read"], "repos": ["other", "scratch"]},
+            {
+                "name": "second",
+                "scopes": ["runs:create", "runs:stop"],
+                "repos": ["other"],
+            },
+        ]
+    }
+    text = _piped(local_root, "run", "token", "list", "--local-root", str(local_root))
+    assert text.returncode == 0, text.stderr
+    assert "first" in text.stdout and "second" in text.stdout
+    for output in (listed.stdout + listed.stderr, text.stdout + text.stderr):
+        for digest in digests:
+            assert digest not in output
+            assert digest[:16] not in output
+        for bearer in (first.strip(), second.strip()):
+            assert bearer not in output
+
+
+def test_revoked_token_stops_authenticating(local_root):
+    bearers = {}
+    for name in ("first", "second"):
+        returncode, output = _add(
+            local_root, name, "--scope", "runs:read", "--repo", "scratch"
+        )
+        assert returncode == 0, output
+        bearers[name] = output.strip()
+    tokens = RunsTokens(_tokens_dir(local_root))
+    assert {_name(tokens.authenticate(b)) for b in bearers.values()} == {
+        "first",
+        "second",
+    }
+
+    revoked = _piped(local_root, *_token_args(local_root, "revoke", "first"))
+    assert revoked.returncode == 0, revoked.stderr
+    assert json.loads(revoked.stdout) == {"revoked": 1}
+    assert tokens.authenticate(bearers["first"]) is None
+    assert _name(tokens.authenticate(bearers["second"])) == "second"
+
+    again = _piped(local_root, *_token_args(local_root, "revoke", "first"))
+    assert again.returncode == 0, again.stderr
+    assert json.loads(again.stdout) == {"revoked": 0}
+
+    everything = _piped(local_root, *_token_args(local_root, "revoke", "--all"))
+    assert everything.returncode == 0, everything.stderr
+    assert json.loads(everything.stdout) == {"revoked": 1}
+    assert tokens.authenticate(bearers["second"]) is None
+    assert _records(local_root) == []
+
+
+def test_mcp_token_never_authenticates_to_runs(tmp_path):
+    mcp = Tokens(tmp_path / "secrets" / "mcp-tokens")
+    runs = RunsTokens(tmp_path / "secrets" / "runs-tokens")
+    control = runs.add("control", scopes=ALL_SCOPES, repos=["scratch"])
+    assert _name(runs.authenticate(control)) == "control"
+    for index, scope in enumerate(("mcp", "usage-sync", "mcp,mcp:exec")):
+        name = f"desktop-{index}"
+        bearer = mcp.add(name, scope=scope)
+        assert mcp.authenticate(bearer, scope.split(",")[-1]) == name
+        assert runs.authenticate(bearer) is None
+        # Even the MCP record itself, dropped into the run token directory
+        # under either suffix, is not a run token.
+        for suffix in (".json", ".sha256"):
+            copy = runs.directory / f"{name}{suffix}"
+            shutil.copyfile(mcp.directory / f"{name}.sha256", copy)
+            copy.chmod(0o600)
+            assert runs.authenticate(bearer) is None
+    assert _name(runs.authenticate(control)) == "control"
+
+
+def test_run_token_never_authenticates_to_mcp(tmp_path):
+    mcp = Tokens(tmp_path / "secrets" / "mcp-tokens")
+    runs = RunsTokens(tmp_path / "secrets" / "runs-tokens")
+    control = mcp.add("control", scope="mcp,mcp:exec")
+    assert mcp.authenticate(control, "mcp:exec") == "control"
+    bearer = runs.add("proof", scopes=ALL_SCOPES, repos=["scratch", "other"])
+    assert _name(runs.authenticate(bearer)) == "proof"
+    for scope in sorted(AUTH_SCOPES):
+        assert mcp.authenticate(bearer, scope) is None
+    # Even the run record itself, dropped into the MCP token directory under
+    # either suffix, is not an MCP token.
+    for suffix in (".json", ".sha256"):
+        copy = mcp.directory / f"proof{suffix}"
+        shutil.copyfile(runs.directory / "proof.json", copy)
+        copy.chmod(0o600)
+        for scope in sorted(AUTH_SCOPES):
+            assert mcp.authenticate(bearer, scope) is None
+    assert mcp.authenticate(control, "mcp:exec") == "control"
+
+
+def test_romper_token_revoke_all_keeps_run_tokens(tmp_path, monkeypatch, capsys):
+    from romper.cli import main
+    from romper.commands import mcp as mcp_command
+
+    secrets = tmp_path / "secrets"
+    mcp = Tokens(secrets / "mcp-tokens")
+    runs = RunsTokens(secrets / "runs-tokens")
+    desktop = mcp.add("shared-name")
+    run_bearer = runs.add("shared-name", scopes=["runs:read"], repos=["scratch"])
+    monkeypatch.setattr(mcp_command.services, "become_root", lambda: None)
+    monkeypatch.setattr(mcp_command, "Tokens", lambda: mcp)
+
+    assert main(["token", "revoke", "--all"]) == 0
+    assert "Revoked 1 clients." in capsys.readouterr().out
+    assert mcp.authenticate(desktop) is None
+    assert _name(runs.authenticate(run_bearer)) == "shared-name"
+    assert sorted(p.name for p in runs.directory.iterdir()) == [
+        ".lock",
+        "shared-name.json",
+    ]
+
+
+def _valid(digest: str) -> dict[str, object]:
+    return {"sha256": digest, "scopes": ["runs:read"], "repos": ["scratch"]}
+
+
+def _write(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o600)
+
+
+def _json(change: Callable[[dict], object]) -> Callable[[Path, str], None]:
+    def build(path: Path, digest: str) -> None:
+        record = _valid(digest)
+        result = change(record)
+        _write(path, json.dumps(record if result is None else result))
+
+    return build
+
+
+def _public(path: Path, digest: str) -> None:
+    _write(path, json.dumps(_valid(digest)))
+    path.chmod(0o644)
+
+
+def _symlink(path: Path, digest: str) -> None:
+    outside = path.parent.parent / "outside.json"
+    _write(outside, json.dumps(_valid(digest)))
+    path.symlink_to(outside)
+
+
+def _hardlink(path: Path, digest: str) -> None:
+    outside = path.parent.parent / "outside.json"
+    _write(outside, json.dumps(_valid(digest)))
+    os.link(outside, path)
+
+
+def _oversize(path: Path, digest: str) -> None:
+    _write(path, json.dumps(_valid(digest)) + " " * 4096)
+
+
+def _directory(path: Path, digest: str) -> None:
+    path.mkdir(mode=0o700)
+
+
+MALFORMED: dict[str, Callable[[Path, str], None]] = {
+    "extra key": _json(lambda r: r.update(version=1)),
+    "missing repos": _json(lambda r: r.pop("repos")),
+    "upper-case digest": _json(lambda r: r.update(sha256=r["sha256"].upper())),
+    "short digest": _json(lambda r: r.update(sha256=r["sha256"][:63])),
+    "empty scopes": _json(lambda r: r.update(scopes=[])),
+    "unknown scope": _json(lambda r: r.update(scopes=["runs:admin"])),
+    "wildcard scope": _json(lambda r: r.update(scopes=["runs:*"])),
+    "unsorted scopes": _json(lambda r: r.update(scopes=["runs:steer", "runs:read"])),
+    "duplicate scope": _json(lambda r: r.update(scopes=["runs:read", "runs:read"])),
+    "scopes as a string": _json(lambda r: r.update(scopes="runs:read")),
+    "empty repos": _json(lambda r: r.update(repos=[])),
+    "wildcard repo": _json(lambda r: r.update(repos=["*"])),
+    "bad repo slug": _json(lambda r: r.update(repos=["Scratch"])),
+    "repo as a number": _json(lambda r: r.update(repos=[1])),
+    "an array": _json(lambda r: [r]),
+    "duplicate key": lambda path, digest: _write(
+        path,
+        json.dumps(_valid(digest))[:-1] + ', "repos": ["other"]}',
+    ),
+    "not json": lambda path, digest: _write(path, digest + "\n"),
+    "public mode": _public,
+    "symbolic link": _symlink,
+    "second hard link": _hardlink,
+    "over 4 KiB": _oversize,
+    "a directory": _directory,
+}
+
+
+@pytest.mark.parametrize("defect", sorted(MALFORMED))
+def test_malformed_token_file_authenticates_nothing_and_blocks_no_other_token(
+    local_root, defect
+):
+    returncode, output = _add(
+        local_root, "good", "--scope", "runs:read", "--repo", "scratch"
+    )
+    assert returncode == 0, output
+    good = output.strip()
+    directory = _tokens_dir(local_root)
+    bad_bearer = "bad-bearer-" + "x" * 40
+    bad_digest = hashlib.sha256(bad_bearer.encode()).hexdigest()
+    # Sorted before "good", so a reader that stopped at it would miss "good".
+    MALFORMED[defect](directory / "bad.json", bad_digest)
+
+    tokens = RunsTokens(directory)
+    assert tokens.authenticate(bad_bearer) is None
+    assert _name(tokens.authenticate(good)) == "good"
+
+    listed = _piped(local_root, *_token_args(local_root, "list"))
+    assert listed.returncode == 0, listed.stderr
+    assert [token["name"] for token in json.loads(listed.stdout)["tokens"]] == ["good"]

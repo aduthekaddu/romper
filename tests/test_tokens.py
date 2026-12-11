@@ -105,7 +105,7 @@ def test_token_hash_with_public_permissions_is_rejected(tmp_path):
 def test_failed_token_creation_leaves_name_available_for_retry(
     tmp_path, monkeypatch, stage
 ):
-    from romper.mcp import tokens as token_module
+    from romper import token_files as token_module
 
     tokens = store(tmp_path)
     real_fdopen = token_module.os.fdopen

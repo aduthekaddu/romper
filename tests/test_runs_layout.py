@@ -25,6 +25,7 @@ RUN_PATH_NAMES = frozenset(
         "snapshots.git",
         "worktree",
         "home",
+        "runs-tokens",
     }
 )
 
@@ -112,6 +113,7 @@ def test_the_check_finds_the_layout_paths():
         "daemon.lock",
         "worker.lock",
         "runs-audit.jsonl",
+        "runs-tokens",
     ):
         assert any(hit.endswith(f": {name!r}") for hit in found), name
 
