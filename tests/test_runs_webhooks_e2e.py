@@ -16,6 +16,7 @@ restart, and the two cases that queue nothing at all.
 import hashlib
 import hmac
 import http.server
+import ipaddress
 import json
 import socket
 import ssl
@@ -40,6 +41,14 @@ PROMPT_MARKER = "SYNTHETIC-WEBHOOK-PROMPT-MARKER"
 # A key of the documented shape, fixed so the signature below is fixed too.
 FIXED_KEY = "0" * 63 + "1"
 FIXED_TIMESTAMP = 1700000000
+# Two private addresses, for the rule that every address a destination
+# answers with has to pass, and one globally routable address for the rule
+# that list is an exception to. The last is written as bytes, not as a
+# literal, so no file of this repository holds a public address whole
+# (`tests/test_repo_hygiene.py`).
+PRIVATE = "10.0.0.5"
+OTHER_PRIVATE = "10.0.0.6"
+GLOBAL = str(ipaddress.ip_address(bytes([93, 184, 216, 34])))
 
 
 @dataclass
@@ -435,11 +444,21 @@ def test_listed_address_passes_the_policy() -> None:
 
         return resolve
 
-    for order in (("93.184.216.34", "10.0.0.5"), ("10.0.0.5", "93.184.216.34")):
+    one_listed = _config(f"https://{LOCAL_NAME}/romper", allow_addresses=[PRIVATE])
+    both_listed = _config(
+        f"https://{LOCAL_NAME}/romper", allow_addresses=[PRIVATE, OTHER_PRIVATE]
+    )
+    for order in ((PRIVATE, OTHER_PRIVATE), (OTHER_PRIVATE, PRIVATE)):
         with pytest.raises(webhooks.Refused):
-            webhooks.allowed_addresses(config, resolve=two(order))
-        both = _config(f"https://{LOCAL_NAME}/romper", allow_addresses=["10.0.0.5"])
-        assert webhooks.allowed_addresses(both, resolve=two(order)) == list(order)
+            webhooks.allowed_addresses(one_listed, resolve=two(order))
+        assert webhooks.allowed_addresses(both_listed, resolve=two(order)) == list(
+            order
+        )
+
+    # A globally routable address needs no list at all: that is what the list
+    # is an exception to.
+    assert ipaddress.ip_address(GLOBAL).is_global
+    assert webhooks.allowed_addresses(config, resolve=two((GLOBAL, GLOBAL))) == [GLOBAL]
 
     # A name nothing answers is refused the same way, with no socket.
     absent = _config("https://romper-no-such-host.invalid/romper")

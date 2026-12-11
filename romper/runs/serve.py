@@ -36,6 +36,8 @@ class RunsServe(TailscaleServe):
             # The REST routes and the MCP mount are both under the root of the
             # app, so the endpoint is the name and the port with no path.
             path="",
-            label="runs",
+            # What a refusal calls this entry. Not "runs": only the layout
+            # names a run path, and that word is one (tests/test_runs_layout).
+            label="run service",
             runner=runner,
         )
