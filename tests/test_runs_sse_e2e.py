@@ -71,6 +71,15 @@ BIG_PAYLOAD_BYTES = 64 * 1024
 BIG_EVENTS = 24
 # What one of those events holds, counted in what a client managed to read.
 BIG_MARKER = b'{"text":'
+# The end frame's own line, for a test that reads bytes and not frames.
+END_FRAME = f"event: {END_EVENT}".encode()
+# How a test drains a socket slowly: enough per read that no single frame
+# misses its own write deadline, slow enough that one batch of big frames
+# takes several ticks to write.
+SLOW_READ_BYTES = 8 * 1024
+SLOW_READ_PAUSE = 0.05
+# How long such a client waits for the close it is owed.
+SLOW_CLOSE_SECONDS = 20.0
 # What the wakeup test commits, and what its control commits after the wakeup
 # has been taken away.
 WOKEN_TEXT = "SYNTHETIC-SSE-WOKEN"
@@ -466,6 +475,47 @@ def test_sse_closes_when_the_token_loses_the_repo(
     finally:
         _release_turn(rest.env, run_id)
     _wait_for_run_state(rest.env, run_id, TERMINAL_RUN_STATES)
+
+
+def test_sse_closes_a_slow_client_whose_token_is_revoked(rest: RestService) -> None:
+    """A stream reads its token again within a tick, whatever it is in the
+    middle of.
+
+    The run has more frames than every buffer between the two can hold and the
+    client drains them slowly, so the revocation lands while one batch is
+    still being written. The stream has to end `revoked` rather than finish
+    the batch first and end `run_settled`.
+    """
+    run = _completed_run(rest.env, "SYNTHETIC-SSE-REVOKE-SLOW")
+    run_id = str(run["run_id"])
+    bearer = rest.bearer()
+    last_seq = int(_page(rest, run_id, bearer)[-1]["seq"])
+    _seed_big_events(rest.env, run_id, last_seq)
+
+    sock = _raw_stream(rest, run_id, bearer)
+    try:
+        read = _started(sock)
+        sock.settimeout(SLOW_CLOSE_SECONDS)
+        # Read until the batch of big frames is under way, so the pass has
+        # already checked the token once and is now writing.
+        while BIG_MARKER not in read:
+            read += sock.recv(1 << 16)
+
+        assert rest.tokens.revoke("proof-client")
+
+        ends = time.monotonic() + SLOW_CLOSE_SECONDS
+        while END_FRAME not in read and time.monotonic() < ends:
+            chunk = sock.recv(SLOW_READ_BYTES)
+            if not chunk:
+                break
+            read += chunk
+            time.sleep(SLOW_READ_PAUSE)
+    finally:
+        sock.close()
+
+    assert REASON_REVOKED.encode() in read, read[-512:]
+    assert REASON_SETTLED.encode() not in read
+    assert read.count(BIG_MARKER) < BIG_EVENTS
 
 
 def test_sse_closes_a_client_that_stops_reading(rest: RestService) -> None:
