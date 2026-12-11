@@ -26,6 +26,11 @@ EXPIRING_SHUTDOWN_BUDGET_SECONDS = 1.0
 # How long past that budget a held settle write may run before the process
 # ends, short enough for a test to outwait.
 SHORT_HARD_STOP_GRACE_SECONDS = 2.0
+# A turn's stdout byte bound, scaled so a test crosses it in a second.
+SCALED_TURN_OUTPUT_BYTES = 1024 * 1024
+# A turn's stored-event cap, scaled so a test crosses it without paying for
+# thousands of store writes.
+SCALED_TURN_EVENT_CAP = 200
 GROUP_WRITE_HOOKS = {
     "group_write_after_resolve": "resolve_source_repo",
     "group_write_after_tree_check": "validate_base_tree",
@@ -1198,6 +1203,89 @@ def _install_kill_after_approval_record(observer_path: Path) -> None:
     RunStore.append_event = wrapped_append  # type: ignore[method-assign]
 
 
+def _install_log_worker_writes(observer_path: Path) -> None:
+    """Log every control read the driver makes and every frame it sends, with
+    the bytes the worker has not accepted yet. A test reads them back to see
+    that a pending write never stops the control poll (C19)."""
+    import time
+
+    from romper.runs import codex as codex_mod
+    from romper.runs.store import RunStore
+
+    original_control = RunStore.read_control
+
+    def wrapped_control(self: RunStore, run_id: str) -> object:
+        control = original_control(self, run_id)
+        _append_observer_line(
+            observer_path,
+            {"fault": "log_worker_writes", "control": str(control), "at": time.time()},
+        )
+        return control
+
+    RunStore.read_control = wrapped_control  # type: ignore[method-assign]
+
+    original_send = codex_mod._send_frame
+
+    def wrapped_send(writer: object, payload: dict[str, object]) -> None:
+        original_send(writer, payload)
+        _append_observer_line(
+            observer_path,
+            {
+                "fault": "log_worker_writes",
+                "method": payload.get("method"),
+                "queued": getattr(writer, "pending_bytes", 0),
+                "at": time.time(),
+            },
+        )
+
+    codex_mod._send_frame = wrapped_send
+    _append_observer_line(observer_path, {"fault": "log_worker_writes", "armed": True})
+
+
+def _install_scale_output_limit(observer_path: Path) -> None:
+    """Scale the bytes one turn may read from its worker down to 1 MiB, so a
+    test crosses the byte bound in a second instead of in minutes."""
+    from romper.runs import codex as codex_mod
+
+    codex_mod.MAX_TURN_OUTPUT_BYTES = SCALED_TURN_OUTPUT_BYTES
+    _append_observer_line(
+        observer_path,
+        {"fault": "scale_output_limit", "limit": SCALED_TURN_OUTPUT_BYTES},
+    )
+
+
+def _install_scale_event_cap(observer_path: Path) -> None:
+    """Scale the events one turn may store down, so a test crosses the cap
+    without paying for thousands of store writes."""
+    from romper.runs import driver as driver_mod
+
+    driver_mod.MAX_TURN_EVENTS = SCALED_TURN_EVENT_CAP
+    _append_observer_line(
+        observer_path, {"fault": "scale_event_cap", "cap": SCALED_TURN_EVENT_CAP}
+    )
+
+
+def _install_record_maxrss(observer_path: Path) -> None:
+    """Record this process's peak resident memory when it exits, with the unit
+    the platform reports it in, so a test compares one run's peak with
+    another's."""
+    import atexit
+    import resource
+
+    def record() -> None:
+        _append_observer_line(
+            observer_path,
+            {
+                "fault": "record_maxrss",
+                "ru_maxrss": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                "unit": "bytes" if sys.platform == "darwin" else "KiB",
+            },
+        )
+
+    atexit.register(record)
+    _append_observer_line(observer_path, {"fault": "record_maxrss", "armed": True})
+
+
 def _install_minute_scale(observer_path: Path) -> None:
     """Make a minute of `[runs] turn_timeout` one second, so no test waits a
     real minute (Q27)."""
@@ -1288,6 +1376,10 @@ def main(argv: list[str] | None = None) -> int:
             "minute_scale",
             "hold_after_timeout_decided",
             "kill_after_approval_record",
+            "log_worker_writes",
+            "scale_output_limit",
+            "scale_event_cap",
+            "record_maxrss",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -1446,6 +1538,14 @@ def main(argv: list[str] | None = None) -> int:
         _install_steer_claim_gate(parsed.observer, parsed.fault, parsed.target)
     elif parsed.fault == "kill_after_approval_record":
         _install_kill_after_approval_record(parsed.observer)
+    elif parsed.fault == "log_worker_writes":
+        _install_log_worker_writes(parsed.observer)
+    elif parsed.fault == "scale_output_limit":
+        _install_scale_output_limit(parsed.observer)
+    elif parsed.fault == "scale_event_cap":
+        _install_scale_event_cap(parsed.observer)
+    elif parsed.fault == "record_maxrss":
+        _install_record_maxrss(parsed.observer)
     elif parsed.fault == "minute_scale":
         _install_minute_scale(parsed.observer)
     elif parsed.fault == "hold_after_timeout_decided":

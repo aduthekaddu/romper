@@ -13,7 +13,40 @@ import selectors
 import subprocess
 import sys
 import time
+from datetime import datetime
+from itertools import pairwise
 from pathlib import Path
+
+import pytest
+from _runs_cli_fault_driver import SCALED_TURN_EVENT_CAP
+from test_runs_approval_e2e import _approval_records, _failed_with, _seed_approval
+from test_runs_core_e2e import (
+    LocalRunsEnv,
+    _cli_output,
+    _end_cli_if_running,
+    _fault_launcher,
+    _finish_cli,
+    _observer_lines,
+    _read_events_for_run,
+    _run_git,
+    _start_background_run,
+    _wait_for_observer_line,
+    _wait_for_run_state,
+)
+from test_runs_interrupt_e2e import _interrupt, _spawn_interrupt
+from test_runs_queue_e2e import (
+    RUNNING,
+    _finished,
+    _gated_run,
+    _queue,
+    _seed_gate,
+    _spawn_stop,
+    _start,
+    _turn_states,
+    _worktree,
+)
+from test_runs_resume_e2e import _shown, _turn_rows
+from test_runs_steer_e2e import _steer
 
 import romper.runs
 
@@ -34,6 +67,20 @@ ONE_PAGE_BYTES = 4096
 FRAME_TIMEOUT_SECONDS = 15.0
 P1 = "SYNTHETIC-BOUNDS-FIRST-PROMPT"
 P2 = "SYNTHETIC-BOUNDS-SECOND-PROMPT"
+# The bounds this file checks, as the plan sets them.
+ONE_MIB = 1024 * 1024
+MAX_ITEM_OUTPUT_BYTES = 16 * 1024
+MAX_OPEN_ITEMS = 64
+WRITE_DEADLINE_SECONDS = 5.0
+INTERRUPT_GRACE_SECONDS = 10.0
+# The events a turn of this fixture writes of its own, after any flood: two
+# file changes and one assistant message.
+TURN_OWN_EVENTS = 3
+# What the worker itself decides to send, so the cap counts them.
+WORKER_EVENT_TYPES = frozenset({"message.assistant", "file.changed", "command.output"})
+# The margin the plan's thresholds allow for a loaded 4-core host.
+MARGIN_SECONDS = 3.0
+WAIT_SECONDS = 60.0
 
 
 class _RawFixture:
@@ -280,3 +327,431 @@ def test_fixture_deaf_stops_reading_its_stdin(tmp_path: Path) -> None:
         assert fixture.proc.poll() is None
     finally:
         fixture.close()
+
+
+@pytest.fixture
+def runs_env(unserved_runs_env: LocalRunsEnv) -> LocalRunsEnv:
+    """Every test here starts and stops its own daemons."""
+    return unserved_runs_env
+
+
+def _seed_marker(runs_env: LocalRunsEnv, name: str, content: str) -> None:
+    """Every run made from here on meets this marker in its checkout."""
+    (runs_env.scratch_repo / name).write_text(content, encoding="utf-8")
+    for args in (("add", name), ("commit", "--quiet", "-m", f"Seed {name}")):
+        _run_git(runs_env.scratch_repo, *args, ceiling=runs_env.local_root)
+
+
+def _unseed_marker(runs_env: LocalRunsEnv, name: str) -> None:
+    """Runs made from here on do not: a run already running keeps its own."""
+    for args in (("rm", "--quiet", name), ("commit", "--quiet", "-m", f"Drop {name}")):
+        _run_git(runs_env.scratch_repo, *args, ceiling=runs_env.local_root)
+
+
+def _seed_flood(runs_env: LocalRunsEnv, **marker: object) -> None:
+    _seed_marker(runs_env, FLOOD_MARKER, json.dumps(marker))
+
+
+def _seed_deaf(runs_env: LocalRunsEnv, *, requests: int) -> None:
+    _seed_marker(runs_env, DEAF_MARKER, f"requests={requests}\n")
+
+
+def _flood_sent(runs_env: LocalRunsEnv, run_id: str) -> dict[str, object] | None:
+    """What the worker reported it flooded, or None when the driver stopped it
+    before it finished."""
+    path = _worktree(runs_env, run_id) / FLOOD_REPORT
+    if not path.exists():
+        return None
+    report: dict[str, object] = json.loads(path.read_text("utf-8"))
+    return report
+
+
+def _stored_events(runs_env: LocalRunsEnv, run_id: str) -> list[dict[str, object]]:
+    return _read_events_for_run(runs_env.state_dir / "runs.sqlite3", run_id)
+
+
+def _worker_events(runs_env: LocalRunsEnv, run_id: str) -> list[dict[str, object]]:
+    """The events the worker's own output wrote, which the cap counts."""
+    return [
+        event
+        for event in _stored_events(runs_env, run_id)
+        if event["type"] in WORKER_EVENT_TYPES
+    ]
+
+
+def _turn_seconds(runs_env: LocalRunsEnv, run_id: str, seq: int = 1) -> float:
+    """How long the store says this turn ran, from its own two timestamps."""
+    [row] = [turn for turn in _turn_rows(runs_env, run_id) if turn["seq"] == seq]
+    started = datetime.fromisoformat(str(row["started_at"]))
+    finished = datetime.fromisoformat(str(row["finished_at"]))
+    return (finished - started).total_seconds()
+
+
+def _maxrss_kib(observer: Path) -> int:
+    """The daemon's peak resident memory at exit, in KiB."""
+    [line] = [
+        entry
+        for entry in _observer_lines(observer)
+        if entry.get("fault") == "record_maxrss" and "ru_maxrss" in entry
+    ]
+    peak = int(str(line["ru_maxrss"]))
+    return peak // 1024 if line["unit"] == "bytes" else peak
+
+
+def _completed(runs_env: LocalRunsEnv, run_id: str) -> dict[str, object]:
+    shown = _wait_for_run_state(
+        runs_env, run_id, frozenset({"completed"}), timeout=WAIT_SECONDS
+    )
+    return shown
+
+
+def test_long_turn_with_many_frames_completes(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """A worker may send as many frames as it likes: 10,000 of them finish the
+    turn, with no frame count to run into and nothing dropped."""
+    _start(run_daemon, runs_env)
+    _seed_flood(runs_env, items=5_000)
+    run_id = _start_background_run(runs_env, P1)
+
+    _completed(runs_env, run_id)
+    assert _flood_sent(runs_env, run_id) == {
+        "frames": 10_000,
+        "items": 5_000,
+        "messages": 0,
+        "open_items": 0,
+        "pid": _flood_sent(runs_env, run_id)["pid"],  # type: ignore[index]
+    }
+    assert _finished(runs_env, run_id)["events_dropped"] == 0
+    # None of those items carried output, so none of them wrote an event.
+    assert [event["type"] for event in _worker_events(runs_env, run_id)] == [
+        "file.changed",
+        "file.changed",
+        "message.assistant",
+    ]
+
+
+def test_floods_keep_the_daemon_memory_bounded(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """Neither a flood of frames nor a flood of command output grows what the
+    daemon holds: romper reads in fixed chunks and keeps a bounded part of
+    each item, so its peak memory stays near a plain run's."""
+    peaks: dict[str, int] = {}
+    for label, marker in (
+        ("control", None),
+        ("frames", {"items": 50_000}),
+        ("output", {"items": 14, "command_output_bytes": 768 * 1024}),
+    ):
+        observer = tmp_path / f"maxrss-{label}.jsonl"
+        if marker is not None:
+            _seed_flood(runs_env, **marker)
+        daemon = _start(
+            run_daemon, runs_env, launcher=_fault_launcher("record_maxrss", observer)
+        )
+        run_id = _start_background_run(runs_env, P1)
+        _completed(runs_env, run_id)
+        assert daemon.stop() == 0, daemon.output()
+        peaks[label] = _maxrss_kib(observer)
+
+    assert peaks["frames"] - peaks["control"] <= 32 * 1024, peaks
+    assert peaks["output"] - peaks["control"] <= 16 * 1024, peaks
+
+
+def test_unterminated_line_is_refused_after_a_bounded_read(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """A worker that never ends its line is refused after a bounded read: the
+    turn fails, and the worker's own log shows romper accepted little more
+    than the line limit of its 64 MiB."""
+    _start(run_daemon, runs_env)
+    _seed_flood(runs_env, unterminated_bytes=64 * 1024 * 1024)
+    run_id = _start_background_run(runs_env, P1)
+
+    _failed_with(runs_env, run_id, "worker_protocol_error")
+    assert _turn_states(_shown(runs_env, run_id)) == [
+        (1, "failed", "worker_protocol_error")
+    ]
+    accepted = [
+        json.loads(line)["accepted"]
+        for line in (_worktree(runs_env, run_id) / FLOOD_WRITES)
+        .read_text("utf-8")
+        .splitlines()
+    ]
+    assert accepted, "the worker logged no write"
+    assert accepted[-1] < ONE_MIB + ONE_MIB // 4, accepted[-1]
+
+
+@pytest.mark.parametrize(
+    ("line_bytes", "state"),
+    (
+        (ONE_MIB, "completed"),
+        (ONE_MIB + 64 * 1024, "failed"),
+        (ONE_MIB + 32 * 1024, "failed"),
+        (ONE_MIB + 64 * 1024 - 1, "failed"),
+    ),
+)
+def test_line_over_one_mib_is_refused_whichever_chunk_ends_it(
+    runs_env: LocalRunsEnv, run_daemon, line_bytes: int, state: str
+) -> None:
+    """The line limit holds wherever the newline falls in the 64 KiB chunk
+    that carries it: these three lengths put it near the start, the middle and
+    the end of a chunk. A line of exactly the limit is still read."""
+    _start(run_daemon, runs_env)
+    _seed_flood(runs_env, line_bytes=line_bytes)
+    run_id = _start_background_run(runs_env, P1)
+
+    if state == "completed":
+        _completed(runs_env, run_id)
+        return
+    _failed_with(runs_env, run_id, "worker_protocol_error")
+    assert _turn_states(_shown(runs_env, run_id)) == [
+        (1, "failed", "worker_protocol_error")
+    ]
+
+
+def test_output_byte_limit_fails_the_turn(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A turn that reads past its byte bound fails at once: the worker is
+    stopped partway through its flood, so it never finishes reporting it."""
+    observer = tmp_path / "scale-output-limit.jsonl"
+    _start(
+        run_daemon, runs_env, launcher=_fault_launcher("scale_output_limit", observer)
+    )
+    _wait_for_observer_line(observer, {"fault": "scale_output_limit"})
+    _seed_flood(runs_env, items=200, pad_bytes=60_000)
+    run_id = _start_background_run(runs_env, P1)
+
+    _failed_with(runs_env, run_id, "worker_output_limit")
+    assert _turn_states(_shown(runs_env, run_id)) == [
+        (1, "failed", "worker_output_limit")
+    ]
+    assert _flood_sent(runs_env, run_id) is None
+    # The bound is 1 MiB here and the worker offered 24 MiB, so the turn ended
+    # within the plan's 2 s of crossing it, plus its snapshot and its settle.
+    assert _turn_seconds(runs_env, run_id) < 2.0 + MARGIN_SECONDS
+
+
+def test_byte_limit_after_an_operator_interrupt_cancels_the_queue(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A worker that floods bytes while romper is already ending its turn
+    still fails the turn for the bound, which outranks the operator's
+    interrupt, so the queue is cancelled and `interrupt` says why."""
+    observer = tmp_path / "scale-output-limit.jsonl"
+    _start(
+        run_daemon, runs_env, launcher=_fault_launcher("scale_output_limit", observer)
+    )
+    _wait_for_observer_line(observer, {"fault": "scale_output_limit"})
+    _seed_gate(runs_env)
+    _seed_flood(runs_env, when="after-interrupt", items=200, pad_bytes=60_000)
+    run_id = _gated_run(runs_env)
+    _queue(runs_env, run_id, P2, 2)
+
+    code, payload = _interrupt(runs_env, run_id)
+    assert (code, payload["error"]) == (1, "worker_output_limit"), payload
+    _failed_with(runs_env, run_id, "worker_output_limit")
+    assert _turn_states(_shown(runs_env, run_id)) == [
+        (1, "failed", "worker_output_limit"),
+        (2, "stopped", "worker_output_limit"),
+    ]
+
+
+def test_stored_events_are_capped_per_turn(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A worker cannot fill the run's event log: the turn stores the cap and
+    no more, counts the rest, and `run.finished` says how many it dropped."""
+    observer = tmp_path / "scale-event-cap.jsonl"
+    _start(run_daemon, runs_env, launcher=_fault_launcher("scale_event_cap", observer))
+    _wait_for_observer_line(observer, {"fault": "scale_event_cap"})
+    messages = SCALED_TURN_EVENT_CAP * 2 + 100
+    _seed_flood(runs_env, messages=messages)
+    run_id = _start_background_run(runs_env, P1)
+
+    _completed(runs_env, run_id)
+    stored = _worker_events(runs_env, run_id)
+    assert len(stored) == SCALED_TURN_EVENT_CAP, len(stored)
+    assert {event["type"] for event in stored} == {"message.assistant"}
+    dropped = messages + TURN_OWN_EVENTS - SCALED_TURN_EVENT_CAP
+    assert _finished(runs_env, run_id)["events_dropped"] == dropped
+
+
+def test_approval_record_survives_the_event_cap(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """The cap counts what the worker chose to send, never a denial romper
+    owes a record: a command approval after the cap is still recorded, and the
+    dropped count names only the worker's own events."""
+    observer = tmp_path / "scale-event-cap.jsonl"
+    _start(run_daemon, runs_env, launcher=_fault_launcher("scale_event_cap", observer))
+    _wait_for_observer_line(observer, {"fault": "scale_event_cap"})
+    _seed_flood(runs_env, messages=SCALED_TURN_EVENT_CAP)
+    _seed_approval(runs_env, when="in-turn", methods=(COMMAND_APPROVAL,))
+    run_id = _start_background_run(runs_env, P1)
+
+    _completed(runs_env, run_id)
+    assert len(_worker_events(runs_env, run_id)) == SCALED_TURN_EVENT_CAP
+    [record] = _approval_records(runs_env, run_id)
+    assert (record["method"], record["decision"]) == (COMMAND_APPROVAL, "declined")
+    assert _finished(runs_env, run_id)["events_dropped"] == TURN_OWN_EVENTS
+
+
+def test_command_output_is_one_bounded_event_per_item(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """A command item's output reaches the run as one event per item, bounded
+    to the part romper keeps, with the whole length counted beside it."""
+    _start(run_daemon, runs_env)
+    _seed_flood(runs_env, items=2, command_output_bytes=768 * 1024)
+    run_id = _start_background_run(runs_env, P1)
+
+    _completed(runs_env, run_id)
+    outputs = [
+        json.loads(str(event["payload_json"]))
+        for event in _stored_events(runs_env, run_id)
+        if event["type"] == "command.output"
+    ]
+    assert len(outputs) == 2, outputs
+    for payload in outputs:
+        assert len(payload["text"]) == MAX_ITEM_OUTPUT_BYTES, len(payload["text"])
+        assert payload["truncated"] is True, payload
+        assert payload["length"] == 768 * 1024, payload
+
+
+@pytest.mark.parametrize("open_items", (MAX_OPEN_ITEMS, MAX_OPEN_ITEMS + 1))
+def test_too_many_open_items_fail_the_turn(
+    runs_env: LocalRunsEnv, run_daemon, open_items: int
+) -> None:
+    """A worker may keep the bound's worth of items open at once; the item
+    past it fails the turn."""
+    _start(run_daemon, runs_env)
+    _seed_flood(runs_env, open_items=open_items)
+    run_id = _start_background_run(runs_env, P1)
+
+    if open_items == MAX_OPEN_ITEMS:
+        _completed(runs_env, run_id)
+        return
+    _failed_with(runs_env, run_id, "worker_output_limit")
+    assert _turn_states(_shown(runs_env, run_id)) == [
+        (1, "failed", "worker_output_limit")
+    ]
+
+
+def test_stderr_flood_does_not_block_the_turn(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """A worker's stderr goes to /dev/null and romper never reads it, so 100
+    MiB of it neither blocks the worker nor delays the turn."""
+    _start(run_daemon, runs_env)
+    _seed_flood(runs_env, stderr_bytes=100 * 1024 * 1024)
+    run_id = _start_background_run(runs_env, P1)
+
+    _completed(runs_env, run_id)
+    assert _turn_seconds(runs_env, run_id) < 10.0
+
+
+def _steer_the_deaf_worker(runs_env: LocalRunsEnv, run_id: str, cap: int = 60) -> int:
+    """Steer until romper gives up on a frame the worker will not take.
+
+    The deaf worker shrank its own stdin pipe to one page, so a few steers
+    fill it; once the turn has failed, a steer is refused, which ends this.
+    """
+    for index in range(cap):
+        code, _ = _steer(runs_env, run_id, f"{P2}-{index}")
+        if code != 0:
+            return index
+    raise AssertionError(f"{cap} steers were all accepted")
+
+
+def _queued_write(observer: Path) -> float | None:
+    """When the driver first held a frame the worker had not accepted."""
+    for line in _observer_lines(observer):
+        if int(str(line.get("queued", 0))) > 0:
+            return float(str(line["at"]))
+    return None
+
+
+def _control_reads(observer: Path) -> list[tuple[float, str]]:
+    return [
+        (float(str(line["at"])), str(line["control"]))
+        for line in _observer_lines(observer)
+        if "control" in line
+    ]
+
+
+def test_worker_that_stops_reading_fails_unresponsive(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """A worker that stops reading its stdin fails its own turn and nothing
+    else: a second run of the same daemon completes while the first waits."""
+    _start(run_daemon, runs_env)
+    _seed_deaf(runs_env, requests=20)
+    deaf = _start_background_run(runs_env, P1)
+    _wait_for_run_state(runs_env, deaf, RUNNING)
+    _unseed_marker(runs_env, DEAF_MARKER)
+    second = _start_background_run(runs_env, P2)
+
+    _steer_the_deaf_worker(runs_env, deaf)
+    _completed(runs_env, second)
+    _failed_with(runs_env, deaf, "worker_unresponsive")
+    assert _turn_states(_shown(runs_env, deaf)) == [
+        (1, "failed", "worker_unresponsive")
+    ]
+
+
+def test_pending_write_never_stops_the_control_poll(
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """A frame waiting for a deaf worker never stops the driver from reading
+    what the operator asked for: an interrupt committed while the write waits
+    is read within 200 ms, the reads never pause for longer than that, and the
+    turn ends on the write deadline with both commands saying so."""
+    observer = tmp_path / "log-worker-writes.jsonl"
+    _start(
+        run_daemon, runs_env, launcher=_fault_launcher("log_worker_writes", observer)
+    )
+    _seed_deaf(runs_env, requests=20)
+    run_id = _start_background_run(runs_env, P1)
+    _wait_for_run_state(runs_env, run_id, RUNNING)
+
+    blocked: float | None = None
+    for index in range(60):
+        blocked = _queued_write(observer)
+        if blocked is not None:
+            break
+        code, payload = _steer(runs_env, run_id, f"{P2}-{index}")
+        assert code == 0, payload
+    assert blocked is not None, "no write ever waited for the worker"
+
+    interrupt = _spawn_interrupt(runs_env, run_id)
+    committed = time.time()
+    try:
+        stop = _spawn_stop(runs_env, run_id)
+        try:
+            _failed_with(runs_env, run_id, "worker_unresponsive")
+            settled = time.time()
+            stopped = _finish_cli(stop)
+        finally:
+            _end_cli_if_running(stop)
+        interrupted = _finish_cli(interrupt)
+    finally:
+        _end_cli_if_running(interrupt)
+
+    assert stopped.returncode == 1, _cli_output(stopped)
+    assert json.loads(stopped.stdout)["error"] == "worker_unresponsive", stopped.stdout
+    assert interrupted.returncode == 1, _cli_output(interrupted)
+    assert json.loads(interrupted.stdout)["error"] == "worker_unresponsive", (
+        interrupted.stdout
+    )
+    assert settled - blocked < (
+        WRITE_DEADLINE_SECONDS + INTERRUPT_GRACE_SECONDS + 1.0 + MARGIN_SECONDS
+    ), settled - blocked
+
+    reads = _control_reads(observer)
+    asked = [at for at, control in reads if control == "interrupt"]
+    assert asked and min(asked) <= committed + 0.2, (committed, asked)
+    waiting = [at for at, _ in reads if blocked <= at <= min(asked)]
+    gaps = [later - earlier for earlier, later in pairwise(waiting)]
+    assert waiting and max(gaps, default=0.0) <= 0.2, gaps
