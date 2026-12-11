@@ -61,6 +61,12 @@ DIFF_LIMIT = 4
 NO_STORE = {"Cache-Control": "no-store"}
 AUTHENTICATE = {"WWW-Authenticate": "Bearer"}
 _SCHEME = re.compile(r"[Bb][Ee][Aa][Rr][Ee][Rr]")
+# The two filters a listing takes, as a client writes them.
+REPO_FILTER = "repo"
+STATE_FILTER = "state"
+LIST_FILTERS = frozenset({REPO_FILTER, STATE_FILTER})
+# Where the gate leaves the request's grant for the app behind it.
+SCOPE_STATE = "state"
 
 
 @dataclass(frozen=True)
@@ -205,11 +211,11 @@ def create_app(
 
     async def list_runs(request: Request) -> Response:
         caller = _caller()
-        query = _only_query(request, frozenset({"repo", "state"}))
-        state = query.get("state")
+        query = _only_query(request, LIST_FILTERS)
+        state = query.get(STATE_FILTER)
         if state is not None and state not in RUN_STATES:
             raise RunError("invalid_request", "state is not a run state")
-        repo = query.get("repo")
+        repo = query.get(REPO_FILTER)
         authorize(caller, RunAction.LIST, repo)
         grant = GRANT.get()
         page = await _in_thread(
@@ -319,7 +325,7 @@ class RunsBearerGate:
             response = Response(status_code=401, headers=AUTHENTICATE)
             return await response(scope, receive, send)
         reset = GRANT.set(grant)
-        scope["state"] = {**scope.get("state", {}), "grant": grant}
+        scope[SCOPE_STATE] = {**scope.get(SCOPE_STATE, {}), "grant": grant}
         try:
             return await self.app(scope, receive, send)
         finally:

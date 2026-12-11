@@ -12,6 +12,15 @@ SOURCES = [
 ]
 # Names of git's own directories inside a repository's .git, not run paths.
 GIT_LAYOUT_NAMES = frozenset({"OPTIONAL_TOP_DIRS"})
+# Constants that name something a client sends or a protocol carries, not a
+# place on disk: the run service's route table, its query filters, and the ASGI
+# scope key its gate leaves a grant in. A word like `state` or `runs` means a
+# run directory in a path and a URL segment in a route, and only a path is this
+# module's business.
+WIRE_NAMES = frozenset(
+    {"ROUTES", "LIST_FILTERS", "REPO_FILTER", "STATE_FILTER", "SCOPE_STATE"}
+)
+EXEMPT_NAMES = GIT_LAYOUT_NAMES | WIRE_NAMES
 RUN_PATH_NAMES = frozenset(
     {
         "state",
@@ -40,13 +49,15 @@ def _literals_in(text: str, label: object) -> list[str]:
     inside a tuple, list or set. Dict keys, subscripts and comparisons do not
     count. Each string counts when any of its / separated parts is a name."""
     tree = ast.parse(text, filename=str(label))
-    git_lines = {
+    exempt_lines = {
         line
         for node in ast.walk(tree)
-        if isinstance(node, ast.Assign)
+        if isinstance(node, (ast.Assign, ast.AnnAssign))
         and any(
-            isinstance(target, ast.Name) and target.id in GIT_LAYOUT_NAMES
-            for target in node.targets
+            isinstance(target, ast.Name) and target.id in EXEMPT_NAMES
+            for target in (
+                node.targets if isinstance(node, ast.Assign) else [node.target]
+            )
         )
         for line in range(node.lineno, (node.end_lineno or node.lineno) + 1)
     }
@@ -58,7 +69,7 @@ def _literals_in(text: str, label: object) -> list[str]:
     return [
         f"{label}:{constant.lineno}: {constant.value!r}"
         for _, constant in sorted(seen.items())
-        if constant.lineno not in git_lines
+        if constant.lineno not in exempt_lines
         and any(part in RUN_PATH_NAMES for part in constant.value.split("/"))
     ]
 
