@@ -182,7 +182,12 @@ ONE_PAGE_BYTES = 4096
 USAGE_MARKER_FILE = "fixture-usage.json"
 USAGE_REPORT_FILE = "fixture-usage-report.json"
 USAGE_STATE_FILE = ".fixture-usage.json"
-USAGE_KEYS = frozenset({"model", "steps"})
+# With `before_turn` the thread reports what it has already counted before it
+# starts the turn, which is what the pinned app-server does on a resumed
+# thread (measured on HOST at C16's Tier 2A): one notification carrying the
+# thread's carried total and the `last` this key names. The turn's own steps
+# still follow `turn/started`.
+USAGE_KEYS = frozenset({"model", "steps", "before_turn"})
 USAGE_STEP_KEYS = frozenset({"last", "total", "repeat", "count"})
 USAGE_COUNT_KEYS = ("input", "output", "cached", "cache_write")
 MAX_USAGE_MARKER_BYTES = 8192
@@ -1655,7 +1660,16 @@ def _usage_plan() -> dict[str, object] | None:
                 "count": count,
             }
         )
-    return {"model": model, "steps": steps}
+    before = marker.get("before_turn")
+    return {
+        "model": model,
+        "steps": steps,
+        "before_turn": (
+            None
+            if before is None
+            else _usage_counts(before, label="before_turn last")
+        ),
+    }
 
 
 def _usage_model() -> str:
@@ -1718,6 +1732,17 @@ def _send_usage(last: dict[str, int], total: dict[str, int]) -> None:
             },
         }
     )
+
+
+def _report_thread_usage(plan: dict[str, object]) -> None:
+    """Report what the thread has already counted, before the turn starts, as
+    a resumed thread does. The carried total is left as it is: these tokens
+    belong to the turns that spent them."""
+    last = plan["before_turn"]
+    if last is None or _open_thread["opened_by"] != "resume":
+        return
+    assert isinstance(last, dict)
+    _send_usage(last, _carried_usage_total())
 
 
 def _report_usage(plan: dict[str, object]) -> None:
@@ -2067,6 +2092,12 @@ def main(argv: list[str] | None = None) -> int:
                 except (OSError, UnicodeDecodeError, ValueError):
                     _send_error(req_id, -32000, "fixture usage marker failed")
                     return 1
+                if usage is not None:
+                    try:
+                        _report_thread_usage(usage)
+                    except (OSError, UnicodeDecodeError, ValueError):
+                        _send_error(req_id, -32000, "fixture usage report failed")
+                        return 1
                 if approvals is not None and approvals["when"] == "before-turn":
                     # These requests reach romper before it knows the turn id,
                     # so a refusal there ends the launch.
