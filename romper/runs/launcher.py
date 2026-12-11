@@ -93,6 +93,12 @@ CODEX_SQLITE_HOME = f"{HOME_MOUNT}/codex-state"
 # A sandbox that mounts /usr needs the usrmerge links as well, because the ELF
 # interpreter of every /usr binary is named under /lib64.
 USRMERGE_LINKS = ("/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32")
+# bubblewrap makes the sandbox root and its /dev itself, and a directory it
+# makes belongs to the worker, which can widen any mode it was given. So both
+# are remounted read only, after every other mount is in place: a remount
+# reaches one mount alone, which leaves the four writable mounts the plan
+# names writable and every directory bubblewrap made along the way read only.
+SANDBOX_REMOUNTS = ("--remount-ro", "/dev", "--remount-ro", "/")
 SANDBOX_ENV = {
     "HOME": HOME_MOUNT,
     "TMPDIR": "/tmp",
@@ -403,10 +409,13 @@ def worker_argv(
                 "a worker with a way out needs the resolver file its way out "
                 "was rendered with",
             )
-        # The two mounts below are under /etc, and bubblewrap makes every
-        # directory a mount needs. Each one is made here instead, with a mode
-        # that leaves it out of the worker's writable set: a directory
-        # bubblewrap makes on its own is the worker's to write into.
+        # The two mounts below are under /etc, so bubblewrap needs that
+        # directory and the one the certificates are under. It makes a
+        # directory a mount needs with no mode of its own, and the worker owns
+        # whatever it makes, so both are made here with a mode of their own
+        # and the /etc that holds them is remounted read only once its two
+        # mounts are in place. A mode alone would leave them the worker's to
+        # widen.
         inner += [
             "--perms",
             "0555",
@@ -422,8 +431,11 @@ def worker_argv(
             "--ro-bind",
             SSL_CERTS_DIR,
             SSL_CERTS_DIR,
+            "--remount-ro",
+            ETC_MOUNT,
         ]
     inner += [
+        *SANDBOX_REMOUNTS,
         "--chdir",
         WORKTREE_MOUNT,
         "--",
@@ -476,6 +488,7 @@ def walker_argv(
         "--ro-bind",
         str(script),
         WALKER_MOUNT,
+        *SANDBOX_REMOUNTS,
         "--chdir",
         WORKTREE_MOUNT,
         "--",
