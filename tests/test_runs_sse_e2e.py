@@ -737,6 +737,30 @@ def test_sse_closes_every_open_stream_when_the_service_stops(
     _wait_for_run_state(rest.env, run_id, TERMINAL_RUN_STATES)
 
 
+def test_a_stream_opened_while_the_service_stops_ends_at_once(
+    rest: RestService,
+) -> None:
+    """The shutdown reason outlives the snapshot that closed the open
+    streams.
+
+    A request that arrives between that snapshot and the stop is registered
+    after it, so without a reason to read it would stream until its run
+    settled and hold the stopping service's thread. It ends on its first pass
+    instead, with the reason every other stream was given.
+    """
+    run_id = str(_completed_run(rest.env, "SYNTHETIC-SSE-SHUTDOWN-RACE")["run_id"])
+    bearer = rest.bearer()
+
+    close_open_streams()
+
+    frames = _frames(_transcript(rest, run_id, bearer).text)
+
+    assert [(frame.event, frame.data) for frame in frames] == [
+        (END_EVENT, {"reason": REASON_SHUTTING_DOWN})
+    ]
+    assert wakeup.open_streams() == 0
+
+
 def test_a_stream_needs_the_read_scope_and_the_run_repo(rest: RestService) -> None:
     """The stream is a read of the run, judged by the same matrix row the page
     is: a token without `runs:read`, and one without the run's repository,
