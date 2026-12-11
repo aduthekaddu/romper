@@ -54,6 +54,10 @@ class Ticket:
 
 _LOCK = threading.Lock()
 _TICKETS: dict[str, set[Ticket]] = {}
+# Why the service wants every stream closed, once it has asked. It outlives
+# the snapshot `close_all` took, so a stream registered after that snapshot
+# reads the same reason instead of streaming on into a stopping service.
+_CLOSING: str | None = None
 
 
 def register(run_id: str, *, limit: int) -> Ticket | None:
@@ -69,8 +73,23 @@ def register(run_id: str, *, limit: int) -> Ticket | None:
     with _LOCK:
         if sum(len(tickets) for tickets in _TICKETS.values()) >= limit:
             return None
+        # A service that has asked for its streams to close gives this one the
+        # same reason, so it ends on its first pass and gives its slot back.
+        ticket.closing = _CLOSING
         _TICKETS.setdefault(run_id, set()).add(ticket)
     return ticket
+
+
+def reopen() -> None:
+    """Serve streams again after a close.
+
+    One registry serves one process, and a close is a service stopping, so
+    this is what a service starting says: the app is built once, before any
+    stream of it is registered.
+    """
+    global _CLOSING
+    with _LOCK:
+        _CLOSING = None
 
 
 def release(ticket: Ticket) -> None:
@@ -97,9 +116,13 @@ def close_all(reason: str) -> None:
     """Ask every open stream to end with this reason, and wake it so it does.
 
     The reason is set on the ticket rather than sent here, because only the
-    stream's own loop may write to its connection.
+    stream's own loop may write to its connection. It is kept for the streams
+    that register after this call as well, because a request already in the
+    server when it stops would otherwise run until its run settled.
     """
+    global _CLOSING
     with _LOCK:
+        _CLOSING = reason
         tickets = [one for tickets in _TICKETS.values() for one in tickets]
     for ticket in tickets:
         ticket.closing = reason

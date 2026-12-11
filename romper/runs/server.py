@@ -280,6 +280,10 @@ def create_app(
     never recorded is such a host, and it refuses every other name rather
     than accepting one nobody published.
     """
+    # One wakeup registry serves one process, and it keeps the reason a
+    # stopping service closed its streams with. Building an app is a service
+    # starting, so it serves streams again from here.
+    wakeup.reopen()
     allowed_hosts = ["localhost"]
     allowed_origins: list[str] = []
     if tailnet_host is not None:
