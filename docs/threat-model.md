@@ -53,6 +53,12 @@ The one opening inside the refused ranges is UDP and TCP port 53 to each resolve
 
 The loaded ruleset carries the digest of the plan it enforces, so rules of one plan on a host that now has another can be told apart. A host whose on-link prefix changes, as some home connections do, therefore needs `[mac] ./setup HOST` again before runs work.
 
+A worker's way out is a helper beside its sandbox, not a route of its own. `slirp4netns` runs in the host's network namespace as the same `romper-run` account and holds the other end of a tap device inside the sandbox, so every packet it sends out is a socket of that account and the rules above judge it like any other. It is attached before the worker can send a byte, and it ends with the launch that started it, so no way out outlives a turn. The host's own namespace stays out of reach: a loopback listener and an abstract socket belong to the namespace the worker left, and the helper carries nothing back into it.
+
+A worker reads its resolvers from an `/etc/resolv.conf` romper renders in memory for each launch and binds from a descriptor. It is never the host's file, and it carries no search or domain line, so a short name the host's own resolver would complete resolves to nothing inside a sandbox. The host's certificate store is mounted read-only, which is what lets a worker check a public name.
+
+romper starts no worker unless the rules the kernel holds enforce the plan this host has now, and it asks again every five seconds while one runs. A difference fails the running turn at once, with none of the grace a cancelled turn gets, stops the turns queued behind it, and refuses the next launch until setup runs again.
+
 ## Run credentials
 
 Each coding agent's run credential is typed at a prompt on the host and stored in `/etc/romper/secrets/runs/`, owned by root with mode 0600. It never reaches a command line, an environment variable, the audit log or the terminal. The audit log records the action, the agent and the kind alone. Every romper process that reads or writes a credential first sets its core limit to 0 and clears its own dumpable flag, so it leaves no core file and no other process of the same user can read it.
