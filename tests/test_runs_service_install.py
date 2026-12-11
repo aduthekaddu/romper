@@ -266,7 +266,9 @@ def test_runs_install_creates_traverse_only_owned_state_and_waits_for_ready(tmp_
     # The service starts, then the step waits for it to be active, and only
     # then asks the daemon itself for the run list.
     ordered = [
-        line for line in recorded if line.startswith(("unit ", "systemctl ", "romper "))
+        line
+        for line in recorded
+        if line.startswith(("unit ", "systemctl ", "romper ", "curl "))
     ]
     assert ordered == [
         "unit romper-runs.service",

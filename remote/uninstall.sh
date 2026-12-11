@@ -70,6 +70,11 @@ if [[ -f $ETC/mcp-serve.json ]]; then
   /opt/romper/bin/romper mcp unpublish
 fi
 
+if [[ -f $ETC/runs-serve.json ]]; then
+  [[ -x /opt/romper/bin/romper ]] || die 'cannot remove the recorded run service entry without the installed CLI.'
+  /opt/romper/bin/romper run serve disable
+fi
+
 if ((cloudflare)); then
   if owned "$UNIT_DIR/romper-tunnel.service"; then
     systemctl stop romper-tunnel.service 2>/dev/null || true

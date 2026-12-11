@@ -185,3 +185,22 @@ for ((attempt = 0; attempt < 30; attempt++)); do
   sleep 1
 done
 ((ready)) || die 'the run daemon did not list its runs.'
+# The exact socket Tailscale Serve will target, asked for as root: a request
+# with no bearer must answer 401, which is the gate outside the app refusing
+# it before any route runs. Nothing listens on a port, so this is the only
+# readiness a remote client's door has.
+ready=0
+for ((attempt = 0; attempt < 30; attempt++)); do
+  if [[ -S $runtime/http.sock ]] &&
+    [[ $(curl -s -o /dev/null -w '%{http_code}' --max-time 2 --unix-socket "$runtime/http.sock" http://localhost/v1/runs) == 401 ]]; then
+    ready=1
+    break
+  fi
+  systemctl is-active --quiet romper-runs.service ||
+    die 'the run daemon stopped before the run service answered on its socket.'
+  sleep 1
+done
+((ready)) || die 'the run service did not answer 401 on its socket, so romper published no Tailscale entry for it.'
+# Only now, with that socket proven, does the entry a tailnet client reaches
+# go up. It is romper's own entry and it leaves every other one in place.
+"$romper" run serve enable

@@ -75,6 +75,8 @@ LOCAL_ONLY: frozenset[str] = frozenset(
         "local_root_required",
         "requires_root",
         "unsupported_action",
+        # `run serve`: no route publishes or removes the service's own door.
+        "serve_unavailable",
         # `run token`: no route manages tokens.
         "invalid_scope",
         "invalid_token_name",

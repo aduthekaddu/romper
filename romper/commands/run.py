@@ -3,9 +3,12 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
+from romper import config as host_config
+from romper.provision import host
 from romper.runs import (
     LOCAL_CLI,
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -30,6 +33,8 @@ from romper.runs.layout import (
     RunsMode,
 )
 from romper.runs.manager import CREATE_WAIT_TIMEOUT_SECONDS, LocalRunManager
+from romper.runs.serve import STATE as SERVE_STATE
+from romper.runs.serve import RunsServe
 from romper.runs.store import (
     EVENTS_DEFAULT_LIMIT,
     EVENTS_MAX_CURSOR,
@@ -387,7 +392,40 @@ def register(subparsers) -> None:
     )
     daemon_parser.set_defaults(run=run)
 
+    _register_serve(actions)
     _register_token(actions)
+
+
+def _register_serve(actions) -> None:
+    """`run serve enable|disable|status`: the one tailnet door the run service
+    has. `run publish` is Slice 4's word for publishing a run's work, so the
+    lifecycle of the service's own entry is named after Serve itself."""
+    serve = actions.add_parser(
+        "serve",
+        help="[host] Publish the run service on the tailnet.",
+        description=(
+            "[host] Publish, remove or report romper's own Tailscale Serve "
+            "entry for the run service. The entry targets the daemon's "
+            "private socket, which only root and the Tailscale daemon can "
+            f"reach, and the one romper owns is recorded in {SERVE_STATE}: a "
+            "port another entry holds is refused, and nothing romper did not "
+            "publish is ever changed or removed. Serve answers on the tailnet "
+            "addresses alone, and the service is not on the Cloudflare Tunnel."
+        ),
+    )
+    serve_actions = serve.add_subparsers(
+        dest="serve_action", required=True, metavar="ACTION"
+    )
+    for action, help_text in {
+        "enable": "Publish romper's own Tailscale HTTPS entry for the runs.",
+        "disable": "Remove only the entry romper recorded.",
+        "status": "Report the endpoint and whether it is published.",
+    }.items():
+        one = serve_actions.add_parser(
+            action, help="[host] " + help_text, description="[host] " + help_text
+        )
+        one.add_argument("--json", action="store_true", help="print JSON")
+        one.set_defaults(run=run, local_root=None)
 
 
 def _register_token(actions) -> None:
@@ -505,6 +543,55 @@ def _emit_events(page: dict[str, object], *, as_json: bool) -> int:
             file=sys.stderr,
         )
     return 0
+
+
+def _serve_https_port() -> int:
+    """The Serve port the host's own settings name for the run service."""
+    try:
+        return host_config.load(HOST_SETTINGS).runs_https_port
+    except host_config.ConfigError:
+        raise RunError(
+            "invalid_config",
+            f"{HOST_SETTINGS} could not be read, so the run service has no "
+            "Serve port to publish on",
+        ) from None
+
+
+def _run_serve(args: argparse.Namespace) -> int:
+    """Publish, remove or report the run service's own Serve entry.
+
+    Every failure Tailscale or the record can raise answers one way, with no
+    host name, port or path in the message: what went wrong is in the
+    operator's own terminal, not in a line a script may carry away.
+    """
+    publish = RunsServe()
+    try:
+        if args.serve_action == "disable":
+            publish.remove()
+            print(
+                json.dumps({"published": False})
+                if args.json
+                else "Removed romper's runs Serve entry."
+            )
+            return 0
+        https_port = _serve_https_port()
+        if args.serve_action == "status":
+            print(json.dumps(publish.status() | {"https_port": https_port}))
+            return 0
+        endpoint = publish.ensure(https_port)
+        print(
+            json.dumps({"published": True, "endpoint": endpoint})
+            if args.json
+            else endpoint
+        )
+        return 0
+    except (host.HostError, subprocess.SubprocessError) as error:
+        raise RunError(
+            "serve_unavailable",
+            "the run service's Tailscale Serve entry could not be read or "
+            "changed; check Tailscale and the recorded entry in a private "
+            "terminal",
+        ) from error
 
 
 def _check_mode(args: argparse.Namespace) -> None:
@@ -803,6 +890,11 @@ def run(args: argparse.Namespace) -> int:
             else:
                 sys.stdout.buffer.write(str(result["patch"]).encode("utf-8"))
             return 0
+
+        if args.action == "serve":
+            # No layout and no store: Serve is about the host's own door, and
+            # the service behind it owns the runs.
+            return _run_serve(args)
 
         if args.action == "daemon":
             layout = _open_layout(args)
