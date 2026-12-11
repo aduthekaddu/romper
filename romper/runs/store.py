@@ -1119,7 +1119,8 @@ def _write_outcome(
     Every update is guarded on the state the view read, so a writer that lost
     its race writes nothing. The events the outcome names are written in the
     same transaction, so no settled run is left without its `run.finished`.
-    Returns the id of the turn it appended, or the seq of the steer, if any.
+    Returns the id of the turn it appended, or the seq of the steer it
+    appended, if any: one outcome never appends both.
 
     W1 belongs here too: a turn that leaves `queued`, and a steer that leaves
     `pending`, lose their raw prompt text, and the same transaction tells the
@@ -1259,12 +1260,16 @@ def _write_outcome(
                 "store_unavailable",
                 "steer state changed before its outcome was written",
             )
+    new_steer_seq: int | None = None
     new_turn_id: int | None = None
     new_turn_seq: int | None = None
     if outcome.new_steer:
         if prompt is None or at is None or view.active_turn is None:
             raise ValueError("a new steer needs its turn, prompt and time")
-        new_turn_id = _insert_steer(
+        # A steer's seq counts per run and a turn's id counts across the
+        # store, so each kind keeps its own name: an event names a turn id,
+        # and a seq that reached that name would be read as another turn.
+        new_steer_seq = _insert_steer(
             conn,
             run_id=run_id,
             turn_id=view.active_turn.turn_id,
@@ -1314,7 +1319,7 @@ def _write_outcome(
             created_at=created_at,
             payload=payload,
         )
-    return new_turn_id
+    return new_turn_id if new_turn_id is not None else new_steer_seq
 
 
 def _refuse(refusal: Refusal) -> RunError:
