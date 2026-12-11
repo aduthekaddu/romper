@@ -72,7 +72,11 @@ class CodexHost:
 
 @pytest.fixture
 def codex_host(
-    tmp_path: Path, sandbox_binary: Path, egress_binary: Path, run_daemon
+    tmp_path: Path,
+    sandbox_binary: Path,
+    egress_binary: Path,
+    run_daemon,
+    request: pytest.FixtureRequest,
 ) -> CodexHost:
     root, log = _probe_root(
         tmp_path, sandbox_binary, agents='[runs.agents.codex]\nworker = "codex"\n'
@@ -96,12 +100,22 @@ def codex_host(
     )
 
     bootstrap = _host_command(root, no_uid_switch=True)[:-2]
+    if hasattr(request, "param"):
+        bootstrap += ["--fixture-idle-seconds", str(request.param)]
     config = root / "etc/romper/romper.toml"
     daemon = run_daemon(
         root, config, launcher=[*bootstrap, "--no-systemd", "--"], host=True
     )
     assert daemon.notify == "READY=1", daemon.output()
     return CodexHost(root, log)
+
+
+@pytest.mark.parametrize("codex_host", [0.25], indirect=True)
+def test_codex_worker_can_be_quiet_past_the_fixture_deadline(
+    codex_host: CodexHost,
+) -> None:
+    run = codex_host.create("ROMPER-O4-RUN: /usr/bin/sleep 1")
+    assert run["snapshot_status"] == "verified"
 
 
 def test_codex_worker_logs_in_over_stdin_only(codex_host: CodexHost) -> None:

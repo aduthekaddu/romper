@@ -146,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--observer", type=Path)
     parser.add_argument("--no-uid-switch", action="store_true")
     parser.add_argument("--no-systemd", action="store_true")
+    parser.add_argument("--fixture-idle-seconds", type=float)
     parser.add_argument("--fail-the-sync", action="store_true")
     parsed = parser.parse_args(raw_argv[:split_index])
 
@@ -159,6 +160,10 @@ def main(argv: list[str] | None = None) -> int:
         _install_no_uid_switch()
     if parsed.no_systemd:
         _install_no_systemd()
+    if parsed.fixture_idle_seconds is not None:
+        from romper.runs import codex
+
+        codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS = parsed.fixture_idle_seconds
     if parsed.fail_the_sync:
         _install_fail_the_sync()
     if parsed.swap_to is not None:
