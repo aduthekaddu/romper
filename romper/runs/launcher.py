@@ -95,6 +95,13 @@ CODEX_SQLITE_HOME = f"{HOME_MOUNT}/codex-state"
 # handshake, and what it is asked: the app-server protocol, no update check,
 # and a credential store that keeps the key in its own memory and no file.
 CODEX_BINARY_MOUNT = "/opt/codex/codex"
+# The second executable the agent spawns to run an agent's commands, which it
+# looks for beside its own binary. The app catalog installs it under this name
+# next to the binary, and a sandbox that lets an agent run a command binds it
+# next to the binary's own mount; without it the agent's code mode fails closed
+# and a turn runs nothing at all (measured on HOST at C15's Tier 2A).
+CODEX_CODE_MODE_HOST = "codex-code-mode-host"
+CODEX_CODE_MODE_HOST_MOUNT = f"/opt/codex/{CODEX_CODE_MODE_HOST}"
 CODEX_UPDATE_ARGS = ("-c", "check_for_update_on_startup=false")
 CODEX_HANDSHAKE_ARGS = (
     *CODEX_UPDATE_ARGS,
