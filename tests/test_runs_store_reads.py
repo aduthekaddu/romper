@@ -8,8 +8,10 @@ and the statements one read runs.
 import sqlite3
 from pathlib import Path
 
+import pytest
 from test_runs_transitions import AT, PROMPT, _create, _store
 
+from romper.runs import RunError
 from romper.runs import store as store_module
 from romper.runs.audit import digest_text
 from romper.runs.store import RunStore
@@ -108,3 +110,43 @@ def test_an_events_page_reads_no_turn(tmp_path: Path, monkeypatch) -> None:
     assert [statement for statement in page if "FROM events" in statement] != []
     assert [statement for statement in shown if "FROM turns" in statement] != []
     assert [statement for statement in shown if "FROM steers" in statement] != []
+
+
+def test_usage_is_refused_after_the_turn_settled(tmp_path: Path) -> None:
+    """The settle queues this turn's counts for the outbox, so counts written
+    after it would never be sent. The write is refused and the row keeps what
+    the turn reported while it ran (3C-A2-2)."""
+    layout, runs = _store(tmp_path)
+    run_id = "storeusageafterthesettle"
+    turn_id = _running(runs, layout, run_id)
+    runs.record_turn_usage(
+        run_id=run_id,
+        turn_id=turn_id,
+        state="counting",
+        model="fixture",
+        counts=(1, 2, 3, 4),
+        created_at=AT,
+        event=None,
+    )
+    runs.settle_background_run(
+        run_id=run_id,
+        turn_id=turn_id,
+        revision_sha="1" * 40,
+        tree_sha="2" * 40,
+        finished_at=AT,
+    )
+
+    with pytest.raises(RunError) as refusal:
+        runs.record_turn_usage(
+            run_id=run_id,
+            turn_id=turn_id,
+            state="counting",
+            model="fixture",
+            counts=(9, 9, 9, 9),
+            created_at=AT,
+            event=None,
+        )
+
+    assert refusal.value.code == "store_unavailable"
+    [turn] = runs.show_run(run_id)["turns"]
+    assert turn["usage"]["input"] == 1, turn
