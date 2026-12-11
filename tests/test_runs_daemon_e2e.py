@@ -46,6 +46,7 @@ from test_runs_core_e2e import (
     _wait_group_gone,
 )
 
+from romper.runs.daemon import POLL_INTERVAL_SECONDS
 from romper.runs.layout import RunsLayout
 from romper.runs.store import SCHEMA_VERSION, RunStore
 
@@ -620,6 +621,11 @@ def test_create_that_reserved_under_a_stopping_daemon_is_run_by_the_next(
     )
     try:
         _wait_for_observer_line(observer, {"fault": "hold_after_reprobe"})
+        # The create holds the store's write lock from here until the release,
+        # and the daemon reads the store on every poll. Wait past a few polls,
+        # so the stop that follows is certain to meet that lock rather than
+        # meeting it only when host load stretches this window.
+        time.sleep(3 * POLL_INTERVAL_SECONDS)
         assert daemon.stop() == 0, daemon.output()
         release.touch()
         created = _finish_cli(creator)

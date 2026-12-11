@@ -49,6 +49,9 @@ pytest_plugins = ["test_runs_core_e2e", "test_runs_sandbox_e2e"]
 P1 = "SYNTHETIC-PRIVATE-HOME-FIRST-PROMPT"
 P2 = "SYNTHETIC-PRIVATE-HOME-SECOND-PROMPT"
 CODEX_HOME_MOUNT = "/run/codex"
+# How many passes a walk of a served root gets before its files are called
+# unstable.
+WALK_ATTEMPTS = 5
 # What the launcher-level worker reports about itself: its open descriptors,
 # the credential file bwrap wrote, and the mount of its Codex home.
 REPORT_SCRIPT = """\
@@ -81,9 +84,9 @@ print(json.dumps({
 """
 
 
-def _files_holding(root: Path, needle: bytes) -> set[str]:
-    """Every regular file under this directory whose bytes hold the needle, by
-    its path under the directory. No link is followed."""
+def _one_walk_holding(root: Path, needle: bytes) -> set[str]:
+    """One pass of `_files_holding`. Raises FileNotFoundError when a file it
+    listed is gone before it is read."""
     found = set()
     for current, dirs, files in os.walk(root):
         for name in files:
@@ -94,6 +97,23 @@ def _files_holding(root: Path, needle: bytes) -> set[str]:
                 found.add(str(path.relative_to(root)))
         dirs[:] = [name for name in dirs if not (Path(current) / name).is_symlink()]
     return found
+
+
+def _files_holding(root: Path, needle: bytes) -> set[str]:
+    """Every regular file under this directory whose bytes hold the needle, by
+    its path under the directory. No link is followed.
+
+    SQLite deletes the store's `-wal` and `-shm` as the last connection to it
+    closes, so a pass over a root a daemon serves can lose a file it listed.
+    That pass read an incomplete set, so the walk starts again: what this
+    answers is which files hold the needle, not which the walk could open.
+    """
+    for _ in range(WALK_ATTEMPTS):
+        try:
+            return _one_walk_holding(root, needle)
+        except FileNotFoundError:
+            continue
+    raise AssertionError(f"{root} kept changing under {WALK_ATTEMPTS} walks")
 
 
 def _tree(root: Path) -> list[str]:
