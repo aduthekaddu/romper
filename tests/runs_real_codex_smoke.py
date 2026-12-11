@@ -280,6 +280,14 @@ def sandbox_argv(
         argv = _replace(
             argv, ["--unshare-user"], ["--unshare-user", "--disable-userns"]
         )
+    if launch.scope is None and launch.run_ids is not None:
+        # `worker_argv` adds the uid switch only together with the scope a
+        # daemon's turn runs in. A proof run has the account and no scope, like
+        # the readiness probe, so the switch goes in front of the whole chain
+        # the way `probe_argv` and `login_argv` put it. Without it bubblewrap
+        # runs as root, every uid but root's is unmapped in its user namespace,
+        # and the run home it mounts belongs to no uid it can write as.
+        argv = [*launcher.setpriv_argv(launch.run_ids), *argv]
     return argv
 
 
