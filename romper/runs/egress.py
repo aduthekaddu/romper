@@ -214,21 +214,18 @@ class EgressPlan:
     host_resolvers: tuple[str, ...]
 
     @property
-    def resolvers(self) -> tuple[str, ...]:
-        """The resolvers a worker's resolv.conf names: the listed ones, or the
-        host's public ones when none is listed."""
-        return self.resolvers4 + self.resolvers6 or self.host_resolvers
-
-    @property
     def reachable_resolvers(self) -> tuple[str, ...]:
-        """The resolvers a sandboxed worker could actually ask.
+        """The resolvers a worker's resolv.conf names: the listed ones, or the
+        host's public ones when none is listed, and of those only the ones a
+        sandboxed worker could actually ask.
 
         The egress helper gives a sandbox IPv4 only, so an IPv6 resolver is of
-        no use to a worker however the rules read (3C-C-1).
+        no use to a worker however the rules read: it stays in the rules and
+        out of the file, because a worker that asked it would spend its
+        resolver timeouts on it (3C-C-1).
         """
-        return tuple(
-            one for one in self.resolvers if ipaddress.ip_address(one).version == 4
-        )
+        listed = self.resolvers4 + self.resolvers6 or self.host_resolvers
+        return tuple(one for one in listed if ipaddress.ip_address(one).version == 4)
 
     @property
     def digest(self) -> str:
@@ -618,7 +615,7 @@ class EgressWatch:
             resolvers: Sequence[str] = (self.sandbox.egress.resolver,)
         else:
             helper = self.layout.egress_helper
-            resolvers = () if plan is None else plan.resolvers
+            resolvers = () if plan is None else plan.reachable_resolvers
         if not os.access(helper, os.X_OK):
             raise RunError(
                 "egress_unavailable",
