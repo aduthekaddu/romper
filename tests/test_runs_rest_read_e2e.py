@@ -49,6 +49,9 @@ TAILNET_HOST = "node.example.com"
 HTTPS_PORT = 8445
 START_TIMEOUT_SECONDS = 20.0
 READER = (SCOPE_READ,)
+# A path of this host's, as a message the daemon's own work raises carries
+# one. No answer to a client may hold it.
+HOST_PATH_MARKER = "/usr/bin/synthetic-host-program"
 
 
 @dataclass
@@ -450,6 +453,49 @@ def test_unknown_path_gets_404_with_an_empty_body(rest: RestService) -> None:
 
     # And a path outside the app still needs a token first.
     assert rest.client.get("/v1/nope").status_code == 401
+
+
+def test_a_failure_of_the_hosts_own_work_says_nothing_of_the_host(
+    rest: RestService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 500 carries the code and a fixed message, and nothing else.
+
+    The messages romper raises are written for the operator's own terminal:
+    some name a path or a program of this host, and the daemon's own codes,
+    which no route is supposed to answer at all, are among them. A client on
+    another machine learns the code and that the host failed, and no more.
+    """
+    from romper.runs import RunError, operations
+
+    run_id = str(_completed_run(rest.env, "SYNTHETIC-REST-HOST-FAILURE")["run_id"])
+    bearer = rest.bearer()
+    answers = []
+    for code, marker in (
+        ("egress_unavailable", f"{HOST_PATH_MARKER} could not answer"),
+        ("run_failed", f"the worker of {HOST_PATH_MARKER} stopped"),
+    ):
+
+        def failed(
+            *_args: object, _code: str = code, _text: str = marker, **_fields: object
+        ) -> dict[str, object]:
+            raise RunError(_code, _text)
+
+        monkeypatch.setattr(operations, "read_run", failed)
+        refused = rest.get(f"/v1/runs/{run_id}", bearer)
+
+        assert refused.status_code == 500, refused.text
+        assert HOST_PATH_MARKER not in refused.text, refused.text
+        answers.append(refused.json())
+
+    # The code says which refusal it was; the message is the same text for
+    # both, because it comes from romper's own table and not from the failure.
+    assert [answer["error"] for answer in answers] == [
+        "egress_unavailable",
+        "run_failed",
+    ]
+    assert answers[0]["message"] == answers[1]["message"]
+    assert sorted(answers[0]) == ["error", "message"]
 
 
 def test_diff_over_the_limit_gets_413_with_files_and_no_patch(
