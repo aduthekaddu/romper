@@ -81,6 +81,25 @@ class RestService:
             sent["Authorization"] = f"Bearer {bearer}"
         return self.client.get(path, headers=sent, **kwargs)  # type: ignore[arg-type]
 
+    def post(
+        self,
+        path: str,
+        bearer: str | None,
+        *,
+        json: dict[str, str] | None = None,
+        content: bytes | None = None,
+        key: str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        """A write request, with the replay key where a client sends one: the
+        `Idempotency-Key` header, never the body."""
+        sent = dict(headers or {})
+        if bearer is not None:
+            sent["Authorization"] = f"Bearer {bearer}"
+        if key is not None:
+            sent["Idempotency-Key"] = key
+        return self.client.post(path, json=json, content=content, headers=sent)
+
     def cli_json(self, *args: str) -> dict[str, object]:
         result = self.env.run_cli(
             "run", *args, "--local-root", str(self.env.local_root), "--json"
