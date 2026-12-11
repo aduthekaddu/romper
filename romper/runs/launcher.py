@@ -415,19 +415,14 @@ def worker_argv(
                 "was rendered with",
             )
         # The two mounts below are under /etc, so bubblewrap needs that
-        # directory and the one the certificates are under. It makes a
-        # directory a mount needs with no mode of its own, and the worker owns
-        # whatever it makes, so both are made here with a mode of their own
-        # and the /etc that holds them is remounted read only once its two
-        # mounts are in place. A mode alone would leave them the worker's to
-        # widen.
+        # directory and the one the certificates are under. Both are the
+        # worker's own, because bubblewrap made them, so the /etc that holds
+        # them is remounted read only once its two mounts are in place. That
+        # remount is the whole guard: a mode would leave them the worker's to
+        # widen, and once /etc is read only no mode can be widened at all.
         inner += [
-            "--perms",
-            "0555",
             "--tmpfs",
             ETC_MOUNT,
-            "--perms",
-            "0555",
             "--dir",
             SSL_DIR,
             "--ro-bind-data",
