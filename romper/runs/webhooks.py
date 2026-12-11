@@ -341,6 +341,11 @@ def allowed_addresses(
         address = _ip(str(entry[4][0]))
         if address is None:
             raise Refused(DESTINATION_REFUSED)
+        # A multicast address is no destination, and `is_global` reads every
+        # one of them as global, so the policy names them itself. No opt-in
+        # reaches them either: a listed address is one host of the operator's.
+        if address.is_multicast:
+            raise Refused(DESTINATION_REFUSED)
         if not address.is_global and str(address) not in config.allow_addresses:
             raise Refused(DESTINATION_REFUSED)
         if str(address) not in addresses:
