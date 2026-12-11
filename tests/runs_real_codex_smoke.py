@@ -988,7 +988,7 @@ def run_option_a(proof: Proof, options: argparse.Namespace) -> dict[str, object]
             for name, (program, disable) in MEASUREMENTS.items():
                 with (options.out / f"measure-{name}.log").open("w+b") as stderr:
                     os.fchmod(stderr.fileno(), 0o600)
-                    proc, _ = start_sandbox(
+                    proc, argv = start_sandbox(
                         launch,
                         binary=binary,
                         worktree=worktree,
@@ -999,6 +999,9 @@ def run_option_a(proof: Proof, options: argparse.Namespace) -> dict[str, object]
                         stderr=stderr.fileno(),
                         pipes=False,
                     )
+                    kept_argv = options.out / f"measure-{name}.argv"
+                    kept_argv.write_text("\n".join(argv) + "\n", encoding="utf-8")
+                    kept_argv.chmod(0o600)
                     try:
                         stdout, _ = proc.communicate(timeout=MEASURE_TIMEOUT_SECONDS)
                     except subprocess.TimeoutExpired:

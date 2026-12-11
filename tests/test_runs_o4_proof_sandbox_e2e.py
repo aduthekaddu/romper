@@ -197,6 +197,31 @@ def test_the_o4_proof_argv_is_the_worker_argv_plus_disable_userns(
         assert without.count(option) == worker.count(option), option
 
 
+def test_the_o4_argv_drops_to_the_run_account_with_no_scope(tmp_path: Path) -> None:
+    """A proof run has the run account and no scope, like the readiness probe.
+
+    `launcher.worker_argv` adds the uid switch only together with the scope a
+    daemon's turn runs in, so the proof adds it the way `probe_argv` does.
+    Without it bubblewrap runs as root, every uid but root's is unmapped in its
+    user namespace, and the run home it mounts belongs to no uid it can write
+    as (measured on HOST: `bwrap: Can't mkdir /home/run/codex-sessions:
+    Permission denied`).
+    """
+    import runs_real_codex_smoke as proof
+
+    from romper.runs import launcher
+
+    launch = launcher.WorkerLaunch(bwrap=Path("/usr/bin/bwrap"), run_ids=(997, 986))
+    binary = tmp_path / "codex"
+    binary.write_text("", encoding="utf-8")
+    built = proof.o4_argv(launch, binary=binary, worktree_fd=11, home_fd=12)
+
+    assert built[: len(launcher.setpriv_argv((997, 986)))] == launcher.setpriv_argv(
+        (997, 986)
+    )
+    assert built.count("--clear-groups") == 1
+
+
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
