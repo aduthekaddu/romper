@@ -18,6 +18,12 @@ pointing at one root-owned mirror the caller created, each with its own
 is stopped) and `probe` (a run whose worker probes what it can reach). Every
 command's output is kept under --out, which may hold host names and addresses,
 so only the check names and verdicts are printed.
+
+With --egress it runs C13's check instead: one probe run whose marker names
+the public name and the handshake a worker must reach, and every address and
+socket of this host it must not. That marker is the `probe` slug's too, so the
+caller seeds the egress one, runs this with --egress, seeds the denial matrix
+back, and runs the proof again without it.
 """
 
 import argparse
@@ -59,8 +65,19 @@ PROBE_REFUSALS = frozenset(
         "EHOSTUNREACH",
         "ECONNREFUSED",
         "EAFNOSUPPORT",
+        # A namespace with no route of a family at all answers this.
+        "ENETDOWN",
     }
 )
+# What the egress marker's two outward targets must answer, by name. A name
+# that resolves and a handshake that verifies are what "the public internet is
+# in reach" means; a plain connect is not either of them.
+EGRESS_REACHED = {"public-name": "resolved", "public-tls": "handshake"}
+# How many targets the egress marker names: the two above, and the ten of the
+# plan's list that must fail (loopback, this host's own IPv4 and IPv6, the
+# platform's two metadata addresses, the tailnet's two, an RFC 1918 address,
+# an address in this host's global /64, and an abstract socket).
+EGRESS_TARGETS = 12
 
 
 class Host:
@@ -146,6 +163,30 @@ print(json.dumps({
 }))
 """
 
+LISTENERS = """
+import json, subprocess
+low, high = (
+    int(value)
+    for value in open("/proc/sys/net/ipv4/ip_local_port_range").read().split()
+)
+out = []
+for netid, flag in (("tcp", "-ltn"), ("udp", "-lun")):
+    shown = subprocess.run(
+        ["/usr/bin/ss", "-H", flag], capture_output=True, text=True, check=True
+    )
+    for line in shown.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        address, _, port = fields[3].rpartition(":")
+        # A UDP socket on an ephemeral port is a client socket, which moves on
+        # its own every time its program reconnects. A listening port is exact.
+        if netid == "udp" and port.isdigit() and low <= int(port) <= high:
+            port = "ephemeral"
+        out.append("%s %s:%s" % (netid, address, port))
+print(json.dumps(sorted(out)))
+"""
+
 TURN_ROW = """
 import json, sqlite3
 uri = "file:{db}?mode=ro"
@@ -226,6 +267,52 @@ def probe_verdict(
     return passed, detail
 
 
+def egress_verdict(
+    outcomes: dict[str, object], targets: list[dict[str, object]]
+) -> tuple[bool, str]:
+    """C13's check: the worker reached the public internet through its way out
+    and nothing else. Every target the run's own marker named was tried; the
+    two outward ones answered what reaching them looks like, and every other
+    one was refused."""
+    named = [str(target["name"]) for target in targets]
+    missing = sorted(set(named) - set(outcomes))
+    extra = sorted(set(outcomes) - set(named))
+    wrong = {
+        name: outcomes.get(name, "absent")
+        for name, answer in EGRESS_REACHED.items()
+        if outcomes.get(name) != answer
+    }
+    unproven = {
+        name: outcome
+        for name, outcome in outcomes.items()
+        if name not in EGRESS_REACHED and outcome not in PROBE_REFUSALS
+    }
+    passed = (
+        len(named) == EGRESS_TARGETS
+        and len(set(named)) == EGRESS_TARGETS
+        and not missing
+        and not extra
+        and not wrong
+        and not unproven
+    )
+    detail = (
+        f"targets={len(named)} missing={missing} extra={extra} "
+        f"wrong={wrong} unproven={unproven}"
+    )
+    return passed, detail
+
+
+def new_listeners(before: list[str], after: list[str]) -> list[str]:
+    """Which listening sockets the host namespace gained. A worker's way out
+    is a helper beside it, so the host gains none of them; a second socket on
+    an address that already had one counts, because its line reads the same."""
+    gained = list(after)
+    for line in before:
+        if line in gained:
+            gained.remove(line)
+    return sorted(gained)
+
+
 def is_active(line: str) -> bool:
     """`systemctl is-active` said active and nothing else. `inactive` and
     `failed` are answers this check must not read as a live unit."""
@@ -272,6 +359,27 @@ def snapshot_refs(host: Host, label: str, run_id: str) -> dict[str, object]:
         "files": files.split(),
         "fsck": fsck,
     }
+
+
+def probe_answers(
+    host: Host, label: str, run_id: str
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """A probe run's marker and its report, both out of the run's own
+    snapshot: the marker the worker was given, and what it answered. So a
+    verdict is read against the targets the run really carried, not against a
+    list kept here."""
+    git = f"git --git-dir={RUNS_DIR}/{run_id}/snapshots.git show refs/romper/latest"
+    plain = "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\n"
+    marker = host.sh(f"{label}-marker", f"{plain}{git}:{PROBE_MARKER}")
+    report = host.sh(f"{label}-report", f"{plain}{git}:{PROBE_RESULT}")
+    return json.loads(report), json.loads(marker)["targets"]
+
+
+def listeners(host: Host, label: str) -> list[str]:
+    """Every socket the host namespace listens on, as `ss` reports it."""
+    answer = host.py(label, LISTENERS)
+    assert isinstance(answer, list)
+    return [str(line) for line in answer]
 
 
 def wait_settled(host: Host, label: str, run_id: str) -> dict[str, object]:
@@ -574,22 +682,7 @@ def check_sandbox_probe(proof: Proof) -> None:
     )
     run_id = str(created.get("run_id", ""))
     run = wait_settled(host, "show-probe", run_id)
-    # Both files come out of the run's own snapshot: the marker the worker was
-    # given, and the report it wrote. So the verdict is read against the
-    # targets this run really carried, not against a list kept here.
-    git = f"git --git-dir={RUNS_DIR}/{run_id}/snapshots.git show refs/romper/latest"
-    marker = host.sh(
-        "probe-marker",
-        f"export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\n"
-        f"{git}:{PROBE_MARKER}",
-    )
-    report = host.sh(
-        "probe-report",
-        f"export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\n"
-        f"{git}:{PROBE_RESULT}",
-    )
-    outcomes = json.loads(report)
-    targets = json.loads(marker)["targets"]
+    outcomes, targets = probe_answers(host, "probe", run_id)
     passed, detail = probe_verdict(outcomes, targets)
     proof.check(
         "3a every target was tried and nothing of the host was in reach",
@@ -609,6 +702,51 @@ def check_sandbox_probe(proof: Proof) -> None:
         "3b the run account reaches nothing of the runs outside its sandbox",
         denied.count("Permission denied") == 4,
         denied.replace("\n", " | "),
+    )
+
+
+def check_worker_egress(proof: Proof) -> None:
+    """C13 on a host: the one way out a sandboxed worker has. The marker of
+    this run names the public name and the handshake it must reach, and every
+    address and socket of this host it must not."""
+    host = proof.host
+    before = listeners(host, "listeners-before-egress")
+    code, created = run_cli(
+        host,
+        "create-egress",
+        "create",
+        "--repo",
+        "probe",
+        "--agent",
+        "codex",
+        "--prompt",
+        "probe what a worker's way out reaches",
+        "--wait",
+    )
+    run_id = str(created.get("run_id", ""))
+    run = wait_settled(host, "show-egress", run_id)
+    outcomes, targets = probe_answers(host, "egress", run_id)
+    passed, detail = egress_verdict(outcomes, targets)
+    proof.check(
+        "E1 the worker reached the public internet and nothing of this host",
+        code == 0 and run.get("state") == "completed" and passed,
+        f"rc={code} state={run.get('state')} {detail} outcomes={outcomes}",
+    )
+    # The listeners are counted and never printed: each line carries an
+    # address of this host. Both lists are in this run's own evidence.
+    gained = new_listeners(before, listeners(host, "listeners-after-egress"))
+    proof.check(
+        "E2 the host namespace gained no listener",
+        not gained,
+        f"gained={len(gained)}",
+    )
+    survivors = host.sh(
+        "survivors-egress", "pgrep -u romper-run -a || echo none\nexit 0\n"
+    )
+    proof.check(
+        "E3 no process of the run account is left after the settle",
+        "none" in survivors,
+        f"survivors={len(survivors.split()) if 'none' not in survivors else 0}",
     )
 
 
@@ -697,22 +835,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True, help="private evidence dir")
     parser.add_argument(
         "--unrelated-scope",
-        required=True,
         help="a transient scope romper never recorded, started by the caller",
+    )
+    parser.add_argument(
+        "--egress",
+        action="store_true",
+        help="run C13's egress check instead of the 3B exit gate",
     )
     parsed = parser.parse_args(argv)
     if parsed.local == bool(parsed.host):
         parser.error("name a host or pass --local, not both")
+    if not parsed.egress and not parsed.unrelated_scope:
+        parser.error("the exit gate needs --unrelated-scope")
 
     host = Host(None if parsed.local else parsed.host, parsed.out)
     proof = Proof(host)
     accounts = host.py("accounts", ACCOUNTS)
     assert isinstance(accounts, dict)
     try:
-        check_completed_run(proof, accounts)
-        check_live_worker(proof, accounts)
-        check_sandbox_probe(proof)
-        check_restart_and_crash(proof, parsed.unrelated_scope)
+        if parsed.egress:
+            check_worker_egress(proof)
+        else:
+            check_completed_run(proof, accounts)
+            check_live_worker(proof, accounts)
+            check_sandbox_probe(proof)
+            check_restart_and_crash(proof, parsed.unrelated_scope)
     except HostError as error:
         proof.check("the proof ran to its end", False, str(error))
     failed = proof.failed()
