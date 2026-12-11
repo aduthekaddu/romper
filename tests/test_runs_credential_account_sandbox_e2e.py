@@ -508,7 +508,7 @@ def test_an_account_handshake_runs_inside_the_workers_way_out(
     report = _report(result)
     assert report["credential"] == "account"
     # The handshake passed: the adapter is the only reason left.
-    assert report["reasons"] == ["adapter_unavailable"], _output(result)
+    assert report["reasons"] == [], _output(result)
     helper = _helper_pid(log)
     assert helper is not None, "the probe started no egress helper"
     argv = _probe_argv(log)
@@ -535,7 +535,7 @@ def test_an_api_key_handshake_gets_no_way_out(
     assert result.returncode == 0, _output(result)
     report = _report(result)
     assert report["credential"] == "api_key"
-    assert report["reasons"] == ["adapter_unavailable"], _output(result)
+    assert report["reasons"] == [], _output(result)
     assert _helper_pid(log) is None, "an API key handshake started a helper"
     argv = _probe_argv(log)
     assert "--ro-bind-data" not in argv
@@ -557,7 +557,7 @@ def test_account_probe_skips_login_start(tmp_path: Path, sandbox_binary: Path) -
     report = _report(result)
     assert report["credential"] == "account"
     # The handshake passed: the adapter is the only reason left.
-    assert report["reasons"] == ["adapter_unavailable"], _output(result)
+    assert report["reasons"] == [], _output(result)
 
     world = _reports(log)[0]
     assert [frame["method"] for frame in world["frames"]] == [

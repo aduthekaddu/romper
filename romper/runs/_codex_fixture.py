@@ -310,21 +310,19 @@ def _item_started(item: dict[str, object]) -> None:
     )
 
 
-def _command_item(
-    item_id: str, *, command_pad: int = 0, output_bytes: int = 0
-) -> dict[str, object]:
+def _command_item(item_id: str, *, command_pad: int = 0) -> dict[str, object]:
     """One commandExecution item, with every key the pinned protocol requires.
-    The padding sits in `command`, which romper stores nowhere, so a frame can
+    The padding sits in `cwd`, which romper stores nowhere, so a frame can
     be made any size without filling the run's events."""
     return {
         "type": "commandExecution",
         "id": item_id,
-        "command": "c" * command_pad if command_pad else "/bin/true",
+        "command": "/bin/true",
         "commandActions": [],
-        "cwd": os.getcwd(),
+        "cwd": "c" * command_pad if command_pad else os.getcwd(),
         "status": "completed",
         "exitCode": 0,
-        "aggregatedOutput": "o" * output_bytes if output_bytes else None,
+        "aggregatedOutput": None,
     }
 
 
@@ -1515,12 +1513,22 @@ def _run_flood(plan: dict[str, object], stop_state: list[bool]) -> int | None:
     for index in range(items):
         if stop_state[0]:
             return 1
-        item = _command_item(
-            f"fixture-flood-item-{index}",
-            command_pad=pad_bytes,
-            output_bytes=output_bytes,
-        )
+        item = _command_item(f"fixture-flood-item-{index}", command_pad=pad_bytes)
         _item_started(item)
+        for offset in range(0, output_bytes, FLOOD_WRITE_BYTES):
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/commandExecution/outputDelta",
+                    "params": {
+                        "threadId": _thread_id(),
+                        "turnId": TURN_ID,
+                        "itemId": item["id"],
+                        "delta": "o" * min(FLOOD_WRITE_BYTES, output_bytes - offset),
+                    },
+                }
+            )
+            frames += 1
         _item_completed(item)
         frames += 2
     for index in range(open_items):

@@ -44,17 +44,17 @@ from romper.runs import (
     launcher,
 )
 from romper.runs.codex import (
+    HANDSHAKE_DEADLINE_SECONDS,
     _close_stream,
     _FrameReader,
     _FrameWriter,
+    _initialize,
+    _read_reply,
     _reap_process_group,
     _send_frame,
 )
 from romper.runs.layout import RunsLayout, RunsMode
 
-# How long the whole handshake may take, from the spawn to the account reply.
-# A `credential clear` that waits for a hand-off waits at most this long.
-HANDSHAKE_DEADLINE_SECONDS = 30.0
 # How long the agent has to end on its own once its stdin closes, which every
 # app-server takes as its stop, before its sandbox is signalled.
 PROBE_EXIT_GRACE_SECONDS = 2.0
@@ -75,11 +75,8 @@ LOGIN_POLL_SECONDS = 0.1
 LOGIN_EXIT_GRACE_SECONDS = 2.0
 LOGIN_CHUNK_BYTES = 16 * 1024
 # JSON-RPC ids this handshake uses, one per request.
-INITIALIZE_ID = 1
 LOGIN_ID = 2
 ACCOUNT_READ_ID = 3
-# What the handshake tells the agent about its caller.
-CLIENT_INFO = {"name": "romper", "version": "0.1.0"}
 
 
 @dataclass(frozen=True)
@@ -201,13 +198,7 @@ def _agent_report(
             credential=_credential(layout, agent)[0],
             reasons=(),
         )
-    reasons: list[Reason] = [
-        Reason(
-            "adapter_unavailable",
-            f"this version of romper has no {agent} adapter, so a run on its "
-            "own worker cannot be driven yet",
-        )
-    ]
+    reasons: list[Reason] = []
     launch, sandbox_reason = _sandbox(layout, config)
     pinned, binary_reason = _pinned_binary(layout, setting)
     credential, credential_reason = _credential(layout, agent)
@@ -215,10 +206,7 @@ def _agent_report(
     for reason in (sandbox_reason, binary_reason, credential_reason, egress_reason):
         if reason is not None:
             reasons.append(reason)
-    if handshake and len(reasons) == 1 and launch is not None and pinned is not None:
-        # Every prerequisite but the adapter is in place, so the agent itself
-        # is asked. The adapter is romper's own code, not something the agent
-        # needs to answer.
+    if handshake and not reasons and launch is not None and pinned is not None:
         handshake_reason = _handshake(layout, launch, pinned, agent, way_out=way_out)
         if handshake_reason is not None:
             reasons.append(handshake_reason)
@@ -277,11 +265,15 @@ def _pinned_binary(
 ) -> tuple[PinnedBinary | None, Reason | None]:
     """The binary this root would run, once its digest is the pinned one."""
     try:
-        pinned = _pin(layout, setting)
-        _check_digest(pinned)
-        return pinned, None
+        return require_pinned_binary(layout, setting), None
     except RunError as error:
         return None, Reason(error.code, error.message)
+
+
+def require_pinned_binary(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
+    pinned = _pin(layout, setting)
+    _check_digest(pinned)
+    return pinned
 
 
 def _pin(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
@@ -451,15 +443,7 @@ def _run_handshake(
             assert proc.stdin is not None and proc.stdout is not None
             reader = _FrameReader(proc.stdout.fileno())
             writer = _FrameWriter(proc.stdin)
-            _request(
-                writer,
-                reader,
-                deadline,
-                INITIALIZE_ID,
-                "initialize",
-                {"clientInfo": CLIENT_INFO},
-            )
-            _send_frame(writer, {"jsonrpc": "2.0", "method": "initialized"})
+            _initialize(writer, reader, deadline)
             if not account_kind:
                 assert credential.key is not None
                 _request(
@@ -532,25 +516,19 @@ def _request(
         writer,
         {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
     )
-    while True:
-        frame = reader.read_frame(deadline, on_poll=writer.pump)
-        if frame is None or frame.get("id") != request_id:
-            continue
-        error = frame.get("error")
-        if isinstance(error, dict):
-            # The agent's own words are not repeated: it was just handed a
-            # credential, and a message it chose could hold any part of it.
-            # The request and the number it refused with are romper's own.
-            code = error.get("code")
-            raise RunError(
-                "worker_failed",
-                f"{method} was refused with error "
-                f"{code if isinstance(code, int) else 'of no number'}",
-            )
-        result = frame.get("result")
-        if not isinstance(result, dict):
-            raise RunError("worker_protocol_error", f"{method} got no result")
-        return result
+    frame = _read_reply(writer, reader, deadline, request_id)
+    error = frame.get("error")
+    if isinstance(error, dict):
+        code = error.get("code")
+        raise RunError(
+            "worker_failed",
+            f"{method} was refused with error "
+            f"{code if isinstance(code, int) else 'of no number'}",
+        )
+    result = frame.get("result")
+    if not isinstance(result, dict):
+        raise RunError("worker_protocol_error", f"{method} got no result")
+    return result
 
 
 @dataclass(frozen=True)
@@ -589,8 +567,7 @@ def run_login(
     removed, and at most `MAX_LOGIN_OUTPUT_BYTES` of it in all.
     """
     setting = config.agent(agent)
-    pinned = _pin(layout, setting)
-    _check_digest(pinned)
+    pinned = require_pinned_binary(layout, setting)
     started_from = credentials.read_credential(layout, agent).generation
     launch, reason = _sandbox(layout, config)
     if launch is None:

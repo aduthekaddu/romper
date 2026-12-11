@@ -403,11 +403,12 @@ def netns_argv(egress: WorkerEgress, keep_fds: Sequence[int]) -> list[str]:
 def worker_argv(
     launch: WorkerLaunch,
     *,
-    script: Path,
+    script: Path | None = None,
     worktree_fd: int,
     home_fd: int,
     auth_fd: int | None = None,
     resolv_fd: int | None = None,
+    binary: Path | None = None,
     code_mode_host: Path | None = None,
     keep_fds: Sequence[int] = (),
 ) -> list[str]:
@@ -427,6 +428,14 @@ def worker_argv(
     With `code_mode_host` the second executable the agent spawns to run a
     command is mounted read only beside the agent's own binary, where the
     agent looks for it."""
+    if binary is None:
+        assert script is not None
+        executable = ["--ro-bind", str(script), FIXTURE_MOUNT]
+        command = [SANDBOX_PYTHON, "-I", "-B", FIXTURE_MOUNT]
+    else:
+        executable = ["--ro-bind", str(binary), CODEX_BINARY_MOUNT]
+        args = CODEX_HANDSHAKE_ARGS if auth_fd is None else CODEX_ACCOUNT_HANDSHAKE_ARGS
+        command = [CODEX_BINARY_MOUNT, *args]
     inner = [
         *sandbox_argv(launch.bwrap),
         "--setenv",
@@ -441,9 +450,7 @@ def worker_argv(
         "--bind-fd",
         str(home_fd),
         HOME_MOUNT,
-        "--ro-bind",
-        str(script),
-        FIXTURE_MOUNT,
+        *executable,
         # Each path below is made by bwrap inside the sandbox, after the run
         # home is mounted, so no host path in the home is ever named here.
         "--perms",
@@ -492,10 +499,7 @@ def worker_argv(
         "--chdir",
         WORKTREE_MOUNT,
         "--",
-        SANDBOX_PYTHON,
-        "-I",
-        "-B",
-        FIXTURE_MOUNT,
+        *command,
     ]
     if launch.egress is not None:
         mounted = [worktree_fd, home_fd, auth_fd, resolv_fd]
@@ -861,12 +865,14 @@ def _memfd_holding(content: bytes, name: str) -> int:
 
 def start_worker(
     *,
-    script: Path,
+    script: Path | None = None,
     worktree: Path,
     home_dir: Path,
     lock_fd: int,
     sandbox: WorkerLaunch | None,
     auth_file: bytes | None = None,
+    binary: Path | None = None,
+    code_mode_host: Path | None = None,
 ) -> subprocess.Popen[bytes]:
     """Start the bundled worker in its own process group, holding the run's
     worker lock through an inherited descriptor, so the lock stays taken while
@@ -884,11 +890,12 @@ def start_worker(
     Without a sandbox there is no such home, so a credential is refused.
     """
     if sandbox is None:
-        if auth_file is not None:
+        if auth_file is not None or binary is not None:
             raise RunError(
                 "sandbox_unavailable",
-                "a credential reaches a worker only inside the run sandbox",
+                "a Codex worker or credential requires the run sandbox",
             )
+        assert script is not None
         return _popen(
             [sys.executable, "-I", "-B", str(script)],
             cwd=worktree,
@@ -924,6 +931,8 @@ def start_worker(
                 home_fd=home_fd,
                 auth_fd=auth_fd,
                 resolv_fd=resolv_fd,
+                binary=binary,
+                code_mode_host=code_mode_host,
                 keep_fds=(lock_fd,),
             ),
             cwd=None,

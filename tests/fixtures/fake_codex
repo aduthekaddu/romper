@@ -397,6 +397,16 @@ def _run_turn(thread_id: str, asked: object, record: dict) -> None:
     command = _turn_command(asked)
     record["command"] = command
     _write_rollout(thread_id)
+    with open(
+        os.path.join(_codex_home(), "installation_id"), "w", encoding="utf-8"
+    ) as handle:
+        handle.write("synthetic-installation\n")
+    _send(
+        {
+            "method": "turn/started",
+            "params": {"threadId": thread_id, "turn": _turn("inProgress")},
+        }
+    )
     if command is None:
         _send(
             {
@@ -421,6 +431,19 @@ def _run_turn(thread_id: str, asked: object, record: dict) -> None:
         check=False,
     )
     record["command_exit"] = done.returncode
+    for output in (done.stdout, done.stderr):
+        if output:
+            _send(
+                {
+                    "method": "item/commandExecution/outputDelta",
+                    "params": {
+                        "threadId": thread_id,
+                        "turnId": TURN_ID,
+                        "itemId": ITEM_ID,
+                        "delta": output.decode("utf-8", "replace"),
+                    },
+                }
+            )
     _send(
         {
             "jsonrpc": "2.0",
@@ -495,6 +518,7 @@ def main() -> int:
             {
                 "settings": settings,
                 "command": command,
+                "process": os.urandom(8).hex(),
                 "frames": seen,
                 "held": held[0],
                 **_world(),
@@ -524,6 +548,9 @@ def _serve(seen: list[dict], held: list[bool]) -> None:
                 else None
             )
             record["key_length"] = len(key) if isinstance(key, str) else None
+            record["credential_in_argv_or_env"] = isinstance(key, str) and any(
+                key in value for value in [*sys.argv, *os.environ.values()]
+            )
         seen.append(record)
         if method == "initialize":
             _reply(
@@ -547,7 +574,6 @@ def _serve(seen: list[dict], held: list[bool]) -> None:
             record["thread_params"] = {
                 name: params.get(name) for name in ("cwd", "sandbox", "approvalPolicy")
             }
-            _write_rollout(THREAD_ID)
             _reply(frame, _thread_result(THREAD_ID))
         elif method == "thread/resume":
             params = frame.get("params") or {}
@@ -566,6 +592,11 @@ def _serve(seen: list[dict], held: list[bool]) -> None:
             }
             _reply(frame, {"turn": _turn("inProgress")})
             _run_turn(str(params.get("threadId")), params.get("input"), record)
+            record["opt_codex_entries"] = sorted(os.listdir("/opt/codex"))
+            try:
+                os.stat("/opt/romper")
+            except OSError as error:
+                record["opt_romper_error"] = errno.errorcode[error.errno]
         elif method == "account/read":
             if os.path.exists(_marker(FAIL_READ_MARKER)):
                 # The agent's own words, with the credential in them.

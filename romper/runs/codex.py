@@ -13,13 +13,25 @@ import subprocess
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO
+from typing import IO, TYPE_CHECKING
 
-from romper.runs import THREAD_MISSING, RunError, launcher, usage, valid_thread_id
+from romper.runs import (
+    THREAD_MISSING,
+    RunError,
+    credentials,
+    launcher,
+    usage,
+    valid_thread_id,
+)
 from romper.runs.audit import digest_text
+from romper.runs.layout import WORKTREE_MOUNT, RunsLayout
 from romper.runs.transitions import WORKER_REJECTED, Control, TurnOutcome
+
+if TYPE_CHECKING:
+    from romper.runs.readiness import PinnedBinary
 
 _FIXTURE_SCRIPT = Path(__file__).resolve().with_name("_codex_fixture.py")
 FIXTURE_TIMEOUT_SECONDS = 10.0
@@ -30,6 +42,7 @@ BACKGROUND_FIXTURE_TIMEOUT_SECONDS = 50.0
 # How long the driver waits for `turn/completed` after it asked the worker to
 # end the turn, before it stops the worker itself.
 CANCEL_GRACE_SECONDS = 10.0
+EXIT_GRACE_SECONDS = 10.0
 GROUP_TERM_GRACE_SECONDS = 2.0
 GROUP_REAP_TIMEOUT_SECONDS = 3.0
 STOP_POLL_INTERVAL_SECONDS = 0.05
@@ -61,6 +74,9 @@ INITIALIZE_ID = 1
 THREAD_OPEN_ID = 2
 TURN_START_ID = 3
 TURN_INTERRUPT_ID = 4
+LOGIN_ID = 5
+HANDSHAKE_DEADLINE_SECONDS = 30.0
+CLIENT_INFO = {"name": "romper", "version": "0.1.0"}
 # A steer's request id is this plus its seq, so its reply names the steer.
 STEER_ID_BASE = 1000
 # What a resume reply says when the thread it names has no rollout to
@@ -70,6 +86,17 @@ NO_ROLLOUT_TEXT = "no rollout"
 TURN_COMPLETED = "completed"
 TURN_INTERRUPTED = "interrupted"
 TURN_IN_PROGRESS = "inProgress"
+TURN_FAILED = "failed"
+TURN_NOTIFICATIONS = frozenset(
+    {
+        "turn/started",
+        "turn/completed",
+        "item/started",
+        "item/completed",
+        "item/commandExecution/outputDelta",
+        "thread/tokenUsage/updated",
+    }
+)
 # What this session reports to the driver for the worker's own report. The
 # run's state then ranks it below a stop, a timeout and an operator interrupt.
 OUTCOME_BY_STATUS = {
@@ -228,6 +255,7 @@ class _FrameReader:
         # Everything this reader has taken from the worker, against the bound
         # on what one turn may read.
         self.bytes_read = 0
+        self.frames_read = 0
         self._selector = selectors.DefaultSelector()
         self._selector.register(stdout_fd, selectors.EVENT_READ)
 
@@ -258,6 +286,7 @@ class _FrameReader:
                     )
                 raw_line = bytes(self._buf[:newline])
                 del self._buf[: newline + 1]
+                self.frames_read += 1
                 return _parse_frame(raw_line)
             if len(self._buf) > MAX_FRAME_BYTES:
                 raise RunError(
@@ -347,6 +376,37 @@ def _send_frame(writer: _FrameWriter, payload: dict[str, object]) -> None:
     writer.send((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
 
 
+def _read_reply(
+    writer: _FrameWriter, reader: _FrameReader, deadline: float, request_id: int
+) -> dict[str, object]:
+    while True:
+        writer.pump()
+        frame = reader.read_frame(deadline, on_poll=writer.pump)
+        if frame is None:
+            continue
+        if "id" not in frame and isinstance(frame.get("method"), str):
+            continue
+        if frame.get("id") == request_id and "method" not in frame:
+            return frame
+        raise RunError(WORKER_PROTOCOL_ERROR, "unexpected reply during Codex startup")
+
+
+def _initialize(writer: _FrameWriter, reader: _FrameReader, deadline: float) -> None:
+    _send_frame(
+        writer,
+        {
+            "jsonrpc": "2.0",
+            "id": INITIALIZE_ID,
+            "method": "initialize",
+            "params": {"clientInfo": CLIENT_INFO},
+        },
+    )
+    reply = _read_reply(writer, reader, deadline, INITIALIZE_ID)
+    if not isinstance(reply.get("result"), dict) or "error" in reply:
+        raise RunError("worker_failed", "Codex initialize failed")
+    _send_frame(writer, {"jsonrpc": "2.0", "method": "initialized"})
+
+
 def _close_stream(stream: IO[bytes] | None) -> None:
     if stream is not None:
         try:
@@ -405,6 +465,17 @@ def _valid_reported_path(value: object) -> bool:
     return all(part not in ("", ".", "..") and part.lower() != ".git" for part in parts)
 
 
+class _CommandOutput:
+    def __init__(self) -> None:
+        self.kept = bytearray()
+        self.length = 0
+
+    def append(self, text: str) -> None:
+        raw = text.encode("utf-8", "replace")
+        self.length += len(raw)
+        self.kept.extend(raw[: MAX_ITEM_OUTPUT_BYTES - len(self.kept)])
+
+
 def _open_thread(
     writer: _FrameWriter,
     reader: _FrameReader,
@@ -412,6 +483,7 @@ def _open_thread(
     *,
     worktree: Path,
     thread_id: str | None,
+    sandboxed_codex: bool,
 ) -> tuple[str, str | None]:
     """Open the worker's thread: resume the run's own thread when it has one,
     else start a new one, and return its id and the model it reports.
@@ -422,18 +494,25 @@ def _open_thread(
     counts invalid, and fails neither the launch nor the turn.
     """
     resuming = thread_id is not None
+    params: dict[str, object] = (
+        {"threadId": thread_id} if resuming else {"cwd": str(worktree)}
+    )
+    if sandboxed_codex:
+        params.update(
+            cwd=WORKTREE_MOUNT,
+            approvalPolicy="on-request",
+            sandbox="danger-full-access",
+        )
     _send_frame(
         writer,
         {
             "jsonrpc": "2.0",
             "id": THREAD_OPEN_ID,
             "method": "thread/resume" if resuming else "thread/start",
-            "params": ({"threadId": thread_id} if resuming else {"cwd": str(worktree)}),
+            "params": params,
         },
     )
-    reply = reader.read_frame(deadline, on_poll=writer.pump)
-    if reply is None or reply.get("id") != THREAD_OPEN_ID:
-        raise RunError("worker_failed", "codex fixture opened no thread")
+    reply = _read_reply(writer, reader, deadline, THREAD_OPEN_ID)
     error = reply.get("error")
     if isinstance(error, dict):
         message = error.get("message")
@@ -455,7 +534,7 @@ def _open_thread(
     return str(opened), model[:MAX_MODEL_LENGTH] if model is not None else None
 
 
-class CodexFixtureSession:
+class CodexSession:
     def __init__(
         self,
         proc: subprocess.Popen[bytes],
@@ -463,6 +542,7 @@ class CodexFixtureSession:
         writer: _FrameWriter,
         thread_id: str,
         model: str | None = None,
+        sandboxed_codex: bool = False,
     ) -> None:
         self.proc = proc
         self.reader = reader
@@ -471,6 +551,7 @@ class CodexFixtureSession:
         # The model this worker's thread reported, which every count of this
         # turn is recorded under.
         self.model = model
+        self.sandboxed_codex = sandboxed_codex
         # The turn the worker says is running. An interrupt names it, so it
         # is known only once the worker has started the turn.
         self.turn_id: str | None = None
@@ -480,6 +561,8 @@ class CodexFixtureSession:
         # How many server requests this worker has had answered. The count is
         # this process's, so it bounds the turn and the launch alike.
         self.requests_answered = 0
+        self.items_started = 0
+        self.peak_open_items = 0
         self._closed = False
         self._verified_exit = False
 
@@ -493,49 +576,77 @@ class CodexFixtureSession:
         sandbox: launcher.WorkerLaunch | None = None,
         startup_timeout: float = FIXTURE_TIMEOUT_SECONDS,
         thread_id: str | None = None,
-    ) -> "CodexFixtureSession":
+        pinned: "PinnedBinary | None" = None,
+        layout: RunsLayout | None = None,
+    ) -> "CodexSession":
         """Launch the fixture, inside the sandbox when this root has one. The
         launcher owns how the process starts. This session owns the handshake
         and the turn, which read the same way either way.
 
         `thread_id` names the thread of a run that already has one, which this
         session resumes instead of starting a new one."""
-        proc = launcher.start_worker(
-            script=ensure_codex_fixture_available(),
-            worktree=worktree,
-            home_dir=home_dir,
-            lock_fd=lock_fd,
-            sandbox=sandbox,
-        )
-
+        proc = None
         reader: _FrameReader | None = None
         try:
-            if proc.stdout is None or proc.stdin is None:
-                raise RunError("worker_failed", "codex fixture pipes are unavailable")
-            reader = _FrameReader(proc.stdout.fileno())
-            writer = _FrameWriter(proc.stdin)
-            deadline = time.monotonic() + startup_timeout
-
-            _send_frame(
-                writer,
-                {
-                    "jsonrpc": "2.0",
-                    "id": INITIALIZE_ID,
-                    "method": "initialize",
-                    "params": {"clientInfo": {"name": "romper", "version": "0.1.0"}},
-                },
-            )
-            init_reply = reader.read_frame(deadline, on_poll=writer.pump)
-            if (
-                init_reply is None
-                or init_reply.get("id") != INITIALIZE_ID
-                or not isinstance(init_reply.get("result"), dict)
-            ):
-                raise RunError("worker_failed", "codex fixture initialize failed")
-
-            _send_frame(writer, {"jsonrpc": "2.0", "method": "initialized"})
+            with ExitStack() as handover:
+                auth_file = None
+                key = None
+                if pinned is not None:
+                    assert layout is not None
+                    credential = handover.enter_context(
+                        credentials.handover(layout, "codex")
+                    )
+                    match credential.kind:
+                        case credentials.CredentialKind.NONE:
+                            raise RunError(
+                                "credential_missing",
+                                "no Codex run credential is stored",
+                            )
+                        case credentials.CredentialKind.API_KEY:
+                            key = credential.key
+                        case credentials.CredentialKind.ACCOUNT:
+                            auth_file = credentials.account_file(credential)
+                deadline = time.monotonic() + startup_timeout
+                proc = launcher.start_worker(
+                    script=ensure_codex_fixture_available() if pinned is None else None,
+                    worktree=worktree,
+                    home_dir=home_dir,
+                    lock_fd=lock_fd,
+                    sandbox=sandbox,
+                    binary=None if pinned is None else pinned.path,
+                    code_mode_host=None
+                    if pinned is None or pinned.code_mode_host is None
+                    else pinned.code_mode_host.path,
+                    auth_file=auth_file,
+                )
+                if key is None:
+                    handover.close()
+                assert proc.stdout is not None and proc.stdin is not None
+                reader = _FrameReader(proc.stdout.fileno())
+                writer = _FrameWriter(proc.stdin)
+                _initialize(writer, reader, deadline)
+                if key is not None:
+                    _send_frame(
+                        writer,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": LOGIN_ID,
+                            "method": "account/login/start",
+                            "params": {"type": "apiKey", "apiKey": key},
+                        },
+                    )
+                    login = _read_reply(writer, reader, deadline, LOGIN_ID)
+                    if not isinstance(login.get("result"), dict) or "error" in login:
+                        raise RunError(
+                            "worker_failed", "Codex refused the run credential"
+                        )
             opened, model = _open_thread(
-                writer, reader, deadline, worktree=worktree, thread_id=thread_id
+                writer,
+                reader,
+                deadline,
+                worktree=worktree,
+                thread_id=thread_id,
+                sandboxed_codex=pinned is not None,
             )
             return cls(
                 proc=proc,
@@ -543,11 +654,13 @@ class CodexFixtureSession:
                 writer=writer,
                 thread_id=opened,
                 model=model,
+                sandboxed_codex=pinned is not None,
             )
         except BaseException:
             if reader is not None:
                 reader.close()
-            _reap_process_group(proc)
+            if proc is not None:
+                _reap_process_group(proc)
             raise
 
     def close(self) -> None:
@@ -721,16 +834,19 @@ class CodexFixtureSession:
         # driver read the run before it spawned this worker, so the turn
         # starts and the loop below interrupts it as soon as the worker names
         # it.
+        params: dict[str, object] = {
+            "threadId": self.thread_id,
+            "input": [{"type": "text", "text": prompt}],
+        }
+        if self.sandboxed_codex:
+            params["sandboxPolicy"] = {"type": "dangerFullAccess"}
         _send_frame(
             self.writer,
             {
                 "jsonrpc": "2.0",
                 "id": TURN_START_ID,
                 "method": "turn/start",
-                "params": {
-                    "threadId": self.thread_id,
-                    "input": [{"type": "text", "text": prompt}],
-                },
+                "params": params,
             },
         )
 
@@ -747,7 +863,7 @@ class CodexFixtureSession:
         # The items the worker has started and not finished. A worker that
         # keeps more than the bound open at once has its turn failed, so
         # neither this set nor what each item holds can grow without end.
-        open_items: set[str] = set()
+        open_items: dict[str, _CommandOutput | None] = {}
 
         def read_deadline() -> float:
             """When the read about to start gives up: the idle bound, and the
@@ -894,6 +1010,8 @@ class CodexFixtureSession:
                 if cancel_wanted
                 else frozenset({TURN_COMPLETED})
             )
+            if self.sandboxed_codex:
+                allowed_statuses |= {TURN_FAILED, TURN_INTERRUPTED}
             if frame.get("id") == TURN_INTERRUPT_ID:
                 # The interrupt's own reply carries nothing; the turn ends in
                 # its own notification.
@@ -912,11 +1030,13 @@ class CodexFixtureSession:
                 continue
             method = frame.get("method")
             params = frame.get("params")
-            if not isinstance(method, str) or not isinstance(params, dict):
+            if not isinstance(method, str):
                 raise RunError(
                     "worker_failed", "codex fixture emitted unexpected frame"
                 )
-            if params.get("threadId") != self.thread_id:
+            if method not in TURN_NOTIFICATIONS:
+                continue
+            if not isinstance(params, dict) or params.get("threadId") != self.thread_id:
                 raise RunError("worker_failed", "codex fixture thread mismatch")
             if method == "turn/started":
                 turn = params.get("turn")
@@ -939,7 +1059,31 @@ class CodexFixtureSession:
                     raise RunError(
                         "worker_failed", "codex fixture sent an item before its turn"
                     )
-                open_items.add(self._item_id(params))
+                item_id = self._item_id(params)
+                item = params["item"]
+                assert isinstance(item, dict)
+                if item_id in open_items:
+                    raise RunError(
+                        WORKER_PROTOCOL_ERROR, "Codex reopened an active item"
+                    )
+                if item.get("type") == "commandExecution":
+                    command = item.get("command")
+                    if not isinstance(command, str):
+                        raise RunError(
+                            WORKER_PROTOCOL_ERROR, "Codex sent an invalid command"
+                        )
+                    open_items[item_id] = _CommandOutput()
+                    on_event(
+                        "tool.started",
+                        {
+                            "item_id": item_id,
+                            "command": command[:MAX_ITEM_OUTPUT_BYTES],
+                        },
+                    )
+                else:
+                    open_items[item_id] = None
+                self.items_started += 1
+                self.peak_open_items = max(self.peak_open_items, len(open_items))
                 if len(open_items) > MAX_OPEN_ITEMS:
                     raise RunError(
                         WORKER_OUTPUT_LIMIT,
@@ -950,8 +1094,18 @@ class CodexFixtureSession:
                     raise RunError(
                         "worker_failed", "codex fixture sent an item before its turn"
                     )
-                open_items.discard(self._item_id(params))
-                self._read_item(params, on_event)
+                output = open_items.pop(self._item_id(params), None)
+                self._read_item(params, on_event, output)
+            elif method == "item/commandExecution/outputDelta":
+                item_id = params.get("itemId")
+                delta = params.get("delta")
+                if not isinstance(item_id, str) or not isinstance(delta, str):
+                    raise RunError(
+                        WORKER_PROTOCOL_ERROR, "Codex sent invalid command output"
+                    )
+                output = open_items.get(item_id)
+                if output is not None:
+                    output.append(delta)
             elif method == "thread/tokenUsage/updated":
                 reported = turn_usage.report(params)
                 if reported is not None and on_usage is not None:
@@ -969,22 +1123,28 @@ class CodexFixtureSession:
             or response_status not in (TURN_IN_PROGRESS, completed_status)
         ):
             raise RunError("worker_failed", "codex fixture turn status mismatched")
-        self._finish_process(read_deadline())
+        self._finish_process(
+            min(read_deadline(), time.monotonic() + EXIT_GRACE_SECONDS)
+        )
         if timed_out:
             return TurnOutcome.TURN_TIMEOUT
+        if completed_status == TURN_FAILED:
+            raise RunError("worker_failed", "Codex reported a failed turn")
         return OUTCOME_BY_STATUS[completed_status]
 
     def _read_command(
         self,
         item: dict[str, object],
         on_event: Callable[[str, dict[str, object]], None],
+        output: _CommandOutput | None,
     ) -> None:
         """One command item the worker finished, as one event: the part of its
         output romper keeps, whether there was more, and how much there was in
         all. The whole output never reaches the store, however long it is."""
         status = item.get("status")
+        command = item.get("command")
         if (
-            not isinstance(item.get("command"), str)
+            not isinstance(command, str)
             # A status of its own kind is still the worker's word, so it is
             # read as text before any lookup: an unhashable value in a set
             # lookup raises where no caller reads a worker's error (3C-B-10).
@@ -994,22 +1154,36 @@ class CodexFixtureSession:
             raise RunError(
                 WORKER_PROTOCOL_ERROR, "codex fixture emitted invalid commandExecution"
             )
-        output = item.get("aggregatedOutput")
-        if output is None:
-            return
-        if not isinstance(output, str):
+        aggregate = item.get("aggregatedOutput")
+        exit_code = item.get("exitCode")
+        if (aggregate is not None and not isinstance(aggregate, str)) or (
+            exit_code is not None and type(exit_code) is not int
+        ):
             raise RunError(
                 WORKER_PROTOCOL_ERROR, "codex fixture emitted invalid command output"
             )
-        raw = output.encode("utf-8", "replace")
+        if output is None:
+            output = _CommandOutput()
+        if not output.length and aggregate is not None:
+            output.append(aggregate)
+        if output.length:
+            on_event(
+                "command.output",
+                {
+                    "item_id": str(item["id"]),
+                    "status": status,
+                    "length": output.length,
+                    "truncated": output.length > len(output.kept),
+                    "text": output.kept.decode("utf-8", "ignore"),
+                },
+            )
         on_event(
-            "command.output",
+            "tool.finished",
             {
-                "item_id": str(item["id"]),
+                "item_id": item["id"],
+                "command": command[:MAX_ITEM_OUTPUT_BYTES],
                 "status": status,
-                "length": len(raw),
-                "truncated": len(raw) > MAX_ITEM_OUTPUT_BYTES,
-                "text": raw[:MAX_ITEM_OUTPUT_BYTES].decode("utf-8", "ignore"),
+                "exit_code": exit_code,
             },
         )
 
@@ -1044,6 +1218,7 @@ class CodexFixtureSession:
         self,
         params: dict[str, object],
         on_event: Callable[[str, dict[str, object]], None],
+        output: _CommandOutput | None,
     ) -> None:
         """One thread item the worker finished. A patch carries every path it
         changed; romper records one event for each. A command carries the
@@ -1071,8 +1246,11 @@ class CodexFixtureSession:
                 kind = change.get("kind") if isinstance(change, dict) else None
                 kind_type = kind.get("type") if isinstance(kind, dict) else None
                 changed_path = change.get("path") if isinstance(change, dict) else None
+                if self.sandboxed_codex and isinstance(changed_path, str):
+                    changed_path = changed_path.removeprefix(f"{WORKTREE_MOUNT}/")
                 if (
                     not _valid_reported_path(changed_path)
+                    or not isinstance(kind_type, str)
                     or kind_type not in CHANGE_STATUS_BY_KIND
                     or not isinstance(change.get("diff"), str)
                 ):
@@ -1088,7 +1266,7 @@ class CodexFixtureSession:
                     "file.changed", {"path": changed_path, "status": change_status}
                 )
         elif item_type == "commandExecution":
-            self._read_command(item, on_event)
+            self._read_command(item, on_event, output)
         elif item_type == "agentMessage":
             text = item.get("text")
             if not isinstance(text, str) or not text:

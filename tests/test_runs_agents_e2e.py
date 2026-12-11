@@ -263,9 +263,8 @@ def _catalog_prepared(parent: Path, **installed: bytes | None) -> tuple[Path, Pa
 PINNED_CODEX_BYTES = 296_865_480
 
 
-# What a root with every prerequisite but these two reports: this version has
-# no Codex adapter, and a root with no sandbox copy can start no handshake.
-CONTROL_REASONS = ["adapter_unavailable", "sandbox_unavailable"]
+# A root with no sandbox copy cannot start a handshake.
+CONTROL_REASONS = ["sandbox_unavailable"]
 
 
 def _clear_credential(root: Path, egress: HostEgress) -> None:

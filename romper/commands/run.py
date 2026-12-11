@@ -72,12 +72,12 @@ def register(subparsers) -> None:
 
     create = actions.add_parser(
         "create",
-        help="[host] Create a fixture run.",
+        help="[host] Create a run.",
         description=(
-            "[host] Queue a fixture run for the daemon that serves these runs. "
+            "[host] Queue a run for the daemon that serves these runs. "
             "With no daemon the run is refused and nothing is stored, so start "
-            "'romper run daemon' first. The worker is the bundled Codex "
-            "fixture, never a vendor CLI."
+            "'romper run daemon' first. The agent's worker setting selects "
+            "the bundled fixture or the pinned Codex app-server."
         ),
     )
     create.add_argument(
@@ -333,8 +333,9 @@ def register(subparsers) -> None:
             "the pinned binary with the digest the pin names, a stored "
             "credential, a worker egress plan the loaded firewall rules "
             "enforce, and a handshake with the agent inside the run sandbox. "
-            "Nothing here reaches the network, and no part of a credential is "
-            "ever printed. 'create' asks the same question, without the "
+            "An account login probe uses the worker's network. An API key "
+            "probe uses an empty network namespace. The report prints the "
+            "credential kind. 'create' asks the same question, without the "
             "handshake, before it stores a run."
         ),
     )
@@ -369,7 +370,7 @@ def register(subparsers) -> None:
 
     daemon_parser = actions.add_parser(
         "daemon",
-        help="[host] Run the fixture runs that create queues.",
+        help="[host] Drive queued runs.",
         description=(
             "[host] Own the fixture runs of one local root, or of the host, "
             "until it is asked to stop. While it runs, create queues each run "
@@ -864,6 +865,7 @@ def run(args: argparse.Namespace) -> int:
         result = LocalRunManager(layout).create(
             repo=repo,
             agent=args.agent,
+            worker=config.agent(args.agent).worker,
             prompt=args.prompt,
             audit_time=audit_time,
             idempotency_key=args.idempotency_key,

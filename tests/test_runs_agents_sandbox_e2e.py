@@ -184,9 +184,9 @@ def test_agents_reports_codex_handshake_through_the_sandbox(
 
     assert result.returncode == 0, _output(result)
     report = _report(result)
-    # The handshake passed: the adapter is the only reason left.
-    assert report["reasons"] == ["adapter_unavailable"], _output(result)
-    assert report["status"] == "not_ready"
+    # The handshake passed, so the worker is ready.
+    assert report["reasons"] == [], _output(result)
+    assert report["status"] == "ready"
     assert report["credential"] == "api_key"
 
     seen = _reports(log)
@@ -262,7 +262,7 @@ def test_the_handshake_binds_the_code_mode_host_beside_the_binary(
     assert result.returncode == 0, _output(result)
     # The handshake passed with the catalog's own pin: the adapter is the only
     # reason left.
-    assert _report(result)["reasons"] == ["adapter_unavailable"], _output(result)
+    assert _report(result)["reasons"] == [], _output(result)
     # What a process inside the sandbox found beside its own program: the file
     # is there, it can be run, and it cannot be written.
     world = _reports(log)[0]
@@ -297,7 +297,7 @@ def test_a_root_that_pins_its_own_build_mounts_one_file(
     result = _run_agents(root, "--json", no_uid_switch=True)
 
     assert result.returncode == 0, _output(result)
-    assert _report(result)["reasons"] == ["adapter_unavailable"], _output(result)
+    assert _report(result)["reasons"] == [], _output(result)
     assert CODEX_CODE_MODE_HOST_MOUNT not in _probe_argv(log)
     assert _reports(log)[0]["code_mode_host"] is None
 
@@ -310,7 +310,7 @@ def test_workers_inherit_no_core_dumps(tmp_path: Path, sandbox_binary: Path) -> 
     result = _run_agents(root, "--json", no_uid_switch=True)
 
     assert result.returncode == 0, _output(result)
-    assert _report(result)["reasons"] == ["adapter_unavailable"], _output(result)
+    assert _report(result)["reasons"] == [], _output(result)
     world = _reports(log)[0]
     assert world["core_limit"] == [0, 0]
     assert world["core_limit_line"].split()[-3:-1] == ["0", "0"]
@@ -329,9 +329,7 @@ def test_agents_refuses_a_frame_of_another_protocol_version(
 
     assert result.returncode == 0, _output(result)
     report = _report(result)
-    assert sorted(report["reasons"]) == sorted(
-        ["adapter_unavailable", "handshake_failed"]
-    ), _output(result)
+    assert sorted(report["reasons"]) == sorted(["handshake_failed"]), _output(result)
 
 
 def test_agents_names_a_handshake_the_agent_refuses(
@@ -346,7 +344,6 @@ def test_agents_names_a_handshake_the_agent_refuses(
 
     assert result.returncode == 0, _output(result)
     assert _report(result)["reasons"] == [
-        "adapter_unavailable",
         "handshake_failed",
     ], _output(result)
     assert SYNTHETIC_KEY not in result.stdout + result.stderr
@@ -355,7 +352,7 @@ def test_agents_names_a_handshake_the_agent_refuses(
     (log / FAIL_READ_MARKER).unlink()
     (log / REPORT_FILE).unlink()
     again = _run_agents(root, "--json", no_uid_switch=True)
-    assert _report(again)["reasons"] == ["adapter_unavailable"], _output(again)
+    assert _report(again)["reasons"] == [], _output(again)
 
 
 def test_agents_never_repeats_what_the_agent_said_about_a_credential(
@@ -391,7 +388,6 @@ def test_agents_names_an_account_the_agent_read_nothing_for(
 
     assert result.returncode == 0, _output(result)
     assert _report(result)["reasons"] == [
-        "adapter_unavailable",
         "handshake_failed",
     ], _output(result)
 
@@ -407,7 +403,6 @@ def test_agents_refuses_a_binary_that_is_not_the_pinned_one(
 
     assert result.returncode == 0, _output(result)
     assert _report(result)["reasons"] == [
-        "adapter_unavailable",
         "binary_mismatch",
     ], _output(result)
     assert _reports(log) == []
@@ -463,7 +458,6 @@ def test_clear_waits_for_a_probe_handing_over_the_key(
     (log / REPORT_FILE).unlink()
     after = _run_agents(root, "--json", no_uid_switch=True)
     assert _report(after)["reasons"] == [
-        "adapter_unavailable",
         "credential_missing",
     ], _output(after)
     assert _report(after)["credential"] == "absent"

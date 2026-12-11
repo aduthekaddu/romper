@@ -289,7 +289,7 @@ def sandbox_argv(
     """
     argv = launcher.worker_argv(
         launch,
-        script=binary,
+        binary=binary,
         worktree_fd=worktree_fd,
         home_fd=home_fd,
         auth_fd=auth_fd,
@@ -297,14 +297,16 @@ def sandbox_argv(
         code_mode_host=code_mode_host,
         keep_fds=keep_fds,
     )
-    # The program at the end first: the mount and the program name the same
-    # path, and only the mount is kept.
+    args = (
+        launcher.CODEX_HANDSHAKE_ARGS
+        if auth_fd is None
+        else launcher.CODEX_ACCOUNT_HANDSHAKE_ARGS
+    )
     argv = _replace(
         argv,
-        ["--", launcher.SANDBOX_PYTHON, "-I", "-B", launcher.FIXTURE_MOUNT],
+        ["--", launcher.CODEX_BINARY_MOUNT, *args],
         ["--", *program],
     )
-    argv = _replace(argv, [launcher.FIXTURE_MOUNT], [launcher.CODEX_BINARY_MOUNT])
     if not disable_userns:
         argv = _replace(
             argv, ["--unshare-user", "--disable-userns"], ["--unshare-user"]
@@ -766,8 +768,7 @@ def pinned_files(
     host: Path | None = None
     if binary is None:
         config = load_host_config(layout)
-        pin = readiness._pin(layout, config.agent(AGENT))
-        readiness._check_digest(pin)
+        pin = readiness.require_pinned_binary(layout, config.agent(AGENT))
         print(f"pinned {AGENT} {pin.version} at {pin.path}")
         binary = pin.path
         if pin.code_mode_host is not None:

@@ -64,7 +64,7 @@ def _install_no_systemd() -> None:
 
     scopes.launch_argv = lambda record, argv: list(argv)  # type: ignore[assignment]
     scopes.wait_invocation_id = lambda handle, record, timeout: None  # type: ignore[assignment]
-    scopes._show = lambda unit, deadline=None: None  # type: ignore[assignment]
+    scopes._read_unit = lambda record, cgroup_root: scopes.Gone()  # type: ignore[assignment]
 
 
 def _install_fail_the_sync() -> None:

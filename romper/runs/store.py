@@ -14,7 +14,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from romper.runs import (
+    FIXTURE_WORKER,
     THREAD_MISSING,
+    WORKERS,
     RunError,
     check_idempotency_key,
     transitions,
@@ -67,8 +69,6 @@ SETTLED_TURN_STATES = frozenset(TurnState) - frozenset(
 SCHEMA_VERSION = 2
 # The turn columns that hold what this turn has cost, in the ledger's order.
 USAGE_COUNT_COLUMNS = tuple(f"usage_{field}" for field in COUNT_FIELDS)
-# The only worker 3B runs. runs.worker has no CHECK, so 3C can add one.
-FIXTURE_WORKER = "fixture"
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 EVENTS_DEFAULT_LIMIT = 100
 EVENTS_MAX_LIMIT = 1000
@@ -615,7 +615,7 @@ def _optional_text(value: object) -> str | None:
 
 def check_worker(worker: object) -> None:
     """Refuse a stored worker this romper does not run."""
-    if worker != FIXTURE_WORKER:
+    if worker not in WORKERS:
         raise RunError(
             "store_unavailable", "run names a worker this romper does not run"
         )
@@ -1642,6 +1642,7 @@ class RunStore:
         created_at: str,
         prompt_digest: dict[str, int | str],
         prompt: str | None = None,
+        worker: str = FIXTURE_WORKER,
         idempotency_key: str | None = None,
         request_sha256: str | None = None,
         actor: str = LOCAL_CLI_ACTOR,
@@ -1698,7 +1699,7 @@ class RunStore:
                     worktree,
                     base_sha,
                     created_at,
-                    FIXTURE_WORKER,
+                    worker,
                 ),
             )
             turn_id, turn_seq = _insert_turn(
@@ -2517,6 +2518,7 @@ class RunStore:
         turn_outcome: TurnOutcome = TurnOutcome.COMPLETED,
         failure: str | None = None,
         events_dropped: int = 0,
+        worker_counts: dict[str, int] | None = None,
         before_commit: Callable[[], None] | None = None,
     ) -> dict[str, object]:
         """Settle the turn the driver drove, with the snapshot it captured.
@@ -2567,6 +2569,11 @@ class RunStore:
                             "revision_sha": revision_sha,
                             "tree_sha": tree_sha,
                             "events_dropped": events_dropped,
+                            **(
+                                {"worker_counts": worker_counts}
+                                if worker_counts is not None
+                                else {}
+                            ),
                         },
                     )
                     for event_type in outcome.events

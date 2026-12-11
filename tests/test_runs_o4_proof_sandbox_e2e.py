@@ -216,7 +216,7 @@ def test_the_o4_proof_uses_the_worker_sandbox_argv(
     host = _code_mode_host(tmp_path)
     worker = launcher.worker_argv(
         launch,
-        script=binary,
+        binary=binary,
         worktree_fd=11,
         home_fd=12,
         auth_fd=13,
@@ -230,14 +230,7 @@ def test_the_o4_proof_uses_the_worker_sandbox_argv(
         home_fd=12,
         auth_fd=13,
     )
-    mount = worker.index(launcher.FIXTURE_MOUNT)
-    assert built == [
-        *worker[:mount],
-        launcher.CODEX_BINARY_MOUNT,
-        *worker[mount + 1 : worker.index("--") + 1],
-        launcher.CODEX_BINARY_MOUNT,
-        *launcher.CODEX_ACCOUNT_HANDSHAKE_ARGS,
-    ]
+    assert built == worker
 
 
 def test_the_o4_argv_drops_to_the_run_account_with_no_scope(tmp_path: Path) -> None:

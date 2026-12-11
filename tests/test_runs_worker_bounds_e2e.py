@@ -227,6 +227,7 @@ def test_fixture_flood_emits_the_items_and_frames_it_names(tmp_path: Path) -> No
     )
     fixture = _RawFixture(worktree, home, tmp_path / "stderr.log")
     seen: list[tuple[object, object, object]] = []
+    deltas = []
     try:
         fixture.start_turn(P1)
         fixture.until({"method": "turn/started"})
@@ -235,6 +236,9 @@ def test_fixture_flood_emits_the_items_and_frames_it_names(tmp_path: Path) -> No
             if frame.get("method") == "turn/completed":
                 break
             params = frame.get("params")
+            if frame.get("method") == "item/commandExecution/outputDelta":
+                assert isinstance(params, dict)
+                deltas.append(params["delta"])
             if not isinstance(params, dict) or "item" not in params:
                 continue
             item = params["item"]
@@ -253,9 +257,10 @@ def test_fixture_flood_emits_the_items_and_frames_it_names(tmp_path: Path) -> No
     assert len(starts) == 4, seen
     assert len(messages) == 4, seen
     assert len(completed_commands) == 2, seen
-    assert {entry[2] for entry in completed_commands} == {"o" * 32}, seen
+    assert {entry[2] for entry in completed_commands} == {None}, seen
+    assert deltas == ["o" * 32] * 2
     assert _flood_report(worktree) | {"pid": 0} == {
-        "frames": 9,
+        "frames": 11,
         "items": 2,
         "messages": 3,
         "open_items": 2,

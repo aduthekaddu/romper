@@ -1,6 +1,6 @@
 """One turn read from a scripted worker, frame by frame.
 
-These tests drive `CodexFixtureSession.run_turn` against a worker whose every
+These tests drive `CodexSession.run_turn` against a worker whose every
 frame and pause the test writes, so a read bound, a poll and a malformed frame
 are checked without a daemon, a store or a repository. The worker is a plain
 script in its own session, as the launcher starts the bundled fixture, so the
@@ -19,7 +19,7 @@ import pytest
 from romper.runs import RunError
 from romper.runs.codex import (
     TURN_START_ID,
-    CodexFixtureSession,
+    CodexSession,
     _FrameReader,
     _FrameWriter,
 )
@@ -143,7 +143,7 @@ class _ScriptedWorker:
             start_new_session=True,
         )
         assert self.proc.stdout is not None and self.proc.stdin is not None
-        self.session = CodexFixtureSession(
+        self.session = CodexSession(
             proc=self.proc,
             reader=_FrameReader(self.proc.stdout.fileno()),
             writer=_FrameWriter(self.proc.stdin),

@@ -10,6 +10,7 @@ import pytest
 from test_runs_agents_e2e import _install_catalog
 from test_runs_agents_sandbox_e2e import _probe_root, _reports
 from test_runs_core_e2e import _run_git, _seed_scratch_repo
+from test_runs_credential_account_e2e import SYNTHETIC_AUTH
 from test_runs_credential_e2e import (
     CLI_TIMEOUT_SECONDS,
     SYNTHETIC_KEY,
@@ -24,7 +25,7 @@ from romper.runs.layout import HOST_EGRESS_HELPER
 pytest_plugins = ["test_runs_core_e2e", "test_runs_sandbox_e2e", "test_runs_egress_e2e"]
 
 PRINT = "ROMPER-O4-RUN: /usr/bin/printf c16-command-output"
-ROLLOUT = "fake-thread-1.rollout.jsonl"
+ROLLOUT = "fake-thread-1.jsonl"
 
 
 class CodexHost:
@@ -84,7 +85,15 @@ def codex_host(
     _seed_scratch_repo(source, ceiling=tmp_path)
     mirror = root / "srv/repos/scratch.git"
     mirror.parent.mkdir(parents=True)
-    _run_git(source, "clone", "--bare", str(source), str(mirror), ceiling=tmp_path)
+    _run_git(
+        source,
+        "clone",
+        "--bare",
+        "--no-hardlinks",
+        str(source),
+        str(mirror),
+        ceiling=tmp_path,
+    )
 
     bootstrap = _host_command(root, no_uid_switch=True)[:-2]
     config = root / "etc/romper/romper.toml"
@@ -107,7 +116,7 @@ def test_codex_worker_logs_in_over_stdin_only(codex_host: CodexHost) -> None:
     assert login["login_type"] == "apiKey"
     assert login["key_sha256"] == hashlib.sha256(SYNTHETIC_KEY.encode()).hexdigest()
     assert turn["auth"] is None
-    assert turn["credential_in_argv_or_env"] is False
+    assert login["credential_in_argv_or_env"] is False
     assert _files_holding(codex_host.root.parent, SYNTHETIC_KEY.encode()) == {
         str(_credential_path(codex_host.root).relative_to(codex_host.root.parent))
     }
@@ -127,16 +136,22 @@ def test_codex_worker_maps_command_items_to_tool_events(codex_host: CodexHost) -
         "tool.finished",
     ]
     assert "c16-command-output" in json.dumps(tool[1]["payload"])
+    assert tool[2]["payload"]["exit_code"] == 0
+    (finished,) = [event for event in events if event["type"] == "run.finished"]
+    counts = finished["payload"]["worker_counts"]
+    assert 0 < counts["frames"] < counts["bytes"]
+    assert counts["items_started"] == counts["peak_open_items"] == 1
 
 
 def test_codex_worker_binds_only_its_binary(codex_host: CodexHost) -> None:
     codex_host.create("ROMPER-O4-RUN: /usr/bin/ls /opt/romper /opt/codex/unrelated")
     (turn,) = codex_host.turns()
-    assert turn["code_mode_host"] is True
+    assert turn["code_mode_host"]["executable"] is True
+    assert turn["code_mode_host"]["writable"] is False
     (end,) = [frame for frame in turn["frames"] if frame["method"] == "turn/start"]
     assert end["command_exit"] != 0
-    assert turn["opt_codex_entries"] == ["codex", "codex-code-mode-host"]
-    assert turn["opt_romper_error"] == "ENOENT"
+    assert end["opt_codex_entries"] == ["codex", "codex-code-mode-host"]
+    assert end["opt_romper_error"] == "ENOENT"
 
 
 def test_codex_worker_resumes_the_thread_in_a_new_process(
@@ -147,7 +162,7 @@ def test_codex_worker_resumes_the_thread_in_a_new_process(
     assert second["state"] == "completed"
     assert second["revision_sha"] != first["revision_sha"]
     opened, resumed = codex_host.turns()
-    assert opened["frames"] != resumed["frames"]
+    assert opened["process"] != resumed["process"]
     assert "thread/start" in [frame["method"] for frame in opened["frames"]]
     (resume,) = [
         frame for frame in resumed["frames"] if frame["method"] == "thread/resume"
@@ -173,13 +188,36 @@ def test_codex_worker_leaves_no_credential_or_codex_home_on_disk(
         "codex-sessions",
         "codex-state",
     ]
-    assert codex_host.turns()[0]["private_home_marker"] is True
+    assert "installation_id" in codex_host.turns()[0]["codex_home_entries"]
     codex_host.cli("resume", first["run_id"], "--prompt", PRINT, "--wait")
     assert sorted(path.name for path in home.iterdir()) == [
         "codex-sessions",
         "codex-state",
     ]
-    assert codex_host.turns()[1]["private_home_marker"] is True
+    assert "installation_id" in codex_host.turns()[1]["codex_home_entries"]
     assert _files_holding(codex_host.root.parent, SYNTHETIC_KEY.encode()) == {
         str(_credential_path(codex_host.root).relative_to(codex_host.root.parent))
+    }
+
+
+def test_account_copy_reaches_the_turn_and_ends_with_it(codex_host: CodexHost) -> None:
+    stored = _credential_path(codex_host.root)
+    stored.write_text(
+        json.dumps({"kind": "account", "auth": SYNTHETIC_AUTH, "generation": 2}) + "\n",
+        encoding="utf-8",
+    )
+    (agent,) = codex_host.cli("agents")["agents"]
+    assert (agent["status"], agent["credential"]) == ("ready", "account")
+
+    run = codex_host.create()
+
+    (turn,) = codex_host.turns()
+    expected = (json.dumps(SYNTHETIC_AUTH) + "\n").encode()
+    assert turn["settings"]["cli_auth_credentials_store"] == "file"
+    assert turn["auth"]["sha256"] == hashlib.sha256(expected).hexdigest()
+    assert "account/login/start" not in [frame["method"] for frame in turn["frames"]]
+    assert "auth.json" in turn["codex_home_entries"]
+    assert not (codex_host.home(run) / "auth.json").exists()
+    assert _files_holding(codex_host.root.parent, expected.rstrip()) == {
+        str(stored.relative_to(codex_host.root.parent))
     }
