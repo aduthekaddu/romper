@@ -21,6 +21,7 @@ import json
 import socket
 import ssl
 import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -46,6 +47,15 @@ FIXED_TIMESTAMP = 1700000000
 # that list is an exception to. The last is written as bytes, not as a
 # literal, so no file of this repository holds a public address whole
 # (`tests/test_repo_hygiene.py`).
+# How a dripping receiver answers: this many bytes, this long apart. The two
+# together outlast the deadline the test gives one exchange several times over.
+DRIP_BYTES = 40
+DRIP_PAUSE = 0.3
+DRIP_SECONDS = DRIP_BYTES * DRIP_PAUSE
+# The connect and read timeouts the test that bounds one exchange runs with.
+# Each is longer than the pause between two dripped bytes, so no single read
+# of the answer times out and only a bound over the exchange ends it.
+SHORT_TIMEOUT_SECONDS = 1.0
 PRIVATE = "10.0.0.5"
 OTHER_PRIVATE = "10.0.0.6"
 GLOBAL = str(ipaddress.ip_address(bytes([93, 184, 216, 34])))
@@ -61,6 +71,10 @@ class Receiver:
     location: str | None = None
     requests: list[dict[str, object]] = field(default_factory=list)
     accepts: int = 0
+    # An answer written one byte at a time, for the deadline over a whole
+    # exchange. Zero bytes means the usual empty answer.
+    drip_bytes: int = 0
+    drip_pause: float = 0.0
 
     @property
     def url(self) -> str:
@@ -109,8 +123,25 @@ def receiver(tmp_path: Path) -> Iterator[Receiver]:
             self.send_response(state.status)
             if state.location is not None:
                 self.send_header("Location", state.location)
+            if state.drip_bytes:
+                self.send_header("Content-Length", str(state.drip_bytes))
+                self.end_headers()
+                self._drip()
+                return
             self.send_header("Content-Length", "0")
             self.end_headers()
+
+        def _drip(self) -> None:
+            """The answer's body, a byte at a time. Every byte refreshes a
+            read timeout, so a sender bounded per read alone waits for all of
+            them."""
+            try:
+                for _ in range(state.drip_bytes):
+                    time.sleep(state.drip_pause)
+                    self.wfile.write(b".")
+                    self.wfile.flush()
+            except OSError:
+                return
 
         def log_message(self, *_unused: object) -> None:
             return
@@ -502,6 +533,48 @@ def test_webhook_never_follows_a_redirect(outbox: Outbox, receiver: Receiver) ->
         )
         == 0
     )
+    assert len(receiver.requests) == 1
+
+
+def test_webhook_gives_up_on_a_destination_that_drips_its_answer(
+    outbox: Outbox, receiver: Receiver, monkeypatch
+) -> None:
+    """One exchange has one deadline over the whole of it.
+
+    A receiver that answers a byte at a time refreshes a per-read timeout for
+    as long as it likes, and the sweep shares this thread, so the bound that
+    keeps a pass inside its deadline is the bound over the exchange. The row
+    is left for a retry: an answer that never arrived is an outcome romper
+    does not know.
+    """
+    key = outbox.key()
+    config = receiver.config(events=["run.queued"])
+    receiver.drip_bytes = DRIP_BYTES
+    receiver.drip_pause = DRIP_PAUSE
+    monkeypatch.setattr(webhooks, "CONNECT_TIMEOUT_SECONDS", SHORT_TIMEOUT_SECONDS)
+    monkeypatch.setattr(webhooks, "READ_TIMEOUT_SECONDS", SHORT_TIMEOUT_SECONDS)
+    monkeypatch.setattr(webhooks, "BACKOFF_SCALE", 0.0)
+    webhooks.sweep(outbox.store, config, key=key)
+
+    started = time.monotonic()
+    sent = webhooks.deliver(
+        outbox.store,
+        config,
+        key=key,
+        context=receiver.context(),
+        resolve=receiver.resolver(),
+    )
+    elapsed = time.monotonic() - started
+
+    assert sent == 0
+    assert elapsed < DRIP_SECONDS / 2, elapsed
+    [row] = outbox.rows()
+    assert row["state"] == webhooks.PENDING
+    assert row["attempts"] == 1
+    assert row["reason"] is None
+    assert row["response_status"] is None
+    # The body did reach the receiver, and a retry carries the same delivery
+    # id, which is what a receiver discards a duplicate by.
     assert len(receiver.requests) == 1
 
 
