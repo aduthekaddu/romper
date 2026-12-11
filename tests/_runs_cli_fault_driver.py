@@ -810,29 +810,36 @@ def _install_thread_start_fails(observer_path: Path) -> None:
     """Make the daemon's first run thread fail to start, as when the process
     is out of threads."""
     import threading
-    import types
 
     from romper.runs import daemon
 
     failed = False
+    # The daemon's own threads, each named, are not the run thread this fault
+    # is about: without the first the daemon reports no readiness at all, and
+    # the second carries the deliveries.
+    spared = {daemon.HTTP_THREAD_NAME, daemon.WEBHOOK_THREAD_NAME}
 
     class FailOnceThread(threading.Thread):
         def start(self) -> None:
             nonlocal failed
-            if self.name == daemon.HTTP_THREAD_NAME:
-                # The run service's thread is not the run thread this fault
-                # is about, and the daemon reports no readiness without it.
+            if self.name in spared or failed:
                 super().start()
                 return
-            if not failed:
-                failed = True
-                _append_observer_line(observer_path, {"fault": "thread_start_fails"})
-                raise RuntimeError("can't start new thread")
-            super().start()
+            failed = True
+            _append_observer_line(observer_path, {"fault": "thread_start_fails"})
+            raise RuntimeError("can't start new thread")
 
-    daemon.threading = types.SimpleNamespace(  # type: ignore[assignment]
-        Thread=FailOnceThread, Lock=threading.Lock
-    )
+    class Threading:
+        """The threading module the daemon uses, with one class replaced.
+        Everything else is the real module's, so a later use of it here needs
+        no change to this fault."""
+
+        Thread = FailOnceThread
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(threading, name)
+
+    daemon.threading = Threading()  # type: ignore[assignment]
 
 
 def _install_http_thread_dies(observer_path: Path) -> None:

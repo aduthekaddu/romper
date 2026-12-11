@@ -115,3 +115,21 @@ install = "all"
 # worker = "fixture"
 # binary = "/opt/codex/codex"
 # binary_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+# Where romper posts a signed request for each run event you asked for. One
+# destination, https only, with a host and no query or fragment. Each request
+# carries one event, the timestamp it was signed at, and a stable delivery id
+# a receiver can use to discard a repeat. Sign the key first with
+# [host] sudo romper run webhook key rotate, which prints it once: without a
+# key and a url nothing is queued at all.
+# events defaults to the three below. Any of the twelve run event types is
+# allowed, and the others are for a receiver that wants every step; a client
+# that wants detail reads the run's event stream instead.
+# allow_addresses is your opt-in for a destination that is not on the public
+# internet: without it a destination that resolves to a private, loopback,
+# link-local or tailnet address is refused before a socket is opened, and the
+# refusal is recorded in the outbox.
+# [runs.webhooks]
+# url = "https://hooks.example.com/romper"
+# events = ["run.queued", "run.started", "run.finished"]
+# allow_addresses = []

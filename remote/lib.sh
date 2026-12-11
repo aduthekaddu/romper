@@ -127,7 +127,8 @@ cleanup_etc() {
     "$ETC/cloudflare.json" "$ETC/tailscale.json" \
     "$ETC/runs-serve.json" "$ETC/runs-serve.lock" \
     "$ETC/secrets/cloudflare-api-token" "$ETC/secrets/tunnel-token" \
-    "$ETC/secrets/tailscale-auth-key" "$ETC/secrets/runs/codex.json"
+    "$ETC/secrets/tailscale-auth-key" "$ETC/secrets/runs-webhook.key" \
+    "$ETC/secrets/runs/codex.json"
   rmdir "$ETC/secrets/runs" "$ETC/secrets" "$ETC" 2>/dev/null || true
   if [[ -e $ETC || -L $ETC ]]; then
     log "Kept $ETC"

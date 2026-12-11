@@ -45,6 +45,7 @@ from romper.runs import (
     store,
     transitions,
     usage,
+    webhooks,
     worktree,
 )
 from romper.runs.audit import RunsAudit
@@ -102,6 +103,12 @@ SOCKET_UNAVAILABLE = "socket_unavailable"
 # The thread the run service serves on. A fault test names it to tell it from
 # a run's own thread.
 HTTP_THREAD_NAME = "runs-http"
+# The webhook thread: how often it sweeps, how long one send pass may
+# spend, how long a stop waits for it, and what it is called.
+WEBHOOK_TICK_SECONDS = 1.0
+WEBHOOK_PASS_SECONDS = 5.0
+WEBHOOK_STOP_SECONDS = 5.0
+WEBHOOK_THREAD_NAME = "runs-webhooks"
 # The Serve port a tailnet client reaches this service by, as the unit's
 # environment carries it. `romper/config.py` holds the number itself.
 HTTPS_PORT_ENV = "ROMPER_RUNS_HTTPS_PORT"
@@ -766,6 +773,64 @@ class HttpService:
         self._layout.http_socket.unlink(missing_ok=True)
 
 
+class WebhookService:
+    """The webhook sweep and sender, in one thread of its own.
+
+    It is its own thread for one reason: a destination that hangs must cost
+    nothing a run waits on. The claim loop never touches a socket of this
+    thread's, and a stop leaves whatever it has not sent pending with its
+    backoff, for the next daemon of this root.
+
+    The destination comes from the config this daemon started with, so a
+    change to it takes a restart, as every other config change does. The key
+    is read on every pass, so `run webhook key rotate` takes effect without
+    one.
+    """
+
+    def __init__(self, layout: RunsLayout, config: RunsConfig) -> None:
+        self._layout = layout
+        self._destination = config.webhooks
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Start the thread, unless this root has no destination at all."""
+        if self._destination is None:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name=WEBHOOK_THREAD_NAME, daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        runs = store.RunStore(self._layout)
+        while not self._stop.is_set():
+            self._pass(runs)
+            self._stop.wait(WEBHOOK_TICK_SECONDS)
+
+    def _pass(self, runs: store.RunStore) -> None:
+        """One sweep and one bounded send. Every failure of this thread's own
+        is swallowed: a webhook may not stop a daemon from driving runs, and
+        what could not be sent is already recorded in the outbox."""
+        key = webhooks.read_key(self._layout.webhook_key)
+        try:
+            webhooks.sweep(runs, self._destination, key=key)
+            webhooks.deliver(
+                runs,
+                self._destination,
+                key=key,
+                deadline=time.monotonic() + WEBHOOK_PASS_SECONDS,
+            )
+        except (RunError, OSError, ValueError):
+            return
+
+    def stop(self) -> None:
+        """Ask the thread to finish its pass and wait briefly for it."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(WEBHOOK_STOP_SECONDS)
+
+
 def _notify(message: str) -> None:
     """Send one sd_notify message when NOTIFY_SOCKET names a socket path or an
     @ abstract address. Readiness is a report, so a socket nobody reads from
@@ -862,6 +927,10 @@ def _serve_until_stopped(
     # been settled, so no client reads a run this start is still recovering.
     service = HttpService(layout, config)
     service.start()
+    # The deliveries go out beside the runs, in their own thread, so a
+    # destination that hangs holds up nothing a run waits on.
+    hooks = WebhookService(layout, config)
+    hooks.start()
     try:
         _claim_until_stopped(layout, runs, audit, config, threads, shutdown, service)
         # Every stream closes before a run settles, so a client sees the close
@@ -869,6 +938,7 @@ def _serve_until_stopped(
         service.stop(shutdown.deadline)
         shut_down(layout, runs, audit, threads, shutdown)
     finally:
+        hooks.stop()
         service.close()
 
 

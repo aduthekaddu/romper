@@ -76,6 +76,8 @@ _RUNS_DIR = "runs"
 _LOGS_DIR = "logs"
 _USAGE_DIR = "usage"
 _TOKENS_DIR = "runs-tokens"
+# The webhook signing key: one file, beside the other run secrets.
+WEBHOOK_KEY = "runs-webhook.key"
 _RESERVED_DIRS = frozenset({_LOGS_DIR, _STATE_DIR})
 # The host's own places, each relative to the layout's root, so that Tier 1 can
 # build the whole tree under a temporary directory. The installer creates all
@@ -88,6 +90,7 @@ _HOST_SETTINGS_PARTS = ("etc", "romper", "romper.toml")
 _HOST_TAILNET_PARTS = ("etc", "romper", TAILNET_STATE)
 # Beside the MCP token directory, never inside it.
 _HOST_TOKENS_PARTS = ("etc", "romper", "secrets", _TOKENS_DIR)
+_HOST_WEBHOOK_KEY_PARTS = ("etc", "romper", "secrets", WEBHOOK_KEY)
 # The bubblewrap copy B17 installs, and the cgroup tree a run scope lives in.
 _HOST_SANDBOX_PARTS = ("opt", "romper", "libexec", "romper-run-bwrap")
 _HOST_CGROUP_PARTS = ("sys", "fs", "cgroup")
@@ -107,6 +110,7 @@ _HOST_RESOLV_CONF_PARTS = ("run", "systemd", "resolve", "resolv.conf")
 HOST_SECRETS_DIR = Path("/").joinpath(*_HOST_SECRETS_PARTS, RUNS_SECRETS_DIR)
 HOST_SETTINGS = Path("/").joinpath(*_HOST_SETTINGS_PARTS)
 HOST_HTTP_SOCKET = Path("/").joinpath(*_HOST_RUNTIME_PARTS, HTTP_SOCKET)
+HOST_WEBHOOK_KEY = Path("/").joinpath(*_HOST_WEBHOOK_KEY_PARTS)
 HOST_IP_BINARY = Path("/").joinpath(*_HOST_IP_PARTS)
 HOST_NFT_BINARY = Path("/").joinpath(*_HOST_NFT_PARTS)
 HOST_EGRESS_HELPER = Path("/").joinpath(*_HOST_EGRESS_HELPER_PARTS)
@@ -442,6 +446,16 @@ class RunsLayout:
         if self.mode is RunsMode.HOST:
             return self.root.joinpath(*_HOST_TOKENS_PARTS)
         return self.state_dir / _TOKENS_DIR
+
+    @property
+    def webhook_key(self) -> Path:
+        """The key outgoing deliveries are signed with. A host keeps it with
+        its other secrets, where root alone may read it; a local root keeps
+        its own in its state directory. There is one key per root, because
+        there is one destination per root."""
+        if self.mode is RunsMode.HOST:
+            return self.root.joinpath(*_HOST_WEBHOOK_KEY_PARTS)
+        return self.state_dir / WEBHOOK_KEY
 
     @property
     def sandbox_binary(self) -> Path:

@@ -77,6 +77,8 @@ LOCAL_ONLY: frozenset[str] = frozenset(
         "unsupported_action",
         # `run serve`: no route publishes or removes the service's own door.
         "serve_unavailable",
+        # `run webhook`: no route rotates the signing key or reads the outbox.
+        "webhook_unavailable",
         # `run token`: no route manages tokens.
         "invalid_scope",
         "invalid_token_name",

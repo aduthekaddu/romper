@@ -200,6 +200,8 @@ def outbox(tmp_path: Path, run_daemon) -> Iterator[Outbox]:
         "create",
         "--repo",
         "scratch",
+        "--agent",
+        "codex",
         "--prompt",
         f"{PROMPT_MARKER} please",
         "--json",
@@ -421,11 +423,23 @@ def test_listed_address_passes_the_policy() -> None:
     assert sorted(webhooks.allowed_addresses(listed)) == answered
 
     # One address listed is not enough when the host answers with two: which
-    # one a later lookup returns is not romper's to decide.
-    if len(answered) > 1:
-        partial = _config(f"https://{LOCAL_NAME}/romper", allow_addresses=answered[:1])
+    # one a later lookup returns is not romper's to decide. The two answers
+    # are the test's own, so this holds on a machine whose resolver answers
+    # with one address for localhost and on one that answers with two.
+    def two(order: tuple[str, str]):
+        def resolve(_host: str, port: int, *_unused: object) -> list:
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))
+                for address in order
+            ]
+
+        return resolve
+
+    for order in (("93.184.216.34", "10.0.0.5"), ("10.0.0.5", "93.184.216.34")):
         with pytest.raises(webhooks.Refused):
-            webhooks.allowed_addresses(partial)
+            webhooks.allowed_addresses(config, resolve=two(order))
+        both = _config(f"https://{LOCAL_NAME}/romper", allow_addresses=["10.0.0.5"])
+        assert webhooks.allowed_addresses(both, resolve=two(order)) == list(order)
 
     # A name nothing answers is refused the same way, with no socket.
     absent = _config("https://romper-no-such-host.invalid/romper")
@@ -578,31 +592,45 @@ def test_delivery_id_is_stable_across_a_restart(
 def test_sweeper_picks_up_an_event_the_cli_committed(
     outbox: Outbox, receiver: Receiver
 ) -> None:
-    """Who wrote the event does not matter. The sweep reads `events`, so a
-    steer another process committed is queued like the daemon's own."""
+    """Who wrote the event does not matter.
+
+    `run.queued` is committed by the command line's own process, in its own
+    transaction, and no in-process notification reaches this sweep: it reads
+    `events`, so the row appears all the same. An insert inside the store's
+    own append would have missed it.
+    """
     key = outbox.key()
-    config = receiver.config(events=["message.user"])
-    webhooks.sweep(outbox.store, config, key=key)
+    config = receiver.config(events=["run.queued"])
+    assert webhooks.sweep(outbox.store, config, key=key) == 1
     before = len(outbox.rows())
 
-    sent = outbox.env.run_cli(
+    created = outbox.env.run_cli(
         "run",
-        "message",
-        outbox.run_id,
+        "create",
+        "--repo",
+        "scratch",
+        "--agent",
+        "codex",
         "--prompt",
-        f"{PROMPT_MARKER} again",
+        f"{PROMPT_MARKER} second",
         "--json",
         "--local-root",
         str(outbox.layout.root),
+        "--config",
+        str(outbox.env.config_path),
     )
-    assert sent.returncode == 0, sent.stderr
+    assert created.returncode == 0, created.stderr
+    second = json.loads(created.stdout)["run_id"]
+    assert second != outbox.run_id
 
     assert webhooks.sweep(outbox.store, config, key=key) == 1
     rows = outbox.rows()
     assert len(rows) == before + 1
-    assert rows[-1]["type"] == "message.user"
+    assert rows[-1]["type"] == "run.queued"
+    assert rows[-1]["run_id"] == second
     assert rows[-1]["state"] == webhooks.PENDING
-    assert outbox.cursors()[outbox.run_id] >= int(rows[-1]["seq"])
+    assert rows[-1]["delivery"] == webhooks.delivery_id(second, int(rows[-1]["seq"]))
+    assert outbox.cursors()[second] >= int(rows[-1]["seq"])
 
 
 def test_no_key_or_no_url_queues_nothing(outbox: Outbox, receiver: Receiver) -> None:

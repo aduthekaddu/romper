@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from romper.runs import webhooks
     from romper.runs.layout import RunsLayout
     from romper.runs.tokens import Grant
 
@@ -148,6 +149,9 @@ class RunsConfig:
     # How long one turn may run, in minutes, before the driver interrupts it.
     turn_timeout: int = DEFAULT_TURN_TIMEOUT_MINUTES
     agents: dict[str, AgentConfig] = field(default_factory=dict)
+    # The one destination signed event deliveries go to, when the config
+    # names one. Nothing a client sends can reach this field.
+    webhooks: "webhooks.WebhookConfig | None" = None
 
     def agent(self, name: str) -> AgentConfig:
         """What this config says about one agent, named or not."""
@@ -397,19 +401,22 @@ def parse_runs_table(runs: object) -> dict[str, RepoConfig]:
     because the egress rules read this module's own RunError.
     """
     from romper.runs.egress import parse_egress_table
+    from romper.runs.webhooks import parse_webhooks_table
 
     if not isinstance(runs, dict) or not set(runs) <= {
         "repos",
         "egress",
         "agents",
         "turn_timeout",
+        "webhooks",
     }:
         raise RunError(
             "invalid_config",
-            "[runs] may contain only turn_timeout, [runs.repos], [runs.egress] "
-            "and [runs.agents]",
+            "[runs] may contain only turn_timeout, [runs.repos], [runs.egress], "
+            "[runs.agents] and [runs.webhooks]",
         )
     parse_egress_table(runs)
+    parse_webhooks_table(runs)
     parse_agents_table(runs)
     parse_turn_timeout(runs)
     if "repos" not in runs:
@@ -870,6 +877,7 @@ def load_host_config(layout: "RunsLayout") -> RunsConfig:
         sandbox=None,
         turn_timeout=parse_turn_timeout(data["runs"]),
         agents=parse_agents_table(data["runs"]),
+        webhooks=_webhooks(data["runs"]),
     )
 
 
@@ -916,7 +924,16 @@ def load_local_config(
         sandbox=None if sandbox is None else _parse_sandbox_table(sandbox),
         turn_timeout=parse_turn_timeout(runs),
         agents=parse_agents_table(runs),
+        webhooks=_webhooks(runs),
     )
+
+
+def _webhooks(runs: object) -> "webhooks.WebhookConfig | None":
+    """The `[runs.webhooks]` table of one config, parsed by its own module.
+    The import is deferred because that module reads this one's RunError."""
+    from romper.runs.webhooks import parse_webhooks_table
+
+    return parse_webhooks_table(runs)
 
 
 def _local_repo(layout: "RunsLayout", local_root: Path, repo: RepoConfig) -> RepoConfig:

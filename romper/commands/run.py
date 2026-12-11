@@ -23,12 +23,14 @@ from romper.runs import (
     parse_count,
     readiness,
     valid_run_id,
+    webhooks,
 )
 from romper.runs.audit import RunsAudit
 from romper.runs.errors import error_body
 from romper.runs.layout import (
     HOST_SECRETS_DIR,
     HOST_SETTINGS,
+    HOST_WEBHOOK_KEY,
     RunsLayout,
     RunsMode,
 )
@@ -394,6 +396,7 @@ def register(subparsers) -> None:
 
     _register_serve(actions)
     _register_token(actions)
+    _register_webhook(actions)
 
 
 def _register_serve(actions) -> None:
@@ -426,6 +429,62 @@ def _register_serve(actions) -> None:
         )
         one.add_argument("--json", action="store_true", help="print JSON")
         one.set_defaults(run=run, local_root=None)
+
+
+def _register_webhook(actions) -> None:
+    """`run webhook key rotate` and `run webhook status`: the signing key the
+    outgoing deliveries carry, and how the outbox stands. The destination
+    itself is config, never an argument: nothing a client or a worker says can
+    name where a delivery goes."""
+    webhook = actions.add_parser(
+        "webhook",
+        help="[host] Manage the outgoing webhook key, or read the outbox.",
+        description=(
+            "[host] Manage the signing key romper's outgoing event deliveries "
+            f"carry, in {HOST_WEBHOOK_KEY}, and read how the outbox stands. "
+            "The destination, the events and any allowed address come from "
+            "[runs.webhooks] in the host's own settings."
+        ),
+    )
+    webhook_actions = webhook.add_subparsers(
+        dest="webhook_action", metavar="WEBHOOK_ACTION", required=True
+    )
+    key = webhook_actions.add_parser(
+        "key",
+        help="[host] Rotate the webhook signing key.",
+        description="[host] Rotate the webhook signing key.",
+    )
+    key_actions = key.add_subparsers(
+        dest="key_action", metavar="KEY_ACTION", required=True
+    )
+    rotate = key_actions.add_parser(
+        "rotate",
+        help="[host] Show one new webhook signing key in a private terminal.",
+        description=(
+            "[host] Write a new signing key and print it once. Every later "
+            "delivery is signed with it, so the receiver has to be given this "
+            "key before the next event goes out. Redirected input or output is "
+            "refused, so no file and no log captures the key."
+        ),
+    )
+    _add_local_root(rotate)
+    rotate.add_argument("--json", action="store_true", help="print a refusal as JSON")
+    rotate.set_defaults(run=run)
+
+    status = webhook_actions.add_parser(
+        "status",
+        help="[host] Report the delivery counts and the last failure.",
+        description=(
+            "[host] Report whether a destination and a key are configured, how "
+            "many deliveries are pending, delivered and failed, and why the "
+            "last failure failed. Never the key, and never the destination's "
+            "own path."
+        ),
+    )
+    _add_local_root(status)
+    status.add_argument("--config", type=Path, help=CONFIG_HELP)
+    status.add_argument("--json", action="store_true", help="print JSON")
+    status.set_defaults(run=run)
 
 
 def _register_token(actions) -> None:
@@ -686,6 +745,37 @@ def _open_tokens(layout: RunsLayout) -> RunsTokens:
     return RunsTokens(layout.tokens_dir)
 
 
+def _run_webhook(args: argparse.Namespace, layout: RunsLayout) -> int:
+    """Rotate the key, or report how the outbox stands."""
+    if args.webhook_action == "key":
+        # The only copy of the key, on the terminal that asked for it. The
+        # file holds it for the sender alone and nothing prints it again.
+        try:
+            print(webhooks.rotate_key(layout.webhook_key))
+        except OSError:
+            raise RunError(
+                "webhook_unavailable",
+                f"{layout.webhook_key} could not be written, so the webhook "
+                "signing key is unchanged",
+            ) from None
+        return 0
+    destination = _load_config(args, layout).webhooks
+    summary = RunStore(layout).webhook_summary() | {
+        "configured": destination is not None,
+        "signed": webhooks.read_key(layout.webhook_key) is not None,
+        "events": [] if destination is None else sorted(destination.events),
+    }
+    if args.json:
+        print(json.dumps(summary))
+        return 0
+    print(
+        f"configured={summary['configured']} signed={summary['signed']} "
+        f"pending={summary['pending']} delivered={summary['delivered']} "
+        f"failed={summary['failed']} last_reason={summary['last_reason']}"
+    )
+    return 0
+
+
 def _run_token(args: argparse.Namespace, layout: RunsLayout) -> int:
     tokens = _open_tokens(layout)
     if args.token_action == "list":
@@ -899,6 +989,18 @@ def run(args: argparse.Namespace) -> int:
         if args.action == "daemon":
             layout = _open_layout(args)
             return daemon.serve(layout, _load_config(args, layout))
+
+        if args.action == "webhook":
+            if args.webhook_action == "key" and not (
+                sys.stdin.isatty() and sys.stdout.isatty()
+            ):
+                raise RunError(
+                    "terminal_required",
+                    "run webhook key rotate shows the key once, so it needs a "
+                    "private terminal on both input and output",
+                )
+            layout = _open_layout(args)
+            return _run_webhook(args, layout)
 
         if args.action == "token":
             if args.token_action == "add" and not (

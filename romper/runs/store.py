@@ -24,6 +24,7 @@ from romper.runs import (
     valid_sha40,
     valid_thread_id,
     wakeup,
+    webhooks,
 )
 from romper.runs.layout import DATABASE, RunsLayout, RunsMode
 from romper.runs.transitions import (
@@ -2636,6 +2637,223 @@ class RunStore:
                     usage.PENDING,
                 ),
             )
+
+    def sweep_webhooks(
+        self, *, types: frozenset[str], at: str, settled_since: str, limit: int
+    ) -> int:
+        """Queue every event of a run worth looking at that the policy accepts
+        and no earlier pass has queued, and answer with how many rows this
+        pass added.
+
+        One transaction. It reads `events`, so an event a command-line process
+        committed is queued beside the daemon's own: who wrote the event does
+        not matter. `seq` is per run, monotonic and never reused, so a cursor
+        row cannot skip an event or read one twice.
+
+        A run's cursor row is dropped once the run has settled and fallen out
+        of the window this sweep reads, which is the first moment no later
+        event can arrive for it. Dropping it earlier would make the next pass
+        read the run from its first event again.
+        """
+        active = ",".join("?" * len(transitions.ACTIVE_RUN_STATES))
+        states = tuple(str(state) for state in sorted(transitions.ACTIVE_RUN_STATES))
+        queued = 0
+        with self._write_tx() as conn:
+            conn.execute(
+                f"""
+                DELETE FROM webhook_cursor WHERE run_id IN (
+                    SELECT run_id FROM runs
+                    WHERE state NOT IN ({active})
+                      AND (finished_at IS NULL OR finished_at < ?)
+                )
+                """,
+                (*states, settled_since),
+            )
+            rows = conn.execute(
+                f"""
+                SELECT run_id, repo FROM runs
+                WHERE state IN ({active})
+                   OR (finished_at IS NOT NULL AND finished_at >= ?)
+                ORDER BY run_id
+                """,
+                (*states, settled_since),
+            ).fetchall()
+            for run in rows:
+                run_id = str(run["run_id"])
+                cursor = conn.execute(
+                    "SELECT last_seq FROM webhook_cursor WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                last_seq = 0 if cursor is None else int(cursor["last_seq"])
+                events = conn.execute(
+                    """
+                    SELECT seq, type FROM events
+                    WHERE run_id = ? AND seq > ? ORDER BY seq LIMIT ?
+                    """,
+                    (run_id, last_seq, limit),
+                ).fetchall()
+                if not events:
+                    continue
+                for event in events:
+                    if str(event["type"]) not in types:
+                        continue
+                    seq = int(event["seq"])
+                    added = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO webhook_outbox (
+                            delivery, run_id, seq, type, state, attempts,
+                            next_attempt_at, created_at
+                        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+                        """,
+                        (
+                            webhooks.delivery_id(run_id, seq),
+                            run_id,
+                            seq,
+                            str(event["type"]),
+                            webhooks.PENDING,
+                            at,
+                            at,
+                        ),
+                    )
+                    queued += added.rowcount
+                conn.execute(
+                    """
+                    INSERT INTO webhook_cursor (run_id, last_seq) VALUES (?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET last_seq = excluded.last_seq
+                    """,
+                    (run_id, int(events[-1]["seq"])),
+                )
+        return queued
+
+    def read_due_webhooks(self, *, at: str, limit: int) -> list[webhooks.Delivery]:
+        """The pending rows that may be sent now, oldest first, each with the
+        event it carries. The event is read here, so a sender builds a body
+        without a second read of the store."""
+        try:
+            with self._read_conn() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT outbox.delivery AS delivery, outbox.run_id AS run_id,
+                           outbox.seq AS seq, outbox.type AS type,
+                           outbox.attempts AS attempts, runs.repo AS repo,
+                           events.turn_id AS turn_id,
+                           events.created_at AS created_at,
+                           events.payload_json AS payload_json
+                    FROM webhook_outbox AS outbox
+                    JOIN runs ON runs.run_id = outbox.run_id
+                    JOIN events ON events.run_id = outbox.run_id
+                                AND events.seq = outbox.seq
+                    WHERE outbox.state = ?
+                      AND (outbox.next_attempt_at IS NULL
+                           OR outbox.next_attempt_at <= ?)
+                    ORDER BY outbox.rowid LIMIT ?
+                    """,
+                    (webhooks.PENDING, at, limit),
+                ).fetchall()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        return [
+            webhooks.Delivery(
+                delivery=str(row["delivery"]),
+                run_id=str(row["run_id"]),
+                repo=str(row["repo"]),
+                seq=int(row["seq"]),
+                type=str(row["type"]),
+                attempts=int(row["attempts"]),
+                event=_serialize_event(row),
+            )
+            for row in rows
+        ]
+
+    def start_webhook_attempt(self, *, delivery: str, at: str) -> int | None:
+        """Count an attempt on this row and say when the next one may run, and
+        answer with the count. None means another pass has already settled the
+        row, so this one must not send it.
+
+        The count and the backoff go in before the send, as the usage outbox
+        does, so a send that never returns still leaves the row waiting."""
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT attempts FROM webhook_outbox WHERE delivery = ? AND state = ?",
+                (delivery, webhooks.PENDING),
+            ).fetchone()
+            if row is None:
+                return None
+            attempts = int(row["attempts"]) + 1
+            conn.execute(
+                """
+                UPDATE webhook_outbox SET attempts = ?, next_attempt_at = ?
+                WHERE delivery = ? AND state = ?
+                """,
+                (
+                    attempts,
+                    webhooks.next_attempt(at, attempts),
+                    delivery,
+                    webhooks.PENDING,
+                ),
+            )
+            return attempts
+
+    def mark_webhook_delivered(self, *, delivery: str, at: str, status: int) -> None:
+        """The destination took this delivery. Guarded on pending, so a row
+        another pass has settled keeps what it holds."""
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE webhook_outbox
+                SET state = ?, delivered_at = ?, next_attempt_at = NULL,
+                    response_status = ?, reason = NULL
+                WHERE delivery = ? AND state = ?
+                """,
+                (webhooks.DELIVERED, at, status, delivery, webhooks.PENDING),
+            )
+
+    def fail_webhook(
+        self, *, delivery: str, reason: str, status: int | None = None
+    ) -> None:
+        """This delivery will not be made. Fail closed means it is recorded
+        rather than dropped, so `run webhook status` can say what happened.
+        `delivered_at` stays empty: nothing was delivered."""
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE webhook_outbox
+                SET state = ?, reason = ?, response_status = ?,
+                    next_attempt_at = NULL
+                WHERE delivery = ? AND state = ?
+                """,
+                (webhooks.FAILED, reason, status, delivery, webhooks.PENDING),
+            )
+
+    def webhook_summary(self) -> dict[str, object]:
+        """How the outbox stands, for `run webhook status`: the count of each
+        state and the reason the last failure recorded. No URL, no key, no
+        path."""
+        try:
+            with self._read_conn() as conn:
+                counts = conn.execute(
+                    "SELECT state, COUNT(*) AS rows FROM webhook_outbox GROUP BY state"
+                ).fetchall()
+                last = conn.execute(
+                    """
+                    SELECT reason FROM webhook_outbox
+                    WHERE state = ? AND reason IS NOT NULL
+                    ORDER BY rowid DESC LIMIT 1
+                    """,
+                    (webhooks.FAILED,),
+                ).fetchone()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        states = {str(row["state"]): int(row["rows"]) for row in counts}
+        return {
+            "pending": states.get(webhooks.PENDING, 0),
+            "delivered": states.get(webhooks.DELIVERED, 0),
+            "failed": states.get(webhooks.FAILED, 0),
+            "last_reason": None if last is None else str(last["reason"]),
+        }
 
     def settle_background_run(
         self,
