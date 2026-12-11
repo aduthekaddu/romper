@@ -17,7 +17,8 @@ import pytest
 from conftest import CLI_TIMEOUT_SECONDS, romper_executable
 
 from romper.mcp.tokens import AUTH_SCOPES, Tokens
-from romper.runs.tokens import RunsTokens
+from romper.runs import RunError
+from romper.runs.tokens import MAX_RECORD_BYTES, RunsTokens
 
 ALL_SCOPES = ("runs:create", "runs:publish", "runs:read", "runs:steer", "runs:stop")
 # Where a local root keeps its run tokens; a host keeps them in
@@ -481,3 +482,32 @@ def test_malformed_token_file_authenticates_nothing_and_blocks_no_other_token(
     listed = _piped(local_root, *_token_args(local_root, "list"))
     assert listed.returncode == 0, listed.stderr
     assert [token["name"] for token in json.loads(listed.stdout)["tokens"]] == ["good"]
+
+
+def test_token_add_refuses_a_record_its_reader_would_refuse(tmp_path: Path) -> None:
+    """A bearer is printed once, so it is never printed for a record that
+    authenticates nothing.
+
+    The reader refuses a record over 4 KiB whole, as it refuses every other
+    defect, so a record that many repositories push past the bound has to be
+    refused where it is written and not where it is read.
+    """
+    tokens = RunsTokens(tmp_path / "secrets" / "runs-tokens")
+    many = [f"repo-{index:04d}" for index in range(MAX_RECORD_BYTES // 8)]
+
+    with pytest.raises(RunError) as refusal:
+        tokens.add("too-big", scopes=("runs:read",), repos=many)
+
+    assert refusal.value.code == "token_too_large"
+    assert str(MAX_RECORD_BYTES) in refusal.value.message
+    assert [
+        path.name for path in tokens.directory.iterdir() if path.name != ".lock"
+    ] == []
+    # The bound the writer holds is the reader's own: one more repository than
+    # a record can hold is refused, and the record just inside it is kept.
+    fits = many[: len(many) // 2]
+    bearer = tokens.add("fits", scopes=("runs:read",), repos=fits)
+    assert len(json.loads((tokens.directory / "fits.json").read_bytes())["repos"]) == (
+        len(fits)
+    )
+    assert tokens.authenticate(bearer) is not None
