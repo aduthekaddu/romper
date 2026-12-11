@@ -24,6 +24,7 @@ Real bubblewrap only, so this file runs in the pid-namespace jail, never bare.
 """
 
 import hashlib
+import itertools
 import json
 import os
 import signal
@@ -241,7 +242,7 @@ def test_credential_login_runs_codex_through_the_sandbox(
         "--tmpfs",
         "/dev/shm",
     ]
-    pairs = list(zip(argv, argv[1:], strict=False))
+    pairs = list(itertools.pairwise(argv))
     # Its home and its private Codex home are tmpfs of this sandbox, so
     # nothing the login writes outlives it.
     assert ("--tmpfs", "/home/run") in pairs
