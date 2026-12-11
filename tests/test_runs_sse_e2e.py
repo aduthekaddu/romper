@@ -665,6 +665,7 @@ def test_sse_beyond_the_stream_cap_gets_503(rest: RestService) -> None:
     assert allowed.status_code == 200, allowed.text
 
 
+@pytest.mark.parametrize("rest_env", [2], indirect=True, ids=["two-codex-slots"])
 def test_concurrent_writes_on_two_runs_never_cross_streams(
     rest: RestService,
 ) -> None:
