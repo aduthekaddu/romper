@@ -21,7 +21,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from _runs_egress_stubs import ADDED_ONLINK, HOST_SETTINGS_BODY, HostEgress
+from _runs_egress_stubs import ADDED_ONLINK, HOST_RESOLVER, HostEgress
 from test_runs_core_e2e import LocalRunsEnv, _cli_output, _cli_payload, _create_args
 from test_runs_credential_e2e import (
     CLI_TIMEOUT_SECONDS,
@@ -34,18 +34,15 @@ from test_runs_credential_e2e import (
     _run_credential,
 )
 
+from romper.runs.launcher import CODEX_HANDSHAKE_ARGS
+
 pytest_plugins = ["test_runs_core_e2e"]
 
 FAKE_CODEX = Path(__file__).resolve().parent / "fixtures" / "fake_codex"
 LOG_DIR_ENV = "ROMPER_FAKE_CODEX_LOG"
 REPORT_FILE = "fake-codex.jsonl"
-EPHEMERAL_ARGV = (
-    "-c",
-    "check_for_update_on_startup=false",
-    "-c",
-    'cli_auth_credentials_store="ephemeral"',
-    "app-server",
-)
+# What the probe asks the pinned binary, as the launcher builds it.
+EPHEMERAL_ARGV = tuple(CODEX_HANDSHAKE_ARGS)
 
 
 def _fake_codex(
@@ -100,10 +97,19 @@ def _agents_table(
 
 
 def _write_host_settings(root: Path, agents: str) -> None:
-    """The host settings file a readiness report is read against: the egress
-    stubs' own body, with one agent table after it."""
+    """The host settings file a readiness report is read against: one approved
+    repository under this root, the resolver the egress stubs answer with, and
+    one agent table."""
     path = root / "etc" / "romper" / "romper.toml"
-    path.write_text(f"{HOST_SETTINGS_BODY}\n{agents}", encoding="utf-8")
+    path.write_text(
+        "[runs.repos.scratch]\n"
+        f"path = {json.dumps(str(root / 'srv' / 'repos' / 'scratch.git'))}\n"
+        'base_ref = "refs/heads/main"\n'
+        "\n[runs.egress]\n"
+        f'dns = ["{HOST_RESOLVER}"]\n'
+        f"\n{agents}",
+        encoding="utf-8",
+    )
     path.chmod(0o600)
 
 
@@ -452,7 +458,7 @@ def test_fake_codex_answers_the_handshake_and_reports_what_it_saw(
     assert len(report) == 1, report
     assert report[0]["settings"] == {
         "check_for_update_on_startup": "false",
-        "cli_auth_credentials_store": '"ephemeral"',
+        "cli_auth_credentials_store": "ephemeral",
     }
     assert report[0]["argv"][1:] == list(EPHEMERAL_ARGV)
     assert report[0]["env"]["CODEX_HOME"] == str(tmp_path / "home")

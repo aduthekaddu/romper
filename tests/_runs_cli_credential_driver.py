@@ -1,4 +1,4 @@
-"""Test-only child bootstrap for the host's run credential commands.
+"""Test-only child bootstrap for the host's own run commands.
 
 A run credential lives in `/etc/romper/secrets/runs/`, which root alone may
 read or write, so Tier 1 reaches those commands the way
@@ -11,6 +11,13 @@ without this bootstrap, by driving the installed CLI in
 With `--swap-to`, one synthetic fault swaps the secrets directory for a
 symlink to another directory between the open of that directory and the rename
 that commits the credential.
+
+With `--no-uid-switch`, the uid switch a host launch makes is dropped. This
+test user stands in for root and for the run account at once, so there is no
+other account to drop to and `setpriv` would refuse a switch it has no
+privilege to make. It is the same stand-in as the root gate, one step further
+in: the readiness probe's own sandbox, which a host runs as `romper-run`. The
+real switch is read back on the host at Tier 2A.
 """
 
 import argparse
@@ -38,6 +45,13 @@ def _install_host_root(root: Path) -> None:
 
     RunsLayout.host = classmethod(host_on_temp_root)  # type: ignore[method-assign]
     run_command._check_mode = lambda args: None  # type: ignore[assignment]
+
+
+def _install_no_uid_switch() -> None:
+    """Build the probe's sandbox argv with no uid switch in front of it."""
+    from romper.runs import launcher
+
+    launcher.setpriv_argv = lambda ids: []  # type: ignore[assignment]
 
 
 def _install_swap_secrets_dir(observer: Path, secrets_dir: Path, decoy: Path) -> None:
@@ -88,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--romper-bin", type=Path, required=True)
     parser.add_argument("--swap-to", type=Path)
     parser.add_argument("--observer", type=Path)
+    parser.add_argument("--no-uid-switch", action="store_true")
     parsed = parser.parse_args(raw_argv[:split_index])
 
     if not parsed.romper_bin.is_file() or not os.access(parsed.romper_bin, os.X_OK):
@@ -96,6 +111,8 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     _install_host_root(parsed.root)
+    if parsed.no_uid_switch:
+        _install_no_uid_switch()
     if parsed.swap_to is not None:
         if parsed.observer is None:
             raise SystemExit("--swap-to requires --observer")
