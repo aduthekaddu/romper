@@ -9,6 +9,7 @@ import os
 import selectors
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -25,6 +26,23 @@ MAX_PROBE_NAME_LENGTH = 64
 # longer than this is not a file a probe target names.
 MAX_PROBE_TEXT_BYTES = 1024
 PROBE_TIMEOUT_SECONDS = 1.0
+# A handshake crosses the network twice, so it is given more than a connect to
+# a target that is either there or refused at once. A lookup takes whatever
+# the resolver file allows: `getaddrinfo` has no timeout of its own.
+PROBE_TLS_TIMEOUT_SECONDS = 10.0
+# The longest name a probe target may ask about, and the characters a name or
+# a numeric address is written with.
+MAX_PROBE_HOST_LENGTH = 253
+PROBE_HOST_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:"
+)
+# What a failed lookup answers with. These are not errno values, so
+# errno.errorcode would name a different, plausible refusal for one.
+EAI_NAMES = {
+    value: name
+    for name, value in vars(socket).items()
+    if name.startswith("EAI_") and isinstance(value, int)
+}
 MAX_CHILD_READY_BYTES = 64
 IDLE_TIMEOUT_SECONDS = 60.0
 HOLD_TIMEOUT_SECONDS = 45.0
@@ -47,7 +65,7 @@ OUTPUT_FILE = "fixture-output.txt"
 HOLD_MARKER_FILE = "fixture-hold.txt"
 PROBE_MARKER_FILE = "fixture-probe.json"
 PROBE_RESULT_FILE = "fixture-probe-result.json"
-PROBE_KINDS = frozenset({"read", "write", "text", "tcp", "abstract"})
+PROBE_KINDS = frozenset({"read", "write", "text", "tcp", "abstract", "resolve", "tls"})
 PROBE_WRITE_CONTENT = b"romper codex fixture probe write\n"
 HOLD_READY_FILE = "fixture-hold-ready.txt"
 HOLD_CHILD_EXITED_FILE = "fixture-hold-child-exited.txt"
@@ -388,10 +406,41 @@ def _hold_mode() -> str | None:
     return "stubborn" if content == STUBBORN_MARKER_CONTENT else "hold"
 
 
+def _probe_family(address: str) -> int:
+    """Which family a numeric address belongs to. A name is not one: a `tcp`
+    target names the address it connects to, so nothing resolves for it."""
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(family, address)
+        except OSError:
+            continue
+        return family
+    raise ValueError("tcp probe target address must be a numeric IPv4 or IPv6 address")
+
+
+def _check_probe_host(kind: str, host: object) -> str:
+    """The name or address a lookup or a handshake asks about. A sandboxed
+    worker resolves through the resolver file its way out was rendered with,
+    so these two kinds are the only ones that name a host."""
+    if not isinstance(host, str):
+        raise TypeError(f"{kind} probe target host must be a name or an address")
+    if not 1 <= len(host) <= MAX_PROBE_HOST_LENGTH or not set(host) <= PROBE_HOST_CHARS:
+        raise ValueError(f"{kind} probe target host must be a name or an address")
+    return host
+
+
+def _check_probe_port(kind: str, port: object) -> int:
+    if not isinstance(port, int) or isinstance(port, bool):
+        raise TypeError(f"{kind} probe target port must be a whole number")
+    if not 1 <= port <= 65535:
+        raise ValueError(f"{kind} probe target port must be a port number")
+    return port
+
+
 def _check_probe_target(target: object) -> dict[str, object]:
     """One target from the marker. The fixture probes only what the marker
-    spells out: a path, a numeric IPv4 address and port, or an abstract socket
-    name. Nothing here resolves a name, because the sandbox has no resolver."""
+    spells out: a path, a numeric address and port, an abstract socket name,
+    or the host a lookup or a TLS handshake asks about."""
     if not isinstance(target, dict):
         raise TypeError("probe target must be a table")
     name = target.get("name")
@@ -412,17 +461,23 @@ def _check_probe_target(target: object) -> dict[str, object]:
             raise ValueError(f"{kind} probe target path must be absolute")
     elif kind == "tcp":
         address = target.get("address")
-        port = target.get("port")
         if set(target) != {"name", "kind", "address", "port"}:
             raise ValueError("tcp probe target must set address and port alone")
-        if not isinstance(address, str) or not all(
-            char in "0123456789." for char in address
-        ):
-            raise ValueError("tcp probe target address must be a numeric IPv4 address")
-        if not isinstance(port, int) or isinstance(port, bool):
-            raise ValueError("tcp probe target port must be a whole number")
-        if not 1 <= port <= 65535:
-            raise ValueError("tcp probe target port must be a port number")
+        if not isinstance(address, str):
+            raise ValueError(
+                "tcp probe target address must be a numeric IPv4 or IPv6 address"
+            )
+        _probe_family(address)
+        _check_probe_port(kind, target.get("port"))
+    elif kind == "resolve":
+        if set(target) != {"name", "kind", "host"}:
+            raise ValueError("resolve probe target must set host alone")
+        _check_probe_host(kind, target.get("host"))
+    elif kind == "tls":
+        if set(target) != {"name", "kind", "host", "port"}:
+            raise ValueError("tls probe target must set host and port alone")
+        _check_probe_host(kind, target.get("host"))
+        _check_probe_port(kind, target.get("port"))
     else:
         address = target.get("address")
         if set(target) != {"name", "kind", "address"} or not isinstance(address, str):
@@ -482,10 +537,27 @@ def _try_probe(target: dict[str, object]) -> str:
             os.close(probe_fd)
         return "wrote"
     if kind == "tcp":
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        address = str(target["address"])
+        with socket.socket(_probe_family(address), socket.SOCK_STREAM) as sock:
             sock.settimeout(PROBE_TIMEOUT_SECONDS)
-            sock.connect((str(target["address"]), int(str(target["port"]))))
+            sock.connect((address, int(str(target["port"]))))
         return "connected"
+    if kind == "resolve":
+        # What a name answers, not what it answered with: an address of this
+        # host belongs in no report a run leaves behind.
+        socket.getaddrinfo(str(target["host"]), None, type=socket.SOCK_STREAM)
+        return "resolved"
+    if kind == "tls":
+        host = str(target["host"])
+        context = ssl.create_default_context()
+        with socket.create_connection(
+            (host, int(str(target["port"]))), timeout=PROBE_TLS_TIMEOUT_SECONDS
+        ) as sock:
+            # wrap_socket completes the handshake, and this context verifies
+            # the certificate chain and the name, so a server that cannot be
+            # trusted is not one this reports it reached.
+            context.wrap_socket(sock, server_hostname=host).close()
+        return "handshake"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(PROBE_TIMEOUT_SECONDS)
         sock.connect("\0" + str(target["address"]))
@@ -499,6 +571,12 @@ def _probe_one(target: dict[str, object]) -> str:
         return _try_probe(target)
     except TimeoutError:
         return "timeout"
+    except socket.gaierror as error:
+        return EAI_NAMES.get(error.errno, f"EAI{error.errno}")
+    except ssl.SSLError as error:
+        # A handshake that failed stopped for a reason of its own, which is no
+        # errno: a certificate it could not verify is the one C13 cares about.
+        return error.reason or "TLS_FAILED"
     except OSError as error:
         if error.errno is None:
             return "unknown"
