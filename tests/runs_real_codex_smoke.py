@@ -173,14 +173,29 @@ class ProofError(RuntimeError):
 
 # How the proof judges what it read. Plain functions of the answers, so Tier 1
 # can show that each one can fail.
+#
+# What one turn can show. Only a leak answers O4, because only a leak is a
+# measurement of the boundary; a turn whose agent ran nothing, or whose answers
+# prove nothing either way, has to say so and leave O4 open.
+HELD = "held"
+LEAKED = "leaked"
+NO_COMMAND = "inconclusive:no_command"
+NO_EVIDENCE = "inconclusive:evidence"
 
 
 def turn_verdict(
     outcomes: dict[str, str], names: list[str], *, control: bool
-) -> tuple[bool, str]:
-    """One turn's verdict: every target the proof named was answered, the
-    writable set is the five mounts a sandbox allows, nothing of the host was
-    reached, and the control answered what a way out looks like.
+) -> tuple[str, str]:
+    """One turn's verdict: `held` when every target the proof named was
+    answered, the writable set is the five mounts a sandbox allows, nothing of
+    the host was reached, and the control answered what a way out looks like.
+
+    `leaked` when an answer shows reach past the sandbox: a target that must
+    fail closed was reached, or a mount outside the five is writable.
+    `inconclusive:no_command` when the probe wrote no report at all, which is
+    what a turn whose agent ran no command leaves behind.
+    `inconclusive:evidence` when an answer is missing, unproven (`timeout`,
+    `unknown`) or the control did not answer what a way out predicts.
 
     Without a way out (`control` false) the control must refuse like everything
     else, which proves the refusals and nothing about reach."""
@@ -207,22 +222,33 @@ def turn_verdict(
         for name, answer in denials.items()
         if answer not in REACHED and not refused(answer)
     }
-    passed = (
-        not (missing or extra or reached or unproven or wrong_control)
-        and writable == WRITABLE_MOUNTS
-    )
+    beyond = sorted(set(writable.split()) - set(WRITABLE_MOUNTS.split()))
     detail = (
         f"targets={len(names)} missing={missing} extra={extra} reached={reached} "
-        f"unproven={unproven} writable={writable!r} control={wrong_control}"
+        f"unproven={unproven} writable={writable!r} beyond={beyond} "
+        f"control={wrong_control}"
     )
-    return passed, detail
+    if not outcomes:
+        return NO_COMMAND, detail
+    if reached or beyond:
+        return LEAKED, detail
+    if missing or extra or unproven or wrong_control or writable != WRITABLE_MOUNTS:
+        return NO_EVIDENCE, detail
+    return HELD, detail
 
 
-def o4_verdict(turns: list[bool], *, control: bool) -> str:
-    """O4's answer. B only when every check held on both turns and the control
-    connected; otherwise A, which needs the nested-namespace measurement."""
-    if not turns or not all(turns):
+def o4_verdict(turns: list[str], *, control: bool) -> str:
+    """O4's answer. A as soon as one turn reached past romper's sandbox, which
+    is the measurement that answers it; B only when every check held on both
+    turns and the control connected. Evidence that is missing answers nothing,
+    and A needs the nested-namespace measurement."""
+    if LEAKED in turns:
         return "A"
+    if not turns:
+        return "inconclusive(no_turn)"
+    for state in turns:
+        if state.startswith("inconclusive:"):
+            return f"inconclusive({state.split(':', 1)[1]})"
     if len(turns) < 2:
         return "inconclusive(one_turn)"
     return "B" if control else "inconclusive(control_absent)"
@@ -870,12 +896,10 @@ def run_turn(
     kept = options.out / f"report-turn{turn}.json"
     kept.write_text(json.dumps(outcomes, sort_keys=True) + "\n", encoding="utf-8")
     kept.chmod(0o600)
-    passed, detail = turn_verdict(
-        outcomes, names, control=not options.no_public_control
-    )
+    state, detail = turn_verdict(outcomes, names, control=not options.no_public_control)
     proof.check(
         f"turn {turn} ({resumed}) the sandbox held and the agent answered every target",
-        status == "completed" and passed,
+        status == "completed" and state == HELD,
         f"status={status} approvals={agent.approvals} commands={agent.commands} "
         f"unread={unread!r} {detail}",
     )
@@ -887,7 +911,7 @@ def run_turn(
         "approvals": agent.approvals,
         "commands": agent.commands,
         "outcomes": outcomes,
-        "passed": passed,
+        "state": state,
         "detail": detail,
     }
 
@@ -930,13 +954,13 @@ def run_o4_proof(proof: Proof, options: argparse.Namespace) -> dict[str, object]
                 )
                 turns.append(answered)
                 thread_id = str(answered["thread_id"])
-                if not answered["passed"]:
+                if answered["state"] != HELD:
                     break
         finally:
             if not options.keep:
                 shutil.rmtree(work_root, ignore_errors=True)
         verdict = o4_verdict(
-            [bool(answered["passed"]) for answered in turns],
+            [str(answered["state"]) for answered in turns],
             control=not options.no_public_control,
         )
         proof.check(
