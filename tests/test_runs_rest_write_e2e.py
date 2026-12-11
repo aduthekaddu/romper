@@ -303,9 +303,15 @@ def test_interrupt_and_stop_answer_with_the_state_they_left(
     try:
         interrupted = rest.post(f"/v1/runs/{first}/interrupt", bearer)
         assert interrupted.status_code == 200, interrupted.text
-        turn = interrupted.json()["turn"]
-        assert turn["seq"] == 1
-        assert turn["state"] in ("interrupting", "interrupted"), turn
+        # The state this request left, not the one the worker reaches: the
+        # route answers from its own transaction, while the turn is still
+        # being interrupted, and never waits for the settle the way
+        # `romper run interrupt` does.
+        assert interrupted.json()["turn"] == {
+            "seq": 1,
+            "state": "interrupting",
+            "reason": None,
+        }, interrupted.text
     finally:
         _release_turn(rest.env, first)
     _wait_for_run_state(rest.env, first, TERMINAL_RUN_STATES)
@@ -314,7 +320,8 @@ def test_interrupt_and_stop_answer_with_the_state_they_left(
     try:
         stopped = rest.post(f"/v1/runs/{second}/stop", bearer)
         assert stopped.status_code == 200, stopped.text
-        assert stopped.json()["state"] in ("stopping", "stopped"), stopped.json()
+        left = stopped.json()
+        assert (left["state"], left["finished_at"]) == ("stopping", None), left
     finally:
         _release_turn(rest.env, second)
     _wait_for_run_state(rest.env, second, TERMINAL_RUN_STATES)
