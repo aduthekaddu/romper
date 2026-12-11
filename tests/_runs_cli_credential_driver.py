@@ -59,6 +59,14 @@ def _install_no_uid_switch() -> None:
     launcher.setpriv_argv = lambda ids: []  # type: ignore[assignment]
 
 
+def _install_no_systemd() -> None:
+    from romper.runs import scopes
+
+    scopes.launch_argv = lambda record, argv: list(argv)  # type: ignore[assignment]
+    scopes.wait_invocation_id = lambda handle, record, timeout: None  # type: ignore[assignment]
+    scopes._show = lambda unit, deadline=None: None  # type: ignore[assignment]
+
+
 def _install_fail_the_sync() -> None:
     """Fail the sync inside the write of the temporary credential file, so a
     test can read what that write leaves behind.
@@ -137,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--swap-to", type=Path)
     parser.add_argument("--observer", type=Path)
     parser.add_argument("--no-uid-switch", action="store_true")
+    parser.add_argument("--no-systemd", action="store_true")
     parser.add_argument("--fail-the-sync", action="store_true")
     parsed = parser.parse_args(raw_argv[:split_index])
 
@@ -148,6 +157,8 @@ def main(argv: list[str] | None = None) -> int:
     _install_host_root(parsed.root)
     if parsed.no_uid_switch:
         _install_no_uid_switch()
+    if parsed.no_systemd:
+        _install_no_systemd()
     if parsed.fail_the_sync:
         _install_fail_the_sync()
     if parsed.swap_to is not None:
