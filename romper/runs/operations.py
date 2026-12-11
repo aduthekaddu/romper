@@ -16,6 +16,8 @@ which door. Nothing here opens a layout, loads a config or writes to a
 terminal: that is each surface's own work.
 """
 
+from collections.abc import Callable
+
 from romper.runs import (
     MAX_PROMPT_BYTES,
     Caller,
@@ -47,6 +49,32 @@ PROMPT_TOO_LONG = "prompt_too_long"
 def _check_run_id(run_id: str) -> None:
     if not valid_run_id(run_id):
         raise RunError("invalid_run_id", "run id is invalid")
+
+
+def _recorded_run_id(run_id: str) -> str | dict[str, int | str]:
+    """The run id a record holds: the id itself, or its digest when the rules
+    refuse it, because a refused id is a caller's own string."""
+    return run_id if valid_run_id(run_id) else digest_text(run_id)
+
+
+def _named_run(
+    manager: LocalRunManager, *, run_id: str, deny: Callable[[str], None]
+) -> dict[str, object]:
+    """The run a mutation names, with its refusal recorded when there is none.
+
+    A request that named no run of this root still leaves a record, because
+    every mutating request does. `deny` writes it, and the record names no
+    repository: a run the host has not got belongs to none.
+    """
+    if not valid_run_id(run_id):
+        deny("invalid_run_id")
+        _check_run_id(run_id)
+    try:
+        return manager.show(run_id)
+    except RunError as error:
+        if error.code == "run_not_found":
+            deny(error.code)
+        raise
 
 
 def _prompt_fits(prompt: str) -> bool:
@@ -216,6 +244,31 @@ def create(
     )
 
 
+def _control_record(
+    layout: RunsLayout,
+    *,
+    action: RunAction,
+    run_id: str,
+    repo: str | None,
+    caller: Caller,
+    reason: str | None,
+) -> str:
+    """One stop or interrupt record, written where a refusal is still
+    undecided, so a log that cannot be written stops the request."""
+    try:
+        return RunsAudit(layout).record_control(
+            action=action.value,
+            run_id=_recorded_run_id(run_id),
+            repo=repo,
+            caller=caller,
+            reason=reason,
+        )
+    except (OSError, ValueError):
+        raise RunError(
+            "audit_unavailable", "audit log could not be written safely"
+        ) from None
+
+
 def _record_control(
     layout: RunsLayout,
     manager: LocalRunManager,
@@ -229,22 +282,31 @@ def _record_control(
     The run is read first, because the record names the repository the run
     belongs to and the caller is judged against it. A run of a repository the
     caller may not reach is refused, and the refusal is recorded before it is
-    raised.
+    raised. A request that named no run at all is recorded too, with no
+    repository to name.
     """
-    repo = str(manager.show(run_id)["repo"])
-    unauthorized = refusal(caller, action, repo)
-    try:
-        audit_time = RunsAudit(layout).record_control(
-            action=action.value,
+    run = _named_run(
+        manager,
+        run_id=run_id,
+        deny=lambda reason: _control_record(
+            layout,
+            action=action,
             run_id=run_id,
-            repo=repo,
+            repo=None,
             caller=caller,
-            reason=None if unauthorized is None else unauthorized.code,
-        )
-    except (OSError, ValueError):
-        raise RunError(
-            "audit_unavailable", "audit log could not be written safely"
-        ) from None
+            reason=reason,
+        ),
+    )
+    repo = str(run["repo"])
+    unauthorized = refusal(caller, action, repo)
+    audit_time = _control_record(
+        layout,
+        action=action,
+        run_id=run_id,
+        repo=repo,
+        caller=caller,
+        reason=None if unauthorized is None else unauthorized.code,
+    )
     if unauthorized is not None:
         raise unauthorized
     return audit_time
@@ -254,7 +316,6 @@ def stop(
     layout: RunsLayout, *, run_id: str, caller: Caller, wait: bool
 ) -> dict[str, object]:
     """Ask the run to stop. With `wait` the answer is the settled run."""
-    _check_run_id(run_id)
     manager = LocalRunManager(layout)
     _record_control(
         layout, manager, action=RunAction.STOP, run_id=run_id, caller=caller
@@ -267,12 +328,68 @@ def interrupt(
 ) -> dict[str, object]:
     """Ask the active turn to end. With `wait` the answer is the settled
     turn."""
-    _check_run_id(run_id)
     manager = LocalRunManager(layout)
     audit_time = _record_control(
         layout, manager, action=RunAction.INTERRUPT, run_id=run_id, caller=caller
     )
     return manager.interrupt(run_id, audit_time=audit_time, wait=wait)
+
+
+def _turn_record(
+    layout: RunsLayout,
+    *,
+    action: str,
+    run_id: str,
+    repo: str | None,
+    prompt: str,
+    idempotency_key: str | None,
+    caller: Caller,
+    reason: str | None,
+) -> str:
+    """One turn record, with the prompt as a digest, written while the
+    request's own refusal is still undecided."""
+    try:
+        return RunsAudit(layout).record_turn(
+            action=action,
+            run_id=_recorded_run_id(run_id),
+            repo=repo,
+            prompt=prompt,
+            idempotency_key=idempotency_key,
+            reason=reason,
+            caller=caller,
+        )
+    except (OSError, ValueError):
+        raise RunError(
+            "audit_unavailable", "audit log could not be written safely"
+        ) from None
+
+
+def _turn_run(
+    layout: RunsLayout,
+    manager: LocalRunManager,
+    *,
+    action: str,
+    run_id: str,
+    prompt: str,
+    idempotency_key: str | None,
+    caller: Caller,
+) -> dict[str, object]:
+    """The run one more turn is asked of, with the refusal recorded when the
+    host has no such run."""
+    return _named_run(
+        manager,
+        run_id=run_id,
+        deny=lambda reason: _turn_record(
+            layout,
+            action=action,
+            run_id=run_id,
+            repo=None,
+            prompt=prompt,
+            idempotency_key=idempotency_key,
+            caller=caller,
+            reason=reason,
+        ),
+    )
 
 
 def _record_turn(
@@ -305,20 +422,16 @@ def _record_turn(
         if not fits
         else None
     )
-    try:
-        audit_time = RunsAudit(layout).record_turn(
-            action=action,
-            run_id=run_id,
-            repo=repo,
-            prompt=prompt,
-            idempotency_key=idempotency_key,
-            reason=reason,
-            caller=caller,
-        )
-    except (OSError, ValueError):
-        raise RunError(
-            "audit_unavailable", "audit log could not be written safely"
-        ) from None
+    audit_time = _turn_record(
+        layout,
+        action=action,
+        run_id=run_id,
+        repo=repo,
+        prompt=prompt,
+        idempotency_key=idempotency_key,
+        caller=caller,
+        reason=reason,
+    )
     # The record goes first, so even a request refused before the daemon is
     # probed leaves one.
     if unauthorized is not None:
@@ -350,9 +463,16 @@ def queue_turn(
     authority, because a run that settles in between turns a message into a
     resume, and writes nothing when the caller may not ask for one.
     """
-    _check_run_id(run_id)
     manager = LocalRunManager(layout)
-    run = manager.show(run_id)
+    run = _turn_run(
+        layout,
+        manager,
+        action=action.value,
+        run_id=run_id,
+        prompt=prompt,
+        idempotency_key=idempotency_key,
+        caller=caller,
+    )
     repo = str(run["repo"])
     audit_time = _record_turn(
         layout,
@@ -390,13 +510,20 @@ def steer(
 ) -> dict[str, object]:
     """Steer the turn that runs now. With `wait` the answer is the worker's,
     and without it the steer this request committed."""
-    _check_run_id(run_id)
     manager = LocalRunManager(layout)
     audit_time = _record_turn(
         layout,
         action=RunAction.STEER.value,
         authorized=RunAction.STEER,
-        run=manager.show(run_id),
+        run=_turn_run(
+            layout,
+            manager,
+            action=RunAction.STEER.value,
+            run_id=run_id,
+            prompt=prompt,
+            idempotency_key=idempotency_key,
+            caller=caller,
+        ),
         prompt=prompt,
         idempotency_key=idempotency_key,
         caller=caller,

@@ -188,8 +188,8 @@ class RunsAudit:
         self,
         *,
         action: str,
-        run_id: str,
-        repo: str,
+        run_id: str | dict[str, int | str],
+        repo: str | None,
         prompt: str,
         caller: Caller,
         idempotency_key: str | None = None,
@@ -198,7 +198,11 @@ class RunsAudit:
         """Record one more turn asked for on a run that already exists. The
         prompt is a digest, as in every record: the text stays in the store,
         and a replay key is a digest too. A `reason` names why the request was
-        denied before anything was stored."""
+        denied before anything was stored.
+
+        A request that named no run of this root has no repository to record
+        and the key is left out, and a run id the rules refuse is a caller's
+        own string, so it is recorded as a digest."""
         timestamp = datetime.now(UTC).isoformat()
         record: dict[str, object] = {
             "time": timestamp,
@@ -210,7 +214,8 @@ class RunsAudit:
         if reason is not None:
             record["reason"] = reason
         record["run_id"] = run_id
-        record["repo"] = repo
+        if repo is not None:
+            record["repo"] = repo
         record["prompt"] = digest_text(prompt)
         if idempotency_key is not None:
             record["idempotency_key"] = _digest_key(idempotency_key)
@@ -240,13 +245,17 @@ class RunsAudit:
         self,
         *,
         action: str,
-        run_id: str,
-        repo: str,
+        run_id: str | dict[str, int | str],
+        repo: str | None,
         caller: Caller,
         reason: str | None = None,
     ) -> str:
         """Record a stop or an interrupt of a run before it is asked for. A
-        `reason` names why the request was denied before anything happened."""
+        `reason` names why the request was denied before anything happened.
+
+        The run id and the repository follow `record_turn`'s rules: a request
+        that named no run of this root records no repository, and a refused
+        run id is recorded as a digest."""
         if action not in ("stop", "interrupt"):
             raise ValueError("a control record names only stop or interrupt")
         timestamp = datetime.now(UTC).isoformat()
@@ -260,6 +269,7 @@ class RunsAudit:
         if reason is not None:
             record["reason"] = reason
         record["run_id"] = run_id
-        record["repo"] = repo
+        if repo is not None:
+            record["repo"] = repo
         self.append(record)
         return timestamp

@@ -173,6 +173,16 @@ def _run_id(request: Request) -> str:
     return str(run_id)
 
 
+def _named_run_id(request: Request) -> str:
+    """The id a mutation names, as the caller sent it.
+
+    A read refuses a malformed id here, because a read writes nothing. A
+    mutation records its refusal before it judges anything, so the operations
+    layer is where the id is checked and this is only how it gets there.
+    """
+    return str(request.path_params["run_id"])
+
+
 def _only_query(request: Request, allowed: frozenset[str]) -> dict[str, str]:
     """This request's query, once it holds nothing unexpected. An unknown name
     or a repeated one is refused, so a client never gets an answer to a
@@ -482,7 +492,7 @@ def create_app(
                 "invalid_delivery",
                 f"delivery is {QUEUE_DELIVERY} or {STEER_DELIVERY}",
             )
-        run_id = _run_id(request)
+        run_id = _named_run_id(request)
         key = _idempotency_key(request)
         prompt = body["prompt"]
         if delivery == STEER_DELIVERY:
@@ -521,7 +531,7 @@ def create_app(
             allowed=frozenset({"prompt"}),
             required=frozenset({"prompt"}),
         )
-        run_id = _run_id(request)
+        run_id = _named_run_id(request)
         key = _idempotency_key(request)
         return JSONResponse(
             await _in_thread(
@@ -540,7 +550,7 @@ def create_app(
 
     async def run_interrupt(request: Request) -> Response:
         caller = _caller()
-        run_id = _run_id(request)
+        run_id = _named_run_id(request)
         return JSONResponse(
             await _in_thread(
                 lambda: operations.interrupt(
@@ -552,7 +562,7 @@ def create_app(
 
     async def run_stop(request: Request) -> Response:
         caller = _caller()
-        run_id = _run_id(request)
+        run_id = _named_run_id(request)
         return JSONResponse(
             await _in_thread(
                 lambda: operations.stop(
