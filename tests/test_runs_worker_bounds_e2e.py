@@ -437,7 +437,7 @@ def test_long_turn_with_many_frames_completes(
         "pid": _flood_sent(runs_env, run_id)["pid"],  # type: ignore[index]
     }
     assert _finished(runs_env, run_id)["events_dropped"] == 0
-    # None of those items carried output, so none of them wrote an event.
+    # The reasoning items exercise the frame reader without writing events.
     assert [event["type"] for event in _worker_events(runs_env, run_id)] == [
         "file.changed",
         "file.changed",

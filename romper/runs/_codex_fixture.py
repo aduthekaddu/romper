@@ -1513,7 +1513,16 @@ def _run_flood(plan: dict[str, object], stop_state: list[bool]) -> int | None:
     for index in range(items):
         if stop_state[0]:
             return 1
-        item = _command_item(f"fixture-flood-item-{index}", command_pad=pad_bytes)
+        item_id = f"fixture-flood-item-{index}"
+        if output_bytes:
+            item = _command_item(item_id, command_pad=pad_bytes)
+        else:
+            item = {
+                "id": item_id,
+                "type": "reasoning",
+                "summary": [],
+                "content": ["c" * pad_bytes],
+            }
         _item_started(item)
         for offset in range(0, output_bytes, FLOOD_WRITE_BYTES):
             _send(
