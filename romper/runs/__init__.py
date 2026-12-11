@@ -14,6 +14,10 @@ if TYPE_CHECKING:
 
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_IDEMPOTENCY_KEY_LENGTH = 128
+# The longest prompt any transport accepts, as UTF-8 bytes. The
+# operations layer holds the bound, so the CLI, REST and MCP take the
+# same prompts.
+MAX_PROMPT_BYTES = 64 * 1024
 # `[runs] turn_timeout`, in whole minutes.
 DEFAULT_TURN_TIMEOUT_MINUTES = 120
 MIN_TURN_TIMEOUT_MINUTES = 1
