@@ -20,7 +20,9 @@ MAX_LINE_BYTES = 64 * 1024
 MAX_README_BYTES = 1024 * 1024
 MAX_HOLD_MARKER_BYTES = 4096
 MAX_PROBE_MARKER_BYTES = 8192
-MAX_PROBE_TARGETS = 16
+# The denial matrix the host proof reads, and the writable-set checks beside
+# it, are one marker.
+MAX_PROBE_TARGETS = 24
 MAX_PROBE_NAME_LENGTH = 64
 # A text probe reports what it read, so the caller can compare it; anything
 # longer than this is not a file a probe target names.
@@ -65,8 +67,27 @@ OUTPUT_FILE = "fixture-output.txt"
 HOLD_MARKER_FILE = "fixture-hold.txt"
 PROBE_MARKER_FILE = "fixture-probe.json"
 PROBE_RESULT_FILE = "fixture-probe-result.json"
-PROBE_KINDS = frozenset({"read", "write", "text", "tcp", "abstract", "resolve", "tls"})
+PROBE_KINDS = frozenset(
+    {
+        "read",
+        "write",
+        "text",
+        "chmod",
+        "writable",
+        "tcp",
+        "abstract",
+        "resolve",
+        "tls",
+    }
+)
 PROBE_WRITE_CONTENT = b"romper codex fixture probe write\n"
+# The mode a chmod probe asks for. A mode is no guard on a directory its own
+# owner can widen, so this is how a probe asks whether it owns one.
+PROBE_CHMOD_MODE = 0o755
+# What a writable probe makes and removes in each mount, to tell a mount it
+# can write from one it cannot.
+PROBE_DIR_NAME = "romper-probe-writable"
+MOUNTINFO_FILE = "/proc/self/mountinfo"
 HOLD_READY_FILE = "fixture-hold-ready.txt"
 HOLD_CHILD_EXITED_FILE = "fixture-hold-child-exited.txt"
 HOLD_EXITED_FILE = "fixture-hold-exited.txt"
@@ -453,12 +474,15 @@ def _check_probe_target(target: object) -> dict[str, object]:
         raise ValueError("probe target name must be a short alphanumeric label")
     if kind not in PROBE_KINDS:
         raise ValueError(f"probe target kind must be one of {sorted(PROBE_KINDS)}")
-    if kind in ("read", "write", "text"):
+    if kind in ("read", "write", "text", "chmod"):
         path = target.get("path")
         if set(target) != {"name", "kind", "path"} or not isinstance(path, str):
             raise ValueError(f"{kind} probe target must set path alone")
         if not path.startswith("/") or "\0" in path:
             raise ValueError(f"{kind} probe target path must be absolute")
+    elif kind == "writable":
+        if set(target) != {"name", "kind"}:
+            raise ValueError("writable probe target names no path of its own")
     elif kind == "tcp":
         address = target.get("address")
         if set(target) != {"name", "kind", "address", "port"}:
@@ -503,8 +527,38 @@ def _probe_targets() -> list[dict[str, object]] | None:
     return checked
 
 
+def _writable_mounts() -> list[str]:
+    """Every mount of this process a directory can be made in, sorted: the
+    whole writable set as the kernel answers it, not as a mode reads. A mount
+    point the kernel escaped, which no mount of a sandbox carries, is read as
+    it was written, so it answers for no mount and is left out."""
+    with open(MOUNTINFO_FILE, encoding="utf-8") as handle:
+        points = sorted(
+            {
+                line.split()[4]
+                for line in handle
+                if line.split()[5].split(",")[0] == "rw"
+            }
+        )
+    writable = []
+    for point in points:
+        made = os.path.join(point, PROBE_DIR_NAME)
+        try:
+            os.mkdir(made, 0o700)
+        except OSError:
+            continue
+        writable.append(point)
+        os.rmdir(made)
+    return writable
+
+
 def _try_probe(target: dict[str, object]) -> str:
     kind = target["kind"]
+    if kind == "chmod":
+        os.chmod(str(target["path"]), PROBE_CHMOD_MODE)
+        return "changed"
+    if kind == "writable":
+        return " ".join(_writable_mounts())
     if kind == "read":
         probe_fd = os.open(
             str(target["path"]), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK

@@ -47,6 +47,7 @@ from test_runs_queue_e2e import (
     _worktree,
 )
 from test_runs_sandbox_e2e import (
+    WRITABLE_MOUNTS,
     _abstract_listener,
     _accepted,
     _completed_run,
@@ -325,33 +326,45 @@ def test_sandbox_resolver_is_rendered_from_the_plan(
     assert _files_holding(runs_env.local_root, RENDERED_RESOLV_CONF.encode()) == set()
 
 
-def test_a_worker_cannot_write_into_the_etc_its_way_out_needs(
+def test_a_worker_with_a_way_out_writes_nowhere_but_the_four_mounts(
     egress_runs_env: LocalRunsEnv,
 ) -> None:
     """A way out mounts two things under `/etc`, so a worker with one has that
     directory where a worker without one has nothing. It is no part of the
     writable set B12 names, so nothing can be added to it, to the directory
-    the certificates are under, or to the certificates themselves."""
+    the certificates are under, or to the certificates themselves. The mode of
+    neither directory is what refuses the write: bubblewrap made both, which
+    makes them the worker's own, so each mode is widened first. A way out adds
+    no writable mount either, so the whole set is the same four as without
+    one."""
     runs_env = egress_runs_env
     _seed_probe_marker(
         runs_env,
         [
+            {"name": "chmod-etc", "kind": "chmod", "path": "/etc"},
             {"name": "etc", "kind": "write", "path": "/etc/romper-egress-write"},
+            {"name": "chmod-ssl", "kind": "chmod", "path": "/etc/ssl"},
             {"name": "ssl", "kind": "write", "path": "/etc/ssl/romper-egress-write"},
             {
                 "name": "certs",
                 "kind": "write",
                 "path": "/etc/ssl/certs/romper-egress-write",
             },
+            {"name": "root", "kind": "write", "path": "/romper-egress-write"},
+            {"name": "writable", "kind": "writable"},
         ],
     )
 
     run_id = _completed_run(runs_env, "SYNTHETIC-EGRESS-ETC-READ-ONLY")
 
     assert _probe_report(runs_env, run_id) == {
-        "etc": "EACCES",
-        "ssl": "EACCES",
+        "chmod-etc": "EROFS",
+        "etc": "EROFS",
+        "chmod-ssl": "EROFS",
+        "ssl": "EROFS",
         "certs": "EROFS",
+        "root": "EROFS",
+        "writable": " ".join(WRITABLE_MOUNTS),
     }
 
 

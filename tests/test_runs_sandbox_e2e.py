@@ -40,6 +40,10 @@ pytest_plugins = ["test_runs_core_e2e"]
 
 PROBE_MARKER = "fixture-probe.json"
 PROBE_REPORT = "fixture-probe-result.json"
+# The whole writable set of a sandbox, in the order a writable probe sorts it:
+# the run's checkout, the run's home, the temporary directory and the private
+# Codex home. A worker with a way out has the same set as one without.
+WRITABLE_MOUNTS = ("/home/run", "/run/codex", "/tmp", "/work")
 # The sandbox binary these tests run workers inside, and whether a host that
 # cannot run it fails instead of skipping. CI sets both.
 SANDBOX_BINARY_ENV = "ROMPER_TEST_BWRAP"
@@ -474,6 +478,47 @@ def test_bwrap_worker_cannot_write_outside_its_worktree(
         f"A\t{PROBE_REPORT}",
         f"A\t{FIXTURE_TURNS_FILE}",
     ]
+
+
+def test_bwrap_worker_writes_nowhere_but_the_four_mounts(
+    sandbox_runs_env: LocalRunsEnv,
+) -> None:
+    """The writable set of a sandbox is its checkout, its home, its temporary
+    directory and its Codex home, and nothing else. bubblewrap makes the
+    sandbox root and the directories a mount needs itself, and a directory it
+    made is the worker's own, so a mode on one is no guard: the worker is asked
+    to widen the mode of `/etc` before it writes there, and to write at the
+    root and in each directory bubblewrap made for a mount. The last target
+    reports every mount a directory can be made in, so a writable mount no
+    target names is caught as well."""
+    runs_env = sandbox_runs_env
+    _seed_probe_marker(
+        runs_env,
+        [
+            {"name": "chmod-etc", "kind": "chmod", "path": "/etc"},
+            {"name": "etc", "kind": "write", "path": "/etc/romper-sandbox-write"},
+            {"name": "root", "kind": "write", "path": "/romper-sandbox-write"},
+            {"name": "home", "kind": "write", "path": "/home/romper-sandbox-write"},
+            {"name": "run", "kind": "write", "path": "/run/romper-sandbox-write"},
+            {"name": "opt", "kind": "write", "path": "/opt/romper-sandbox-write"},
+            {"name": "dev", "kind": "write", "path": "/dev/romper-sandbox-write"},
+            {"name": "writable", "kind": "writable"},
+        ],
+    )
+
+    run_id = _completed_run(runs_env, "SYNTHETIC-SANDBOX-WRITABLE-SET")
+
+    assert _probe_report(runs_env, run_id) == {
+        # A worker without a way out has no /etc at all.
+        "chmod-etc": "ENOENT",
+        "etc": "ENOENT",
+        "root": "EROFS",
+        "home": "EROFS",
+        "run": "EROFS",
+        "opt": "EROFS",
+        "dev": "EROFS",
+        "writable": " ".join(WRITABLE_MOUNTS),
+    }
 
 
 def _process_alive(pid: int) -> bool:
