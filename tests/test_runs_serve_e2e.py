@@ -24,6 +24,7 @@ from romper.commands import run as run_mod
 from romper.mcp.serve import TARGET as MCP_TARGET
 from romper.mcp.serve import McpServe
 from romper.runs.layout import HOST_HTTP_SOCKET
+from romper.runs.serve import STATE as SERVE_STATE
 from romper.runs.serve import RunsServe
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -171,6 +172,20 @@ def test_run_serve_refuses_a_record_of_another_port(tmp_path):
         runs.ensure(RUNS_PORT + 1)
 
     assert fake.value == before
+
+
+def test_each_publisher_owns_its_own_record_by_the_name_the_host_removes():
+    """One record per publisher, under the name the host's cleanup names.
+
+    Two publishers sharing one record would let each change or remove the
+    other's entry, and would leave uninstall removing the wrong one.
+    """
+    assert RunsServe().state_path == SERVE_STATE
+    assert McpServe().state_path != SERVE_STATE
+    assert SERVE_STATE.parent == McpServe().state_path.parent
+    for script in ("uninstall.sh", "lib.sh"):
+        text = (ROOT / "remote" / script).read_text(encoding="utf-8")
+        assert f"$ETC/{SERVE_STATE.name}" in text
 
 
 def test_compare_serve_accepts_the_runs_target_and_still_rejects_a_second_entry():
