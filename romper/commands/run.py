@@ -372,7 +372,7 @@ def register(subparsers) -> None:
         "daemon",
         help="[host] Drive queued runs.",
         description=(
-            "[host] Own the fixture runs of one local root, or of the host, "
+            "[host] Drive the runs of one local root, or of the host, "
             "until it is asked to stop. While it runs, create queues each run "
             "for it, and it starts queued runs oldest first. It sends READY=1 "
             "to NOTIFY_SOCKET when set, and on SIGTERM it sends STOPPING=1, "

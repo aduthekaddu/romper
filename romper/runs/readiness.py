@@ -6,19 +6,13 @@ either `ready` or every prerequisite that is missing. `create` asks the same
 question before it stores anything, so a run that could never start is refused
 where the operator asked for it rather than failing minutes later.
 
-The checks are in the order a launch needs them: the worker setting, an
-adapter for it, the pinned binary and its digest, the stored credential, the
-way out and the rules that judge it, and last a handshake with the agent
-itself. Nothing here uses the network to judge readiness: `ready` means the
-binary, the credential, the plan and a no-network handshake are good, not that
-the key works (decision 2 of "Decided in v3 and v4").
-
-The handshake runs the pinned binary inside the run sandbox, as the run
-account, with no run directory, no way out and an empty network namespace, and
-asks it to take the stored API key and say which account it belongs to. The
-credential is read under the shared lock and the lock is held until the agent
-has taken it, so a `clear` that arrives meanwhile returns only once no probe
-can still hand over the key it replaced.
+Readiness checks the worker setting, the pinned files and their digests,
+the stored credential, the egress plan and the sandbox. The probe runs
+the pinned binary inside the sandbox, as the run account, without a run
+directory. An API key probe uses an empty network namespace and hands the
+key over stdin. An account probe gets the worker's egress and a copy of
+the account file in its private Codex home. The shared credential lock
+keeps a probe from handing over a credential after `clear` returns.
 """
 
 import hashlib
