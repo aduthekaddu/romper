@@ -86,7 +86,7 @@ def _host_command(
     swap_to: Path | None = None,
     observer: Path | None = None,
     no_uid_switch: bool = False,
-    fail_after_temp: bool = False,
+    fail_the_sync: bool = False,
 ) -> list[str]:
     """One host run command on a temporary root, through the bootstrap that
     stands in for root. `args` is what follows `romper run`."""
@@ -102,7 +102,7 @@ def _host_command(
         *(["--swap-to", str(swap_to)] if swap_to is not None else []),
         *(["--observer", str(observer)] if observer is not None else []),
         *(["--no-uid-switch"] if no_uid_switch else []),
-        *(["--fail-after-temp"] if fail_after_temp else []),
+        *(["--fail-the-sync"] if fail_the_sync else []),
         "--",
         "run",
         *args,
@@ -114,7 +114,7 @@ def _credential_command(
     *args: str,
     swap_to: Path | None = None,
     observer: Path | None = None,
-    fail_after_temp: bool = False,
+    fail_the_sync: bool = False,
 ) -> list[str]:
     return _host_command(
         root,
@@ -122,7 +122,7 @@ def _credential_command(
         *args,
         swap_to=swap_to,
         observer=observer,
-        fail_after_temp=fail_after_temp,
+        fail_the_sync=fail_the_sync,
     )
 
 
@@ -132,7 +132,7 @@ def _run_credential(
     stdin: str = "",
     swap_to: Path | None = None,
     observer: Path | None = None,
-    fail_after_temp: bool = False,
+    fail_the_sync: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         _credential_command(
@@ -140,7 +140,7 @@ def _run_credential(
             *args,
             swap_to=swap_to,
             observer=observer,
-            fail_after_temp=fail_after_temp,
+            fail_the_sync=fail_the_sync,
         ),
         input=stdin,
         capture_output=True,
@@ -521,7 +521,7 @@ def test_a_failed_write_leaves_no_copy_of_the_credential(tmp_path: Path) -> None
     root = _credential_root(tmp_path)
 
     result = _run_credential(
-        root, "set", "codex", stdin=f"{SYNTHETIC_KEY}\n", fail_after_temp=True
+        root, "set", "codex", stdin=f"{SYNTHETIC_KEY}\n", fail_the_sync=True
     )
 
     assert result.returncode == 1, _output(result)

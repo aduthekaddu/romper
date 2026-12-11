@@ -392,7 +392,12 @@ def _run_handshake(
             account = _request(
                 writer, reader, deadline, ACCOUNT_READ_ID, "account/read", {}
             )
-            if not isinstance(account.get("account"), dict):
+            named = account.get("account")
+            # An account naming nothing is an agent that read no account: the
+            # reply has the shape and says nothing, which is not an answer.
+            # The fields inside it are the pin's to name, and the pinned
+            # protocol file carries no `account/*` method yet (C16).
+            if not isinstance(named, dict) or not named:
                 raise RunError(
                     "worker_protocol_error", "the agent named no account it reads"
                 )
@@ -434,8 +439,14 @@ def _request(
             continue
         error = frame.get("error")
         if isinstance(error, dict):
+            # The agent's own words are not repeated: it was just handed a
+            # credential, and a message it chose could hold any part of it.
+            # The request and the number it refused with are romper's own.
+            code = error.get("code")
             raise RunError(
-                "worker_failed", f"{method} was refused: {error.get('message')}"
+                "worker_failed",
+                f"{method} was refused with error "
+                f"{code if isinstance(code, int) else 'of no number'}",
             )
         result = frame.get("result")
         if not isinstance(result, dict):

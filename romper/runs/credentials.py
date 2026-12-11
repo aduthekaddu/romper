@@ -128,9 +128,10 @@ def read_secret_line(prompt: str) -> str:
     previous = termios.tcgetattr(fd)
     quiet = list(previous)
     quiet[3] &= ~termios.ECHO
+    # Echo is off first, so nothing typed ahead of the prompt is shown.
+    termios.tcsetattr(fd, termios.TCSADRAIN, quiet)
     sys.stderr.write(prompt)
     sys.stderr.flush()
-    termios.tcsetattr(fd, termios.TCSADRAIN, quiet)
     try:
         return sys.stdin.readline()
     finally:
@@ -220,7 +221,10 @@ def _parse_credential(raw: bytes) -> Credential:
             "the stored run credential has no whole-number generation",
         )
     kinds = {kind.value: kind for kind in CredentialKind}
-    kind = kinds.get(data.get("kind"))  # type: ignore[arg-type]
+    named = data.get("kind")
+    # Looked up only once it is a name: a stored kind of another type would
+    # raise where it is read rather than being refused.
+    kind = kinds.get(named) if isinstance(named, str) else None
     if kind is CredentialKind.API_KEY and set(data) == {"kind", "key", "generation"}:
         key = data["key"]
         if (
@@ -269,11 +273,47 @@ def _write_temp_credential(dir_fd: int, payload: bytes) -> str:
         0o600,
         dir_fd=dir_fd,
     )
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(payload)
-        handle.flush()
-        os.fsync(handle.fileno())
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        # A write or a sync that failed leaves the value on disk under a name
+        # nothing publishes, so it goes here rather than waiting for a sweep.
+        _unlink_quietly(dir_fd, name)
+        raise
     return name
+
+
+def _unlink_quietly(dir_fd: int, name: str) -> None:
+    """Remove one name in this directory, ignoring a name that is already
+    gone: this runs on the way out of a failure and must not replace it."""
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except OSError:
+        pass
+
+
+def _sweep_temporaries(dir_fd: int) -> None:
+    """Remove every temporary credential an earlier write left in this
+    directory.
+
+    Every write holds the exclusive lock this caller holds, so no temporary
+    file here belongs to a write in flight. One left behind holds a credential
+    nothing can reach through romper, and a `clear` that left it there would
+    not have cleared much.
+    """
+    with os.scandir(dir_fd) as entries:
+        names = [
+            entry.name
+            for entry in entries
+            if entry.name.startswith(".")
+            and entry.name.endswith(".tmp")
+            and not entry.is_dir(follow_symlinks=False)
+        ]
+    for name in names:
+        _unlink_quietly(dir_fd, name)
 
 
 def _store(
@@ -295,6 +335,7 @@ def _store(
     assert dir_fd is not None, "a created secrets directory is always opened"
     try:
         fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        _sweep_temporaries(dir_fd)
         current = _read_stored(layout, dir_fd, agent)
         if expect_generation is not None and current.generation != expect_generation:
             raise RunError(
@@ -317,7 +358,7 @@ def _store(
                 dst_dir_fd=dir_fd,
             )
         except BaseException:
-            os.unlink(name, dir_fd=dir_fd)
+            _unlink_quietly(dir_fd, name)
             raise
         os.fsync(dir_fd)
         return written
