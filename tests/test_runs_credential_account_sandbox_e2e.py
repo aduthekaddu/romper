@@ -33,7 +33,7 @@ import time
 from pathlib import Path
 
 import pytest
-from test_runs_agents_e2e import REPORT_FILE, _report, _run_agents
+from test_runs_agents_e2e import REPORT_FILE, _agents_table, _report, _run_agents
 from test_runs_agents_sandbox_e2e import (
     LIBEXEC_PARTS,
     PROBE_LOG_MOUNT,
@@ -113,12 +113,19 @@ while os.read(exit_fd, 1):
 
 
 def _login_root(
-    parent: Path, sandbox_binary: Path, *, binary_sha256: str | None = None
+    parent: Path,
+    sandbox_binary: Path,
+    *,
+    binary_sha256: str | None = None,
+    worker: str = "codex",
 ) -> tuple[Path, Path]:
     """A root that can start a login: the installed sandbox copy, the pinned
     stand-in binary, a stub egress helper, and no credential stored yet."""
     root, log = _probe_root(
-        parent, sandbox_binary, binary_sha256=binary_sha256, key=None
+        parent,
+        sandbox_binary,
+        key=None,
+        agents=_agents_table(worker=worker, binary_sha256=binary_sha256),
     )
     helper = root.joinpath(*HOST_EGRESS_HELPER.parts[1:])
     helper.write_text(
@@ -495,6 +502,22 @@ def test_account_probe_skips_login_start(tmp_path: Path, sandbox_binary: Path) -
     assert world["codex_home_entries"] == ["auth.json", "sessions"]
     assert world["auth"]["sha256"] == _auth_digest(SYNTHETIC_AUTH)
     assert "SYNTHETIC-REFRESH-TOKEN" not in result.stdout + result.stderr
+
+
+def test_a_login_signs_in_whatever_worker_the_runs_use(
+    tmp_path: Path, sandbox_binary: Path
+) -> None:
+    """A login is about the credential, not about which worker a run uses: an
+    operator signs the account in before they switch a run to that agent, so a
+    root whose runs still use the bundled fixture signs in all the same."""
+    root, log = _login_root(tmp_path, sandbox_binary, worker="fixture")
+
+    result = _run_login(root, "--json", no_uid_switch=True)
+
+    assert result.returncode == 0, _output(result)
+    assert _payload(result) == {"agent": "codex", "credential": "account"}
+    assert _stored(root)["kind"] == "account"
+    assert _reports(log)[0]["command"] == ["login", "--device-auth"]
 
 
 def test_a_login_needs_the_installed_sandbox_copy(

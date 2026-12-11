@@ -79,11 +79,15 @@ def _probe_root(
     binary: Path = FAKE_CODEX,
     binary_sha256: str | None = None,
     key: str | None = SYNTHETIC_KEY,
+    agents: str | None = None,
 ) -> tuple[Path, Path]:
     """A root that can start a handshake: the installed sandbox copy, the
     pinned stand-in binary, and a stored API key."""
     root, _ = _agents_root(
-        parent, _agents_table(binary=binary, binary_sha256=binary_sha256)
+        parent,
+        agents
+        if agents is not None
+        else _agents_table(binary=binary, binary_sha256=binary_sha256),
     )
     log = parent / "probe-log"
     log.mkdir()

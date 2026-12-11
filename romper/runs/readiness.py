@@ -473,6 +473,11 @@ def run_login(
     """Sign one agent's own CLI in, inside the run sandbox, and hand back what
     it wrote.
 
+    A login signs in the agent's own CLI, so it asks nothing about which
+    worker this root's runs use: an operator may sign in before they switch a
+    run to that agent, and the one thing a login needs of the config is the
+    build it pins, if it pins one of its own.
+
     The digest is checked first, so a binary that is not the pinned one is
     refused before any process starts. Then the stored credential's generation
     is recorded, the sandbox is built the way a worker's is, with the worker's
@@ -485,13 +490,6 @@ def run_login(
     removed, and at most `MAX_LOGIN_OUTPUT_BYTES` of it in all.
     """
     setting = config.agent(agent)
-    if setting.worker != CODEX_WORKER:
-        raise RunError(
-            "login_unsupported",
-            f"[runs.agents.{agent}] runs the {setting.worker} worker, and a "
-            f'login signs in the agent\'s own CLI; set worker = "{CODEX_WORKER}" '
-            "first",
-        )
     pinned = _pin(layout, setting)
     _check_digest(pinned)
     started_from = credentials.read_credential(layout, agent).generation
