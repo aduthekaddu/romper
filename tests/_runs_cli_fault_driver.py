@@ -1528,6 +1528,7 @@ def main(argv: list[str] | None = None) -> int:
             "walker_dies_mid_stream",
             "walker_sends_file",
             "walker_stalls",
+            "use_bundled_worker",
             "record_claims",
             "hold_claims",
             "hold_after_claim",
@@ -1614,6 +1615,10 @@ def main(argv: list[str] | None = None) -> int:
         _install_walker_sends_file(parsed.observer, parsed.target)
     elif parsed.fault == "walker_stalls":
         _install_walker_stalls(parsed.observer)
+    elif parsed.fault == "use_bundled_worker":
+        from romper.runs import readiness
+
+        readiness.require_pinned_binary = lambda *_args: None
     elif parsed.fault == "record_claims":
         _install_record_claims(parsed.observer, None)
     elif parsed.fault == "hold_claims":

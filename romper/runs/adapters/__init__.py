@@ -1,6 +1,7 @@
 """Run adapter capabilities and transport selection."""
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from romper.runs import CODEX_WORKER, FIXTURE_WORKER
@@ -23,6 +24,8 @@ from romper.runs.adapters.base import (
 from romper.runs.adapters.base import (
     WorkerSession as WorkerSession,
 )
+
+SIGNAL_FIXTURE = "fixture-sigint"
 
 CODEX_CREDENTIAL = TmpfsFile(Path("/run/codex/auth.json"), 0o600)
 
@@ -52,6 +55,13 @@ ADAPTERS = {
         ledger_agent=None,
     ),
 }
+
+ADAPTERS[SIGNAL_FIXTURE] = replace(
+    ADAPTERS[FIXTURE_WORKER],
+    key=SIGNAL_FIXTURE,
+    steer=Steer.NONE,
+    interrupt=Interrupt.SIGINT,
+)
 
 
 def _app_server() -> Adapter:
