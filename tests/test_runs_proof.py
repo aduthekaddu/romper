@@ -427,3 +427,71 @@ def test_stream_frames_skip_comments_and_keep_the_end_frame():
         runs_smoke.Frame(7, "run.started", event),
         runs_smoke.Frame(None, "end", {"reason": "run_settled", "final_seq": 7}),
     ]
+
+
+class FakeLimitedService:
+    """A run service that holds `limit` runs running and queues the rest."""
+
+    def __init__(self, limit, blocked_by):
+        self.limit = limit
+        self.blocked_by = blocked_by
+        self.runs = []
+        self.stopped = []
+
+    def call(self, step, fields):
+        import runs_smoke
+
+        if step == "create":
+            self.runs.append(f"r{len(self.runs)}")
+            return runs_smoke.Answer(201, {"run_id": self.runs[-1], "state": "queued"})
+        if step == "stop":
+            self.stopped.append(fields["run_id"])
+            return runs_smoke.Answer(200, {"run_id": fields["run_id"]})
+        index = self.runs.index(fields["run_id"])
+        run = {
+            "run_id": fields["run_id"],
+            "state": "running",
+            "worktree": f"/w/{index}",
+        }
+        if index >= self.limit:
+            run |= {"state": "queued", "worktree": None}
+            run["queue"] = {
+                "position": index - self.limit,
+                "blocked_by": self.blocked_by,
+            }
+        return runs_smoke.Answer(200, run)
+
+
+class FakeHost:
+    def __init__(self, limits):
+        self.limits = limits
+        self.commands = []
+
+    def python(self, source, *args):
+        import json
+
+        return json.dumps(self.limits).encode()
+
+    def command(self, argv):
+        self.commands.append(argv)
+        return b"active\n"
+
+
+@pytest.mark.parametrize(
+    ("configured", "agent", "burst", "blocked_by"),
+    [(1, 8, 2, "global_limit"), (3, 8, 4, "global_limit"), (4, 2, 3, "agent_limit")],
+)
+def test_concurrency_phase_reads_the_limit_from_the_host_config_not_a_constant(
+    configured, agent, burst, blocked_by
+):
+    import runs_smoke
+
+    service = FakeLimitedService(min(configured, agent), blocked_by)
+    host = FakeHost({"max_concurrent": configured, "agent_max_concurrent": agent})
+    report = runs_smoke.Report()
+
+    runs_smoke.concurrency_phase(service, host, report)
+
+    assert len(service.runs) == burst
+    assert sorted(service.stopped) == sorted(service.runs)
+    assert report.checks and report.passed(), report.text()
