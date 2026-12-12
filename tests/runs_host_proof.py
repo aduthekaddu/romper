@@ -2317,7 +2317,10 @@ def check_3e_gui(
             False,
             f"the row names no display: display={number!r}",
         )
-        return run_id, 0
+        for name in GUI_CLAIMS[1:]:
+            proof.blocked(name, "the run's row names no display to read")
+        stop_runs(host, "3e-gui-stop-unnumbered", [run_id])
+        return None
     unit = f"romper-run-display@{number}.service"
     proof.check(
         "7: the run's display is its own and runs as the run account",
