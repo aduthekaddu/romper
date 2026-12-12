@@ -13,6 +13,13 @@ from romper.runs import RUN_ID_RE, valid_run_id
 
 SERVICE = "romper-runs.service"
 UNIT_RE = re.compile(rf"romper-run-{RUN_ID_RE.pattern}-[1-9][0-9]*\.scope")
+# The same name with the run it belongs to named, for the one reader that
+# starts from a scope and asks whose it is. A run id may itself end in a
+# dash and digits, and the greedy group then takes the longer run id, which
+# is the one `unit_name` would have written.
+RUN_SCOPE_RE = re.compile(
+    rf"romper-run-(?P<run_id>{RUN_ID_RE.pattern})-[1-9][0-9]*\.scope"
+)
 INVOCATION_ID_RE = re.compile(r"[0-9a-f]{32}")
 PROPERTIES = ("LoadState", "ActiveState", "ControlGroup", "BindsTo", "InvocationID")
 SYSTEMCTL_TIMEOUT_SECONDS = 5
@@ -74,6 +81,40 @@ def unit_name(run_id: str, seq: int) -> str:
     if not valid_run_id(run_id) or type(seq) is not int or seq < 1:
         raise ValueError("scope unit needs a run id and a turn seq of 1 or more")
     return f"romper-run-{run_id}-{seq}.scope"
+
+
+def live_run_ids(cgroup_root: Path) -> set[str]:
+    """Every run with a scope of its own that still holds a process, by run id.
+
+    One listing of the slice answers it for every run at once, and it answers
+    from the kernel rather than from a row: a scope's cgroup directory holds
+    the processes inside it, and its `cgroup.events` says whether any are left.
+    A run id read this way says which rows may still have a worker. It names no
+    unit to act on, because every stop goes to the unit a launch recorded.
+
+    A scope directory this root cannot read counts as holding a process, for
+    the reason `drained` refuses a scope it cannot read: nothing then proves
+    what is still inside it. A slice that cannot be listed answers with no run
+    at all, because nothing is known about any of them and every row then keeps
+    what it already says.
+    """
+    live: set[str] = set()
+    try:
+        entries = sorted((cgroup_root / "system.slice").iterdir())
+    except OSError:
+        return live
+    for entry in entries:
+        found = RUN_SCOPE_RE.fullmatch(entry.name)
+        if found is None:
+            continue
+        try:
+            events = (entry / "cgroup.events").read_text().splitlines()
+        except OSError:
+            live.add(found["run_id"])
+            continue
+        if "populated 0" not in events:
+            live.add(found["run_id"])
+    return live
 
 
 def launch_argv(record: ScopeRecord, inner_argv: Sequence[str]) -> list[str]:
@@ -208,7 +249,9 @@ def _wait_drained(record: ScopeRecord, cgroup_root: Path, seconds: float) -> boo
         time.sleep(POLL_SECONDS)
 
 
-def drained(record: ScopeRecord, *, cgroup_root: Path) -> bool:
+def drained(
+    record: ScopeRecord, *, cgroup_root: Path, deadline: float = math.inf
+) -> bool:
     """Whether this scope holds no process any more, asked once and without
     signalling it.
 
@@ -216,10 +259,14 @@ def drained(record: ScopeRecord, *, cgroup_root: Path) -> bool:
     wants to know whether a worker it already signalled has gone: a scope this
     root cannot read as its own is never called drained, because nothing then
     proves what is still inside it.
+
+    `deadline` is the caller's own, in `time.monotonic` terms, and bounds the
+    unit read this asks for when the cgroup is gone: a caller with a budget for
+    a run of these gives what is left of it, down to the read's own floor.
     """
     try:
         cgroup = _cgroup(cgroup_root, record.unit)
-        unit = _read_unit(record, cgroup_root) if cgroup == "absent" else None
+        unit = _read_unit(record, cgroup_root, deadline) if cgroup == "absent" else None
     except OSError:
         return False
     return _drain(cgroup, unit, expired=True) == "drained"

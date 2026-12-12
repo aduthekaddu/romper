@@ -8,7 +8,7 @@ import sqlite3
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -377,6 +377,10 @@ V5_BACKFILL = (
 # process of the run may still be alive. An active run has no `run.finished`
 # event, so this reaches none of them.
 SETTLED_RUNS_QUERY = "SELECT DISTINCT run_id FROM events WHERE type = 'run.finished'"
+
+# The run states that are not active, as the rows spell them: a settled run
+# is one no thread of this daemon owns any more.
+SETTLED_STATE_NAMES = frozenset(str(state) for state in transitions.SETTLED_RUN_STATES)
 
 
 @dataclass(frozen=True)
@@ -1776,6 +1780,15 @@ def _hold_unproved_workers(conn: sqlite3.Connection) -> None:
     in front of the release pass, which frees each slot as soon as it has
     proved that worker gone, so a worker that did not survive costs one
     read-only pass and one that did keeps its slot.
+
+    This is one of the two halves, and the reason is the weaker one: a version
+    with no column for an unproved worker could settle a run `run_failed`, or
+    with any ordinary worker error, and leave a worker running, so what the
+    reason says is not what decides it. The other half is the start's own pass
+    over the host's run scopes, which holds every settled run a process of
+    which is still alive, whatever its reason. This half is what answers for a
+    store with no scopes to read, a local root's, where the two reasons here
+    are all a start has.
     """
     for row in conn.execute(SETTLED_RUNS_QUERY).fetchall():
         run_id = str(row["run_id"])
@@ -2419,6 +2432,29 @@ class RunStore:
             raise RunError(
                 "store_unavailable", "runs database could not be read"
             ) from None
+
+    def hold_settled_runs(self, run_ids: Iterable[str]) -> list[str]:
+        """Keep the slot of every settled run named here, and answer which
+        rows this call is the one to mark.
+
+        The caller has proved nothing: it has read that a worker of each of
+        these runs may still be alive, which is the one thing that puts a
+        settled row in front of the release pass. A row that already holds its
+        slot is left as it is, and an active run is left to its own settle,
+        which writes the column from its own drain.
+        """
+        marked: list[str] = []
+        with self._write_tx() as conn:
+            for run_id in run_ids:
+                row = conn.execute(
+                    "SELECT state FROM runs WHERE run_id = ? AND worker_held = 0",
+                    (run_id,),
+                ).fetchone()
+                if row is None or str(row["state"]) not in SETTLED_STATE_NAMES:
+                    continue
+                _hold_worker(conn, run_id)
+                marked.append(run_id)
+        return marked
 
     def release_held_worker(self, run_id: str) -> None:
         """Give back the slot a settled run kept while its worker might still

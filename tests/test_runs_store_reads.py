@@ -121,7 +121,12 @@ def test_one_held_worker_pass_stops_at_its_own_budget(
     )
     asked: list[str] = []
 
-    def slow_proof(_layout: object, held: store_module.HeldWorker) -> bool:
+    def slow_proof(
+        _layout: object,
+        held: store_module.HeldWorker,
+        _live: set[str],
+        **_kwargs: object,
+    ) -> bool:
         asked.append(held.run_id)
         time.sleep(0.1)
         return True
@@ -141,11 +146,78 @@ def test_one_held_worker_pass_stops_at_its_own_budget(
         assert len(held) == 6
         monkeypatch.setattr(daemon, "_worker_proven_gone", slow_proof)
 
-        daemon._release_proven_workers(layout, runs, held, seconds=0.25)
+        stopped_at = daemon._release_proven_workers(
+            layout, runs, held, set(), seconds=0.25
+        )
 
         assert 0 < len(asked) < len(held), asked
-        # Every row the budget turned away still holds its agent's slot.
+        # Every row the budget turned away still holds its agent's slot, and
+        # the first of them is where the next pass starts.
         assert len(runs.held_workers()) == len(held) - len(asked)
+        assert stopped_at == held[len(asked)].run_id
+    finally:
+        layout.close()
+
+
+def test_each_held_worker_pass_goes_on_from_where_the_last_stopped(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """One slow proof cannot keep every later row's slot.
+
+    The rows are read in one order, oldest first. A pass that always started at
+    the top would spend its whole budget on the same first rows, so a row whose
+    proof is slow, or whose scope this host cannot read, would leave every row
+    behind it held for as long as it stayed slow, however long its own worker
+    had been gone. Each pass goes on from where the last one stopped and wraps
+    around, so every held row is visited within one pass per row.
+    """
+    layout, _ = _store(tmp_path)
+    runs = RunStore(
+        layout,
+        scheduler=RunsConfig(
+            repos={},
+            sandbox=None,
+            agents={"codex": AgentConfig("codex", max_concurrent=8)},
+            max_concurrent=8,
+        ),
+    )
+    asked: list[str] = []
+
+    def slow_proof(
+        _layout: object,
+        held: store_module.HeldWorker,
+        _live: set[str],
+        **_kwargs: object,
+    ) -> bool:
+        asked.append(held.run_id)
+        time.sleep(0.1)
+        # Nothing is proved, so every row stays held and every pass reads the
+        # same rows in the same order.
+        return False
+
+    try:
+        for index in range(6):
+            run_id = f"storerotate{index}"
+            turn_id = _running(runs, layout, run_id)
+            runs.fail_run(
+                run_id=run_id,
+                turn_id=turn_id,
+                reason=driver.SCOPE_UNDRAINED,
+                finished_at=AT,
+                worker_held=True,
+            )
+        held = runs.held_workers()
+        assert len(held) == 6
+        monkeypatch.setattr(daemon, "_worker_proven_gone", slow_proof)
+
+        cursor: str | None = None
+        for _ in range(len(held)):
+            cursor = daemon._release_proven_workers(
+                layout, runs, runs.held_workers(), set(), start_at=cursor, seconds=0.25
+            )
+
+        assert len(runs.held_workers()) == 6, "no proof came in, so none is freed"
+        assert {one.run_id for one in held} == set(asked)
     finally:
         layout.close()
 
