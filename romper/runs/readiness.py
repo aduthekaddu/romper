@@ -637,8 +637,12 @@ def _watch_login(
                     selector.unregister(key.fd)
                     continue
                 if key.fd == result_fd:
-                    if len(result) <= credentials.MAX_AUTH_BYTES:
-                        result += chunk
+                    # One byte over the bound is what makes the refusal
+                    # certain, and it is also all root keeps: the chunk is cut
+                    # at that byte rather than appended whole (D1-7).
+                    room = credentials.MAX_AUTH_BYTES + 1 - len(result)
+                    if room > 0:
+                        result += chunk[:room]
                 else:
                     shown = _show_login_output(output, chunk, shown)
     return bytes(result)
