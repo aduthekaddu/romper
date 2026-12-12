@@ -78,6 +78,10 @@ LOGIN_BODY_MARKER = "login-body"
 LOGIN_NO_FILE_MARKER = "login-no-file"
 LOGIN_FAIL_MARKER = "login-fail"
 LOGIN_ESCAPE_MARKER = "login-escape"
+# An `account/read` that leaves out one of the two fields a real reply carries
+# for a stored account login.
+READ_NO_TYPE_MARKER = "read-no-account-type"
+READ_NO_ID_MARKER = "read-no-account-id"
 HELPER_PID_FILE = "helper.pid"
 # How long a killed login has to leave nothing behind, and how often that is
 # asked. The plan's own bound.
@@ -570,6 +574,35 @@ def test_account_probe_skips_login_start(tmp_path: Path, sandbox_binary: Path) -
     assert world["codex_home_entries"] == ["auth.json", "sessions"]
     assert world["auth"]["sha256"] == _auth_digest(SYNTHETIC_AUTH)
     assert "SYNTHETIC-REFRESH-TOKEN" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("marker", "missing"),
+    [(READ_NO_TYPE_MARKER, "account.type"), (READ_NO_ID_MARKER, "chatgptAccountId")],
+)
+def test_account_probe_refuses_a_read_without_a_field_the_login_names(
+    tmp_path: Path, sandbox_binary: Path, marker: str, missing: str
+) -> None:
+    """A stored account login is usable only if the agent reads it back as an
+    account it can name and route to, so an `account/read` that leaves out
+    either field a real reply carries fails the handshake instead of reading
+    as ready (measured on HOST, C18 Tier 2A)."""
+    root, log = _login_root(tmp_path, sandbox_binary)
+    signed_in = _run_login(root, "--json", no_uid_switch=True)
+    assert signed_in.returncode == 0, _output(signed_in)
+    (log / REPORT_FILE).unlink()
+    (log / marker).write_text("", encoding="utf-8")
+
+    result = _run_agents(root, "--json", no_uid_switch=True)
+
+    assert result.returncode == 0, _output(result)
+    report = _report(result)
+    assert report["credential"] == "account"
+    assert report["reasons"] == ["handshake_failed"], _output(result)
+    assert missing in result.stdout
+    assert [frame["method"] for frame in _reports(log)[0]["frames"]][-1] == (
+        "account/read"
+    )
 
 
 def test_a_login_signs_in_whatever_worker_the_runs_use(
