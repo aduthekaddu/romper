@@ -188,6 +188,9 @@ def capture_tools() -> None:
 
 
 def _lease(number: int, authority: Path) -> DisplayLease:
+    """A lease for the recorder alone, which reads its display by name. It
+    carries no descriptors, so a launch handed this one is refused: a turn that
+    starts a real worker takes its lease from `screen_lease`."""
     return DisplayLease(
         display=number,
         generation=secrets.token_hex(16),
@@ -195,6 +198,32 @@ def _lease(number: int, authority: Path) -> DisplayLease:
         authority=authority,
         invocation_id="d" * 32,
     )
+
+
+@pytest.fixture
+def screen_lease():
+    """The lease a daemon hands a launch of a real display, carrying the two
+    descriptors its acquire checked. Each one is closed when the test ends."""
+    leased: list[DisplayLease] = []
+
+    def build(screen) -> DisplayLease:
+        lease = DisplayLease(
+            display=screen.number,
+            generation=secrets.token_hex(16),
+            socket=screen.socket,
+            authority=screen.authority,
+            invocation_id="d" * 32,
+            socket_fd=os.open(screen.socket, os.O_PATH | os.O_NOFOLLOW),
+            authority_fd=os.open(screen.authority, os.O_RDONLY | os.O_NOFOLLOW),
+        )
+        leased.append(lease)
+        return lease
+
+    try:
+        yield build
+    finally:
+        for lease in leased:
+            lease.close()
 
 
 def _artifact_rows(runs: RunStore, run_id: str) -> list[dict[str, object]]:
@@ -616,14 +645,14 @@ def test_daemon_restart_mid_recording_settles_the_artifact_failed_and_the_run_in
 
 
 def test_a_failed_recording_does_not_fail_the_run(
-    capture_tools, bwrap, screen, recorder, displays, gui_store
+    capture_tools, bwrap, screen, screen_lease, recorder, displays, gui_store
 ) -> None:
     """A turn whose recorder never started still runs, settles completed and
     keeps its snapshot. The artifact is failed on its own row."""
     layout, runs, env = gui_store
     run_id = _gui_run_row(layout, runs, env)
     mine = screen()
-    lease = _lease(mine.number, mine.authority)
+    lease = screen_lease(mine)
     displays.invocation = lease.invocation_id
     recorder(fail_start=True)
 
@@ -639,14 +668,14 @@ def test_a_failed_recording_does_not_fail_the_run(
 
 
 def test_a_gui_turn_records_one_artifact_and_stops_it_at_the_settle(
-    capture_tools, bwrap, screen, recorder, displays, gui_store
+    capture_tools, bwrap, screen, screen_lease, recorder, displays, gui_store
 ) -> None:
     """One recording per turn (O6): the driver starts one before the worker and
     stops that one at the settle, whatever the turn did."""
     layout, runs, env = gui_store
     run_id = _gui_run_row(layout, runs, env)
     mine = screen()
-    lease = _lease(mine.number, mine.authority)
+    lease = screen_lease(mine)
     displays.invocation = lease.invocation_id
     fake = recorder(fail_start=False, wait_for_bytes=True)
 
