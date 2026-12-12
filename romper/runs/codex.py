@@ -563,6 +563,7 @@ class CodexSession:
         self.requests_answered = 0
         self.items_started = 0
         self.peak_open_items = 0
+        self.paths_skipped = 0
         self._closed = False
         self._verified_exit = False
 
@@ -1266,6 +1267,7 @@ class CodexSession:
                 if self.sandboxed_codex and changed_path.startswith("/"):
                     checkout_prefix = f"{WORKTREE_MOUNT}/"
                     if not changed_path.startswith(checkout_prefix):
+                        self.paths_skipped += 1
                         continue
                     changed_path = changed_path.removeprefix(checkout_prefix)
                 if not _valid_reported_path(changed_path):

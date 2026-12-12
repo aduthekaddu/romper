@@ -457,6 +457,7 @@ def drive_turn(
                         "bytes": session.reader.bytes_read,
                         "items_started": session.items_started,
                         "peak_open_items": session.peak_open_items,
+                        "paths_skipped": session.paths_skipped,
                         "events": events_stored,
                     }
                 ),
