@@ -8,6 +8,7 @@ and the statements one read runs.
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from test_runs_transitions import AT, PROMPT, _create, _store
 
 from romper.runs import RunError, RunsConfig, daemon, usage
 from romper.runs import store as store_module
+from romper.runs.adapters import ADAPTERS
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.store import RunStore
 from romper.runs.transitions import Action, Control
@@ -160,6 +162,26 @@ def test_one_control_read_finds_the_oldest_pending_steer(tmp_path: Path, monkeyp
         assert connections == 1
     finally:
         layout.close()
+
+
+def test_a_running_turn_with_an_unregistered_worker_refuses_steer(
+    tmp_path, monkeypatch
+):
+    layout, runs = _store(tmp_path)
+    run_id = "storeunknownworker"
+    with closing(layout):
+        _running(runs, layout, run_id)
+        monkeypatch.delitem(ADAPTERS, "fixture")
+        with pytest.raises(RunError) as refused:
+            runs.request_steer(
+                run_id=run_id,
+                prompt=SECOND_PROMPT,
+                prompt_digest=digest_text(SECOND_PROMPT),
+                created_at=AT,
+            )
+        assert refused.value.code == "steer_unsupported"
+        with closing(sqlite3.connect(layout.database)) as conn:
+            assert conn.execute("SELECT seq FROM steers").fetchall() == []
 
 
 def test_every_queued_event_names_its_turn(tmp_path: Path) -> None:
