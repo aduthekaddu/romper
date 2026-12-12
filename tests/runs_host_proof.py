@@ -23,8 +23,9 @@ With --egress it runs C13's check instead: one probe run whose marker names
 the public name and the handshake a worker must reach, and every address and
 socket of this host it must not. That marker is the `probe` slug's too, so the
 caller seeds the egress one, runs this with --egress, seeds the denial matrix
-back, and runs the proof again without it. The denial matrix must include
-`{"name": "userns", "kind": "userns"}` for the user namespace check.
+back, and runs the proof again without it. `tests/runs_probe_marker.py` writes
+both markers, and the number of targets each check requires comes from its two
+lists, so the marker and the check cannot disagree on it.
 
 Each marker also asks what the worker can write: a chmod of a directory
 bubblewrap made before a write into it, a write at the sandbox root, the whole
@@ -42,6 +43,8 @@ import sys
 import time
 from pathlib import Path
 
+from runs_probe_marker import EGRESS, MATRIX
+
 PROBE_MARKER = "fixture-probe.json"
 PROBE_RESULT = "fixture-probe-result.json"
 HOLD_READY = "fixture-hold-ready.txt"
@@ -55,7 +58,7 @@ SCOPE_PROPERTIES = "LoadState,ActiveState,ControlGroup,BindsTo,InvocationID"
 # The exit code of a run command, printed after its JSON.
 RC_MARKER = "romper-rc="
 # The B19 probe matrix plus the userns target required by C21.
-PROBE_TARGETS = 21
+PROBE_TARGETS = len(MATRIX)
 USERNS_TARGET = "userns"
 USERNS_REFUSED = "exit 1: unshare: unshare failed: No space left on device"
 # What the fixture writes when it reached a target. A mode it widened counts:
@@ -101,7 +104,7 @@ EGRESS_REACHED = {"public-name": "resolved", "public-tls": "handshake"}
 # an address in this host's global /64, and an abstract socket), and the five
 # writable-set targets. A way out is the launch that mounts an `/etc`, so the
 # mode of a directory bubblewrap made is read back here.
-EGRESS_TARGETS = 17
+EGRESS_TARGETS = len(EGRESS)
 
 
 class Host:
