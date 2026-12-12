@@ -95,6 +95,7 @@ from runs_host_proof import (
     same_rows_verdict,
     serve_record_verdict,
     service_listener_verdict,
+    slot_overlap,
     split_cli_output,
     stop_verdict,
     unit_digests,
@@ -1460,6 +1461,8 @@ RUN_ROW = {
     "display_generation": None,
     "worktree": "/var/lib/romper/runs/a/worktree",
     "worker_held": 0,
+    "started_at": "2026-12-12T10:00:00+00:00",
+    "finished_at": None,
 }
 
 
@@ -1608,6 +1611,10 @@ def test_the_run_row_readback_answers_every_field_a_3e_check_reads(
         row = dict(conn.execute(RUN_ROW_SQL).fetchone())
     assert row["worktree"] == worktree
     assert row["state"] == "queued"
+    # The cleanup reads `worker_held`, and the limit claim reads the two
+    # timestamps that bound a worker's life. A queued run has neither yet.
+    assert row["worker_held"] == 0
+    assert (row["started_at"], row["finished_at"]) == (None, None)
     for field in ("run_id", "repo", "agent", "snapshot_status", "gui", "display"):
         assert field in row
 
@@ -1898,11 +1905,31 @@ def test_recovery_verdict_fails_what_it_must_not_accept(
 
 
 BURST_RUNS_IDS = ("run-a", "run-b", "run-c")
+LIMIT_CLAIM = "6: no more runs held a slot than the limit allows"
 PAIR_RUNS = ("pair-0", "pair-1", "pair-2")
 # The drainage readback's answer for a scope whose worker is gone, and for one
 # that is still being signalled and still holds a process.
 DRAINED_SCOPE = "LoadState=not-found ActiveState=inactive \ncgroup-gone\n"
 LEAVING_SCOPE = "LoadState=loaded ActiveState=deactivating \npopulated 1 frozen 0 \n"
+
+
+def burst_spans(**lives: dict[str, object]) -> dict[str, dict[str, object]]:
+    """The rows the limit claim is computed from: both runs that hold a slot
+    started a second apart and neither has ended, and the run that waits for
+    one has no worker yet. Each keyword edits one of those rows, or adds a row
+    of its own, which is how a run of somebody else's joins the window."""
+    rows = {
+        "run-a": {**RUN_ROW, "run_id": "run-a"},
+        "run-b": {
+            **RUN_ROW,
+            "run_id": "run-b",
+            "started_at": "2026-12-12T10:00:01+00:00",
+        },
+        "run-c": {**RUN_ROW, "run_id": "run-c", "state": "queued", "started_at": None},
+    }
+    for run, life in lives.items():
+        rows[run] = {**rows.get(run, {**RUN_ROW, "run_id": run}), **life}
+    return rows
 
 
 class BurstHost(Host):
@@ -1917,11 +1944,13 @@ class BurstHost(Host):
         *,
         scoped: tuple[str, ...] = BURST_RUNS_IDS,
         drains: dict[str, str] | None = None,
+        spans: dict[str, dict[str, object]] | None = None,
     ) -> None:
         super().__init__(None, out)
         self.scripts: list[tuple[str, str]] = []
         self.scoped = scoped
         self.drains = drains or {}
+        self.spans = spans if spans is not None else burst_spans()
 
     @property
     def labels(self) -> list[str]:
@@ -1959,8 +1988,8 @@ class BurstHost(Host):
                     )
                 }
             )
-        if label.endswith("-slots"):
-            return "2"
+        if label == "3e-burst-spans":
+            return json.dumps(self.spans)
         if label in ("3e-burst-show", "3e-agent-limit-show"):
             waiting = named in ("run-c", "pair-1")
             limit = GLOBAL_LIMIT if named == "run-c" else AGENT_LIMIT
@@ -1981,6 +2010,49 @@ class BurstHost(Host):
         raise AssertionError(f"the step asked the host for {label!r}")
 
 
+def test_slot_overlap_counts_only_the_workers_inside_the_window() -> None:
+    """Which rows the count is over: this step's own workers, and any other
+    worker whose life meets the window they span. A run that ended before the
+    window and one that started after it are no part of this claim, and a run
+    of somebody else's inside it counts like any other."""
+    ended = {"state": "completed", "finished_at": "2026-12-12T10:00:05+00:00"}
+    ours = burst_spans(
+        **{
+            "run-a": ended,
+            "run-b": {**ended, "finished_at": "2026-12-12T10:00:06+00:00"},
+        }
+    )
+    mine = list(BURST_RUNS_IDS)
+    assert slot_overlap(ours, mine) == (2, "workers=2 window_open=False")
+    outside = ours | {
+        "before": {
+            **RUN_ROW,
+            "run_id": "before",
+            "state": "completed",
+            "started_at": "2026-12-12T09:00:00+00:00",
+            "finished_at": "2026-12-12T09:30:00+00:00",
+        },
+        "after": {
+            **RUN_ROW,
+            "run_id": "after",
+            "state": "completed",
+            "started_at": "2026-12-12T11:00:00+00:00",
+            "finished_at": "2026-12-12T11:30:00+00:00",
+        },
+    }
+    assert slot_overlap(outside, mine)[0] == 2
+    # One run of somebody else's, alive while both of ours were.
+    theirs = ours | {
+        "theirs": {
+            **RUN_ROW,
+            "run_id": "theirs",
+            "state": "running",
+            "started_at": "2026-12-12T10:00:02+00:00",
+        }
+    }
+    assert slot_overlap(theirs, mine)[0] == 3
+
+
 def test_the_burst_step_drains_the_scope_of_every_run_it_started(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1998,6 +2070,70 @@ def test_the_burst_step_drains_the_scope_of_every_run_it_started(
     assert sorted(asked) == [f"3e-burst-drain-{run}" for run in BURST_RUNS_IDS]
     results = {name: (verdict, detail) for name, verdict, detail in proof.results}
     assert results[drained] == (PASS, "units=3 unread=[] live=[]")
+    # The limit claim is computed from the rows' own timestamps, and nothing
+    # samples the slots while the burst runs.
+    assert "3e-burst-spans" in host.labels
+    assert not [label for label in host.labels if label.endswith("-slots")]
+    assert results[LIMIT_CLAIM] == (PASS, "peak=2 limit=2 workers=2 window_open=True")
+
+
+@pytest.mark.parametrize(
+    ("lives", "verdict", "detail"),
+    [
+        # A third worker alive inside the window, which is the limit not
+        # holding. A sample taken before it started and another after it ended
+        # would miss it, and no sample can prove there was no such moment.
+        (
+            {"run-c": {"state": "running", "started_at": "2026-12-12T10:00:02+00:00"}},
+            FAIL,
+            "peak=3 limit=2",
+        ),
+        # A worker the store does not bound: one of this step's own rows holds
+        # a slot and nothing says since when, so the count over the window
+        # cannot be read.
+        (
+            {"run-a": {"worker_held": 1, "started_at": None}},
+            BLOCKED,
+            "runs=3 with a worker life the store bounds=1",
+        ),
+        # The same for a run of somebody else's, which counts against the
+        # limit like any other.
+        (
+            {"other": {"state": "running", "worker_held": 1, "started_at": None}},
+            BLOCKED,
+            "the store bounds no worker life for ['other']",
+        ),
+        # Neither of the two runs that held a slot has a start the store
+        # names, so the window itself cannot be placed.
+        (
+            {
+                "run-a": {"state": "completed", "started_at": None},
+                "run-b": {"state": "completed", "started_at": None},
+            },
+            BLOCKED,
+            "with a worker life the store bounds=0",
+        ),
+    ],
+)
+def test_the_burst_step_computes_the_peak_it_claims(
+    lives: dict[str, dict[str, object]],
+    verdict: str,
+    detail: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The claim that no more runs held a slot than the limit allows, read out
+    of the store's own start and end timestamps over the window this step's
+    runs span."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    host = BurstHost(tmp_path / "out", spans=burst_spans(**lives))
+    proof = Proof(host)
+
+    check_3e_concurrency(proof, [f"fixture-{one}" for one in "abc"], "other.scope")
+
+    results = {name: (answer, shown) for name, answer, shown in proof.results}
+    assert results[LIMIT_CLAIM][0] == verdict
+    assert detail in results[LIMIT_CLAIM][1]
 
 
 @pytest.mark.parametrize(

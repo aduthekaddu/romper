@@ -69,6 +69,7 @@ import sys
 import time
 import tomllib
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 from runs_probe_marker import EGRESS, MATRIX
@@ -286,6 +287,11 @@ SYSTEM_CGROUP = "/sys/fs/cgroup/system.slice"
 DRAINED = "drained"
 LIVE = "live"
 UNREAD = "unread"
+# What a run row says about the life of its worker, when it is not a span: a
+# row whose worker never started, and a row whose worker's life the store does
+# not bound.
+NEVER_RAN = "never-ran"
+UNBOUNDED = "unbounded"
 # The states a run holds a slot in, as the scheduler counts them.
 SLOT_STATES = ("starting", "running", "stopping")
 # The states a turn is not finished in, as the transition table names them.
@@ -1703,10 +1709,113 @@ def agent_limit_verdict(
 
 
 def peak_verdict(peak: int, limit: int) -> tuple[bool, str]:
-    """6. The highest number of runs that held a slot at once, read back from
+    """6. The highest number of runs that held a slot at once, computed from
     the store: it reached the limit, which is what proves two ran together, and
     it never passed it."""
     return (peak == limit), f"peak={peak} limit={limit}"
+
+
+def _moment(value: object) -> datetime | None:
+    """One of the store's timestamps as a moment, or None when it holds none
+    this can read. The store writes ISO-8601 with an offset."""
+    try:
+        return datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def worker_life(row: dict[str, object]) -> tuple[datetime, datetime | None] | str:
+    """When one run's worker started and when it ended, or why the store does
+    not say.
+
+    `NEVER_RAN` is a row with no start and no slot held: a queued run has no
+    worker yet, and neither has a run that failed before one started.
+    `UNBOUNDED` is a row the store does not bound: a slot held with no start,
+    and a row that started, holds no slot and names no end this can read. An
+    end of None is a worker that has not ended, which is a row that holds a
+    slot now, by its state or because `worker_held` says nothing proved its
+    worker gone."""
+    start = _moment(row.get("started_at"))
+    holding = (
+        str(row.get("worker_held", 0)) not in ("0", "None", "")
+        or str(row.get("state")) in SLOT_STATES
+    )
+    if start is None:
+        return UNBOUNDED if holding else NEVER_RAN
+    if holding:
+        return start, None
+    end = _moment(row.get("finished_at"))
+    return (start, end) if end is not None else UNBOUNDED
+
+
+def slot_overlap(
+    rows: dict[str, dict[str, object]], mine: list[str]
+) -> tuple[int | None, str]:
+    """6. The most workers the store says were alive at once while this step's
+    own runs were, computed from the rows' own timestamps. A count sampled
+    between two reads cannot say a limit was never passed, because the moment
+    it was passed can fall between two samples.
+
+    The window is the workers of this step's own runs, from the first of their
+    starts to the last of their ends: a run that ran before them is no part of
+    this claim, and a run of somebody else's inside the window is, because the
+    limit is the whole host's. A window with a worker that has not ended has
+    no end either, and every later row counts. A run of this step's own with
+    no worker yet, which is what a queued run is, adds nothing to the window.
+
+    The answer is None, and the claim unproven rather than passed, when the
+    store does not bound a life this count needs: one of this step's own runs,
+    or any row that could fall inside the window."""
+    lives = {run: worker_life(dict(row)) for run, row in rows.items()}
+    ours = [lives.get(run, NEVER_RAN) for run in mine]
+    spans = [life for life in ours if isinstance(life, tuple)]
+    if not spans or UNBOUNDED in ours:
+        return None, (
+            f"runs={len(mine)} with a worker life the store bounds={len(spans)}"
+        )
+    begin = min(start for start, _ in spans)
+    ends = [end for _, end in spans]
+    close = None if any(end is None for end in ends) else max(ends)
+    unbounded = sorted(
+        run
+        for run, life in lives.items()
+        if life == UNBOUNDED and _could_overlap(rows[run], close)
+    )
+    if unbounded:
+        return None, f"the store bounds no worker life for {unbounded}"
+    counted = [
+        life
+        for life in lives.values()
+        if isinstance(life, tuple) and _overlaps(life, begin, close)
+    ]
+    peak = 0
+    for moment in sorted({begin, *(start for start, _ in counted)}):
+        if moment < begin or (close is not None and moment > close):
+            continue
+        peak = max(
+            peak,
+            sum(
+                1
+                for start, end in counted
+                if start <= moment and (end is None or moment < end)
+            ),
+        )
+    return peak, f"workers={len(counted)} window_open={close is None}"
+
+
+def _could_overlap(row: dict[str, object], close: datetime | None) -> bool:
+    """Whether a row the store does not bound could fall inside the window. A
+    row with no start at all holds a slot now, so it could; a row that started
+    after the window closed could not."""
+    start = _moment(row.get("started_at"))
+    return start is None or close is None or start <= close
+
+
+def _overlaps(
+    life: tuple[datetime, datetime | None], begin: datetime, close: datetime | None
+) -> bool:
+    start, end = life
+    return (close is None or start <= close) and (end is None or end > begin)
 
 
 def distinct_workspaces_verdict(
@@ -2088,7 +2197,8 @@ def usage_rows_verdict(
 # itself built, which is what says the column names are real.
 RUN_ROW_SQL = (
     "SELECT run_id, repo, agent, state, snapshot_status, worker, gui,"
-    " display, display_generation, worktree, worker_held FROM runs"
+    " display, display_generation, worktree, worker_held, started_at,"
+    " finished_at FROM runs"
 )
 
 RUN_ROWS = """
@@ -2111,15 +2221,6 @@ rows = conn.execute(
     ({run_id!r},),
 ).fetchall()
 print(json.dumps([dict(row) for row in rows]))
-"""
-
-SLOT_COUNT = """
-import json, sqlite3
-uri = "file:{db}?mode=ro"
-conn = sqlite3.connect(uri, uri=True)
-print(json.dumps(conn.execute(
-    "SELECT COUNT(*) FROM runs WHERE state IN ('starting', 'running', 'stopping')"
-).fetchone()[0]))
 """
 
 USAGE_ROWS = """
@@ -2333,11 +2434,6 @@ def artifact_rows(host: Host, label: str, run_id: str) -> list[dict[str, object]
     )
     assert isinstance(answer, list)
     return [dict(row) for row in answer]
-
-
-def slot_count(host: Host, label: str) -> int:
-    answer = host.py(label, SLOT_COUNT.format(db=f"{RUNS_DIR}/runs.sqlite3"))
-    return int(str(answer))
 
 
 def usage_event_id(run_id: str, turn_seq: int) -> str:
@@ -3170,29 +3266,27 @@ def check_3e_concurrency(
                 chosen[GLOBAL_CONCURRENCY],
             ),
         ]
-        states, peak, rows = _settle_burst(host, "3e-burst", started)
+        states, rows = _settle_burst(host, "3e-burst", started)
         waiting = {run: _blocked_by(host, "3e-burst-show", run) for run in started}
         proof.check(
             "6: three runs at once leave the global limit full and one queued",
             *burst_verdict(states, GLOBAL_CONCURRENCY, waiting),
         )
-        if peak > GLOBAL_CONCURRENCY:
-            proof.check(
-                "6: no more runs held a slot than the limit allows",
-                False,
-                f"peak={peak} limit={GLOBAL_CONCURRENCY}",
-            )
+        # The highest number of workers alive at once, computed over the window
+        # these runs span rather than sampled while they ran.
+        peak, overlap = slot_overlap(run_rows(host, "3e-burst-spans"), started)
+        limit_name = "6: no more runs held a slot than the limit allows"
+        if peak is None:
+            proof.blocked(limit_name, overlap)
         elif peak < GLOBAL_CONCURRENCY:
             proof.blocked(
-                "6: no more runs held a slot than the limit allows",
-                f"peak={peak}: this host's [runs] max_concurrent is not "
-                f"{GLOBAL_CONCURRENCY}, or no worker started",
+                limit_name,
+                f"peak={peak} {overlap}: this host's [runs] max_concurrent is "
+                f"not {GLOBAL_CONCURRENCY}, or no worker started",
             )
         else:
-            proof.check(
-                "6: no more runs held a slot than the limit allows",
-                *peak_verdict(peak, GLOBAL_CONCURRENCY),
-            )
+            passed, detail = peak_verdict(peak, GLOBAL_CONCURRENCY)
+            proof.check(limit_name, passed, f"{detail} {overlap}")
         workspaces = {}
         for run in [run for run, state in states.items() if state in SLOT_STATES]:
             store = owners(
@@ -3257,7 +3351,7 @@ def check_3e_concurrency(
     try:
         for agent in (chosen[0], chosen[0], chosen[1]):
             second.append(hold_run(proof, f"3e-agent-limit-{len(second)}", agent))
-        states, _, _ = _settle_burst(host, "3e-agent-limit", second)
+        states, _ = _settle_burst(host, "3e-agent-limit", second)
         waiting = {run: _blocked_by(host, "3e-agent-limit-show", run) for run in second}
         agents = dict(zip(second, (chosen[0], chosen[0], chosen[1]), strict=True))
         proof.check(
@@ -3270,25 +3364,25 @@ def check_3e_concurrency(
 
 def _settle_burst(
     host: Host, label: str, started: list[str]
-) -> tuple[dict[str, str], int, dict[str, dict[str, object]]]:
-    """Wait until a burst has filled the limit and left a run queued, reading
-    the highest number of runs that held a slot at once out of the store as it
-    goes. The states and the rows are the last ones read."""
+) -> tuple[dict[str, str], dict[str, dict[str, object]]]:
+    """Wait until a burst has filled the limit and left a run queued. The
+    states and the rows are the last ones read. How many workers were alive at
+    once is not counted here: a count taken between two reads cannot say a
+    limit was never passed, so `slot_overlap` computes it from the rows'
+    timestamps afterwards."""
     deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
-    peak = 0
     states: dict[str, str] = {}
     rows: dict[str, dict[str, object]] = {}
     while True:
         rows = run_rows(host, f"{label}-rows")
         states = {run: str(rows.get(run, {}).get("state")) for run in started}
-        peak = max(peak, slot_count(host, f"{label}-slots"))
         active = [state for state in states.values() if state in SLOT_STATES]
         if len(active) >= GLOBAL_CONCURRENCY and any(
             state == "queued" for state in states.values()
         ):
-            return states, peak, rows
+            return states, rows
         if time.monotonic() >= deadline:
-            return states, peak, rows
+            return states, rows
         time.sleep(2)
 
 
