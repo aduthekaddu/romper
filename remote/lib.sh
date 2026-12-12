@@ -64,13 +64,30 @@ record_package() {
   done
 }
 
+# How long one download may take, retries and all. Setup is one program run
+# over ssh with nothing above it to end a step that waits, so a server that
+# accepts the connection and then answers nothing would stop the whole run
+# here, with no log line and no failure. Every download is one release
+# artifact over a link that either works now or does not.
+FETCH_DEADLINE=600
+
 # fetch URL SHA256 DEST downloads URL and moves it to DEST only if its
-# sha256 matches.
+# sha256 matches. A download that passes $FETCH_DEADLINE is ended and fails.
 fetch() {
-  local url=$1 sha=$2 dest=$3 temp
+  local url=$1 sha=$2 dest=$3 temp status=0
   temp=$(mktemp "${dest}.XXXXXX")
-  if ! curl -fsSL --retry 3 -o "$temp" "$url"; then
+  # One deadline, held around curl rather than inside it, so a transfer that
+  # stalls and a curl that answers no term end the same way and at the same
+  # time. curl's own connect timeout is what makes a host that cannot be
+  # reached fail now instead of at the deadline, and its retry window keeps
+  # the retries inside it.
+  timeout --kill-after=30 "$FETCH_DEADLINE" \
+    curl -fsSL --connect-timeout 30 --retry 3 \
+    --retry-max-time "$FETCH_DEADLINE" -o "$temp" "$url" || status=$?
+  if ((status)); then
     rm -f "$temp"
+    ((status != 124)) ||
+      die "downloading $url took longer than ${FETCH_DEADLINE}s, so setup stopped waiting for it"
     die "could not download $url"
   fi
   if ! printf '%s  %s\n' "$sha" "$temp" | sha256sum --check --status; then

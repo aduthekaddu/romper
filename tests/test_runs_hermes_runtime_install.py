@@ -485,7 +485,7 @@ def test_installer_bounds_the_commit_check_and_goes_on(tmp_path):
 
     # The deadline is the assertion: the step's own bound is what ends the
     # check, so the run finishes long before this one.
-    result = run_installer(tmp_path, commit_deadline=1, deadline=30)
+    result = run_installer(tmp_path, commit_deadline=1, deadline=30, git_dir=tools)
 
     assert result.returncode == 0, result.stderr
     assert "Hermes runs are unavailable" in _said(tmp_path)

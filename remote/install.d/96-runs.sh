@@ -225,6 +225,10 @@ apt_install git libatomic1
 # through sudo, which replaces PATH with its own list, but what a vendor
 # script runs as root is not left to that: this list is romper's own.
 hermes_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# How long the commit check may read the built tree. It reads local files, so
+# this is not a budget: it is what keeps a git that answers nothing from
+# holding the whole run of setup at that line.
+hermes_commit_deadline=60
 
 # hermes_pins prints the pinned recipe, NUL separated: the version, the
 # commit, the install script's address and digest, the checkout and the
@@ -305,11 +309,17 @@ fi
 # repository, and with the repository named it cannot walk up to the first one
 # above the checkout, so a plain directory where the checkout should be reads
 # as what it is rather than as its parent's commit.
+#
+# A git that answers nothing is ended by the deadline, and the check then
+# fails the way an unreadable commit fails: setup keeps none of the tree and
+# says Hermes is unavailable.
 hermes_built() {
   [[ -d $hermes_checkout && ! -L $hermes_checkout ]] || return 1
   [[ -f $hermes_binary && ! -L $hermes_binary ]] || return 1
   local head
-  head=$(env -i PATH="$hermes_path" git -C "$hermes_checkout" --git-dir=.git \
+  head=$(env -i PATH="$hermes_path" \
+    timeout --kill-after=10 "$hermes_commit_deadline" \
+    git -C "$hermes_checkout" --git-dir=.git \
     rev-parse --verify --quiet 'HEAD^{commit}') || return 1
   [[ $head == "$hermes_commit" ]]
 }
