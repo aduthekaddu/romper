@@ -596,12 +596,10 @@ def make_work_tree(
         path.mkdir()
     shutil.copyfile(PROBE_PROGRAM, worktree / PROBE_NAME)
     (worktree / PROBE_NAME).chmod(0o755)
-    written = [worktree / PROBE_NAME]
     if targets is not None:
         marker = worktree / TARGETS_NAME
         marker.write_text(json.dumps({"targets": targets}) + "\n", encoding="utf-8")
         marker.chmod(0o644)
-        written.append(marker)
     # A run's checkout is a git worktree, and the agent reads what branch it
     # is on at start-up. An empty repository is enough for that question to
     # have an answer, and a failure here changes nothing the proof reads.
@@ -614,12 +612,12 @@ def make_work_tree(
     )
     if ids is not None:
         uid, gid = ids
-        for path in (worktree, home, *written):
-            os.chown(path, uid, gid)
-        for path in sorted((worktree / ".git").rglob("*")):
+        # Once a directory is the run account's, that account can swap any
+        # name inside it for a link. So each entry goes over while every
+        # directory above it is still root's: deepest first, the two
+        # directories last, and no link followed.
+        for path in (*sorted(worktree.rglob("*"), reverse=True), worktree, home):
             os.chown(path, uid, gid, follow_symlinks=False)
-        if (worktree / ".git").is_dir():
-            os.chown(worktree / ".git", uid, gid)
     for path in (worktree, home):
         path.chmod(WORKER_DIR_MODE)
     return worktree, home
