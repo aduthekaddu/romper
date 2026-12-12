@@ -111,6 +111,7 @@ ALLOWED_PATCH_STATUSES = frozenset({"inProgress", "completed", "failed", "declin
 COMMAND_STATUSES = frozenset({"inProgress", "completed", "failed", "declined"})
 # What each change of a completed patch did, as romper's events name it.
 CHANGE_STATUS_BY_KIND = {"add": "added", "update": "modified", "delete": "deleted"}
+MAX_REPORTED_PATH_BYTES = 4096
 
 
 # Why a turn ends when a worker asked for something romper cannot refuse in
@@ -459,11 +460,15 @@ def _reap_process_group(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
-def _valid_reported_path(value: object) -> bool:
-    if not isinstance(value, str) or not value or value.startswith("/"):
+def _valid_reported_path(value: str) -> bool:
+    if not value or len(value) > MAX_REPORTED_PATH_BYTES:
         return False
-    parts = value.split("/")
-    return all(part not in ("", ".", "..") and part.lower() != ".git" for part in parts)
+    if any(char < " " or char == "\x7f" for char in value):
+        return False
+    try:
+        return len(value.encode("utf-8")) <= MAX_REPORTED_PATH_BYTES
+    except UnicodeEncodeError:
+        return False
 
 
 class _CommandOutput:
@@ -1251,6 +1256,7 @@ class CodexSession:
                 raise RunError(
                     "worker_failed", "codex fixture emitted invalid fileChange"
                 )
+            invalid_path = "codex fixture emitted invalid fileChange path"
             reported = []
             for change in changes:
                 kind = change.get("kind") if isinstance(change, dict) else None
@@ -1265,6 +1271,8 @@ class CodexSession:
                     raise RunError(
                         "worker_failed", "codex fixture emitted invalid fileChange"
                     )
+                if not _valid_reported_path(changed_path):
+                    raise RunError("worker_failed", invalid_path)
                 if self.sandboxed_codex and changed_path.startswith("/"):
                     changed_path = posixpath.normpath("/" + changed_path.lstrip("/"))
                     checkout_prefix = f"{WORKTREE_MOUNT}/"
@@ -1274,10 +1282,11 @@ class CodexSession:
                         self.paths_skipped += 1
                         continue
                     changed_path = changed_path.removeprefix(checkout_prefix)
-                if not _valid_reported_path(changed_path):
-                    raise RunError(
-                        "worker_failed", "codex fixture emitted invalid fileChange path"
-                    )
+                if any(
+                    part in ("", ".", "..") or part.lower() == ".git"
+                    for part in changed_path.split("/")
+                ):
+                    raise RunError("worker_failed", invalid_path)
                 reported.append((changed_path, CHANGE_STATUS_BY_KIND[kind_type]))
             # Only a patch that was applied changed the checkout.
             if status != "completed":
