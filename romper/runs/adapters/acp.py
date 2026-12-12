@@ -202,6 +202,7 @@ class AcpSession:
         interrupt: Interrupt,
         idle_timeout: float | None,
         turn_timeout: float,
+        on_thread_id: Callable[[str], None] | None = None,
     ) -> TurnOutcome:
         if idle_timeout is None:
             idle_timeout = turn_timeout + CANCEL_GRACE_SECONDS

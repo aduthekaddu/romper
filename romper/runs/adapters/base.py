@@ -180,6 +180,7 @@ class WorkerSession(Protocol):
         prompt: str,
         on_event: Callable[[str, dict[str, object]], None],
         on_started: Callable[[], None],
+        on_thread_id: Callable[[str], None],
         on_request: Callable[[dict[str, object]], None],
         on_usage: Callable[[usage.Advance | usage.Fault], None],
         read_control: Callable[[], tuple[Control, int | None]],
