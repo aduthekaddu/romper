@@ -59,6 +59,7 @@ from runs_host_proof import (
     probe_verdict,
     recovery_verdict,
     refusal_verdict,
+    resume_verdict,
     runtime_tree_verdict,
     same_rows_verdict,
     serve_record_verdict,
@@ -1218,79 +1219,120 @@ def test_stop_verdict_passes_only_when_every_stop_took() -> None:
     assert stop_verdict(["a"], [], ["a"])[0] is False
 
 
+REVISION = "c" * 40
+
+
+def git_refs(fsck: str = "fsck-clean", revision: str = REVISION) -> dict[str, object]:
+    """One snapshot store as `snapshot_refs` reads it back with git."""
+    return {
+        "base_sha": "d" * 40,
+        "revision_sha": revision,
+        "tree_sha": "e" * 40,
+        "files": ["fixture-partial.txt"],
+        "fsck": fsck,
+    }
+
+
 def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
     states = {"a": "interrupted", "b": "interrupted"}
     assert (
         recovery_verdict(
             states,
             {"a": "inactive", "b": "failed"},
-            "inactive",
-            "failed",
-            {"a": "verified", "b": "verified"},
+            {"a": git_refs(), "b": git_refs()},
         )[0]
         is True
     )
 
 
 @pytest.mark.parametrize(
-    ("states", "scopes", "recorder", "artifact", "snapshots"),
+    ("states", "scopes", "snapshots"),
     [
         # A run the restart left running, or settled some other way.
         (
             {"a": "interrupted", "b": "running"},
             {"a": "inactive", "b": "inactive"},
-            "inactive",
-            "failed",
-            {"a": "verified", "b": "verified"},
+            {"a": git_refs(), "b": git_refs()},
         ),
         (
             {"a": "interrupted", "b": "completed"},
             {"a": "inactive", "b": "inactive"},
-            "inactive",
-            "failed",
-            {"a": "verified", "b": "verified"},
+            {"a": git_refs(), "b": git_refs()},
         ),
-        # A snapshot the restart could not verify.
+        # A store git itself could not verify, and one whose latest ref is no
+        # revision at all. The CLI's own snapshot_status field is not read
+        # here: the store is.
         (
             {"a": "interrupted", "b": "interrupted"},
             {"a": "inactive", "b": "inactive"},
-            "inactive",
-            "failed",
-            {"a": "verified", "b": "failed"},
+            {"a": git_refs(), "b": git_refs(fsck="3e-recovery-snapshot-1 exited 128")},
+        ),
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {"a": "inactive", "b": "inactive"},
+            {"a": git_refs(), "b": git_refs(revision="")},
+        ),
+        # A store that was never read for one of the runs.
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {"a": "inactive", "b": "inactive"},
+            {"a": git_refs()},
         ),
         # A scope still alive, which is a worker the restart did not drain.
         (
             {"a": "interrupted", "b": "interrupted"},
             {"a": "active", "b": "inactive"},
-            "inactive",
-            "failed",
-            {"a": "verified", "b": "verified"},
+            {"a": git_refs(), "b": git_refs()},
         ),
-        # The recorder still running, or its row left claiming a good file.
-        (
-            {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive", "b": "inactive"},
-            "active",
-            "failed",
-            {"a": "verified", "b": "verified"},
-        ),
-        (
-            {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive", "b": "inactive"},
-            "inactive",
-            "complete",
-            {"a": "verified", "b": "verified"},
-        ),
+        ({}, {}, {}),
     ],
 )
 def test_recovery_verdict_fails_what_it_must_not_accept(
     states: dict[str, str],
     scopes: dict[str, str],
-    recorder: str,
-    artifact: str,
-    snapshots: dict[str, str],
+    snapshots: dict[str, dict[str, object]],
 ) -> None:
-    assert recovery_verdict(states, scopes, recorder, artifact, snapshots)[0] is False
+    assert recovery_verdict(states, scopes, snapshots)[0] is False
+
+
+def resumed_run(**fields: object) -> dict[str, object]:
+    """One resumed run, as the restart step reads it back."""
+    return {
+        "accepted": True,
+        "turns_before": 1,
+        "turns_after": 2,
+        "scope": "romper-run-a-2.scope",
+        "turn_state": "interrupted",
+    } | fields
+
+
+def test_resume_verdict_passes_a_resume_whose_turn_ran_and_ended() -> None:
+    assert resume_verdict({"a": resumed_run(), "b": resumed_run()})[0] is True
+    assert resume_verdict({"a": resumed_run(turn_state="completed")})[0] is True
+
+
+@pytest.mark.parametrize(
+    "resumed",
+    [
+        # The service took the request and no turn followed it, which is what
+        # the old check read as a pass.
+        {"a": resumed_run(turns_after=1, scope="", turn_state="interrupted")},
+        # A turn that was stored and never got a scope, so no worker ran.
+        {"a": resumed_run(scope="")},
+        # A turn still running when the step ended, or one that failed.
+        {"a": resumed_run(turn_state="running")},
+        {"a": resumed_run(turn_state="failed")},
+        # The request itself was refused.
+        {"a": resumed_run(accepted=False)},
+        # One of the two runs resumed.
+        {"a": resumed_run(), "b": resumed_run(turns_after=1, scope="")},
+        {},
+    ],
+)
+def test_resume_verdict_fails_what_it_must_not_accept(
+    resumed: dict[str, dict[str, object]],
+) -> None:
+    assert resume_verdict(resumed)[0] is False
 
 
 def test_untouched_verdict_reads_every_field_it_was_given() -> None:

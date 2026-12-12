@@ -242,6 +242,9 @@ GLOBAL_LIMIT = "global_limit"
 AGENT_LIMIT = "agent_limit"
 # The states a run holds a slot in, as the scheduler counts them.
 SLOT_STATES = ("starting", "running", "stopping")
+# The states a turn is not finished in, as the transition table names them.
+# A turn the proof asked to end is read back until it leaves these.
+LIVE_TURN_STATES = ("queued", "running", "interrupting")
 # The states a run is active in, as the daemon's own recovery reads them. A
 # restart of the service settles every run in one of these, whoever created
 # it, so the restart step reads them back before it orders one.
@@ -1765,27 +1768,55 @@ def foreign_runs_verdict(
 def recovery_verdict(
     states: dict[str, str],
     scopes: dict[str, str],
-    recorder: str,
-    artifact_state: str,
-    snapshots: dict[str, str],
+    snapshots: dict[str, dict[str, object]],
 ) -> tuple[bool, str]:
-    """9. A restart with two runs live, one of them GUI: both settle
-    `interrupted` with a verified snapshot, both scopes are gone, and the
-    recorder unit is gone with its artifact row `failed`."""
+    """9. A restart with two runs live: both settle `interrupted`, both scopes
+    are gone, and each run's snapshot store holds a revision that git itself
+    verifies. The store is read with git rather than through the run's own
+    `snapshot_status`, because that field is written by the code the restart is
+    being read for."""
     settled = sorted(run for run, state in states.items() if state == "interrupted")
-    verified = sorted(run for run, status in snapshots.items() if status == "verified")
+    verified = sorted(
+        run
+        for run, refs in snapshots.items()
+        if refs.get("fsck") == "fsck-clean"
+        and len(str(refs.get("revision_sha") or "")) == 40
+    )
     drained = sorted(run for run, state in scopes.items() if is_active(state))
     passed = (
-        len(settled) == len(states)
+        bool(states)
+        and len(settled) == len(states)
         and len(verified) == len(states)
         and not drained
-        and not is_active(recorder)
-        and artifact_state == "failed"
     )
     return passed, (
         f"interrupted={len(settled)}/{len(states)} verified={len(verified)} "
-        f"live_scopes={len(drained)} recorder={recorder.strip()!r} "
-        f"artifact={artifact_state!r}"
+        f"live_scopes={len(drained)}"
+    )
+
+
+def resume_verdict(resumed: dict[str, dict[str, object]]) -> tuple[bool, str]:
+    """9. A resume that ran a turn, not a request a service accepted. Each
+    interrupted run has a turn after the one the restart ended, that turn
+    names a scope of its own, which is a worker systemd started, and it
+    reached an end.
+
+    The end is an interrupt rather than a completion: every run the step
+    leaves live is a run of the hold repository, whose worker holds each turn
+    it is given until it is asked to stop, so a turn of one never completes on
+    its own."""
+    ended = ("completed", "interrupted")
+    ran = sorted(
+        run
+        for run, seen in resumed.items()
+        if seen.get("accepted") is True
+        and int(str(seen.get("turns_after") or 0))
+        > int(str(seen.get("turns_before") or 0))
+        and str(seen.get("scope") or "")
+        and str(seen.get("turn_state")) in ended
+    )
+    return (bool(resumed) and len(ran) == len(resumed)), (
+        f"runs={len(resumed)} ran={len(ran)}"
     )
 
 
@@ -2894,38 +2925,92 @@ def check_3e_artifacts(
 RECOVERY_CLAIMS = (
     "9: a restart settles every live run interrupted",
     "9: the recorder unit is gone and its artifact row is failed",
+    "9: the restart released the GUI run's display and no other",
     "9: the desktop's own display is untouched by the restart",
-    "9: every interrupted run resumes",
+    "9: every interrupted run resumes and its new turn runs and ends",
 )
 
 
-def check_3e_recovery(
-    proof: Proof, accounts: dict[str, int], fixtures: list[str]
-) -> None:
-    """9. A daemon restart with two runs live. Both settle interrupted with a
-    verified snapshot, both scopes are gone, the display one of them held is
-    released, the desktop's display is untouched, and both runs resume."""
+def wait_new_turn(
+    host: Host, label: str, run_id: str, before: int
+) -> list[dict[str, object]]:
+    """Wait until a run has a turn after the ones it had and that turn names a
+    scope of its own, which is a worker systemd really started. The rows are
+    the last ones read, whether or not it happened."""
+    deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
+    while True:
+        turns = turn_rows(host, label, run_id)
+        if len(turns) > before and str(turns[-1].get("scope_unit") or ""):
+            return turns
+        if time.monotonic() >= deadline:
+            return turns
+        time.sleep(2)
+
+
+def wait_turn_end(host: Host, label: str, run_id: str) -> list[dict[str, object]]:
+    """Wait until a run's newest turn has ended, whichever way it ended. The
+    rows are the last ones read, so a turn that never ends is read back as the
+    live state it is still in."""
+    deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
+    while True:
+        turns = turn_rows(host, label, run_id)
+        if turns and str(turns[-1].get("state")) not in LIVE_TURN_STATES:
+            return turns
+        if time.monotonic() >= deadline:
+            return turns
+        time.sleep(2)
+
+
+def check_3e_recovery(proof: Proof, fixtures: list[str]) -> None:
+    """9. A daemon restart with two runs live, one of them with a screen. Both
+    settle interrupted with a snapshot git itself verifies, both scopes are
+    gone, the recorder unit is gone with its artifact row failed, the display
+    the GUI run held is released, the desktop's display is untouched, and each
+    run's resume runs a turn."""
     host = proof.host
     if len(fixtures) < 2:
-        proof.blocked(
-            "9: a restart settles every live run interrupted",
-            f"needs two agents on the fixture, found {len(fixtures)}",
-        )
+        for name in RECOVERY_CLAIMS:
+            proof.blocked(
+                name, f"needs two agents on the fixture, found {len(fixtures)}"
+            )
         return
     desktop_before = desktop_state(host, "3e-recovery-desktop-before")
     started: list[str] = []
     scopes: dict[str, str] = {}
     try:
-        for agent in fixtures[:2]:
-            started.append(hold_run(proof, f"3e-recovery-{agent}", agent))
+        # The plan's step 9 wants two live runs with a screen on one of them,
+        # so the first run asks for one. A host with no screen configured
+        # refuses that request, and the claims that need a recorder and a
+        # display are blocked rather than answered by a run that has neither.
+        code, created = create_run(
+            proof,
+            "3e-recovery-gui",
+            "--repo",
+            "hold",
+            "--agent",
+            fixtures[0],
+            "--prompt",
+            "hold",
+            "--gui",
+        )
+        gui_run = created.get("run_id") if code == 0 else None
+        screenless = (
+            None
+            if isinstance(gui_run, str)
+            else (f"create --gui answered {created.get('error')!r}")
+        )
+        if isinstance(gui_run, str):
+            started.append(gui_run)
+        else:
+            started.append(hold_run(proof, "3e-recovery-headless", fixtures[0]))
+        started.append(hold_run(proof, "3e-recovery-second", fixtures[1]))
         for index, run_id in enumerate(started):
             wait_held(host, f"3e-recovery-held-{index}", run_id)
             turns = turn_rows(host, f"3e-recovery-turns-{index}", run_id)
             if turns:
                 scopes[run_id] = str(turns[-1].get("scope_unit"))
-        owned, detail = foreign_runs_verdict(
-            run_rows(host, "3e-recovery-active"), proof.runs
-        )
+        rows = run_rows(host, "3e-recovery-active")
+        owned, detail = foreign_runs_verdict(rows, proof.runs)
         if not owned:
             # The daemon settles every active run at its next start, so a
             # restart here would interrupt work this proof knows nothing
@@ -2933,52 +3018,87 @@ def check_3e_recovery(
             for name in RECOVERY_CLAIMS:
                 proof.blocked(name, f"no restart was ordered: {detail}")
             return
+        display = rows.get(str(gui_run), {}).get("display")
+        before_displays = dir_names(
+            host, "3e-recovery-displays-before", DISPLAY_RECORDS
+        )
+        turns_before = {
+            run_id: len(turn_rows(host, f"3e-recovery-count-{index}", run_id))
+            for index, run_id in enumerate(started)
+        }
+
         host.sh("3e-recovery-restart", f"systemctl restart {SERVICE}")
-        rows = {
+        settled = {
             run_id: wait_settled(host, f"3e-recovery-settled-{index}", run_id)
             for index, run_id in enumerate(started)
         }
-        states = {run: str(row.get("state")) for run, row in rows.items()}
-        snapshots = {run: str(row.get("snapshot_status")) for run, row in rows.items()}
+        states = {run: str(row.get("state")) for run, row in settled.items()}
+        snapshots: dict[str, dict[str, object]] = {}
+        for index, run_id in enumerate(started):
+            try:
+                snapshots[run_id] = snapshot_refs(
+                    host, f"3e-recovery-snapshot-{index}", run_id
+                )
+            except HostError as error:
+                snapshots[run_id] = {"fsck": str(error), "revision_sha": ""}
         live = {
             run: unit_state(host, f"3e-recovery-scope-{run}", unit)
             for run, unit in scopes.items()
         }
-        recorders = [
-            row
-            for run_id in started
-            for row in artifact_rows(host, f"3e-recovery-artifacts-{run_id}", run_id)
-        ]
-        recorder = "inactive"
-        artifact_state = "failed"
+        recorders = (
+            artifact_rows(host, "3e-recovery-artifacts", gui_run)
+            if isinstance(gui_run, str)
+            else []
+        )
+        recorder = "no artifact row"
+        artifact_state = "none"
         if recorders:
             unit = str(recorders[-1].get("unit") or "")
             recorder = (
-                unit_state(host, "3e-recovery-recorder", unit) if unit else "inactive"
+                unit_state(host, "3e-recovery-recorder", unit) if unit else "no unit"
             )
             artifact_state = str(recorders[-1].get("state"))
-        else:
-            proof.blocked(
-                "9: the recorder unit is gone and its artifact row is failed",
-                "neither run recorded: this host configures no screen",
-            )
-        passed, detail = recovery_verdict(
-            states, live, recorder, artifact_state, snapshots
-        )
-        proof.check("9: a restart settles every live run interrupted", passed, detail)
-        if recorders:
-            proof.check(
-                "9: the recorder unit is gone and its artifact row is failed",
-                not is_active(recorder) and artifact_state == "failed",
-                f"recorder={recorder!r} artifact={artifact_state!r}",
-            )
         proof.check(
-            "9: the desktop's own display is untouched by the restart",
+            RECOVERY_CLAIMS[0],
+            *recovery_verdict(states, live, snapshots),
+        )
+        if screenless is not None:
+            proof.blocked(RECOVERY_CLAIMS[1], screenless)
+            proof.blocked(RECOVERY_CLAIMS[2], screenless)
+        else:
+            # A GUI run that recorded nothing is a recorder regression, which
+            # is the thing this claim exists to catch, so a missing row fails.
+            proof.check(
+                RECOVERY_CLAIMS[1],
+                bool(recorders)
+                and not is_active(recorder)
+                and artifact_state == "failed",
+                f"rows={len(recorders)} recorder={recorder!r} "
+                f"artifact={artifact_state!r}",
+            )
+            if isinstance(display, int):
+                proof.check(
+                    RECOVERY_CLAIMS[2],
+                    *display_released_verdict(
+                        before_displays,
+                        dir_names(host, "3e-recovery-displays-after", DISPLAY_RECORDS),
+                        display,
+                        (DESKTOP_DISPLAY,),
+                    ),
+                )
+            else:
+                proof.check(
+                    RECOVERY_CLAIMS[2],
+                    False,
+                    f"the GUI run's row named no display: display={display!r}",
+                )
+        proof.check(
+            RECOVERY_CLAIMS[3],
             *untouched_verdict(
                 desktop_before, desktop_state(host, "3e-recovery-desktop-after")
             ),
         )
-        resumed = {}
+        resumed: dict[str, dict[str, object]] = {}
         for index, run_id in enumerate(started):
             code, answer = run_cli(
                 host,
@@ -2988,12 +3108,21 @@ def check_3e_recovery(
                 "--prompt",
                 "one more turn",
             )
-            resumed[run_id] = code == 0 and answer.get("error") is None
-        proof.check(
-            "9: every interrupted run resumes",
-            all(resumed.values()) and bool(resumed),
-            f"resumed={sum(resumed.values())}/{len(resumed)}",
-        )
+            turns = wait_new_turn(
+                host, f"3e-recovery-resumed-{index}", run_id, turns_before[run_id]
+            )
+            # The hold repository's worker holds every turn it is given, so
+            # the end this step reads is the one it asks for.
+            run_cli(host, f"3e-recovery-resume-interrupt-{index}", "interrupt", run_id)
+            ended = wait_turn_end(host, f"3e-recovery-resume-end-{index}", run_id)
+            resumed[run_id] = {
+                "accepted": code == 0 and answer.get("error") is None,
+                "turns_before": turns_before[run_id],
+                "turns_after": len(turns),
+                "scope": str(turns[-1].get("scope_unit") or "") if turns else "",
+                "turn_state": str(ended[-1].get("state")) if ended else "",
+            }
+        proof.check(RECOVERY_CLAIMS[4], *resume_verdict(resumed))
     finally:
         stop_runs(proof, "3e-recovery-stop", started, "the restart step")
 
@@ -3253,7 +3382,7 @@ def _slice3e_steps(
     _step(
         proof,
         "9: a restart with live runs",
-        lambda: check_3e_recovery(proof, accounts, fixtures),
+        lambda: check_3e_recovery(proof, fixtures),
     )
     if real_adapter:
         _step(
