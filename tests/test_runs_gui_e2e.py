@@ -631,7 +631,10 @@ def _killed_inside_acquire(layout, runs, run_id: str, victim, name: str) -> None
 
 
 def _released(audit_log: Path) -> list[tuple[str, int]]:
-    """Who released which run display, as the audit records it."""
+    """Who released which run display, as the audit records it. A log that
+    does not exist is a daemon that recorded nothing at all."""
+    if not audit_log.exists():
+        return []
     records = [json.loads(line) for line in audit_log.read_text().splitlines()]
     return [
         (record["actor"], record["display"])

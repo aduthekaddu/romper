@@ -430,15 +430,20 @@ def _release_proven_workers(
     *,
     seconds: float = WORKER_PROOF_PASS_SECONDS,
 ) -> None:
-    """One bounded pass: give back the slot of every settled run whose worker
-    is now proven gone.
+    """One bounded pass: give back the slot, and the display, of every settled
+    run whose worker is now proven gone.
 
     A run that failed closed with an undrained scope or a worker lock still
-    held keeps its agent's slot, so this pass is what ends that hold once the
-    worker has left. It refuses nothing: a read or a write that fails leaves
-    the slot held, which is the safe side, and the next pass asks again (B9).
-    The pass's own budget ends it for the same reason, because the rows it
-    did not reach are exactly the rows it proved nothing about.
+    held keeps its agent's slot, and keeps the screen it may still have been
+    drawing on, so this pass is what ends both holds once the worker has left.
+    The display goes first: the row naming it is what makes it this run's own
+    rather than an orphan for the pass over unnamed records, and the slot's own
+    answer is the proof, which is already in.
+
+    It refuses nothing: a read or a write that fails leaves the slot held,
+    which is the safe side, and the next pass asks again (B9). The pass's own
+    budget ends it for the same reason, because the rows it did not reach are
+    exactly the rows it proved nothing about.
     """
     deadline = time.monotonic() + seconds
     for held in held_workers:
@@ -447,9 +452,25 @@ def _release_proven_workers(
         try:
             if not _worker_proven_gone(layout, held):
                 continue
+            _release_proven_display(runs, held)
             runs.release_held_worker(held.run_id)
         except (RunError, OSError):
             continue
+
+
+def _release_proven_display(runs: store.RunStore, held: store.HeldWorker) -> None:
+    """Release the display a settled run still names, now that its worker is
+    proven gone. A run that asked for no screen, or whose own release took,
+    names none, and a stop that does not take leaves the row naming exactly
+    the display to end for the next pass (entry 43)."""
+    if held.display is None or held.display_generation is None:
+        return
+    driver.release_display(
+        runs,
+        run_id=held.run_id,
+        number=held.display,
+        generation=held.display_generation,
+    )
 
 
 def _settle_recorded_artifacts(
@@ -556,14 +577,13 @@ def _settle_run(
     itself, because a refusal here would also refuse every later start of a
     daemon for this root (B9).
     """
-    # The worker is proven gone before the display it drew on is released, so
-    # nothing of the run can still be drawing when the display stops.
     undrained = _drain_recorded_scope(layout, run)
     _settle_recorded_artifacts(runs, run)
-    _release_recorded_display(runs, run)
     if undrained is not None:
         # A scope that may still hold a process is a worker that may still
-        # write, so the run fails closed with the scope as its reason.
+        # write, so the run fails closed with the scope as its reason. It may
+        # also still be drawing, so it keeps its display as well as its slot,
+        # and the pass that proves the exit releases both.
         _settle(
             runs,
             audit,
@@ -575,6 +595,10 @@ def _settle_run(
         )
         return
     drain = _drain_worker(layout, run.run_id, deadline=deadline)
+    if drain is not Drain.HELD:
+        # The worker is proven gone before the display it drew on is released,
+        # so nothing of the run can still be drawing when the display stops.
+        _release_recorded_display(runs, run)
     if drain is Drain.HELD or not needs_snapshot(run.state, run.worktree_ready):
         _settle(
             runs,

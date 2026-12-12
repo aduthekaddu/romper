@@ -415,13 +415,17 @@ class CreateRunResult:
 @dataclass(frozen=True)
 class HeldWorker:
     """A settled run that still holds its agent's slot, with the scope its last
-    launch recorded. Nothing proved this worker gone, so the scheduler keeps
-    counting the run until a drain does. A local run and a run that never
-    launched name no scope."""
+    launch recorded and the display its row still names. Nothing proved this
+    worker gone, so the scheduler keeps counting the run, and the screen it
+    may still be drawing on stays its own, until a drain proves otherwise. A
+    local run and a run that never launched name no scope, and a run that
+    asked for no screen, or whose release took, names no display."""
 
     run_id: str
     scope_unit: str | None
     scope_invocation_id: str | None
+    display: int | None = None
+    display_generation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1113,10 +1117,12 @@ SLOT_HELD_SQL = (
 )
 
 # Every run whose slot is held by a worker nothing proved gone, with the scope
-# its last launch recorded, so the drain that frees the slot asks about the
-# exact unit that launch named and never a name it guessed.
+# its last launch recorded and the display its row still names, so the pass
+# that proves the worker gone asks about the exact unit that launch named and
+# releases the exact screen that row holds, never a name it guessed.
 HELD_WORKER_QUERY = """
-    SELECT runs.run_id, held.scope_unit, held.scope_invocation_id
+    SELECT runs.run_id, held.scope_unit, held.scope_invocation_id,
+           runs.display, runs.display_generation
     FROM runs
     LEFT JOIN turns AS held ON held.turn_id = (
         SELECT turn_id FROM turns
@@ -1429,6 +1435,8 @@ def _held_workers(conn: sqlite3.Connection) -> list[HeldWorker]:
             run_id=str(row["run_id"]),
             scope_unit=_optional_text(row["scope_unit"]),
             scope_invocation_id=_optional_text(row["scope_invocation_id"]),
+            display=None if row["display"] is None else int(row["display"]),
+            display_generation=_optional_text(row["display_generation"]),
         )
         for row in conn.execute(HELD_WORKER_QUERY).fetchall()
     ]
@@ -2596,18 +2604,27 @@ class RunStore:
         return {(int(row["display"]), row["display_generation"]) for row in rows}
 
     def clear_settled_displays(self) -> None:
-        """Forget the display every settled run's row still names.
+        """Forget the display every settled run's row still names, unless that
+        run's worker may still be drawing on it.
 
         A run display belongs to an active run only. A run's own thread
         releases its display after the turn settled the run, so a daemon
         killed between the two leaves a settled row that still names one.
+
+        A row whose slot is still held is the one exception: nothing proved
+        that worker gone, so the screen stays the run's own and the row goes
+        on naming exactly the display to end. Forgetting it here would hand
+        the number to the pass that releases what no run names, and that pass
+        would stop a server a live worker may be drawing on. The pass that
+        proves the worker gone releases the display and clears the row.
         """
         active = ",".join("?" * len(transitions.ACTIVE_RUN_STATES))
         states = tuple(str(state) for state in sorted(transitions.ACTIVE_RUN_STATES))
         with self._write_tx() as conn:
             conn.execute(
                 "UPDATE runs SET display = NULL, display_generation = NULL "
-                f"WHERE display IS NOT NULL AND state NOT IN ({active})",
+                "WHERE display IS NOT NULL AND worker_held = 0 "
+                f"AND state NOT IN ({active})",
                 states,
             )
 
