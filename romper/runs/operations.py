@@ -19,6 +19,7 @@ terminal: that is each surface's own work.
 from collections.abc import Callable
 
 from romper.runs import (
+    GUI_UNAVAILABLE,
     MAX_PROMPT_BYTES,
     Caller,
     RunError,
@@ -164,6 +165,7 @@ def create(
     idempotency_key: str | None,
     wait: bool,
     caller: Caller,
+    gui: bool = False,
 ) -> Created:
     """Queue a new run of one configured repository.
 
@@ -179,8 +181,18 @@ def create(
     configured = config.repos.get(repo)
     key_valid = idempotency_key is None or valid_idempotency_key(idempotency_key)
     fits = _prompt_fits(prompt)
+    # A display and the data it leaves are a second kind of resource on the
+    # host, so the request alone does not earn one: a root that configured no
+    # screen refuses here, before anything is stored (O5).
+    gui_allowed = not gui or config.gui.enabled
     not_ready: RunError | None = None
-    if unauthorized is None and configured is not None and key_valid and fits:
+    if (
+        unauthorized is None
+        and configured is not None
+        and key_valid
+        and fits
+        and gui_allowed
+    ):
         try:
             readiness.check_ready_to_create(layout, config, agent)
         except RunError as error:
@@ -194,6 +206,8 @@ def create(
         if not key_valid
         else PROMPT_TOO_LONG
         if not fits
+        else GUI_UNAVAILABLE
+        if not gui_allowed
         else not_ready.code
         if not_ready is not None
         else None
@@ -231,12 +245,17 @@ def create(
         check_idempotency_key(idempotency_key)
     if not fits:
         raise _prompt_refusal()
+    if not gui_allowed:
+        raise RunError(
+            GUI_UNAVAILABLE, "this root gives no run a display of its own (runs.gui)"
+        )
     if not_ready is not None:
         raise not_ready
     return LocalRunManager(layout).create(
         repo=configured,
         agent=agent,
         prompt=prompt,
+        gui=gui,
         audit_time=audit_time,
         idempotency_key=idempotency_key,
         wait=wait,

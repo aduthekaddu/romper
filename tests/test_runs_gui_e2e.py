@@ -30,7 +30,8 @@ from test_runs_sandbox_e2e import (
 from romper import display as display_module
 from romper.runs import GuiConfig, RunError, launcher, parse_runs_table
 from romper.runs.audit import digest_text
-from romper.runs.driver import DisplayLease, MonotonicClock
+from romper.runs.driver import MonotonicClock
+from romper.runs.launcher import DisplayLease
 from romper.runs.layout import RunsLayout
 from romper.runs.store import RunStore
 
@@ -233,7 +234,7 @@ def test_gui_run_without_the_config_gate_refuses_gui_unavailable(
     assert refused["error"] == "gui_unavailable", refused
     audit = runs_env.audit_log.read_text(encoding="utf-8")
     assert "gui_unavailable" in audit
-    assert '"outcome": "denied"' in audit
+    assert '"outcome":"denied"' in audit
     _enable_gui(runs_env)
     # With the gate open the same request passes it and refuses for the only
     # other reason this root has: no daemon owns its runs.
@@ -294,12 +295,16 @@ def test_display_is_released_once_and_only_by_its_run(displays, gui_store) -> No
             kind=display_module.RUN_KIND,
         )
 
-    assert driver.release_display(layout, runs, run_id=run_id, lease=lease)
+    assert driver.release_display(
+        runs, run_id=run_id, number=lease.display, generation=lease.generation
+    )
     assert _row(runs, run_id) == (1, None, None)
     assert ("stop", ":78") in displays.calls
     # Released once: the second release has no row to clear and stops nothing.
     before = list(displays.calls)
-    assert not driver.release_display(layout, runs, run_id=run_id, lease=lease)
+    assert not driver.release_display(
+        runs, run_id=run_id, number=lease.display, generation=lease.generation
+    )
     assert displays.calls == before
 
     # A daemon that ends while the other run holds its display settles that

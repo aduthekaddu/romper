@@ -391,6 +391,23 @@ def _drain_recorded_scope(layout: RunsLayout, run: store.ActiveRun) -> str | Non
     return driver.drain_scope(layout, record, None)
 
 
+def _release_recorded_display(
+    runs: store.RunStore, run: store.ActiveRun | None
+) -> None:
+    """Release the display a run of an earlier daemon still holds, by the exact
+    number and generation its row records. A run that asked for no screen, or
+    whose display its own thread released, holds neither, so there is nothing
+    to stop. No handle and no name is guessed: this daemon did not start it."""
+    if run is None or run.display is None or run.display_generation is None:
+        return
+    driver.release_display(
+        runs,
+        run_id=run.run_id,
+        number=run.display,
+        generation=run.display_generation,
+    )
+
+
 def _settle_run(
     layout: RunsLayout,
     runs: store.RunStore,
@@ -409,7 +426,10 @@ def _settle_run(
     itself, because a refusal here would also refuse every later start of a
     daemon for this root (B9).
     """
+    # The worker is proven gone before the display it drew on is released, so
+    # nothing of the run can still be drawing when the display stops.
     undrained = _drain_recorded_scope(layout, run)
+    _release_recorded_display(runs, run)
     if undrained is not None:
         # A scope that may still hold a process is a worker that may still
         # write, so the run fails closed with the scope as its reason.
@@ -982,6 +1002,7 @@ def _claim_until_stopped(
                     kwargs={
                         "sandbox": config.sandbox,
                         "turn_timeout": config.turn_timeout,
+                        "gui": config.gui,
                         "stopping": lambda: shutdown.requested,
                         "stop_lock": shutdown.lock,
                     },

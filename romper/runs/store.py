@@ -71,12 +71,14 @@ ACTIVE_RUN_STATES = frozenset(transitions.ACTIVE_RUN_STATES)
 SETTLED_TURN_STATES = frozenset(TurnState) - frozenset(
     {TurnState.QUEUED, *transitions.ACTIVE_TURN_STATES}
 )
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # The turn columns that hold what this turn has cost, in the ledger's order.
 USAGE_COUNT_COLUMNS = tuple(f"usage_{field}" for field in COUNT_FIELDS)
 # The only worker 3B runs. runs.worker has no CHECK, so 3C can add one.
 FIXTURE_WORKER = "fixture"
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+# A display record's own generation, as `DisplayManager.reserve` writes it.
+DISPLAY_GENERATION_RE = re.compile(r"[0-9a-f]{32}")
 EVENTS_DEFAULT_LIMIT = 100
 EVENTS_MAX_LIMIT = 1000
 # SQLite's largest INTEGER, so every accepted cursor binds as a query value.
@@ -294,6 +296,19 @@ V2_BACKFILL = """
 """
 
 
+# v4's columns on `runs`: whether the run asked for a display, and the display
+# it holds while it runs. The number and the generation are written together,
+# before the display's unit starts, and cleared together when the run that
+# holds them releases it, so a row never names a display it cannot stop.
+V4_COLUMNS = {
+    "runs": (
+        ("gui", "INTEGER NOT NULL DEFAULT 0"),
+        ("display", "INTEGER"),
+        ("display_generation", "TEXT"),
+    ),
+}
+
+
 @dataclass(frozen=True)
 class RunsPage:
     """One page of runs, and whether the store holds more of them."""
@@ -349,6 +364,9 @@ class RunClaim:
     # The last revision this run verified, which a resumed turn resumes from.
     revision_sha: str | None = None
     tree_sha: str | None = None
+    # Whether this run asked for a screen. The display itself is reserved by
+    # the daemon that drives the run, not by the row.
+    gui: bool = False
 
 
 @dataclass(frozen=True)
@@ -369,6 +387,11 @@ class ActiveRun:
     # has none, and a host run has none before its launch.
     scope_unit: str | None = None
     scope_invocation_id: str | None = None
+    # The display this run was given, as its own launch recorded it. A run
+    # that asked for no screen, and one whose display was released, hold
+    # neither field.
+    display: int | None = None
+    display_generation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -911,7 +934,8 @@ def _read_view(conn: sqlite3.Connection, run_id: str) -> RunView:
 # A run left active, with the turn its driver owns.
 ACTIVE_RUN_QUERY = f"""
     SELECT runs.run_id, runs.repo, runs.state, runs.worktree_ready,
-           runs.base_sha, runs.revision_sha, turns.turn_id, turns.seq,
+           runs.base_sha, runs.revision_sha, runs.display,
+           runs.display_generation, turns.turn_id, turns.seq,
            turns.scope_unit, turns.scope_invocation_id
     FROM runs JOIN turns
         ON turns.run_id = runs.run_id
@@ -966,6 +990,8 @@ def _active_run(row: sqlite3.Row) -> ActiveRun:
         revision_sha=_optional_text(row["revision_sha"]),
         scope_unit=_optional_text(row["scope_unit"]),
         scope_invocation_id=_optional_text(row["scope_invocation_id"]),
+        display=None if row["display"] is None else int(row["display"]),
+        display_generation=_optional_text(row["display_generation"]),
     )
 
 
@@ -975,6 +1001,7 @@ def _launch(conn: sqlite3.Connection, run_id: str) -> RunClaim:
         f"""
         SELECT runs.repo, runs.worker, runs.base_sha, runs.created_at,
                runs.adapter_thread_id, runs.revision_sha, runs.tree_sha,
+               runs.gui,
                turns.turn_id, turns.seq, turns.delivery, turns.prompt,
                turns.prompt_length, turns.prompt_sha256
         FROM runs JOIN turns
@@ -1001,6 +1028,7 @@ def _launch(conn: sqlite3.Connection, run_id: str) -> RunClaim:
         thread_id=_parsed_thread_id(row["adapter_thread_id"]),
         revision_sha=_optional_text(row["revision_sha"]),
         tree_sha=_optional_text(row["tree_sha"]),
+        gui=bool(row["gui"]),
     )
 
 
@@ -1456,17 +1484,26 @@ def _require_preparable_version(conn: sqlite3.Connection) -> None:
     raise _wrong_version(version)
 
 
-def _migrate_to_v2(conn: sqlite3.Connection) -> None:
-    """Bring a v1 store to v2: the columns it lacks, v2's own tables, and each
-    v1 run's snapshot copied onto the turn it belongs to."""
-    for table, columns in V2_COLUMNS.items():
+def _add_columns(
+    conn: sqlite3.Connection, columns: dict[str, tuple[tuple[str, str], ...]]
+) -> None:
+    """Add every column of these tables the store does not already hold. A
+    column already there is left alone, so a step that was interrupted between
+    two of its statements runs again without failing."""
+    for table, definitions in columns.items():
         present = {
             str(row["name"])
             for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
         }
-        for column, definition in columns:
+        for column, definition in definitions:
             if column not in present:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def _migrate_to_v2(conn: sqlite3.Connection) -> None:
+    """Bring a v1 store to v2: the columns it lacks, v2's own tables, and each
+    v1 run's snapshot copied onto the turn it belongs to."""
+    _add_columns(conn, V2_COLUMNS)
     for statement in V2_TABLE_STATEMENTS:
         conn.execute(statement)
     conn.execute(V2_BACKFILL)
@@ -1478,12 +1515,19 @@ def _migrate_to_v3(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migrate_to_v4(conn: sqlite3.Connection) -> None:
+    """Bring a v3 store to v4: the display columns on `runs`, and no row
+    rewritten."""
+    _add_columns(conn, V4_COLUMNS)
+
+
 # Each step and the version it lands on, in order. A store at a version below
 # one of these takes that step, so a v1 store and a v2 store share the last
 # leg, and one more version is one more row.
 MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (2, _migrate_to_v2),
     (3, _migrate_to_v3),
+    (4, _migrate_to_v4),
 )
 # The versions the prepare step can bring forward: the first schema, and every
 # version a step lands on.
@@ -1814,6 +1858,7 @@ class RunStore:
         idempotency_key: str | None = None,
         request_sha256: str | None = None,
         actor: str = LOCAL_CLI_ACTOR,
+        gui: bool = False,
         before_commit: Callable[[], None] | None = None,
     ) -> CreateRunResult:
         validated_digest = (
@@ -1849,11 +1894,11 @@ class RunStore:
                     run_id, repo, agent, state, snapshot_status,
                     resumable, worktree_ready, worktree, base_sha,
                     revision_sha, tree_sha, created_at, started_at, finished_at,
-                    worker
+                    worker, gui
                 )
                 VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL,
-                    ?
+                    ?, ?
                 )
                 """,
                 (
@@ -1868,6 +1913,7 @@ class RunStore:
                     base_sha,
                     created_at,
                     FIXTURE_WORKER,
+                    int(gui),
                 ),
             )
             # The first turn's raw text never reaches the store: the daemon
@@ -2173,6 +2219,65 @@ class RunStore:
                 raise RunError(
                     "store_unavailable", "turn changed before its scope was recorded"
                 )
+
+    def record_display(self, *, run_id: str, display: int, generation: str) -> None:
+        """Name the display this run is about to be given, before it exists.
+
+        The number and the generation are written in one statement, onto a row
+        that holds neither, so a run can never name two displays and a crash
+        between this write and the start of the display's unit still leaves the
+        next daemon the display to release (invariant 3). A run that did not
+        ask for a screen is refused one.
+        """
+        if not 78 <= display <= 199 or not DISPLAY_GENERATION_RE.fullmatch(generation):
+            raise RunError(
+                "store_unavailable",
+                "a display row takes a number from 78 to 199 and the generation "
+                "its record was written with",
+            )
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT gui FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                raise RunError("run_not_found", "run was not found")
+            if int(row["gui"]) != 1:
+                raise RunError(
+                    "store_unavailable", "run asked for no display of its own"
+                )
+            cursor = conn.execute(
+                "UPDATE runs SET display = ?, display_generation = ? "
+                "WHERE run_id = ? AND display IS NULL "
+                "AND display_generation IS NULL",
+                (display, generation, run_id),
+            )
+            if cursor.rowcount != 1:
+                raise RunError("store_unavailable", "run already holds a display")
+
+    def holds_display(self, *, run_id: str, display: int, generation: str) -> bool:
+        """Whether this run's row still names exactly this display."""
+        with self._read_conn() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM runs WHERE run_id = ? AND display = ? "
+                "AND display_generation = ?",
+                (run_id, display, generation),
+            ).fetchone()
+        return row is not None
+
+    def clear_display(self, *, run_id: str, display: int, generation: str) -> bool:
+        """Forget the display this run held, if its row still names that one.
+
+        True when this call is the one that cleared it. A release that finds
+        the row already clear changes nothing, so a run's display is released
+        once however many times a settle asks.
+        """
+        with self._write_tx() as conn:
+            cursor = conn.execute(
+                "UPDATE runs SET display = NULL, display_generation = NULL "
+                "WHERE run_id = ? AND display = ? AND display_generation = ?",
+                (run_id, display, generation),
+            )
+            return cursor.rowcount == 1
 
     def record_scope_invocation_id(
         self, *, run_id: str, turn_id: int, invocation_id: str

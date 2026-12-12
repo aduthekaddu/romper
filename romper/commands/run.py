@@ -104,6 +104,15 @@ def register(subparsers) -> None:
     )
     create.add_argument("--prompt", required=True, help="prompt text")
     create.add_argument(
+        "--gui",
+        action="store_true",
+        help=(
+            "give this run a private X display of its own, for a worker that "
+            "needs a screen. Refused with gui_unavailable unless this root's "
+            "config sets [runs.gui] enabled = true"
+        ),
+    )
+    create.add_argument(
         "--idempotency-key",
         metavar="KEY",
         help=(
@@ -1043,6 +1052,7 @@ def run(args: argparse.Namespace) -> int:
             prompt=args.prompt,
             idempotency_key=args.idempotency_key,
             wait=args.wait,
+            gui=args.gui,
             caller=LOCAL_CLI,
         )
         return _emit_result(created.run, as_json=args.json)

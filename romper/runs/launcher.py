@@ -119,6 +119,16 @@ SANDBOX_ENV = {
     "PATH": "/usr/bin:/bin",
     "LC_ALL": "C",
 }
+# Where a worker with a screen reaches X. The socket directory is inside the
+# sandbox's own /tmp, which is a fresh tmpfs, so the single bound socket is the
+# only one that exists in there. The cookie is its own mount, outside /tmp, so
+# nothing the worker writes in /tmp can stand in for it.
+X11_DIR = "/tmp/.X11-unix"
+RUN_X_DIR = "/run/run-x"
+XAUTHORITY_MOUNT = f"{RUN_X_DIR}/Xauthority"
+# An X authority file holds one entry for one display. A larger file is not
+# one romper's cookie helper wrote.
+MAX_COOKIE_BYTES = 4096
 HELP_TIMEOUT_SECONDS = 10.0
 # A /usr with more entries than this is refused rather than walked.
 MAX_SANDBOX_MOUNT_ENTRIES = 4_000_000
@@ -353,6 +363,84 @@ def sandbox_argv(bwrap: Path) -> list[str]:
     return argv
 
 
+@dataclass(frozen=True)
+class DisplayLease:
+    """One run's display, while it holds it: the number, the generation its
+    record was written with, the verified path of its single X socket and the
+    verified path of its single cookie file, plus the invocation the display's
+    unit started with.
+
+    It lives in the daemon's memory and is passed to a launch. No adapter and
+    no worker learns anything about the display but `DISPLAY` and the two
+    mounts; the generation and the invocation are what let a teardown stop the
+    display this run was given and no other.
+    """
+
+    display: int
+    generation: str
+    socket: Path
+    authority: Path
+    invocation_id: str
+
+
+def display_argv(lease: DisplayLease, cookie_fd: int) -> list[str]:
+    """What a worker with a screen sees of X, and nothing more: the one socket
+    of its own display, bound inside the fresh `/tmp` every sandbox already
+    has, and the one cookie for it, read-only.
+
+    `/tmp/.X11-unix` inside the sandbox is made here and holds exactly one
+    entry, so no path to a sibling's `X<M>` exists at all. The abstract address
+    every X server also binds belongs to the network namespace, and
+    `--unshare-net` gives the worker its own, so the abstract namespace it
+    reaches holds nothing (3B measured this; Decision 18). That is why
+    `DISPLAY=:<N>` is enough: the X client libraries try the abstract address
+    first and fall back to this path.
+    """
+    number = lease.display
+    socket_mount = f"{X11_DIR}/X{number}"
+    return [
+        "--dir",
+        X11_DIR,
+        "--bind",
+        str(lease.socket),
+        socket_mount,
+        "--ro-bind-data",
+        str(cookie_fd),
+        XAUTHORITY_MOUNT,
+        "--setenv",
+        "DISPLAY",
+        f":{number}",
+        "--setenv",
+        "XAUTHORITY",
+        XAUTHORITY_MOUNT,
+    ]
+
+
+def display_cookie_fd(lease: DisplayLease) -> int:
+    """A descriptor holding this display's cookie, for the read-only mount.
+
+    The bytes are read from the authority file the display's own unit wrote
+    and reach no disk of romper's: bubblewrap copies them into the sandbox's
+    tmpfs and closes the descriptor before it execs, so the worker holds the
+    file and nothing else.
+    """
+    try:
+        fd = os.open(lease.authority, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            cookie = os.read(fd, MAX_COOKIE_BYTES + 1)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise RunError(
+            "display_unavailable", "a display cookie could not be read"
+        ) from None
+    if not cookie or len(cookie) > MAX_COOKIE_BYTES:
+        raise RunError(
+            "display_unavailable", "a display cookie is not one romper wrote"
+        )
+    return _memfd_holding(cookie, "romper-run-xauth")
+
+
 def netns_argv(egress: WorkerEgress, keep_fds: Sequence[int]) -> list[str]:
     """The launcher that attaches a worker's way out, and what it starts the
     helper with. It spawns bubblewrap itself, so every descriptor the sandbox
@@ -380,6 +468,8 @@ def worker_argv(
     home_fd: int,
     auth_fd: int | None = None,
     resolv_fd: int | None = None,
+    display: DisplayLease | None = None,
+    cookie_fd: int | None = None,
     keep_fds: Sequence[int] = (),
 ) -> list[str]:
     """How one sandboxed worker runs. Its checkout and its home are mounted
@@ -425,6 +515,13 @@ def worker_argv(
     ]
     if auth_fd is not None:
         inner += ["--perms", "0600", "--file", str(auth_fd), CODEX_AUTH_FILE]
+    if display is not None:
+        if cookie_fd is None:
+            raise RunError(
+                "display_unavailable",
+                "a worker with a screen needs the cookie of the display it was given",
+            )
+        inner += display_argv(display, cookie_fd)
     if launch.egress is not None:
         if resolv_fd is None:
             raise RunError(
@@ -463,7 +560,7 @@ def worker_argv(
         FIXTURE_MOUNT,
     ]
     if launch.egress is not None:
-        mounted = [worktree_fd, home_fd, auth_fd, resolv_fd]
+        mounted = [worktree_fd, home_fd, auth_fd, resolv_fd, cookie_fd]
         inner = [
             *netns_argv(
                 launch.egress,
@@ -631,6 +728,7 @@ def start_worker(
     lock_fd: int,
     sandbox: WorkerLaunch | None,
     auth_file: bytes | None = None,
+    display: DisplayLease | None = None,
 ) -> subprocess.Popen[bytes]:
     """Start the bundled worker in its own process group, holding the run's
     worker lock through an inherited descriptor, so the lock stays taken while
@@ -653,6 +751,11 @@ def start_worker(
                 "sandbox_unavailable",
                 "a credential reaches a worker only inside the run sandbox",
             )
+        if display is not None:
+            raise RunError(
+                "sandbox_unavailable",
+                "a display reaches a worker only inside the run sandbox",
+            )
         return _popen(
             [sys.executable, "-I", "-B", str(script)],
             cwd=worktree,
@@ -674,6 +777,10 @@ def start_worker(
         if auth_file is not None:
             auth_fd = _memfd_holding(auth_file, "romper-codex-auth")
             opened.append(auth_fd)
+        cookie_fd = None
+        if display is not None:
+            cookie_fd = display_cookie_fd(display)
+            opened.append(cookie_fd)
         resolv_fd = None
         if sandbox.egress is not None:
             resolv_fd = _memfd_holding(
@@ -688,6 +795,8 @@ def start_worker(
                 home_fd=home_fd,
                 auth_fd=auth_fd,
                 resolv_fd=resolv_fd,
+                display=display,
+                cookie_fd=cookie_fd,
                 keep_fds=(lock_fd,),
             ),
             cwd=None,

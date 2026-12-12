@@ -28,6 +28,13 @@ MAX_TURN_TIMEOUT_MINUTES = 1440
 DEFAULT_MAX_CONCURRENT = 2
 DEFAULT_AGENT_MAX_CONCURRENT = 1
 MAX_CONCURRENCY_LIMIT = 16
+# `[runs.gui] size`: the screen a run's display starts at. Xvfb cannot grow
+# past the size it starts with, and a fixed size is what keeps a run display
+# from needing anything of the desktop account to measure.
+DEFAULT_GUI_SIZE = "1280x800"
+GUI_SIZE_RE = re.compile(r"[1-9][0-9]{2,3}x[1-9][0-9]{2,3}")
+# Why a run that asked for a screen is refused: this root gives none.
+GUI_UNAVAILABLE = "gui_unavailable"
 REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 # A cursor or a limit as a caller wrote it: ASCII digits, no sign, no spaces.
@@ -144,6 +151,21 @@ class AgentConfig:
 
 
 @dataclass(frozen=True)
+class GuiConfig:
+    """The `[runs.gui]` table: whether this root gives a run a screen at all,
+    and the size the screen starts at.
+
+    Off by default. A display and the data it leaves are a second kind of
+    resource on a host, so a run that asks for one needs both the request and
+    an operator who configured one; without the table every GUI request is
+    refused with `gui_unavailable` and nothing is stored.
+    """
+
+    enabled: bool = False
+    size: str = DEFAULT_GUI_SIZE
+
+
+@dataclass(frozen=True)
 class RunsConfig:
     """One local runs config: the approved repositories, and the sandbox when
     the config asks for one."""
@@ -157,6 +179,8 @@ class RunsConfig:
     # names one. Nothing a client sends can reach this field.
     webhooks: "webhooks.WebhookConfig | None" = None
     max_concurrent: int = DEFAULT_MAX_CONCURRENT
+    # What this root gives a run that asks for a screen.
+    gui: GuiConfig = field(default_factory=GuiConfig)
 
     def agent(self, name: str) -> AgentConfig:
         """What this config says about one agent, named or not."""
@@ -393,6 +417,29 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
     return parsed
 
 
+def parse_gui_table(runs: object) -> GuiConfig:
+    """Check the shape of the `[runs.gui]` table, and return it. With no table
+    a root gives no run a screen."""
+    if not isinstance(runs, dict) or "gui" not in runs:
+        return GuiConfig()
+    gui = runs["gui"]
+    if not isinstance(gui, dict) or not set(gui) <= {"enabled", "size"}:
+        raise RunError(
+            "invalid_config", "[runs.gui] may set only enabled and size (runs.gui)"
+        )
+    enabled = gui.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise RunError("invalid_config", "runs.gui.enabled must be true or false")
+    size = gui.get("size", DEFAULT_GUI_SIZE)
+    if not isinstance(size, str) or not GUI_SIZE_RE.fullmatch(size):
+        raise RunError(
+            "invalid_config",
+            "runs.gui.size must be a screen size like 1280x800, from 100 to 9999 "
+            "pixels each way",
+        )
+    return GuiConfig(enabled=enabled, size=size)
+
+
 def _concurrency_limit(value: object, key: str) -> int:
     if (
         not isinstance(value, int)
@@ -446,16 +493,18 @@ def parse_runs_table(runs: object) -> dict[str, RepoConfig]:
         "turn_timeout",
         "webhooks",
         "max_concurrent",
+        "gui",
     }:
         raise RunError(
             "invalid_config",
             "[runs] may contain only turn_timeout, max_concurrent, [runs.repos], "
-            "[runs.egress], [runs.agents] and [runs.webhooks]",
+            "[runs.egress], [runs.agents], [runs.webhooks] and [runs.gui]",
         )
     parse_egress_table(runs)
     parse_webhooks_table(runs)
     parse_agents_table(runs)
     parse_turn_timeout(runs)
+    parse_gui_table(runs)
     _parse_max_concurrent(runs)
     if "repos" not in runs:
         raise RunError(
@@ -917,6 +966,7 @@ def load_host_config(layout: "RunsLayout") -> RunsConfig:
         agents=parse_agents_table(data["runs"]),
         webhooks=_webhooks(data["runs"]),
         max_concurrent=_parse_max_concurrent(data["runs"]),
+        gui=parse_gui_table(data["runs"]),
     )
 
 
@@ -965,6 +1015,7 @@ def load_local_config(
         agents=parse_agents_table(runs),
         webhooks=_webhooks(runs),
         max_concurrent=_parse_max_concurrent(runs),
+        gui=parse_gui_table(runs),
     )
 
 

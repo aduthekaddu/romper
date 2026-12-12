@@ -343,6 +343,35 @@ class DisplayManager:
         self.write_firewall()
         return record, True
 
+    def start_reserved(self, record: DisplaySession) -> DisplaySession:
+        """Start the unit of a display that is already reserved.
+
+        The record is read again under the lock and must still be the one the
+        caller holds, so a reservation that was released and taken again in
+        between starts nothing. It is the run path's half of `start`: no Xfce,
+        no stream, no firewall element.
+        """
+        with state_lock(self.directory):
+            path = self._path(record.display)
+            if not path.exists():
+                raise ValueError("display is no longer reserved")
+            if DisplaySession(**read_record(path)) != record:
+                raise ValueError("display is no longer the caller's reservation")
+            self._run("systemctl", "start", record.unit)
+            if self._state(record.unit) != "active":
+                raise ValueError("display unit did not stay active")
+            return record
+
+    def unit_invocation_id(self, unit: str) -> str:
+        """The invocation systemd started this unit with, which tells one run
+        of a unit from the next of the same name."""
+        value = self._run(
+            "systemctl", "show", "--property=InvocationID", "--value", unit
+        ).stdout.strip()
+        if not re.fullmatch(r"[0-9a-f]{32}", value):
+            raise ValueError("display unit has no invocation of its own")
+        return value
+
     def start(
         self, display: str | None = None, *, stream_port: int | None = None
     ) -> DisplaySession:

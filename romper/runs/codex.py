@@ -461,19 +461,22 @@ class CodexFixtureSession:
         sandbox: launcher.WorkerLaunch | None = None,
         startup_timeout: float = FIXTURE_TIMEOUT_SECONDS,
         thread_id: str | None = None,
+        display: launcher.DisplayLease | None = None,
     ) -> "CodexFixtureSession":
         """Launch the fixture, inside the sandbox when this root has one. The
         launcher owns how the process starts. This session owns the handshake
         and the turn, which read the same way either way.
 
         `thread_id` names the thread of a run that already has one, which this
-        session resumes instead of starting a new one."""
+        session resumes instead of starting a new one. `display` is the screen
+        a GUI run was given, which the launcher mounts into the sandbox."""
         proc = launcher.start_worker(
             script=ensure_codex_fixture_available(),
             worktree=worktree,
             home_dir=home_dir,
             lock_fd=lock_fd,
             sandbox=sandbox,
+            display=display,
         )
 
         reader: _FrameReader | None = None

@@ -7,14 +7,19 @@ attribute for each.
 
 import fcntl
 import os
+import stat
 import subprocess
+import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
+from romper import display
 from romper.runs import (
     DEFAULT_TURN_TIMEOUT_MINUTES,
+    GUI_UNAVAILABLE,
+    GuiConfig,
     RepoConfig,
     RunError,
     SandboxConfig,
@@ -46,6 +51,137 @@ SECONDS_PER_MINUTE = 60.0
 # denial romper owes a record goes through `record_approval`, which this never
 # touches, so no approval record can be dropped.
 MAX_TURN_EVENTS = 5000
+# How long a run's display has to make its socket and its cookie, and how
+# often that is asked. Xvfb with no desktop on it needs well under a second.
+DISPLAY_READY_SECONDS = 30.0
+DISPLAY_POLL_SECONDS = 0.05
+# Why a run that asked for a screen gets none: the display did not come up as
+# romper's own.
+DISPLAY_UNAVAILABLE = "display_unavailable"
+
+
+def display_manager() -> display.DisplayManager:
+    """The one allocator every display number on this host comes through. It is
+    a function so a test can hand the run path its own."""
+    return display.DisplayManager()
+
+
+def acquire_display(
+    layout: RunsLayout,
+    runs: store.RunStore,
+    *,
+    run_id: str,
+    gui: GuiConfig,
+) -> launcher.DisplayLease:
+    """Give this run a display of its own, and record it before it exists.
+
+    The order is the slice's invariant 3: reserve the number, write it and its
+    generation on the run's row, then start the display's unit. A crash at any
+    point leaves the next daemon a row that names exactly the display to
+    release. Nothing is returned until the display's single socket and single
+    cookie are there and belong to the run account, so no launch binds a path
+    somebody else created. `/tmp/.X11-unix` is world-writable on every host
+    romper runs on, which makes that an ownership check and no boundary.
+    """
+    if not gui.enabled:
+        raise RunError(
+            GUI_UNAVAILABLE, "this root gives no run a display of its own (runs.gui)"
+        )
+    manager = display_manager()
+    record = manager.reserve(
+        kind=display.RUN_KIND, env={"ROMPER_RUN_DISPLAY_SIZE": gui.size}
+    )
+    number = display.display_number(record.display)
+    try:
+        runs.record_display(run_id=run_id, display=number, generation=record.generation)
+        manager.start_reserved(record)
+        invocation_id = manager.unit_invocation_id(record.unit)
+        socket_path = manager.x11 / f"X{number}"
+        authority = Path(record.authority)
+        _wait_for_display(socket_path, authority)
+        _check_display_owner(layout, socket_path, authority)
+    except BaseException:
+        # No worker was given this display, so it goes back here rather than
+        # waiting for a settle to notice.
+        _stop_display(manager, number=number, generation=record.generation)
+        runs.clear_display(run_id=run_id, display=number, generation=record.generation)
+        raise
+    return launcher.DisplayLease(
+        display=number,
+        generation=record.generation,
+        socket=socket_path,
+        authority=authority,
+        invocation_id=invocation_id,
+    )
+
+
+def release_display(
+    runs: store.RunStore, *, run_id: str, number: int, generation: str
+) -> bool:
+    """Release the display this run holds, once.
+
+    The row is what says the run still holds it, so a second release finds
+    nothing to do and stops nothing. The display is stopped before the row is
+    cleared, and a stop that refuses because the display is already gone still
+    clears the row, so a row never keeps naming a number another run may hold
+    by now.
+    """
+    if not runs.holds_display(run_id=run_id, display=number, generation=generation):
+        return False
+    _stop_display(display_manager(), number=number, generation=generation)
+    return runs.clear_display(run_id=run_id, display=number, generation=generation)
+
+
+def _stop_display(manager, *, number: int, generation: str) -> None:
+    """Stop one run's display by its own number, generation and kind. A display
+    that is already gone, or that belongs to somebody else by now, is left
+    alone: the caller's row is cleared either way."""
+    try:
+        manager.stop(
+            f":{number}", expected_generation=generation, kind=display.RUN_KIND
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
+def _wait_for_display(socket_path: Path, authority: Path) -> None:
+    """Wait for the display's unit to make its socket and its cookie."""
+    deadline = time.monotonic() + DISPLAY_READY_SECONDS
+    while time.monotonic() < deadline:
+        if socket_path.exists() and authority.exists():
+            return
+        time.sleep(DISPLAY_POLL_SECONDS)
+    raise RunError(
+        DISPLAY_UNAVAILABLE,
+        "the run display did not make its socket and its cookie in time",
+    )
+
+
+def _check_display_owner(
+    layout: RunsLayout, socket_path: Path, authority: Path
+) -> None:
+    """Refuse a socket or a cookie that is not the run account's own."""
+    for path, kind in ((socket_path, "socket"), (authority, "cookie")):
+        try:
+            fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+        except OSError:
+            raise RunError(
+                DISPLAY_UNAVAILABLE, f"the run display's {kind} could not be opened"
+            ) from None
+        try:
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+        wrong = (
+            not stat.S_ISSOCK(info.st_mode)
+            if kind == "socket"
+            else not stat.S_ISREG(info.st_mode) or bool(info.st_mode & 0o022)
+        )
+        if wrong or info.st_uid != layout.worker_uid:
+            raise RunError(
+                DISPLAY_UNAVAILABLE,
+                f"the run display's {kind} is not one its own unit made",
+            )
 
 
 class LaunchFailed(Exception):
@@ -205,6 +341,7 @@ def drive_turn(
     stopping: Callable[[], bool] | None = None,
     stop_lock: AbstractContextManager[bool] | None = None,
     turn_timeout: int = DEFAULT_TURN_TIMEOUT_MINUTES,
+    screen: launcher.DisplayLease | None = None,
 ) -> str:
     """Run the fixture turn, polling for a stop, an interrupt and the turn's
     timeout, then snapshot and settle.
@@ -248,6 +385,7 @@ def drive_turn(
             lock_fd=lock_fd,
             sandbox=launch,
             thread_id=thread_id,
+            display=screen,
         )
         if scope is not None:
             # The worker answered its first frame, so systemd-run has started
@@ -445,6 +583,7 @@ def drive_claimed_run(
     stopping: Callable[[], bool] | None = None,
     stop_lock: AbstractContextManager[bool] | None = None,
     turn_timeout: int = DEFAULT_TURN_TIMEOUT_MINUTES,
+    gui: GuiConfig | None = None,
 ) -> None:
     """Build a claimed run's workspace, then drive its turns: the claimed
     one, and each turn queued behind it, on the checkout the turn before it
@@ -454,6 +593,7 @@ def drive_claimed_run(
     clock = MonotonicClock()
     run_dir_fd: int | None = None
     lock_fd: int | None = None
+    screen: launcher.DisplayLease | None = None
     try:
         # Stored values are parsed here, inside the handler, so a bad one
         # settles the run failed instead of ending the thread.
@@ -503,6 +643,21 @@ def drive_claimed_run(
             # read (A3).
             layout.give_worker_dirs(run_dir_fd, run_dir)
         runs.mark_worktree_ready(claim.run_id)
+        if claim.gui:
+            # A screen is the host's to give: it is a systemd unit running as
+            # the run account, which a local root has neither of. Both
+            # refusals are the one the caller asked with.
+            if layout.mode is RunsMode.LOCAL:
+                raise RunError(
+                    GUI_UNAVAILABLE,
+                    "a local root has no display unit to give a run (runs.gui)",
+                )
+            screen = acquire_display(
+                layout,
+                runs,
+                run_id=claim.run_id,
+                gui=GuiConfig() if gui is None else gui,
+            )
         while True:
             # No worker starts once the daemon is stopping: the run then has a
             # ready worktree and no worker, which the table settles
@@ -544,6 +699,7 @@ def drive_claimed_run(
                 stopping=stopping,
                 stop_lock=stop_lock,
                 turn_timeout=turn_timeout,
+                screen=screen,
             )
             if settled != RunState.STARTING:
                 return
@@ -573,6 +729,16 @@ def drive_claimed_run(
         fail_run(runs, claim.run_id, claim.turn_id, "run_failed", clock)
         raise
     finally:
+        if screen is not None:
+            # No worker of this run can start again under this claim, so the
+            # display goes back now. A release the row says has happened
+            # already stops nothing.
+            release_display(
+                runs,
+                run_id=claim.run_id,
+                number=screen.display,
+                generation=screen.generation,
+            )
         if lock_fd is not None:
             os.close(lock_fd)
         if run_dir_fd is not None:

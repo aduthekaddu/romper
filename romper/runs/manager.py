@@ -163,6 +163,7 @@ class LocalRunManager:
         audit_time: str,
         idempotency_key: str | None,
         actor: str,
+        gui: bool = False,
     ) -> Created:
         """Return the run this create owns: a new queued row, or the run an
         identical request this actor already claimed."""
@@ -198,6 +199,7 @@ class LocalRunManager:
             base_sha=base_sha,
             created_at=clock.now(),
             prompt_digest=prompt_digest,
+            gui=gui,
             idempotency_key=idempotency_key,
             request_sha256=request_sha256,
             actor=actor,
@@ -224,6 +226,7 @@ class LocalRunManager:
         idempotency_key: str | None,
         wait: bool,
         actor: str,
+        gui: bool = False,
     ) -> Created:
         """Queue the run for the daemon that serves this root. With no daemon
         there is no owner, so the run is refused and nothing is stored."""
@@ -235,6 +238,7 @@ class LocalRunManager:
             audit_time=audit_time,
             idempotency_key=idempotency_key,
             actor=actor,
+            gui=gui,
         )
         if wait:
             return Created(
