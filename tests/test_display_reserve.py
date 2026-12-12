@@ -244,7 +244,7 @@ def test_a_stop_rewrites_the_port_set_past_a_record_it_cannot_read(manager):
     manager.stop(":78")
 
     assert manager.runner.stopped() == [
-        "romper-display-stream@78.service",
+        f"romper-display-stream@{78}.service",
         display_unit(":78"),
     ]
     assert not (manager.directory / "78.json").exists()
