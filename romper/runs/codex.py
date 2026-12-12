@@ -46,7 +46,7 @@ CANCEL_GRACE_SECONDS = 10.0
 EXIT_GRACE_SECONDS = 10.0
 GROUP_TERM_GRACE_SECONDS = 2.0
 GROUP_REAP_TIMEOUT_SECONDS = 3.0
-STOP_POLL_INTERVAL_SECONDS = 0.05
+STOP_POLL_INTERVAL_SECONDS = 0.1
 # What one turn's worker may send, and what it may be sent (C19). Each bound
 # is a module attribute, so the fault driver scales it down and no test waits
 # for a real one. There is no bound on how many frames a turn may send: the
@@ -266,6 +266,7 @@ class _FrameReader:
         # on what one turn may read.
         self.bytes_read = 0
         self.frames_read = 0
+        self._next_poll = time.monotonic() + STOP_POLL_INTERVAL_SECONDS
         self._selector = selectors.DefaultSelector()
         self._selector.register(stdout_fd, selectors.EVENT_READ)
 
@@ -281,9 +282,14 @@ class _FrameReader:
         deadline: float,
         *,
         on_poll: Callable[[], bool] | None = None,
-        poll_interval: float = STOP_POLL_INTERVAL_SECONDS,
     ) -> dict[str, object] | None:
         while True:
+            now = time.monotonic()
+            if on_poll is not None and self._next_poll <= now < deadline:
+                self._next_poll = now + STOP_POLL_INTERVAL_SECONDS
+                if on_poll():
+                    return None
+                now = time.monotonic()
             # The line's own length decides, so where its end falls inside a
             # chunk changes nothing: a line romper has read past the limit is
             # refused whether its newline has arrived or not.
@@ -302,14 +308,14 @@ class _FrameReader:
                 raise RunError(
                     WORKER_PROTOCOL_ERROR, "codex fixture sent a line past the limit"
                 )
-            remaining = deadline - time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 raise RunError("worker_timeout", "codex fixture timed out")
-            wait_seconds = min(remaining, poll_interval) if on_poll else remaining
+            wait_seconds = remaining
+            if on_poll is not None:
+                wait_seconds = min(remaining, max(0.0, self._next_poll - now))
             events = self._selector.select(timeout=wait_seconds)
             if not events:
-                if on_poll is not None and on_poll():
-                    return None
                 continue
             try:
                 chunk = os.read(self._fd, READ_CHUNK_BYTES)
@@ -717,10 +723,10 @@ class CodexSession:
         on_started: Callable[[], None] | None = None,
         on_request: Callable[[dict[str, object]], None] | None = None,
         on_usage: Callable[[usage.Advance | usage.Fault], None] | None = None,
-        read_control: Callable[[], Control] | None = None,
+        read_control: Callable[[], tuple[Control, int | None]] | None = None,
         check_egress: Callable[[], None] | None = None,
         should_abandon: Callable[[], bool] | None = None,
-        claim_steer: Callable[[], tuple[int, str] | None] | None = None,
+        claim_steer: Callable[[int], str | None] | None = None,
         on_steer: Callable[[int, str | None], None] | None = None,
         idle_timeout: float = FIXTURE_TIMEOUT_SECONDS,
         turn_timeout: float | None = None,
@@ -740,10 +746,9 @@ class CodexSession:
         the baseline live in the `TurnUsage` built here, so they last exactly
         as long as the turn does.
 
-        While the turn runs and no cancel is wanted, each idle poll asks
-        `claim_steer` for a steer the store has already marked sent and
-        writes it as `turn/steer`; `on_steer` gets each reply, with None for
-        delivered or the code it was rejected with.
+        When the control read finds a pending steer, `claim_steer` marks it
+        sent and returns its prompt. The driver writes it as `turn/steer`;
+        `on_steer` gets each reply, with None for delivered or the rejection code.
 
         Each poll asks `check_egress` whether the rules this worker's traffic
         is judged by are still the ones romper wrote. It raises when they are
@@ -755,6 +760,8 @@ class CodexSession:
         that does not end the turn within the grace is left for the caller to
         stop, with `escalated` set. Returns how the turn ended: the timeout
         when the driver decided it, else the worker's own report.
+        During cancellation, a `store_unavailable` control read waits for the
+        next poll. The settle reads the stored control state again.
 
         `idle_timeout` is how long the worker may say nothing before its turn
         fails `worker_timeout`. It bounds one read, not the whole turn:
@@ -772,15 +779,14 @@ class CodexSession:
                 raise WorkerAbandoned("the run daemon is shutting down")
             return False
 
-        def send_steers() -> None:
+        def send_steer(seq: int) -> None:
             """D5: the claim commits first, then the frame goes out, so a
             steer is written at most once."""
             if claim_steer is None or self.turn_id is None:
                 return
-            claimed = claim_steer()
-            if claimed is None:
+            text = claim_steer(seq)
+            if text is None:
                 return
-            seq, text = claimed
             steers_sent[STEER_ID_BASE + seq] = seq
             _send_frame(
                 self.writer,
@@ -796,24 +802,6 @@ class CodexSession:
                 },
             )
 
-        timed_out = False
-        next_control_read = 0.0
-
-        def cancel_asked() -> bool:
-            """The driver's own decisions, then at most one control read per
-            poll interval, so a worker that floods frames is read between
-            them without a store read per frame."""
-            nonlocal timed_out, next_control_read
-            if not timed_out and turn_timed_out(started, turn_timeout):
-                timed_out = True
-            if timed_out:
-                return True
-            now = time.monotonic()
-            if read_control is None or now < next_control_read:
-                return False
-            next_control_read = now + STOP_POLL_INTERVAL_SECONDS
-            return read_control() is not Control.RUN
-
         def egress_poll() -> None:
             """The one place the egress check is asked from. The caller bounds
             how often it reads the kernel, so this asks on every frame and
@@ -823,26 +811,30 @@ class CodexSession:
             if check_egress is not None:
                 check_egress()
 
+        operator_control = Control.RUN
+        timed_out = False
+
         def control_poll() -> bool:
+            nonlocal operator_control, timed_out
             abandon_poll()
             self.writer.pump()
             egress_poll()
-            if cancel_asked():
+            steer_seq = None
+            if read_control is not None and operator_control is not Control.STOP:
+                try:
+                    operator_control, steer_seq = read_control()
+                except RunError as error:
+                    if not cancel_wanted or error.code != "store_unavailable":
+                        raise
+            if cancel_wanted:
+                return False
+            timed_out = turn_timed_out(started, turn_timeout)
+            if timed_out or operator_control is not Control.RUN:
                 return True
-            send_steers()
+            if steer_seq is not None:
+                send_steer(steer_seq)
             return False
 
-        def cancelled_poll() -> bool:
-            abandon_poll()
-            self.writer.pump()
-            egress_poll()
-            return False
-
-        # While the turn runs, a poll watches for a stop, an interrupt, the
-        # timeout, a shutdown, frames still to go out and steers to send.
-        # After a cancel, the shutdown and the frames still to go out are
-        # left: the interrupt is one of them.
-        running_poll: Callable[[], bool] = control_poll
         started = time.monotonic()
         abandon_poll()
         # A stop that is already pending still sends the turn: the run's
@@ -981,13 +973,8 @@ class CodexSession:
             # egress check is asked from here too.
             self.writer.pump()
             egress_poll()
-            if not cancel_wanted and cancel_asked():
-                _want_cancel()
             try:
-                frame = self.reader.read_frame(
-                    read_deadline(),
-                    on_poll=running_poll if not cancel_wanted else cancelled_poll,
-                )
+                frame = self.reader.read_frame(read_deadline(), on_poll=control_poll)
             except RunError as error:
                 if not (
                     cancel_wanted

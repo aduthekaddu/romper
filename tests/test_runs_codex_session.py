@@ -9,14 +9,18 @@ reaping this session does reaches that worker's group alone.
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from test_runs_store_reads import _running
+from test_runs_transitions import _store
 
-from romper.runs import RunError
+from romper.runs import RunError, codex
 from romper.runs.codex import (
     TURN_START_ID,
     CodexSession,
@@ -222,6 +226,76 @@ def _run(
         idle_timeout=idle_timeout,
         turn_timeout=turn_timeout,
     )
+
+
+def test_a_held_worker_polls_every_100_ms(monkeypatch) -> None:
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(codex, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    read_fd, write_fd = os.pipe()
+    reader = _FrameReader(read_fd)
+    polls: list[float] = []
+
+    def wait(timeout: float) -> list:
+        clock.now += timeout
+        return []
+
+    def poll() -> bool:
+        polls.append(clock.now)
+        return len(polls) == 3
+
+    try:
+        monkeypatch.setattr(reader._selector, "select", wait)
+        assert reader.read_frame(1.0, on_poll=poll) is None
+    finally:
+        reader.close()
+        os.close(read_fd)
+        os.close(write_fd)
+    assert polls == pytest.approx([0.1, 0.2, 0.3])
+
+
+def test_a_held_turn_opens_one_store_connection_per_poll(
+    scripted_worker, tmp_path: Path, monkeypatch
+) -> None:
+    worker = scripted_worker(
+        [_send(_started()), _sleep(0.6), *(_send(frame) for frame in _completed())]
+    )
+    layout, runs = _store(tmp_path)
+    run_id = "heldworkerpoll"
+    original_connect = sqlite3.connect
+    original_read_frame = worker.session.reader.read_frame
+    connections = 0
+    connections_per_poll: list[int] = []
+
+    def connect(*args, **kwargs):
+        nonlocal connections
+        connections += 1
+        return original_connect(*args, **kwargs)
+
+    def read_frame(deadline, *, on_poll):
+        def count_poll():
+            before = connections
+            result = on_poll()
+            connections_per_poll.append(connections - before)
+            return result
+
+        return original_read_frame(deadline, on_poll=count_poll)
+
+    try:
+        _running(runs, layout, run_id)
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        monkeypatch.setattr(worker.session.reader, "read_frame", read_frame)
+        outcome = worker.session.run_turn(
+            prompt="scripted prompt",
+            on_event=lambda *_: None,
+            read_control=lambda: runs.read_control(run_id),
+            claim_steer=lambda seq: runs.claim_steer(run_id=run_id, seq=seq),
+        )
+    finally:
+        layout.close()
+
+    assert outcome is TurnOutcome.COMPLETED
+    assert len(connections_per_poll) >= 2
+    assert set(connections_per_poll) == {1}, connections_per_poll
 
 
 def test_a_reporting_worker_runs_past_the_idle_bound(scripted_worker) -> None:

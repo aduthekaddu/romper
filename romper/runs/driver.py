@@ -367,15 +367,6 @@ def drive_turn(
                 payload={"turn_seq": turn_seq, **payload},
             )
 
-        def claim_steer() -> tuple[int, str] | None:
-            # D5: read, then claim. A stop or an interrupt that settles the
-            # steer in between makes the claim match nothing.
-            seq = runs.next_pending_steer(run_id)
-            if seq is None:
-                return None
-            text = runs.claim_steer(run_id=run_id, seq=seq)
-            return None if text is None else (seq, text)
-
         def settle_steer(seq: int, code: str | None) -> None:
             runs.settle_steer(run_id=run_id, seq=seq, code=code, settled_at=clock.now())
 
@@ -391,7 +382,7 @@ def drive_turn(
                 None if egress_watch is None else egress.EgressPoll(egress_watch)
             ),
             should_abandon=stopping,
-            claim_steer=claim_steer,
+            claim_steer=lambda seq: runs.claim_steer(run_id=run_id, seq=seq),
             on_steer=settle_steer,
             idle_timeout=(
                 codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS
