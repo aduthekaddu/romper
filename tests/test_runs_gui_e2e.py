@@ -442,6 +442,9 @@ def test_a_launch_is_held_to_the_socket_and_cookie_it_checked(
     listener.bind(str(socket_path))
     listener.listen(1)
     displays.sockets.append(listener)
+    # The helper removes the old cookie before it writes a new one, so a
+    # restarted unit leaves another file under the same name.
+    Path(lease.authority).unlink()
     Path(lease.authority).write_bytes(b"another unit's cookie")
     assert socket_path.stat().st_ino != first
 
@@ -830,19 +833,23 @@ def _in_sandbox(bwrap: Path, lease: DisplayLease, argv: list[str]):
             text=True,
             timeout=CLI_TIMEOUT_SECONDS,
             check=False,
-            pass_fds=(cookie_fd,),
+            pass_fds=(cookie_fd, *launcher._leased_fds(lease)),
         )
     finally:
         os.close(cookie_fd)
 
 
 def _lease(screen: Screen) -> DisplayLease:
+    """The lease a daemon would hand a launch of this display, with the two
+    descriptors its acquire checks. The test closes it."""
     return DisplayLease(
         display=screen.number,
         generation="c" * 32,
         socket=screen.socket,
         authority=screen.authority,
         invocation_id="d" * 32,
+        socket_fd=os.open(screen.socket, os.O_PATH | os.O_NOFOLLOW),
+        authority_fd=os.open(screen.authority, os.O_RDONLY | os.O_NOFOLLOW),
     )
 
 
@@ -860,16 +867,21 @@ def bwrap() -> Path:
 
 def test_gui_worker_connects_to_its_own_display(bwrap, screen) -> None:
     mine = screen()
-    result = _in_sandbox(bwrap, _lease(mine), ["/usr/bin/xdpyinfo"])
+    lease = _lease(mine)
+    try:
+        result = _in_sandbox(bwrap, lease, ["/usr/bin/xdpyinfo"])
+    finally:
+        lease.close()
     assert result.returncode == 0, result.stderr
     assert "dimensions:" in result.stdout
     assert f":{mine.number}" in result.stdout
 
 
-def test_gui_worker_cannot_reach_a_sibling_display(bwrap, screen) -> None:
+def test_gui_worker_cannot_reach_a_sibling_display(bwrap, screen, request) -> None:
     mine = screen()
     sibling = screen()
     lease = _lease(mine)
+    request.addfinalizer(lease.close)
     control = _in_sandbox(bwrap, lease, ["/usr/bin/xdpyinfo"])
     assert control.returncode == 0, control.stderr
 

@@ -92,6 +92,11 @@ def acquire_display(
     cookie are there and belong to the run account, so no launch binds a path
     somebody else created. `/tmp/.X11-unix` is world-writable on every host
     romper runs on, which makes that an ownership check and no boundary.
+
+    The lease keeps the two descriptors that check opened, and every launch of
+    this run binds and reads those, so a unit replaced after the check cannot
+    put another socket or another cookie in a worker's reach. The run closes
+    the lease once its display is released.
     """
     if not gui.enabled:
         raise RunError(
@@ -109,7 +114,7 @@ def acquire_display(
         socket_path = manager.x11 / f"X{number}"
         authority = Path(record.authority)
         _wait_for_display(socket_path, authority)
-        _check_display_owner(layout, socket_path, authority)
+        socket_fd, authority_fd = _check_display_owner(layout, socket_path, authority)
     except BaseException:
         # No worker was given this display, so it goes back here rather than
         # waiting for a settle to notice. A stop that did not take leaves the
@@ -125,6 +130,8 @@ def acquire_display(
         socket=socket_path,
         authority=authority,
         invocation_id=invocation_id,
+        socket_fd=socket_fd,
+        authority_fd=authority_fd,
     )
 
 
@@ -214,29 +221,43 @@ def _wait_for_display(socket_path: Path, authority: Path) -> None:
 
 def _check_display_owner(
     layout: RunsLayout, socket_path: Path, authority: Path
-) -> None:
-    """Refuse a socket or a cookie that is not the run account's own."""
-    for path, kind in ((socket_path, "socket"), (authority, "cookie")):
-        try:
-            fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
-        except OSError:
-            raise RunError(
-                DISPLAY_UNAVAILABLE, f"the run display's {kind} could not be opened"
-            ) from None
-        try:
+) -> tuple[int, int]:
+    """Refuse a socket or a cookie that is not the run account's own, and keep
+    the two descriptors that were checked.
+
+    The caller holds them for the run's life, so every launch binds and reads
+    exactly what was checked here. A socket cannot be opened for reading, so
+    its descriptor is `O_PATH`, which is all a bind mount needs; the cookie is
+    opened for reading, because its bytes are what a launch copies.
+    """
+    opened: list[int] = []
+    try:
+        for path, kind in ((socket_path, "socket"), (authority, "cookie")):
+            flags = os.O_PATH if kind == "socket" else os.O_RDONLY
+            try:
+                fd = os.open(path, flags | os.O_NOFOLLOW)
+            except OSError:
+                raise RunError(
+                    DISPLAY_UNAVAILABLE, f"the run display's {kind} could not be opened"
+                ) from None
+            opened.append(fd)
             info = os.fstat(fd)
-        finally:
-            os.close(fd)
-        wrong = (
-            not stat.S_ISSOCK(info.st_mode)
-            if kind == "socket"
-            else not stat.S_ISREG(info.st_mode) or bool(info.st_mode & 0o022)
-        )
-        if wrong or info.st_uid != layout.worker_uid:
-            raise RunError(
-                DISPLAY_UNAVAILABLE,
-                f"the run display's {kind} is not one its own unit made",
+            wrong = (
+                not stat.S_ISSOCK(info.st_mode)
+                if kind == "socket"
+                else not stat.S_ISREG(info.st_mode) or bool(info.st_mode & 0o022)
             )
+            if wrong or info.st_uid != layout.worker_uid:
+                raise RunError(
+                    DISPLAY_UNAVAILABLE,
+                    f"the run display's {kind} is not one its own unit made",
+                )
+    except BaseException:
+        for fd in opened:
+            os.close(fd)
+        raise
+    socket_fd, authority_fd = opened
+    return socket_fd, authority_fd
 
 
 class LaunchFailed(Exception):
@@ -843,13 +864,17 @@ def drive_claimed_run(
         if screen is not None:
             # No worker of this run can start again under this claim, so the
             # display goes back now. A release the row says has happened
-            # already stops nothing.
-            release_display(
-                runs,
-                run_id=claim.run_id,
-                number=screen.display,
-                generation=screen.generation,
-            )
+            # already stops nothing. The lease's own descriptors go with it:
+            # no launch of this run can use them again.
+            try:
+                release_display(
+                    runs,
+                    run_id=claim.run_id,
+                    number=screen.display,
+                    generation=screen.generation,
+                )
+            finally:
+                screen.close()
         if lock_fd is not None:
             os.close(lock_fd)
         if run_dir_fd is not None:
