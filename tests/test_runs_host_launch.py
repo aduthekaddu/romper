@@ -45,6 +45,7 @@ from romper.runs import (
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.layout import HOME, WORKTREE, RunsLayout
 from romper.runs.store import RunStore
+from romper.runs.transitions import TurnOutcome
 
 FIXTURE = Path("/opt/romper/tools/fixture/codex_fixture.py")
 WALKER = Path("/opt/romper/tools/walker/_snapshot_walker.py")
@@ -480,6 +481,99 @@ def test_launch_failure_with_an_undrained_scope_never_captures_the_checkout(
             False,
         )
         assert runs.active_counts() == {"codex": 1}
+    finally:
+        layout.close()
+
+
+class _StubProc:
+    """A launcher handle that has already exited."""
+
+    def poll(self) -> int:
+        return 0
+
+
+class _StubSession:
+    """A worker session that starts, says nothing, and fails its own close."""
+
+    proc = _StubProc()
+
+    def run_turn(self, **kwargs: object) -> TurnOutcome:
+        return TurnOutcome.COMPLETED
+
+    def verify_exited(self) -> None:
+        return None
+
+    def worker_counts(self) -> None:
+        return None
+
+    def close(self) -> None:
+        raise OSError("synthetic close fault")
+
+
+class _StubAdapter:
+    def check_available(self, spec: object) -> None:
+        return None
+
+    def session(self, spec: object, context: object) -> _StubSession:
+        return _StubSession()
+
+
+@pytest.mark.parametrize("fault", ["launch", "close", "drain"])
+def test_a_turn_that_cannot_prove_its_worker_gone_keeps_the_agents_slot(
+    tmp_path: Path, unchecked_launch: None, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """Every exit holds the run's slot unless this turn's own drain proved the
+    worker gone.
+
+    The three faults are the three ways out of the drive block that are not a
+    `RunError`, so none of them reaches the undrained-scope failure: one from
+    the launch, one from the teardown's own close, and one from the drain
+    itself. None may free the slot while a process of the run can still be
+    alive, because the next claim would then start a second worker of that
+    agent beside it. The close fault also has to leave the drain run: it is
+    the only thing that stops the scope.
+    """
+    root = _host_root(tmp_path)
+    repo, base_sha = _seeded_repo(root)
+    layout = _host_layout(root)
+    run_id = f"hostproof{fault}"
+    drains: list[str] = []
+
+    def undrained(*args: object) -> str:
+        drains.append("asked")
+        return "still populated"
+
+    def refuse_drain(*args: object) -> str:
+        drains.append("asked")
+        raise OSError("synthetic drain fault")
+
+    def refuse_launch(*args: object, **kwargs: object) -> None:
+        raise OSError("synthetic launch fault")
+
+    def fail_launch(*args: object, **kwargs: object) -> None:
+        raise RunError("worker_failed", "synthetic launch failure")
+
+    monkeypatch.setattr(
+        driver, "drain_scope", refuse_drain if fault == "drain" else undrained
+    )
+    if fault == "launch":
+        monkeypatch.setattr(launcher, "host_launch", refuse_launch)
+    elif fault == "close":
+        monkeypatch.setattr(launcher, "host_launch", lambda *args, **kwargs: None)
+        monkeypatch.setattr(driver, "adapter_for", lambda spec: _StubAdapter())
+    else:
+        monkeypatch.setattr(launcher, "host_launch", fail_launch)
+    try:
+        claim = _queued_host_run(layout, run_id, base_sha)
+        with pytest.raises(OSError):
+            driver.drive_claimed_run(
+                layout, RepoConfig(slug="scratch", path=repo, base_ref=BASE_REF), claim
+            )
+        runs = RunStore(layout)
+        assert drains == ["asked"], "the drain runs on every way out"
+        assert _finished_reasons(runs, run_id) == ["run_failed"]
+        assert runs.show_run(run_id)["state"] == "failed"
+        assert runs.active_counts() == {"codex": 1}, "the slot is held"
     finally:
         layout.close()
 
