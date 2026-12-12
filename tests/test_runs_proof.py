@@ -594,3 +594,34 @@ def test_denial_probe_fails_when_the_target_is_reachable(case):
 
     verdicts = {check.name: check.verdict for check in report.checks}
     assert verdicts[f"{family} {reached}"] is runs_smoke.Verdict.FAIL
+
+
+@pytest.mark.parametrize(
+    ("records", "verdict"),
+    [
+        ([], "INCONCLUSIVE"),
+        ([{"id": "desk-1", "state": "recording"}], "INCONCLUSIVE"),
+        ([{"id": "desk-1", "state": "complete"}], "PASS"),
+        (
+            [{"id": "desk-1", "state": "complete"}, {"id": "a1", "state": "complete"}],
+            "FAIL",
+        ),
+    ],
+)
+def test_web_recordings_denial_needs_a_desktop_recording_control(records, verdict):
+    import json
+
+    import runs_smoke
+
+    complete = {r["id"] for r in records if r["state"] == "complete"}
+
+    def web_get(path):
+        if path.endswith(".mp4"):
+            return (200 if path.rsplit("/", 1)[1][:-4] in complete else 404), ""
+        return 200, json.dumps(records)
+
+    report = runs_smoke.Report()
+
+    # The run's artifact "a1" is absent in the first three; only a desktop
+    # recording the pages show and serve makes that absence a PASS.
+    assert runs_smoke.web_phase(web_get, "a1", report) is runs_smoke.Verdict[verdict]
