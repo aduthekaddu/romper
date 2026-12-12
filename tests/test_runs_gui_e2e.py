@@ -104,6 +104,9 @@ class FakeDisplays:
     def records(self, kind):
         return [one for one in self.sessions.values() if one.kind == kind]
 
+    def record(self, display):
+        return self.sessions.get(display)
+
     def start_reserved(self, record):
         self.calls.append(("start", record.display))
         if self.on_start is not None:
@@ -752,6 +755,48 @@ def test_one_record_the_start_cannot_read_keeps_no_other_orphan(
     # there to be read by a start that can. Every other record has gone.
     assert sorted(p.name for p in manager.directory.glob("*.json")) == ["78.json"]
     assert path.is_file()
+
+
+def test_a_release_reads_its_own_displays_record_and_no_other(host_displays) -> None:
+    """A release is decided by the record of the display it holds.
+
+    The row is cleared only once that one record no longer names this run's
+    display, so a record of another number that nothing can read decides
+    nothing here, and this run's own unreadable record keeps its row for the
+    next start (B9).
+    """
+    from romper.runs import driver
+
+    layout, runs, manager, _ = host_displays
+    run_id = _claimed_gui_run(layout, runs)
+    # The state an acquire leaves: the record is the lease, and the row names
+    # it. The unit start is the fixture's stand-in systemd, as the release is.
+    mine = manager.reserve(kind=display_module.RUN_KIND)
+    number = display_module.display_number(mine.display)
+    runs.record_display(run_id=run_id, display=number, generation=mine.generation)
+    manager.start_reserved(mine)
+    stranger = manager.reserve(kind=display_module.RUN_KIND)
+    assert (mine.display, stranger.display) == (":78", ":79")
+    (manager.directory / "79.json").write_text("{not json")
+
+    # This run's own record is damaged too: the stop runs, but nothing proves
+    # the display is gone, so the row still names exactly what to stop.
+    own = manager.directory / "78.json"
+    kept = own.read_text()
+    own.write_text("{not json")
+    assert not driver.release_display(
+        runs, run_id=run_id, number=number, generation=mine.generation
+    )
+    assert _row(runs, run_id) == (1, 78, mine.generation)
+
+    # With its own record readable again, the stranger's damaged record still
+    # decides nothing: the release reads one file.
+    own.write_text(kept)
+    assert driver.release_display(
+        runs, run_id=run_id, number=number, generation=mine.generation
+    )
+    assert _row(runs, run_id) == (1, None, None)
+    assert sorted(path.name for path in manager.directory.glob("*.json")) == ["79.json"]
 
 
 def test_a_local_root_releases_no_display_record(host_displays, tmp_path) -> None:

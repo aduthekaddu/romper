@@ -183,11 +183,13 @@ def _stop_display(manager, *, number: int, generation: str) -> bool:
     The record is the decision, not the exception: the allocator removes a
     display's record only after its `systemctl stop` returns, and it refuses
     before it stops anything when the record is missing or names another
-    generation or kind. So a display is gone for this caller when no run
-    record names this number and this generation any more, whether this call
+    generation or kind. So a display is gone for this caller when this
+    number's own record no longer names this run's display, whether this call
     stopped it, somebody else already had, or it was superseded. A stop that
-    could not be completed, and a record this manager cannot read at all,
-    answer False: the caller keeps whatever asks for the stop again.
+    could not be completed, and this number's own record read as bytes,
+    fields or a number this host cannot read, answer False: the caller keeps
+    whatever asks for the stop again, and no other display's lease is decided
+    by this one's record (B9).
     """
     try:
         manager.stop(
@@ -196,14 +198,14 @@ def _stop_display(manager, *, number: int, generation: str) -> bool:
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     try:
-        held = manager.records(display.RUN_KIND)
-    except (OSError, ValueError, subprocess.SubprocessError):
+        held = manager.record(f":{number}")
+        return (
+            held is None
+            or held.kind != display.RUN_KIND
+            or held.generation != generation
+        )
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
         return False
-    return not any(
-        display.display_number(record.display) == number
-        and record.generation == generation
-        for record in held
-    )
 
 
 def _wait_for_display(socket_path: Path, authority: Path) -> None:
