@@ -31,6 +31,39 @@ def test_driver_covers_every_mcp_tool_and_rest_route(monkeypatch):
     }
 
 
+def test_driver_covers_every_run_subcommand_or_names_its_reason(monkeypatch):
+    import argparse
+
+    import runs_smoke
+
+    from romper.commands import run as run_command
+
+    assert runs_smoke.command_gaps() == []
+
+    register = run_command.register
+
+    def with_publish(subparsers):
+        register(subparsers)
+        actions = next(
+            action
+            for action in subparsers.choices["run"]._actions
+            if isinstance(action, argparse._SubParsersAction)
+        )
+        actions.add_parser("publish")
+
+    monkeypatch.setattr(run_command, "register", with_publish)
+    monkeypatch.setitem(runs_smoke.COMMAND_SKIPS, "run serve enable", " ")
+    monkeypatch.setitem(runs_smoke.COMMAND_SKIPS, "run create", "also driven")
+    monkeypatch.setitem(runs_smoke.COMMAND_SKIPS, "run fly", "no such command")
+
+    assert set(runs_smoke.command_gaps()) == {
+        "command run publish has no step",
+        "command run serve enable is skipped with no reason",
+        "command run create is both driven and skipped",
+        "command run fly is named by the driver but not served",
+    }
+
+
 def test_driver_expects_every_canonical_event_type(monkeypatch):
     import runs_smoke
 
