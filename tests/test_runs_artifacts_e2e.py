@@ -781,7 +781,7 @@ def test_the_media_type_comes_from_the_fixed_table(gui_store) -> None:
             artifacts.recorder_unit(bad)
 
 
-def test_the_gui_table_takes_a_recording_cap(runs_env: LocalRunsEnv) -> None:
+def test_the_gui_table_takes_a_recording_cap() -> None:
     """The one bound an operator sets on a recording's length."""
     from romper.runs import parse_gui_table, parse_runs_table
 

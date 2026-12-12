@@ -143,7 +143,14 @@ def displays(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def runs_env(unserved_runs_env: LocalRunsEnv) -> LocalRunsEnv:
+def gui_runs_env(unserved_runs_env: LocalRunsEnv) -> LocalRunsEnv:
+    """A root with no daemon, whose base is the scratch repository's own head.
+
+    The name is its own because another test module registers this one in
+    `pytest_plugins`, which makes every fixture here session-wide: `runs_env`
+    would then take the name of the core module's served root and hand every
+    later test a root with no daemon.
+    """
     env = unserved_runs_env
     base_sha = _run_git(
         env.scratch_repo, "rev-parse", "HEAD", ceiling=env.local_root
@@ -152,12 +159,12 @@ def runs_env(unserved_runs_env: LocalRunsEnv) -> LocalRunsEnv:
 
 
 @pytest.fixture
-def gui_store(runs_env: LocalRunsEnv):
-    layout = RunsLayout.local(runs_env.local_root)
+def gui_store(gui_runs_env: LocalRunsEnv):
+    layout = RunsLayout.local(gui_runs_env.local_root)
     runs = RunStore(layout)
     runs.prepare_store()
     try:
-        yield layout, runs, runs_env
+        yield layout, runs, gui_runs_env
     finally:
         layout.close()
 
@@ -228,20 +235,20 @@ def test_the_gui_table_is_off_by_default_and_checks_its_keys() -> None:
 
 
 def test_gui_run_without_the_config_gate_refuses_gui_unavailable(
-    runs_env: LocalRunsEnv,
+    gui_runs_env: LocalRunsEnv,
 ) -> None:
     """A screen is a second kind of resource on the host, so the request alone
     is not enough: a root that never configured one refuses before anything is
     stored or audited as a create."""
-    refused = _create_gui(runs_env)
+    refused = _create_gui(gui_runs_env)
     assert refused["error"] == "gui_unavailable", refused
-    audit = runs_env.audit_log.read_text(encoding="utf-8")
+    audit = gui_runs_env.audit_log.read_text(encoding="utf-8")
     assert "gui_unavailable" in audit
     assert '"outcome":"denied"' in audit
-    _enable_gui(runs_env)
+    _enable_gui(gui_runs_env)
     # With the gate open the same request passes it and refuses for the only
     # other reason this root has: no daemon owns its runs.
-    assert _create_gui(runs_env)["error"] == "daemon_unavailable"
+    assert _create_gui(gui_runs_env)["error"] == "daemon_unavailable"
 
 
 def test_display_record_written_before_the_unit_starts(displays, gui_store) -> None:
