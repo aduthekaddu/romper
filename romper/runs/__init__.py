@@ -56,7 +56,6 @@ SHA256_RE = re.compile(r"[0-9a-f]{64}")
 BASE_REF_PREFIXES = ("refs/heads/", "refs/tags/")
 # The coding agents a run can name, and the workers one of them can run on:
 # romper's own bundled fixture, or the agent's real CLI.
-AGENTS = ("codex",)
 FIXTURE_WORKER = "fixture"
 CODEX_WORKER = "codex"
 CLI_WORKER = "cli"
@@ -406,7 +405,7 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
         raise RunError(
             "invalid_config", "[runs.agents] must declare at least one agent"
         )
-    from romper.runs.adapters import ADAPTERS
+    from romper.runs.adapters import ADAPTERS, AGENT_KEYS
     from romper.runs.layout import HOME_MOUNT
 
     catalog_workers = {spec.key for spec in ADAPTERS.values() if spec.catalog_id}
@@ -432,10 +431,8 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
                 "invalid_config", f"{limit_key} must not exceed runs.max_concurrent"
             )
         default_worker = CLI_WORKER if "command" in section else FIXTURE_WORKER
-        if name in catalog_workers and name not in AGENTS:
-            default_worker = name
         worker = section.get("worker", default_worker)
-        if name not in catalog_workers and (
+        if name not in AGENT_KEYS and (
             worker not in COMMAND_WORKERS or not valid_repo_slug(name)
         ):
             raise RunError("invalid_config", f"[runs.agents] names no agent {name!r}")

@@ -29,10 +29,8 @@ from typing import BinaryIO
 
 from romper import apps, catalog
 from romper.runs import (
-    AGENTS,
     CODEX_WORKER,
     COMMAND_WORKERS,
-    FIXTURE_WORKER,
     AgentConfig,
     RunError,
     RunsConfig,
@@ -40,7 +38,7 @@ from romper.runs import (
     egress,
     launcher,
 )
-from romper.runs.adapters import ADAPTERS, SIGNAL_FIXTURE, adapter_for, hermes
+from romper.runs.adapters import ADAPTERS, AGENT_KEYS, adapter_for, hermes
 from romper.runs.adapters.base import (
     AdapterSpec,
     BoundData,
@@ -68,11 +66,6 @@ LOGIN_DEADLINE_SECONDS = 15 * 60.0
 LOGIN_POLL_SECONDS = 0.1
 LOGIN_EXIT_GRACE_SECONDS = 2.0
 LOGIN_CHUNK_BYTES = 16 * 1024
-
-# romper's own bundled workers. A run can be configured onto one of them, but
-# no client can ask for one: they are what a root runs with no binary and no
-# credential, so they are workers and never agents.
-FIXTURE_WORKERS = frozenset({FIXTURE_WORKER, SIGNAL_FIXTURE})
 
 # The checks a report runs, in the order it runs them. `verified` names the
 # ones that passed, so a report never claims a check it skipped: a transport
@@ -114,14 +107,9 @@ AGENT_FIELDS = frozenset(
 )
 
 
-def agent_keys() -> tuple[str, ...]:
-    """Every agent a run can name, in the order the registry holds them.
-
-    The registry is the one list: an adapter row is an agent, except romper's
-    own fixtures. So a new row is discovered, and gated before a `create`
-    stores anything, without an edit here.
-    """
-    return tuple(key for key in ADAPTERS if key not in FIXTURE_WORKERS)
+def agent_keys(config: RunsConfig) -> tuple[str, ...]:
+    """Every agent a run can name, built-ins first in registry order."""
+    return tuple(dict.fromkeys((*AGENT_KEYS, *config.agents)))
 
 
 @dataclass(frozen=True)
@@ -283,7 +271,7 @@ def report(
     """
     return [
         _agent_report(layout, config, agent, handshake=handshake, active=active)
-        for agent in agent_keys()
+        for agent in agent_keys(config)
     ]
 
 
@@ -293,7 +281,7 @@ def check_ready_to_create(layout: RunsLayout, config: RunsConfig, agent: str) ->
     real agent process per `create`, and it surfaces as `start_failed` at the
     launch instead.
     """
-    if agent not in AGENTS and agent not in config.agents:
+    if agent not in agent_keys(config):
         raise RunError("unsupported_agent", "agent is not configured")
     # No slot counts: this asks whether the root could start the agent at all,
     # and the scheduler is what holds a claim against the limit.

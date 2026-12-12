@@ -48,7 +48,7 @@ from test_runs_core_e2e import LocalRunsEnv, _cli_output, _cli_payload, _create_
 from test_runs_mcp_e2e import _call, _tool
 from test_runs_rest_read_e2e import RestService
 
-from romper.runs import AGENTS, FIXTURE_WORKER
+from romper.runs import FIXTURE_WORKER
 from romper.runs.adapters import ADAPTERS, SIGNAL_FIXTURE, TRANSPORTS, adapter_for
 from romper.runs.tokens import SCOPE_READ, SCOPES
 
@@ -105,22 +105,20 @@ def _row(payload: object, agent: str) -> dict:
 
 
 def test_agents_lists_every_registry_row_once(tmp_path: Path) -> None:
-    """One row per adapter row, once each, in registry order. Every agent
-    `create` accepts is among them: an agent a client may ask for is an agent
-    it can discover first. The other way round is not pinned, because the
-    registry holds rows `AGENTS` does not name yet, and discovery is how a
-    client learns they are there at all."""
+    """List each built-in agent once, in registry order."""
     assert _agent_rows(), "the registry holds no adapter row a run can name"
-    assert set(AGENTS) <= set(_agent_rows()), (
-        "every agent create accepts is an adapter row discovery reports"
+    root, _ = _agents_root(
+        tmp_path / "root",
+        "[runs.agents.claude]\nmax_concurrent = 1\n"
+        "[runs.agents.acp]\nmax_concurrent = 1\n",
     )
-    root, _ = _agents_root(tmp_path / "root", "")
 
     result = _run_agents(root, "--json")
 
     assert result.returncode == 0, _output(result)
     rows = _rows(json.loads(result.stdout))
     assert [row["agent"] for row in rows] == _agent_rows(), _output(result)
+    assert all((row["worker"], row["status"]) == ("fixture", "ready") for row in rows)
 
 
 def test_create_can_use_the_default_fixture_on_each_discovered_agent(rest) -> None:
