@@ -158,12 +158,20 @@ class Ledger:
             raise ValueError("ledger cannot be a symbolic link")
         if write:
             self.path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
-            # Never open an existing ledger here: closing any descriptor on it
-            # drops the locks of this process's live connections (#79).
-            with suppress(FileExistsError):
-                os.close(
-                    os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o640)
-                )
+            # Never open the ledger path here: closing any descriptor on it
+            # drops the locks of this process's live connections (#79). A new
+            # ledger is created under a name no other writer can guess and
+            # published with a link, so the only descriptor ever opened on the
+            # path is SQLite's. An existing ledger wins the link.
+            staged = self.path.with_name(
+                f".{self.path.name}.{os.getpid()}.{os.urandom(8).hex()}"
+            )
+            os.close(os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o640))
+            try:
+                with suppress(FileExistsError):
+                    os.link(staged, self.path)
+            finally:
+                os.unlink(staged)
             info = os.lstat(self.path)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
                 raise ValueError("ledger must be owned by its writer")

@@ -690,3 +690,13 @@ def test_the_first_ledger_write_keeps_a_lock_taken_as_the_file_appears(
         for read in live:
             read.close()
     assert survived and survived[0], "the write dropped the live read's lock"
+
+
+def test_a_write_leaves_no_staged_file_beside_the_ledger(tmp_path):
+    """A new ledger is staged under a temporary name in its own directory. The
+    name is gone whether the write published it or an existing ledger won."""
+    ledger = Ledger(tmp_path / "usage.db")
+    ledger.ingest("host", batch(record()))
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["usage.db"]
+    ledger.set_plan("claude", Decimal(20))
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["usage.db"]
