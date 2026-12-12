@@ -173,9 +173,7 @@ class AgentReport:
         return {key: value for key, value in row.items() if key in AGENT_FIELDS}
 
     def lines(self) -> list[str]:
-        """The same answer for an operator's terminal: the headline, what the
-        worker can do, its share of the limits, the checks that passed, and a
-        sentence per prerequisite that is missing."""
+        """The same fields and reason codes for an operator's terminal."""
         words = capability_words(self.capabilities)
         slots = self.concurrency
         return [
@@ -184,7 +182,7 @@ class AgentReport:
             + " ".join(f"{key}={_word(value)}" for key, value in words.items()),
             f"  concurrency: limit={slots.limit} active={slots.active}",
             f"  verified: {' '.join(self.verified) or 'none'}",
-            *(f"  {reason.code}: {reason.message}" for reason in self.reasons),
+            *(f"  {reason.code}" for reason in self.reasons),
         ]
 
     def headline(self) -> str:
