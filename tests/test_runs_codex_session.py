@@ -291,6 +291,73 @@ def test_an_items_status_that_is_no_string_fails_the_turn(
     assert failure.value.code == code
 
 
+def test_a_second_turn_started_fails_the_turn(scripted_worker) -> None:
+    """One turn has one id. A worker that reports a second start would move
+    the turn romper's interrupt names, so it ends the turn
+    `worker_protocol_error` (3C-B-6)."""
+    other = "scripted-turn-2"
+    worker = scripted_worker(
+        [
+            _send(_started(), flush=False),
+            _send(_started(other), flush=False),
+            *(_send(frame, flush=False) for frame in _completed(turn_id=other)),
+        ]
+    )
+
+    with pytest.raises(RunError) as failure:
+        _run(worker)
+
+    assert failure.value.code == "worker_protocol_error"
+
+
+def test_the_egress_rules_are_checked_while_frames_keep_arriving(
+    scripted_worker,
+) -> None:
+    """The check that this worker's traffic is still judged by romper's own
+    rules runs from the frame loop, so a worker that leaves the reader no idle
+    moment cannot postpone it (3C-B-7)."""
+    worker = scripted_worker(_one_turn(*(_message(index) for index in range(50))))
+    events: list[tuple[str, dict[str, object]]] = []
+    checks = 0
+
+    def check_egress() -> None:
+        nonlocal checks
+        checks += 1
+        raise RunError("egress_changed", "the rules are not the ones romper wrote")
+
+    with pytest.raises(RunError) as failure:
+        _run(worker, events=events, check_egress=check_egress)
+
+    assert (failure.value.code, checks) == ("egress_changed", 1)
+    assert events == []
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["x" * 2000, "SYNTHETIC-SECRET sk-0123456789 in a method"],
+    ids=["long", "text"],
+)
+def test_a_request_record_keeps_no_text_of_the_workers_own(
+    scripted_worker, method
+) -> None:
+    """A worker names the method of every request it sends, and romper records
+    it. Only a method-shaped name is kept, so that key cannot carry a frame of
+    the worker's own text into the event store (3C-B-3)."""
+    worker = scripted_worker(
+        [
+            _send(_started(), flush=False),
+            _send({"jsonrpc": "2.0", "id": 7, "method": method, "params": {}}),
+        ]
+    )
+    requests: list[dict[str, object]] = []
+
+    with pytest.raises(RunError) as failure:
+        _run(worker, requests=requests)
+
+    assert failure.value.code == "approval_refused"
+    assert [record["method"] for record in requests] == ["unknown"]
+
+
 @pytest.mark.parametrize(
     ("path", "reported"),
     [
@@ -367,70 +434,3 @@ def test_sandboxed_patch_accepts_a_path_of_4096_utf8_bytes(scripted_worker):
 
     assert _run(worker, events=events) is TurnOutcome.COMPLETED
     assert events == [("file.changed", {"path": path, "status": "added"})]
-
-
-def test_a_second_turn_started_fails_the_turn(scripted_worker) -> None:
-    """One turn has one id. A worker that reports a second start would move
-    the turn romper's interrupt names, so it ends the turn
-    `worker_protocol_error` (3C-B-6)."""
-    other = "scripted-turn-2"
-    worker = scripted_worker(
-        [
-            _send(_started(), flush=False),
-            _send(_started(other), flush=False),
-            *(_send(frame, flush=False) for frame in _completed(turn_id=other)),
-        ]
-    )
-
-    with pytest.raises(RunError) as failure:
-        _run(worker)
-
-    assert failure.value.code == "worker_protocol_error"
-
-
-def test_the_egress_rules_are_checked_while_frames_keep_arriving(
-    scripted_worker,
-) -> None:
-    """The check that this worker's traffic is still judged by romper's own
-    rules runs from the frame loop, so a worker that leaves the reader no idle
-    moment cannot postpone it (3C-B-7)."""
-    worker = scripted_worker(_one_turn(*(_message(index) for index in range(50))))
-    events: list[tuple[str, dict[str, object]]] = []
-    checks = 0
-
-    def check_egress() -> None:
-        nonlocal checks
-        checks += 1
-        raise RunError("egress_changed", "the rules are not the ones romper wrote")
-
-    with pytest.raises(RunError) as failure:
-        _run(worker, events=events, check_egress=check_egress)
-
-    assert (failure.value.code, checks) == ("egress_changed", 1)
-    assert events == []
-
-
-@pytest.mark.parametrize(
-    "method",
-    ["x" * 2000, "SYNTHETIC-SECRET sk-0123456789 in a method"],
-    ids=["long", "text"],
-)
-def test_a_request_record_keeps_no_text_of_the_workers_own(
-    scripted_worker, method
-) -> None:
-    """A worker names the method of every request it sends, and romper records
-    it. Only a method-shaped name is kept, so that key cannot carry a frame of
-    the worker's own text into the event store (3C-B-3)."""
-    worker = scripted_worker(
-        [
-            _send(_started(), flush=False),
-            _send({"jsonrpc": "2.0", "id": 7, "method": method, "params": {}}),
-        ]
-    )
-    requests: list[dict[str, object]] = []
-
-    with pytest.raises(RunError) as failure:
-        _run(worker, requests=requests)
-
-    assert failure.value.code == "approval_refused"
-    assert [record["method"] for record in requests] == ["unknown"]
