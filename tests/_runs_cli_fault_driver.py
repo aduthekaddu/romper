@@ -1319,19 +1319,24 @@ def _install_log_worker_writes(observer_path: Path, release: Path) -> None:
     import time
 
     from romper.runs.adapters import codex as codex_mod
+    from romper.runs.adapters import stdio
     from romper.runs.store import RunStore
 
     codex_mod.CANCEL_GRACE_SECONDS = HELD_CANCEL_GRACE_SECONDS
-    original_pump = codex_mod._FrameWriter.pump
+    original_pump = stdio.FrameWriter.pump
 
     def wrapped_pump(self: object) -> bool:
         queue = self._queue  # type: ignore[attr-defined]
         if queue and not release.exists():
-            data, _ = queue[0]
-            queue[0] = (data, time.monotonic() + codex_mod.WRITE_DEADLINE_SECONDS)
+            data, _, on_written = queue[0]
+            queue[0] = (
+                data,
+                time.monotonic() + stdio.WRITE_DEADLINE_SECONDS,
+                on_written,
+            )
         return bool(original_pump(self))
 
-    codex_mod._FrameWriter.pump = wrapped_pump  # type: ignore[method-assign]
+    stdio.FrameWriter.pump = wrapped_pump  # type: ignore[method-assign]
 
     original_control = RunStore.read_control
 
