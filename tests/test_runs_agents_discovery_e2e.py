@@ -239,9 +239,18 @@ def test_agents_output_matches_across_cli_mcp_and_rest(rest: RestService) -> Non
     rows = _rows(answered.json())
     assert [row["agent"] for row in rows] == _agent_rows(), rows
 
+    # The route reads no filter and the tool takes no field, so neither
+    # answers a question it was not asked.
+    filtered = rest.get(AGENTS_PATH, bearer, params={"repo": "scratch"})
+    assert filtered.status_code == 400, filtered.text
+    assert filtered.json()["error"] == "invalid_request", filtered.text
+
     refused, called = _tool(rest, bearer, AGENTS_TOOL, {})
     assert refused is False, called
     assert called == answered.json()
+    sent, body = _tool(rest, bearer, AGENTS_TOOL, {"repo": "scratch"})
+    assert sent is True, body
+    assert body["error"] == "invalid_request", body
 
     listed = rest.env.run_cli(
         "run",
