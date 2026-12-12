@@ -484,10 +484,20 @@ class Host:
             )
 
     def _checkout_command(self, argv: list[str]) -> str:
-        """Run one command in the checkout and answer it as it was run. Only
-        a failed command's output is kept, privately."""
+        """Run one command in the checkout and answer it as it was run.
+
+        Nothing is typed at it: with no terminal on its input, the entry
+        point sends no pseudo-terminal and a prompt for a secret ends the
+        command instead of waiting half an hour for an answer. Only a failed
+        command's output is kept, privately.
+        """
         result = subprocess.run(
-            argv, cwd=CHECKOUT, capture_output=True, timeout=DEPLOY_SECONDS, check=False
+            argv,
+            cwd=CHECKOUT,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=DEPLOY_SECONDS,
+            check=False,
         )
         if result.returncode:
             path = self.evidence / f"deploy-failure-{uuid.uuid4().hex}.private"
