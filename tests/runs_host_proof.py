@@ -2156,6 +2156,23 @@ def adapter_blocked_reason(row: object, key: str) -> str | None:
     return None
 
 
+def steer_verdict(
+    code: int, rows: list[dict[str, object]], state: str
+) -> tuple[bool, str]:
+    """4. A steer the worker answered, not one the service accepted. The store
+    holds a steer of this run whose state is `delivered`, which is written when
+    the worker replies to the steer it was sent (`romper/runs/transitions.py`
+    `_settle_steer`), and the run then settled.
+
+    An accepted steer and a turn that ended prove neither on their own: a
+    steer still `pending`, one the worker `rejected`, and a worker that never
+    read it each leave a turn that ends by itself."""
+    delivered = [row for row in rows if str(row.get("state")) == "delivered"]
+    return (code == 0 and bool(delivered) and state in ("completed", "interrupted")), (
+        f"steer_rc={code} steers={len(rows)} delivered={len(delivered)} state={state!r}"
+    )
+
+
 def version_verdict(shown: str, pinned: str) -> tuple[bool, str]:
     """3. The CLI on this host is the build the app catalog pins. The version
     is read out of the program's own `--version`, so a host running another
@@ -2218,6 +2235,19 @@ conn.row_factory = sqlite3.Row
 rows = conn.execute(
     "SELECT artifact_id, run_id, kind, name, media_type, state, bytes, sha256,"
     " display, unit, reason FROM artifacts WHERE run_id = ? ORDER BY created_at",
+    ({run_id!r},),
+).fetchall()
+print(json.dumps([dict(row) for row in rows]))
+"""
+
+STEER_ROWS = """
+import json, sqlite3
+uri = "file:{db}?mode=ro"
+conn = sqlite3.connect(uri, uri=True)
+conn.row_factory = sqlite3.Row
+rows = conn.execute(
+    "SELECT seq, turn_id, state, settled_at FROM steers WHERE run_id = ?"
+    " ORDER BY seq",
     ({run_id!r},),
 ).fetchall()
 print(json.dumps([dict(row) for row in rows]))
@@ -2431,6 +2461,17 @@ def run_rows(host: Host, label: str) -> dict[str, dict[str, object]]:
 def artifact_rows(host: Host, label: str, run_id: str) -> list[dict[str, object]]:
     answer = host.py(
         label, ARTIFACT_ROWS.format(db=f"{RUNS_DIR}/runs.sqlite3", run_id=run_id)
+    )
+    assert isinstance(answer, list)
+    return [dict(row) for row in answer]
+
+
+def steer_rows(host: Host, label: str, run_id: str) -> list[dict[str, object]]:
+    """Every steer the store holds for one run, out of the store opened read
+    only. The worker's own reply to a steer is what writes the state here, so
+    this is read through a path the steer's acceptance did not write."""
+    answer = host.py(
+        label, STEER_ROWS.format(db=f"{RUNS_DIR}/runs.sqlite3", run_id=run_id)
     )
     assert isinstance(answer, list)
     return [dict(row) for row in answer]
@@ -4118,8 +4159,11 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
         settled = wait_settled(host, f"3e-real-steered-{key}", third)
         proof.check(
             claims[3],
-            steer_code == 0 and settled.get("state") in ("completed", "interrupted"),
-            f"steer_rc={steer_code} state={settled.get('state')!r}",
+            *steer_verdict(
+                steer_code,
+                steer_rows(host, f"3e-real-steers-{key}", third),
+                str(settled.get("state")),
+            ),
         )
     else:
         interrupt_code, _ = run_cli(

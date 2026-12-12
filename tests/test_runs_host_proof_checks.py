@@ -64,6 +64,7 @@ from runs_host_proof import (
     artifacts_dir_verdict,
     burst_verdict,
     check_3e_concurrency,
+    check_3e_real_adapter,
     check_3e_recovery,
     check_restart_and_crash,
     check_slice3e,
@@ -97,6 +98,7 @@ from runs_host_proof import (
     service_listener_verdict,
     slot_overlap,
     split_cli_output,
+    steer_verdict,
     stop_verdict,
     unit_digests,
     unit_drain,
@@ -2561,6 +2563,141 @@ def test_version_verdict_reads_only_the_build_the_catalog_pins(
     shown: str, pinned: str, passed: bool
 ) -> None:
     assert version_verdict(shown, pinned)[0] is passed
+
+
+def steer_row(state: str, seq: int = 1) -> dict[str, object]:
+    """One steer as the store holds it, with the columns the readback selects."""
+    return {
+        "seq": seq,
+        "turn_id": 1,
+        "state": state,
+        "settled_at": "2026-12-12T10:00:03+00:00",
+    }
+
+
+def test_steer_verdict_reads_a_steer_the_worker_answered() -> None:
+    assert steer_verdict(0, [steer_row("delivered")], "completed")[0] is True
+
+
+@pytest.mark.parametrize(
+    ("code", "rows", "state"),
+    [
+        # The service refused the steer.
+        (1, [steer_row("delivered")], "completed"),
+        # A steer the worker never answered, and one it refused. Each leaves a
+        # turn that ends by itself, which is what the old check read as a
+        # steer taking effect.
+        (0, [steer_row("pending")], "completed"),
+        (0, [steer_row("sent")], "completed"),
+        (0, [steer_row("rejected")], "completed"),
+        # The service accepted a steer the store holds nothing for.
+        (0, [], "completed"),
+        # A run that never settled.
+        (0, [steer_row("delivered")], "running"),
+    ],
+)
+def test_steer_verdict_fails_what_it_must_not_accept(
+    code: int, rows: list[dict[str, object]], state: str
+) -> None:
+    assert steer_verdict(code, rows, state)[0] is False
+
+
+class AdapterHost(Host):
+    """The host steps 3 and 4 drive for one real CLI. `steers` is what the
+    store holds for the run the steer was sent to."""
+
+    def __init__(self, out: Path, *, steers: list[dict[str, object]]) -> None:
+        super().__init__(None, out)
+        self.scripts: list[tuple[str, str]] = []
+        self.steers = steers
+
+    @property
+    def labels(self) -> list[str]:
+        return [label for label, _ in self.scripts]
+
+    def _run(self, label: str, interpreter: str, script: str) -> str:
+        self.scripts.append((label, script))
+        if label == "3e-measure-codex":
+            return f"codex 1.2.3\n{VERSION_MARKER}codex-cli 1.2.3\n"
+        if label == "3e-real-create-codex":
+            return cli_answer(
+                {
+                    "run_id": "real-1",
+                    "state": "completed",
+                    "snapshot_status": "verified",
+                }
+            )
+        if label == "3e-real-resume-codex":
+            return cli_answer({"run_id": "real-1", "state": "completed"})
+        if label == "3e-real-snapshot-codex":
+            return (
+                f"{'d' * 40}\n{REVISION}\n{'e' * 40}\nROMPER_PROOF.txt \nfsck-clean\n"
+            )
+        if label == "3e-real-resumed-codex":
+            return (
+                f"{'d' * 40}\n{'f' * 40}\n{'e' * 40}\nROMPER_PROOF.txt \nfsck-clean\n"
+            )
+        if label == "3e-real-turn-codex":
+            return cli_answer({"run_id": "real-2", "state": "running"})
+        if label == "3e-real-steer-codex":
+            return cli_answer({"run_id": "real-2", "steer": 1})
+        if label == "3e-real-steered-codex":
+            return cli_answer({"state": "completed"})
+        if label == "3e-real-steers-codex":
+            return json.dumps(self.steers)
+        if label == "3e-real-turns-codex":
+            return json.dumps([{"seq": 1}, {"seq": 2}])
+        if label == "3e-real-usage-codex":
+            return json.dumps([])
+        raise AssertionError(f"the step asked the host for {label!r}")
+
+
+@pytest.mark.parametrize(
+    ("steers", "verdict"),
+    [
+        ([steer_row("delivered")], PASS),
+        # The steer the service accepted is still pending: the worker never
+        # answered it, and the turn completed anyway.
+        ([steer_row("pending")], FAIL),
+    ],
+)
+def test_the_real_adapter_step_reads_its_steer_back_from_the_store(
+    steers: list[dict[str, object]],
+    verdict: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Steps 3 and 4 driven end to end for one CLI that steers. The steer claim
+    is read from the store's own steer row, so a steer the service accepted
+    and a turn that ended are not enough for it to pass."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(
+        "runs_host_proof.catalog_pin",
+        lambda key: {"version": "codex-cli 1.2.3", "command": "codex"},
+    )
+    host = AdapterHost(tmp_path / "out", steers=steers)
+    proof = Proof(host)
+    listed = {
+        "agents": [
+            {
+                "agent": "codex",
+                "worker": "codex",
+                "status": "ready",
+                "capabilities": {"steer": "turn", "usage": "none"},
+            }
+        ]
+    }
+
+    check_3e_real_adapter(proof, "codex", listed)
+
+    assert "3e-real-steers-codex" in host.labels
+    claim = "4: codex answers a steer or an interrupt"
+    results = {name: (answer, shown) for name, answer, shown in proof.results}
+    assert results[claim][0] == verdict
+    assert (
+        f"delivered={sum(1 for row in steers if row['state'] == 'delivered')}"
+        in (results[claim][1])
+    )
 
 
 def usage_row(event_id: str) -> dict[str, object]:
