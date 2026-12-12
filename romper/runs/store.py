@@ -1033,6 +1033,14 @@ ACTIVE_RUN_QUERY = f"""
 # slots are held, so the count a client reads is the count that gates it.
 SLOT_HELD_SQL = "'starting', 'running', 'stopping'"
 
+# A resume enqueues a new turn on an existing run. The turn ID is assigned
+# under the store's write lock, so it orders both fresh runs and resumes.
+QUEUED_RUN_SQL = f"""
+    SELECT runs.run_id, runs.agent, turns.turn_id
+    FROM runs JOIN turns ON turns.turn_id = ({DRIVEN_TURN_SQL})
+    WHERE runs.state = 'queued'
+"""
+
 
 class QueueStatus(TypedDict):
     position: int
@@ -1044,17 +1052,17 @@ def _queue_status(
 ) -> QueueStatus | None:
     row = conn.execute(
         f"""
-        WITH active AS (
+        WITH queued AS ({QUEUED_RUN_SQL}), active AS (
             SELECT agent FROM runs WHERE state IN ({SLOT_HELD_SQL})
         )
         SELECT waiting.agent,
                (SELECT COUNT(*) FROM active) AS global_active,
                (SELECT COUNT(*) FROM active WHERE agent = waiting.agent) AS agent_active,
-               (SELECT COUNT(*) FROM runs AS earlier
-                WHERE earlier.state = 'queued' AND earlier.agent = waiting.agent
-                  AND earlier.rowid < waiting.rowid) AS position
-        FROM runs AS waiting
-        WHERE waiting.run_id = ? AND waiting.state = 'queued'
+               (SELECT COUNT(*) FROM queued AS earlier
+                WHERE earlier.agent = waiting.agent
+                  AND earlier.turn_id < waiting.turn_id) AS position
+        FROM queued AS waiting
+        WHERE waiting.run_id = ?
         """,
         (run_id,),
     ).fetchone()
@@ -2177,7 +2185,7 @@ class RunStore:
         try:
             with self._read_conn() as conn:
                 queued = conn.execute(
-                    "SELECT run_id FROM runs WHERE state = 'queued' ORDER BY rowid"
+                    f"SELECT run_id FROM ({QUEUED_RUN_SQL}) ORDER BY turn_id"
                 ).fetchall()
                 maintenance = conn.execute(
                     "SELECT COALESCE((SELECT pending FROM store_scrub WHERE id = 1), 0), "

@@ -169,10 +169,15 @@ def test_resumed_run_joins_the_tail_of_its_agent_queue(runs_env, run_daemon) -> 
     assert resumed.returncode == 0, _cli_output(resumed)
     _assert_queued(runs_env, waiting, 0, "agent_limit")
     _assert_queued(runs_env, old, 1, "agent_limit")
+    layout = RunsLayout.local(runs_env.local_root)
+    try:
+        assert RunStore(layout).read_daemon_work().queued_run_ids == [waiting, old]
+    finally:
+        layout.close()
 
     _complete(runs_env, blocker)
     _complete(runs_env, waiting)
-    _complete(runs_env, old)
+    _wait_for_run_state(runs_env, old, COMPLETED)
 
 
 def test_limit_is_never_exceeded_under_a_burst(runs_env, run_daemon, tmp_path) -> None:
