@@ -416,6 +416,44 @@ def test_recorder_unit_is_stopped_by_name_and_an_unrelated_unit_survives(
     assert argv == [["systemctl", "stop", f"{theirs.unit}.service"]]
 
 
+def test_the_recorder_units_state_is_read_by_name() -> None:
+    """The real unit manager asks systemd about one unit it names in full, and
+    reads the answer as the file's own question: is anything still writing
+    it. A state this code does not know is not an answer."""
+    argv: list[list[str]] = []
+    answer = ["active"]
+
+    def runner(command, **kwargs):
+        argv.append(list(command))
+        return subprocess.CompletedProcess(command, 0, f"{answer[0]}\n", "")
+
+    units = artifacts.RecorderUnits(runner=runner)
+    unit = artifacts.recorder_unit(artifacts.new_artifact_id())
+    assert units.active(unit) is True
+    assert argv == [
+        [
+            "systemctl",
+            "show",
+            "--property=ActiveState",
+            "--value",
+            f"{unit}.service",
+        ]
+    ]
+    for state, running in (
+        ("activating", True),
+        ("deactivating", True),
+        # A transient unit systemd never heard of, or that it collected after
+        # the capture finished its own file, reads inactive.
+        ("inactive", False),
+        ("failed", False),
+    ):
+        answer[0] = state
+        assert units.active(unit) is running, state
+    answer[0] = "something-else"
+    with pytest.raises(ValueError):
+        units.active(unit)
+
+
 def test_a_start_that_failed_late_leaves_no_recorder_behind(
     recorder, gui_store
 ) -> None:
