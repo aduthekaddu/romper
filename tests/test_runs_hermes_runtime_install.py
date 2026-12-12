@@ -465,6 +465,36 @@ def test_installer_goes_on_when_it_cannot_read_the_hermes_recipe(tmp_path):
     assert "unit romper-runs.service" in calls(tmp_path)
 
 
+def test_installer_bounds_the_commit_check_and_goes_on(tmp_path):
+    """A git that never answers must not hold setup at the commit check.
+
+    The check runs a program whose state setup does not control, over a tree
+    a vendor script just wrote. With no bound, a git that hangs leaves the
+    whole run of setup waiting at this line, with no log line and no failure,
+    and nothing above it to end one. With a bound, the check fails the way an
+    unreadable commit fails: Hermes is unavailable, nothing of the half-built
+    tree is kept, and the rest of setup goes on.
+    """
+    _fixture(tmp_path)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    # A git that answers nothing for longer than this test will wait, with no
+    # child left holding the pipe the check reads once the bound ends it.
+    (tools / "git").write_text("#!/bin/sh\nexec sleep 120\n")
+    (tools / "git").chmod(0o755)
+
+    # The deadline is the assertion: the step's own bound is what ends the
+    # check, so the run finishes long before this one.
+    result = run_installer(tmp_path, commit_deadline=1, deadline=30)
+
+    assert result.returncode == 0, result.stderr
+    assert "Hermes runs are unavailable" in _said(tmp_path)
+    assert not _runtime(tmp_path).exists()
+    assert str(_runtime(tmp_path)) not in _ledger(tmp_path)
+    # The run daemon is installed and started, as every other setup does it.
+    assert "unit romper-runs.service" in calls(tmp_path)
+
+
 def test_uninstall_removes_only_the_run_runtime(tmp_path):
     """With no marker in it, `/opt/romper` is not romper's to remove, so each
     tree under it is judged on its own record."""

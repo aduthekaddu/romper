@@ -168,6 +168,65 @@ def test_a_stop_right_after_ffmpeg_starts_leaves_no_ffmpeg_and_a_settled_record(
             os.kill(pid, signal.SIGKILL)
 
 
+class _Unreapable:
+    """ffmpeg as a process that never ends: it is running whenever it is
+    asked, and a wait for it answers only a wait with a bound, the way
+    `subprocess.Popen.wait` does."""
+
+    pid = 424_242
+
+    def poll(self) -> None:
+        return None
+
+    def wait(self, timeout=None):
+        assert timeout is not None, "the recorder waited for ffmpeg with no bound"
+        raise subprocess.TimeoutExpired("ffmpeg", timeout)
+
+
+def test_a_recorder_whose_ffmpeg_cannot_be_reaped_settles_and_ends(
+    running_recording, monkeypatch, capsys
+):
+    """A kill its encoder does not answer must not hold the recorder open.
+
+    SIGKILL cannot be caught, and a process stuck in the kernel is still a
+    process nothing can reap. A wait with no bound there keeps the recorder
+    running for as long as that lasts, with its record left at `running` and
+    its unit active, and nothing above it to end either. So the wait after
+    the kill has a bound, the recorder says what it left behind, and the
+    record is settled whether or not the encoder has gone.
+    """
+    recorder, record = running_recording
+    monkeypatch.setattr(
+        "romper.record.desktop.current_env", lambda **kwargs: {"DISPLAY": ":78"}
+    )
+    monkeypatch.setattr("romper.record.desktop.as_desktop_user", lambda argv, env: argv)
+    monkeypatch.setattr(
+        "romper.record.grp.getgrnam", lambda name: SimpleNamespace(gr_gid=os.getegid())
+    )
+    monkeypatch.setattr("romper.record.os.fchown", lambda *args: None)
+    monkeypatch.setattr(
+        "romper.record.subprocess.run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, b"320 240\n"),
+    )
+    signals: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        "romper.record.os.killpg",
+        lambda pid, number: signals.append((pid, number)),
+    )
+    monkeypatch.setattr(
+        "romper.record.subprocess.Popen", lambda argv, **kwargs: _Unreapable()
+    )
+
+    # The duration wait is the first one that cannot be answered, so the
+    # recorder kills the group and then waits for what it killed.
+    with pytest.raises(subprocess.TimeoutExpired):
+        capture(record.id)
+
+    assert signals == [(_Unreapable.pid, signal.SIGKILL)]
+    assert recorder.get(record.id).state == "failed"
+    assert str(_Unreapable.pid) in capsys.readouterr().err
+
+
 def test_a_stop_whose_ffmpeg_has_already_gone_settles_the_recording(
     running_recording, monkeypatch
 ):

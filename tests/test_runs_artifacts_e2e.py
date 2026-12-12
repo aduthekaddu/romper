@@ -917,6 +917,60 @@ def test_a_stop_that_meets_an_ffmpeg_already_gone_is_no_failure(
     assert request.path.is_file()
 
 
+def test_a_run_recorder_whose_ffmpeg_cannot_be_reaped_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A kill its encoder does not answer must not hold the recorder open.
+
+    SIGKILL cannot be caught, and a process stuck in the kernel is still a
+    process nothing can reap. A wait with no bound there keeps this unit
+    active for as long as that lasts, and a settle waits on the unit, so the
+    recorder's own bound is what ends it. `romper/record.py` holds the same
+    bound for the desktop recorder.
+    """
+
+    class Unreapable:
+        """ffmpeg as a process that never ends: running whenever it is asked,
+        and a wait for it answers only a wait with a bound."""
+
+        pid = 424_242
+
+        def poll(self) -> None:
+            return None
+
+        def wait(self, timeout=None):
+            assert timeout is not None, "the recorder waited for ffmpeg with no bound"
+            raise subprocess.TimeoutExpired("ffmpeg", timeout)
+
+    request = run_capture.CaptureRequest(
+        path=tmp_path / "artifact.mp4",
+        display=":97",
+        authority=tmp_path / "Xauthority",
+        screen="320x240",
+        seconds=5,
+        limit_bytes=1024**2,
+    )
+    signals: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        run_capture.os, "killpg", lambda pid, number: signals.append((pid, number))
+    )
+    monkeypatch.setattr(
+        run_capture.subprocess, "Popen", lambda argv, **kwargs: Unreapable()
+    )
+    handlers = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+
+    try:
+        # The duration wait is the first one that cannot be answered, so the
+        # recorder kills the group and then waits for what it killed.
+        with pytest.raises(subprocess.TimeoutExpired):
+            run_capture.capture(request)
+    finally:
+        signal.signal(signal.SIGINT, handlers[0])
+        signal.signal(signal.SIGTERM, handlers[1])
+
+    assert signals == [(Unreapable.pid, signal.SIGKILL)]
+
+
 def test_the_capture_module_reads_its_whole_request_from_the_environment(
     tmp_path: Path,
 ) -> None:
