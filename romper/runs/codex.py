@@ -1268,6 +1268,7 @@ class CodexSession:
                 )
             invalid_path = "codex worker emitted invalid fileChange path"
             reported = []
+            skipped = 0
             for change in changes:
                 kind = change.get("kind") if isinstance(change, dict) else None
                 kind_type = kind.get("type") if isinstance(kind, dict) else None
@@ -1289,7 +1290,7 @@ class CodexSession:
                     if changed_path != WORKTREE_MOUNT and not changed_path.startswith(
                         checkout_prefix
                     ):
-                        self.paths_skipped += 1
+                        skipped += 1
                         continue
                     changed_path = changed_path.removeprefix(checkout_prefix)
                 if any(
@@ -1301,6 +1302,7 @@ class CodexSession:
             # Only a patch that was applied changed the checkout.
             if status != "completed":
                 return
+            self.paths_skipped += skipped
             for changed_path, change_status in reported:
                 on_event(
                     "file.changed", {"path": changed_path, "status": change_status}
