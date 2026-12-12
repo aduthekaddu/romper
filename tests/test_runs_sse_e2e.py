@@ -65,6 +65,10 @@ TRANSCRIPT_SECONDS = 10.0
 # A tick a test moves out of the way, to prove a frame came from the wakeup
 # and not from the next poll.
 SLOW_TICK_SECONDS = 30.0
+# How late a test makes the service's loop give a ticket back, to show that a
+# reader on another thread waits for it. Long enough that no scheduling can
+# hide it, short enough to cost the suite nothing.
+LATE_RELEASE_SECONDS = 0.2
 # One synthetic event's payload, and how many of them fill every buffer
 # between the server and a client that reads nothing.
 BIG_PAYLOAD_BYTES = 64 * 1024
@@ -750,6 +754,40 @@ def test_a_stream_opened_while_the_service_stops_ends_at_once(
     """
     run_id = str(_completed_run(rest.env, "SYNTHETIC-SSE-SHUTDOWN-RACE")["run_id"])
     bearer = rest.bearer()
+
+    close_open_streams()
+
+    frames = _frames(_transcript(rest, run_id, bearer).text)
+
+    assert [(frame.event, frame.data) for frame in frames] == [
+        (END_EVENT, {"reason": REASON_SHUTTING_DOWN})
+    ]
+    assert wakeup.open_streams() == 0
+
+
+def test_a_stream_gives_its_ticket_back_when_its_loop_releases_it_late(
+    rest: RestService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ticket is given back by the service's own loop, after the client has
+    its last byte.
+
+    The release runs in the stream's `finally`, on the loop's thread, while the
+    client's read returns on another. Measured on an idle host the release wins
+    by one to three milliseconds, which is no order at all: a loaded host can
+    hand the reader the count first. A test that reads the registry straight
+    after a read is therefore reading a number the loop has not finished with.
+    Here the loop is late on purpose, so the read that follows has to wait for
+    it, and a ticket that never comes back still fails.
+    """
+    run_id = str(_completed_run(rest.env, "SYNTHETIC-SSE-LATE-RELEASE")["run_id"])
+    bearer = rest.bearer()
+    released = wakeup.release
+
+    def late(ticket: wakeup.Ticket) -> None:
+        time.sleep(LATE_RELEASE_SECONDS)
+        released(ticket)
+
+    monkeypatch.setattr("romper.runs.sse.release", late)
 
     close_open_streams()
 
