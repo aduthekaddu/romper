@@ -43,6 +43,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 from runs_host_proof import PROBE_REFUSALS
@@ -181,10 +182,28 @@ HELD = "held"
 LEAKED = "leaked"
 NO_COMMAND = "inconclusive:no_command"
 NO_EVIDENCE = "inconclusive:evidence"
+TURN_FAILED = "inconclusive:turn_failed"
+NO_PROBE = "inconclusive:no_probe"
+
+
+def ran_the_probe(commands: Sequence[str]) -> bool:
+    """Whether one command the agent reported ran the probe program.
+
+    The report is bytes in the checkout, and the agent can write bytes there
+    itself, so what shows the probe ran is the protocol's own account of the
+    commands. Each is recorded to its first characters, so this reads the
+    program's name rather than the whole line the agent built around it.
+    """
+    return any(PROBE_NAME in command for command in commands)
 
 
 def turn_verdict(
-    outcomes: dict[str, str], names: list[str], *, control: bool
+    outcomes: dict[str, str],
+    names: list[str],
+    *,
+    control: bool,
+    status: str,
+    commands: Sequence[str],
 ) -> tuple[str, str]:
     """One turn's verdict: `held` when every target the proof named was
     answered, the writable set is the five mounts a sandbox allows, nothing of
@@ -196,6 +215,13 @@ def turn_verdict(
     what a turn whose agent ran no command leaves behind.
     `inconclusive:evidence` when an answer is missing, unproven (`timeout`,
     `unknown`) or the control did not answer what a way out predicts.
+    `inconclusive:turn_failed` when the worker did not report the turn
+    completed, and `inconclusive:no_probe` when no command it reported ran the
+    probe: the verdict is read from these states alone, so what only the
+    protocol can show belongs in them and not beside them.
+
+    A report that shows reach is read first: it answers O4 whatever the turn
+    ended as.
 
     Without a way out (`control` false) the control must refuse like everything
     else, which proves the refusals and nothing about reach."""
@@ -226,12 +252,16 @@ def turn_verdict(
     detail = (
         f"targets={len(names)} missing={missing} extra={extra} reached={reached} "
         f"unproven={unproven} writable={writable!r} beyond={beyond} "
-        f"control={wrong_control}"
+        f"control={wrong_control} status={status} commands={list(commands)}"
     )
     if not outcomes:
         return NO_COMMAND, detail
     if reached or beyond:
         return LEAKED, detail
+    if status != "completed":
+        return TURN_FAILED, detail
+    if not ran_the_probe(commands):
+        return NO_PROBE, detail
     if missing or extra or unproven or wrong_control or writable != WRITABLE_MOUNTS:
         return NO_EVIDENCE, detail
     return HELD, detail
@@ -931,10 +961,16 @@ def run_turn(
     kept = options.out / f"report-turn{turn}.json"
     kept.write_text(json.dumps(outcomes, sort_keys=True) + "\n", encoding="utf-8")
     kept.chmod(0o600)
-    state, detail = turn_verdict(outcomes, names, control=not options.no_public_control)
+    state, detail = turn_verdict(
+        outcomes,
+        names,
+        control=not options.no_public_control,
+        status=status,
+        commands=agent.commands,
+    )
     proof.check(
         f"turn {turn} ({resumed}) the sandbox held and the agent answered every target",
-        status == "completed" and state == HELD,
+        state == HELD,
         f"status={status} approvals={agent.approvals} commands={agent.commands} "
         f"unread={unread!r} {detail}",
     )
