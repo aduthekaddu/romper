@@ -305,7 +305,7 @@ def _install_append_event_error(observer_path: Path) -> None:
     kills its worker. The worker's own pid is recorded because the fault can
     fire before the fixture has written anything about itself.
     """
-    from romper.runs import codex
+    from romper.runs.adapters import codex
     from romper.runs.store import RunStore
 
     original_start = codex.CodexSession.start
@@ -642,7 +642,7 @@ def _install_settle_and_fail_error(observer_path: Path) -> None:
 
 def _install_short_fixture_timeout(observer_path: Path) -> None:
     """Shorten the run thread's fixture timeout, so a held turn reaches it."""
-    from romper.runs import codex
+    from romper.runs.adapters import codex
 
     codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS = SHORT_FIXTURE_TIMEOUT_SECONDS
     _append_observer_line(
@@ -1062,7 +1062,7 @@ def _install_kill_before_turn_start(observer_path: Path) -> None:
     turn never started."""
     import signal
 
-    from romper.runs import codex as codex_mod
+    from romper.runs.adapters import codex as codex_mod
 
     original_send = codex_mod._send_frame
 
@@ -1307,7 +1307,7 @@ def _install_log_worker_writes(observer_path: Path) -> None:
     that a pending write never stops the control poll (C19)."""
     import time
 
-    from romper.runs import codex as codex_mod
+    from romper.runs.adapters import codex as codex_mod
     from romper.runs.store import RunStore
 
     original_control = RunStore.read_control
@@ -1343,7 +1343,7 @@ def _install_log_worker_writes(observer_path: Path) -> None:
 def _install_scale_output_limit(observer_path: Path) -> None:
     """Scale the bytes one turn may read from its worker down to 1 MiB, so a
     test crosses the byte bound in a second instead of in minutes."""
-    from romper.runs import codex as codex_mod
+    from romper.runs.adapters import codex as codex_mod
 
     codex_mod.MAX_TURN_OUTPUT_BYTES = SCALED_TURN_OUTPUT_BYTES
     _append_observer_line(
@@ -1475,7 +1475,7 @@ def _install_minute_scale(observer_path: Path) -> None:
 def _install_hold_after_timeout_decided(observer_path: Path, release: Path) -> None:
     """Scale the minute as `minute_scale` does, then hold the run thread once
     the driver has decided a turn timed out, before it sends the interrupt."""
-    from romper.runs import codex
+    from romper.runs.adapters import codex
 
     _install_minute_scale(observer_path)
     original = codex.turn_timed_out

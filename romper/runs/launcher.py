@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from romper.runs import DISPLAY_UNAVAILABLE, RunError, SandboxConfig, scopes
+from romper.runs.adapters import CODEX_CREDENTIAL
 from romper.runs.egress import HELPER_FLAGS, WorkerEgress
 from romper.runs.layout import HOME_MOUNT, WORKTREE_MOUNT, RunsLayout, RunsMode
 
@@ -88,8 +89,9 @@ REQUIRED_SANDBOX_OPTIONS = (
 )
 # The worker's private Codex home, and the two places in its run home that
 # outlive the turn.
-CODEX_HOME_MOUNT = "/run/codex"
-CODEX_AUTH_FILE = f"{CODEX_HOME_MOUNT}/auth.json"
+CODEX_HOME_MOUNT = str(CODEX_CREDENTIAL.path.parent)
+CODEX_AUTH_FILE = str(CODEX_CREDENTIAL.path)
+CODEX_AUTH_PERMS = format(CODEX_CREDENTIAL.mode, "04o")
 # Where the run home's rollouts appear inside the sandbox, which is the
 # path Codex writes them through.
 CODEX_SESSIONS_MOUNT = f"{CODEX_HOME_MOUNT}/sessions"
@@ -557,7 +559,7 @@ def worker_argv(
     if code_mode_host is not None:
         inner += ["--ro-bind", str(code_mode_host), CODEX_CODE_MODE_HOST_MOUNT]
     if auth_fd is not None:
-        inner += ["--perms", "0600", "--file", str(auth_fd), CODEX_AUTH_FILE]
+        inner += ["--perms", CODEX_AUTH_PERMS, "--file", str(auth_fd), CODEX_AUTH_FILE]
     if display is not None:
         if cookie_fd is None:
             raise RunError(
@@ -666,7 +668,7 @@ def _agent_sandbox_argv(
     if code_mode_host is not None:
         argv += ["--ro-bind", str(code_mode_host), CODEX_CODE_MODE_HOST_MOUNT]
     if auth_fd is not None:
-        argv += ["--perms", "0600", "--file", str(auth_fd), CODEX_AUTH_FILE]
+        argv += ["--perms", CODEX_AUTH_PERMS, "--file", str(auth_fd), CODEX_AUTH_FILE]
     if resolv_fd is not None:
         argv += [
             "--tmpfs",

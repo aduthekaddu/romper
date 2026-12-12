@@ -19,7 +19,6 @@ from romper.runs import (
     FIXTURE_WORKER,
     LOCAL_CLI,
     THREAD_MISSING,
-    WORKERS,
     RunError,
     RunsConfig,
     check_idempotency_key,
@@ -30,6 +29,7 @@ from romper.runs import (
     wakeup,
     webhooks,
 )
+from romper.runs.adapters import ADAPTERS, AdapterSpec
 from romper.runs.layout import DATABASE, RunsLayout, RunsMode
 from romper.runs.transitions import (
     Control,
@@ -748,12 +748,13 @@ def _optional_text(value: object) -> str | None:
     return None if value is None else str(value)
 
 
-def check_worker(worker: object) -> None:
+def check_worker(worker: object) -> AdapterSpec:
     """Refuse a stored worker this romper does not run."""
-    if worker not in WORKERS:
+    if not isinstance(worker, str) or worker not in ADAPTERS:
         raise RunError(
             "store_unavailable", "run names a worker this romper does not run"
         )
+    return ADAPTERS[worker]
 
 
 def _serialize_run(row: sqlite3.Row) -> dict[str, object]:
@@ -930,7 +931,7 @@ def _read_view(conn: sqlite3.Connection, run_id: str) -> RunView:
     inside the write transaction that will apply it."""
     row = conn.execute(
         """
-        SELECT state, snapshot_status, worktree_ready, resumable, base_sha,
+        SELECT state, worker, snapshot_status, worktree_ready, resumable, base_sha,
                revision_sha, tree_sha
         FROM runs WHERE run_id = ?
         """,
@@ -976,6 +977,7 @@ def _read_view(conn: sqlite3.Connection, run_id: str) -> RunView:
             steers.append(SteerView(seq=int(steer_row["seq"]), state=steer_state))
     return RunView(
         state=state,
+        capabilities=ADAPTERS.get(str(row["worker"])),
         snapshot_status=snapshot_status,
         worktree_ready=bool(row["worktree_ready"]),
         resumable=bool(row["resumable"]),

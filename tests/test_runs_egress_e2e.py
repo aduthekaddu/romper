@@ -60,7 +60,7 @@ from test_runs_sandbox_e2e import (
 from romper.runs import SandboxConfig, SandboxEgress, launcher
 from romper.runs._codex_fixture import INTERRUPTS_LOG_FILE as INTERRUPTS_LOG
 from romper.runs._netns_launcher import EX_UNAVAILABLE
-from romper.runs.codex import CANCEL_GRACE_SECONDS
+from romper.runs.adapters.codex import CANCEL_GRACE_SECONDS
 from romper.runs.egress import EgressWatch, WorkerEgress
 from romper.runs.layout import HOST_EGRESS_HELPER
 

@@ -64,7 +64,6 @@ def test_driver_names_no_adapter_module() -> None:
             or (
                 mod.startswith("romper.runs.adapters.")
                 and (RUNS / "adapters" / (mod.split(".")[3] + ".py")).is_file()
-                and mod != "romper.runs.adapters.base"
             )
         ]
         assert not forbidden, (name, forbidden)

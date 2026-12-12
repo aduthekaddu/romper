@@ -1,0 +1,67 @@
+"""Run adapter capabilities and transport selection."""
+
+from collections.abc import Callable
+from pathlib import Path
+
+from romper.runs import CODEX_WORKER, FIXTURE_WORKER
+from romper.runs.adapters.base import (
+    Adapter,
+    AdapterSpec,
+    Interrupt,
+    Resume,
+    Steer,
+    TmpfsFile,
+    Transport,
+    Usage,
+)
+from romper.runs.adapters.base import (
+    LaunchContext as LaunchContext,
+)
+from romper.runs.adapters.base import (
+    WorkerAbandoned as WorkerAbandoned,
+)
+from romper.runs.adapters.base import (
+    WorkerSession as WorkerSession,
+)
+
+CODEX_CREDENTIAL = TmpfsFile(Path("/run/codex/auth.json"), 0o600)
+
+ADAPTERS = {
+    CODEX_WORKER: AdapterSpec(
+        key=CODEX_WORKER,
+        catalog_id="codex",
+        transport=Transport.APP_SERVER,
+        steer=Steer.PROTOCOL,
+        interrupt=Interrupt.PROTOCOL,
+        resume=Resume.THREAD,
+        usage=Usage.PROTOCOL,
+        credential=CODEX_CREDENTIAL,
+        gui=True,
+        ledger_agent="codex",
+    ),
+    FIXTURE_WORKER: AdapterSpec(
+        key=FIXTURE_WORKER,
+        catalog_id=None,
+        transport=Transport.APP_SERVER,
+        steer=Steer.PROTOCOL,
+        interrupt=Interrupt.PROTOCOL,
+        resume=Resume.THREAD,
+        usage=Usage.PROTOCOL,
+        credential=None,
+        gui=True,
+        ledger_agent=None,
+    ),
+}
+
+
+def _app_server() -> Adapter:
+    from romper.runs.adapters.codex import CodexAdapter
+
+    return CodexAdapter()
+
+
+TRANSPORTS: dict[Transport, Callable[[], Adapter]] = {Transport.APP_SERVER: _app_server}
+
+
+def adapter_for(spec: AdapterSpec) -> Adapter:
+    return TRANSPORTS[spec.transport]()

@@ -24,6 +24,8 @@ Four rules hold for every outcome, so no cell of the table can forget one:
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 
+from romper.runs.adapters.base import AdapterSpec
+
 
 class RunState(StrEnum):
     QUEUED = "queued"
@@ -172,6 +174,7 @@ class RunView:
     turns: tuple[TurnView, ...] = ()
     # The reason a settled run gives for its failure.
     failure_reason: str | None = None
+    capabilities: AdapterSpec | None = None
 
     @property
     def launching_turn(self) -> TurnView | None:

@@ -29,7 +29,6 @@ from typing import BinaryIO
 from romper import apps, catalog
 from romper.runs import (
     AGENTS,
-    CODEX_WORKER,
     AgentConfig,
     RunError,
     RunsConfig,
@@ -37,21 +36,11 @@ from romper.runs import (
     egress,
     launcher,
 )
-from romper.runs.codex import (
-    HANDSHAKE_DEADLINE_SECONDS,
-    _close_stream,
-    _FrameReader,
-    _FrameWriter,
-    _initialize,
-    _read_reply,
-    _reap_process_group,
-    _send_frame,
-)
+from romper.runs.adapters import ADAPTERS, adapter_for
+from romper.runs.adapters.base import ProbeContext
+from romper.runs.adapters.codex import _close_stream, _reap_process_group
 from romper.runs.layout import RunsLayout, RunsMode
 
-# How long the agent has to end on its own once its stdin closes, which every
-# app-server takes as its stop, before its sandbox is signalled.
-PROBE_EXIT_GRACE_SECONDS = 2.0
 # The largest pinned binary romper will hash before it refuses to judge it.
 # The pinned Codex is 283 MiB (296,865,480 bytes, measured on HOST at C15's
 # Tier 2A), which a bound of 256 MiB refused: the binary every host installs
@@ -68,12 +57,6 @@ LOGIN_DEADLINE_SECONDS = 15 * 60.0
 LOGIN_POLL_SECONDS = 0.1
 LOGIN_EXIT_GRACE_SECONDS = 2.0
 LOGIN_CHUNK_BYTES = 16 * 1024
-# JSON-RPC ids this handshake uses, one per request.
-LOGIN_ID = 2
-ACCOUNT_READ_ID = 3
-# The largest error code a reason prints. JSON-RPC's own codes are four
-# digits; a number past this one is the agent's text, not a code.
-MAX_ERROR_CODE = 2**31
 
 
 @dataclass(frozen=True)
@@ -184,7 +167,8 @@ def _agent_report(
     layout: RunsLayout, config: RunsConfig, agent: str, *, handshake: bool
 ) -> AgentReport:
     setting = config.agent(agent)
-    if setting.worker != CODEX_WORKER:
+    spec = ADAPTERS[setting.worker]
+    if spec.catalog_id is None:
         # The bundled fixture is romper's own: no binary, no credential and no
         # adapter stand between a root and a fixture run.
         return AgentReport(
@@ -204,7 +188,9 @@ def _agent_report(
         if reason is not None:
             reasons.append(reason)
     if handshake and not reasons and launch is not None and pinned is not None:
-        handshake_reason = _handshake(layout, launch, pinned, agent, way_out=way_out)
+        handshake_reason = adapter_for(spec).readiness(
+            spec, ProbeContext(layout, launch, pinned, way_out)
+        )
         if handshake_reason is not None:
             reasons.append(handshake_reason)
     return AgentReport(
@@ -283,7 +269,7 @@ def _pin(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
     installed = layout.host_path(catalog.HOST_CATALOG)
     directory = installed if installed.is_dir() else catalog.REPO_CATALOG
     try:
-        recipe = catalog.load(directory).get(setting.agent)
+        recipe = catalog.load(directory).get(ADAPTERS[setting.agent].catalog_id)
     except catalog.CatalogError as error:
         raise RunError(
             "binary_mismatch", f"the app catalog cannot be read: {error}"
@@ -373,161 +359,6 @@ def _egress(
         return watch.worker(watch.check()), None
     except RunError as error:
         return None, Reason(error.code, error.message)
-
-
-def _handshake(
-    layout: RunsLayout,
-    launch: launcher.WorkerLaunch,
-    pinned: PinnedBinary,
-    agent: str,
-    *,
-    way_out: egress.WorkerEgress | None,
-) -> Reason | None:
-    """Ask the pinned agent to take the stored key and name the account it
-    belongs to. A failure is one reason, with the agent's own words in its
-    message; it never carries the credential, which only the login request
-    holds."""
-    try:
-        _run_handshake(layout, launch, pinned, agent, way_out=way_out)
-        return None
-    except RunError as error:
-        return Reason(
-            "handshake_failed",
-            f"the pinned {agent} binary did not take the stored credential: "
-            f"{error.message}",
-        )
-
-
-def _run_handshake(
-    layout: RunsLayout,
-    launch: launcher.WorkerLaunch,
-    pinned: PinnedBinary,
-    agent: str,
-    *,
-    way_out: egress.WorkerEgress | None,
-) -> None:
-    deadline = time.monotonic() + HANDSHAKE_DEADLINE_SECONDS
-    with credentials.handover(layout, agent) as credential:
-        account_kind = credential.kind is credentials.CredentialKind.ACCOUNT
-        if credential.kind is credentials.CredentialKind.NONE:
-            raise RunError(
-                "credential_missing",
-                "the stored credential was cleared before the handshake read it",
-            )
-        if account_kind:
-            if way_out is None:
-                raise RunError(
-                    "egress_unavailable",
-                    "a handshake that hands over a stored account login has to "
-                    "reach the agent's provider, and this root gives a "
-                    "sandboxed worker no way out",
-                )
-            launch = _probe_launch(launch, way_out)
-        # The hand-off for an account login is the spawn: bubblewrap copies the
-        # stored file into the agent's private home from a descriptor, and the
-        # shared lock is held until that call returns. For an API key it is the
-        # login request below, over the agent's stdin.
-        proc = launcher.start_probe(
-            launch,
-            binary=pinned.path,
-            auth_file=credentials.account_file(credential) if account_kind else None,
-            code_mode_host=(
-                None if pinned.code_mode_host is None else pinned.code_mode_host.path
-            ),
-        )
-        reader: _FrameReader | None = None
-        try:
-            assert proc.stdin is not None and proc.stdout is not None
-            reader = _FrameReader(proc.stdout.fileno())
-            writer = _FrameWriter(proc.stdin)
-            _initialize(writer, reader, deadline)
-            if not account_kind:
-                assert credential.key is not None
-                _request(
-                    writer,
-                    reader,
-                    deadline,
-                    LOGIN_ID,
-                    "account/login/start",
-                    {"type": "apiKey", "apiKey": credential.key},
-                )
-            account = _request(
-                writer, reader, deadline, ACCOUNT_READ_ID, "account/read", {}
-            )
-            named = account.get("account")
-            # An account naming nothing is an agent that read no account: the
-            # reply has the shape and says nothing, which is not an answer.
-            # The fields inside it are the pin's to name, and the pinned
-            # protocol file carries no `account/*` method yet (C16).
-            if not isinstance(named, dict) or not named:
-                raise RunError(
-                    "worker_protocol_error", "the agent named no account it reads"
-                )
-        finally:
-            if reader is not None:
-                reader.close()
-            _end_probe(proc)
-
-
-def _probe_launch(
-    launch: launcher.WorkerLaunch, way_out: egress.WorkerEgress
-) -> launcher.WorkerLaunch:
-    """The same sandbox with the worker's way out attached, which a handshake
-    for a stored account login runs in.
-
-    The agent reads an account login through the provider: with no network at
-    all its `account/read` answers `workspace routing discovery timed out`
-    (measured on HOST at C15's Tier 2A), so an account handshake gets the way
-    out the device-code login already gets. An API key names its account
-    without reaching anything, so that handshake keeps the empty network
-    namespace it was designed with.
-    """
-    return launcher.WorkerLaunch(
-        bwrap=launch.bwrap, run_ids=launch.run_ids, egress=way_out
-    )
-
-
-def _end_probe(proc: subprocess.Popen[bytes]) -> None:
-    """End the probe's sandbox. Its stdin closes first, which every app-server
-    takes as its stop, so the agent writes what it has to and exits on its
-    own; whatever is left after the grace is signalled and reaped."""
-    _close_stream(proc.stdin)
-    try:
-        proc.wait(timeout=PROBE_EXIT_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        pass
-    _reap_process_group(proc)
-
-
-def _request(
-    writer: _FrameWriter,
-    reader: _FrameReader,
-    deadline: float,
-    request_id: int,
-    method: str,
-    params: dict[str, object],
-) -> dict[str, object]:
-    """One request and the reply that names it. Frames the agent sends in
-    between are read and dropped: a handshake asks for nothing else."""
-    _send_frame(
-        writer,
-        {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
-    )
-    frame = _read_reply(writer, reader, deadline, request_id)
-    error = frame.get("error")
-    if isinstance(error, dict):
-        code = error.get("code")
-        # The number is the agent's own, so only one of the size the protocol
-        # defines is printed: a reason the operator reads carries a code, not
-        # thousands of digits of whatever the agent put there.
-        shown = (
-            code if type(code) is int and abs(code) < MAX_ERROR_CODE else "of no number"
-        )
-        raise RunError("worker_failed", f"{method} was refused with error {shown}")
-    result = frame.get("result")
-    if not isinstance(result, dict):
-        raise RunError("worker_protocol_error", f"{method} got no result")
-    return result
 
 
 @dataclass(frozen=True)

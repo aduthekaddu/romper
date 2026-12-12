@@ -20,8 +20,9 @@ import pytest
 from test_runs_store_reads import _running
 from test_runs_transitions import _store
 
-from romper.runs import RunError, codex
-from romper.runs.codex import (
+from romper.runs import RunError
+from romper.runs.adapters import codex
+from romper.runs.adapters.codex import (
     TURN_START_ID,
     CodexSession,
     _FrameReader,

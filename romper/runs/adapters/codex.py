@@ -1,8 +1,6 @@
-"""Fixed bundled synthetic Codex-shaped JSON-RPC stdio runner.
+"""Codex app-server sessions and their sandboxed readiness probe."""
 
-Runs only the bundled same-user test fixture in a short-lived, timeout-bounded,
-reaped child process. Provides no configurable program or production sandbox.
-"""
+from __future__ import annotations
 
 import json
 import os
@@ -23,18 +21,25 @@ from romper.runs import (
     THREAD_MISSING,
     RunError,
     credentials,
+    egress,
     launcher,
     usage,
     valid_thread_id,
+)
+from romper.runs.adapters.base import (
+    AdapterSpec,
+    LaunchContext,
+    ProbeContext,
+    WorkerAbandoned,
 )
 from romper.runs.audit import digest_text
 from romper.runs.layout import WORKTREE_MOUNT, RunsLayout
 from romper.runs.transitions import WORKER_REJECTED, Control, TurnOutcome
 
 if TYPE_CHECKING:
-    from romper.runs.readiness import PinnedBinary
+    from romper.runs.readiness import PinnedBinary, Reason
 
-_FIXTURE_SCRIPT = Path(__file__).resolve().with_name("_codex_fixture.py")
+_FIXTURE_SCRIPT = Path(__file__).resolve().parent.parent / "_codex_fixture.py"
 FIXTURE_TIMEOUT_SECONDS = 10.0
 # How long a background turn's worker may say nothing before romper fails the
 # turn. It bounds one read, never the turn: `[runs] turn_timeout` is the turn's
@@ -77,6 +82,10 @@ TURN_START_ID = 3
 TURN_INTERRUPT_ID = 4
 LOGIN_ID = 5
 HANDSHAKE_DEADLINE_SECONDS = 30.0
+PROBE_EXIT_GRACE_SECONDS = 2.0
+PROBE_LOGIN_ID = 2
+ACCOUNT_READ_ID = 3
+MAX_ERROR_CODE = 2**31
 CLIENT_INFO = {"name": "romper", "version": "0.1.0"}
 # A steer's request id is this plus its seq, so its reply names the steer.
 STEER_ID_BASE = 1000
@@ -209,15 +218,6 @@ def recorded_method(method: str) -> str:
     if 0 < len(method) <= MAX_METHOD_LENGTH and set(method) <= METHOD_CHARS:
         return method
     return UNNAMED_METHOD
-
-
-class WorkerAbandoned(Exception):
-    """The daemon is shutting down, so this turn is left where it is.
-
-    The session's own cleanup terminates and reaps the worker group, and the
-    daemon then settles the run with the recovery table, as a restart after a
-    crash would. Nothing about the run is written on this path.
-    """
 
 
 def turn_timed_out(started: float, limit: float | None) -> bool:
@@ -554,6 +554,48 @@ def _open_thread(
     return str(opened), model[:MAX_MODEL_LENGTH] if model is not None else None
 
 
+class CodexAdapter:
+    def readiness(self, spec: AdapterSpec, probe: ProbeContext) -> Reason | None:
+        from romper.runs.readiness import Reason
+
+        try:
+            _run_handshake(
+                probe.layout,
+                probe.sandbox,
+                probe.pinned,
+                spec.key,
+                way_out=probe.egress,
+            )
+        except RunError as error:
+            return Reason(
+                "handshake_failed",
+                f"the pinned {spec.key} binary did not take the stored credential: "
+                f"{error.message}",
+            )
+        return None
+
+    def session(self, spec: AdapterSpec, ctx: LaunchContext) -> CodexSession:
+        return CodexSession.start(
+            worktree=ctx.worktree,
+            home_dir=ctx.home_dir,
+            lock_fd=ctx.lock_fd,
+            sandbox=ctx.sandbox,
+            thread_id=ctx.thread_id,
+            pinned=ctx.pinned,
+            layout=ctx.layout,
+            startup_timeout=(
+                FIXTURE_TIMEOUT_SECONDS
+                if ctx.pinned is None
+                else HANDSHAKE_DEADLINE_SECONDS
+            ),
+            display=ctx.display,
+        )
+
+    def check_available(self, spec: AdapterSpec) -> None:
+        if spec.catalog_id is None:
+            ensure_codex_fixture_available()
+
+
 class CodexSession:
     def __init__(
         self,
@@ -597,10 +639,10 @@ class CodexSession:
         sandbox: launcher.WorkerLaunch | None = None,
         startup_timeout: float = FIXTURE_TIMEOUT_SECONDS,
         thread_id: str | None = None,
-        pinned: "PinnedBinary | None" = None,
+        pinned: PinnedBinary | None = None,
         layout: RunsLayout | None = None,
         display: launcher.DisplayLease | None = None,
-    ) -> "CodexSession":
+    ) -> CodexSession:
         """Launch the fixture, inside the sandbox when this root has one. The
         launcher owns how the process starts. This session owns the handshake
         and the turn, which read the same way either way.
@@ -695,11 +737,24 @@ class CodexSession:
         self._closed = True
 
     def verify_exited(self) -> None:
+        if self.escalated:
+            return
         if not self._verified_exit or self.proc.poll() != 0:
             raise RunError(
                 "worker_failed",
                 "codex fixture did not exit cleanly before snapshot",
             )
+
+    def worker_counts(self) -> dict[str, int] | None:
+        if not self.sandboxed_codex:
+            return None
+        return {
+            "frames": self.reader.frames_read,
+            "bytes": self.reader.bytes_read,
+            "items_started": self.items_started,
+            "peak_open_items": self.peak_open_items,
+            "paths_skipped": self.paths_skipped,
+        }
 
     def _finish_process(self, deadline: float) -> None:
         if self.proc.stdin is not None:
@@ -731,7 +786,7 @@ class CodexSession:
         should_abandon: Callable[[], bool] | None = None,
         claim_steer: Callable[[int], str | None] | None = None,
         on_steer: Callable[[int, str | None], None] | None = None,
-        idle_timeout: float = FIXTURE_TIMEOUT_SECONDS,
+        idle_timeout: float | None = FIXTURE_TIMEOUT_SECONDS,
         turn_timeout: float | None = None,
     ) -> TurnOutcome:
         """Send the turn's input and read the turn to its end.
@@ -771,6 +826,13 @@ class CodexSession:
         `turn_timeout` is the turn's own bound, and a worker that keeps
         reporting runs until it (3C-B-8).
         """
+        if idle_timeout is None:
+            idle_timeout = (
+                (turn_timeout or 0) + CANCEL_GRACE_SECONDS
+                if self.sandboxed_codex
+                else BACKGROUND_FIXTURE_TIMEOUT_SECONDS
+            )
+        read_timeout = idle_timeout
         steers_sent: dict[int, int] = {}
         turn_usage = usage.TurnUsage(self.model)
 
@@ -884,7 +946,7 @@ class CodexSession:
             start would end every turn before the configured timeout could ever
             fire (3C-B-8).
             """
-            idle = time.monotonic() + idle_timeout
+            idle = time.monotonic() + read_timeout
             return idle if cancel_deadline is None else min(idle, cancel_deadline)
 
         def _want_cancel() -> None:
@@ -1307,3 +1369,135 @@ class CodexSession:
                     "codex fixture emitted invalid agentMessage",
                 )
             on_event("message.assistant", {"text": text})
+
+
+def _run_handshake(
+    layout: RunsLayout,
+    launch: launcher.WorkerLaunch,
+    pinned: PinnedBinary,
+    agent: str,
+    *,
+    way_out: egress.WorkerEgress | None,
+) -> None:
+    deadline = time.monotonic() + HANDSHAKE_DEADLINE_SECONDS
+    with credentials.handover(layout, agent) as credential:
+        account_kind = credential.kind is credentials.CredentialKind.ACCOUNT
+        if credential.kind is credentials.CredentialKind.NONE:
+            raise RunError(
+                "credential_missing",
+                "the stored credential was cleared before the handshake read it",
+            )
+        if account_kind:
+            if way_out is None:
+                raise RunError(
+                    "egress_unavailable",
+                    "a handshake that hands over a stored account login has to "
+                    "reach the agent's provider, and this root gives a "
+                    "sandboxed worker no way out",
+                )
+            launch = _probe_launch(launch, way_out)
+        # The hand-off for an account login is the spawn: bubblewrap copies the
+        # stored file into the agent's private home from a descriptor, and the
+        # shared lock is held until that call returns. For an API key it is the
+        # login request below, over the agent's stdin.
+        proc = launcher.start_probe(
+            launch,
+            binary=pinned.path,
+            auth_file=credentials.account_file(credential) if account_kind else None,
+            code_mode_host=(
+                None if pinned.code_mode_host is None else pinned.code_mode_host.path
+            ),
+        )
+        reader: _FrameReader | None = None
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            reader = _FrameReader(proc.stdout.fileno())
+            writer = _FrameWriter(proc.stdin)
+            _initialize(writer, reader, deadline)
+            if not account_kind:
+                assert credential.key is not None
+                _request(
+                    writer,
+                    reader,
+                    deadline,
+                    PROBE_LOGIN_ID,
+                    "account/login/start",
+                    {"type": "apiKey", "apiKey": credential.key},
+                )
+            account = _request(
+                writer, reader, deadline, ACCOUNT_READ_ID, "account/read", {}
+            )
+            named = account.get("account")
+            # An account naming nothing is an agent that read no account: the
+            # reply has the shape and says nothing, which is not an answer.
+            # The fields inside it are the pin's to name, and the pinned
+            # protocol file carries no `account/*` method yet (C16).
+            if not isinstance(named, dict) or not named:
+                raise RunError(
+                    "worker_protocol_error", "the agent named no account it reads"
+                )
+        finally:
+            if reader is not None:
+                reader.close()
+            _end_probe(proc)
+
+
+def _probe_launch(
+    launch: launcher.WorkerLaunch, way_out: egress.WorkerEgress
+) -> launcher.WorkerLaunch:
+    """The same sandbox with the worker's way out attached, which a handshake
+    for a stored account login runs in.
+
+    The agent reads an account login through the provider: with no network at
+    all its `account/read` answers `workspace routing discovery timed out`
+    (measured on HOST at C15's Tier 2A), so an account handshake gets the way
+    out the device-code login already gets. An API key names its account
+    without reaching anything, so that handshake keeps the empty network
+    namespace it was designed with.
+    """
+    return launcher.WorkerLaunch(
+        bwrap=launch.bwrap, run_ids=launch.run_ids, egress=way_out
+    )
+
+
+def _end_probe(proc: subprocess.Popen[bytes]) -> None:
+    """End the probe's sandbox. Its stdin closes first, which every app-server
+    takes as its stop, so the agent writes what it has to and exits on its
+    own; whatever is left after the grace is signalled and reaped."""
+    _close_stream(proc.stdin)
+    try:
+        proc.wait(timeout=PROBE_EXIT_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+    _reap_process_group(proc)
+
+
+def _request(
+    writer: _FrameWriter,
+    reader: _FrameReader,
+    deadline: float,
+    request_id: int,
+    method: str,
+    params: dict[str, object],
+) -> dict[str, object]:
+    """One request and the reply that names it. Frames the agent sends in
+    between are read and dropped: a handshake asks for nothing else."""
+    _send_frame(
+        writer,
+        {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
+    )
+    frame = _read_reply(writer, reader, deadline, request_id)
+    error = frame.get("error")
+    if isinstance(error, dict):
+        code = error.get("code")
+        # The number is the agent's own, so only one of the size the protocol
+        # defines is printed: a reason the operator reads carries a code, not
+        # thousands of digits of whatever the agent put there.
+        shown = (
+            code if type(code) is int and abs(code) < MAX_ERROR_CODE else "of no number"
+        )
+        raise RunError("worker_failed", f"{method} was refused with error {shown}")
+    result = frame.get("result")
+    if not isinstance(result, dict):
+        raise RunError("worker_protocol_error", f"{method} got no result")
+    return result

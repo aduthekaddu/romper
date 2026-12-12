@@ -17,7 +17,6 @@ from pathlib import Path
 
 from romper import display
 from romper.runs import (
-    CODEX_WORKER,
     DEFAULT_TURN_TIMEOUT_MINUTES,
     DISPLAY_UNAVAILABLE,
     FIXTURE_WORKER,
@@ -28,7 +27,6 @@ from romper.runs import (
     RunError,
     SandboxConfig,
     artifacts,
-    codex,
     egress,
     launcher,
     readiness,
@@ -36,6 +34,14 @@ from romper.runs import (
     store,
     usage,
     worktree,
+)
+from romper.runs.adapters import (
+    ADAPTERS,
+    AdapterSpec,
+    LaunchContext,
+    WorkerAbandoned,
+    WorkerSession,
+    adapter_for,
 )
 from romper.runs.layout import HOME, WORKTREE, RunsLayout, RunsMode
 from romper.runs.transitions import RunState, Snapshot, TurnOutcome
@@ -310,7 +316,7 @@ def abandon_if_stopping(stopping: Callable[[], bool] | None) -> None:
     """Leave the run where it is when the daemon is shutting down, so the
     daemon's own settle decides it with the recovery table."""
     if stopping is not None and stopping():
-        raise codex.WorkerAbandoned("the run daemon is shutting down")
+        raise WorkerAbandoned("the run daemon is shutting down")
 
 
 def start_scope(
@@ -363,6 +369,7 @@ def drive_turn(
     prompt_digest: dict[str, int | str],
     clock: MonotonicClock,
     lock_fd: int,
+    spec: AdapterSpec = ADAPTERS[FIXTURE_WORKER],
     pin: readiness.PinnedBinary | None = None,
     sandbox: SandboxConfig | None = None,
     egress_watch: egress.EgressWatch | None = None,
@@ -394,7 +401,7 @@ def drive_turn(
     """
     run_dir = layout.run_dir(run_id)
     scope = start_scope(layout, runs, run_id=run_id, turn_id=turn_id, turn_seq=turn_seq)
-    session: codex.CodexSession | None = None
+    session: WorkerSession | None = None
     recording: artifacts.Recording | None = None
     undrained: str | None = None
     started = False
@@ -427,20 +434,18 @@ def drive_turn(
                 gui=GuiConfig(enabled=True) if gui is None else gui,
                 clock=clock,
             )
-        session = codex.CodexSession.start(
-            worktree=run_dir / WORKTREE,
-            home_dir=run_dir / HOME,
-            lock_fd=lock_fd,
-            sandbox=launch,
-            thread_id=thread_id,
-            pinned=pin,
-            layout=layout,
-            startup_timeout=(
-                codex.FIXTURE_TIMEOUT_SECONDS
-                if pin is None
-                else codex.HANDSHAKE_DEADLINE_SECONDS
+        session = adapter_for(spec).session(
+            spec,
+            LaunchContext(
+                layout=layout,
+                worktree=run_dir / WORKTREE,
+                home_dir=run_dir / HOME,
+                lock_fd=lock_fd,
+                sandbox=launch,
+                thread_id=thread_id,
+                pinned=pin,
+                display=screen,
             ),
-            display=screen,
         )
         if scope is not None:
             # The worker answered its first frame, so systemd-run has started
@@ -564,16 +569,10 @@ def drive_turn(
             should_abandon=stopping,
             claim_steer=lambda seq: runs.claim_steer(run_id=run_id, seq=seq),
             on_steer=settle_steer,
-            idle_timeout=(
-                codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS
-                if pin is None
-                else timeout_seconds + codex.CANCEL_GRACE_SECONDS
-            ),
+            idle_timeout=None,
             turn_timeout=timeout_seconds,
         )
-        if not session.escalated:
-            # A worker the driver had to stop is reaped below instead.
-            session.verify_exited()
+        session.verify_exited()
     except RunError as error:
         if not started:
             raise LaunchFailed(error.code) from error
@@ -602,6 +601,7 @@ def drive_turn(
     if undrained is not None:
         raise RunError(SCOPE_UNDRAINED, f"the run scope is not drained: {undrained}")
 
+    counts = None if session is None else session.worker_counts()
     previous_revision = parent_sha if turn_seq > 1 else None
     snapshot = worktree.capture_snapshot(
         run_dir_fd, run_dir, parent_sha or base_sha, layout, turn_seq=turn_seq
@@ -631,16 +631,7 @@ def drive_turn(
                 failure=failure,
                 events_dropped=events_dropped,
                 worker_counts=(
-                    None
-                    if pin is None or session is None
-                    else {
-                        "frames": session.reader.frames_read,
-                        "bytes": session.reader.bytes_read,
-                        "items_started": session.items_started,
-                        "peak_open_items": session.peak_open_items,
-                        "paths_skipped": session.paths_skipped,
-                        "events": events_stored,
-                    }
+                    None if counts is None else {**counts, "events": events_stored}
                 ),
                 before_commit=publish_refs,
             )
@@ -673,7 +664,8 @@ def drive_claimed_run(
         # settles the run failed instead of ending the thread.
         clock = MonotonicClock(claim.created_at)
         abandon_if_stopping(stopping)
-        store.check_worker(claim.worker)
+        spec = store.check_worker(claim.worker)
+        adapter = adapter_for(spec)
         launcher.check_worker_launch(layout)
         egress_watch = egress.watch_for(layout, sandbox)
         # Asked before a workspace exists, so a root whose rules do not
@@ -695,8 +687,7 @@ def drive_claimed_run(
                 run_dir_fd = layout.open_run_dir(claim.run_id, create=False)
             except OSError as error:
                 raise LaunchFailed(WORKTREE_CHANGED) from error
-            if claim.worker == FIXTURE_WORKER:
-                codex.ensure_codex_fixture_available()
+            adapter.check_available(spec)
             try:
                 worktree.check_resumed_worktree(
                     run_dir_fd, run_dir, layout, tree_sha=str(claim.tree_sha or "")
@@ -705,8 +696,7 @@ def drive_claimed_run(
                 raise LaunchFailed(error.code) from error
         else:
             run_dir_fd = layout.open_run_dir(claim.run_id, create=True)
-            if claim.worker == FIXTURE_WORKER:
-                codex.ensure_codex_fixture_available()
+            adapter.check_available(spec)
             src_git_dir, _ = worktree.resolve_source_repo(
                 layout, repo.path, repo.base_ref
             )
@@ -758,9 +748,9 @@ def drive_claimed_run(
                 lock_fd = take_worker_lock(layout, run_dir_fd)
             pin = (
                 readiness.require_pinned_binary(
-                    layout, settings or AgentConfig(agent="codex")
+                    layout, settings or AgentConfig(agent=spec.key)
                 )
-                if claim.worker == CODEX_WORKER
+                if spec.catalog_id is not None
                 else None
             )
             settled = drive_turn(
@@ -778,6 +768,7 @@ def drive_claimed_run(
                 prompt_digest=claim.prompt_digest,
                 clock=clock,
                 lock_fd=lock_fd,
+                spec=spec,
                 pin=pin,
                 sandbox=sandbox,
                 egress_watch=egress_watch,
@@ -796,7 +787,7 @@ def drive_claimed_run(
             if following is None:
                 return
             claim = following
-    except codex.WorkerAbandoned:
+    except WorkerAbandoned:
         # The daemon settles this run before it exits, so the row is left
         # exactly as it is and no event is appended here.
         pass

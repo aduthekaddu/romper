@@ -161,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
     if parsed.no_systemd:
         _install_no_systemd()
     if parsed.fixture_idle_seconds is not None:
-        from romper.runs import codex
+        from romper.runs.adapters import codex
 
         codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS = parsed.fixture_idle_seconds
     if parsed.fail_the_sync:

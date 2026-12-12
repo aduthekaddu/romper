@@ -1,0 +1,133 @@
+"""The worker boundary shared by the run driver and readiness checks."""
+
+from __future__ import annotations
+
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import Enum, auto
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from romper.runs import launcher, usage
+    from romper.runs.egress import WorkerEgress
+    from romper.runs.layout import RunsLayout
+    from romper.runs.readiness import PinnedBinary, Reason
+    from romper.runs.transitions import Control, TurnOutcome
+
+
+class Transport(Enum):
+    APP_SERVER = auto()
+    ACP = auto()
+    NDJSON_BIDI = auto()
+    NDJSON_ONESHOT = auto()
+
+
+class Steer(Enum):
+    PROTOCOL = auto()
+    STDIN = auto()
+    NONE = auto()
+
+
+class Interrupt(Enum):
+    PROTOCOL = auto()
+    SIGINT = auto()
+
+
+class Resume(Enum):
+    THREAD = auto()
+    SESSION = auto()
+    NONE = auto()
+
+
+class Usage(Enum):
+    PROTOCOL = auto()
+    NONE = auto()
+
+
+@dataclass(frozen=True)
+class TmpfsFile:
+    path: Path
+    mode: int
+
+
+@dataclass(frozen=True)
+class BoundData:
+    path: Path
+
+
+CredentialTarget = TmpfsFile | BoundData
+
+
+@dataclass(frozen=True)
+class AdapterSpec:
+    key: str
+    catalog_id: str | None
+    transport: Transport
+    steer: Steer
+    interrupt: Interrupt
+    resume: Resume
+    usage: Usage
+    credential: CredentialTarget | None
+    gui: bool
+    ledger_agent: str | None
+
+
+@dataclass(frozen=True)
+class LaunchContext:
+    layout: RunsLayout
+    worktree: Path
+    home_dir: Path
+    lock_fd: int
+    sandbox: launcher.WorkerLaunch | None
+    pinned: PinnedBinary | None
+    thread_id: str | None
+    display: launcher.DisplayLease | None
+
+
+@dataclass(frozen=True)
+class ProbeContext:
+    layout: RunsLayout
+    sandbox: launcher.WorkerLaunch
+    pinned: PinnedBinary
+    egress: WorkerEgress | None
+
+
+class WorkerAbandoned(Exception):
+    """The daemon is shutting down and will settle the turn itself."""
+
+
+class WorkerSession(Protocol):
+    @property
+    def proc(self) -> subprocess.Popen[bytes]: ...
+
+    @property
+    def thread_id(self) -> str | None: ...
+
+    def run_turn(
+        self,
+        *,
+        prompt: str,
+        on_event: Callable[[str, dict[str, object]], None],
+        on_started: Callable[[], None],
+        on_request: Callable[[dict[str, object]], None],
+        on_usage: Callable[[usage.Advance | usage.Fault], None],
+        read_control: Callable[[], tuple[Control, int | None]],
+        check_egress: Callable[[], None] | None,
+        should_abandon: Callable[[], bool] | None,
+        claim_steer: Callable[[int], str | None],
+        on_steer: Callable[[int, str | None], None],
+        idle_timeout: float | None,
+        turn_timeout: float,
+    ) -> TurnOutcome: ...
+
+    def verify_exited(self) -> None: ...
+    def worker_counts(self) -> dict[str, int] | None: ...
+    def close(self) -> None: ...
+
+
+class Adapter(Protocol):
+    def readiness(self, spec: AdapterSpec, probe: ProbeContext) -> Reason | None: ...
+    def session(self, spec: AdapterSpec, ctx: LaunchContext) -> WorkerSession: ...
+    def check_available(self, spec: AdapterSpec) -> None: ...
