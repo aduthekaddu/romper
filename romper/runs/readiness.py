@@ -520,12 +520,10 @@ def _request(
         # The number is the agent's own, so only one of the size the protocol
         # defines is printed: a reason the operator reads carries a code, not
         # thousands of digits of whatever the agent put there.
-        shown = code if type(code) is int and abs(code) < MAX_ERROR_CODE else None
-        raise RunError(
-            "worker_failed",
-            f"{method} was refused with error "
-            f"{shown if shown is not None else 'of no number'}",
+        shown = (
+            code if type(code) is int and abs(code) < MAX_ERROR_CODE else "of no number"
         )
+        raise RunError("worker_failed", f"{method} was refused with error {shown}")
     result = frame.get("result")
     if not isinstance(result, dict):
         raise RunError("worker_protocol_error", f"{method} got no result")
@@ -639,7 +637,7 @@ def _watch_login(
                 if key.fd == result_fd:
                     # One byte over the bound is what makes the refusal
                     # certain, and it is also all root keeps: the chunk is cut
-                    # at that byte rather than appended whole (D1-7).
+                    # at that byte rather than appended whole.
                     room = credentials.MAX_AUTH_BYTES + 1 - len(result)
                     if room > 0:
                         result += chunk[:room]

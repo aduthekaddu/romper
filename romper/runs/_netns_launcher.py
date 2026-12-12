@@ -44,8 +44,7 @@ NS_GET_USERNS = 0xB701
 DEFAULT_READY_TIMEOUT = 10.0
 # prctl(PR_SET_PDEATHSIG, ...) from <linux/prctl.h>.
 PR_SET_PDEATHSIG = 1
-# The process the kernel hands an orphan to, on a host and inside the pid
-# namespace a test's jail makes.
+# The process the kernel hands an orphan to: pid 1 of its pid namespace.
 REAPER_PID = 1
 HELPER_EXIT_TIMEOUT = 5.0
 # The device inside the sandbox the helper owns the other end of.
