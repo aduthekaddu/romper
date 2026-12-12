@@ -292,19 +292,49 @@ def test_installer_builds_the_runtime_once(tmp_path):
     assert _script_log(fixture)["home"] == str(_runtime(tmp_path))
 
 
-def test_installer_stops_at_a_runtime_tree_romper_did_not_record(tmp_path):
-    """A tree at that path that romper did not create is somebody else's, and
-    setup replaces nothing of theirs."""
-    _fixture(tmp_path)
+def test_installer_leaves_a_runtime_tree_romper_did_not_record_and_goes_on(tmp_path):
+    """A tree at that path that romper did not create is somebody else's.
+
+    Setup replaces nothing of theirs, builds no runtime beside it, and
+    finishes: Hermes is the one agent that is then unavailable, as it is for
+    every other reason this step can fail (plan 4.2 and risk 5).
+    """
+    fixture = _fixture(tmp_path)
     planted = _runtime(tmp_path)
     planted.mkdir(parents=True)
     (planted / "theirs").write_text("not romper's\n")
 
     result = run_installer(tmp_path)
 
-    assert result.returncode == 1
-    assert "did not create it" in result.stderr
+    assert result.returncode == 0, result.stderr
     assert (planted / "theirs").read_text() == "not romper's\n"
+    assert "did not create it" in _said(tmp_path)
+    assert "Hermes runs are unavailable" in _said(tmp_path)
+    # Nothing was downloaded, nothing ran, and nothing was recorded.
+    assert not fixture.log.exists()
+    assert not any(line.startswith("fetch ") for line in calls(tmp_path))
+    assert str(planted) not in _ledger(tmp_path)
+    # The run daemon is installed and started, as every other setup does it.
+    assert "unit romper-runs.service" in calls(tmp_path)
+
+
+def test_installer_goes_on_when_it_cannot_read_the_hermes_recipe(tmp_path):
+    """The recipe is the only thing that says what to build and from where.
+
+    A stage whose copy of it cannot be read leaves setup with no runtime to
+    build, and that ends Hermes runs, not the setup: every other agent's runs
+    need nothing of this step.
+    """
+    (tmp_path / "catalog").mkdir()
+    (tmp_path / "catalog" / "hermes.toml").write_text("version = \n")
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "Hermes runs are unavailable" in _said(tmp_path)
+    assert not (tmp_path / "apps").exists()
+    assert not any(line.startswith("fetch ") for line in calls(tmp_path))
+    assert "unit romper-runs.service" in calls(tmp_path)
 
 
 def test_uninstall_removes_only_the_run_runtime(tmp_path):
