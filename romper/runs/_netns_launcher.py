@@ -44,6 +44,9 @@ NS_GET_USERNS = 0xB701
 DEFAULT_READY_TIMEOUT = 10.0
 # prctl(PR_SET_PDEATHSIG, ...) from <linux/prctl.h>.
 PR_SET_PDEATHSIG = 1
+# The process the kernel hands an orphan to, on a host and inside the pid
+# namespace a test's jail makes.
+REAPER_PID = 1
 HELPER_EXIT_TIMEOUT = 5.0
 # The device inside the sandbox the helper owns the other end of.
 TAP_DEVICE = "tap0"
@@ -62,11 +65,20 @@ def _die_with_caller() -> None:
     goes, so a launch whose caller was killed outright leaves no sandbox and
     no helper behind.
 
-    The parent is read again afterwards: a caller that died between the fork
-    and this call would never have triggered the signal, so such a launch
-    fails here instead of running on with nothing watching it.
+    A caller that died between the fork and this call would never have
+    triggered the signal: the kernel has already made the reaper this
+    process's parent, and the signal would bind to the reaper, which outlives
+    everything. Such a launch is refused here instead of running on with
+    nothing watching it. A reparent shows as the reaper's own pid: a launch of
+    romper's always has the process that built it as its parent, and no
+    process between the two makes itself a subreaper.
+
+    The parent is read again after the bind, so a caller that dies inside this
+    call is caught as well.
     """
     started_by = os.getppid()
+    if started_by == REAPER_PID:
+        raise LaunchError("the caller of this launch is already gone")
     libc = ctypes.CDLL(None, use_errno=True)
     libc.prctl.restype = ctypes.c_int
     libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
