@@ -229,7 +229,7 @@ _BUMP = (
 @pytest.mark.parametrize(
     "check",
     [
-        pytest.param(lambda layout, runs: runs.queued_run_ids(), id="read"),
+        pytest.param(lambda layout, runs: runs.read_daemon_work(), id="read"),
         pytest.param(
             lambda layout, runs: _create(runs, layout, "storecheckwrite"), id="write"
         ),

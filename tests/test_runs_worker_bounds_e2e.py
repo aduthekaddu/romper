@@ -769,8 +769,8 @@ def test_pending_write_never_stops_the_control_poll(
     runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:
     """A frame waiting for a deaf worker never stops the driver from reading
-    what the operator asked for: an interrupt committed while the write waits
-    is read within 200 ms, the reads keep coming while it waits, and the turn
+    what the operator asked for: an interrupt and a stop committed while the
+    write waits are each read within 200 ms, the reads keep coming, and the turn
     ends on the write deadline with both commands saying so."""
     observer = tmp_path / "log-worker-writes.jsonl"
     _start(
@@ -787,9 +787,10 @@ def test_pending_write_never_stops_the_control_poll(
     assert blocked is not None, "no write ever waited for the worker"
 
     interrupt = _spawn_interrupt(runs_env, run_id)
-    committed = time.time()
+    interrupt_committed = time.time()
     try:
         stop = _spawn_stop(runs_env, run_id)
+        stop_committed = time.time()
         try:
             _failed_with(runs_env, run_id, "worker_unresponsive")
             settled = time.time()
@@ -811,11 +812,13 @@ def test_pending_write_never_stops_the_control_poll(
     ), settled - blocked
 
     reads = _control_reads(observer)
-    asked = [at for at, control in reads if control == "interrupt"]
-    assert asked and min(asked) <= committed + 0.2, (committed, asked)
-    # The reads keep coming the whole time the write waits. One poll interval
-    # plus the read's own throttle puts them about 100 ms apart, which a
-    # loaded host stretches, so what this holds is that none of them stalls.
-    waiting = [at for at, _ in reads if blocked <= at <= min(asked)]
+    interrupts = [at for at, control in reads if control == "interrupt"]
+    stops = [at for at, control in reads if control == "stop"]
+    assert interrupts and min(interrupts) <= interrupt_committed + 0.2, (
+        interrupt_committed,
+        interrupts,
+    )
+    assert stops and min(stops) <= stop_committed + 0.2, (stop_committed, stops)
+    waiting = [at for at, _ in reads if blocked <= at <= min(stops)]
     gaps = [later - earlier for earlier, later in pairwise(waiting)]
     assert waiting and max(gaps, default=0.0) <= 1.0, gaps

@@ -663,9 +663,9 @@ def _install_ignore_stop(observer_path: Path) -> None:
         _append_observer_line(observer_path, {"fault": "ignore_stop", "run_id": run_id})
         return False
 
-    def wrapped_read_control(self: RunStore, run_id: str) -> Control:
-        control = original_read_control(self, run_id)
-        return Control.RUN if control is Control.STOP else control
+    def wrapped_read_control(self: RunStore, run_id: str) -> tuple[Control, int | None]:
+        control, steer_seq = original_read_control(self, run_id)
+        return (Control.RUN if control is Control.STOP else control), steer_seq
 
     RunStore.is_stop_requested = wrapped_is_stop_requested  # type: ignore[method-assign]
     RunStore.read_control = wrapped_read_control  # type: ignore[method-assign]
@@ -1251,12 +1251,12 @@ def _install_log_worker_writes(observer_path: Path) -> None:
     original_control = RunStore.read_control
 
     def wrapped_control(self: RunStore, run_id: str) -> object:
-        control = original_control(self, run_id)
+        control, steer_seq = original_control(self, run_id)
         _append_observer_line(
             observer_path,
             {"fault": "log_worker_writes", "control": str(control), "at": time.time()},
         )
-        return control
+        return control, steer_seq
 
     RunStore.read_control = wrapped_control  # type: ignore[method-assign]
 
