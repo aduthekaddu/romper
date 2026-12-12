@@ -272,6 +272,17 @@ GLOBAL_CONCURRENCY = 2
 # the run service's ports: a number romper changed has to fail this proof
 # rather than be followed by it.
 WEB_PORT = 8783
+# The line curl is told to write after a page's body, so one readback carries
+# the status and the body and a curl that could not ask at all is told apart
+# from a page that answered nothing.
+WEB_STATUS = "romper-status="
+# The two pages that list the desktop's recordings, and the route that serves
+# one. An id in the route's place is the only part that changes.
+WEB_LISTINGS = ("/romper/recordings", "/romper/api/recordings")
+WEB_VIDEO = "/romper/recordings/{ident}.mp4"
+# How long the control recording runs. It is the desktop recording the denial
+# is read against, so it has to exist and be playable, and nothing more.
+CONTROL_SECONDS = 5
 
 
 class Host:
@@ -1645,13 +1656,84 @@ def artifact_file_verdict(
     )
 
 
-def web_denial_verdict(answers: dict[str, str], artifact: str) -> tuple[bool, str]:
-    """8. The desktop's recording pages show and serve nothing of a run: the
-    list pages do not name the run's artifact, and the byte route answers it
-    with no file. A desktop recording made in the same session is still listed,
-    which is what says the denial is the run's and not an outage."""
-    leaked = sorted(page for page, body in answers.items() if artifact in body)
-    return (not leaked and bool(artifact)), f"pages={len(answers)} leaked={len(leaked)}"
+def web_answer(text: str) -> dict[str, str]:
+    """One page of the desktop's web service: the body it answered with and
+    the status curl wrote after it. A curl that could not ask at all leaves
+    `curl-failed` as the status and no body, which is not a denial."""
+    status = ""
+    body: list[str] = []
+    for line in text.splitlines():
+        if line.startswith(WEB_STATUS):
+            status = line.removeprefix(WEB_STATUS).strip()
+            continue
+        body.append(line)
+    return {"status": status, "body": "\n".join(body).strip()}
+
+
+def _answered(page: dict[str, str]) -> bool:
+    """A page this check may read a claim out of: the service answered 200 and
+    sent a body. A failed curl, a 502 and an empty body each deny everything
+    on the host, so none of them can prove a denial of one run's file."""
+    return page.get("status") == "200" and bool(page.get("body"))
+
+
+def web_denial_verdict(
+    listings: dict[str, dict[str, str]],
+    served: dict[str, str],
+    artifact: str,
+    control: str,
+) -> tuple[bool, str]:
+    """8. The desktop's recording pages show and serve nothing of a run, while
+    they are serving the desktop's own: every list page answers 200 with a
+    body that names the control recording and not the run's artifact, and the
+    byte route for the run's artifact answers 404. An outage denies everything
+    and proves nothing, so a curl that failed, any other status and an empty
+    body are failures here."""
+    alive = sorted(page for page, answer in listings.items() if _answered(answer))
+    leaked = sorted(
+        page for page, answer in listings.items() if artifact in answer.get("body", "")
+    )
+    paired = sorted(
+        page
+        for page, answer in listings.items()
+        if control and control in answer.get("body", "")
+    )
+    refused = served.get("status") == "404"
+    passed = (
+        bool(artifact)
+        and bool(control)
+        and len(alive) == len(listings)
+        and bool(listings)
+        and not leaked
+        and len(paired) == len(listings)
+        and refused
+    )
+    return passed, (
+        f"pages={len(listings)} answered={len(alive)} leaked={len(leaked)} "
+        f"paired={len(paired)} bytes={served.get('status')!r}"
+    )
+
+
+def web_control_verdict(
+    listings: dict[str, dict[str, str]], served: dict[str, str], control: str
+) -> tuple[bool, str]:
+    """8. The control the plan pairs the denial with: a desktop recording made
+    in the same session is still listed by both pages and its bytes are still
+    served. Without it, a page that names no run artifact is as true of a
+    broken service as of a working denial."""
+    listed = sorted(
+        page
+        for page, answer in listings.items()
+        if _answered(answer) and control and control in answer.get("body", "")
+    )
+    playable = served.get("status") == "200" and bool(served.get("body"))
+    passed = (
+        bool(control) and bool(listings) and len(listed) == len(listings) and playable
+    )
+    return passed, (
+        f"listed={len(listed)}/{len(listings)} served={served.get('status')!r} "
+        f"bytes={bool(served.get('body'))}"
+    )
 
 
 def foreign_runs_verdict(
@@ -1994,6 +2076,82 @@ def create_run(
     if isinstance(run_id, str):
         proof.created(run_id)
     return code, created
+
+
+def web_page(
+    host: Host, label: str, accounts: dict[str, int], page: str
+) -> dict[str, str]:
+    """One page of the desktop's own web service, read as the desktop account
+    reads it, with the status curl saw. The firewall lets that account reach
+    the loopback port and no other, so this is the reach a client past
+    Cloudflare Access has."""
+    text = host.sh(
+        label,
+        "set +e\n"
+        f"setpriv --reuid={accounts['desktop_uid']} "
+        f"--regid={accounts['desktop_gid']} --clear-groups /usr/bin/curl -sS "
+        f"-w '\\n{WEB_STATUS}%{{http_code}}\\n' "
+        f"http://127.0.0.1:{WEB_PORT}{page} 2>/dev/null\n"
+        f"[ $? -eq 0 ] || printf '{WEB_STATUS}curl-failed\\n'\n"
+        "exit 0\n",
+    )
+    return web_answer(text)
+
+
+def record_json(host: Host, label: str, *arguments: str) -> object:
+    """One `romper record` command's JSON, or None when it printed none. The
+    control recording is the desktop's own, and this is the only place this
+    proof asks the desktop recorder for anything."""
+    text = host.sh(
+        label,
+        f"set +e\n{ROMPER} record {shlex.join(arguments)} --json\nexit 0\n",
+    )
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def control_recording(host: Host, label: str) -> str | None:
+    """A short desktop recording of the desktop's own display, made in this
+    session: the control the run denial is read against. None when this host
+    cannot make one, which blocks the control rather than passing it.
+
+    Nothing here removes it. A desktop recording is the desktop's own data and
+    its own age and size budget prunes it, and no romper command deletes one,
+    so its id is in the evidence and the host keeps the file.
+    """
+    started = record_json(
+        host,
+        f"{label}-start",
+        "start",
+        "--display",
+        f":{DESKTOP_DISPLAY}",
+        "--duration",
+        str(CONTROL_SECONDS),
+    )
+    ident = started.get("id") if isinstance(started, dict) else None
+    if not isinstance(ident, str) or not ident:
+        return None
+    deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
+    while True:
+        listed = record_json(host, f"{label}-list", "list")
+        rows = listed if isinstance(listed, list) else []
+        state = next(
+            (
+                str(row.get("state"))
+                for row in rows
+                if isinstance(row, dict) and row.get("id") == ident
+            ),
+            "",
+        )
+        if state == "complete":
+            return ident
+        if state not in ("running", ""):
+            return None
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(2)
 
 
 def hold_run(proof: Proof, label: str, agent: str, *arguments: str) -> str:
@@ -2649,24 +2807,31 @@ def check_3e_artifacts(
             "8: a token for another repository is refused 403",
             "no --other-repo-token-file",
         )
-    pages = {
-        page: host.sh(
-            f"3e-web-{index}",
-            f"setpriv --reuid={accounts['desktop_uid']} "
-            f"--regid={accounts['desktop_gid']} --clear-groups /usr/bin/curl -sS "
-            f"http://127.0.0.1:{WEB_PORT}{page} 2>&1 || true\n",
-        )
-        for index, page in enumerate(
-            (
-                "/romper/recordings",
-                "/romper/api/recordings",
-                f"/romper/recordings/{artifact_id}.mp4",
-            )
-        )
+    control = control_recording(host, "3e-control")
+    if control is None:
+        for name in (
+            "8: the desktop's recording pages show nothing of the run",
+            "8: a desktop recording of the same session is listed and served",
+        ):
+            proof.blocked(name, "this host made no desktop recording to pair with")
+        return
+    listings = {
+        page: web_page(host, f"3e-web-{index}", accounts, page)
+        for index, page in enumerate(WEB_LISTINGS)
     }
+    run_bytes = web_page(
+        host, "3e-web-run-bytes", accounts, WEB_VIDEO.format(ident=artifact_id)
+    )
+    control_bytes = web_page(
+        host, "3e-web-control-bytes", accounts, WEB_VIDEO.format(ident=control)
+    )
     proof.check(
         "8: the desktop's recording pages show nothing of the run",
-        *web_denial_verdict(pages, artifact_id),
+        *web_denial_verdict(listings, run_bytes, artifact_id, control),
+    )
+    proof.check(
+        "8: a desktop recording of the same session is listed and served",
+        *web_control_verdict(listings, control_bytes, control),
     )
 
 

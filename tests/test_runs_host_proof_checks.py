@@ -30,6 +30,7 @@ from runs_host_proof import (
     USERNS_TARGET,
     VERDICTS,
     VERSION_MARKER,
+    WEB_STATUS,
     WRITABLE_MOUNTS,
     WRITABLE_TARGET,
     Host,
@@ -67,6 +68,8 @@ from runs_host_proof import (
     untouched_verdict,
     usage_rows_verdict,
     version_verdict,
+    web_answer,
+    web_control_verdict,
     web_denial_verdict,
 )
 
@@ -971,32 +974,126 @@ def test_artifact_file_verdict_fails_what_it_must_not_accept(
     )
 
 
-def test_web_denial_verdict_passes_pages_that_name_no_run_artifact() -> None:
-    pages = {
-        "/romper/api/recordings": '{"recordings": []}',
-        "/romper/recordings": "<html>",
+ARTIFACT_ID = "f" * 32
+CONTROL_ID = "a1b2c3d4e5f6"
+
+
+def listing_pages(body: str) -> dict[str, dict[str, str]]:
+    """The two list pages, answered as a live service answers them."""
+    return {
+        "/romper/recordings": {"status": "200", "body": body},
+        "/romper/api/recordings": {"status": "200", "body": body},
     }
-    assert web_denial_verdict(pages, "f" * 32)[0] is True
+
+
+def test_web_answer_reads_the_status_and_the_body_curl_printed() -> None:
+    """What the readback gets back: the body, then the status marker curl was
+    told to write. A curl that could not ask at all writes the marker alone."""
+    answer = web_answer(f'[{{"id": "{CONTROL_ID}"}}]\n{WEB_STATUS}200\n')
+    assert answer["status"] == "200"
+    assert CONTROL_ID in answer["body"]
+    # What a refused connection really prints: curl's own 000, then the line
+    # the script adds because curl exited nonzero.
+    assert web_answer(f"\n{WEB_STATUS}000\n{WEB_STATUS}curl-failed\n") == {
+        "status": "curl-failed",
+        "body": "",
+    }
+    # A 404 with no body, which is what the byte route answers for a run's
+    # artifact.
+    assert web_answer(f"\n{WEB_STATUS}404\n") == {"status": "404", "body": ""}
+
+
+def test_web_denial_verdict_passes_live_pages_that_name_no_run_artifact() -> None:
+    listings = listing_pages(f'[{{"id": "{CONTROL_ID}", "state": "complete"}}]')
+    served = {"status": "404", "body": ""}
+    assert web_denial_verdict(listings, served, ARTIFACT_ID, CONTROL_ID)[0] is True
 
 
 @pytest.mark.parametrize(
-    ("pages", "artifact"),
+    ("listings", "served", "artifact", "control"),
     [
         # The run's artifact is named on a page anyone past Access can read.
         (
-            {
-                "/romper/api/recordings": '{"recordings": ["ffffffffffffffffffffffffffffffff"]}'
-            },
-            "f" * 32,
+            listing_pages(f'["{"f" * 32}"]'),
+            {"status": "404", "body": ""},
+            ARTIFACT_ID,
+            CONTROL_ID,
         ),
-        # No artifact to look for, so the pages proved nothing.
-        ({"/romper/api/recordings": "{}"}, ""),
+        # The byte route served the run's recording.
+        (
+            listing_pages(f'["{CONTROL_ID}"]'),
+            {"status": "200", "body": "mp4 bytes"},
+            ARTIFACT_ID,
+            CONTROL_ID,
+        ),
+        # The web service was down, so it denied everything and proved
+        # nothing: a curl that failed, a 502, and an empty body.
+        (
+            {
+                "/romper/recordings": {"status": "curl-failed", "body": ""},
+                "/romper/api/recordings": {"status": "200", "body": CONTROL_ID},
+            },
+            {"status": "404", "body": ""},
+            ARTIFACT_ID,
+            CONTROL_ID,
+        ),
+        (
+            listing_pages(CONTROL_ID)
+            | {"/romper/recordings": {"status": "502", "body": "x"}},
+            {"status": "404", "body": ""},
+            ARTIFACT_ID,
+            CONTROL_ID,
+        ),
+        (
+            listing_pages(""),
+            {"status": "404", "body": ""},
+            ARTIFACT_ID,
+            CONTROL_ID,
+        ),
+        # The byte route could not be asked, so the denial is unread.
+        (
+            listing_pages(CONTROL_ID),
+            {"status": "curl-failed", "body": ""},
+            ARTIFACT_ID,
+            CONTROL_ID,
+        ),
+        # No artifact to look for, and no control to pair it with.
+        (listing_pages(CONTROL_ID), {"status": "404", "body": ""}, "", CONTROL_ID),
+        (listing_pages(CONTROL_ID), {"status": "404", "body": ""}, ARTIFACT_ID, ""),
     ],
 )
 def test_web_denial_verdict_fails_what_it_must_not_accept(
-    pages: dict[str, str], artifact: str
+    listings: dict[str, dict[str, str]],
+    served: dict[str, str],
+    artifact: str,
+    control: str,
 ) -> None:
-    assert web_denial_verdict(pages, artifact)[0] is False
+    assert web_denial_verdict(listings, served, artifact, control)[0] is False
+
+
+def test_web_control_verdict_passes_a_recording_listed_and_served() -> None:
+    listings = listing_pages(f'[{{"id": "{CONTROL_ID}"}}]')
+    served = {"status": "200", "body": "mp4 bytes"}
+    assert web_control_verdict(listings, served, CONTROL_ID)[0] is True
+
+
+@pytest.mark.parametrize(
+    ("listings", "served", "control"),
+    [
+        # Listed and not served, served and not listed, and neither.
+        (listing_pages(CONTROL_ID), {"status": "404", "body": ""}, CONTROL_ID),
+        (listing_pages("[]"), {"status": "200", "body": "mp4"}, CONTROL_ID),
+        (listing_pages("[]"), {"status": "curl-failed", "body": ""}, CONTROL_ID),
+        # Served with no bytes at all.
+        (listing_pages(CONTROL_ID), {"status": "200", "body": ""}, CONTROL_ID),
+        # No recording was made, so there is no control.
+        (listing_pages(CONTROL_ID), {"status": "200", "body": "mp4"}, ""),
+    ],
+)
+def test_web_control_verdict_fails_what_it_must_not_accept(
+    listings: dict[str, dict[str, str]], served: dict[str, str], control: str
+) -> None:
+    assert web_control_verdict(listings, served, control)[0] is False
 
 
 # One run row, as the store's own columns answer it.
