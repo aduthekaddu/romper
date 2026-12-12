@@ -1665,9 +1665,7 @@ def _usage_plan() -> dict[str, object] | None:
         "model": model,
         "steps": steps,
         "before_turn": (
-            None
-            if before is None
-            else _usage_counts(before, label="before_turn last")
+            None if before is None else _usage_counts(before, label="before_turn last")
         ),
     }
 
