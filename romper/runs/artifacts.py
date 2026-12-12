@@ -465,14 +465,18 @@ def settle_recorded(runs: RunStore, run, *, clock) -> None:
     A row is here for its artifact, for its recorder, or for both: a stop an
     earlier pass could not complete keeps the row's claim after the artifact
     settled, so the unit is asked again here and the settle below leaves an
-    artifact that has already settled as it is.
+    artifact that has already settled as it is. A row whose claim has gone is
+    a unit this host has already seen stop, so nothing asks it again: its
+    artifact is the only thing left to write, which is what a daemon that
+    ended between the two writes left behind.
     """
     if run is None:
         return
     for row in runs.unfinished_recordings(run.run_id):
-        _drop_claim_once_stopped(
-            runs, run_id=run.run_id, artifact_id=row.artifact_id, unit=row.unit
-        )
+        if row.recorder_held:
+            _drop_claim_once_stopped(
+                runs, run_id=run.run_id, artifact_id=row.artifact_id, unit=row.unit
+            )
         runs.settle_artifact(
             run_id=run.run_id,
             artifact_id=row.artifact_id,

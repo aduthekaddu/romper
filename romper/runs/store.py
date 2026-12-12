@@ -498,19 +498,22 @@ class ActiveRun:
 
 @dataclass(frozen=True)
 class ArtifactRecord:
-    """One artifact a run left still recording, as recovery reads it: the row's
-    id, the exact unit to stop, and the turn the event belongs to."""
+    """One artifact a run left work for, as recovery reads it: the row's id,
+    the exact unit to stop, the turn the event belongs to, and whether the row
+    still claims that unit's stop. A row whose claim has gone is a unit this
+    host has seen stop, and nothing asks it again."""
 
     artifact_id: str
     run_id: str
     unit: str
     turn_seq: int | None
+    recorder_held: bool
 
 
 # The fields recovery reads about an artifact row, for the two questions it
 # asks of them: what a run left to settle, and what still claims a stop.
 RECORDING_WORK_SQL = (
-    "SELECT a.artifact_id, a.run_id, a.unit, t.seq AS turn_seq "
+    "SELECT a.artifact_id, a.run_id, a.unit, a.recorder, t.seq AS turn_seq "
     "FROM artifacts AS a LEFT JOIN turns AS t ON t.turn_id = a.turn_id"
 )
 
@@ -521,6 +524,7 @@ def _artifact_record(row) -> ArtifactRecord:
         run_id=str(row["run_id"]),
         unit=str(row["unit"] or ""),
         turn_seq=None if row["turn_seq"] is None else int(row["turn_seq"]),
+        recorder_held=str(row["recorder"]) == RECORDER_RUNNING,
     )
 
 
