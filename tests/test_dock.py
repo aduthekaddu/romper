@@ -217,18 +217,22 @@ class FakePanels:
     that starts while another holds its display's session bus quits at once,
     --restart has the old panel start the new one before it exits, and
     --restart with no panel running becomes the panel and does not return.
-    A panel told to quit exits exit_takes seconds later, or never when None.
+    A panel told to quit exits exit_takes seconds later, or never when None,
+    and --quit exits with quit_status.
     A fresh start brings up `starts` panels, each of which quits `lasts`
     seconds later, or never when None. The commands in `hangs`, such as
     pgrep or --quit, never return. pgrep fails with scan_error when set, and
     also lists the pids added with other() and gone()."""
 
-    def __init__(self, tmp, *, exit_takes=1.0, starts=1, lasts=None, hangs=()):
+    def __init__(
+        self, tmp, *, exit_takes=1.0, quit_status=0, starts=1, lasts=None, hangs=()
+    ):
         self.proc = tmp / "proc"
         self.runtime = tmp / "run"
         self.proc.mkdir()
         self.runtime.mkdir()
         self.exit_takes = exit_takes
+        self.quit_status = quit_status
         self.starts = starts
         self.lasts = lasts
         self.hangs = hangs
@@ -314,7 +318,8 @@ class FakePanels:
             self.exits.setdefault(owners[0], self.now + self.exit_takes)
         if argv[-1] == "--restart":
             self.start(env["DISPLAY"], self.envs[owners[0]].get("SESSION_MANAGER"))
-        return subprocess.CompletedProcess(argv, 0, "", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, self.quit_status, "", "")
 
     def popen(self, argv, **kwargs):
         assert argv[-1] == "xfce4-panel"
@@ -323,7 +328,7 @@ class FakePanels:
 
 
 def restart(panels):
-    dock.restart_panel(
+    return dock.restart_panel(
         ENV | {"XDG_RUNTIME_DIR": str(panels.runtime)},
         runner=panels.runner,
         popen=panels.popen,
@@ -336,7 +341,7 @@ def restart(panels):
 def test_a_restart_leaves_one_new_panel_in_the_xfce_session(tmp_path):
     panels = FakePanels(tmp_path)
     old = panels.run()
-    restart(panels)
+    assert restart(panels) == 0
     panels.sleep(30)
     new = panels.running(":77")
     assert len(new) == 1 and new != [old]
@@ -468,3 +473,18 @@ def test_a_new_panel_that_quits_soon_after_it_starts_is_an_error(tmp_path):
     panels.run()
     with pytest.raises(dock.DockError, match="0 panels run on :77"):
         restart(panels)
+
+
+def test_a_restart_with_a_panel_only_on_another_display_does_not_quit_it(tmp_path):
+    panels = FakePanels(tmp_path)
+    other = panels.run(":78")
+    restart(panels)
+    assert panels.running(":78") == [other]
+    assert len(panels.running(":77")) == 1
+
+
+def test_a_nonzero_quit_exit_is_returned_when_the_panel_goes(tmp_path):
+    panels = FakePanels(tmp_path, quit_status=1)
+    panels.run()
+    assert restart(panels) == 1
+    assert len(panels.running(":77")) == 1
