@@ -351,13 +351,17 @@ def host(tmp_path):
 
 
 def test_hermes_row_is_not_ready_without_the_runtime(host):
-    """`hermes` is not ready until the runtime tree is there and is root's own.
-
-    The `hermes` row itself arrives with the six catalog rows (E7), and the
-    check its readiness calls is this one. Every answer is `runtime_absent`,
-    so a client learns the runtime is missing and never that a sign-in is.
-    """
+    from romper.runs import AgentConfig, RunsConfig, readiness
     from romper.runs.adapters import hermes
+
+    config = RunsConfig(
+        repos={},
+        sandbox=None,
+        agents={"hermes": AgentConfig("hermes", worker="hermes")},
+    )
+    report = readiness._agent_report(host, config, "hermes", handshake=False)
+    assert report.status == "not_ready"
+    assert "runtime_absent" in {reason.code for reason in report.reasons}
 
     recipe = catalog.load_file(RECIPE)
     absent = hermes.runtime_reason(host, recipe)
@@ -368,6 +372,9 @@ def test_hermes_row_is_not_ready_without_the_runtime(host):
     assert str(tree) in absent.message
     assert hermes.runtime(host, recipe).binary == tree / BINARY
     assert hermes.runtime_reason(host, recipe) is None
+    report = readiness._agent_report(host, config, "hermes", handshake=False)
+    assert "runtime_absent" not in {reason.code for reason in report.reasons}
+    assert report.version == recipe.version
 
 
 @pytest.mark.parametrize(
