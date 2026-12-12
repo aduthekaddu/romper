@@ -424,8 +424,27 @@ ROOT = (0, 0)
 RUN_UID = 998
 DIR_0700 = {"uid": 0, "gid": 0, "mode": "0o700", "dir": True, "link": False}
 TREE_0755 = {"uid": 0, "gid": 0, "mode": "0o755", "dir": True, "link": False}
-FILE_0644 = {"uid": 0, "gid": 0, "mode": "0o644", "dir": False, "link": False}
-FILE_0600 = {"uid": 0, "gid": 0, "mode": "0o600", "dir": False, "link": False}
+FILE_0644 = {
+    "uid": 0,
+    "gid": 0,
+    "mode": "0o644",
+    "dir": False,
+    "link": False,
+    "file": True,
+}
+FILE_0600 = {
+    "uid": 0,
+    "gid": 0,
+    "mode": "0o600",
+    "dir": False,
+    "link": False,
+    "file": True,
+}
+# What the readback says about a path that is neither a directory, a symlink
+# nor a regular file: a FIFO or a socket at the name a file was expected at.
+# `dir` and `link` alone cannot tell one from a file, which is why the
+# readback reads the mode's own file bit.
+FIFO_0600 = {**FILE_0600, "file": False}
 COMMIT = "d923a5eb487a17c0a68801bba9ef0f56c81040a8"
 UNIT_PATH = f"{UNIT_DIR}/{RUN_DISPLAY_TEMPLATE}"
 AGENT_ROW = {
@@ -502,6 +521,7 @@ def test_unit_recorded_verdict_passes_an_installed_recorded_unit() -> None:
         ({**FILE_0644, "mode": "0o666"}, [UNIT_PATH]),
         ({**FILE_0644, "uid": 1000}, [UNIT_PATH]),
         ({**FILE_0644, "link": True}, [UNIT_PATH]),
+        ({**FILE_0644, "file": False}, [UNIT_PATH]),
         (DIR_0700, [UNIT_PATH]),
     ],
 )
@@ -912,6 +932,9 @@ def test_artifact_file_verdict_passes_a_file_only_root_can_read() -> None:
         ({**FILE_0600, "mode": "0o604"}, "refused", "opened", DIGEST, DIGEST),
         ({**FILE_0600, "gid": 998}, "refused", "opened", DIGEST, DIGEST),
         ({"missing": 2}, "refused", "opened", DIGEST, DIGEST),
+        # A FIFO or a socket where the recording should be: nothing reads it
+        # as the bytes the row's digest names.
+        (FIFO_0600, "refused", "opened", DIGEST, DIGEST),
         # The run account opened it, whatever the mode said.
         (FILE_0600, "opened", "opened", DIGEST, DIGEST),
         # Root could not, so the readback proved nothing.

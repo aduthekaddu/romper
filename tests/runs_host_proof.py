@@ -330,6 +330,7 @@ for path in paths:
         "mode": oct(stat.S_IMODE(info.st_mode)),
         "dir": stat.S_ISDIR(info.st_mode),
         "link": stat.S_ISLNK(info.st_mode),
+        "file": stat.S_ISREG(info.st_mode),
     }}
 print(json.dumps(out))
 """
@@ -1309,9 +1310,13 @@ def _is_dir(info: object) -> bool:
 
 
 def _is_file(info: object) -> bool:
+    """A regular file, by the file bit of the mode the readback read. "Not a
+    directory and not a symlink" is not the same claim: a FIFO or a socket at
+    the name a file was expected at answers it, and neither holds the bytes a
+    digest or a unit is read from."""
     return (
         isinstance(info, dict)
-        and info.get("dir") is False
+        and info.get("file") is True
         and info.get("link") is False
     )
 
