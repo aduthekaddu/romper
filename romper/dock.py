@@ -262,15 +262,22 @@ def restart_panel(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     proc: Path = Path("/proc"),
-) -> None:
+) -> int:
     """Start the display's panel again so it shows the dock, and fail unless
     exactly one panel then runs there and stays up for SETTLE_SECONDS.
+    Returns the exit status of xfce4-panel --quit for the log, 0 when no
+    panel ran.
 
     The old panel quits, and the new one starts once it has exited. With
     xfce4-panel --restart the old panel starts the new one before it exits,
     and a new panel that finds the old one still on the session bus quits,
     which leaves the desktop with no panel (#80). One restart runs at a time
-    per session, under PANEL_LOCK."""
+    per session, under PANEL_LOCK.
+
+    --quit goes to the panel that owns env's session bus. This assumes that
+    bus serves this display's Xfce session alone, as each romper display's
+    session.sh starts its own, and --quit runs only when this display has a
+    panel."""
     display = env["DISPLAY"]
 
     def wait(done: Callable[[], bool], seconds: float = PANEL_SECONDS) -> bool:
@@ -295,8 +302,10 @@ def restart_panel(
                 f"within {LOCK_SECONDS:g} s"
             )
         old = panels(display, runner, proc)
+        quit_status = 0
         if old:
             result = run(["xfce4-panel", "--quit"], runner, env)
+            quit_status = result.returncode
             if not wait(lambda: not panels(display, runner, proc)):
                 message = f"the panel on {display} did not quit"
                 if result.returncode:
@@ -336,3 +345,4 @@ def restart_panel(
                 f"{count} panels run on {display} after the restart, not one "
                 f"that stays up for {SETTLE_SECONDS:g} s"
             )
+    return quit_status
