@@ -431,6 +431,8 @@ def test_installer_goes_on_when_it_cannot_read_the_hermes_recipe(tmp_path):
 
 
 def test_uninstall_removes_only_the_run_runtime(tmp_path):
+    """With no marker in it, `/opt/romper` is not romper's to remove, so each
+    tree under it is judged on its own record."""
     runtime = tmp_path / "opt" / "apps" / "hermes-run" / VERSION
     (runtime / CHECKOUT).mkdir(parents=True)
     (runtime / CHECKOUT / "README.md").write_text("the run runtime\n")
@@ -447,7 +449,10 @@ def test_uninstall_removes_only_the_run_runtime(tmp_path):
     assert not runtime.exists()
     assert str(runtime) not in _ledger(tmp_path)
     assert (foreign / "theirs").read_text() == "not romper's\n"
-    assert str(foreign) in result.stdout
+    # With no marker the folder is not romper's to remove, so the tree it has
+    # no record of stays, and uninstall says exactly that.
+    assert f"Left {foreign}" in result.stdout
+    assert (tmp_path / "opt").is_dir()
     assert _bytes(tmp_path / "homes" / "romper" / ".hermes") == desktop
 
 
