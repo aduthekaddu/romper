@@ -29,6 +29,7 @@ HTTP_STATUS: Mapping[str, int] = {
     "insufficient_scope": 403,
     "repo_not_allowed": 403,
     "run_not_found": 404,
+    "artifact_not_found": 404,
     # The run's own state, or what this host gives a run, refuses the action.
     # A different request, or the same one later, is the caller's way on.
     "agent_not_ready": 409,
@@ -42,6 +43,7 @@ HTTP_STATUS: Mapping[str, int] = {
     "run_not_resumable": 409,
     "run_stopped": 409,
     "run_stopping": 409,
+    "artifact_unavailable": 409,
     "gui_unavailable": 409,
     "snapshot_unavailable": 409,
     "snapshot_unverified": 409,

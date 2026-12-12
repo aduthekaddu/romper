@@ -32,7 +32,12 @@ from pathlib import Path
 
 from romper import display as display_module
 from romper import record
-from romper.runs import DEFAULT_RECORDING_SECONDS, GuiConfig, _run_capture
+from romper.runs import (
+    DEFAULT_RECORDING_SECONDS,
+    GuiConfig,
+    RunError,
+    _run_capture,
+)
 from romper.runs.layout import ARTIFACTS, RunsLayout
 from romper.runs.store import ArtifactRecord, RunStore
 
@@ -57,6 +62,10 @@ ARTIFACT_ID_RE = re.compile(r"[0-9a-f]{32}")
 # Why an artifact is `failed`. Each is the artifact's own reason and never a
 # run's: no code here reaches a client as a refusal.
 RECORDER_UNAVAILABLE = "recorder_unavailable"
+# Why a fetch is refused: this run has no such artifact, or the one it names
+# is not a finished file a client may have. Both answer through 3D's ladder.
+ARTIFACT_NOT_FOUND = "artifact_not_found"
+ARTIFACT_UNAVAILABLE = "artifact_unavailable"
 RECORDING_UNPLAYABLE = "recording_unplayable"
 DAEMON_RESTARTED = "daemon_restarted"
 # The most bytes one recording may hold. It is not a configuration key: it is
@@ -206,6 +215,48 @@ def open_artifacts_dir(layout: RunsLayout, run_dir_fd: int) -> int:
         return layout.open_run_subdir(run_dir_fd, ARTIFACTS)
     except OSError:
         return layout.open_run_subdir(run_dir_fd, ARTIFACTS, create=True)
+
+
+def open_artifact_file(layout: RunsLayout, *, run_id: str, name: str) -> Path:
+    """The verified path of one artifact's file, or a refusal.
+
+    The file is reached through the run's own directory and the private
+    artifacts directory inside it, so every rule those two are held to is
+    checked again on the way: no symlink anywhere, the trusted user's own
+    directory, and a plain file with nothing of it readable by any other
+    account. A client is given the bytes, never this path.
+    """
+    path = artifacts_dir(layout, run_id) / name
+    try:
+        run_dir_fd = layout.open_run_dir(run_id, create=False)
+    except OSError:
+        raise RunError(ARTIFACT_NOT_FOUND, "artifact was not found") from None
+    try:
+        dir_fd = layout.open_run_subdir(run_dir_fd, ARTIFACTS)
+    except OSError:
+        raise RunError(ARTIFACT_NOT_FOUND, "artifact was not found") from None
+    finally:
+        os.close(run_dir_fd)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError:
+        raise RunError(ARTIFACT_NOT_FOUND, "artifact was not found") from None
+    finally:
+        os.close(dir_fd)
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != layout.trusted_uid
+            or info.st_mode & 0o077
+        ):
+            raise RunError(
+                "store_unavailable",
+                f"{path} is not a private file of uid {layout.trusted_uid}",
+            )
+    finally:
+        os.close(fd)
+    return path
 
 
 def start(
@@ -432,6 +483,8 @@ def _settle_row(
 __all__ = [
     "ARTIFACTS",
     "ARTIFACT_EVENT",
+    "ARTIFACT_NOT_FOUND",
+    "ARTIFACT_UNAVAILABLE",
     "DAEMON_RESTARTED",
     "DEFAULT_RECORDING_SECONDS",
     "MAX_RECORDING_BYTES",
@@ -451,6 +504,7 @@ __all__ = [
     "artifacts_dir",
     "capture_environment",
     "new_artifact_id",
+    "open_artifact_file",
     "open_artifacts_dir",
     "recorder_unit",
     "recorder_units",

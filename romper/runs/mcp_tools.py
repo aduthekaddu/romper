@@ -1,4 +1,4 @@
-"""The run service's MCP tools: the same ten actions, for a tool client.
+"""The run service's MCP tools: the same actions, for a tool client.
 
 One row of `TOOLS` is one tool: the arguments it takes, the action the scope
 matrix judges it by, and the `romper.runs.operations` function it calls. That
@@ -121,6 +121,15 @@ def _diff(call: ToolCall, arguments: RunArguments) -> dict[str, object]:
     )
 
 
+def _artifacts(call: ToolCall, arguments: RunArguments) -> dict[str, object]:
+    """The artifacts a run left. There is no tool for the bytes: a tool result
+    is text, and an artifact is a file a client fetches over REST or copies
+    with `run artifacts --out`."""
+    return operations.read_artifacts(
+        call.layout, run_id=arguments.run_id, caller=call.caller
+    )
+
+
 def _message(call: ToolCall, arguments: MessageArguments) -> dict[str, object]:
     """One more turn of a run, or a steer of the turn it runs now, by the same
     `delivery` word a route reads."""
@@ -217,6 +226,12 @@ TOOLS: Mapping[str, RunTool] = {
         RunAction.DIFF,
         _diff,
         "Read the file changes and patch of a settled run.",
+    ),
+    "run_artifacts": RunTool(
+        RunArguments,
+        RunAction.ARTIFACTS,
+        _artifacts,
+        "List the artifacts a run left, with the digest of each one's bytes.",
     ),
     "run_message": RunTool(
         MessageArguments,

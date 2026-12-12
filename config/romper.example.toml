@@ -151,7 +151,12 @@ install = "all"
 # private X display of its own: one Xvfb as the romper-run account, with its
 # own cookie, and nothing of the desktop. Off unless you set it here, so
 # --gui alone is refused with gui_unavailable. size is where the screen
-# starts; Xvfb cannot grow past it.
+# starts; Xvfb cannot grow past it. Each turn of such a run leaves one
+# recording in the run's own directory, which only root can read and which
+# reaches a client only through a run token that holds runs:read and the run's
+# repository. max_recording_seconds is how long one recording may run.
+# Nothing prunes them: a run's recordings last as long as its run directory.
 # [runs.gui]
 # enabled = true
 # size = "1280x800"
+# max_recording_seconds = 3600

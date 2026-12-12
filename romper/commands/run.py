@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ from romper.runs import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     RunError,
     RunsConfig,
+    artifacts,
     credentials,
     daemon,
     egress,
@@ -311,6 +313,27 @@ def register(subparsers) -> None:
     _add_local_root(diff)
     diff.add_argument("--json", action="store_true", help="print JSON")
     diff.set_defaults(run=run)
+
+    artifacts_parser = actions.add_parser(
+        "artifacts",
+        help="[host] List the files a run left, and copy them out.",
+        description=(
+            "[host] List the artifacts a run left, newest last. A GUI run's "
+            "turn leaves one recording. With --out the bytes of every finished "
+            "artifact are written into that directory under the artifact's own "
+            "name; a name already there refuses and nothing is overwritten."
+        ),
+    )
+    artifacts_parser.add_argument("run_id", metavar="RUN_ID", help="run identifier")
+    artifacts_parser.add_argument(
+        "--out",
+        type=Path,
+        metavar="DIR",
+        help="existing directory to write each finished artifact's bytes into",
+    )
+    _add_local_root(artifacts_parser)
+    artifacts_parser.add_argument("--json", action="store_true", help="print JSON")
+    artifacts_parser.set_defaults(run=run)
 
     credential = actions.add_parser(
         "credential",
@@ -706,6 +729,67 @@ def _load_config(args: argparse.Namespace, layout: RunsLayout) -> RunsConfig:
     return load_local_config(layout, args.local_root, args.config)
 
 
+def _run_artifacts(args: argparse.Namespace, layout: RunsLayout) -> int:
+    """List one run's artifacts, and with --out write the bytes of each
+    finished one into the directory the caller named.
+
+    The bytes are read from the root-only file the store names and written
+    under the artifact's own name, so nothing a run or a worker chose decides
+    a path here. A name already in that directory refuses before anything is
+    written, because an artifact is evidence and a second copy of a run's
+    recording would quietly replace the first.
+    """
+    listed = operations.read_artifacts(
+        layout, run_id=args.run_id, caller=LOCAL_CLI
+    )
+    entries = listed["artifacts"]
+    assert isinstance(entries, list)
+    if args.out is None:
+        if args.json:
+            print(json.dumps(listed))
+        else:
+            for one in entries:
+                assert isinstance(one, dict)
+                print(
+                    f"{one['artifact_id']} {one['kind']} {one['state']} "
+                    f"{one['bytes'] if one['bytes'] is not None else '-'}"
+                )
+        return 0
+    if not args.out.is_dir() or args.out.is_symlink():
+        raise RunError("invalid_request", "--out must name an existing directory")
+    written: list[str] = []
+    for one in entries:
+        assert isinstance(one, dict)
+        if one["state"] != artifacts.STATE_COMPLETE:
+            continue
+        fetched = operations.read_artifact_file(
+            layout,
+            run_id=args.run_id,
+            artifact_id=str(one["artifact_id"]),
+            caller=LOCAL_CLI,
+        )
+        target = args.out / fetched.path.name
+        try:
+            fd = os.open(
+                target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+            )
+        except FileExistsError:
+            raise RunError(
+                "invalid_request", f"{target} is already there"
+            ) from None
+        with os.fdopen(fd, "wb") as handle:
+            with fetched.path.open("rb") as source:
+                shutil.copyfileobj(source, handle)
+        written.append(str(target))
+    result = {**listed, "written": written}
+    if args.json:
+        print(json.dumps(result))
+    else:
+        for path in written:
+            print(path)
+    return 0
+
+
 def _emit_credential(
     agent: str, credential: credentials.Credential, *, as_json: bool
 ) -> int:
@@ -1004,6 +1088,12 @@ def run(args: argparse.Namespace) -> int:
             else:
                 sys.stdout.buffer.write(str(result["patch"]).encode("utf-8"))
             return 0
+
+        if args.action == "artifacts":
+            if not valid_run_id(args.run_id):
+                raise RunError("invalid_run_id", "run id is invalid")
+            layout = _open_layout(args)
+            return _run_artifacts(args, layout)
 
         if args.action == "serve":
             # No layout and no store: Serve is about the host's own door, and

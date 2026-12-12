@@ -31,7 +31,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from romper.runs import (
@@ -129,6 +129,13 @@ ROUTES: tuple[RestRoute, ...] = (
     RestRoute("/runs/{run_id}", "GET", RunAction.GET),
     RestRoute("/runs/{run_id}/events", "GET", RunAction.EVENTS),
     RestRoute("/runs/{run_id}/diff", "GET", RunAction.DIFF),
+    # The listing and the fetch are one action and one handler: both are a
+    # read of the same run and both need the same grant, so the handler reads
+    # the path to tell which of the two it was asked for.
+    RestRoute("/runs/{run_id}/artifacts", "GET", RunAction.ARTIFACTS),
+    RestRoute(
+        "/runs/{run_id}/artifacts/{artifact_id}", "GET", RunAction.ARTIFACTS
+    ),
     # `messages` reaches the steer row through its `delivery`, and the resume
     # row when the run it names has settled: the matrix judges what the
     # request turns out to be, not what the path is called.
@@ -448,6 +455,37 @@ def create_app(
             )
         return JSONResponse(result, headers=NO_STORE)
 
+    async def run_artifacts(request: Request) -> Response:
+        """A run's artifacts, or the bytes of one of them.
+
+        The bytes stream from the root-only path the store names, with the
+        content type the row carries, which came from the fixed media-type
+        table and never from the file or the request. A recording or a failed
+        artifact answers 409 with its state instead of a partial file.
+        """
+        caller = _caller()
+        run_id = _run_id(request)
+        artifact_id = request.path_params.get("artifact_id")
+        if artifact_id is None:
+            return JSONResponse(
+                await _in_thread(
+                    lambda: operations.read_artifacts(
+                        layout, run_id=run_id, caller=caller
+                    )
+                ),
+                headers=NO_STORE,
+            )
+        fetched = await _in_thread(
+            lambda: operations.read_artifact_file(
+                layout, run_id=run_id, artifact_id=str(artifact_id), caller=caller
+            )
+        )
+        return FileResponse(
+            fetched.path,
+            media_type=fetched.media_type,
+            headers={**NO_STORE, "X-Content-Type-Options": "nosniff"},
+        )
+
     async def create_run(request: Request) -> Response:
         """Queue a run, and answer with the run as the request committed it.
 
@@ -655,6 +693,7 @@ def create_app(
         RunAction.GET: get_run,
         RunAction.EVENTS: run_events,
         RunAction.DIFF: run_diff,
+        RunAction.ARTIFACTS: run_artifacts,
         RunAction.CREATE: create_run,
         RunAction.MESSAGE: run_message,
         RunAction.RESUME: run_resume,

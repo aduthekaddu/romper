@@ -916,6 +916,7 @@ def test_the_mcp_tool_answers_the_same_artifacts_as_the_route(rest) -> None:
             transport=Transport.MCP,
             grant=Grant(
                 name="artifact-mcp",
+                digest="a" * 64,
                 scopes=frozenset({SCOPE_READ}),
                 repos=frozenset({"scratch"}),
             ),
@@ -931,6 +932,7 @@ def test_the_mcp_tool_answers_the_same_artifacts_as_the_route(rest) -> None:
             transport=Transport.MCP,
             grant=Grant(
                 name="artifact-mcp-other",
+                digest="b" * 64,
                 scopes=frozenset({SCOPE_READ}),
                 repos=frozenset({"other"}),
             ),

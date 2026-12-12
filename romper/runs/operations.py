@@ -17,6 +17,8 @@ terminal: that is each surface's own work.
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 
 from romper.runs import (
     GUI_UNAVAILABLE,
@@ -29,6 +31,13 @@ from romper.runs import (
     valid_idempotency_key,
     valid_repo_slug,
     valid_run_id,
+)
+from romper.runs.artifacts import (
+    ARTIFACT_ID_RE,
+    ARTIFACT_NOT_FOUND,
+    ARTIFACT_UNAVAILABLE,
+    STATE_COMPLETE,
+    open_artifact_file,
 )
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.authz import (
@@ -134,6 +143,61 @@ def read_diff(layout: RunsLayout, *, run_id: str, caller: Caller) -> dict[str, o
     snapshot and never from a worker's checkout."""
     run = authorized_run(layout, action=RunAction.DIFF, run_id=run_id, caller=caller)
     return read_snapshot_diff(layout, run)
+
+
+def read_artifacts(
+    layout: RunsLayout, *, run_id: str, caller: Caller
+) -> dict[str, object]:
+    """Every artifact one run left, as `run artifacts --json` prints it. No
+    object carries a path: the bytes come only from the fetch below."""
+    run = authorized_run(
+        layout, action=RunAction.ARTIFACTS, run_id=run_id, caller=caller
+    )
+    return {"artifacts": RunStore(layout).list_artifacts(str(run["run_id"]))}
+
+
+@dataclass(frozen=True)
+class ArtifactFile:
+    """One artifact a caller may have: what it is, and where this host holds
+    it. The path is for the surface that streams or copies the bytes, and it
+    reaches no client."""
+
+    artifact: dict[str, object]
+    media_type: str
+    path: Path
+
+
+def read_artifact_file(
+    layout: RunsLayout, *, run_id: str, artifact_id: str, caller: Caller
+) -> ArtifactFile:
+    """The one file of one artifact, once its caller may read that run.
+
+    A fetch passes the gate the listing passes, and then the artifact's own
+    state: only a `complete` artifact is a finished file, so a recording or a
+    failed one answers `artifact_unavailable` with its state rather than a
+    partial file (4.7). The media type comes from the row, which took it from
+    the fixed table, and never from the file.
+    """
+    run = authorized_run(
+        layout, action=RunAction.ARTIFACTS, run_id=run_id, caller=caller
+    )
+    if not ARTIFACT_ID_RE.fullmatch(artifact_id):
+        raise RunError("invalid_request", "artifact id is invalid")
+    record = RunStore(layout).read_artifact(str(run["run_id"]), artifact_id)
+    if record is None:
+        raise RunError(ARTIFACT_NOT_FOUND, "artifact was not found")
+    name = str(record.pop("name"))
+    if record["state"] != STATE_COMPLETE:
+        raise RunError(
+            ARTIFACT_UNAVAILABLE,
+            "artifact is not a finished file",
+            state=str(record["state"]),
+        )
+    return ArtifactFile(
+        artifact=record,
+        media_type=str(record["media_type"]),
+        path=open_artifact_file(layout, run_id=str(run["run_id"]), name=name),
+    )
 
 
 def read_runs(
