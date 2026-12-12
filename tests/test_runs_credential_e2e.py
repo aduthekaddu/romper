@@ -573,3 +573,23 @@ def test_status_refuses_a_stored_credential_whose_kind_is_not_a_name(
     assert result.returncode == 1, _output(result)
     assert _payload(result)["error"] == "credential_unreadable", _output(result)
     assert "Traceback" not in result.stderr
+
+def test_status_refuses_a_stored_credential_nested_past_the_parser(
+    tmp_path: Path,
+) -> None:
+    """The same rule for a shape the parser cannot walk at all: nesting inside
+    the stored bound is refused as unreadable, so `status` and `clear` answer
+    instead of ending in a traceback."""
+    root = _credential_root(tmp_path)
+    secrets = _secrets_dir(root)
+    secrets.mkdir(mode=0o700)
+    path = _credential_path(root)
+    depth = 15_000
+    path.write_bytes(b"[" * depth + b"]" * depth + b"\n")
+    path.chmod(0o600)
+
+    result = _run_credential(root, "status", "codex", "--json")
+
+    assert result.returncode == 1, _output(result)
+    assert _payload(result)["error"] == "credential_unreadable", _output(result)
+    assert "Traceback" not in result.stderr
