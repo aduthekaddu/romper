@@ -217,6 +217,10 @@ def run_installer(
             "sandbox=/opt/romper/libexec/romper-run-bwrap",
             f"sandbox={tmp_path}/libexec/romper-run-bwrap",
         )
+        .replace(
+            "xauth_helper=/opt/romper/libexec/romper-run-xauth",
+            f"xauth_helper={tmp_path}/libexec/romper-run-xauth",
+        )
         .replace("runtime=/run/romper-runs", f"runtime={tmp_path}/runtime/romper-runs")
         .replace(
             "profiles=/sys/kernel/security/apparmor/profiles",
@@ -278,6 +282,9 @@ def test_runs_install_creates_traverse_only_owned_state_and_waits_for_ready(tmp_
         if line.startswith(("unit ", "systemctl ", "romper ", "curl "))
     ]
     assert ordered == [
+        # The display a GUI run uses is installed and never started here: an
+        # instance of it belongs to one run, and the daemon starts that.
+        "unit romper-run-display@.service",
         "unit romper-runs.service",
         "systemctl enable --quiet romper-runs.service",
         "systemctl restart romper-runs.service",

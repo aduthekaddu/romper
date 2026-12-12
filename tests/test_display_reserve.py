@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from romper.display import DisplayManager, DisplaySession, state_lock
+from romper.display import DisplayManager, DisplaySession, display_unit, state_lock
 from romper.provision import host
 
 RESERVE_WAIT_SECONDS = 10.0
@@ -132,7 +132,7 @@ def test_reserve_waits_for_the_one_lock(manager):
 
 def test_reserve_starts_no_unit(manager):
     session = manager.reserve(kind="run")
-    assert session.unit == "romper-run-display@78.service"
+    assert session.unit == display_unit(":78", "run")
     assert session.runtime == "/run/romper-run-display-78"
     assert session.authority == "/run/romper-run-display-78/Xauthority"
     assert len(session.generation) == 32
@@ -158,7 +158,7 @@ def test_reserve_refuses_an_unknown_kind_and_the_primary_desktop(manager):
 def test_stop_accepts_the_recorded_generation(manager):
     session = manager.reserve(kind="run")
     manager.stop(":78", expected_generation=session.generation, kind="run")
-    assert manager.runner.stopped() == ["romper-run-display@78.service"]
+    assert manager.runner.stopped() == [display_unit(":78", "run")]
     assert not (manager.directory / "78.json").exists()
 
 
@@ -195,7 +195,7 @@ def test_a_record_written_before_this_change_still_parses(tmp_path):
     directory.mkdir(mode=0o700)
     session = {
         "display": ":78",
-        "unit": "romper-display@78.service",
+        "unit": display_unit(":78"),
         "runtime": "/run/romper/display-78",
         "authority": "/run/romper/display-78/Xauthority",
         "stream_port": None,
@@ -211,6 +211,6 @@ def test_a_record_written_before_this_change_still_parses(tmp_path):
 def test_list_answers_the_desktop_surface_alone(manager):
     manager.start(":78")
     manager.reserve(kind="run", display=":79")
-    manager.runner.units["romper-run-display@79.service"] = "active"
+    manager.runner.units[display_unit(":79", "run")] = "active"
     assert [session.display for session in manager.list()] == [":78"]
     assert Path(manager.directory / "79.json").exists()

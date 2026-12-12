@@ -20,7 +20,8 @@ UNITS=(romper-firewall.service romper-desktop.service romper-stream.service romp
   romper-backup.service romper-backup.timer romper-restore-check.service romper-restore-check.timer
   romper-mcp.service romper-web.service romper-usage.service romper-usage.timer
   romper-notify.service romper-stream-fast.service romper-fast-proxy.socket romper-fast-proxy.service
-  romper-display@.service romper-display-stream@.service romper-runs.service)
+  romper-display@.service romper-display-stream@.service romper-runs.service
+  romper-run-display@.service)
 TABLE='nft inet romper'
 # One line per path or nftables table romper created.
 OWNED=/var/lib/romper/owned
@@ -189,7 +190,8 @@ foreign_template_dropins() {
 # answer counts as foreign, so setup never shadows a unit it cannot see.
 foreign_unit() {
   local name=$1 query load fragment
-  if [[ $name == romper-display@.service || $name == romper-display-stream@.service ]]; then
+  if [[ $name == romper-display@.service || $name == romper-display-stream@.service ||
+    $name == romper-run-display@.service ]]; then
     foreign_template_dropins "$name" && return 0
   fi
   query=${name/@./@romper-ownership-check.}

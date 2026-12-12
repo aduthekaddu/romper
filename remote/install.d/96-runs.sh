@@ -19,6 +19,7 @@ runtime=/run/romper-runs
 romper=/opt/romper/bin/romper
 bwrap=/usr/bin/bwrap
 sandbox=/opt/romper/libexec/romper-run-bwrap
+xauth_helper=/opt/romper/libexec/romper-run-xauth
 
 # A record of the path is not proof that the thing at it is still the one
 # romper made: a link sends the next write or the next policy load somewhere
@@ -175,6 +176,13 @@ apparmor_parser -r -W "$profile"
 # romper-run, so the firewall judges each of its sockets like any other
 # romper-run socket. libslirp0 is the library it uses.
 apt_install slirp4netns libslirp0
+
+# A run that asks for a screen gets this unit: one Xvfb as the run account,
+# with a cookie of its own and nothing of the desktop. The run daemon starts
+# an instance of it per GUI run and stops the instance it reserved; setup only
+# installs it, so a host with [runs.gui] off never starts one.
+put "$ROMPER_REMOTE/desktop/romper-run-xauth" "$xauth_helper" 0755 || true
+unit romper-run-display@.service
 
 unit romper-runs.service
 systemctl enable --quiet romper-runs.service

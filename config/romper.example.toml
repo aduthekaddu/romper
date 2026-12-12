@@ -146,3 +146,12 @@ install = "all"
 # url = "https://hooks.example.com/romper"
 # events = ["run.queued", "run.started", "run.finished"]
 # allow_addresses = []
+
+# A run that asks for a screen, with [host] romper run create --gui, gets a
+# private X display of its own: one Xvfb as the romper-run account, with its
+# own cookie, and nothing of the desktop. Off unless you set it here, so
+# --gui alone is refused with gui_unavailable. size is where the screen
+# starts; Xvfb cannot grow past it.
+# [runs.gui]
+# enabled = true
+# size = "1280x800"
