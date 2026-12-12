@@ -44,7 +44,7 @@ from romper.runs import (
     valid_run_id,
     wakeup,
 )
-from romper.runs.authz import RunAction
+from romper.runs.authz import RunAction, authorize
 from romper.runs.errors import error_status, remote_body
 from romper.runs.layout import RunsLayout
 from romper.runs.mcp_tools import TOOLS, ToolCall
@@ -351,15 +351,27 @@ def create_app(
 
         return endpoint
 
+    async def probe_agents[T](caller: Caller, work: Callable[[], T]) -> T:
+        authorize(caller, RunAction.AGENTS, None)
+        try:
+            probes.acquire_nowait()
+        except anyio.WouldBlock:
+            raise RunError(
+                "readiness_busy", "all readiness probe slots are in use"
+            ) from None
+        try:
+            return await _in_thread(work)
+        finally:
+            probes.release()
+
     async def list_agents(request: Request) -> Response:
         """Which agents this host could run. It takes no filter: the answer is
         every adapter row, and a client reads the row it cares about."""
         caller = _caller()
         _only_query(request, frozenset())
-        async with probes:
-            listed = await _in_thread(
-                lambda: operations.read_agents(layout, config, caller=caller)
-            )
+        listed = await probe_agents(
+            caller, lambda: operations.read_agents(layout, config, caller=caller)
+        )
         return JSONResponse(listed, headers=NO_STORE)
 
     async def list_runs(request: Request) -> Response:
@@ -678,12 +690,15 @@ def create_app(
             call = ToolCall(layout, config, GRANT.get().caller(Transport.MCP))
             # The same caps the routes take: a token cannot fill the thread
             # pool with large patches, nor the host with readiness probes.
-            cap = {RunAction.DIFF: diffs, RunAction.AGENTS: probes}.get(tool.action)
-            if cap is None:
-                result = await _in_thread(lambda: tool.call(call, values))
-            else:
-                async with cap:
+            if tool.action is RunAction.AGENTS:
+                result = await probe_agents(
+                    call.caller, lambda: tool.call(call, values)
+                )
+            elif tool.action is RunAction.DIFF:
+                async with diffs:
                     result = await _in_thread(lambda: tool.call(call, values))
+            else:
+                result = await _in_thread(lambda: tool.call(call, values))
             return [types.TextContent(type="text", text=json.dumps(result))]
         except RunError as error:
             return _tool_refusal(error)
