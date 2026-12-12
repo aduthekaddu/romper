@@ -671,6 +671,34 @@ def _install_ignore_stop(observer_path: Path) -> None:
     RunStore.read_control = wrapped_read_control  # type: ignore[method-assign]
 
 
+def _install_control_read_error_after_interrupt(observer_path: Path) -> None:
+    from romper.runs import RunError
+    from romper.runs.store import RunStore
+    from romper.runs.transitions import Control
+
+    original = RunStore.read_control
+    reads_after_interrupt: int | None = None
+    fault = "control_read_error_after_interrupt"
+
+    def wrapped(self: RunStore, run_id: str) -> tuple[Control, int | None]:
+        nonlocal reads_after_interrupt
+        if reads_after_interrupt is not None:
+            reads_after_interrupt += 1
+            if reads_after_interrupt == 1:
+                _append_observer_line(observer_path, {"fault": fault, "failed": True})
+                raise RunError(
+                    SYNTHETIC_STORE_ERROR_CODE, "synthetic control read error"
+                )
+        control, steer_seq = original(self, run_id)
+        if reads_after_interrupt == 2:
+            _append_observer_line(observer_path, {"fault": fault, "retried": True})
+        if reads_after_interrupt is None and control is Control.INTERRUPT:
+            reads_after_interrupt = 0
+        return control, steer_seq
+
+    RunStore.read_control = wrapped  # type: ignore[method-assign]
+
+
 def _install_hold_in_write_tx(observer_path: Path, release: Path) -> None:
     """Hold the first write transaction open after it has written, until the
     release file exists."""
@@ -1493,6 +1521,7 @@ def main(argv: list[str] | None = None) -> int:
             "hold_after_timeout_decided",
             "kill_after_approval_record",
             "log_worker_writes",
+            "control_read_error_after_interrupt",
             "scale_output_limit",
             "scale_event_cap",
             "record_maxrss",
@@ -1665,6 +1694,8 @@ def main(argv: list[str] | None = None) -> int:
         _install_kill_after_approval_record(parsed.observer)
     elif parsed.fault == "log_worker_writes":
         _install_log_worker_writes(parsed.observer)
+    elif parsed.fault == "control_read_error_after_interrupt":
+        _install_control_read_error_after_interrupt(parsed.observer)
     elif parsed.fault == "scale_output_limit":
         _install_scale_output_limit(parsed.observer)
     elif parsed.fault == "scale_event_cap":
