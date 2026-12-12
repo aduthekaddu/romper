@@ -279,7 +279,7 @@ def test_a_local_root_refuses_a_gui_run_before_anything_is_stored(
     ]
     assert [one["reason"] for one in denied] == ["gui_unavailable"]
     assert denied[0]["outcome"] == "denied"
-    assert denied[0]["action"] == "create_run"
+    assert denied[0]["action"] == "create"
 
 
 def test_display_record_written_before_the_unit_starts(displays, gui_store) -> None:
