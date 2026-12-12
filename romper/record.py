@@ -304,6 +304,22 @@ def valid_video(path: Path, *, runner=subprocess.run) -> bool:
         return False
 
 
+def interrupt_group(pid: int, number: int) -> None:
+    """Pass a signal to ffmpeg's own process group, and treat a group that has
+    already gone as stopped.
+
+    ffmpeg can finish between the moment the recorder reads whether it is
+    running and the moment it passes the signal on, and a group whose last
+    member has been reaped no longer exists: the kernel answers that there is
+    no such process. ffmpeg has stopped by itself, which is what the signal
+    was for, so nothing is left to signal and nothing has failed.
+    """
+    try:
+        os.killpg(pid, number)
+    except ProcessLookupError:
+        pass
+
+
 def capture(ident: str):
     process = None
     stopping = False
@@ -312,7 +328,7 @@ def capture(ident: str):
         nonlocal stopping
         stopping = True
         if process is not None and process.poll() is None:
-            os.killpg(process.pid, signal.SIGINT)
+            interrupt_group(process.pid, signal.SIGINT)
 
     # The stop is taken first, so one that lands as ffmpeg starts reaches
     # ffmpeg, which has a session of its own, instead of killing this process
@@ -384,13 +400,13 @@ def capture(ident: str):
         )
         if stopping:
             # The stop arrived before there was a process to pass it to.
-            os.killpg(process.pid, signal.SIGINT)
+            interrupt_group(process.pid, signal.SIGINT)
         result = process.wait(timeout=record.duration + 30)
         state = "complete" if result in (0, 255) and valid_video(path) else "failed"
         recorder.save(replace(record, state=state))
     except BaseException:
         if process is not None and process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
+            interrupt_group(process.pid, signal.SIGKILL)
             process.wait()
         recorder.save(replace(record, state="failed"))
         raise

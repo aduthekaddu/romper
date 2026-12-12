@@ -141,20 +141,32 @@ done
 # The Hermes runtime a coding run drives, one tree per version that setup
 # built and recorded. Removing $OPT below takes them with it, and the record
 # has to go with the tree: the ledger outlives an uninstall, and a path still
-# in it is a path the next setup would take over. A tree romper did not
-# record is somebody else's and is named instead. The install the desktop
+# in it is a path the next setup would take over. The install the desktop
 # uses, in the romper home, is not named here at all and stays where it is.
+#
+# $OPT is romper's own folder: install.sh made it and wrote the marker inside
+# it, setup refuses a folder of that name it did not make, and uninstall
+# removes it whole. So a tree under it that romper did not record goes with
+# the folder, and uninstall says so, because the line that removes the folder
+# is a few lines below. With no marker the folder is not romper's to remove,
+# and a tree romper did not record stays where it is.
+opt_goes=0
+if [[ -e $OPT ]] && owned_marker; then opt_goes=1; fi
 for path in "$OPT"/apps/hermes-run/*; do
   if [[ -d $path && ! -L $path ]] && owned "$path"; then
     log "Removing the Hermes runtime ${path##*/} that coding runs drive"
     rm -rf "$path"
     forget "$path"
   elif [[ -e $path || -L $path ]]; then
-    log "Left $path: romper did not create it"
+    if ((opt_goes)); then
+      log "Removing $path with $OPT: romper did not record creating it, and $OPT is romper's own folder"
+    else
+      log "Left $path: romper did not create it"
+    fi
   fi
 done
 rmdir "$OPT/apps/hermes-run" 2>/dev/null || true
-if [[ -e $OPT ]] && owned_marker; then rm -rf "$OPT"; fi
+if ((opt_goes)); then rm -rf "$OPT"; fi
 if [[ -L $LINK && $(readlink "$LINK") == "$OPT/bin/romper" ]]; then rm -f "$LINK"; fi
 
 if ((cloudflare)); then
