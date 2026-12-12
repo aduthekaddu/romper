@@ -150,22 +150,41 @@ done
 # the folder, and uninstall says so, because the line that removes the folder
 # is a few lines below. With no marker the folder is not romper's to remove,
 # and a tree romper did not record stays where it is.
+#
+# Only the last component of a recorded path is the path's own: the glob below
+# walks through a link above it and `rm -rf` follows one, so a link at $OPT or
+# at either directory under it points every recorded path into a tree romper
+# never made. Then nothing under it is romper's to remove, whatever the ledger
+# says, and the record stays for a next setup to judge against the chain it
+# finds.
 opt_goes=0
 if [[ -e $OPT ]] && owned_marker; then opt_goes=1; fi
-for path in "$OPT"/apps/hermes-run/*; do
-  if [[ -d $path && ! -L $path ]] && owned "$path"; then
-    log "Removing the Hermes runtime ${path##*/} that coding runs drive"
-    rm -rf "$path"
-    forget "$path"
-  elif [[ -e $path || -L $path ]]; then
-    if ((opt_goes)); then
-      log "Removing $path with $OPT: romper did not record creating it, and $OPT is romper's own folder"
-    else
-      log "Left $path: romper did not create it"
-    fi
+hermes_runtimes=$OPT/apps/hermes-run
+linked=
+for path in "$OPT" "${hermes_runtimes%/*}" "$hermes_runtimes"; do
+  if [[ -L $path ]]; then
+    linked=$path
+    break
   fi
 done
-rmdir "$OPT/apps/hermes-run" 2>/dev/null || true
+if [[ -n $linked ]]; then
+  log "Left the Hermes runtimes coding runs drive: $linked is a link, not a directory romper made"
+else
+  for path in "$hermes_runtimes"/*; do
+    if [[ -d $path && ! -L $path ]] && owned "$path"; then
+      log "Removing the Hermes runtime ${path##*/} that coding runs drive"
+      rm -rf "$path"
+      forget "$path"
+    elif [[ -e $path || -L $path ]]; then
+      if ((opt_goes)); then
+        log "Removing $path with $OPT: romper did not record creating it, and $OPT is romper's own folder"
+      else
+        log "Left $path: romper did not create it"
+      fi
+    fi
+  done
+  rmdir "$hermes_runtimes" 2>/dev/null || true
+fi
 if ((opt_goes)); then rm -rf "$OPT"; fi
 if [[ -L $LINK && $(readlink "$LINK") == "$OPT/bin/romper" ]]; then rm -f "$LINK"; fi
 

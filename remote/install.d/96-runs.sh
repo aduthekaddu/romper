@@ -22,6 +22,10 @@ sandbox=/opt/romper/libexec/romper-run-bwrap
 xauth_helper=/opt/romper/libexec/romper-run-xauth
 hermes_catalog=/opt/romper/share/catalog/hermes.toml
 hermes_runtimes=/opt/romper/apps/hermes-run
+# The folder install.sh made, two levels above the runtime directory. Every
+# directory from it down to a runtime tree has to be one romper made, so the
+# chain is read from here (see linked_parent below).
+hermes_root=${hermes_runtimes%/*/*}
 romper_python=/opt/romper/tools/romper/bin/python
 
 # A record of the path is not proof that the thing at it is still the one
@@ -35,6 +39,26 @@ plain_file() { [[ ! -L $1 && (! -e $1 || -f $1) ]]; }
 
 # plain_dir PATH succeeds when nothing is at PATH or a directory is.
 plain_dir() { [[ ! -L $1 && (! -e $1 || -d $1) ]]; }
+
+# linked_parent BASE PATH prints the first directory from BASE down to PATH's
+# own parent that is a link, and prints nothing when none of them is.
+#
+# Only the last component of a path is the path's own. `rm -rf`, `install -d`
+# and a glob all follow a link above it, and what they reach through one is a
+# tree romper never made, whatever romper recorded about the path itself. So
+# the chain is what says whether a recorded path is still romper's own.
+linked_parent() {
+  local current=$1 rest=${2#"$1"/}
+  while :; do
+    [[ ! -L $current ]] || {
+      printf '%s\n' "$current"
+      return 0
+    }
+    [[ $rest == */* ]] || return 1
+    current=$current/${rest%%/*}
+    rest=${rest#*/}
+  done
+}
 
 id -u romper-run >/dev/null 2>&1 ||
   die 'the romper-run account is missing, so coding runs have no account to run as. Run setup again to create it.'
@@ -260,6 +284,15 @@ fi
 # runtime directory and never that directory itself.
 if [[ -z $hermes_reason && $hermes_home != "$hermes_runtimes"/?* ]]; then
   hermes_reason="the Hermes recipe at $hermes_catalog names no version, so setup has no path to build a runtime at"
+fi
+# A link above that path is read before anything below reads the path itself:
+# the removal that starts a build, the install that follows it and the commit
+# check all go through one.
+if [[ -z $hermes_reason ]]; then
+  hermes_linked=$(linked_parent "$hermes_root" "$hermes_home") || true
+  if [[ -n $hermes_linked ]]; then
+    hermes_reason="$hermes_linked is a link, not a directory romper made, so setup read nothing under it and removed nothing there"
+  fi
 fi
 
 # hermes_built succeeds when the tree holds the checkout the catalog pins and
