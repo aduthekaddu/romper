@@ -276,10 +276,20 @@ SCHEMA_V3_SQL = {
     """,
 }
 
-# v4 adds three columns to `runs` and no object at all, so the object list is
-# v3's and only that one table's DDL changes. SQLite writes each ALTER column
-# after the last column of the table.
-SCHEMA_V4_OBJECTS = SCHEMA_V3_OBJECTS
+# v4 adds three columns to `runs` and one table, so the object list is v3's
+# plus `artifacts` and the two indexes SQLite builds for its primary key and
+# its unique key. SQLite writes each ALTER column after the last column of the
+# table.
+SCHEMA_V4_OBJECTS = tuple(
+    sorted(
+        (
+            *SCHEMA_V3_OBJECTS,
+            ("index", "sqlite_autoindex_artifacts_1"),
+            ("index", "sqlite_autoindex_artifacts_2"),
+            ("table", "artifacts"),
+        )
+    )
+)
 SCHEMA_V4_SQL = {
     **SCHEMA_V3_SQL,
     "runs": SCHEMA_V3_SQL["runs"].replace(
@@ -287,6 +297,26 @@ SCHEMA_V4_SQL = {
         ", adapter_thread_id TEXT, gui INTEGER NOT NULL DEFAULT 0"
         ", display INTEGER, display_generation TEXT)",
     ),
+    "artifacts": """
+        CREATE TABLE artifacts (
+            artifact_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            turn_id INTEGER REFERENCES turns(turn_id),
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            media_type TEXT NOT NULL,
+            state TEXT NOT NULL,
+            bytes INTEGER,
+            sha256 TEXT,
+            display INTEGER,
+            display_generation TEXT,
+            unit TEXT,
+            reason TEXT,
+            created_at TEXT NOT NULL,
+            finished_at TEXT,
+            UNIQUE (run_id, name)
+        )
+    """,
 }
 
 # What v4 puts on every run row, and what each column reads as before a run
@@ -328,6 +358,10 @@ V2_ROW_TABLES = (
     "idempotency_keys",
     "store_scrub",
 )
+
+# The tables a v3 store holds rows in: v2's, plus the two the webhook sweep
+# writes, so the step to v4 is read against a store with a row everywhere.
+V3_ROW_TABLES = (*V2_ROW_TABLES, "webhook_cursor", "webhook_outbox")
 
 # The columns v1 holds for a run and for its turn, so the upgrade can be
 # checked to leave every one of them alone.
@@ -709,9 +743,44 @@ def _write_v2_store(runs_env: LocalRunsEnv) -> Path:
     return db_path
 
 
+def _write_v3_store(runs_env: LocalRunsEnv) -> Path:
+    """Build a v3 store: the v2 one, plus v3's own two webhook tables from the
+    frozen v3 DDL and a row in each, so the step to v4 is read against a store
+    that holds a row in every table its version keeps rows in."""
+    db_path = _write_v2_store(runs_env)
+    run_id = str(V1_RUNS["done"]["run_id"])
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(SCHEMA_V3_SQL["webhook_cursor"])
+        conn.execute(SCHEMA_V3_SQL["webhook_outbox"])
+        conn.execute(
+            "INSERT INTO webhook_cursor (run_id, last_seq) VALUES (?, 2)", (run_id,)
+        )
+        conn.execute(
+            """
+            INSERT INTO webhook_outbox (
+                delivery, run_id, seq, type, state, created_at, delivered_at
+            ) VALUES ('v3-delivery', ?, 2, 'run.finished', 'delivered', ?, ?)
+            """,
+            (run_id, AT, AT),
+        )
+        conn.execute("PRAGMA user_version = 3")
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
+
+
+def _rows_of(
+    db_path: Path, tables: tuple[str, ...]
+) -> dict[str, list[dict[str, object]]]:
+    return {table: _query(db_path, f"SELECT * FROM {table}") for table in tables}
+
+
 def _all_rows(db_path: Path) -> dict[str, list[dict[str, object]]]:
     """Every row of every table a v2 store keeps rows in."""
-    return {table: _query(db_path, f"SELECT * FROM {table}") for table in V2_ROW_TABLES}
+    return _rows_of(db_path, V2_ROW_TABLES)
 
 
 def _shown(runs_env: LocalRunsEnv, run_id: str) -> dict[str, object]:
@@ -1092,6 +1161,142 @@ def test_cli_refuses_a_v2_store_without_changing_bytes(
             ),
             ("stop", run_id),
             ("message", run_id, "--prompt", "SYNTHETIC-V2-GATE-TURN"),
+        )
+        for command in commands:
+            refused = runs_env.run_cli(
+                "run", *command, "--local-root", str(runs_env.local_root), "--json"
+            )
+            assert refused.returncode == 1, (command, _cli_output(refused))
+            assert json.loads(refused.stdout)["error"] == "store_unavailable", (
+                command,
+                refused.stdout,
+            )
+        assert db_path.read_bytes() == before
+        after_stat = db_path.lstat()
+        assert (after_stat.st_size, after_stat.st_mtime_ns) == (
+            before_stat.st_size,
+            before_stat.st_mtime_ns,
+        )
+    finally:
+        release.write_text("go\n", encoding="utf-8")
+
+    held.wait_for_notify("READY=1")
+    assert _read_schema(db_path)[0] == SCHEMA_VERSION
+
+
+def test_daemon_migrates_a_v3_store_to_v4_once(
+    unserved_runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """A v3 store becomes v4 in place: the `artifacts` table arrives empty,
+    the three display columns arrive empty on every run, and every value the
+    store already held stays exactly as it was. A second start migrates
+    nothing again, so an artifact row written between the two survives."""
+    runs_env = unserved_runs_env
+    db_path = _write_v3_store(runs_env)
+    assert _read_schema(db_path)[0] == 3
+    before = _rows_of(db_path, V3_ROW_TABLES)
+    tables_before = _read_table_info(db_path)
+
+    first = run_daemon(runs_env.local_root, runs_env.config_path)
+    assert first.notify == "READY=1", first.output()
+
+    assert _read_schema(db_path)[0] == SCHEMA_VERSION
+    after = _rows_of(db_path, V3_ROW_TABLES)
+    assert {
+        table: [
+            {key: value for key, value in row.items() if key not in V4_RUN_COLUMNS}
+            for row in rows
+        ]
+        for table, rows in after.items()
+    } == before
+    assert all(
+        {key: row[key] for key in V4_RUN_COLUMNS} == V4_RUN_COLUMNS
+        for row in after["runs"]
+    )
+    assert _query(db_path, "PRAGMA foreign_key_check") == []
+    assert _query(db_path, "SELECT * FROM artifacts") == []
+
+    # The migration adds one table and v4's three columns on `runs`, and
+    # changes no other column of any v3 table.
+    after_tables = _read_table_info(db_path)
+    assert {
+        name: columns
+        for name, columns in after_tables.items()
+        if name in tables_before and name != "runs"
+    } == {name: columns for name, columns in tables_before.items() if name != "runs"}
+    assert after_tables["runs"][: len(tables_before["runs"])] == tables_before["runs"]
+    assert (
+        tuple(
+            column[1:] for column in after_tables["runs"][len(tables_before["runs"]) :]
+        )
+        == V4_RUNS_TABLE_INFO
+    )
+    assert set(after_tables) - set(tables_before) == {"artifacts"}
+
+    assert first.stop() == 0, first.output()
+    run_id = str(V1_RUNS["done"]["run_id"])
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO artifacts (
+                artifact_id, run_id, kind, name, media_type, state, created_at
+            ) VALUES (?, ?, 'recording', 'synthetic.mp4', 'video/mp4', 'failed', ?)
+            """,
+            ("a" * 32, run_id, AT),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    second = run_daemon(runs_env.local_root, runs_env.config_path)
+    assert second.notify == "READY=1", second.output()
+    assert _read_schema(db_path)[0] == SCHEMA_VERSION
+    assert [
+        row["artifact_id"] for row in _query(db_path, "SELECT * FROM artifacts")
+    ] == ["a" * 32]
+
+
+def test_cli_refuses_a_v3_store_without_changing_bytes(
+    unserved_runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
+) -> None:
+    """While a daemon holds the lock and has not migrated yet, every command
+    refuses a v3 store and leaves its bytes and its timestamps alone."""
+    runs_env = unserved_runs_env
+    db_path = _write_v3_store(runs_env)
+    before = db_path.read_bytes()
+    before_stat = db_path.lstat()
+    observer = tmp_path / "hold-v3.jsonl"
+    release = tmp_path / "release-v3-migration"
+
+    held = run_daemon(
+        runs_env.local_root,
+        runs_env.config_path,
+        launcher=_fault_launcher("hold_before_migrate", observer, release),
+        expect_ready=False,
+    )
+    run_id = str(V1_RUNS["done"]["run_id"])
+    try:
+        _wait_for_observer_line(observer, {"fault": "hold_before_migrate"})
+        commands = (
+            ("show", run_id),
+            ("list",),
+            ("events", run_id),
+            ("diff", run_id),
+            ("artifacts", run_id),
+            (
+                "create",
+                "--repo",
+                "scratch",
+                "--agent",
+                "codex",
+                "--prompt",
+                "SYNTHETIC-V3-GATE",
+                "--config",
+                str(runs_env.config_path),
+            ),
+            ("stop", run_id),
+            ("message", run_id, "--prompt", "SYNTHETIC-V3-GATE-TURN"),
         )
         for command in commands:
             refused = runs_env.run_cli(
