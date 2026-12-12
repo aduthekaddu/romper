@@ -25,8 +25,25 @@ APPLICATIONS = Path("/opt/romper/share/applications")
 Runner = Callable[..., subprocess.CompletedProcess]
 
 
+COMMAND_SECONDS = 10.0
+
+
 class DockError(RuntimeError):
     pass
+
+
+def run(
+    command: list[str], runner: Runner, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess:
+    """command's result, run as the desktop user with env when env is given.
+    A command still running after COMMAND_SECONDS is killed, and is an error."""
+    argv = command if env is None else desktop.as_desktop_user(command, env)
+    try:
+        return runner(argv, capture_output=True, text=True, timeout=COMMAND_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise DockError(
+            f"{' '.join(command)} did not finish within {COMMAND_SECONDS:g} s"
+        ) from None
 
 
 class Xfconf:
@@ -37,10 +54,9 @@ class Xfconf:
         self.runner = runner
 
     def query(self, *args: str, check: bool = True) -> str:
-        argv = desktop.as_desktop_user(
-            ["xfconf-query", "-c", "xfce4-panel", *args], self.env
+        result = run(
+            ["xfconf-query", "-c", "xfce4-panel", *args], self.runner, self.env
         )
-        result = self.runner(argv, capture_output=True, text=True)
         if check and result.returncode:
             raise DockError(
                 f"xfconf-query {' '.join(args)} failed: {result.stderr.strip()}"
@@ -203,11 +219,7 @@ def panels(
 ) -> dict[int, dict[str, str]]:
     """The desktop user's xfce4-panel processes on display, by PID, each
     with its PANEL_VARS."""
-    result = runner(
-        ["pgrep", "-u", desktop.USER, "-x", "xfce4-panel"],
-        capture_output=True,
-        text=True,
-    )
+    result = run(["pgrep", "-u", desktop.USER, "-x", "xfce4-panel"], runner)
     found = {}
     for value in result.stdout.split():
         try:
@@ -246,11 +258,7 @@ def restart_panel(
 
     old = panels(display, runner, proc)
     if old:
-        result = runner(
-            desktop.as_desktop_user(["xfce4-panel", "--quit"], env),
-            capture_output=True,
-            text=True,
-        )
+        result = run(["xfce4-panel", "--quit"], runner, env)
         if not wait(lambda: not panels(display, runner, proc)):
             message = f"the panel on {display} did not quit"
             if result.returncode:
