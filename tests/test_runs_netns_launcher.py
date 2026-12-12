@@ -23,6 +23,10 @@ NETNS_LAUNCHER = Path(launcher.__file__).with_name("_netns_launcher.py")
 # how often that is asked.
 WAIT_SECONDS = 20.0
 POLL_SECONDS = 0.02
+# How long the child gives its caller to exit before it looks at its parent.
+# The caller exits at once, so by then the child is already reparented, which
+# is the hard case for the wait below and the one the launcher is here for.
+SETTLE_SECONDS = 0.1
 # A stand-in for bubblewrap: it records that it ran and exits, which is all
 # this file needs to know whether the launch went ahead.
 FAKE_SANDBOX = """\
@@ -40,6 +44,7 @@ import time
 netns, sandbox, answer = sys.argv[1:4]
 if os.fork() != 0:
     os._exit(0)
+time.sleep({settle})
 parent = os.getppid()
 deadline = time.monotonic() + {wait}
 while os.getppid() == parent and time.monotonic() < deadline:
@@ -83,7 +88,10 @@ def test_a_launch_whose_caller_is_already_gone_starts_nothing(
     sandbox.chmod(0o755)
     driver = tmp_path / "orphan_driver.py"
     driver.write_text(
-        ORPHAN_DRIVER.format(wait=WAIT_SECONDS, poll=POLL_SECONDS), encoding="utf-8"
+        ORPHAN_DRIVER.format(
+            settle=SETTLE_SECONDS, wait=WAIT_SECONDS, poll=POLL_SECONDS
+        ),
+        encoding="utf-8",
     )
     answer = tmp_path / "launcher.err"
 
