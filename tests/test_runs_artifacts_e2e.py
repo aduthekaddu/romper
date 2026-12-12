@@ -639,6 +639,33 @@ def test_a_recorder_no_stop_proved_gone_is_stopped_at_the_next_start(
     assert _only_row(runs, run_id) == settled
 
 
+def test_a_recorder_whose_start_failed_asks_for_no_second_stop(
+    recorder, gui_store
+) -> None:
+    """A start that failed and saw its unit gone leaves no claim behind.
+
+    systemd may take the job before the start fails, so the start stops the
+    unit its row already names. Once this host has seen that unit is not
+    running there is nothing left to stop, and the turn runs on unrecorded:
+    the next start asks for nothing, however the artifact settled.
+    """
+    from romper.runs import daemon
+    from romper.runs.audit import RunsAudit
+
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    fake = recorder(fail_start=True)
+    _ready_workspace(layout, runs, env, run_id)
+
+    assert _record_one(layout, runs, run_id, _lease(93, Path("/nonexistent"))) is None
+    assert [name for name, _ in fake.calls] == ["start", "stop"]
+    assert _only_row(runs, run_id)["reason"] == artifacts.RECORDER_UNAVAILABLE
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    assert [name for name, _ in fake.calls] == ["start", "stop"]
+
+
 def test_a_recorder_a_settle_proved_gone_is_not_stopped_again(
     recorder, gui_store
 ) -> None:

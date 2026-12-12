@@ -214,3 +214,40 @@ def test_list_answers_the_desktop_surface_alone(manager):
     manager.runner.units[display_unit(":79", "run")] = "active"
     assert [session.display for session in manager.list()] == [":78"]
     assert Path(manager.directory / "79.json").exists()
+
+
+def test_a_stop_rewrites_the_port_set_past_a_record_it_cannot_read(manager):
+    """A stop ends by rewriting the stream port set from the records this host
+    can read, and one record of another shape must not end it there.
+
+    Every stop and every reservation rewrites that set, so it is the one place
+    that reads all the records while another display's lease is being decided.
+    By the time a stop gets there its unit has gone and its own record is
+    removed, so a refusal over somebody else's record would leave that release
+    unfinished and the stopped display's port in the set. The unreadable
+    record's own port is left out instead, and a port left out is a port the
+    firewall closes.
+    """
+    manager.directory.mkdir(mode=0o700, parents=True)
+    for number, port, extra in ((78, 18880, {}), (79, 18879, {"stream": 1})):
+        session = DisplaySession(
+            f":{number}",
+            display_unit(f":{number}"),
+            "/run/romper",
+            "/run/romper/Xauthority",
+            port,
+        )
+        host.write_json(manager.directory / f"{number}.json", asdict(session) | extra)
+    manager.write_firewall()
+    assert "18880" in (manager.directory / "ports.nft").read_text()
+
+    manager.stop(":78")
+
+    assert manager.runner.stopped() == [
+        "romper-display-stream@78.service",
+        display_unit(":78"),
+    ]
+    assert not (manager.directory / "78.json").exists()
+    definition = (manager.directory / "ports.nft").read_text()
+    assert "18880" not in definition
+    assert "18879" not in definition
