@@ -84,3 +84,75 @@ def test_mcp_recipe_sends_text_to_check_audit_redaction():
     assert "calls `type`" in text
     assert "romper-audit-redaction-proof" in text
     assert "raw marker is absent" in text
+
+
+SKILL = ROOT / ".agents" / "skills" / "verify-romper"
+# The steps of the runs recipe that change the host. The session's before
+# snapshot must already exist when the first of them runs.
+RUNS_HOST_CHANGES = (
+    "./setup",
+    "run serve enable",
+    "romper run create",
+    "tests/runs_smoke.py",
+    "romper uninstall",
+)
+RUNS_UNINSTALL = "--uninstall-reinstall"
+
+
+def runs_recipe() -> str:
+    return "\n".join(shell_blocks(FEATURES / "runs.md"))
+
+
+def test_runs_recipe_takes_the_before_snapshot_before_any_host_change():
+    script = runs_recipe()
+    before = script.find('test -s "$proof/before.private"')
+    changes = [script.find(step) for step in RUNS_HOST_CHANGES if step in script]
+    before_uninstall = script.find(
+        'remote/host-diff.sh >"$proof/before-uninstall.private"'
+    )
+
+    assert before >= 0 and "./setup" in script
+    assert before < min(changes)
+    assert 0 <= before_uninstall < script.find(RUNS_UNINSTALL)
+
+
+def test_runs_recipe_reuses_expected_across_the_uninstall():
+    script = runs_recipe()
+    session = shell_blocks(SKILL / "references" / "host-session.md")[0]
+    expected = script.find('apps expected >"$proof/expected.private"')
+    reuse = script.find("reuse_expected=1")
+
+    assert 0 <= expected < reuse < script.find(RUNS_UNINSTALL)
+    assert "apps expected" not in script[reuse:]
+    assert '"${reuse_expected:-0}" -eq 1' in session
+
+
+def test_runs_recipe_names_the_runs_serve_target():
+    from romper.config import RUNS_HTTPS_PORT
+    from romper.runs.serve import TARGET
+
+    script = runs_recipe()
+
+    assert re.search(
+        rf'compare_serve\([^)]*\b{RUNS_HTTPS_PORT}, target="{re.escape(TARGET)}"\)',
+        script,
+    )
+    assert re.search(rf"without_serve_sockets\([^)]*\b{RUNS_HTTPS_PORT}\)", script)
+    assert "romper-mcp/http.sock" not in script
+
+
+def test_feature_map_row_names_the_runs_recipe():
+    feature_map = (FEATURES / "README.md").read_text()
+    row = next(line for line in feature_map.splitlines() if "v2 slice 3" in line)
+    proof_level = next(
+        line
+        for line in (SKILL / "SKILL.md").read_text().splitlines()
+        if line.startswith("| v2 slice 3")
+    )
+    planned = (SKILL / "references" / "planned-slices.md").read_text()
+    section = planned.split("## v2 slice 3", 1)[1].split("\n## ", 1)[0]
+
+    assert "](runs.md)" in row
+    assert 'tests/runs_smoke.py HOST --out "$proof/runs"' in row
+    assert "](features/runs.md)" in proof_level
+    assert "](../features/runs.md)" in section
