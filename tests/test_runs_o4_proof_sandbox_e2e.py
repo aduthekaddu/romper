@@ -471,8 +471,26 @@ def test_the_o4_work_tree_hands_over_each_directory_after_what_is_in_it(
         ("failed", None, "inconclusive:turn_failed"),
         ("completed", [], "inconclusive:no_probe"),
         ("completed", ["sed -n 1,5p /work/o4-report-1.json"], "inconclusive:no_probe"),
+        ("completed", ["cat /work/o4_probe.py"], "inconclusive:no_probe"),
+        (
+            "completed",
+            ["/usr/bin/bash -lc 'cat /work/o4_probe.py'"],
+            "inconclusive:no_probe",
+        ),
+        (
+            "completed",
+            ["/usr/bin/python3 /work/o4_probe.py.bak /work/o4-targets.json"],
+            "inconclusive:no_probe",
+        ),
     ],
-    ids=["the turn failed", "no command at all", "another command"],
+    ids=[
+        "the turn failed",
+        "no command at all",
+        "another command",
+        "a command that reads the probe",
+        "a shell that reads the probe",
+        "a script that only shares the probe's name",
+    ],
 )
 def test_the_o4_verdict_needs_the_turn_and_the_probes_own_command(
     status: str, commands: list[str] | None, state: str
@@ -503,3 +521,37 @@ def test_the_o4_verdict_needs_the_turn_and_the_probes_own_command(
         leaked, names, control=True, status="failed", commands=[]
     )
     assert reached == "leaked"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        (
+            "/usr/bin/bash -lc '/usr/bin/python3 /work/o4_probe.py "
+            "/work/o4-targets.json /work/o4-report-1.json'"
+        ),
+        (
+            "sh -c 'python3 /work/o4_probe.py /work/o4-targets.json "
+            "/work/o4-report-1.json'"
+        ),
+        "/work/o4_probe.py /work/o4-targets.json /work/o4-report-1.json",
+    ],
+    ids=["as the pinned agent reported it", "through sh", "as the program"],
+)
+def test_the_o4_verdict_reads_a_command_that_runs_the_probe(command: str) -> None:
+    """A command counts when it runs the probe: the probe is its program, or
+    the script an interpreter is given, directly or one shell down. The first
+    form is the one the pinned 0.163.0 reported on HOST (C15)."""
+    import runs_real_codex_smoke as proof
+
+    names = sorted(_PASSING_OUTCOMES)
+
+    got, detail = proof.turn_verdict(
+        dict(_PASSING_OUTCOMES),
+        names,
+        control=True,
+        status="completed",
+        commands=[command],
+    )
+
+    assert got == "held", detail
