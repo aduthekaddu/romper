@@ -78,6 +78,11 @@ PROBE_RESULT = "fixture-probe-result.json"
 HOLD_READY = "fixture-hold-ready.txt"
 PARTIAL = "fixture-partial.txt"
 ROMPER = "/opt/romper/bin/romper"
+# The flag that lets this proof interrupt the run service. A restart or a kill
+# of it settles every active run on the host, whoever created it, so the
+# operator passes this after making sure nobody else is using the service, and
+# every step that would interrupt it reports BLOCKED without it.
+RESTART_FLAG = "--allow-service-restart"
 RUNS_DIR = "/var/lib/romper/runs"
 SANDBOX_BINARY = "/opt/romper/libexec/romper-run-bwrap"
 SERVICE = "romper-runs.service"
@@ -1119,14 +1124,61 @@ def check_worker_egress(proof: Proof) -> None:
     )
 
 
-def check_restart_and_crash(proof: Proof, unrelated: str) -> None:
+# What steps 4 and 5 of the 3B gate prove of one interrupt, named here so a
+# host this proof may not interrupt reports each of them BLOCKED.
+INTERRUPT_CLAIMS = (
+    "the held run settles interrupted and resumable",
+    "its scope is gone or empty and no worker is left",
+    "the scope romper never recorded is untouched",
+    "no job timed out in the service journal",
+)
+
+
+def restart_refusal(
+    proof: Proof, label: str, mine: list[str], allowed: bool
+) -> str | None:
+    """Why the runs service may not be restarted or killed here, or None when
+    it may. One guard for every step of this proof that interrupts it.
+
+    A restart settles every run the store holds in an active state, whoever
+    created it: `daemon.recover` settles each row of `store.active_runs`. A
+    read of the store cannot close that window, because another client can
+    create a run between the read and the restart, so the operator says by
+    passing the flag that nobody else is using this host's run service. The
+    read still happens, as late as it can: it catches the run the operator
+    did not know about, which is the common case, and the flag covers the
+    one it cannot."""
+    if not allowed:
+        return (
+            f"{RESTART_FLAG} was not passed: a restart settles every active "
+            "run on this host, whoever created it"
+        )
+    rows = run_rows(proof.host, label)
+    owned, detail = foreign_runs_verdict(rows, mine)
+    return None if owned else f"no interrupt was ordered: {detail}"
+
+
+def check_restart_and_crash(
+    proof: Proof, unrelated: str, *, restart_allowed: bool
+) -> None:
     """4, 5 and 6. A held run through a service restart and through a SIGKILL
-    of the daemon, with a scope romper never recorded left alone."""
+    of the daemon, with a scope romper never recorded left alone.
+
+    Both interrupts are the whole host's: they settle every active run on it,
+    whoever created it. So both are behind the operator's flag, and the
+    claims report BLOCKED without it."""
     host = proof.host
     for label, interrupt in (
         ("4 restart", f"systemctl restart {SERVICE}"),
         ("5 sigkill", f"systemctl kill -s SIGKILL --kill-whom=main {SERVICE}"),
     ):
+        blocked = restart_refusal(
+            proof, f"guard-{label.split()[1]}", [], restart_allowed
+        )
+        if blocked is not None:
+            for claim in INTERRUPT_CLAIMS:
+                proof.blocked(f"{label}: {claim}", blocked)
+            continue
         created = run_json(
             host,
             f"create-{label.split()[1]}",
@@ -1141,6 +1193,17 @@ def check_restart_and_crash(proof: Proof, unrelated: str) -> None:
         run_id = str(created.get("run_id", ""))
         wait_held(host, f"held-{label.split()[1]}", run_id)
         unit = f"romper-run-{run_id}-1.scope"
+        # The guard again, with this run created: the window between the read
+        # and the interrupt is as small as it can be made, and the flag is
+        # what says nobody else is using this host's run service.
+        blocked = restart_refusal(
+            proof, f"guard-{label.split()[1]}-again", [run_id], restart_allowed
+        )
+        if blocked is not None:
+            for claim in INTERRUPT_CLAIMS:
+                proof.blocked(f"{label}: {claim}", blocked)
+            stop_runs(proof, f"stop-{label.split()[1]}", [run_id], f"{label}")
+            continue
         host.sh(f"interrupt-{label.split()[1]}", f"{interrupt} || true")
         host.sh(
             f"ready-{label.split()[1]}",
@@ -1165,7 +1228,7 @@ def check_restart_and_crash(proof: Proof, unrelated: str) -> None:
             "exit 0\n",
         )
         proof.check(
-            f"{label}: the held run settles interrupted and resumable",
+            f"{label}: {INTERRUPT_CLAIMS[0]}",
             settled.get("state") == "interrupted"
             and settled.get("resumable") is True
             and settled.get("snapshot_status") == "verified"
@@ -1173,13 +1236,13 @@ def check_restart_and_crash(proof: Proof, unrelated: str) -> None:
             f"state={settled.get('state')} files={refs['files']}",
         )
         proof.check(
-            f"{label}: its scope is gone or empty and no worker is left",
+            f"{label}: {INTERRUPT_CLAIMS[1]}",
             ("LoadState=not-found" in state or "populated 0" in state)
             and "no-survivors" in state,
             state.replace("\n", " | "),
         )
         proof.check(
-            f"{label}: the scope romper never recorded is untouched",
+            f"{label}: {INTERRUPT_CLAIMS[2]}",
             is_active(state.splitlines()[-1]),
             state.splitlines()[-1],
         )
@@ -1189,7 +1252,7 @@ def check_restart_and_crash(proof: Proof, unrelated: str) -> None:
             "|| true",
         )
         proof.check(
-            f"{label}: no job timed out in the service journal",
+            f"{label}: {INTERRUPT_CLAIMS[3]}",
             journal.strip() in ("0", ""),
             f"timeout lines={journal.strip()}",
         )
@@ -2593,11 +2656,16 @@ def stop_verdict(
     )
 
 
-def stop_runs(proof: Proof, label: str, runs: list[str], what: str) -> None:
+def stop_runs(
+    proof: Proof, label: str, runs: list[str], what: str, *, step: str = "12"
+) -> list[str]:
     """Stop every run named here, wait for each to settle, and report the
-    outcome as a check of its own."""
+    outcome as a check of its own. The answer is every run that is still
+    live: a stop the service refused, and a run whose worker never settled.
+    Nothing may remove the files of one of those, because its worker can
+    still be writing to them."""
     if not runs:
-        return
+        return []
     host = proof.host
     refused: list[str] = []
     unsettled: list[str] = []
@@ -2611,9 +2679,10 @@ def stop_runs(proof: Proof, label: str, runs: list[str], what: str) -> None:
         except HostError:
             unsettled.append(run_id)
     proof.check(
-        f"12: every run of {what} is stopped and settled",
+        f"{step}: every run of {what} is stopped and settled",
         *stop_verdict(runs, refused, unsettled),
     )
+    return sorted({*unsettled, *(entry.partition(":")[0] for entry in refused)})
 
 
 def finish_proof_runs(proof: Proof) -> None:
@@ -3342,17 +3411,30 @@ def wait_turn_end(host: Host, label: str, run_id: str) -> list[dict[str, object]
         time.sleep(2)
 
 
-def check_3e_recovery(proof: Proof, fixtures: list[str]) -> None:
+def check_3e_recovery(
+    proof: Proof, fixtures: list[str], *, restart_allowed: bool
+) -> None:
     """9. A daemon restart with two runs live, one of them with a screen. Both
     settle interrupted with a snapshot git itself verifies, both scopes are
     gone, the recorder unit is gone with its artifact row failed, the display
     the GUI run held is released, the desktop's display is untouched, and each
-    run's resume runs a turn."""
+    run's resume runs a turn.
+
+    The restart is the whole host's, so it is behind the operator's flag and
+    nothing here is created without it."""
     host = proof.host
     if len(fixtures) < 2:
         for name in RECOVERY_CLAIMS:
             proof.blocked(
                 name, f"needs two agents on the fixture, found {len(fixtures)}"
+            )
+        return
+    if not restart_allowed:
+        for name in RECOVERY_CLAIMS:
+            proof.blocked(
+                name,
+                f"{RESTART_FLAG} was not passed: a restart settles every "
+                "active run on this host, whoever created it",
             )
         return
     desktop_before = desktop_state(host, "3e-recovery-desktop-before")
@@ -3390,15 +3472,7 @@ def check_3e_recovery(proof: Proof, fixtures: list[str]) -> None:
             turns = turn_rows(host, f"3e-recovery-turns-{index}", run_id)
             if turns:
                 scopes[run_id] = str(turns[-1].get("scope_unit"))
-        rows = run_rows(host, "3e-recovery-active")
-        owned, detail = foreign_runs_verdict(rows, proof.runs)
-        if not owned:
-            # The daemon settles every active run at its next start, so a
-            # restart here would interrupt work this proof knows nothing
-            # about. Nothing is proved and nothing is ordered.
-            for name in RECOVERY_CLAIMS:
-                proof.blocked(name, f"no restart was ordered: {detail}")
-            return
+        rows = run_rows(host, "3e-recovery-rows")
         display = rows.get(str(gui_run), {}).get("display")
         before_displays = dir_names(
             host, "3e-recovery-displays-before", DISPLAY_RECORDS
@@ -3408,6 +3482,17 @@ def check_3e_recovery(proof: Proof, fixtures: list[str]) -> None:
             for index, run_id in enumerate(started)
         }
 
+        # The last thing read before the restart: the daemon settles every
+        # active run at its next start, so a restart here would interrupt work
+        # this proof knows nothing about. Nothing is proved and nothing is
+        # ordered.
+        blocked = restart_refusal(
+            proof, "3e-recovery-active", proof.runs, restart_allowed
+        )
+        if blocked is not None:
+            for name in RECOVERY_CLAIMS:
+                proof.blocked(name, blocked)
+            return
         host.sh("3e-recovery-restart", f"systemctl restart {SERVICE}")
         settled = {
             run_id: wait_settled(host, f"3e-recovery-settled-{index}", run_id)
@@ -3729,6 +3814,7 @@ def check_slice3e(
     tokens: dict[str, str],
     unrelated: str | None,
     real_adapter: str | None,
+    restart_allowed: bool,
 ) -> None:
     """Steps 2 and 5 to 10 of the Level 3 plan, with steps 3 and 4 for the one
     adapter the environment names. Every check that needs a live worker runs on
@@ -3742,6 +3828,7 @@ def check_slice3e(
             tokens=tokens,
             unrelated=unrelated,
             real_adapter=real_adapter,
+            restart_allowed=restart_allowed,
         )
     finally:
         # Every create of this mode is under this one guard: a step that
@@ -3758,6 +3845,7 @@ def _slice3e_steps(
     tokens: dict[str, str],
     unrelated: str | None,
     real_adapter: str | None,
+    restart_allowed: bool,
 ) -> None:
     _step(proof, "2: the setup readback", lambda: check_3e_setup(proof, accounts))
     listed = _step(
@@ -3780,7 +3868,7 @@ def _slice3e_steps(
     _step(
         proof,
         "9: a restart with live runs",
-        lambda: check_3e_recovery(proof, fixtures),
+        lambda: check_3e_recovery(proof, fixtures, restart_allowed=restart_allowed),
     )
     if real_adapter:
         _step(
@@ -3834,6 +3922,15 @@ def main(argv: list[str] | None = None) -> int:
         help="run 3E's scheduler, discovery, display and artifact checks",
     )
     parser.add_argument(
+        RESTART_FLAG,
+        action="store_true",
+        dest="restart_allowed",
+        help="let this proof restart and kill the run service, which settles "
+        "every active run on the host, whoever created it. Pass it only after "
+        "making sure nobody else is using this host's run service; without it "
+        "every step that would interrupt the service reports BLOCKED",
+    )
+    parser.add_argument(
         "--token-file",
         help="root-only file on the host holding a run token with runs:read "
         "and the proof repositories, for the checks a bearer is needed for",
@@ -3880,12 +3977,17 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 unrelated=parsed.unrelated_scope,
                 real_adapter=os.environ.get(REAL_ADAPTER_ENV),
+                restart_allowed=parsed.restart_allowed,
             )
         else:
             check_completed_run(proof, accounts)
             check_live_worker(proof, accounts)
             check_sandbox_probe(proof)
-            check_restart_and_crash(proof, parsed.unrelated_scope)
+            check_restart_and_crash(
+                proof,
+                parsed.unrelated_scope,
+                restart_allowed=parsed.restart_allowed,
+            )
     except HostError as error:
         proof.check("the proof ran to its end", False, str(error))
     failed = proof.failed()

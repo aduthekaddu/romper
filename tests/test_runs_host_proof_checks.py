@@ -20,11 +20,14 @@ from runs_host_proof import (
     EGRESS_REACHED,
     EGRESS_TARGETS,
     FAIL,
+    INTERRUPT_CLAIMS,
     LOCK_TAKEN,
     LOCK_TARGET,
     MCP_PUBLISHED_PORT,
     PASS,
     PROBE_TARGETS,
+    RECOVERY_CLAIMS,
+    RESTART_FLAG,
     ROMPER,
     RUN_DISPLAY_TEMPLATE,
     RUN_PUBLISHED_PORT,
@@ -51,6 +54,8 @@ from runs_host_proof import (
     artifact_file_verdict,
     artifacts_dir_verdict,
     burst_verdict,
+    check_3e_recovery,
+    check_restart_and_crash,
     control_choice,
     display_record_verdict,
     display_released_verdict,
@@ -70,6 +75,7 @@ from runs_host_proof import (
     recordings,
     recovery_verdict,
     refusal_verdict,
+    restart_refusal,
     resume_verdict,
     runtime_tree_verdict,
     same_rows_verdict,
@@ -1427,6 +1433,89 @@ def test_foreign_runs_verdict_fails_an_active_run_the_proof_did_not_create(
         "c": {**RUN_ROW, "run_id": "c", "state": state},
     }
     assert foreign_runs_verdict(rows, ["a"])[0] is False
+
+
+class AnsweringHost(Host):
+    """A `Host` that answers each call out of a table of replies, and keeps
+    every label it was asked. A call it has no reply for is a call the step
+    under test should not have made, and it raises."""
+
+    def __init__(self, out: Path, replies: dict[str, str]) -> None:
+        super().__init__(None, out)
+        self.replies = replies
+        self.labels: list[str] = []
+
+    def _run(self, label: str, interpreter: str, script: str) -> str:
+        self.labels.append(label)
+        if label not in self.replies:
+            raise AssertionError(f"the step asked the host for {label!r}")
+        return self.replies[label]
+
+
+def test_the_restart_guard_refuses_a_host_this_proof_may_not_interrupt(
+    tmp_path: Path,
+) -> None:
+    """The one guard both interrupting steps go through. Without the flag it
+    reads nothing and refuses; with it, it reads every run row the store holds
+    and refuses a host where a run of somebody else's is active."""
+    mine = {"a": {**RUN_ROW, "run_id": "a"}}
+    foreign = mine | {"c": {**RUN_ROW, "run_id": "c", "state": "running"}}
+    host = AnsweringHost(
+        tmp_path / "out",
+        {"mine": json.dumps(mine), "foreign": json.dumps(foreign)},
+    )
+    proof = Proof(host)
+    proof.created("a")
+
+    # No flag: nothing is read, because nothing may be ordered.
+    refusal = restart_refusal(proof, "unused", proof.runs, False)
+    assert refusal is not None
+    assert RESTART_FLAG in refusal
+    assert host.labels == []
+    # With the flag, the store is read and a foreign active run still refuses.
+    assert restart_refusal(proof, "mine", proof.runs, True) is None
+    foreign_refusal = restart_refusal(proof, "foreign", proof.runs, True)
+    assert foreign_refusal is not None
+    assert "not_ours=['c']" in foreign_refusal
+    assert host.labels == ["mine", "foreign"]
+
+
+def test_without_the_flag_the_restart_step_asks_the_host_for_nothing(
+    tmp_path: Path,
+) -> None:
+    """What `--slice3e` does to a host whose operator did not pass the flag:
+    it creates no run, orders no restart, and reports every claim of step 9
+    BLOCKED. The host here raises on any call at all."""
+    host = AnsweringHost(tmp_path / "out", {})
+    proof = Proof(host)
+
+    check_3e_recovery(proof, ["fixture-a", "fixture-b"], restart_allowed=False)
+
+    assert host.labels == []
+    assert [verdict for _, verdict, _ in proof.results] == [BLOCKED] * len(
+        RECOVERY_CLAIMS
+    )
+    assert all(RESTART_FLAG in detail for _, _, detail in proof.results)
+    assert proof.runs == []
+
+
+def test_without_the_flag_the_3b_gate_interrupts_nothing(tmp_path: Path) -> None:
+    """The same for the older gate, which restarted the service and then
+    SIGKILLed it with no guard at all: both steps report their claims BLOCKED
+    and neither asks the host for anything."""
+    host = AnsweringHost(tmp_path / "out", {})
+    proof = Proof(host)
+
+    check_restart_and_crash(proof, "unrelated.scope", restart_allowed=False)
+
+    assert host.labels == []
+    names = [name for name, _, _ in proof.results]
+    assert names == [
+        f"{label}: {claim}"
+        for label in ("4 restart", "5 sigkill")
+        for claim in INTERRUPT_CLAIMS
+    ]
+    assert {verdict for _, verdict, _ in proof.results} == {BLOCKED}
 
 
 def test_the_run_row_readback_answers_every_field_a_3e_check_reads(
