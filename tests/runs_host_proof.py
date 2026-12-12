@@ -24,8 +24,9 @@ sub-slice's Level 3 plan, which are the store's own version and what setup
 made for it, readiness over the surfaces a client has, the scheduler under a
 burst of runs, one run's private screen, the file one GUI turn leaves, a
 daemon restart with live runs, and what the whole mode must leave unchanged.
-Step 12 ends it: every run this mode created is stopped, settled and removed
-with its directory, however the steps before it went.
+Step 12 then stops and settles every run this mode created and removes its
+directory, however the steps before it went, and step 10's comparison of the
+host comes after that, because the cleanup is part of what this mode does.
 Every one of them drives the bundled fixture worker, so none needs a vendor
 install, a sign-in or a credential. The host it runs on needs
 `[runs] max_concurrent = 2` and, for the screen and the file it leaves,
