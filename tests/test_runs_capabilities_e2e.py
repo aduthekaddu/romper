@@ -4,9 +4,11 @@ import os
 from uuid import uuid4
 
 import pytest
+from test_runs_codex_protocol_e2e import _frame_launcher
 from test_runs_core_e2e import (
     _fault_launcher,
     _kill_leftover_group,
+    _observer_lines,
     _read_audit_records,
     _run_git,
     _seed_hold_scratch_repo,
@@ -101,15 +103,18 @@ def test_steer_on_an_adapter_without_steering_refuses_and_writes_no_row(
 
 
 def test_interrupt_without_a_protocol_frame_settles_interrupted(
-    unserved_runs_env, run_daemon
+    unserved_runs_env, run_daemon, tmp_path
 ):
     env = unserved_runs_env
-    daemon = _start(run_daemon, env)
+    launches = tmp_path / "launches.jsonl"
+    frames = tmp_path / "frames.jsonl"
+    daemon = _start(run_daemon, env, launcher=_frame_launcher(launches, frames))
     base_sha = _seed_hold_scratch_repo(env, "sigint\n")
     run_id = _reserve(env, SIGNAL_FIXTURE, base_sha)
     pids = _wait_for_hold_ready(env, run_id)
     assert pids["parent_pid"] == daemon.proc.pid
-    assert pids["worker_pid"] == pids["pgid"] > 1
+    [launch] = _observer_lines(launches)
+    assert pids["worker_pid"] == launch["pid"] == pids["pgid"] > 1
     assert os.getpgid(pids["child_pid"]) == pids["pgid"]
     try:
         code, payload = _interrupt(env, run_id)
@@ -125,7 +130,13 @@ def test_interrupt_without_a_protocol_frame_settles_interrupted(
         assert {"fixture-partial.txt", "fixture-sigint-child.txt"} <= set(
             _snapshot_files(env, run_id)
         )
-        assert not (_worktree(env, run_id) / "fixture-interrupts.jsonl").exists()
+        requests = {
+            row["frame"].get("method")
+            for row in _observer_lines(frames)
+            if row["direction"] == "to_worker"
+        }
+        assert "turn/start" in requests
+        assert "turn/interrupt" not in requests
     finally:
         _kill_leftover_group(pids)
 

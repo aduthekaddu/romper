@@ -285,10 +285,11 @@ def register(subparsers) -> None:
 
     steer = actions.add_parser(
         "steer",
-        help="[host] Send more input to a fixture run's running turn.",
+        help="[host] Send more input to a running turn.",
         description=(
-            "[host] Send more input to the turn a fixture run is running, in "
-            "the same worker. Waits up to 15 s for the worker's answer: exits "
+            "[host] Send more input to a running turn in the same worker. "
+            "An adapter without live steering returns steer_unsupported. "
+            "Waits up to 15 s for the worker's answer: exits "
             "0 once the steer is delivered, and otherwise prints the steer "
             "with steer_rejected and its reason, or wait_timeout. With no "
             "daemon it is refused and nothing is stored."

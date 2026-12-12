@@ -39,6 +39,7 @@ from romper.runs.adapters import (
     ADAPTERS,
     AdapterSpec,
     LaunchContext,
+    Steer,
     WorkerAbandoned,
     WorkerSession,
     adapter_for,
@@ -555,6 +556,9 @@ def drive_turn(
         def settle_steer(seq: int, code: str | None) -> None:
             runs.settle_steer(run_id=run_id, seq=seq, code=code, settled_at=clock.now())
 
+        def claim_steer(seq: int) -> str | None:
+            return runs.claim_steer(run_id=run_id, seq=seq)
+
         timeout_seconds = turn_timeout * SECONDS_PER_MINUTE
         outcome = session.run_turn(
             prompt=prompt or "",
@@ -567,8 +571,9 @@ def drive_turn(
                 None if egress_watch is None else egress.EgressPoll(egress_watch)
             ),
             should_abandon=stopping,
-            claim_steer=lambda seq: runs.claim_steer(run_id=run_id, seq=seq),
+            claim_steer=None if spec.steer is Steer.NONE else claim_steer,
             on_steer=settle_steer,
+            interrupt=spec.interrupt,
             idle_timeout=None,
             turn_timeout=timeout_seconds,
         )

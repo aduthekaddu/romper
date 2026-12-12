@@ -43,10 +43,10 @@ from romper.runs import (
     SandboxConfig,
     Transport,
     artifacts,
-    codex,
     driver,
 )
 from romper.runs import _run_capture as run_capture
+from romper.runs.adapters import codex
 from romper.runs.driver import MonotonicClock
 from romper.runs.launcher import DisplayLease
 from romper.runs.layout import RunsLayout

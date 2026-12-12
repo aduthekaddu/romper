@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -98,6 +99,20 @@ class WorkerAbandoned(Exception):
     """The daemon is shutting down and will settle the turn itself."""
 
 
+SIGNAL_INTERRUPT_GRACE_SECONDS = 2.0
+
+
+def signal_group(proc: subprocess.Popen[bytes], signum: int) -> None:
+    # An unreaped launcher keeps its PID, and therefore its process group ID,
+    # from reuse. The launcher starts in a new session with that group ID.
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signum)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 class WorkerSession(Protocol):
     @property
     def proc(self) -> subprocess.Popen[bytes]: ...
@@ -116,8 +131,9 @@ class WorkerSession(Protocol):
         read_control: Callable[[], tuple[Control, int | None]],
         check_egress: Callable[[], None] | None,
         should_abandon: Callable[[], bool] | None,
-        claim_steer: Callable[[int], str | None],
+        claim_steer: Callable[[int], str | None] | None,
         on_steer: Callable[[int, str | None], None],
+        interrupt: Interrupt,
         idle_timeout: float | None,
         turn_timeout: float,
     ) -> TurnOutcome: ...

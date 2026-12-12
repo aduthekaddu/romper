@@ -27,10 +27,13 @@ from romper.runs import (
     valid_thread_id,
 )
 from romper.runs.adapters.base import (
+    SIGNAL_INTERRUPT_GRACE_SECONDS,
     AdapterSpec,
+    Interrupt,
     LaunchContext,
     ProbeContext,
     WorkerAbandoned,
+    signal_group,
 )
 from romper.runs.audit import digest_text
 from romper.runs.layout import WORKTREE_MOUNT, RunsLayout
@@ -258,6 +261,10 @@ def _parse_frame(raw_line: bytes) -> dict[str, object]:
     return frame
 
 
+class _WorkerExited(RunError):
+    pass
+
+
 class _FrameReader:
     def __init__(self, stdout_fd: int) -> None:
         self._fd = stdout_fd
@@ -324,7 +331,9 @@ class _FrameReader:
                     "worker_failed", "failed reading from codex fixture"
                 ) from None
             if not chunk:
-                raise RunError("worker_failed", "codex fixture exited unexpectedly")
+                raise _WorkerExited(
+                    "worker_failed", "codex fixture exited unexpectedly"
+                )
             self.bytes_read += len(chunk)
             if self.bytes_read > MAX_TURN_OUTPUT_BYTES:
                 raise RunError(
@@ -431,17 +440,6 @@ def _close_stream(stream: IO[bytes] | None) -> None:
             pass
 
 
-def _signal_group(proc: subprocess.Popen[bytes], signum: int) -> None:
-    # Popen sets returncode only when it reaps the leader. An unreaped leader
-    # keeps its PID, and so the group ID, from reuse by another process.
-    if proc.returncode is not None:
-        return
-    try:
-        os.killpg(proc.pid, signum)
-    except (ProcessLookupError, PermissionError):
-        pass
-
-
 def _await_leader_exit(proc: subprocess.Popen[bytes], timeout: float) -> None:
     # The fixture's stdout pipe is open only in the fixture itself, so EOF
     # marks its exit without reaping it.
@@ -462,10 +460,10 @@ def _await_leader_exit(proc: subprocess.Popen[bytes], timeout: float) -> None:
 
 def _reap_process_group(proc: subprocess.Popen[bytes]) -> None:
     _close_stream(proc.stdin)
-    _signal_group(proc, signal.SIGTERM)
+    signal_group(proc, signal.SIGTERM)
     if proc.returncode is None:
         _await_leader_exit(proc, GROUP_TERM_GRACE_SECONDS)
-    _signal_group(proc, signal.SIGKILL)
+    signal_group(proc, signal.SIGKILL)
     _close_stream(proc.stdout)
     _close_stream(proc.stderr)
     try:
@@ -786,6 +784,7 @@ class CodexSession:
         should_abandon: Callable[[], bool] | None = None,
         claim_steer: Callable[[int], str | None] | None = None,
         on_steer: Callable[[int, str | None], None] | None = None,
+        interrupt: Interrupt = Interrupt.PROTOCOL,
         idle_timeout: float | None = FIXTURE_TIMEOUT_SECONDS,
         turn_timeout: float | None = None,
     ) -> TurnOutcome:
@@ -814,7 +813,7 @@ class CodexSession:
         romper did not write is not given a grace to finish in.
 
         Each poll reads `read_control` once. A stop or an interrupt, or a turn
-        past `turn_timeout` seconds, sends `turn/interrupt` once; a worker
+        past `turn_timeout` seconds, asks the worker to interrupt once. A worker
         that does not end the turn within the grace is left for the caller to
         stop, with `escalated` set. Returns how the turn ended: the timeout
         when the driver decided it, else the worker's own report.
@@ -950,12 +949,16 @@ class CodexSession:
             return idle if cancel_deadline is None else min(idle, cancel_deadline)
 
         def _want_cancel() -> None:
-            """Cancel this turn. The interrupt names the turn it ends, so it
-            goes out as soon as the worker has said which turn is running."""
+            """Start the grace and interrupt once the worker accepts the turn."""
             nonlocal cancel_wanted, cancel_deadline
             if not cancel_wanted:
                 cancel_wanted = True
-                cancel_deadline = time.monotonic() + CANCEL_GRACE_SECONDS
+                grace = (
+                    SIGNAL_INTERRUPT_GRACE_SECONDS
+                    if interrupt is Interrupt.SIGINT
+                    else CANCEL_GRACE_SECONDS
+                )
+                cancel_deadline = time.monotonic() + grace
             _flush_cancel()
 
         def _flush_cancel() -> None:
@@ -963,6 +966,9 @@ class CodexSession:
             if cancel_sent or not cancel_wanted or self.turn_id is None:
                 return
             cancel_sent = True
+            if interrupt is Interrupt.SIGINT:
+                signal_group(self.proc, signal.SIGINT)
+                return
             _send_frame(
                 self.writer,
                 {
@@ -1041,14 +1047,19 @@ class CodexSession:
             try:
                 frame = self.reader.read_frame(read_deadline(), on_poll=control_poll)
             except RunError as error:
-                if not (
+                signal_exit = (
+                    cancel_sent
+                    and interrupt is Interrupt.SIGINT
+                    and isinstance(error, _WorkerExited)
+                )
+                grace_expired = (
                     cancel_wanted
                     and error.code == "worker_timeout"
                     and self.turn_id is not None
-                ):
+                )
+                if not (signal_exit or grace_expired):
                     raise
-                # The worker kept its turn past the grace. Stopping it is an
-                # exit romper caused, so the turn is not failed for it.
+                # Teardown still drains the group and scope before snapshotting.
                 self.escalated = True
                 return (
                     TurnOutcome.TURN_TIMEOUT if timed_out else TurnOutcome.INTERRUPTED

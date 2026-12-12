@@ -49,6 +49,7 @@ HTTP_STATUS: Mapping[str, int] = {
     "snapshot_unverified": 409,
     "steer_rejected": 409,
     "steer_unavailable": 409,
+    "steer_unsupported": 409,
     "diff_too_large": 413,
     # The host's own work failed. The body carries the code and a fixed
     # message, and nothing from the request.
