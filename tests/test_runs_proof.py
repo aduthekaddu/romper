@@ -539,9 +539,14 @@ def _scope_case(runs_smoke):
 
 
 def _sandbox_case(runs_smoke):
-    targets = [{"name": n, "kind": "read"} for n in ("etc-secrets", "public-name")]
-    outcomes = {"etc-secrets": "read", "public-name": "resolved"}
-    probes = runs_smoke.run_probes(outcomes, targets, {"public-name": "resolved"})
+    names = ("etc-secrets", "public-name", "public-tls")
+    targets = [{"name": n, "kind": "read"} for n in names]
+    outcomes = {
+        "etc-secrets": "read",
+        "public-name": "resolved",
+        "public-tls": "handshake",
+    }
+    probes = runs_smoke.sandbox_probes(outcomes, targets)
     return probes, "etc-secrets"
 
 
@@ -553,7 +558,7 @@ def _display_case(runs_smoke):
         "display-77-abstract": "connected",
         "sibling-path": "ECONNREFUSED",
     }
-    probes = runs_smoke.run_probes(outcomes, targets, {"own-display": "connected"})
+    probes = runs_smoke.display_probes(outcomes, targets)
     return probes, "display-77-abstract"
 
 

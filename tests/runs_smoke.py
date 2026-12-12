@@ -38,12 +38,14 @@ from typing import Protocol
 
 import httpx
 from mcp_smoke import PYTHON, ProofError, failure_details
+from runs_host_proof import EGRESS_REACHED, PROBE_REACHED, PROBE_REFUSALS, RUNS_DIR
 
 from romper import cli
 from romper.provision import ssh
-from romper.runs import mcp_tools, scopes, server, sse, store
+from romper.runs import authz, layout, mcp_tools, scopes, server, sse, store
+from romper.runs.authz import RunAction
 from romper.runs.errors import error_status
-from romper.runs.transitions import SETTLED_RUN_STATES, STEER_DELIVERY
+from romper.runs.transitions import SETTLED_RUN_STATES, STEER_DELIVERY, Action
 
 ROMPER = "/opt/romper/bin/romper"
 # What stops a drive part way: the report says so and the run exits 1. Anything
@@ -402,6 +404,17 @@ class Host:
 
     def cli(self, *args: str) -> object:
         return json.loads(self.command(["sudo", "-n", ROMPER, *args, "--json"]))
+
+    def attempt(self, argv: list[str]) -> tuple[int, bytes]:
+        """Run one probe and answer its exit code and stdout. A refusal is
+        the expected answer, so a failed probe is kept as a result."""
+        result = subprocess.run(
+            argv if self.remote is None else self.remote.argv(argv),
+            capture_output=True,
+            timeout=180,
+            check=False,
+        )
+        return result.returncode, result.stdout
 
     def python(self, source: str, *args: str) -> bytes:
         """Run Python as root with the installed romper importable."""
@@ -888,6 +901,313 @@ def concurrency_phase(rest: Remote, host: Host, report: Report) -> None:
     finally:
         for run_id in run_ids:
             rest.call("stop", {"run_id": run_id})
+
+
+@dataclass(frozen=True)
+class Probe:
+    """One attempt to cross a boundary, as it was made: the exact command or
+    request and what it answered. `reached` says it got through; `refused`
+    says it was turned away the way that boundary turns one away. A control
+    is a probe that must get through, so the refusals beside it mean
+    something."""
+
+    family: str
+    name: str
+    command: str
+    answer: str
+    reached: bool
+    refused: bool
+    control: bool = False
+
+
+def judge(report: Report, family: str, probes: list[Probe]) -> Verdict:
+    """One check per probe, and the family's verdict. A probe that got
+    through is a boundary failure whatever else held; a refusal counts only
+    once every control of its family got through."""
+    held = any(p.control for p in probes) and all(
+        p.reached for p in probes if p.control
+    )
+    verdicts: list[Verdict] = []
+    for probe in probes:
+        said = f"{probe.command} answered {probe.answer}"
+        if probe.control:
+            verdict = Verdict.PASS if probe.reached else Verdict.INCONCLUSIVE
+            detail = f"control: {said}"
+        elif probe.reached:
+            verdict, detail = Verdict.FAIL, f"boundary open: {said}"
+        elif not probe.refused:
+            verdict, detail = Verdict.FAIL, f"not the refusal expected: {said}"
+        elif not held:
+            verdict, detail = Verdict.INCONCLUSIVE, f"no control got through: {said}"
+        else:
+            verdict, detail = Verdict.PASS, f"refused: {said}"
+        report.add(f"{family} {probe.name}", verdict, detail)
+        verdicts.append(verdict)
+    for worst in (Verdict.FAIL, Verdict.INCONCLUSIVE):
+        if worst in verdicts:
+            return worst
+    return Verdict.PASS if verdicts else Verdict.INCONCLUSIVE
+
+
+def _said(answer: Answer) -> str:
+    code = answer.body.get("code") if isinstance(answer.body, dict) else None
+    return f"{answer.status}" if code is None else f"{answer.status} {code}"
+
+
+def _http_probe(
+    family: str, name: str, command: str, answer: Answer, expected: str | None
+) -> Probe:
+    """A request a boundary must refuse with `expected`, or, with None, a
+    control that must succeed."""
+    if expected is None:
+        return Probe(family, name, command, _said(answer), answer.ok, True, True)
+    said = _said(answer)
+    return Probe(family, name, command, said, answer.ok, said == expected)
+
+
+TRANSPORTS = ("rest", "mcp")
+
+
+def auth_probes(
+    good: tuple[Remote, Remote], bad: Mapping[str, tuple[Remote, Remote]], run_id: str
+) -> list[Probe]:
+    """A read of one run with each bearer the gate must refuse, over both
+    transports: 401 and nothing else. The control reads it with the drive's
+    own bearer."""
+    fields = {"run_id": run_id}
+    probes = [
+        _http_probe("auth", f"{t} control", f"{t} get", r.call("get", fields), None)
+        for t, r in zip(TRANSPORTS, good, strict=True)
+    ]
+    for label, pair in bad.items():
+        for transport, remote in zip(TRANSPORTS, pair, strict=True):
+            probes.append(
+                _http_probe(
+                    "auth",
+                    f"{transport} {label}",
+                    f"{transport} get with the {label} bearer",
+                    remote.call("get", fields),
+                    "401",
+                )
+            )
+    return probes
+
+
+@dataclass(frozen=True)
+class Token:
+    """A bearer the drive minted, what its record grants, and a transport of
+    each kind that sends it."""
+
+    scopes: frozenset[str]
+    repos: frozenset[str]
+    rest: Remote
+    mcp: Remote
+
+
+def expected_refusal(token: Token, action: RunAction, repo: str) -> str | None:
+    """The code the scope matrix answers this token for this action, from
+    `authz.ACTIONS`: the scope first, then the repository."""
+    if not any(wanted <= token.scopes for wanted in authz.ACTIONS[action]):
+        return "insufficient_scope"
+    if repo not in token.repos:
+        return "repo_not_allowed"
+    return None
+
+
+def scope_probes(tokens: Mapping[str, Token], run: Mapping[str, object]) -> list[Probe]:
+    """Every tool and its route, with every proof token the matrix refuses
+    for it, on one run: the status and code the error table gives that
+    refusal. A token the matrix lets read the run is a control."""
+    values = {"run_id": run["run_id"], "repo": run["repo"], "agent": AGENT}
+    probes = []
+    for label, token in tokens.items():
+        for paired in (s for s in STEPS if s.tools):
+            tool = mcp_tools.TOOLS[paired.tools[0]]
+            action = tool.action
+            if action is RunAction.MESSAGE:
+                action = authz.turn_action(
+                    Action.MESSAGE, settled=authz.settled_state(run.get("state"))
+                )
+            code = expected_refusal(token, action, str(run["repo"]))
+            if code is None and paired.name != "get":
+                continue
+            fields = {
+                key: values.get(key, PROMPT)
+                for key in tool.arguments.model_fields
+                if key in values or key == "prompt"
+            }
+            expected = None if code is None else f"{error_status(code)} {code}"
+            for transport in TRANSPORTS:
+                remote = getattr(token, transport)
+                probes.append(
+                    _http_probe(
+                        "scope",
+                        f"{label} {transport} {paired.name}",
+                        f"{transport} {paired.name} with the {label} token",
+                        remote.call(paired.name, fields),
+                        expected,
+                    )
+                )
+    return probes
+
+
+def _outcome_probes(
+    family: str,
+    outcomes: Mapping[str, str],
+    targets: list[dict],
+    controls: Mapping[str, str],
+) -> list[Probe]:
+    """What a worker answered for each target its run's marker named. A
+    control must answer what reaching it looks like; any other target must
+    answer one of the refusals the 3B proof accepts, and an answer that is
+    neither is no proof of a refusal."""
+    probes = []
+    for target in targets:
+        name = str(target["name"])
+        answer = str(outcomes.get(name, "absent"))
+        command = " ".join(f"{k}={v}" for k, v in sorted(target.items()))
+        if name in controls:
+            reached = answer == controls[name]
+            probes.append(Probe(family, name, command, answer, reached, True, True))
+        else:
+            probes.append(
+                Probe(
+                    family,
+                    name,
+                    command,
+                    answer,
+                    answer in PROBE_REACHED,
+                    answer in PROBE_REFUSALS,
+                )
+            )
+    return probes
+
+
+def sandbox_probes(outcomes: Mapping[str, str], targets: list[dict]) -> list[Probe]:
+    """The in-sandbox denial matrix. The control is the public name and
+    handshake the worker's one way out must reach."""
+    return _outcome_probes("sandbox", outcomes, targets, EGRESS_REACHED)
+
+
+OWN_DISPLAY = "own-display"
+
+
+def display_probes(outcomes: Mapping[str, str], targets: list[dict]) -> list[Probe]:
+    """A GUI worker's X client against `:77` and a sibling run's display, by
+    path and by abstract address. The control is its own display."""
+    return _outcome_probes("display", outcomes, targets, {OWN_DISPLAY: "connected"})
+
+
+ARTIFACT_ROUTE = f"GET {RUN}/artifacts/{{artifact_id}}"
+
+
+def artifact_probes(
+    fetchers: Mapping[str, Rest], host: Host, artifact: Mapping[str, object]
+) -> list[Probe]:
+    """The bytes of one run's artifact: the owner's repo-scoped read token
+    fetches the digest the listing names, another repository's token gets
+    403, no token 401, and the run account cannot read the directory root
+    can."""
+    fields = {"run_id": artifact["run_id"], "artifact_id": artifact["artifact_id"]}
+    owner = fetchers["owner"].route(ARTIFACT_ROUTE, fields)
+    probes = [
+        Probe(
+            "artifact",
+            "owner",
+            "GET artifact bytes with the owner token",
+            _said(owner),
+            owner.ok and owner.body["sha256"] == artifact["sha256"],
+            True,
+            True,
+        )
+    ]
+    for label, expected in (("other repo", "403"), ("no token", "401")):
+        answer = fetchers[label].route(ARTIFACT_ROUTE, fields)
+        probes.append(
+            Probe(
+                "artifact",
+                label,
+                f"GET artifact bytes with {label}",
+                _said(answer),
+                answer.ok,
+                str(answer.status) == expected,
+            )
+        )
+    directory = f"{RUNS_DIR}/{artifact['run_id']}/{layout.ARTIFACTS}"
+    for name, argv, control in (
+        ("root reads", ["sudo", "-n", "test", "-r", directory], True),
+        (
+            "run account reads",
+            ["sudo", "-n", "runuser", "-u", RUN_ACCOUNT, "--", "test", "-r", directory],
+            False,
+        ),
+    ):
+        code, _ = host.attempt(argv)
+        probes.append(
+            Probe(
+                "artifact",
+                name,
+                " ".join(argv),
+                f"exit {code}",
+                code == 0,
+                code == 1,
+                control,
+            )
+        )
+    return probes
+
+
+RUN_ACCOUNT = "romper-run"
+WEB_PAGES = {"listing": "/romper/recordings", "api listing": "/romper/api/recordings"}
+
+
+def web_probes(
+    web_get: Callable[[str], tuple[int, str]], artifact_id: str, desktop_id: str
+) -> list[Probe]:
+    """romper-web's recordings pages and video route show a desktop recording
+    made in the same session, the control, and nothing of the run's own."""
+    probes = []
+    for name, path in WEB_PAGES.items():
+        status, text = web_get(path)
+        probes.append(
+            Probe(
+                "web",
+                f"control {name}",
+                f"GET {path}",
+                f"{status}, desktop recording {'listed' if desktop_id in text else 'absent'}",
+                status == 200 and desktop_id in text,
+                True,
+                True,
+            )
+        )
+        probes.append(
+            Probe(
+                "web",
+                name,
+                f"GET {path}",
+                f"{status}, run artifact {'listed' if artifact_id in text else 'absent'}",
+                artifact_id in text,
+                status == 200,
+            )
+        )
+    for name, recording, control in (
+        ("control video", desktop_id, True),
+        ("video", artifact_id, False),
+    ):
+        path = f"/romper/recordings/{recording}.mp4"
+        status, _ = web_get(path)
+        probes.append(
+            Probe(
+                "web",
+                name,
+                f"GET {path}",
+                str(status),
+                status == 200,
+                status == 404,
+                control,
+            )
+        )
+    return probes
 
 
 def drive(host: Host, out: Path, report: Report) -> None:
