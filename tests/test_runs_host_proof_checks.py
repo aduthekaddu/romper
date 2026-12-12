@@ -2295,6 +2295,45 @@ def test_the_whole_run_ends_in_one_verdict_word(
     )
 
 
+def test_the_real_adapter_variable_is_a_catalog_key_or_a_usage_error(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What `ROMPER_RUNS_REAL_ADAPTER` may hold. Its value becomes part of the
+    name of five checks, and every check name is printed, so a value that is
+    not an adapter this proof can measure ends the run before it reads the
+    host, and neither the message nor the output holds any part of it. An
+    adapter the catalog pins reaches steps 3 and 4 as it always did."""
+    monkeypatch.setattr(Host, "py", lambda self, label, script: {"root_uid": 0})
+    driven: list[object] = []
+
+    def one_step(proof: Proof, accounts: dict[str, int], **rest: object) -> None:
+        driven.append(rest.get("real_adapter"))
+
+    monkeypatch.setattr("runs_host_proof.check_slice3e", one_step)
+    argv = ["--local", "--out", str(tmp_path / "out"), "--slice3e"]
+
+    secret = "codex; cat /etc/romper/secrets/runs-tokens"
+    monkeypatch.setenv("ROMPER_RUNS_REAL_ADAPTER", secret)
+    with pytest.raises(SystemExit) as refused:
+        main(argv)
+
+    assert refused.value.code == 2
+    printed = capsys.readouterr()
+    assert "runs-tokens" not in printed.err + printed.out
+    assert "ROMPER_RUNS_REAL_ADAPTER" in printed.err
+    assert driven == []
+
+    # An empty value names no adapter, which blocks steps 3 and 4 rather than
+    # refusing the run, and a catalog key is driven.
+    monkeypatch.setenv("ROMPER_RUNS_REAL_ADAPTER", "")
+    main(argv)
+    monkeypatch.setenv("ROMPER_RUNS_REAL_ADAPTER", "codex")
+    main(argv)
+    assert driven == [None, "codex"]
+
+
 def test_a_blocked_check_is_neither_a_pass_nor_a_failure() -> None:
     """The verdict a missing install reaches: the run says what it could not
     prove, and `failed` stays empty so a caller cannot read it as a pass."""

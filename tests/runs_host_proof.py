@@ -182,7 +182,10 @@ BLOCKED = "BLOCKED"
 # need no vendor install, no sign-in and no credential. Steps 3 and 4 measure
 # one real CLI and spend real turns against a provider, so they run for the one
 # adapter `ROMPER_RUNS_REAL_ADAPTER` names and for nothing else, and a missing
-# install, sign-in or credential is BLOCKED there and never PASS.
+# install, sign-in or credential is BLOCKED there and never PASS. That value
+# has to be a key the catalog below pins, because it becomes part of a check
+# name and every check name is printed: `real_adapter_choice` refuses any other
+# value without printing it.
 REAL_ADAPTER_ENV = "ROMPER_RUNS_REAL_ADAPTER"
 # The nine adapter rows discovery answers with, and the catalog file behind
 # each row that has one. Written out here as the paths above are: this file
@@ -4013,6 +4016,27 @@ def _slice3e_steps(
     check_3e_preserved(proof, before)
 
 
+def real_adapter_choice(value: str | None) -> tuple[str | None, str | None]:
+    """Which adapter steps 3 and 4 drive, out of what `ROMPER_RUNS_REAL_ADAPTER`
+    holds, and why a value cannot be used.
+
+    Only a key the catalog pins is accepted, because step 3 holds the CLI it
+    names to that pin. Anything else is a usage error, and its message carries
+    no part of the value: the value becomes a check name, every check name is
+    printed, and this variable comes from the caller's environment rather than
+    from this proof. A variable that is unset or empty names no adapter, which
+    blocks those two steps instead of refusing the run."""
+    if value is None or not value.strip():
+        return None, None
+    if value not in CATALOG_IDS:
+        return None, (
+            f"{REAL_ADAPTER_ENV} holds a value that is not an adapter this "
+            f"proof can measure: set it to one of "
+            f"{', '.join(sorted(CATALOG_IDS))}, or unset it"
+        )
+    return value, None
+
+
 def _step[T](proof: Proof, name: str, work: Callable[[], T]) -> T | None:
     """Run one step of this mode. A step the host could not answer at all
     fails, and the steps after it still run: a Level 3 verdict needs every
@@ -4081,6 +4105,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("run one check at a time")
     if not any(chosen) and not parsed.unrelated_scope:
         parser.error("the exit gate needs --unrelated-scope")
+    real_adapter, unusable = real_adapter_choice(os.environ.get(REAL_ADAPTER_ENV))
+    if unusable is not None:
+        parser.error(unusable)
 
     host = Host(None if parsed.local else parsed.host, parsed.out)
     proof = Proof(host)
@@ -4105,7 +4132,7 @@ def main(argv: list[str] | None = None) -> int:
                     if path
                 },
                 unrelated=parsed.unrelated_scope,
-                real_adapter=os.environ.get(REAL_ADAPTER_ENV),
+                real_adapter=real_adapter,
                 restart_allowed=parsed.restart_allowed,
             )
         else:
