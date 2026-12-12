@@ -1236,7 +1236,7 @@ class CodexSession:
             raise RunError("worker_failed", "codex worker item was invalid")
         item_id = item.get("id")
         if not isinstance(item_id, str) or not item_id:
-            raise RunError("worker_failed", "codex fixture item had no id")
+            raise RunError("worker_failed", "codex worker item had no id")
         return item_id
 
     def _read_item(
@@ -1250,7 +1250,7 @@ class CodexSession:
         carries its output; romper records one event with the part it keeps."""
         item = params.get("item")
         if not isinstance(item, dict):
-            raise RunError("worker_failed", "codex fixture item was invalid")
+            raise RunError("worker_failed", "codex worker item was invalid")
         item_type = item.get("type")
         if item_type == "fileChange":
             changes = item.get("changes")
