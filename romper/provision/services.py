@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from romper import dock
 from romper.provision import host
 
 FIREWALL = "romper-firewall.service"
@@ -90,13 +91,21 @@ class Services:
             self.sleep(1)
 
     def desktop_ready(self) -> bool:
+        """The display answers and has its own panel."""
         display = self.env.get("ROMPER_DISPLAY", ":77")
-        return self.as_desktop_user(
+        if not self.as_desktop_user(
             "env",
             f"DISPLAY={display}",
             f"XAUTHORITY={RUNTIME / 'Xauthority'}",
             "xdpyinfo",
-        ) and self.ok("pgrep", "-u", DESKTOP_USER, "-x", "xfce4-panel")
+        ):
+            return False
+        try:
+            return bool(dock.panels(display, self.runner, self.proc))
+        except dock.DockError as error:
+            raise ServiceError(
+                f"cannot tell whether {display} has a panel: {error}"
+            ) from None
 
     def http_ready(self, port: str, path: str = "/") -> bool:
         url = f"http://127.0.0.1:{port}{path}"
