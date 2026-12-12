@@ -1229,8 +1229,8 @@ class CodexSession:
         output: _CommandOutput | None,
     ) -> None:
         """One thread item the worker finished. A patch carries every path it
-        changed; romper records one event for each. A command carries the
-        output it gathered; romper records one event with the part it keeps."""
+        changed; romper records one event for each checkout path. A command
+        carries its output; romper records one event with the part it keeps."""
         item = params.get("item")
         if not isinstance(item, dict):
             raise RunError("worker_failed", "codex fixture item was invalid")
@@ -1254,16 +1254,23 @@ class CodexSession:
                 kind = change.get("kind") if isinstance(change, dict) else None
                 kind_type = kind.get("type") if isinstance(kind, dict) else None
                 changed_path = change.get("path") if isinstance(change, dict) else None
-                if self.sandboxed_codex and isinstance(changed_path, str):
-                    changed_path = changed_path.removeprefix(f"{WORKTREE_MOUNT}/")
                 if (
-                    not _valid_reported_path(changed_path)
+                    not isinstance(changed_path, str)
                     or not isinstance(kind_type, str)
                     or kind_type not in CHANGE_STATUS_BY_KIND
                     or not isinstance(change.get("diff"), str)
                 ):
                     raise RunError(
                         "worker_failed", "codex fixture emitted invalid fileChange"
+                    )
+                if self.sandboxed_codex and changed_path.startswith("/"):
+                    checkout_prefix = f"{WORKTREE_MOUNT}/"
+                    if not changed_path.startswith(checkout_prefix):
+                        continue
+                    changed_path = changed_path.removeprefix(checkout_prefix)
+                if not _valid_reported_path(changed_path):
+                    raise RunError(
+                        "worker_failed", "codex fixture emitted invalid fileChange path"
                     )
                 reported.append((changed_path, CHANGE_STATUS_BY_KIND[kind_type]))
             # Only a patch that was applied changed the checkout.
