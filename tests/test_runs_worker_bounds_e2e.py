@@ -74,7 +74,6 @@ ONE_MIB = 1024 * 1024
 MAX_ITEM_OUTPUT_BYTES = 16 * 1024
 MAX_OPEN_ITEMS = 64
 WRITE_DEADLINE_SECONDS = 5.0
-INTERRUPT_GRACE_SECONDS = 10.0
 # The events a turn of this fixture writes of its own, after any flood: two
 # file changes and one assistant message.
 TURN_OWN_EVENTS = 3
@@ -776,10 +775,18 @@ def test_pending_write_never_stops_the_control_poll(
     """A frame waiting for a deaf worker never stops the driver from reading
     what the operator asked for: an interrupt and a stop committed while the
     write waits are each read within 200 ms, the reads keep coming, and the turn
-    ends on the write deadline with both commands saying so."""
+    ends on the write deadline with both commands saying so.
+
+    The driver holds that deadline until this test releases it, so the write
+    waits for as long as committing two commands takes here and the turn ends
+    on the release. Reading a command late is then the one thing that fails
+    this, whatever else the host is running."""
     observer = tmp_path / "log-worker-writes.jsonl"
+    release = tmp_path / "release-write-deadline"
     _start(
-        run_daemon, runs_env, launcher=_fault_launcher("log_worker_writes", observer)
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("log_worker_writes", observer, release),
     )
     _seed_deaf(runs_env, requests=20)
     run_id = _start_background_run(runs_env, P1)
@@ -799,6 +806,9 @@ def test_pending_write_never_stops_the_control_poll(
         stop = _spawn_stop(runs_env, run_id)
         stop_committed = time.time()
         try:
+            # Both commands are in, so the frame may run out its deadline.
+            release.write_text("go\n", encoding="utf-8")
+            released = time.time()
             _failed_with(runs_env, run_id, "worker_unresponsive")
             settled = time.time()
             stopped = _finish_cli(stop)
@@ -814,9 +824,9 @@ def test_pending_write_never_stops_the_control_poll(
     assert json.loads(interrupted.stdout)["error"] == "worker_unresponsive", (
         interrupted.stdout
     )
-    assert settled - blocked < (
-        WRITE_DEADLINE_SECONDS + INTERRUPT_GRACE_SECONDS + 1.0 + MARGIN_SECONDS
-    ), settled - blocked
+    assert settled - released < (WRITE_DEADLINE_SECONDS + 1.0 + MARGIN_SECONDS), (
+        settled - released
+    )
 
     reads = _control_reads(observer)
     interrupts = [at for at, control in reads if control == "interrupt"]
