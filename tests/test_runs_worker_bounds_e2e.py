@@ -90,6 +90,11 @@ MAX_DEAF_STEERS = 24
 # refusal is a run that broke, which is a failure of the test's own premise.
 TURN_OVER_CODES = frozenset({"steer_unavailable", "run_stopping", "run_not_active"})
 STEER_STORE_SECONDS = 10.0
+# What a gate run waits before each operator command it commits while a write
+# waits. A loaded host pays as much in process start-up alone, so this puts
+# that cost inside the window the bound is read in, and no test has to load
+# the machine every other test shares to prove the bound holds there.
+COMMIT_DELAY_SECONDS = float(os.environ.get("ROMPER_TEST_COMMIT_DELAY", "0"))
 
 
 class _RawFixture:
@@ -786,9 +791,11 @@ def test_pending_write_never_stops_the_control_poll(
     blocked = _queued_write(observer)
     assert blocked is not None, "no write ever waited for the worker"
 
+    time.sleep(COMMIT_DELAY_SECONDS)
     interrupt = _spawn_interrupt(runs_env, run_id)
     interrupt_committed = time.time()
     try:
+        time.sleep(COMMIT_DELAY_SECONDS)
         stop = _spawn_stop(runs_env, run_id)
         stop_committed = time.time()
         try:
