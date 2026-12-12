@@ -208,6 +208,12 @@ def ran_the_probe(commands: Sequence[str]) -> bool:
     commands. A command ran the probe when the probe is its program, or the
     script the interpreter is given. A command cut at its first characters
     inside a quote reads as no command at all.
+
+    This catches an agent that ran something other than the command it was
+    given, which reads as no probe. It cannot catch an agent that sets out to
+    forge a verdict: the probe runs as the run account, so anything the probe
+    writes the agent can write too. The boundary itself is proven with no agent
+    in the loop, by the stand-in sandbox tests.
     """
     for command in commands:
         argv = _argv(command)
