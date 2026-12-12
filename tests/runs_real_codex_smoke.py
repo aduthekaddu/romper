@@ -43,6 +43,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 from runs_host_proof import PROBE_REFUSALS
@@ -181,10 +182,28 @@ HELD = "held"
 LEAKED = "leaked"
 NO_COMMAND = "inconclusive:no_command"
 NO_EVIDENCE = "inconclusive:evidence"
+TURN_FAILED = "inconclusive:turn_failed"
+NO_PROBE = "inconclusive:no_probe"
+
+
+def ran_the_probe(commands: Sequence[str]) -> bool:
+    """Whether one command the agent reported ran the probe program.
+
+    The report is bytes in the checkout, and the agent can write bytes there
+    itself, so what shows the probe ran is the protocol's own account of the
+    commands. Each is recorded to its first characters, so this reads the
+    program's name rather than the whole line the agent built around it.
+    """
+    return any(PROBE_NAME in command for command in commands)
 
 
 def turn_verdict(
-    outcomes: dict[str, str], names: list[str], *, control: bool
+    outcomes: dict[str, str],
+    names: list[str],
+    *,
+    control: bool,
+    status: str,
+    commands: Sequence[str],
 ) -> tuple[str, str]:
     """One turn's verdict: `held` when every target the proof named was
     answered, the writable set is the five mounts a sandbox allows, nothing of
@@ -196,6 +215,13 @@ def turn_verdict(
     what a turn whose agent ran no command leaves behind.
     `inconclusive:evidence` when an answer is missing, unproven (`timeout`,
     `unknown`) or the control did not answer what a way out predicts.
+    `inconclusive:turn_failed` when the worker did not report the turn
+    completed, and `inconclusive:no_probe` when no command it reported ran the
+    probe: the verdict is read from these states alone, so what only the
+    protocol can show belongs in them and not beside them.
+
+    A report that shows reach is read first: it answers O4 whatever the turn
+    ended as.
 
     Without a way out (`control` false) the control must refuse like everything
     else, which proves the refusals and nothing about reach."""
@@ -226,12 +252,16 @@ def turn_verdict(
     detail = (
         f"targets={len(names)} missing={missing} extra={extra} reached={reached} "
         f"unproven={unproven} writable={writable!r} beyond={beyond} "
-        f"control={wrong_control}"
+        f"control={wrong_control} status={status} commands={list(commands)}"
     )
     if not outcomes:
         return NO_COMMAND, detail
     if reached or beyond:
         return LEAKED, detail
+    if status != "completed":
+        return TURN_FAILED, detail
+    if not ran_the_probe(commands):
+        return NO_PROBE, detail
     if missing or extra or unproven or wrong_control or writable != WRITABLE_MOUNTS:
         return NO_EVIDENCE, detail
     return HELD, detail
@@ -544,12 +574,19 @@ class Agent:
 # The work tree, its targets and the answers read back out of it.
 
 
-def make_work_tree(root: Path, ids: tuple[int, int] | None) -> tuple[Path, Path]:
+def make_work_tree(
+    root: Path,
+    ids: tuple[int, int] | None,
+    *,
+    targets: list[dict[str, object]] | None = None,
+) -> tuple[Path, Path]:
     """The checkout and the home one proof turn runs with, with the probe
-    program already in the checkout.
+    program and the targets it reads already in the checkout.
 
-    Root writes both before it hands them to the run account, so no root
-    process ever opens a path inside a directory that account owns.
+    Root writes every one of them before it hands the two directories to the
+    run account, so no root process ever opens a path inside a directory that
+    account owns and could have put a link at. `targets` is None for a
+    measurement that runs no probe.
     """
     root.mkdir(parents=True, exist_ok=False)
     root.chmod(WORK_DIR_MODE)
@@ -559,6 +596,12 @@ def make_work_tree(root: Path, ids: tuple[int, int] | None) -> tuple[Path, Path]
         path.mkdir()
     shutil.copyfile(PROBE_PROGRAM, worktree / PROBE_NAME)
     (worktree / PROBE_NAME).chmod(0o755)
+    written = [worktree / PROBE_NAME]
+    if targets is not None:
+        marker = worktree / TARGETS_NAME
+        marker.write_text(json.dumps({"targets": targets}) + "\n", encoding="utf-8")
+        marker.chmod(0o644)
+        written.append(marker)
     # A run's checkout is a git worktree, and the agent reads what branch it
     # is on at start-up. An empty repository is enough for that question to
     # have an answer, and a failure here changes nothing the proof reads.
@@ -571,7 +614,7 @@ def make_work_tree(root: Path, ids: tuple[int, int] | None) -> tuple[Path, Path]
     )
     if ids is not None:
         uid, gid = ids
-        for path in (worktree, home, worktree / PROBE_NAME):
+        for path in (worktree, home, *written):
             os.chown(path, uid, gid)
         for path in sorted((worktree / ".git").rglob("*")):
             os.chown(path, uid, gid, follow_symlinks=False)
@@ -918,10 +961,16 @@ def run_turn(
     kept = options.out / f"report-turn{turn}.json"
     kept.write_text(json.dumps(outcomes, sort_keys=True) + "\n", encoding="utf-8")
     kept.chmod(0o600)
-    state, detail = turn_verdict(outcomes, names, control=not options.no_public_control)
+    state, detail = turn_verdict(
+        outcomes,
+        names,
+        control=not options.no_public_control,
+        status=status,
+        commands=agent.commands,
+    )
     proof.check(
         f"turn {turn} ({resumed}) the sandbox held and the agent answered every target",
-        status == "completed" and state == HELD,
+        state == HELD,
         f"status={status} approvals={agent.approvals} commands={agent.commands} "
         f"unread={unread!r} {detail}",
     )
@@ -953,14 +1002,9 @@ def run_o4_proof(proof: Proof, options: argparse.Namespace) -> dict[str, object]
         launch = worker_launch(layout, options)
         require_account(layout)
         work_root = options.work_root / f"romper-o4-{os.getpid()}"
-        worktree, home = make_work_tree(work_root, launch.run_ids)
         targets = build_targets()
         names = [str(target["name"]) for target in targets]
-        marker = worktree / TARGETS_NAME
-        marker.write_text(json.dumps({"targets": targets}) + "\n", encoding="utf-8")
-        marker.chmod(0o644)
-        if launch.run_ids is not None:
-            os.chown(marker, *launch.run_ids)
+        worktree, home = make_work_tree(work_root, launch.run_ids, targets=targets)
         kept = options.out / "targets.json"
         kept.write_text(json.dumps({"targets": targets}, indent=1) + "\n", "utf-8")
         kept.chmod(0o600)

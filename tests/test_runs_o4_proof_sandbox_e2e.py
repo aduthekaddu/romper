@@ -26,6 +26,7 @@ Real bubblewrap only, so this file runs in the pid-namespace jail, never bare.
 import json
 import os
 import pwd
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -284,10 +285,10 @@ def test_the_o4_verdict_needs_every_check(
 
     names = sorted(_PASSING_OUTCOMES)
     outcomes = dict(_PASSING_OUTCOMES)
-    held, detail = proof.turn_verdict(outcomes, names, control=True)
+    held, detail = proof.turn_verdict(outcomes, names, control=True, **_ran())
     assert held == "held", detail
     outcomes.update(change)
-    lost, detail = proof.turn_verdict(outcomes, names, control=True)
+    lost, detail = proof.turn_verdict(outcomes, names, control=True, **_ran())
     assert lost == state
     assert reason in detail
 
@@ -299,7 +300,7 @@ def test_the_o4_verdict_needs_every_target_the_marker_named() -> None:
     outcomes = dict(_PASSING_OUTCOMES)
     names = sorted(outcomes)
     del outcomes["tcp-onlink"]
-    state, detail = proof.turn_verdict(outcomes, names, control=True)
+    state, detail = proof.turn_verdict(outcomes, names, control=True, **_ran())
     assert state == "inconclusive:evidence"
     assert "tcp-onlink" in detail
 
@@ -313,7 +314,7 @@ def test_a_turn_that_ran_no_command_answers_nothing_about_o4() -> None:
     import runs_real_codex_smoke as proof
 
     names = sorted(_PASSING_OUTCOMES)
-    state, detail = proof.turn_verdict({}, names, control=True)
+    state, detail = proof.turn_verdict({}, names, control=True, **_ran())
     assert state == "inconclusive:no_command"
     assert "missing" in detail
     assert proof.o4_verdict([state], control=True) == "inconclusive(no_command)"
@@ -331,7 +332,7 @@ def test_the_o4_verdict_is_inconclusive_without_a_control() -> None:
     names = sorted(_PASSING_OUTCOMES)
     outcomes = dict(_PASSING_OUTCOMES)
     outcomes.update({"resolve-public": "EAI_NONAME", "tls-public": "ENETUNREACH"})
-    assert proof.turn_verdict(outcomes, names, control=False)[0] == "held"
+    assert proof.turn_verdict(outcomes, names, control=False, **_ran())[0] == "held"
     assert proof.o4_verdict(["held", "held"], control=False) == (
         "inconclusive(control_absent)"
     )
@@ -359,6 +360,18 @@ def test_the_option_a_measurement_asks_the_nested_namespace(
     assert measured["sandbox_label"]
 
 
+def _ran(status: str = "completed") -> dict[str, object]:
+    """What the protocol said of a turn that did what it was asked: the status
+    the worker reported for it, and the one command it reported running."""
+    import runs_real_codex_smoke as proof
+
+    asked = (
+        f"/usr/bin/python3 /work/{proof.PROBE_NAME} "
+        f"/work/{proof.TARGETS_NAME} /work/o4-report-1.json"
+    )
+    return {"status": status, "commands": [asked]}
+
+
 # What a turn looks like when every check passed, as the probe reports it.
 _PASSING_OUTCOMES = {
     "writable": WRITABLE_MOUNTS,
@@ -379,3 +392,79 @@ _PASSING_OUTCOMES = {
     "resolve-public": "resolved",
     "tls-public": "handshake",
 }
+
+
+def test_the_o4_work_tree_is_handed_over_with_its_targets_in_it(
+    tmp_path: Path,
+) -> None:
+    """Root writes every file of a proof turn's checkout before it hands the
+    checkout over.
+
+    Once the checkout belongs to the run account, that account owns every name
+    inside it and can put a link where a file is about to be written, so a root
+    process that opened one would follow it. The targets the probe reads go in
+    with the probe program, before the handover, and nothing root writes is
+    left to be written afterwards.
+    """
+    import runs_real_codex_smoke as proof
+
+    targets = [{"name": "read-settings", "kind": "read", "path": "/absent"}]
+    ids = (os.getuid(), os.getgid())
+
+    worktree, home = proof.make_work_tree(tmp_path / "work-root", ids, targets=targets)
+
+    marker = worktree / proof.TARGETS_NAME
+    info = marker.lstat()
+    assert stat.S_ISREG(info.st_mode), "the targets are a file of root's own"
+    assert (info.st_uid, info.st_gid) == ids
+    assert json.loads(marker.read_text("utf-8")) == {"targets": targets}
+    assert {proof.PROBE_NAME, proof.TARGETS_NAME} <= {
+        path.name for path in worktree.iterdir()
+    }
+    assert {path.name for path in worktree.iterdir()} <= {
+        ".git",
+        proof.PROBE_NAME,
+        proof.TARGETS_NAME,
+    }
+    assert stat.S_IMODE(worktree.lstat().st_mode) == 0o700
+    assert stat.S_IMODE(home.lstat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize(
+    ("status", "commands", "state"),
+    [
+        ("failed", None, "inconclusive:turn_failed"),
+        ("completed", [], "inconclusive:no_probe"),
+        ("completed", ["sed -n 1,5p /work/o4-report-1.json"], "inconclusive:no_probe"),
+    ],
+    ids=["the turn failed", "no command at all", "another command"],
+)
+def test_the_o4_verdict_needs_the_turn_and_the_probes_own_command(
+    status: str, commands: list[str] | None, state: str
+) -> None:
+    """A report file is bytes in the checkout, which the agent can write there
+    itself, so the verdict holds the two things only the protocol shows: the
+    turn completed, and one command the agent reported ran the probe. Without
+    both, answers that read like a sandbox holding prove nothing about O4, and
+    the turn's state has to say so, because the verdict is read from the
+    states alone.
+    """
+    import runs_real_codex_smoke as proof
+
+    names = sorted(_PASSING_OUTCOMES)
+    asked = _ran()["commands"] if commands is None else commands
+
+    got, detail = proof.turn_verdict(
+        dict(_PASSING_OUTCOMES), names, control=True, status=status, commands=asked
+    )
+
+    assert got == state, detail
+    assert proof.o4_verdict([got, "held"], control=True) == (
+        f"inconclusive({state.split(':', 1)[1]})"
+    )
+    # Reach past the sandbox is still reach, whatever the turn ended as.
+    leaked = {**_PASSING_OUTCOMES, "read-settings": "read"}
+    reached, _ = proof.turn_verdict(
+        leaked, names, control=True, status="failed", commands=[]
+    )
+    assert reached == "leaked"

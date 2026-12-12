@@ -71,6 +71,9 @@ LOGIN_CHUNK_BYTES = 16 * 1024
 # JSON-RPC ids this handshake uses, one per request.
 LOGIN_ID = 2
 ACCOUNT_READ_ID = 3
+# The largest error code a reason prints. JSON-RPC's own codes are four
+# digits; a number past this one is the agent's text, not a code.
+MAX_ERROR_CODE = 2**31
 
 
 @dataclass(frozen=True)
@@ -514,11 +517,13 @@ def _request(
     error = frame.get("error")
     if isinstance(error, dict):
         code = error.get("code")
-        raise RunError(
-            "worker_failed",
-            f"{method} was refused with error "
-            f"{code if isinstance(code, int) else 'of no number'}",
+        # The number is the agent's own, so only one of the size the protocol
+        # defines is printed: a reason the operator reads carries a code, not
+        # thousands of digits of whatever the agent put there.
+        shown = (
+            code if type(code) is int and abs(code) < MAX_ERROR_CODE else "of no number"
         )
+        raise RunError("worker_failed", f"{method} was refused with error {shown}")
     result = frame.get("result")
     if not isinstance(result, dict):
         raise RunError("worker_protocol_error", f"{method} got no result")
@@ -630,8 +635,12 @@ def _watch_login(
                     selector.unregister(key.fd)
                     continue
                 if key.fd == result_fd:
-                    if len(result) <= credentials.MAX_AUTH_BYTES:
-                        result += chunk
+                    # One byte over the bound is what makes the refusal
+                    # certain, and it is also all root keeps: the chunk is cut
+                    # at that byte rather than appended whole.
+                    room = credentials.MAX_AUTH_BYTES + 1 - len(result)
+                    if room > 0:
+                        result += chunk[:room]
                 else:
                     shown = _show_login_output(output, chunk, shown)
     return bytes(result)

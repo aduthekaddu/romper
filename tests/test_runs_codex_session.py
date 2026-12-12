@@ -46,6 +46,11 @@ for line in sys.stdin:
         if "sleep" in step:
             time.sleep(step["sleep"])
             continue
+        if "raw" in step:
+            # A line json.dumps could not write, given as its own bytes.
+            sys.stdout.write(step["raw"] + "\\n")
+            sys.stdout.flush()
+            continue
         sys.stdout.write(json.dumps(step["frame"], separators=(",", ":")) + "\\n")
         if step.get("flush", True):
             sys.stdout.flush()
@@ -289,6 +294,36 @@ def test_an_items_status_that_is_no_string_fails_the_turn(
         _run(worker)
 
     assert failure.value.code == code
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"n":' + "1" * 5000 + "}",
+        "[" * 15_000 + "]" * 15_000,
+    ],
+    ids=["a number past the parser", "nesting past the parser"],
+)
+def test_a_line_the_json_parser_cannot_read_fails_the_turn(
+    scripted_worker, body: str
+) -> None:
+    """A frame's bytes are the worker's own, and inside the line bound they can
+    still be JSON no parser builds a value from: a number of thousands of
+    digits, or nesting deeper than the parser walks. Both end the turn
+    `worker_protocol_error`, where an uncaught ValueError or RecursionError
+    would reach the daemon as a failed run and a traceback (3C-B-10)."""
+    worker = scripted_worker(
+        [
+            _send(_started(), flush=False),
+            {"raw": body},
+            *(_send(frame, flush=False) for frame in _completed()),
+        ]
+    )
+
+    with pytest.raises(RunError) as failure:
+        _run(worker)
+
+    assert failure.value.code == "worker_protocol_error"
 
 
 def test_a_second_turn_started_fails_the_turn(scripted_worker) -> None:

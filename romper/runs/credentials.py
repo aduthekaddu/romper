@@ -51,7 +51,9 @@ __all__ = [
     "set_account",
     "set_api_key",
 ]
-# A stored credential is small: an API key, or the object Codex wrote.
+# A stored credential is small: an API key, or the object Codex wrote. The
+# record holds the kind and the generation beside it, so a write that would
+# pass this bound is refused rather than stored where no reader takes it.
 MAX_CREDENTIAL_BYTES = 64 * 1024
 MAX_KEY_LENGTH = 4096
 # The largest account file a login may hand back, and the most of a login's
@@ -202,7 +204,7 @@ def _read_stored(layout: RunsLayout, dir_fd: int, agent: str) -> Credential:
 def _parse_credential(raw: bytes) -> Credential:
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         raise RunError(
             "credential_unreadable", "the stored run credential is not valid JSON"
         ) from None
@@ -346,7 +348,17 @@ def _store(
         written = Credential(
             kind=kind, generation=current.generation + 1, key=key, auth=auth
         )
-        name = _write_temp_credential(dir_fd, _serialize(written))
+        payload = _serialize(written)
+        if len(payload) > MAX_CREDENTIAL_BYTES:
+            # The reader refuses a file past this bound, and every write reads
+            # the current record first, so a record stored past it would leave
+            # a store no command could set, clear or sign in to again.
+            raise RunError(
+                "credential_too_large",
+                f"a stored {agent} credential is at most {MAX_CREDENTIAL_BYTES} "
+                f"bytes and this one is {len(payload)}, so nothing was stored",
+            )
+        name = _write_temp_credential(dir_fd, payload)
         try:
             # The descriptor is the only way in, and this proves it is still
             # the directory the path names before the name is published.
@@ -455,7 +467,9 @@ def parse_login_result(raw: bytes) -> dict[str, object]:
         )
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        # Nesting inside the byte bound exhausts the parser's own stack, which
+        # is bad JSON for this purpose: a refusal, never a traceback.
         raise RunError("invalid_login", "the login handed back no valid JSON") from None
     if not isinstance(data, dict) or not data:
         raise RunError(

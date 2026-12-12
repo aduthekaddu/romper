@@ -290,10 +290,18 @@ def build_plan(
     main table with the default routes left out, and `host_addresses` the
     addresses this host's own links carry. A listed resolver replaces the
     host's own, because listing one is the operator's choice of where a worker
-    resolves names.
+    resolves names. One of this host's own addresses is refused either way: the
+    firewall's own guards sit above these rules, so no query would reach it.
     """
     resolvers = [_resolver_address(entry) for entry in listed]
     held = {_address_or_none(entry) for entry in host_addresses}
+    for address in resolvers:
+        if address in held:
+            raise _refuse_dns(
+                f"{address} is one of this host's own addresses, which the "
+                "firewall refuses every worker socket to, so no query would "
+                "reach it"
+            )
     prefixes = [
         network
         for network in (ipaddress.ip_network(route, strict=False) for route in routes)

@@ -502,6 +502,14 @@ def test_a_thread_total_reported_before_the_turn_is_not_the_turns_own(
         turn_counts,
         turn_counts,
     ]
+    # The ledger is read only once both turns have reached it: the report
+    # before the turn adds no row of its own, so the two delivered rows are
+    # the two turns, and the totals below are what the ledger holds for good.
+    delivered = _wait_for_outbox(runs_env, count=2, state="delivered")
+    assert [row["event_id"] for row in delivered] == [
+        _event_id(run_id, 1),
+        _event_id(run_id, 2),
+    ]
     assert _ledger_totals(runs_env) == {
         "input": 160,
         "output": 20,
