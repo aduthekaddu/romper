@@ -4,7 +4,7 @@ import re
 import sqlite3
 import stat
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -158,14 +158,16 @@ class Ledger:
             raise ValueError("ledger cannot be a symbolic link")
         if write:
             self.path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
-            fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o640)
-            try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
-                    raise ValueError("ledger must be owned by its writer")
-                os.fchmod(fd, 0o640)
-            finally:
-                os.close(fd)
+            # Never open an existing ledger here: closing any descriptor on it
+            # drops the locks of this process's live connections (#79).
+            with suppress(FileExistsError):
+                os.close(
+                    os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o640)
+                )
+            info = os.lstat(self.path)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                raise ValueError("ledger must be owned by its writer")
+            os.chmod(self.path, 0o640, follow_symlinks=False)
             connection = sqlite3.connect(self.path, timeout=10)
         else:
             connection = sqlite3.connect(
