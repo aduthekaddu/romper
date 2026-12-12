@@ -8,6 +8,7 @@ in the running session; the panel then restarts to show them.
 """
 
 import contextlib
+import enum
 import fcntl
 import json
 import subprocess
@@ -220,39 +221,68 @@ PANEL_LOCK = "dock-panel.lock"
 LOCK_SECONDS = 60.0
 
 
+class Process(enum.Enum):
+    RUNNING = "running"
+    # It has begun to exit: its environment can no longer be read, but it
+    # holds its files, such as its session bus connection, a little longer.
+    EXITING = "exiting"
+    # Gone from /proc, or a zombie, whose files are closed.
+    EXITED = "exited"
+
+
+PF_EXITING = 0x4  # in the flags field of /proc/PID/stat
+
+
+def process(pid: int, proc: Path) -> Process:
+    try:
+        fields = (proc / str(pid) / "stat").read_text().rpartition(")")[2].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return Process.EXITED
+    if fields[0] in ("Z", "X"):
+        return Process.EXITED
+    return Process.EXITING if int(fields[6]) & PF_EXITING else Process.RUNNING
+
+
 def panels(
-    display: str, runner: Runner = subprocess.run, proc: Path = Path("/proc")
+    display: str,
+    runner: Runner = subprocess.run,
+    proc: Path = Path("/proc"),
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[int, dict[str, str]]:
     """The desktop user's running xfce4-panel processes on display, by PID,
-    each with its PANEL_VARS. A failed scan, or a running panel whose
-    environment cannot be read, is an error, not an empty display."""
+    each with its PANEL_VARS. A panel that has begun to exit is waited for,
+    up to COMMAND_SECONDS. A failed scan, or a panel whose environment
+    cannot be read while it runs, is an error, not an empty display."""
     command = ["pgrep", "-u", desktop.USER, "-x", "xfce4-panel"]
     result = run(command, runner)
     if result.returncode not in (0, 1):
         raise DockError(f"{' '.join(command)} failed: {result.stderr.strip()}")
     found = {}
     for pid in map(int, result.stdout.split()):
-        try:
-            env = desktop.session_env(pid, proc, PANEL_VARS)
-        except desktop.DesktopError as error:
-            if exited(pid, proc):
-                continue
-            raise DockError(
-                f"cannot tell the display of panel {pid}: {error}"
-            ) from None
-        if env["DISPLAY"] == display:
+        env = panel_env(pid, proc, sleep, clock)
+        if env is not None and env["DISPLAY"] == display:
             found[pid] = env
     return found
 
 
-def exited(pid: int, proc: Path) -> bool:
-    """Whether pid has exited: gone from proc, or a zombie that its parent
-    has not reaped yet, whose environment cannot be read."""
-    try:
-        stat = (proc / str(pid) / "stat").read_text()
-    except (FileNotFoundError, ProcessLookupError):
-        return True
-    return stat.rpartition(")")[2].split()[0] in ("Z", "X")
+def panel_env(
+    pid: int, proc: Path, sleep: Callable[[float], None], clock: Callable[[], float]
+) -> dict[str, str] | None:
+    """pid's PANEL_VARS, or None once it has exited."""
+    deadline = clock() + COMMAND_SECONDS
+    while True:
+        try:
+            return desktop.session_env(pid, proc, PANEL_VARS)
+        except desktop.DesktopError as error:
+            state = process(pid, proc)
+            if state is Process.EXITED:
+                return None
+            if state is Process.RUNNING or clock() > deadline:
+                raise DockError(
+                    f"cannot tell the display of panel {pid}: {error}"
+                ) from None
+        sleep(0.05)
 
 
 def restart_panel(
@@ -280,6 +310,9 @@ def restart_panel(
     panel."""
     display = env["DISPLAY"]
 
+    def scan() -> dict[int, dict[str, str]]:
+        return panels(display, runner, proc, sleep, clock)
+
     def wait(done: Callable[[], bool], seconds: float = PANEL_SECONDS) -> bool:
         deadline = clock() + seconds
         while not done():
@@ -301,12 +334,12 @@ def restart_panel(
                 f"another panel restart on {display} did not finish "
                 f"within {LOCK_SECONDS:g} s"
             )
-        old = panels(display, runner, proc)
+        old = scan()
         quit_status = 0
         if old:
             result = run(["xfce4-panel", "--quit"], runner, env)
             quit_status = result.returncode
-            if not wait(lambda: not panels(display, runner, proc)):
+            if not wait(lambda: not scan()):
                 message = f"the panel on {display} did not quit"
                 if result.returncode:
                     message += f": {result.stderr.strip()}"
@@ -334,13 +367,13 @@ def restart_panel(
 
         def settled() -> bool:
             nonlocal seen
-            pids = list(panels(display, runner, proc))
+            pids = list(scan())
             if pids != seen[0]:
                 seen = (pids, clock())
             return len(pids) == 1 and clock() - seen[1] >= SETTLE_SECONDS
 
         if not wait(settled):
-            count = len(panels(display, runner, proc))
+            count = len(scan())
             raise DockError(
                 f"{count} panels run on {display} after the restart, not one "
                 f"that stays up for {SETTLE_SECONDS:g} s"

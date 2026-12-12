@@ -101,7 +101,9 @@ class Services:
         ):
             return False
         try:
-            return bool(dock.panels(display, self.runner, self.proc))
+            return bool(
+                dock.panels(display, self.runner, self.proc, self.sleep, self.clock)
+            )
         except dock.DockError as error:
             raise ServiceError(
                 f"cannot tell whether {display} has a panel: {error}"
