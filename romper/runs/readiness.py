@@ -71,6 +71,9 @@ LOGIN_CHUNK_BYTES = 16 * 1024
 # JSON-RPC ids this handshake uses, one per request.
 LOGIN_ID = 2
 ACCOUNT_READ_ID = 3
+# The largest error code a reason prints. JSON-RPC's own codes are four
+# digits; a number past this one is the agent's text, not a code.
+MAX_ERROR_CODE = 2**31
 
 
 @dataclass(frozen=True)
@@ -514,10 +517,14 @@ def _request(
     error = frame.get("error")
     if isinstance(error, dict):
         code = error.get("code")
+        # The number is the agent's own, so only one of the size the protocol
+        # defines is printed: a reason the operator reads carries a code, not
+        # thousands of digits of whatever the agent put there.
+        shown = code if type(code) is int and abs(code) < MAX_ERROR_CODE else None
         raise RunError(
             "worker_failed",
             f"{method} was refused with error "
-            f"{code if isinstance(code, int) else 'of no number'}",
+            f"{shown if shown is not None else 'of no number'}",
         )
     result = frame.get("result")
     if not isinstance(result, dict):

@@ -233,9 +233,15 @@ def ensure_codex_fixture_available() -> Path:
 def _parse_frame(raw_line: bytes) -> dict[str, object]:
     try:
         frame = json.loads(raw_line.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # Inside the line bound a worker can still write JSON no parser builds
+        # a value from: a number of thousands of digits raises a plain
+        # ValueError, and nesting deeper than the parser walks raises
+        # RecursionError. Both are a worker romper can read no frame from, so
+        # both end the turn here rather than reaching the daemon as a
+        # traceback. JSONDecodeError is a ValueError, so it is one clause.
         raise RunError(
-            "worker_failed", "codex fixture emitted malformed JSON-RPC"
+            WORKER_PROTOCOL_ERROR, "codex fixture emitted malformed JSON-RPC"
         ) from None
     # The pinned Codex writes no `jsonrpc` member at all, measured on HOST at
     # C15's Tier 2A: `{"id":1,"result":{...}}` for a reply and
@@ -244,7 +250,9 @@ def _parse_frame(raw_line: bytes) -> dict[str, object]:
     # real turn. A frame that names another version is still refused, because
     # that is a worker speaking a protocol this driver does not read.
     if not isinstance(frame, dict) or frame.get("jsonrpc", "2.0") != "2.0":
-        raise RunError("worker_failed", "codex fixture emitted invalid JSON-RPC frame")
+        raise RunError(
+            WORKER_PROTOCOL_ERROR, "codex fixture emitted invalid JSON-RPC frame"
+        )
     return frame
 
 
