@@ -20,6 +20,7 @@ import os
 import pwd
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -84,9 +85,12 @@ class FakeRecorder:
     the order and prove nothing else was signalled.
     """
 
-    def __init__(self, *, fail_start: bool = False) -> None:
+    def __init__(
+        self, *, fail_start: bool = False, wait_for_bytes: bool = False
+    ) -> None:
         self.calls: list[tuple[str, str]] = []
         self.fail_start = fail_start
+        self.wait_for_bytes = wait_for_bytes
         self.procs: dict[str, subprocess.Popen] = {}
         self.on_start = None
 
@@ -103,6 +107,24 @@ class FakeRecorder:
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        if self.wait_for_bytes:
+            self._wait_for_bytes(recording.path)
+
+    @staticmethod
+    def _wait_for_bytes(path: Path) -> None:
+        """Return once the capture has written the file's first bytes.
+
+        `systemd-run` returns with the unit running, so a turn long enough to
+        hold a frame is the case a test of the settle is about. Without this
+        wait a turn that ends in the same moment as it started would stop a
+        capture that had written nothing, and the artifact would be failed for
+        that reason instead of the one under test.
+        """
+        deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if path.is_file() and path.stat().st_size > 0:
+                return
+            time.sleep(0.05)
 
     def stop(self, unit: str) -> None:
         self.calls.append(("stop", unit))
@@ -455,7 +477,7 @@ def test_a_gui_turn_records_one_artifact_and_stops_it_at_the_settle(
     mine = screen()
     lease = _lease(mine.number, mine.authority)
     displays.invocation = lease.invocation_id
-    fake = recorder(fail_start=False)
+    fake = recorder(fail_start=False, wait_for_bytes=True)
 
     settled = _drive_one_turn(layout, runs, env, run_id, lease, bwrap)
 
@@ -648,6 +670,64 @@ def test_the_capture_module_reads_its_whole_request_from_the_environment(
     ):
         with pytest.raises(ValueError):
             run_capture.CaptureRequest.from_environ({**environment, key: bad})
+
+
+def _artifact_writers(path: Path) -> list[int]:
+    """The pids of this host that still hold this file open, read from /proc.
+
+    A recorder that outlived the stop of its unit would still be writing the
+    file the daemon has already read, so the size and digest the row published
+    would name bytes a client can never fetch again.
+    """
+    wanted = path.stat()
+    holders: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            for descriptor in (entry / "fd").iterdir():
+                opened = descriptor.stat()
+                if (opened.st_dev, opened.st_ino) == (wanted.st_dev, wanted.st_ino):
+                    holders.append(int(entry.name))
+                    break
+        except OSError:
+            continue
+    return holders
+
+
+def test_a_stop_in_the_moment_after_the_start_ends_the_recorder_cleanly(
+    capture_tools, screen, tmp_path: Path
+) -> None:
+    """A stop can land in the same moment as the start, and the recorder still
+    ends on its own terms.
+
+    `systemctl stop` sends this process a SIGINT, and a turn can finish in the
+    moment after its recording started. A capture killed by that signal,
+    rather than one that ends itself, leaves its unit failed and can leave the
+    ffmpeg it had just started writing an artifact the daemon has read.
+    """
+    mine = screen()
+    artifact = tmp_path / "early-stop.mp4"
+    request = run_capture.CaptureRequest(
+        path=artifact,
+        display=f":{mine.number}",
+        authority=mine.authority,
+        screen="320x240",
+        seconds=RECORD_SECONDS,
+        limit_bytes=artifacts.MAX_RECORDING_BYTES,
+    )
+    recorder_process = subprocess.Popen(
+        [sys.executable, "-I", "-m", run_capture.__name__],
+        env=run_capture.capture_environment(request),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    recorder_process.send_signal(signal.SIGINT)
+
+    assert recorder_process.wait(timeout=CLI_TIMEOUT_SECONDS) == 0
+    assert artifact.is_file()
+    assert _artifact_writers(artifact) == []
 
 
 def test_the_media_type_comes_from_the_fixed_table(gui_store) -> None:
