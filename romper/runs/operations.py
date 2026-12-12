@@ -33,6 +33,7 @@ from romper.runs import (
     valid_repo_slug,
     valid_run_id,
 )
+from romper.runs.adapters import ADAPTERS
 from romper.runs.artifacts import (
     ARTIFACT_ID_RE,
     ARTIFACT_NOT_FOUND,
@@ -201,6 +202,33 @@ def read_artifact_file(
     )
 
 
+def agent_reports(
+    layout: RunsLayout, config: RunsConfig, *, caller: Caller
+) -> list[readiness.AgentReport]:
+    """Every agent's readiness, probed once.
+
+    Each call probes: there is no cache, so the answer is about the root as it
+    stands. The command line reads these reports, because it prints the
+    sentence each missing prerequisite carries; a remote caller gets
+    `read_agents`, which is these reports serialized.
+    """
+    authorize(caller, RunAction.AGENTS, None)
+    return readiness.report(layout, config, active=RunStore(layout).active_counts())
+
+
+def read_agents(
+    layout: RunsLayout, config: RunsConfig, *, caller: Caller
+) -> dict[str, object]:
+    """Which agents this root could run now, one row per adapter.
+
+    A row carries kinds, versions, capabilities, slot counts and the reasons a
+    worker could not start. The serializer's own allowlist is what keeps a
+    path, a credential or a fact about this host out of it.
+    """
+    reports = agent_reports(layout, config, caller=caller)
+    return {"agents": [one.as_json() for one in reports]}
+
+
 def read_runs(
     layout: RunsLayout, *, repo: str | None, state: str | None, caller: Caller
 ) -> dict[str, object]:
@@ -259,6 +287,8 @@ def create(
         and gui_allowed
     ):
         try:
+            if gui and not ADAPTERS[config.agent(agent).worker].gui:
+                raise RunError(GUI_UNAVAILABLE, "the run's adapter has no GUI support")
             readiness.check_ready_to_create(layout, config, agent)
         except RunError as error:
             not_ready = error

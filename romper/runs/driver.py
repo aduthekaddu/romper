@@ -481,6 +481,9 @@ def drive_turn(
             )
             started = True
 
+        def record_thread_id(thread_id: str) -> None:
+            runs.record_thread_id(run_id=run_id, turn_id=turn_id, thread_id=thread_id)
+
         def event_fits() -> bool:
             # C19: what the worker chose to send is capped per turn. Past the
             # cap the event is counted and dropped, so a worker can fill
@@ -566,6 +569,7 @@ def drive_turn(
             prompt=prompt or "",
             on_event=record_event,
             on_started=record_started,
+            on_thread_id=record_thread_id,
             on_request=record_approval,
             on_usage=record_usage,
             read_control=lambda: runs.read_control(run_id),

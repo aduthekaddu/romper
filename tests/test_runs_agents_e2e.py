@@ -100,12 +100,18 @@ def _agents_table(
     return "\n".join(lines) + "\n" + extra
 
 
-def _write_host_settings(root: Path, agents: str) -> None:
+def _write_host_settings(root: Path, agents: str, *, hostname: str = "") -> None:
     """The host settings file a readiness report is read against: one approved
     repository under this root, the resolver the egress stubs answer with, and
-    one agent table."""
+    one agent table.
+
+    `hostname` writes the `[access]` table a real host carries in this same
+    file, for a test that reads a report for the host's own name.
+    """
     path = root / "etc" / "romper" / "romper.toml"
+    access = "" if not hostname else f'[access]\nhostname = "{hostname}"\n\n'
     path.write_text(
+        f"{access}"
         "[runs.repos.scratch]\n"
         f"path = {json.dumps(str(root / 'srv' / 'repos' / 'scratch.git'))}\n"
         'base_ref = "refs/heads/main"\n'
@@ -143,15 +149,18 @@ def _run_agents(
     )
 
 
-def _report(result: subprocess.CompletedProcess[str]) -> dict:
-    """The one agent a readiness report names."""
+def _report(result: subprocess.CompletedProcess[str], agent: str = "codex") -> dict:
+    """One agent's row out of a readiness report. The report covers every
+    adapter row the registry holds, and each test in this file is about the
+    agent whose table it wrote, so it reads that row by name."""
     try:
         payload = json.loads(result.stdout)
     except json.JSONDecodeError:
         raise AssertionError(f"command printed no JSON: {_output(result)}") from None
     assert isinstance(payload, dict) and list(payload) == ["agents"], _output(result)
-    assert len(payload["agents"]) == 1, _output(result)
-    return payload["agents"][0]
+    rows = [row for row in payload["agents"] if row["agent"] == agent]
+    assert len(rows) == 1, _output(result)
+    return rows[0]
 
 
 def _prepared(parent: Path) -> tuple[Path, HostEgress]:
@@ -446,12 +455,30 @@ def test_agents_reports_the_fixture_worker_as_ready(tmp_path: Path) -> None:
         "worker": "fixture",
         "version": None,
         "credential": "absent",
+        "capabilities": {
+            "steer": "protocol",
+            "interrupt": "protocol",
+            "resume": "thread",
+            "usage": "protocol",
+            "gui": True,
+        },
+        "concurrency": {"limit": 1, "active": 0},
         "status": "ready",
+        "verified": ["worker"],
         "reasons": [],
     }
     plain = _run_agents(root)
     assert plain.returncode == 0, _output(plain)
-    assert plain.stdout == "codex worker=fixture credential=absent status=ready\n"
+    # One block per agent, and this is the block for the one this root
+    # configured. The others are rows of the same registry on their own
+    # defaults, which `test_runs_discovery_e2e.py` is about.
+    assert (
+        "codex worker=fixture credential=absent status=ready\n"
+        "  capabilities: steer=protocol interrupt=protocol resume=thread "
+        "usage=protocol gui=true\n"
+        "  concurrency: limit=1 active=0\n"
+        "  verified: worker\n"
+    ) in plain.stdout, _output(plain)
 
 
 def test_agents_reports_the_fixture_worker_when_no_table_names_one(
@@ -485,9 +512,9 @@ def test_agents_never_prints_the_credential(tmp_path: Path) -> None:
         not in (root / "var" / "log" / "romper" / "runs-audit.jsonl").read_bytes()
     )
     text = _run_agents(root)
-    assert text.stdout.splitlines()[0] == (
-        "codex worker=codex credential=api_key status=not_ready"
-    )
+    assert "codex worker=codex credential=api_key status=not_ready" in (
+        text.stdout.splitlines()
+    ), _output(text)
 
 
 # A child of a process that read a credential, run with a core limit raised
@@ -639,7 +666,7 @@ def test_agents_refuses_a_local_root_that_holds_no_credential(
     )
 
     assert result.returncode == 0, _cli_output(result)
-    agent = payload["agents"][0]
+    [agent] = [row for row in payload["agents"] if row["agent"] == "codex"]
     assert agent["status"] == "not_ready"
     assert "credential_store_unsafe" in agent["reasons"]
 

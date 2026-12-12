@@ -66,11 +66,15 @@ BASE_PATH = "/v1"
 # The grant of the request being served. The gate sets it, and a handler reads
 # it instead of being handed a principal through every call.
 GRANT: ContextVar[Grant] = ContextVar("runs_grant")
-# How many blocking calls the app may have in flight, and how many of them may
-# be a `git diff`. Both are sized to leave room beyond the stream cap D7 adds;
-# no measurement backs either number.
+# How many blocking calls the app may have in flight, how many of them may be
+# a `git diff`, and how many may be a readiness probe. All three are sized to
+# leave room beyond the stream cap D7 adds; no measurement backs any of the
+# numbers. A probe runs a sandboxed handshake for each configured worker, so
+# it is capped the way a diff is: a read token cannot make this host start a
+# sandbox per agent as fast as it can send requests.
 THREAD_LIMIT = 64
 DIFF_LIMIT = 4
+PROBE_LIMIT = 2
 NO_STORE = {"Cache-Control": "no-store"}
 AUTHENTICATE = {"WWW-Authenticate": "Bearer"}
 _SCHEME = re.compile(r"[Bb][Ee][Aa][Rr][Ee][Rr]")
@@ -124,6 +128,9 @@ class RestRoute:
 
 
 ROUTES: tuple[RestRoute, ...] = (
+    # Which agents this host could run. It names no run and no repository, so
+    # it is the one read whose grant is judged on its scope alone.
+    RestRoute("/agents", "GET", RunAction.AGENTS),
     RestRoute("/runs", "GET", RunAction.LIST),
     RestRoute("/runs", "POST", RunAction.CREATE, body=True),
     RestRoute("/runs/{run_id}", "GET", RunAction.GET),
@@ -295,6 +302,7 @@ def create_app(
         allowed_hosts.append(f"{tailnet_host}:{https_port}")
         allowed_origins.append(f"https://{tailnet_host}:{https_port}")
     diffs = anyio.Semaphore(DIFF_LIMIT)
+    probes = anyio.Semaphore(PROBE_LIMIT)
 
     def _check_headers(request: Request, *, body: bool) -> None:
         """The ladder every route answers before it reads anything.
@@ -342,6 +350,17 @@ def create_app(
                 return _refused(RunError("run_failed", "run operation failed"))
 
         return endpoint
+
+    async def list_agents(request: Request) -> Response:
+        """Which agents this host could run. It takes no filter: the answer is
+        every adapter row, and a client reads the row it cares about."""
+        caller = _caller()
+        _only_query(request, frozenset())
+        async with probes:
+            listed = await _in_thread(
+                lambda: operations.read_agents(layout, config, caller=caller)
+            )
+        return JSONResponse(listed, headers=NO_STORE)
 
     async def list_runs(request: Request) -> Response:
         caller = _caller()
@@ -657,13 +676,14 @@ def create_app(
                     "invalid_request", "arguments are not the fields this tool takes"
                 ) from None
             call = ToolCall(layout, config, GRANT.get().caller(Transport.MCP))
-            if tool.action is RunAction.DIFF:
-                # The same cap the diff route takes: a token cannot fill the
-                # thread pool with large patches.
-                async with diffs:
-                    result = await _in_thread(lambda: tool.call(call, values))
-            else:
+            # The same caps the routes take: a token cannot fill the thread
+            # pool with large patches, nor the host with readiness probes.
+            cap = {RunAction.DIFF: diffs, RunAction.AGENTS: probes}.get(tool.action)
+            if cap is None:
                 result = await _in_thread(lambda: tool.call(call, values))
+            else:
+                async with cap:
+                    result = await _in_thread(lambda: tool.call(call, values))
             return [types.TextContent(type="text", text=json.dumps(result))]
         except RunError as error:
             return _tool_refusal(error)
@@ -688,6 +708,7 @@ def create_app(
 
     handlers: dict[RunAction, Callable[[Request], Awaitable[Reply]]] = {
         RunAction.LIST: list_runs,
+        RunAction.AGENTS: list_agents,
         RunAction.GET: get_run,
         RunAction.EVENTS: run_events,
         RunAction.DIFF: run_diff,

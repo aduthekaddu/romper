@@ -184,10 +184,20 @@ def test_agents_reports_codex_handshake_through_the_sandbox(
 
     assert result.returncode == 0, _output(result)
     report = _report(result)
-    # The handshake passed, so the worker is ready.
+    # The handshake passed, so the worker is ready and the handshake is the
+    # last of the checks this report verified.
     assert report["reasons"] == [], _output(result)
     assert report["status"] == "ready"
     assert report["credential"] == "api_key"
+    assert report["verified"] == [
+        "worker",
+        "sandbox",
+        "binary",
+        "digest",
+        "credential",
+        "egress",
+        "handshake",
+    ], _output(result)
 
     seen = _reports(log)
     assert len(seen) == 1, seen

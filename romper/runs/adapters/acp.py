@@ -35,7 +35,6 @@ if TYPE_CHECKING:
     from romper.runs.readiness import Reason
 
 HANDSHAKE_SECONDS = 30.0
-IDLE_SECONDS = 50.0
 CANCEL_GRACE_SECONDS = 10.0
 MAX_SERVER_REQUESTS = 21
 PERMISSION = "session/request_permission"
@@ -146,6 +145,12 @@ def _update_events(
 
 
 class AcpAdapter:
+    # ACP opens with `initialize`, but what a report wants to know, whether the
+    # credential works, comes back only once a turn has started and reached the
+    # provider. So this transport has no handshake a report may run, and a
+    # report says so by listing no `handshake` among the checks that passed.
+    has_handshake = False
+
     def readiness(self, spec: AdapterSpec, probe: ProbeContext) -> Reason | None:
         return None
 
@@ -203,7 +208,10 @@ class AcpSession:
         interrupt: Interrupt,
         idle_timeout: float | None,
         turn_timeout: float,
+        on_thread_id: Callable[[str], None] | None = None,
     ) -> TurnOutcome:
+        if idle_timeout is None:
+            idle_timeout = turn_timeout + CANCEL_GRACE_SECONDS
         setup_deadline = time.monotonic() + HANDSHAKE_SECONDS
         turn_deadline: float | None = None
         cancel_deadline: float | None = None
@@ -320,11 +328,17 @@ class AcpSession:
                     else (
                         float("inf")
                         if cancel_deadline is not None
-                        else time.monotonic()
-                        + (IDLE_SECONDS if idle_timeout is None else idle_timeout)
+                        else time.monotonic() + idle_timeout
                     )
                 )
-                frame = self.reader.read_frame(deadline, on_poll=poll)
+                try:
+                    frame = self.reader.read_frame(deadline, on_poll=poll)
+                except RunError as error:
+                    if error.code != "worker_timeout" or cancel_deadline is None:
+                        raise
+                    # A poll during this read started cancellation. Read again
+                    # under the cancellation deadline to allow the full grace.
+                    continue
                 if frame is None:
                     return None
                 if handle_notification_or_request(frame):

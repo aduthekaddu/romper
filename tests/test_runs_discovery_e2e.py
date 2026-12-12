@@ -1,0 +1,433 @@
+"""Readiness discovery: one answer about every adapter, on three surfaces.
+
+`romper run agents`, the MCP `agents_list` tool and `GET /v1/agents` answer
+the same question, so a client can ask which agents are ready before it tries
+to create a run. The answer is one row per adapter row the registry holds, and
+the registry is what the rows are read from: an adapter no surface reports
+would be an adapter no client can discover.
+
+What the answer may carry is bounded on purpose. Every key is in one
+allowlist, and these tests read the serialized bytes for a path, a credential
+or this host's own name. The readiness code is held to the same boundary from
+the other side: an AST scan refuses an import of the desktop modules, because
+`romper/signin.py` reads a desktop login and a desktop login is not run
+readiness.
+
+The file name decides when these tests run, and that matters. A readiness
+report reads the stored credential, and `credentials.handover` hardens the
+process that asks: hard `RLIMIT_CORE` 0 and the dumpable flag cleared, for
+good. These tests ask for a report in this process, so any test that needs an
+unhardened runner has to be collected before them. Two do, and both raise
+their own hard core limit, which a hardened runner can no longer do:
+`test_runs_agents_e2e.py::test_credential_readers_start_their_children_with_no_core_dumps`
+and `test_runs_credential_e2e.py::test_credential_commands_are_not_dumpable`.
+`test_runs_rest_write_e2e.py` has hardened the runner the same way since
+before this file existed, so `credential` < `discovery` < `rest` is an order
+the suite already leaned on; this name is what holds it. One pytest process
+per file would retire the constraint instead.
+"""
+
+import ast
+import json
+import socket
+from pathlib import Path
+
+import httpx
+from test_runs_agents_e2e import (
+    FAKE_CODEX,
+    SYNTHETIC_KEY,
+    _agents_root,
+    _agents_table,
+    _fake_codex_sha256,
+    _output,
+    _prepared,
+    _run_agents,
+    _write_host_settings,
+)
+from test_runs_core_e2e import LocalRunsEnv, _cli_output, _cli_payload, _create_args
+from test_runs_mcp_e2e import _call, _tool
+from test_runs_rest_read_e2e import RestService
+
+from romper.runs import AGENTS, FIXTURE_WORKER
+from romper.runs.adapters import ADAPTERS, SIGNAL_FIXTURE, TRANSPORTS, adapter_for
+from romper.runs.tokens import SCOPE_READ, SCOPES
+
+pytest_plugins = ["test_runs_core_e2e", "test_runs_rest_read_e2e"]
+
+AGENTS_PATH = "/v1/agents"
+AGENTS_TOOL = "agents_list"
+
+# The adapter rows a run can name. Every other row is one of romper's own
+# bundled fixtures: a worker a run runs on, never an agent a client asks for.
+WORKER_ONLY = (FIXTURE_WORKER, SIGNAL_FIXTURE)
+RUNS = Path(__file__).resolve().parent.parent / "romper" / "runs"
+# What no surface may print: a path in any of the four trees a romper root
+# writes under.
+PATH_MARKERS = ("/home", "/etc", "/opt", "/var")
+# The name a root's own settings file gives this host. The runs config is read
+# from that same file, so a report that carried a fact from the wrong table
+# would carry this.
+CONFIGURED_HOSTNAME = "romper.example.com"
+
+
+def _agent_rows() -> list[str]:
+    """Every adapter row a run can name, in registry order."""
+    return [key for key in ADAPTERS if key not in WORKER_ONLY]
+
+
+def _agents_args(runs_env: LocalRunsEnv) -> list[str]:
+    """`run agents` against one local root, as a client on this machine asks
+    for it."""
+    return [
+        "run",
+        "agents",
+        "--config",
+        str(runs_env.config_path),
+        "--local-root",
+        str(runs_env.local_root),
+        "--json",
+    ]
+
+
+def _rows(payload: object) -> list[dict]:
+    assert isinstance(payload, dict) and list(payload) == ["agents"], payload
+    rows = payload["agents"]
+    assert isinstance(rows, list), payload
+    return rows
+
+
+def _row(payload: object, agent: str) -> dict:
+    """One agent's row out of the whole answer. The answer covers every row the
+    registry holds, so a test about one agent has to say which."""
+    rows = [row for row in _rows(payload) if row["agent"] == agent]
+    assert len(rows) == 1, (agent, payload)
+    return rows[0]
+
+
+def test_agents_lists_every_registry_row_once(tmp_path: Path) -> None:
+    """One row per adapter row, once each, in registry order. Every agent
+    `create` accepts is among them: an agent a client may ask for is an agent
+    it can discover first. The other way round is not pinned, because the
+    registry holds rows `AGENTS` does not name yet, and discovery is how a
+    client learns they are there at all."""
+    assert _agent_rows(), "the registry holds no adapter row a run can name"
+    assert set(AGENTS) <= set(_agent_rows()), (
+        "every agent create accepts is an adapter row discovery reports"
+    )
+    root, _ = _agents_root(tmp_path / "root", "")
+
+    result = _run_agents(root, "--json")
+
+    assert result.returncode == 0, _output(result)
+    rows = _rows(json.loads(result.stdout))
+    assert [row["agent"] for row in rows] == _agent_rows(), _output(result)
+
+
+def test_ready_lists_only_the_checks_that_passed(tmp_path: Path) -> None:
+    """`verified` names the checks that passed and no others, so `ready` never
+    over-claims. A root with no bubblewrap copy fails the sandbox check, and
+    the handshake that check stood in front of is absent too."""
+    root, _ = _prepared(tmp_path / "real")
+
+    result = _run_agents(root, "--json")
+
+    assert result.returncode == 0, _output(result)
+    row = _row(json.loads(result.stdout), "codex")
+    assert row["status"] == "not_ready", row
+    assert row["reasons"] == ["sandbox_unavailable"], row
+    assert row["verified"] == ["worker", "binary", "digest", "credential", "egress"]
+
+    fixture, _ = _agents_root(tmp_path / "fixture", _agents_table(worker="fixture"))
+    ready = _run_agents(fixture, "--json")
+    assert ready.returncode == 0, _output(ready)
+    one = _row(json.loads(ready.stdout), "codex")
+    assert one["status"] == "ready", one
+    assert one["verified"] == ["worker"], one
+    assert "handshake" not in one["verified"], one
+
+
+def _own_worker_table() -> str:
+    """Every agent on the worker of its own name, as a root that wanted all of
+    them would write it. The two generic rows carry a command instead of a
+    catalog build, which is the only way a root names one."""
+    sha = _fake_codex_sha256()
+    tables = [
+        f'[runs.agents.{agent}]\nworker = "{agent}"\n'
+        for agent in ("codex", "claude", "grok", "agy", "cursor-agent", "opencode")
+    ]
+    tables.append(
+        f'[runs.agents.hermes]\nworker = "hermes"\n'
+        f'[runs.agents.acp]\nworker = "acp"\n'
+        f'command = ["{FAKE_CODEX}"]\nbinary_sha256 = "{sha}"\n'
+        f'[runs.agents.cli]\nworker = "cli"\n'
+        f'command = ["{FAKE_CODEX}", "{{prompt_file}}"]\nbinary_sha256 = "{sha}"\n'
+    )
+    return "\n".join(tables)
+
+
+def test_every_row_reports_what_its_own_transport_needs(tmp_path: Path) -> None:
+    """One root with every agent on its own worker. Each row is judged by what
+    that row needs, and `verified` and `reasons` say which: a row the catalog
+    installs but that names no file for a credential cannot be given one, a
+    row that resolves to a runtime tree pins no file to hash, and a row whose
+    transport has no network-free handshake never claims that check.
+    """
+    root, _ = _agents_root(tmp_path / "root", _own_worker_table())
+
+    result = _run_agents(root, "--json")
+
+    assert result.returncode == 0, _output(result)
+    rows = {row["agent"]: row for row in _rows(json.loads(result.stdout))}
+    assert list(rows) == _agent_rows(), _output(result)
+
+    # No file to hand a credential to, so nothing after the worker was looked
+    # at: the one thing to fix is the adapter's own, not this root's.
+    for agent in ("agy", "cursor-agent"):
+        assert rows[agent]["status"] == "not_ready", rows[agent]
+        assert rows[agent]["reasons"] == ["credential_channel_absent"], rows[agent]
+        assert rows[agent]["verified"] == ["worker"], rows[agent]
+
+    # A runtime tree is resolved, not hashed, so a root without one fails the
+    # binary check and reaches no digest.
+    assert "runtime_absent" in rows["hermes"]["reasons"], rows["hermes"]
+    assert "binary" not in rows["hermes"]["verified"], rows["hermes"]
+    assert "digest" not in rows["hermes"]["verified"], rows["hermes"]
+
+    # A generic row's command is the file it pins, and it needs no stored
+    # credential: the root that wrote the command says how the worker is paid.
+    for agent in ("acp", "cli"):
+        assert rows[agent]["credential"] == "absent", rows[agent]
+        assert rows[agent]["verified"] == [
+            "worker",
+            "binary",
+            "digest",
+            "credential",
+            "egress",
+        ], rows[agent]
+
+    for agent, row in rows.items():
+        if not adapter_for(ADAPTERS[agent]).has_handshake:
+            assert "handshake" not in row["verified"], row
+
+
+def test_create_refuses_a_row_whose_adapter_names_no_credential_file(
+    runs_env: LocalRunsEnv,
+) -> None:
+    """`create` is refused for a row discovery calls not ready, and the reason
+    is the adapter's missing credential channel rather than anything this root
+    could type in."""
+    with runs_env.config_path.open("a", encoding="utf-8") as handle:
+        handle.write(f"\n{_own_worker_table()}")
+
+    listed, payload = _cli_payload(runs_env, _agents_args(runs_env))
+    assert listed.returncode == 0, _cli_output(listed)
+    assert _row(payload, "agy")["reasons"] == ["credential_channel_absent"]
+
+    refused, body = _cli_payload(
+        runs_env, _create_args(runs_env, "agy run", "--agent", "agy")
+    )
+
+    assert refused.returncode == 1, _cli_output(refused)
+    assert body["error"] == "agent_not_ready", _cli_output(refused)
+    assert body["reasons"] == ["credential_channel_absent"], body
+
+
+def test_every_transport_says_whether_it_has_a_network_free_handshake() -> None:
+    """The lever behind the line above: a transport that cannot shake hands
+    with the network unshared says so, so its rows are `ready` with no
+    `handshake` entry instead of claiming a check they never ran."""
+    assert TRANSPORTS, "the registry implements no transport"
+    for transport, build in TRANSPORTS.items():
+        assert isinstance(build().has_handshake, bool), transport
+
+
+def test_agents_output_carries_no_path_credential_or_host_name(
+    tmp_path: Path,
+) -> None:
+    """Every key the answer carries is in one allowlist, and the bytes carry
+    no path of this host, no credential and no configured host name."""
+    from romper.runs.readiness import AGENT_FIELDS, CHECKS
+
+    root, _ = _prepared(tmp_path / "root")
+    _write_host_settings(root, _agents_table(), hostname=CONFIGURED_HOSTNAME)
+
+    result = _run_agents(root, "--json")
+
+    assert result.returncode == 0, _output(result)
+    for row in _rows(json.loads(result.stdout)):
+        assert set(row) == set(AGENT_FIELDS), row
+        assert set(row["capabilities"]) == {
+            "steer",
+            "interrupt",
+            "resume",
+            "usage",
+            "gui",
+        }, row
+        assert set(row["concurrency"]) == {"limit", "active"}, row
+        assert set(row["verified"]) <= set(CHECKS), row
+
+    plain = _run_agents(root)
+    assert plain.returncode == 0, _output(plain)
+    # The operator's own terminal keeps the sentence each missing prerequisite
+    # carries, which names the file they have to fix; every other line it
+    # prints is held to the same rule the serialized answer is.
+    reasons = {
+        code for row in _rows(json.loads(result.stdout)) for code in row["reasons"]
+    }
+    said = [
+        line
+        for line in plain.stdout.splitlines()
+        if not any(line.startswith(f"  {code}: ") for code in reasons)
+    ]
+    for text in (result.stdout, *said):
+        for marker in (*PATH_MARKERS, CONFIGURED_HOSTNAME, socket.gethostname()):
+            assert marker not in text, (marker, text)
+        assert SYNTHETIC_KEY not in text, text
+    assert said, plain.stdout
+
+
+def test_readiness_imports_no_desktop_module() -> None:
+    """No module under `romper/runs/` imports the desktop or the sign-in
+    reader. `romper/signin.py:cli_state` probes the desktop account's D-Bus
+    session and the ownership of its home, which would report a desktop login
+    as run readiness."""
+    forbidden = ("romper.signin", "romper.desktop")
+    prefixes = tuple(f"{one}." for one in forbidden)
+    found: list[str] = []
+    for path in sorted(RUNS.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                if node.level:
+                    module = "romper.runs" + (f".{module}" if module else "")
+                names = [module, *(f"{module}.{alias.name}" for alias in node.names)]
+            found.extend(
+                f"{path.name}:{node.lineno} {name}"
+                for name in names
+                if name in forbidden or name.startswith(prefixes)
+            )
+    assert not found, found
+
+
+def test_create_refuses_a_not_ready_agent_with_its_reasons(
+    runs_env: LocalRunsEnv,
+) -> None:
+    """A run of an agent that could not start is refused where it was asked
+    for, and the refusal carries the reasons discovery names, so a client
+    needs no second call to learn why."""
+    with runs_env.config_path.open("a", encoding="utf-8") as handle:
+        handle.write(f"\n{_agents_table(binary=None)}")
+
+    listed, payload = _cli_payload(runs_env, _agents_args(runs_env))
+    assert listed.returncode == 0, _cli_output(listed)
+    row = _row(payload, "codex")
+    assert row["status"] == "not_ready", row
+
+    refused, body = _cli_payload(runs_env, _create_args(runs_env, "codex run"))
+
+    assert refused.returncode == 1, _cli_output(refused)
+    assert body["error"] == "agent_not_ready", _cli_output(refused)
+    assert body["reasons"], body
+    assert body["reasons"] == row["reasons"], body
+
+
+def _rest_agents(rest: RestService, bearer: str) -> httpx.Response:
+    return rest.get(AGENTS_PATH, bearer)
+
+
+def test_agents_output_matches_across_cli_mcp_and_rest(rest: RestService) -> None:
+    """One question, one answer. The three surfaces call the same operation,
+    so the bytes they serialize are the same bytes."""
+    bearer = rest.bearer()
+
+    answered = _rest_agents(rest, bearer)
+    assert answered.status_code == 200, answered.text
+    assert answered.headers["cache-control"] == "no-store"
+    rows = _rows(answered.json())
+    assert [row["agent"] for row in rows] == _agent_rows(), rows
+
+    # The route reads no filter and the tool takes no field, so neither
+    # answers a question it was not asked.
+    filtered = rest.get(AGENTS_PATH, bearer, params={"repo": "scratch"})
+    assert filtered.status_code == 400, filtered.text
+    assert filtered.json()["error"] == "invalid_request", filtered.text
+
+    refused, called = _tool(rest, bearer, AGENTS_TOOL, {})
+    assert refused is False, called
+    assert called == answered.json()
+    sent, body = _tool(rest, bearer, AGENTS_TOOL, {"repo": "scratch"})
+    assert sent is True, body
+    assert body["error"] == "invalid_request", body
+
+    listed = rest.env.run_cli(
+        "run",
+        "agents",
+        "--config",
+        str(rest.env.config_path),
+        "--local-root",
+        str(rest.env.local_root),
+        "--json",
+    )
+    assert listed.returncode == 0, _cli_output(listed)
+    assert json.loads(listed.stdout) == answered.json()
+
+    # The answer carries nothing of this host on any of the three surfaces.
+    for text in (answered.text, json.dumps(called), listed.stdout):
+        for marker in (*PATH_MARKERS, socket.gethostname()):
+            assert marker not in text, (marker, text)
+
+
+def test_agents_needs_read_scope_and_refuses_an_mcp_token(
+    rest: RestService,
+) -> None:
+    """`runs:read`, and a run token of this service: a desktop MCP token
+    authenticates nothing here, so a token that drives the desktop cannot ask
+    what a run could use."""
+    from romper.mcp.tokens import Tokens
+
+    desktop = Tokens(rest.env.local_root / "mcp-tokens").add("desktop-client")
+    for bearer in (None, "not-a-run-token", desktop):
+        answered = _rest_agents(rest, bearer)
+        assert answered.status_code == 401, answered.text
+        assert answered.content == b""
+        assert answered.headers.get("WWW-Authenticate") == "Bearer"
+        called = _call(rest, bearer, "tools/call", {"name": AGENTS_TOOL})
+        assert called.status_code == 401, called.text
+
+    without = rest.bearer("without-read", scopes=tuple(sorted(SCOPES - {SCOPE_READ})))
+    denied = _rest_agents(rest, without)
+    assert denied.status_code == 403, denied.text
+    assert denied.json() == {
+        "error": "insufficient_scope",
+        "message": "the token's scopes do not allow this action",
+    }
+    refused, body = _tool(rest, without, AGENTS_TOOL, {})
+    assert refused is True, body
+    assert body["error"] == "insufficient_scope", body
+
+    # The read is not repository-specific: a token that names a repository
+    # this host does not have still learns which agents the host could run.
+    with_read = rest.bearer("with-read", scopes=(SCOPE_READ,), repos=("unconfigured",))
+    allowed = _rest_agents(rest, with_read)
+    assert allowed.status_code == 200, allowed.text
+    assert _rows(allowed.json()), allowed.text
+
+    rest.tokens.revoke("with-read")
+    assert _rest_agents(rest, with_read).status_code == 401
+
+
+def test_agents_counts_the_runs_of_a_root_with_no_store(tmp_path: Path) -> None:
+    """Readiness is a question about this root, not about its runs: a root
+    whose daemon never built a store has no active run, and the counts say so
+    rather than refusing the whole answer."""
+    root, _ = _agents_root(tmp_path / "root", "")
+
+    result = _run_agents(root, "--json")
+
+    assert result.returncode == 0, _output(result)
+    for row in _rows(json.loads(result.stdout)):
+        assert row["concurrency"] == {"limit": 1, "active": 0}, row

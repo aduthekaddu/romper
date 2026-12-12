@@ -519,7 +519,8 @@ def test_hermes_row_is_not_ready_without_the_runtime(host):
         sandbox=None,
         agents={"hermes": AgentConfig("hermes", worker="hermes")},
     )
-    report = readiness._agent_report(host, config, "hermes", handshake=False)
+    # No slot counts: this asks what the row needs, not what runs on it.
+    report = readiness._agent_report(host, config, "hermes", handshake=False, active={})
     assert report.status == "not_ready"
     assert "runtime_absent" in {reason.code for reason in report.reasons}
 
@@ -532,7 +533,8 @@ def test_hermes_row_is_not_ready_without_the_runtime(host):
     assert str(tree) in absent.message
     assert hermes.runtime(host, recipe).binary == tree / BINARY
     assert hermes.runtime_reason(host, recipe) is None
-    report = readiness._agent_report(host, config, "hermes", handshake=False)
+    # No slot counts: this asks what the row needs, not what runs on it.
+    report = readiness._agent_report(host, config, "hermes", handshake=False, active={})
     assert "runtime_absent" not in {reason.code for reason in report.reasons}
     assert report.version == recipe.version
 

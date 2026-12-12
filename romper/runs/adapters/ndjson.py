@@ -85,6 +85,12 @@ def _user_frame(shape: NdjsonInput, text: str) -> bytes:
 
 
 class NdjsonAdapter:
+    # A newline-delimited worker says nothing until it is given a prompt, and a
+    # prompt is a turn: there is no exchange that proves the credential with the
+    # network unshared. So this transport has no handshake a report may run, and
+    # a report says so by listing no `handshake` among the checks that passed.
+    has_handshake = False
+
     def readiness(self, spec: AdapterSpec, probe: ProbeContext) -> Reason | None:
         return None
 
@@ -173,6 +179,7 @@ class NdjsonSession:
         prompt: str,
         on_event: Callable[[str, dict[str, object]], None],
         on_started: Callable[[], None],
+        on_thread_id: Callable[[str], None],
         on_request: Callable[[dict[str, object]], None],
         on_usage: Callable[[usage.Advance | usage.Fault], None],
         read_control: Callable[[], tuple[Control, int | None]],
@@ -267,7 +274,10 @@ class NdjsonSession:
                         raise RunError(
                             WORKER_PROTOCOL_ERROR, "worker reported an invalid session"
                         )
-                    self.thread_id = session
+                    if self.thread_id is None:
+                        self.thread_id = session
+                        if started:
+                            on_thread_id(session)
                 if not started:
                     on_started()
                     started = True

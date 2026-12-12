@@ -383,8 +383,11 @@ def register(subparsers) -> None:
         description=(
             "[host] Print, for each coding agent, the worker its runs would "
             "use, the version of the binary behind it, which kind of "
-            "credential this host holds, and either ready or every "
-            "prerequisite that is missing. An agent whose worker is the "
+            "credential this host holds, what that worker can do, how many of "
+            "its runs may hold a slot and hold one now, the checks that "
+            "passed, and either ready or every prerequisite that is missing. "
+            "A check the report could not run is absent from the verified "
+            "list rather than counted as passed. An agent whose worker is the "
             "bundled fixture is always ready: it needs no binary and no "
             "credential. One on its own CLI needs a romper adapter for it, "
             "the pinned binary with the digest the pin names, a stored "
@@ -1025,14 +1028,17 @@ def run(args: argparse.Namespace) -> int:
 
         if args.action == "agents":
             layout = _open_layout(args)
-            reports = readiness.report(layout, _load_config(args, layout))
+            config = _load_config(args, layout)
+            # The same functions the route and the tool call, so the three
+            # surfaces answer one question with one answer.
             if args.json:
-                print(json.dumps({"agents": [one.as_json() for one in reports]}))
+                print(
+                    json.dumps(operations.read_agents(layout, config, caller=LOCAL_CLI))
+                )
             else:
-                for one in reports:
-                    print(one.headline())
-                    for reason in one.reasons:
-                        print(f"  {reason.code}: {reason.message}")
+                for one in operations.agent_reports(layout, config, caller=LOCAL_CLI):
+                    for line in one.lines():
+                        print(line)
             return 0
 
         if args.action == "egress-plan":
@@ -1050,12 +1056,14 @@ def run(args: argparse.Namespace) -> int:
                 raise RunError("invalid_run_id", "run id is invalid")
             layout = _open_layout(args)
             if args.json:
-                config = (
-                    RunsConfig(repos={}, sandbox=None)
-                    if args.local_root is not None and args.config is None
-                    else _load_config(args, layout)
+                result = RunStore(layout).show_run(
+                    args.run_id,
+                    load_queue_config=lambda: (
+                        RunsConfig(repos={}, sandbox=None)
+                        if args.local_root is not None and args.config is None
+                        else _load_config(args, layout)
+                    ),
                 )
-                result = RunStore(layout).show_run(args.run_id, queue_config=config)
             else:
                 result = LocalRunManager(layout).show(args.run_id)
             return _emit_result(result, as_json=args.json)

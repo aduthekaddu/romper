@@ -150,11 +150,15 @@ def error_body(error: RunError) -> dict[str, object]:
     if error.state is not None:
         body["state"] = error.state
     # `DiffTooLargeError` carries the file list its patch was too large to
-    # hold. It is read by attribute, so this module needs no import of the
-    # module that raises it.
+    # hold, and `NotReady` the codes of the prerequisites the agent is
+    # missing. Both are read by attribute, so this module needs no import of
+    # the modules that raise them.
     files = getattr(error, "files", None)
     if files is not None:
         body["files"] = files
+    reasons = getattr(error, "reasons", None)
+    if reasons is not None:
+        body["reasons"] = reasons
     return body
 
 
