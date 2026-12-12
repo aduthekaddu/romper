@@ -785,6 +785,31 @@ def test_run_recordings_are_absent_from_the_web_recordings_surfaces(
     assert recording.path.read_bytes() == b"synthetic run recording"
 
 
+def test_a_run_token_reaches_no_desktop_recording(rest) -> None:
+    """The other half of the denial: a run token is a key to run rows and to
+    nothing of the desktop's.
+
+    The two surfaces are two applications. The web pages are behind
+    Cloudflare Access and read no run token at all, and the runs application
+    serves one closed list of routes, which holds no recordings path for a
+    token to reach.
+    """
+    from romper.runs.server import ROUTES
+    from romper.runs.tokens import SCOPE_READ
+
+    reader = rest.bearer("recordings-denied", scopes=(SCOPE_READ,), repos=("scratch",))
+    for path in (
+        "/romper/recordings",
+        "/romper/api/recordings",
+        f"/romper/recordings/{'a' * 32}.mp4",
+        "/v1/recordings",
+        f"/v1/recordings/{'a' * 32}.mp4",
+    ):
+        answered = rest.get(path, reader)
+        assert answered.status_code == 404, (path, answered.text)
+    assert not any("recording" in route.path for route in ROUTES)
+
+
 def test_the_capture_module_opens_its_file_once_and_never_names_it_to_ffmpeg(
     tmp_path: Path,
 ) -> None:
