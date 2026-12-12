@@ -1,3 +1,4 @@
+import argparse
 import fcntl
 import shutil
 import subprocess
@@ -7,6 +8,7 @@ import pytest
 from test_catalog import ROOT
 
 from romper import catalog, desktop, dock
+from romper.commands import apps as apps_command
 
 # -- the dock -----------------------------------------------------------------
 
@@ -220,12 +222,22 @@ class FakePanels:
     A panel told to quit exits exit_takes seconds later, or never when None,
     and --quit exits with quit_status.
     A fresh start brings up `starts` panels, each of which quits `lasts`
-    seconds later, or never when None. The commands in `hangs`, such as
+    seconds later, or never when None; with respawns the session starts
+    each one again at once, as it does a panel that crashes. The commands
+    in `hangs`, such as
     pgrep or --quit, never return. pgrep fails with scan_error when set, and
     also lists the pids added with other() and gone()."""
 
     def __init__(
-        self, tmp, *, exit_takes=1.0, quit_status=0, starts=1, lasts=None, hangs=()
+        self,
+        tmp,
+        *,
+        exit_takes=1.0,
+        quit_status=0,
+        starts=1,
+        lasts=None,
+        respawns=False,
+        hangs=(),
     ):
         self.proc = tmp / "proc"
         self.runtime = tmp / "run"
@@ -235,6 +247,8 @@ class FakePanels:
         self.quit_status = quit_status
         self.starts = starts
         self.lasts = lasts
+        self.respawns = respawns
+        self.crashing = set()
         self.hangs = hangs
         self.now = 0.0
         self.envs = {}
@@ -276,10 +290,17 @@ class FakePanels:
         self.next_pid += 1
 
     def running(self, display=None):
-        for pid, at in list(self.exits.items()):
-            if self.now >= at:
-                del self.exits[pid], self.envs[pid]
-                shutil.rmtree(self.proc / str(pid))
+        while due := sorted(
+            (at, pid) for pid, at in self.exits.items() if self.now >= at
+        ):
+            at, pid = due[0]
+            del self.exits[pid]
+            env = self.envs.pop(pid)
+            shutil.rmtree(self.proc / str(pid))
+            if self.respawns and pid in self.crashing:
+                self.crash_later(
+                    self.run(env["DISPLAY"], env.get("SESSION_MANAGER")), at
+                )
         return [
             pid
             for pid, env in sorted(self.envs.items())
@@ -291,7 +312,11 @@ class FakePanels:
             for _ in range(count):
                 pid = self.run(display, manager)
                 if self.lasts is not None:
-                    self.exits[pid] = self.now + self.lasts
+                    self.crash_later(pid, self.now)
+
+    def crash_later(self, pid, started):
+        self.exits[pid] = started + self.lasts
+        self.crashing.add(pid)
 
     def clock(self):
         return self.now
@@ -488,3 +513,21 @@ def test_a_nonzero_quit_exit_is_returned_when_the_panel_goes(tmp_path):
     panels.run()
     assert restart(panels) == 1
     assert len(panels.running(":77")) == 1
+
+
+def test_a_new_panel_that_keeps_crashing_and_coming_back_is_an_error(tmp_path):
+    panels = FakePanels(tmp_path, lasts=1.0, respawns=True)
+    panels.run()
+    with pytest.raises(dock.DockError, match="not one that stays up for 2 s"):
+        restart(panels)
+
+
+def test_romper_apps_dock_logs_a_nonzero_quit_exit(monkeypatch, capsys):
+    monkeypatch.setattr(apps_command, "_desktop_user", lambda: True)
+    monkeypatch.setattr(catalog, "load", dict)
+    monkeypatch.setattr(apps_command.apps, "read_state", dict)
+    monkeypatch.setattr(desktop, "current_env", lambda: ENV)
+    monkeypatch.setattr(dock, "sync", lambda installed, xfconf: True)
+    monkeypatch.setattr(dock, "restart_panel", lambda env: 1)
+    assert apps_command.run_dock(argparse.Namespace()) == 0
+    assert capsys.readouterr().out == "Dock updated; xfce4-panel --quit exited 1\n"

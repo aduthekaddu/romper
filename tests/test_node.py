@@ -494,7 +494,8 @@ def test_a_panel_on_another_display_does_not_make_the_desktop_ready(tmp_path):
 
 
 def test_a_panel_whose_display_cannot_be_read_is_a_setup_error(tmp_path):
-    group = FakeSystem(tmp_path, panel_display=None).services()
+    clock = iter(range(0, 1000, 10))
+    group = FakeSystem(tmp_path, panel_display=None).services(clock=lambda: next(clock))
     with pytest.raises(services.ServiceError, match="whether :77 has a panel"):
         group.start(tmp_path / "none")
 
