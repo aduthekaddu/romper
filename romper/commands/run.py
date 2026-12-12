@@ -97,7 +97,9 @@ def register(subparsers) -> None:
             "[host] Queue a run for the daemon that serves these runs. "
             "With no daemon the run is refused and nothing is stored, so start "
             "'romper run daemon' first. The agent's worker setting selects "
-            "the bundled fixture or the pinned Codex app-server."
+            "romper's bundled fixture, one of the pinned vendor CLIs, or a "
+            "command this root pins itself; 'romper run agents' says which of "
+            "them this host can run."
         ),
     )
     create.add_argument(
