@@ -15,6 +15,9 @@ from runs_host_proof import (
     LOCK_TAKEN,
     LOCK_TARGET,
     PROBE_TARGETS,
+    RUN_PUBLISHED_PORT,
+    RUN_RESERVED_PORT,
+    RUN_SERVE_TARGET,
     USERNS_REFUSED,
     USERNS_TARGET,
     WRITABLE_MOUNTS,
@@ -24,8 +27,104 @@ from runs_host_proof import (
     is_active,
     new_listeners,
     probe_verdict,
+    serve_record_verdict,
+    service_listener_verdict,
     split_cli_output,
 )
+
+TAILNET = ["100.64.0.1", "fd7a:115c::1"]
+PUBLISHED = [
+    f"tcp {TAILNET[0]}:{RUN_PUBLISHED_PORT}",
+    f"tcp [{TAILNET[1]}]:{RUN_PUBLISHED_PORT}",
+]
+# How `ss` writes a socket bound to one interface's address: the interface
+# follows the address, and for IPv6 it follows the closing bracket. Both lines
+# below were measured on a host whose Serve frontends are on the tailnet
+# interface; the third is the same scope written inside the brackets, which is
+# how a URL writes one, so neither reading of the shape fools the verdict.
+SCOPED = [
+    f"tcp {TAILNET[0]}%tailscale0:{RUN_PUBLISHED_PORT}",
+    f"tcp [{TAILNET[1]}]%tailscale0:{RUN_PUBLISHED_PORT}",
+]
+SCOPED_INSIDE = [
+    f"tcp {TAILNET[0]}%tailscale0:{RUN_PUBLISHED_PORT}",
+    f"tcp [{TAILNET[1]}%tailscale0]:{RUN_PUBLISHED_PORT}",
+]
+TAILNET_HOST = "TAILNET_HOST"
+SERVE_RECORD = {
+    "hostname": TAILNET_HOST,
+    "port": RUN_PUBLISHED_PORT,
+    "target": RUN_SERVE_TARGET,
+}
+
+
+def test_serve_record_verdict_passes_the_entry_romper_owns() -> None:
+    assert serve_record_verdict(SERVE_RECORD, TAILNET_HOST)[0] is True
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {},
+        None,
+        "unix:/run/romper-runs/http.sock",
+        {**SERVE_RECORD, "hostname": ""},
+        # Another host's entry, however well formed.
+        {**SERVE_RECORD, "hostname": f"other-{TAILNET_HOST}"},
+        {**SERVE_RECORD, "port": 8443},
+        {**SERVE_RECORD, "port": str(RUN_PUBLISHED_PORT)},
+        {**SERVE_RECORD, "target": "unix:/run/romper-mcp/http.sock"},
+        {"hostname": TAILNET_HOST, "port": RUN_PUBLISHED_PORT},
+    ],
+)
+def test_serve_record_verdict_fails_what_it_must_not_accept(record: object) -> None:
+    assert serve_record_verdict(record, TAILNET_HOST)[0] is False
+
+
+def test_serve_record_verdict_fails_when_tailscale_names_no_host() -> None:
+    """A host Tailscale has no name for cannot be the host a record names,
+    whatever the record says."""
+    assert serve_record_verdict(SERVE_RECORD, "")[0] is False
+
+
+def test_service_listener_verdict_passes_a_tailnet_only_listener() -> None:
+    assert (
+        service_listener_verdict(["tcp 127.0.0.1:8782", *PUBLISHED], TAILNET)[0] is True
+    )
+
+
+@pytest.mark.parametrize("listeners", [SCOPED, SCOPED_INSIDE])
+def test_service_listener_verdict_passes_a_listener_bound_to_an_interface(
+    listeners: list[str],
+) -> None:
+    """The address is the claim; the interface `ss` prints beside it is not a
+    second address, and a verdict that reads it as one fails a host whose
+    Serve frontends are bound to the tailnet interface."""
+    assert service_listener_verdict(listeners, TAILNET)[0] is True
+
+
+@pytest.mark.parametrize(
+    "listeners",
+    [
+        # Nothing published: the endpoint a client is given answers nowhere.
+        ["tcp 127.0.0.1:8782"],
+        # An interface scope is no excuse: the address still has to be one of
+        # this host's tailnet addresses.
+        [*SCOPED, f"tcp 127.0.0.1%lo:{RUN_PUBLISHED_PORT}"],
+        # The reserved port must stay unused, whoever holds it.
+        [*PUBLISHED, f"tcp 127.0.0.1:{RUN_RESERVED_PORT}"],
+        [*PUBLISHED, f"tcp 0.0.0.0:{RUN_RESERVED_PORT}"],
+        # A wildcard answers off the tailnet too, so it is not the entry.
+        [f"tcp 0.0.0.0:{RUN_PUBLISHED_PORT}"],
+        [f"tcp [::]:{RUN_PUBLISHED_PORT}"],
+        # One address of this host that the tailnet does not hold.
+        [*PUBLISHED, f"tcp 127.0.0.1:{RUN_PUBLISHED_PORT}"],
+    ],
+)
+def test_service_listener_verdict_fails_what_it_must_not_accept(
+    listeners: list[str],
+) -> None:
+    assert service_listener_verdict(listeners, TAILNET)[0] is False
 
 
 def _targets(count: int = PROBE_TARGETS) -> list[dict[str, object]]:

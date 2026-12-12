@@ -90,6 +90,9 @@ REQUIRED_SANDBOX_OPTIONS = (
 # outlive the turn.
 CODEX_HOME_MOUNT = "/run/codex"
 CODEX_AUTH_FILE = f"{CODEX_HOME_MOUNT}/auth.json"
+# Where the run home's rollouts appear inside the sandbox, which is the
+# path Codex writes them through.
+CODEX_SESSIONS_MOUNT = f"{CODEX_HOME_MOUNT}/sessions"
 CODEX_SESSIONS_DIR = f"{HOME_MOUNT}/codex-sessions"
 CODEX_SQLITE_HOME = f"{HOME_MOUNT}/codex-state"
 # Where the verified agent binary alone is bound, read only, for a readiness
@@ -461,7 +464,7 @@ def worker_argv(
         CODEX_SESSIONS_DIR,
         "--symlink",
         CODEX_SESSIONS_DIR,
-        f"{CODEX_HOME_MOUNT}/sessions",
+        CODEX_SESSIONS_MOUNT,
     ]
     if code_mode_host is not None:
         inner += ["--ro-bind", str(code_mode_host), CODEX_CODE_MODE_HOST_MOUNT]
@@ -560,7 +563,7 @@ def _agent_sandbox_argv(
         CODEX_HOME_MOUNT,
         "--symlink",
         CODEX_SESSIONS_DIR,
-        f"{CODEX_HOME_MOUNT}/sessions",
+        CODEX_SESSIONS_MOUNT,
         "--ro-bind",
         str(binary),
         CODEX_BINARY_MOUNT,

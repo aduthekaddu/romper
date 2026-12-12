@@ -29,6 +29,9 @@ EXPIRING_SHUTDOWN_BUDGET_SECONDS = 1.0
 # How long past that budget a held settle write may run before the process
 # ends, short enough for a test to outwait.
 SHORT_HARD_STOP_GRACE_SECONDS = 2.0
+# How far out a test moves the event stream's backstop tick, so only the
+# in-process wakeup can deliver a frame inside the test's own wait.
+SLOW_SSE_TICK_SECONDS = 30.0
 # A turn's stdout byte bound, scaled so a test crosses it in a second.
 SCALED_TURN_OUTPUT_BYTES = 1024 * 1024
 # A turn's stored-event cap, scaled so a test crosses it without paying for
@@ -838,24 +841,55 @@ def _install_thread_start_fails(observer_path: Path) -> None:
     """Make the daemon's first run thread fail to start, as when the process
     is out of threads."""
     import threading
-    import types
 
     from romper.runs import daemon
 
     failed = False
+    # The daemon's own threads, each named, are not the run thread this fault
+    # is about: without the first the daemon reports no readiness at all, and
+    # the second carries the deliveries.
+    spared = {daemon.HTTP_THREAD_NAME, daemon.WEBHOOK_THREAD_NAME}
 
     class FailOnceThread(threading.Thread):
         def start(self) -> None:
             nonlocal failed
-            if not failed:
-                failed = True
-                _append_observer_line(observer_path, {"fault": "thread_start_fails"})
-                raise RuntimeError("can't start new thread")
-            super().start()
+            if self.name in spared or failed:
+                super().start()
+                return
+            failed = True
+            _append_observer_line(observer_path, {"fault": "thread_start_fails"})
+            raise RuntimeError("can't start new thread")
 
-    daemon.threading = types.SimpleNamespace(  # type: ignore[assignment]
-        Thread=FailOnceThread, Lock=threading.Lock
-    )
+    class Threading:
+        """The threading module the daemon uses, with one class replaced.
+        Everything else is the real module's, so a later use of it here needs
+        no change to this fault."""
+
+        Thread = FailOnceThread
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(threading, name)
+
+    daemon.threading = Threading()  # type: ignore[assignment]
+
+
+def _install_http_thread_dies(observer_path: Path) -> None:
+    """Let the daemon report readiness, then end the run service's own thread.
+
+    Nothing of the run service answers afterwards, which is the state the
+    daemon must not keep serving in.
+    """
+    from romper.runs import daemon
+
+    original = daemon.HttpService.start
+
+    def wrapped(self: daemon.HttpService) -> None:
+        original(self)
+        _append_observer_line(observer_path, {"fault": "http_thread_dies"})
+        assert self._server is not None
+        self._server.should_exit = True
+
+    daemon.HttpService.start = wrapped  # type: ignore[method-assign]
 
 
 def _install_schema_race(observer_path: Path, local_root: Path) -> None:
@@ -1481,6 +1515,21 @@ def _install_hold_after_timeout_decided(observer_path: Path, release: Path) -> N
     codex.turn_timed_out = wrapped
 
 
+def _install_slow_sse_tick(observer_path: Path) -> None:
+    """Move the event stream's backstop tick out of the way.
+
+    With the tick this far out, a frame that arrives inside a test's own wait
+    came from the wakeup a committed write rang in this process, which is what
+    says the HTTP app runs in the daemon that drives the run.
+    """
+    from romper.runs import sse
+
+    sse.SSE_TICK_SECONDS = SLOW_SSE_TICK_SECONDS
+    _append_observer_line(
+        observer_path, {"fault": "slow_sse_tick", "tick": SLOW_SSE_TICK_SECONDS}
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in raw_argv:
@@ -1551,6 +1600,8 @@ def main(argv: list[str] | None = None) -> int:
             "kill_after_ingest",
             "kill_after_usage",
             "kill_before_settle",
+            "slow_sse_tick",
+            "http_thread_dies",
             *GROUP_WRITE_HOOKS,
         ),
     )
@@ -1735,6 +1786,10 @@ def main(argv: list[str] | None = None) -> int:
         _install_kill_after_usage(parsed.observer)
     elif parsed.fault == "kill_before_settle":
         _install_kill_before_settle(parsed.observer)
+    elif parsed.fault == "slow_sse_tick":
+        _install_slow_sse_tick(parsed.observer)
+    elif parsed.fault == "http_thread_dies":
+        _install_http_thread_dies(parsed.observer)
     elif parsed.fault == "minute_scale":
         _install_minute_scale(parsed.observer)
     elif parsed.fault == "hold_after_timeout_decided":

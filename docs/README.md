@@ -8,6 +8,7 @@ Read [the architecture](../ARCHITECTURE.md) first if you want the shape of the s
 | Apps, sign-in, and updates | [Apps](apps.md) |
 | What setup changes, and day to day commands | [Host](host.md) |
 | Drive the desktop from another machine | [Connect an agent](mcp.md) |
+| Drive coding runs from another machine | [Host](host.md#drive-runs-over-the-tailnet) |
 | Backups | [Encrypted backup](backup.md) |
 | Usage | [Track agent usage](usage.md) |
 | Phone pushes | [Get a phone push](notify.md) |

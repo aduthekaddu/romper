@@ -48,7 +48,7 @@ id() {
     *) false ;;
   esac || { printf "id: '%s': no such user\n" "$2" >&2; return 1; }
 }
-port_free() { :; }
+port_free() { printf 'port_free %s\n' "$*" >> "$T/ports"; }
 own() { :; }
 put() {
   cp "$1" "$T/saved.nft"
@@ -77,7 +77,7 @@ table inet romper {
   include "/run/romper-displays/ports.nft"
   set ports {
     type inet_service
-    elements = { 8780, 8781, 8782, 8783 }
+    elements = { 8780, 8781, 8782, 8783, 8786 }
   }
 
   chain output {
@@ -155,6 +155,7 @@ def run_firewall(
             "ROMPER_TUNNEL_METRICS_PORT": "8781",
             "ROMPER_MCP_PORT": "8782",
             "ROMPER_WEB_PORT": "8783",
+            "ROMPER_RUNS_PORT": "8786",
             "ROMPER_FAST_ENABLED": "false",
         },
         capture_output=True,
@@ -175,6 +176,12 @@ def _rules(tmp_path: Path) -> list[str]:
         for line in (tmp_path / "saved.nft").read_text().splitlines()
         if not line.lstrip().startswith("#")
     ]
+
+
+def _ports(tmp_path: Path) -> list[str]:
+    """Every port the step asked lib.sh to check, in order."""
+    path = tmp_path / "ports"
+    return path.read_text().splitlines() if path.exists() else []
 
 
 def _calls(tmp_path: Path) -> list[str]:
@@ -211,6 +218,20 @@ def test_firewall_adds_run_egress_guards_for_the_romper_run_uid(tmp_path):
     ]
     assert "\n".join(previous) + "\n" == PREVIOUS_RULES
     assert "reload romper-firewall.service" in (tmp_path / "systemctl").read_text()
+
+
+def test_firewall_rules_name_the_runs_port(tmp_path):
+    """The run service's reserved port is protected like every other romper
+    port, although nothing listens on it yet (O1): only romper and
+    romper-tunnel may reach it on the loopback addresses, and the step refuses
+    to write rules while another program holds it."""
+    result, _ = run_firewall(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    rules = _rules(tmp_path)
+    elements = [line for line in rules if line.startswith("elements = {")]
+    assert elements == ["elements = { 8780, 8781, 8782, 8783, 8786 }"], rules
+    assert "port_free 8786" in _ports(tmp_path), _ports(tmp_path)
 
 
 def test_firewall_stops_when_the_romper_run_account_is_missing(tmp_path):

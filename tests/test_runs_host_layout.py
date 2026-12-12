@@ -21,7 +21,7 @@ import pytest
 from _runs_egress_stubs import HostEgress
 from test_runs_core_e2e import _seed_scratch_repo
 
-from romper.runs import RepoConfig, RunError, driver, load_host_config
+from romper.runs import LOCAL_CLI, RepoConfig, RunError, driver, load_host_config
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.layout import HOME, SNAPSHOTS, WORKTREE, RunsLayout
 from romper.runs.store import RunStore
@@ -508,7 +508,7 @@ def test_host_audit_log_writes_under_a_group_writable_log_dir(tmp_path: Path) ->
     layout = _host_layout(root)
     try:
         RunsAudit(layout).record_control(
-            action="stop", run_id="hostaudit1", repo="scratch"
+            action="stop", run_id="hostaudit1", repo="scratch", caller=LOCAL_CLI
         )
     finally:
         layout.close()
@@ -536,7 +536,10 @@ def test_host_audit_log_refuses_an_audit_dir_others_may_reach(
         layout = _host_layout(root, **changes)
         try:
             RunsAudit(layout).record_control(
-                action="stop", run_id="hostaudit2", repo="scratch"
+                action="stop",
+                run_id="hostaudit2",
+                repo="scratch",
+                caller=LOCAL_CLI,
             )
         finally:
             layout.close()

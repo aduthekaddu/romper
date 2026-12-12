@@ -569,9 +569,12 @@ def test_etc_cleanup_removes_only_known_files(tmp_path, unknown):
         "nftables.nft",
         "cloudflare.json",
         "tailscale.json",
+        "runs-serve.json",
+        "runs-serve.lock",
         "secrets/cloudflare-api-token",
         "secrets/tunnel-token",
         "secrets/tailscale-auth-key",
+        "secrets/runs-webhook.key",
     ]
     for name in known:
         (etc / name).write_text("romper\n")

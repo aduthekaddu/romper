@@ -6,20 +6,29 @@ import stat
 import tempfile
 import tomllib
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from romper.runs import webhooks
     from romper.runs.layout import RunsLayout
+    from romper.runs.tokens import Grant
 
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_IDEMPOTENCY_KEY_LENGTH = 128
+# The longest prompt any transport accepts, as UTF-8 bytes. The
+# operations layer holds the bound, so the CLI, REST and MCP take the
+# same prompts.
+MAX_PROMPT_BYTES = 64 * 1024
 # `[runs] turn_timeout`, in whole minutes.
 DEFAULT_TURN_TIMEOUT_MINUTES = 120
 MIN_TURN_TIMEOUT_MINUTES = 1
 MAX_TURN_TIMEOUT_MINUTES = 1440
 REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+# A cursor or a limit as a caller wrote it: ASCII digits, no sign, no spaces.
+COUNT_RE = re.compile(r"[0-9]{1,19}")
 # A worker's own thread id, as the pinned protocol shapes it.
 THREAD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 # Why a launch failed when the thread it was to resume has no rollout.
@@ -52,6 +61,34 @@ class RunError(RuntimeError):
         self.state = state
         # The whole run, for a refusal that has one to report (Q12).
         self.run = run
+
+
+class Transport(StrEnum):
+    """The door a mutation came through. Every mutation's audit record names
+    one, so the log says which surface asked for a change."""
+
+    CLI = "cli"
+    REST = "rest"
+    MCP = "mcp"
+
+
+@dataclass(frozen=True)
+class Caller:
+    """Who asked for a mutation, and through which door. The actor scopes a
+    replay key and names the audit record: `local-cli` for the command line
+    (3A's value, unchanged) and `token:<name>` for a run token."""
+
+    actor: str
+    transport: Transport
+    # What this caller's bearer may do, for a caller that holds one. A local
+    # command holds none: it is root, or it owns the local root it names, so
+    # the scope matrix has nothing to judge it by (`romper/runs/authz.py`).
+    grant: "Grant | None" = None
+
+
+# The command line's own caller. There is one, because a local command has no
+# other principal to be.
+LOCAL_CLI = Caller(actor="local-cli", transport=Transport.CLI)
 
 
 @dataclass(frozen=True)
@@ -112,6 +149,9 @@ class RunsConfig:
     # How long one turn may run, in minutes, before the driver interrupts it.
     turn_timeout: int = DEFAULT_TURN_TIMEOUT_MINUTES
     agents: dict[str, AgentConfig] = field(default_factory=dict)
+    # The one destination signed event deliveries go to, when the config
+    # names one. Nothing a client sends can reach this field.
+    webhooks: "webhooks.WebhookConfig | None" = None
 
     def agent(self, name: str) -> AgentConfig:
         """What this config says about one agent, named or not."""
@@ -133,6 +173,20 @@ def valid_run_id(value: object) -> bool:
         and bool(RUN_ID_RE.fullmatch(value))
         and ".." not in value
     )
+
+
+def parse_count(text: str) -> int | None:
+    """A whole number a caller sent as text, in ASCII digits only, or None for
+    anything else.
+
+    Every surface that takes a cursor or a limit as text parses it here, so a
+    command-line argument and a query parameter are read by one rule.
+    `RunStore` holds the range each field allows; 19 digits reach past every
+    bound it has, so a longer value is refused rather than clamped.
+    """
+    if not isinstance(text, str) or COUNT_RE.fullmatch(text) is None:
+        return None
+    return int(text)
 
 
 def valid_thread_id(value: object) -> bool:
@@ -347,19 +401,22 @@ def parse_runs_table(runs: object) -> dict[str, RepoConfig]:
     because the egress rules read this module's own RunError.
     """
     from romper.runs.egress import parse_egress_table
+    from romper.runs.webhooks import parse_webhooks_table
 
     if not isinstance(runs, dict) or not set(runs) <= {
         "repos",
         "egress",
         "agents",
         "turn_timeout",
+        "webhooks",
     }:
         raise RunError(
             "invalid_config",
-            "[runs] may contain only turn_timeout, [runs.repos], [runs.egress] "
-            "and [runs.agents]",
+            "[runs] may contain only turn_timeout, [runs.repos], [runs.egress], "
+            "[runs.agents] and [runs.webhooks]",
         )
     parse_egress_table(runs)
+    parse_webhooks_table(runs)
     parse_agents_table(runs)
     parse_turn_timeout(runs)
     if "repos" not in runs:
@@ -820,6 +877,7 @@ def load_host_config(layout: "RunsLayout") -> RunsConfig:
         sandbox=None,
         turn_timeout=parse_turn_timeout(data["runs"]),
         agents=parse_agents_table(data["runs"]),
+        webhooks=_webhooks(data["runs"]),
     )
 
 
@@ -866,7 +924,16 @@ def load_local_config(
         sandbox=None if sandbox is None else _parse_sandbox_table(sandbox),
         turn_timeout=parse_turn_timeout(runs),
         agents=parse_agents_table(runs),
+        webhooks=_webhooks(runs),
     )
+
+
+def _webhooks(runs: object) -> "webhooks.WebhookConfig | None":
+    """The `[runs.webhooks]` table of one config, parsed by its own module.
+    The import is deferred because that module reads this one's RunError."""
+    from romper.runs.webhooks import parse_webhooks_table
+
+    return parse_webhooks_table(runs)
 
 
 def _local_repo(layout: "RunsLayout", local_root: Path, repo: RepoConfig) -> RepoConfig:

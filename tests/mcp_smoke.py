@@ -28,6 +28,8 @@ from romper.provision.ssh import Remote
 
 PYTHON = "/opt/romper/tools/romper/bin/python"
 MARKER = "romper-audit-redaction-proof"
+# The socket the desktop's Serve entry targets. The runs proof passes its own.
+MCP_SERVE_TARGET = "unix:/run/romper-mcp/http.sock"
 X = [
     "sudo",
     "-n",
@@ -259,8 +261,15 @@ sys.stdout.buffer.write(result.stdout)
         return set(result.stdout.decode().split())
 
 
-def compare_serve(before: dict, after: dict, https_port: int) -> None:
-    """Require one new HTTPS port and root UDS handler, preserving everything else."""
+def compare_serve(
+    before: dict, after: dict, https_port: int, *, target: str = MCP_SERVE_TARGET
+) -> None:
+    """Require one new HTTPS port and root UDS handler, preserving everything else.
+
+    The target defaults to the MCP socket, so the MCP proof's call is the call
+    it always was, and the runs proof passes its own socket instead. One
+    comparator, one target per proof, and neither accepts the other's entry.
+    """
     import copy
 
     remaining = copy.deepcopy(after)
@@ -274,7 +283,7 @@ def compare_serve(before: dict, after: dict, https_port: int) -> None:
     if len(keys) != 1:
         raise ProofError("Serve web entry missing or ambiguous")
     entry = web.pop(keys[0])
-    if entry != {"Handlers": {"/": {"Proxy": "unix:/run/romper-mcp/http.sock"}}}:
+    if entry != {"Handlers": {"/": {"Proxy": target}}}:
         raise ProofError("Serve target differs from the owned entry")
     for key in ("TCP", "Web"):
         if not remaining.get(key) and key not in before:

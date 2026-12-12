@@ -14,6 +14,8 @@ Setup records the exact Tailscale Serve entry it creates. It refuses an occupied
 
 Each Serve update carries the version of the configuration that passed the ownership check. Tailscale rejects the update if another writer has changed that version. romper leaves the competing configuration intact.
 
+The run service has its own door of the same shape: a second owned Serve entry, on its own HTTPS port of `TAILNET_HOST`, 8445 by default, reaching a root-private Unix socket at `/run/romper-runs/http.sock` in a directory only root can enter. It has its own ownership record, so publishing or removing one endpoint never touches the other. Nothing listens on a TCP port for it. `ports.runs`, 8786 by default, is reserved and unused: the number keeps a display stream off it. The run service is never added to the Cloudflare Tunnel, so tailnet access and a valid run token are both required.
+
 ## WebRTC fast lane
 
 Anyone who can reach the fast lane over the tailnet can view and drive the desktop. The fast lane has no bearer token or browser login. Limit both its HTTPS port and its UDP media port to trusted clients in the tailnet rules. With `agent_root = true`, those clients can run commands as root through the desktop.
@@ -27,6 +29,14 @@ Each client has a unique name and a random token. The host stores hashes under `
 `[host] sudo romper token add NAME --scope mcp,mcp:exec` creates a token allowed to run non-interactive host commands as `romper`. The ordinary `mcp` scope is refused by `exec`. This extra scope controls direct command execution. It does not prevent a desktop client from using a terminal. With `agent_root = true`, either route can reach root.
 
 Every HTTP request reads the current token state. Revocation takes effect on the next request, including requests through an existing client connection. An action that already started can finish. Revocation does not undo desktop input or close apps that a client opened.
+
+Run tokens are a separate store, under `/etc/romper/secrets/runs-tokens`, owned by root with mode 0700 and one file per token. A run token drives no desktop tool and a desktop MCP token reaches no run, so neither store's holder inherits the other's power. `[host] sudo romper run token add NAME --scope LIST --repo LIST` names both halves of what a token may do, and there is no wildcard for either. The five scopes are `runs:read`, `runs:create`, `runs:steer`, `runs:stop` and `runs:publish`, which authorizes nothing yet. `--repo` lists the approved repository slugs this token may reach. A request about a run of any other slug is refused with 403, and a run id that exists nowhere answers 404, so a holder who already has an id can tell a run of another repository from no run at all. Run ids are not guessable.
+
+`runs:read` reads code. A run's events carry the worker's own output and a settled run's diff carries the patch, so a read-only run token sees the contents of every repository it lists. Treat it as read access to those repositories, not as a status token.
+
+A run token reaches a root process, and it is not another door to root. Its requests act on run rows and on sandboxed workers of the repositories it lists, and no route reaches the desktop account, `agent_root`'s sudo, or a file outside the run tree. Every request that changes a run records the token's name in `/var/log/romper/runs-audit.jsonl` before it acts. A read is not recorded, so the audit says who started, steered and stopped a run, not who read it.
+
+Every request reads the current token record, so revoking a run token takes effect on its next request. An open event stream rechecks the same record every second and closes when the token is revoked, replaced by a new bearer of the same name, or narrowed so it no longer covers the run it is watching. A turn already running keeps running: stop the run to end it.
 
 ## Audit records
 
@@ -44,6 +54,18 @@ The wall at `https://HOSTNAME/romper/` shows a live thumbnail of the desktop. `r
 
 `romper-notify` runs as root and listens only on `/run/romper-notify/notify.sock`, owned by `root:romper` with mode 0660. It reads the connecting process's user with `SO_PEERCRED` and accepts only `romper` and root. It accepts one line of at most 2048 bytes that names an agent and an event kind from a fixed table, plus optional details that each match a strict pattern. The ntfy topic and token stay in `/etc/romper/secrets/`, readable only by root, so an agent can cause a push but cannot read the topic, choose the title, or change the link. With `details = true`, the push body carries the project folder name and up to 120 characters of agent output, such as a pending shell command. The ntfy server stores that text, and on a public server anyone with the topic can read it. Each agent gets at most one push every 30 seconds. The relay opens no TCP port and has no network path in.
 
+
+## Outgoing webhooks
+
+romper's run manager makes no outward request of its own until this is configured. It stays off until `[runs.webhooks] url` is set in `romper.toml` and a signing key exists; with either one missing nothing is queued, so no socket is opened and no event waits to go out.
+
+Each request carries one run event: a version, a delivery id, the run id, the repository slug, and the same event object the event page and the stream carry. A worker's own output is in that payload, so a destination sees the code and the text of the runs whose events you asked for. `events` in the config chooses which of the twelve event types go out, and it defaults to `run.queued`, `run.started` and `run.finished`. No host name, no tailnet name and no path to this host is in the body.
+
+The destination is config, never an argument. Nothing a client, a token holder or a worker says can name where a delivery goes. The URL must be `https://` with a host and no userinfo, query or fragment, and it is parsed when the config is read, not when a request is sent. Before any socket, romper resolves the host and requires every address the lookup answers with to be globally routable or listed in `allow_addresses`, and refuses a multicast address whichever it is, because no multicast address is a receiver. One refused address refuses the whole destination, so a name that answers with a public address and a private one reaches nothing. `allow_addresses` is your opt-in for a receiver on the tailnet or a private network, and nothing but the config can add to it. The connection is TLS to one address that passed, with the configured host as the name the certificate must carry, and no redirect is followed, so the signed body never reaches an address the destination chose.
+
+`X-Romper-Signature-256: sha256=<hex>` is an HMAC-SHA256 over `<timestamp>.<body>`, keyed with the 64 characters of `/etc/romper/secrets/runs-webhook.key`, which is `0600 root:root` and never leaves the host except to the receiver you give it to. `X-Romper-Timestamp` carries that timestamp and `X-Romper-Delivery` a stable id for the event. The signature proves the body came from a holder of the key and that neither the body nor its timestamp changed. It proves nothing about which host sent it, and anyone with the key can mint one.
+
+A receiver must compare the signature with a constant-time compare, refuse a timestamp more than 300 seconds old, and discard a repeated `X-Romper-Delivery`: a delivery romper retries after a crash carries the id the receiver already saw. `[host] sudo romper run webhook key rotate` prints a new key once. Every delivery after it is signed with the new key, so a receiver still holding the old one rejects them: give it the new key first. `romper run webhook status` reports the counts and the last failure without printing the key or the destination.
 
 ## What a run worker can reach
 

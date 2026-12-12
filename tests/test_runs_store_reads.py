@@ -40,12 +40,22 @@ def test_an_idle_daemon_opens_one_connection_per_poll(tmp_path: Path, monkeypatc
         if len(poll_totals) == 2:
             shutdown.requested = True
 
+    class Serving:
+        def serving(self) -> bool:
+            return True
+
     monkeypatch.setattr(sqlite3, "connect", connect)
     monkeypatch.setattr(daemon.time, "sleep", sleep)
     monkeypatch.setattr(daemon, "_notify", lambda _: None)
     try:
-        daemon._serve_until_stopped(
-            layout, runs, RunsAudit(layout), RunsConfig({}, None), {}, shutdown
+        daemon._claim_until_stopped(
+            layout,
+            runs,
+            RunsAudit(layout),
+            RunsConfig({}, None),
+            {},
+            shutdown,
+            Serving(),
         )
     finally:
         layout.close()

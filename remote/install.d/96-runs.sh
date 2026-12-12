@@ -13,6 +13,7 @@ set -euo pipefail
 source "$ROMPER_REMOTE/lib.sh"
 
 state=/var/lib/romper/runs
+tokens=/etc/romper/secrets/runs-tokens
 audit=/var/log/romper/runs-audit.jsonl
 runtime=/run/romper-runs
 romper=/opt/romper/bin/romper
@@ -40,6 +41,21 @@ if [[ -e $state || -L $state ]]; then
 fi
 install -d -o root -g romper-run -m 0710 "$state"
 own "$state"
+
+# The run service's bearer tokens, empty until the operator adds one.
+#
+# `romper run token add` creates this directory itself on a host that has
+# none, with the same owner and mode, but nothing then records that romper
+# made it, and that record is what the uninstaller and the host comparator
+# read. So setup makes it, under the same two checks as the state directory
+# above: a path romper did not record is somebody else's, and a bearer store
+# is the last thing to take over.
+if [[ -e $tokens || -L $tokens ]]; then
+  owned "$tokens" || die "$tokens exists but romper did not create it."
+  plain_dir "$tokens" || die "$tokens must be a regular directory."
+fi
+install -d -o root -g root -m 0700 "$tokens"
+own "$tokens"
 
 # The MCP step created /var/log/romper, root-owned and 0700, before this one.
 if [[ -e $audit || -L $audit ]]; then
@@ -185,3 +201,22 @@ for ((attempt = 0; attempt < 30; attempt++)); do
   sleep 1
 done
 ((ready)) || die 'the run daemon did not list its runs.'
+# The exact socket Tailscale Serve will target, asked for as root: a request
+# with no bearer must answer 401, which is the gate outside the app refusing
+# it before any route runs. Nothing listens on a port, so this is the only
+# readiness a remote client's door has.
+ready=0
+for ((attempt = 0; attempt < 30; attempt++)); do
+  if [[ -S $runtime/http.sock ]] &&
+    [[ $(curl -s -o /dev/null -w '%{http_code}' --max-time 2 --unix-socket "$runtime/http.sock" http://localhost/v1/runs) == 401 ]]; then
+    ready=1
+    break
+  fi
+  systemctl is-active --quiet romper-runs.service ||
+    die 'the run daemon stopped before the run service answered on its socket.'
+  sleep 1
+done
+((ready)) || die 'the run service did not answer 401 on its socket, so romper published no Tailscale entry for it.'
+# Only now, with that socket proven, does the entry a tailnet client reaches
+# go up. It is romper's own entry and it leaves every other one in place.
+"$romper" run serve enable

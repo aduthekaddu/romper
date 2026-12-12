@@ -161,6 +161,7 @@ nft() { [[ $1 == -c && $2 == -f && -s $3 ]]; }
             "ROMPER_STREAM_PORT": "8780",
             "ROMPER_TUNNEL_METRICS_PORT": "8781",
             "ROMPER_MCP_PORT": "8782",
+            "ROMPER_RUNS_PORT": "8786",
             "ROMPER_WEB_PORT": "9073",
         },
         capture_output=True,
@@ -173,9 +174,10 @@ nft() { [[ $1 == -c && $2 == -f && -s $3 ]]; }
         "8781",
         "8782",
         "9073",
+        "8786",
     ]
     rules = (tmp_path / "saved.nft").read_text()
-    assert "elements = { 8780, 8781, 8782, 9073 }" in rules
+    assert "elements = { 8780, 8781, 8782, 9073, 8786 }" in rules
     assert rules.count("meta skuid != { 1500, 1501 }") == 4
     for ports in ("ports", "display_ports"):
         assert (

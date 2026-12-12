@@ -5,6 +5,8 @@ import json
 import os
 import secrets
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 
@@ -18,7 +20,7 @@ from romper.runs import (
 from romper.runs.audit import digest_text
 from romper.runs.layout import WORKTREE, RunsLayout, lock_is_held
 from romper.runs.store import MessageKey, RunStore
-from romper.runs.transitions import STEER_DELIVERY, Action
+from romper.runs.transitions import STEER_DELIVERY, Action, RunState
 from romper.runs.worktree import resolve_source_repo
 
 STOP_WAIT_TIMEOUT_SECONDS = 25.0
@@ -71,14 +73,17 @@ def _replay_key(
     run_id: str,
     prompt: str,
     idempotency_key: str | None,
+    actor: str,
 ) -> MessageKey | None:
     """The replay key a `message`, `resume` or `steer` carries (version 1),
     or None when the caller passed none. The action is part of the digest, so
-    one key never names two of them."""
+    one key never names two of them, and the actor scopes the key, so one
+    client's key is its own."""
     if idempotency_key is None:
         return None
     check_idempotency_key(idempotency_key)
     return MessageKey(
+        actor=actor,
         key=idempotency_key,
         request_sha256=_request_digest(
             {
@@ -89,6 +94,16 @@ def _replay_key(
             }
         ),
     )
+
+
+@dataclass(frozen=True)
+class Created:
+    """The run a create asked for, and whether an identical earlier request of
+    the same caller already asked for it. A replay created nothing, so a route
+    answers 200 for one and 201 for a run this request created."""
+
+    run: dict[str, object]
+    replayed: bool
 
 
 class LockState(Enum):
@@ -148,9 +163,10 @@ class LocalRunManager:
         prompt: str,
         audit_time: str,
         idempotency_key: str | None,
-    ) -> dict[str, object]:
+        actor: str,
+    ) -> Created:
         """Return the run this create owns: a new queued row, or the run an
-        identical request already claimed."""
+        identical request this actor already claimed."""
         if agent != "codex":
             raise RunError("unsupported_agent", "only the codex adapter is supported")
         if idempotency_key is not None:
@@ -168,9 +184,10 @@ class LocalRunManager:
                 repo=repo.slug,
                 idempotency_key=idempotency_key,
                 request_sha256=request_sha256,
+                actor=actor,
             )
             if replayed_run is not None:
-                return replayed_run
+                return Created(run=replayed_run, replayed=True)
         _, base_sha = resolve_source_repo(self.layout, repo.path, repo.base_ref)
 
         run_id = secrets.token_hex(8)
@@ -186,6 +203,7 @@ class LocalRunManager:
             worker=worker,
             idempotency_key=idempotency_key,
             request_sha256=request_sha256,
+            actor=actor,
             # The daemon may have stopped since the first probe, so probe again
             # inside the write. A stop after this probe leaves the row queued.
             before_commit=self._require_daemon,
@@ -197,7 +215,7 @@ class LocalRunManager:
         )
         if run is None:
             raise RunError("store_unavailable", "run reservation returned no run")
-        return run
+        return Created(run=run, replayed=not reservation.claimed)
 
     def create(
         self,
@@ -209,21 +227,26 @@ class LocalRunManager:
         audit_time: str,
         idempotency_key: str | None,
         wait: bool,
-    ) -> dict[str, object]:
+        actor: str,
+    ) -> Created:
         """Queue the run for the daemon that serves this root. With no daemon
         there is no owner, so the run is refused and nothing is stored."""
         self._require_daemon()
-        run = self._reserve_run(
+        created = self._reserve_run(
             repo=repo,
             agent=agent,
             worker=worker,
             prompt=prompt,
             audit_time=audit_time,
             idempotency_key=idempotency_key,
+            actor=actor,
         )
         if wait:
-            return self._wait_for_settle(str(run["run_id"]))
-        return run
+            return Created(
+                run=self._wait_for_settle(str(created.run["run_id"])),
+                replayed=created.replayed,
+            )
+        return created
 
     def queue_turn(
         self,
@@ -233,11 +256,17 @@ class LocalRunManager:
         prompt: str,
         audit_time: str,
         wait: bool,
+        actor: str,
         idempotency_key: str | None = None,
+        check_state: Callable[[RunState], None] | None = None,
     ) -> dict[str, object]:
         """Queue one more turn of a run for the daemon that serves this root.
         With no daemon nothing would ever claim the turn, so it is refused and
-        nothing is stored."""
+        nothing is stored.
+
+        `check_state` is asked about the run the write transaction read, before
+        that transaction writes anything.
+        """
         if not valid_run_id(run_id):
             raise RunError("invalid_run_id", "run id is invalid")
         if self._inspect_daemon_lock() is not LockState.HELD:
@@ -257,7 +286,9 @@ class LocalRunManager:
                 run_id=run_id,
                 prompt=prompt,
                 idempotency_key=idempotency_key,
+                actor=actor,
             ),
+            check_state=check_state,
         )
         if wait:
             return self._wait_for_settle(run_id)
@@ -269,12 +300,21 @@ class LocalRunManager:
         run_id: str,
         prompt: str,
         audit_time: str,
+        wait: bool,
+        actor: str,
         idempotency_key: str | None = None,
     ) -> dict[str, object]:
-        """Store a steer of the running turn and wait for the worker's answer.
-        Only a delivered steer is a result; with no daemon nothing would ever
-        send it, so it is refused and nothing is stored. A replayed steer
-        waits the same way and ends by the state its own steer reached."""
+        """Store a steer of the running turn.
+
+        With `wait` only a delivered steer is a result, which is what the
+        command line reports; a replayed steer waits the same way and ends by
+        the state its own steer reached. Without it the answer is the steer
+        this transaction committed, so a remote caller learns the rest from
+        the run's events instead of holding a request open.
+
+        With no daemon nothing would ever send the steer, so it is refused and
+        nothing is stored.
+        """
         if not valid_run_id(run_id):
             raise RunError("invalid_run_id", "run id is invalid")
         if self._inspect_daemon_lock() is not LockState.HELD:
@@ -293,8 +333,11 @@ class LocalRunManager:
                 run_id=run_id,
                 prompt=prompt,
                 idempotency_key=idempotency_key,
+                actor=actor,
             ),
         )
+        if not wait:
+            return stored
         seq = int(stored["steer"]["seq"])  # type: ignore[index]
         deadline = time.monotonic() + STEER_WAIT_TIMEOUT_SECONDS
         while True:
@@ -327,11 +370,17 @@ class LocalRunManager:
                 )
             time.sleep(STEER_POLL_SECONDS)
 
-    def interrupt(self, run_id: str, *, audit_time: str) -> dict[str, object]:
-        """Ask the active turn to end and wait for it to settle. Only a turn
-        that settles interrupted is a result; any other end is the code that
-        outranked the interrupt. With no daemon nothing would ever send it,
-        so it is refused and nothing is stored."""
+    def interrupt(
+        self, run_id: str, *, audit_time: str, wait: bool
+    ) -> dict[str, object]:
+        """Ask the active turn to end.
+
+        With `wait` only a turn that settles interrupted is a result, and any
+        other end is the code that outranked the interrupt. Without it the
+        answer is the turn as this request left it, which is interrupting.
+        With no daemon nothing would ever send it, so it is refused and
+        nothing is stored.
+        """
         if not valid_run_id(run_id):
             raise RunError("invalid_run_id", "run id is invalid")
         if self._inspect_daemon_lock() is not LockState.HELD:
@@ -343,6 +392,8 @@ class LocalRunManager:
         seq = self.store.request_interrupt(
             run_id=run_id, requested_at=_MonotonicClock(audit_time).now()
         )
+        if not wait:
+            return {"run_id": run_id, "turn": self.store.read_turn(run_id, seq)}
         deadline = time.monotonic() + INTERRUPT_WAIT_TIMEOUT_SECONDS
         while True:
             # Probe before the read: a daemon that settles the turn and then
@@ -419,7 +470,10 @@ class LocalRunManager:
                 )
             time.sleep(CREATE_WAIT_POLL_SECONDS)
 
-    def stop(self, run_id: str) -> dict[str, object]:
+    def stop(self, run_id: str, *, wait: bool) -> dict[str, object]:
+        """Ask the run to stop. With `wait` the answer is the settled run, as
+        the command line reports it. Without it the answer is the run as this
+        request left it: stopping, or already settled."""
         if not valid_run_id(run_id):
             raise RunError("invalid_run_id", "run id is invalid")
         request = self.store.request_stop(
@@ -433,6 +487,8 @@ class LocalRunManager:
                     run_id=run_id,
                 )
             return request.settled_run
+        if not wait:
+            return self.store.read_run_for_stop(run_id)[0]
 
         deadline = time.monotonic() + STOP_WAIT_TIMEOUT_SECONDS
         while True:
@@ -500,11 +556,6 @@ class LocalRunManager:
                     state=state,
                 )
             time.sleep(STOP_POLL_INTERVAL_SECONDS)
-
-    def list_runs(
-        self, *, repo: str | None, state: str | None
-    ) -> list[dict[str, object]]:
-        return self.store.list_runs(repo=repo, state=state)
 
     def show(self, run_id: str) -> dict[str, object]:
         if not valid_run_id(run_id):

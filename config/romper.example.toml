@@ -31,6 +31,13 @@ mcp = 8782
 mcp_https = 8443
 # Protected loopback port for /romper/ browser pages.
 web = 8783
+# Reserved for the coding run service. Nothing listens on it: the service's
+# only door is a root-private Unix socket. The number is reserved so no
+# display stream takes it and the firewall already protects it.
+runs = 8786
+# Dedicated Tailscale HTTPS port for coding runs. It must be unused by other
+# Serve entries.
+runs_https = 8445
 # Ports reserved only when fast_lane.enabled is true.
 # fast_stream = 8784  # loopback TCP
 # fast_https = 8444   # Tailscale Serve HTTPS
@@ -69,6 +76,10 @@ install = "all"
 # Optional coding runs. A turn that runs longer than turn_timeout minutes (1 to
 # 1440, 120 when unset) is interrupted, and the turns queued behind it are
 # cancelled.
+# With a repository approved below, the run service also answers on the tailnet
+# at ports.runs_https, through a socket only root can reach. The tokens that
+# reach it are not settings: make one in a private terminal with
+# [host] sudo romper run token add NAME --scope LIST --repo LIST.
 # [runs]
 # turn_timeout = 120
 #
@@ -110,3 +121,21 @@ install = "all"
 # worker = "fixture"
 # binary = "/opt/codex/codex"
 # binary_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+# Where romper posts a signed request for each run event you asked for. One
+# destination, https only, with a host and no query or fragment. Each request
+# carries one event, the timestamp it was signed at, and a stable delivery id
+# a receiver can use to discard a repeat. Sign the key first with
+# [host] sudo romper run webhook key rotate, which prints it once: without a
+# key and a url nothing is queued at all.
+# events defaults to the three below. Any of the twelve run event types is
+# allowed, and the others are for a receiver that wants every step; a client
+# that wants detail reads the run's event stream instead.
+# allow_addresses is your opt-in for a destination that is not on the public
+# internet: without it a destination that resolves to a private, loopback,
+# link-local or tailnet address is refused before a socket is opened, and the
+# refusal is recorded in the outbox.
+# [runs.webhooks]
+# url = "https://hooks.example.com/romper"
+# events = ["run.queued", "run.started", "run.finished"]
+# allow_addresses = []

@@ -1,6 +1,7 @@
 import configparser
 import hashlib
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -68,7 +69,21 @@ id() {
 }
 systemctl() {
   printf 'systemctl %s\n' "$*" >> "$T/calls"
+  # What systemd and the daemon do together on a start: the runtime directory
+  # appears, and the daemon binds its socket inside it.
+  if [[ $1 == restart && ! -e $T/no-socket ]]; then
+    mkdir -p "$T/runtime/romper-runs"
+    : > "$T/runtime-by-stub"
+    python3 -c 'import socket, sys
+sock = socket.socket(socket.AF_UNIX)
+sock.bind(sys.argv[1])' "$T/runtime/romper-runs/http.sock"
+  fi
   [[ $1 != is-active ]] || [[ -e $T/active ]]
+}
+# The readiness probe's own answer, as curl prints it.
+curl() {
+  printf 'curl %s\n' "$*" >> "$T/calls"
+  cat "$T/http-code"
 }
 sleep() { printf 'sleep\n' >> "$T/calls"; }
 """
@@ -113,6 +128,8 @@ def run_installer(
     loaded_profile: bool = False,
     loaded_hash: str | None = None,
     profiles_readable: bool = True,
+    http_code: str = "401",
+    socket: bool = True,
 ) -> subprocess.CompletedProcess:
     remote = tmp_path / "remote"
     remote.mkdir(exist_ok=True)
@@ -143,8 +160,20 @@ def run_installer(
         (tmp_path / "active").touch()
     if listing:
         (tmp_path / "listing").touch()
-    # The MCP step creates /var/log/romper before this one runs.
+    (tmp_path / "http-code").write_text(http_code)
+    if not socket:
+        (tmp_path / "no-socket").touch()
+    # systemd removes the runtime directory when the service stops, and
+    # install.sh stops an earlier daemon before this step runs, so a directory
+    # an earlier run of this harness left behind is gone by the next one. A
+    # directory a test planted itself carries no marker and stays.
+    if (tmp_path / "runtime-by-stub").exists():
+        shutil.rmtree(tmp_path / "runtime", ignore_errors=True)
+        (tmp_path / "runtime-by-stub").unlink()
+    # The MCP step creates /var/log/romper and /etc/romper/secrets before
+    # this one runs.
     (tmp_path / "varlog").mkdir(exist_ok=True)
+    (tmp_path / "etc" / "secrets").mkdir(parents=True, exist_ok=True)
     # The kernel's list of loaded AppArmor profiles, in its own format: the
     # name, then the mode in brackets.
     profiles = tmp_path / "profiles"
@@ -178,6 +207,10 @@ def run_installer(
             "audit=/var/log/romper/runs-audit.jsonl",
             f"audit={tmp_path}/varlog/runs-audit.jsonl",
         )
+        .replace(
+            "tokens=/etc/romper/secrets/runs-tokens",
+            f"tokens={tmp_path}/etc/secrets/runs-tokens",
+        )
         .replace("romper=/opt/romper/bin/romper", f"romper={romper}")
         .replace("bwrap=/usr/bin/bwrap", f"bwrap={bwrap}")
         .replace(
@@ -199,6 +232,7 @@ def run_installer(
         line for line in program.splitlines() if not line.lstrip().startswith("#")
     )
     for outside in (
+        "/etc/romper",
         "/opt/romper",
         "/usr/bin/bwrap",
         "/var/lib/romper",
@@ -239,7 +273,9 @@ def test_runs_install_creates_traverse_only_owned_state_and_waits_for_ready(tmp_
     # The service starts, then the step waits for it to be active, and only
     # then asks the daemon itself for the run list.
     ordered = [
-        line for line in recorded if line.startswith(("unit ", "systemctl ", "romper "))
+        line
+        for line in recorded
+        if line.startswith(("unit ", "systemctl ", "romper ", "curl "))
     ]
     assert ordered == [
         "unit romper-runs.service",
@@ -247,7 +283,97 @@ def test_runs_install_creates_traverse_only_owned_state_and_waits_for_ready(tmp_
         "systemctl restart romper-runs.service",
         "systemctl is-active --quiet romper-runs.service",
         "romper run list --json",
+        probe(tmp_path),
+        "romper run serve enable",
     ]
+
+
+def test_runs_install_creates_and_records_the_run_token_store(tmp_path):
+    """Setup leaves the run token directory there, empty, and recorded.
+
+    `romper run token add` makes the directory itself on a host that has
+    none, with the same owner and mode, but no ownership record then covers
+    it, and the uninstaller and the host comparator both read that record to
+    tell what romper made.
+    """
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    tokens = tmp_path / "etc" / "secrets" / "runs-tokens"
+    assert tokens.is_dir() and not tokens.is_symlink()
+    assert oct(tokens.stat().st_mode & 0o777) == "0o700"
+    assert sorted(path.name for path in tokens.iterdir()) == []
+    assert str(tokens) in (tmp_path / "owned").read_text().splitlines()
+    assert f"install root:root -d -m 0700 {tokens}" in calls(tmp_path)
+
+
+def test_runs_install_refuses_a_token_store_romper_did_not_create(tmp_path):
+    """A directory at that path with no record of romper's is somebody
+    else's, and setup refuses rather than take a bearer store over."""
+    tokens = tmp_path / "etc" / "secrets" / "runs-tokens"
+    tokens.mkdir(parents=True)
+    tokens.chmod(0o700)
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 1
+    assert "romper did not create it" in result.stderr
+    assert str(tokens) not in (tmp_path / "owned").read_text().splitlines()
+
+
+def probe(tmp_path: Path) -> str:
+    """The readiness probe the step makes, as the curl stand-in records it."""
+    socket_path = tmp_path / "runtime" / "romper-runs" / "http.sock"
+    return (
+        "curl -s -o /dev/null -w %{http_code} --max-time 2 "
+        f"--unix-socket {socket_path} http://localhost/v1/runs"
+    )
+
+
+def test_installer_probes_the_unix_socket_for_401_before_it_publishes(tmp_path):
+    """Serve is published only after the exact socket it targets has answered.
+
+    The probe is the socket's own, not a loopback request: nothing listens on
+    a port, and what Serve will reach is the socket. A 401 is the whole of a
+    healthy answer, because the gate refuses an unauthenticated request before
+    any route runs.
+    """
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    recorded = calls(tmp_path)
+    assert recorded.index(probe(tmp_path)) < recorded.index("romper run serve enable")
+    assert recorded.count("romper run serve enable") == 1
+
+
+@pytest.mark.parametrize(
+    ("kind", "arguments"),
+    [
+        ("another status", {"http_code": "200"}),
+        ("no answer at all", {"http_code": "000"}),
+        ("no socket", {"socket": False}),
+    ],
+)
+def test_installer_publishes_nothing_when_the_socket_does_not_answer(
+    tmp_path, kind, arguments
+):
+    result = run_installer(tmp_path, **arguments)
+
+    assert result.returncode == 1, kind
+    assert "run service" in result.stderr, result.stderr
+    assert not any("serve enable" in line for line in calls(tmp_path)), kind
+
+
+def test_uninstall_removes_the_recorded_runs_serve_entry():
+    """Uninstall takes romper's own Serve entry down, beside the MCP one."""
+    text = UNINSTALL.read_text()
+
+    assert "if [[ -f $ETC/runs-serve.json ]]; then" in text
+    branch = text.split("if [[ -f $ETC/runs-serve.json ]]; then", 1)[1].split(
+        "\nfi\n", 1
+    )[0]
+    assert "[[ -x /opt/romper/bin/romper ]] ||" in branch
+    assert "/opt/romper/bin/romper run serve disable" in branch
 
 
 def test_runs_install_is_safe_to_run_again(tmp_path):

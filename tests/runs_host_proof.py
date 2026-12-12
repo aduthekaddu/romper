@@ -105,6 +105,28 @@ EGRESS_REACHED = {"public-name": "resolved", "public-tls": "handshake"}
 # writable-set targets. A way out is the launch that mounts an `/etc`, so the
 # mode of a directory bubblewrap made is read back here.
 EGRESS_TARGETS = len(EGRESS)
+# 3D's run service: the socket a remote client reaches, the directory systemd
+# makes for it, the two secret stores beside the run credentials, the record of
+# the owned Serve entry, and the two port numbers. Every one of these is
+# written out here, as the paths above are: this file reads the host back
+# without importing romper, so a path romper changed shows up as a failure
+# rather than following the change.
+RUN_SERVICE_RUNTIME = "/run/romper-runs"
+RUN_SERVICE_SOCKET = f"{RUN_SERVICE_RUNTIME}/http.sock"
+RUN_TOKENS_DIR = "/etc/romper/secrets/runs-tokens"
+RUN_SERVE_RECORD = "/etc/romper/runs-serve.json"
+RUN_SERVE_TARGET = f"unix:{RUN_SERVICE_SOCKET}"
+# Reserved and unused: nothing listens on it, and the firewall table carries it
+# so no other program takes it.
+RUN_RESERVED_PORT = 8786
+# The Serve entry's HTTPS port. Tailscale listens on it, on the tailnet
+# addresses alone.
+RUN_PUBLISHED_PORT = 8445
+# What the store's schema version is at 3D.
+RUN_STORE_VERSION = 3
+# What the service answers a request with no bearer, which is the only
+# readiness a remote client's door has.
+RUN_UNAUTHORIZED = "401"
 
 
 class Host:
@@ -226,6 +248,104 @@ rows = conn.execute(
 ).fetchall()
 print(json.dumps([dict(row) for row in rows]))
 """
+
+
+STORE_VERSION = """
+import json, sqlite3
+uri = "file:{db}?mode=ro"
+conn = sqlite3.connect(uri, uri=True)
+print(json.dumps(conn.execute("PRAGMA user_version").fetchone()[0]))
+"""
+
+TAILNET_ADDRESSES = """
+import json, subprocess
+shown = subprocess.run(
+    ["/usr/bin/tailscale", "ip"], capture_output=True, text=True, check=True
+)
+print(json.dumps(sorted(line.strip() for line in shown.stdout.split() if line.strip())))
+"""
+
+TAILNET_NAME = """
+import json, subprocess
+shown = subprocess.run(
+    ["/usr/bin/tailscale", "status", "--json"],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+self = json.loads(shown.stdout).get("Self") or {}
+print(json.dumps(str(self.get("DNSName") or "").rstrip(".")))
+"""
+
+
+def store_version(host: Host, label: str) -> object:
+    return host.py(label, STORE_VERSION.format(db=f"{RUNS_DIR}/runs.sqlite3"))
+
+
+def tailnet_addresses(host: Host, label: str) -> list[str]:
+    answer = host.py(label, TAILNET_ADDRESSES)
+    assert isinstance(answer, list)
+    return [str(address) for address in answer]
+
+
+def tailnet_name(host: Host, label: str) -> str:
+    """This host's own tailnet name, from Tailscale rather than from any file
+    romper wrote."""
+    answer = host.py(label, TAILNET_NAME)
+    assert isinstance(answer, str)
+    return answer
+
+
+def serve_record_verdict(record: object, hostname: str) -> tuple[bool, str]:
+    """2. The record of the owned Serve entry names this host's own tailnet
+    name, the published port and the run service's own socket. The name comes
+    from `tailscale status`, not from the record, so a record that names
+    another host fails. A record that names the desktop's socket, or another
+    port, is the wrong entry however well formed it is."""
+    if not isinstance(record, dict):
+        return False, f"record is {type(record).__name__}"
+    named = bool(hostname) and record.get("hostname") == hostname
+    passed = (
+        named
+        and record.get("port") == RUN_PUBLISHED_PORT
+        and record.get("target") == RUN_SERVE_TARGET
+    )
+    # The host's own tailnet name stays out of the printed detail.
+    return passed, (
+        f"named={named} port={record.get('port')!r} "
+        f"target={record.get('target')!r} keys={sorted(record)}"
+    )
+
+
+def service_listener_verdict(
+    listeners: list[str], tailnet: list[str]
+) -> tuple[bool, str]:
+    """2. O1 for the run service: nothing listens on the reserved port, and
+    every listener on the published port is Tailscale's, on a tailnet address
+    of this host. A wildcard address fails, because it answers off the
+    tailnet too."""
+    reserved = [line for line in listeners if line.endswith(f":{RUN_RESERVED_PORT}")]
+    published = [line for line in listeners if line.endswith(f":{RUN_PUBLISHED_PORT}")]
+
+    def address(line: str) -> str:
+        """The address of one `ss` line: "tcp ADDRESS:PORT", with an IPv6
+        address written in brackets and, for a socket bound to one interface,
+        that interface after the address. The address is the claim; the
+        interface beside it is not a second address.
+
+        The interface comes off first, because `ss` writes it after the
+        closing bracket, and the brackets after that, so either spelling
+        leaves the address alone. This is the order the Serve socket filter in
+        `tests/mcp_smoke.py` already reads.
+        """
+        return line.split(" ", 1)[1].rpartition(":")[0].split("%", 1)[0].strip("[]")
+
+    off_tailnet = [line for line in published if address(line) not in tailnet]
+    passed = not reserved and bool(published) and not off_tailnet
+    return passed, (
+        f"reserved={len(reserved)} published={len(published)} "
+        f"off_tailnet={len(off_tailnet)}"
+    )
 
 
 def owners(host: Host, label: str, paths: list[str]) -> dict[str, dict[str, object]]:
@@ -874,6 +994,129 @@ def check_restart_and_crash(proof: Proof, unrelated: str) -> None:
         )
 
 
+def check_run_service(proof: Proof, accounts: dict[str, int]) -> None:
+    """3D, steps 2 and 3 of the Level 3 plan: what setup made for the run
+    service, and that its door answers before any tailnet client is pointed at
+    it. Every claim is read back as root through a path romper did not write.
+
+    The steps that need a client of their own, over the tailnet or over MCP,
+    and the ones that need a token printed in a private terminal, are not here:
+    a readback cannot hold a bearer, and a refusal matrix proves nothing from
+    inside the host.
+    """
+    host = proof.host
+    paths = owners(
+        host,
+        "service-owners",
+        [
+            RUN_SERVICE_RUNTIME,
+            RUN_SERVICE_SOCKET,
+            RUN_TOKENS_DIR,
+            RUN_SERVE_RECORD,
+        ],
+    )
+    root = (accounts["root_uid"], accounts["root_gid"])
+    # Setup creates the token store, empty, so this reads it back where the
+    # plan's step 2 puts it, before any token is added.
+    for path, mode, kind in (
+        (RUN_SERVICE_RUNTIME, "0o700", "dir"),
+        (RUN_TOKENS_DIR, "0o700", "dir"),
+    ):
+        info = paths[path]
+        proof.check(
+            f"2: {path} is {mode} root:root and a directory",
+            (info.get("uid"), info.get("gid")) == root
+            and info.get("mode") == mode
+            and info.get(kind) is True
+            and info.get("link") is False,
+            f"{info}",
+        )
+    socket_info = paths[RUN_SERVICE_SOCKET]
+    proof.check(
+        f"2: {RUN_SERVICE_SOCKET} is a 0600 root:root socket",
+        (socket_info.get("uid"), socket_info.get("gid")) == root
+        and socket_info.get("mode") == "0o600"
+        and socket_info.get("dir") is False
+        and socket_info.get("link") is False
+        and host.sh(
+            "service-socket-kind",
+            f"test -S {RUN_SERVICE_SOCKET} && echo socket || echo other",
+        ).strip()
+        == "socket",
+        f"{socket_info}",
+    )
+
+    # A missing record is a failed check, not a proof that stopped early: the
+    # checks below say more about the host than this one does.
+    record = json.loads(
+        host.sh("serve-record", f"cat {RUN_SERVE_RECORD} 2>/dev/null || echo null")
+    )
+    passed, detail = serve_record_verdict(record, tailnet_name(host, "tailnet-name"))
+    proof.check(
+        f"2: {RUN_SERVE_RECORD} names this host, {RUN_PUBLISHED_PORT} and the "
+        "run service's socket",
+        passed,
+        detail,
+    )
+
+    proof.check(
+        f"2: {SERVICE} is active",
+        is_active(host.sh("service-active", f"systemctl is-active {SERVICE} || true")),
+        "",
+    )
+    version = store_version(host, "store-version")
+    proof.check(
+        f"2: the runs store is at schema v{RUN_STORE_VERSION}",
+        version == RUN_STORE_VERSION,
+        f"user_version={version!r}",
+    )
+    passed, detail = service_listener_verdict(
+        listeners(host, "service-listeners"),
+        tailnet_addresses(host, "tailnet-addresses"),
+    )
+    proof.check(
+        f"2: nothing listens on {RUN_RESERVED_PORT} and {RUN_PUBLISHED_PORT} "
+        "answers on the tailnet addresses alone",
+        passed,
+        detail,
+    )
+    ports = host.sh(
+        "firewall-ports",
+        f"nft list table inet romper | grep -c '\\b{RUN_RESERVED_PORT}\\b' || true",
+    ).strip()
+    proof.check(
+        f"2: the owned firewall table carries {RUN_RESERVED_PORT}",
+        ports not in ("0", ""),
+        f"matching lines={ports}",
+    )
+
+    status = host.sh(
+        "socket-401",
+        "curl -s -o /dev/null -w '%{http_code}' --unix-socket "
+        f"{RUN_SERVICE_SOCKET} http://localhost/v1/runs || true",
+    ).strip()
+    proof.check(
+        f"3: the socket answers a request with no bearer {RUN_UNAUTHORIZED}",
+        status == RUN_UNAUTHORIZED,
+        f"status={status!r}",
+    )
+    # The failure is the point, so the exit code is kept rather than let
+    # `set -e` end the script on it.
+    as_romper = host.sh(
+        "socket-denied",
+        "rc=0\n"
+        "answer=$(runuser -u romper -- curl -s -o /dev/null -w '%{http_code}' "
+        f"--unix-socket {RUN_SERVICE_SOCKET} http://localhost/v1/runs "
+        "2>/dev/null) || rc=$?\n"
+        'echo "code=${answer:-none} rc=$rc"',
+    ).strip()
+    proof.check(
+        "3: the romper account cannot open the socket at all",
+        f"code={RUN_UNAUTHORIZED}" not in as_romper and "rc=0" not in as_romper,
+        f"answer={as_romper!r}",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", nargs="?", help="the installed host to drive over SSH")
@@ -890,10 +1133,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="run C13's egress check instead of the 3B exit gate",
     )
+    parser.add_argument(
+        "--service",
+        action="store_true",
+        help="run 3D's run-service readback instead of the 3B exit gate",
+    )
     parsed = parser.parse_args(argv)
     if parsed.local == bool(parsed.host):
         parser.error("name a host or pass --local, not both")
-    if not parsed.egress and not parsed.unrelated_scope:
+    if parsed.egress and parsed.service:
+        parser.error("run one check at a time")
+    if not parsed.egress and not parsed.service and not parsed.unrelated_scope:
         parser.error("the exit gate needs --unrelated-scope")
 
     host = Host(None if parsed.local else parsed.host, parsed.out)
@@ -903,6 +1153,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if parsed.egress:
             check_worker_egress(proof)
+        elif parsed.service:
+            check_run_service(proof, accounts)
         else:
             check_completed_run(proof, accounts)
             check_live_worker(proof, accounts)

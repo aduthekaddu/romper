@@ -7,6 +7,7 @@ import os
 import stat
 from datetime import UTC, datetime
 
+from romper.runs import Caller
 from romper.runs.layout import AUDIT_FILE, RunsLayout
 
 MAX_BYTES = 10 * 1024 * 1024
@@ -123,12 +124,14 @@ class RunsAudit:
         repo: str,
         agent: str,
         prompt: str,
+        caller: Caller,
         idempotency_key: str | None = None,
     ) -> str:
         timestamp = datetime.now(UTC).isoformat()
         record: dict[str, object] = {
             "time": timestamp,
-            "actor": "local-cli",
+            "actor": caller.actor,
+            "transport": caller.transport.value,
             "action": "create",
             "outcome": "requested",
             "repo": repo,
@@ -147,11 +150,13 @@ class RunsAudit:
         agent: str,
         prompt: str,
         reason: str,
+        caller: Caller,
         idempotency_key: str | None = None,
     ) -> None:
         record: dict[str, object] = {
             "time": datetime.now(UTC).isoformat(),
-            "actor": "local-cli",
+            "actor": caller.actor,
+            "transport": caller.transport.value,
             "action": "create",
             "outcome": "denied",
             "reason": reason,
@@ -186,27 +191,34 @@ class RunsAudit:
         self,
         *,
         action: str,
-        run_id: str,
-        repo: str,
+        run_id: str | dict[str, int | str],
+        repo: str | None,
         prompt: str,
+        caller: Caller,
         idempotency_key: str | None = None,
         reason: str | None = None,
     ) -> str:
         """Record one more turn asked for on a run that already exists. The
         prompt is a digest, as in every record: the text stays in the store,
         and a replay key is a digest too. A `reason` names why the request was
-        denied before anything was stored."""
+        denied before anything was stored.
+
+        A request that named no run of this root has no repository to record
+        and the key is left out, and a run id the rules refuse is a caller's
+        own string, so it is recorded as a digest."""
         timestamp = datetime.now(UTC).isoformat()
         record: dict[str, object] = {
             "time": timestamp,
-            "actor": "local-cli",
+            "actor": caller.actor,
+            "transport": caller.transport.value,
             "action": action,
             "outcome": "requested" if reason is None else "denied",
         }
         if reason is not None:
             record["reason"] = reason
         record["run_id"] = run_id
-        record["repo"] = repo
+        if repo is not None:
+            record["repo"] = repo
         record["prompt"] = digest_text(prompt)
         if idempotency_key is not None:
             record["idempotency_key"] = _digest_key(idempotency_key)
@@ -234,44 +246,59 @@ class RunsAudit:
         )
         return timestamp
 
-    def record_control(self, *, action: str, run_id: str, repo: str) -> str:
-        """Record a stop or an interrupt of a run before it is asked for."""
+    def record_control(
+        self,
+        *,
+        action: str,
+        run_id: str | dict[str, int | str],
+        repo: str | None,
+        caller: Caller,
+        reason: str | None = None,
+    ) -> str:
+        """Record a stop or an interrupt of a run before it is asked for. A
+        `reason` names why the request was denied before anything happened.
+
+        The run id and the repository follow `record_turn`'s rules: a request
+        that named no run of this root records no repository, and a refused
+        run id is recorded as a digest."""
         if action not in ("stop", "interrupt"):
             raise ValueError("a control record names only stop or interrupt")
         timestamp = datetime.now(UTC).isoformat()
-        self.append(
-            {
-                "time": timestamp,
-                "actor": "local-cli",
-                "action": action,
-                "outcome": "requested",
-                "run_id": run_id,
-                "repo": repo,
-            }
-        )
+        record: dict[str, object] = {
+            "time": timestamp,
+            "actor": caller.actor,
+            "transport": caller.transport.value,
+            "action": action,
+            "outcome": "requested" if reason is None else "denied",
+        }
+        if reason is not None:
+            record["reason"] = reason
+        record["run_id"] = run_id
+        if repo is not None:
+            record["repo"] = repo
+        self.append(record)
         return timestamp
 
     def record_denied(
-        self, *, action: str, run_id: str, repo: str | None, reason: str
+        self, *, action: str, run_id: str, repo: str, reason: str, caller: Caller
     ) -> None:
         """Record that a request on an existing run was refused, with the code
         it was refused for.
 
-        Every refusal leaves a denial, whoever refused it. A request the store
-        refused has the request's own record before this one; one for a run
-        this host does not hold is refused before any request and names no
-        repository, because only the run it asked for could name one.
+        Every refusal leaves a denial, whoever refused it. A request the
+        manager refused has the request's own record before this one, and
+        names the repository of the run that record named.
         """
         if action not in MUTATING_ACTIONS:
             raise ValueError(f"a denial record names one of {sorted(MUTATING_ACTIONS)}")
         record: dict[str, object] = {
             "time": datetime.now(UTC).isoformat(),
-            "actor": "local-cli",
+            "actor": caller.actor,
+            "transport": caller.transport.value,
             "action": action,
             "outcome": "denied",
             "reason": reason,
             "run_id": run_id,
+            "repo": repo,
         }
-        if repo is not None:
-            record["repo"] = repo
         self.append(record)

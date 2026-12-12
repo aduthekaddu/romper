@@ -31,7 +31,13 @@ from test_runs_queue_e2e import (
 from test_runs_resume_e2e import P1, P2, _completed_run, _shown, _turn_rows
 from test_runs_steer_e2e import _logged_steers, _steer_rows
 
+from romper.runs import RunError
 from romper.runs.audit import digest_text
+from romper.runs.layout import RunsLayout
+from romper.runs.manager import _replay_key
+from romper.runs.store import LOCAL_CLI_ACTOR, RunStore
+from romper.runs.transitions import Action
+from romper.usage.model import utc_now
 
 pytest_plugins = ["test_runs_core_e2e"]
 
@@ -336,3 +342,55 @@ def test_a_message_without_a_key_stores_no_key_row(
         assert payload["turn"]["seq"] == seq, payload
     assert _key_rows(runs_env) == []
     assert _turn_seqs(runs_env, run_id) == [1, 2, 3]
+
+
+def test_a_replay_is_judged_on_the_state_its_own_transaction_read(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """A replay is answered only once its caller may still ask for it.
+
+    The key is looked up inside the write transaction, and `check_state` is
+    what a remote caller is judged by there, because the scope a turn needs
+    depends on the run's state and a run settles while a request is in
+    flight. So the check comes first: a token that has lost the scope the run
+    now needs is refused, where before it was handed the turn its key named.
+    """
+    _start(run_daemon, runs_env)
+    run_id = str(_completed_run(runs_env, P1)["run_id"])
+    first, queued = _keyed(runs_env, "resume", run_id, P2)
+    assert first.returncode == 0, _cli_output(first)
+    assert _settled(runs_env, run_id)["state"] == "completed"
+
+    layout = RunsLayout.local(runs_env.local_root)
+    asked: list[str] = []
+
+    def check_state(state: str) -> None:
+        asked.append(str(state))
+        raise RunError("insufficient_scope", "this token may not ask for that")
+
+    try:
+        with pytest.raises(RunError) as refusal:
+            RunStore(layout).queue_turn(
+                run_id=run_id,
+                action=Action.RESUME,
+                prompt=P2,
+                prompt_digest=digest_text(P2),
+                created_at=utc_now().isoformat(),
+                replay=_replay_key(
+                    action=Action.RESUME.value,
+                    run_id=run_id,
+                    prompt=P2,
+                    idempotency_key=KEY,
+                    actor=LOCAL_CLI_ACTOR,
+                ),
+                check_state=check_state,
+            )
+    finally:
+        layout.close()
+
+    assert refusal.value.code == "insufficient_scope"
+    assert asked == ["completed"], asked
+    # The refusal changed nothing: the key still names the one turn it did.
+    assert _turn_seqs(runs_env, run_id) == [1, 2]
+    assert len(_key_rows(runs_env)) == 1
+    assert _shown(runs_env, run_id)["turns"][-1]["seq"] == queued["turn"]["seq"]

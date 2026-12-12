@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import stat
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from romper.runs import (
     FIXTURE_WORKER,
+    LOCAL_CLI,
     THREAD_MISSING,
     WORKERS,
     RunError,
@@ -23,6 +25,8 @@ from romper.runs import (
     usage,
     valid_sha40,
     valid_thread_id,
+    wakeup,
+    webhooks,
 )
 from romper.runs.layout import DATABASE, RunsLayout, RunsMode
 from romper.runs.transitions import (
@@ -54,7 +58,8 @@ DRIVEN_TURN_SQL = """
     ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END, seq
     LIMIT 1
 """
-LOCAL_CLI_ACTOR = "local-cli"
+# The command line's actor, from the one place that names it.
+LOCAL_CLI_ACTOR = LOCAL_CLI.actor
 BUSY_TIMEOUT_MS = 10_000
 BUSY_RETRY_SECONDS = 10.0
 # The scrub step never blocks the daemon's poll loop: it retries on the next one.
@@ -66,7 +71,7 @@ ACTIVE_RUN_STATES = frozenset(transitions.ACTIVE_RUN_STATES)
 SETTLED_TURN_STATES = frozenset(TurnState) - frozenset(
     {TurnState.QUEUED, *transitions.ACTIVE_TURN_STATES}
 )
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 # The turn columns that hold what this turn has cost, in the ledger's order.
 USAGE_COUNT_COLUMNS = tuple(f"usage_{field}" for field in COUNT_FIELDS)
 USAGE_DUE_SQL = "state = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
@@ -75,6 +80,8 @@ EVENTS_DEFAULT_LIMIT = 100
 EVENTS_MAX_LIMIT = 1000
 # SQLite's largest INTEGER, so every accepted cursor binds as a query value.
 EVENTS_MAX_CURSOR = 2**63 - 1
+# The most runs one listing answers with, for every surface that lists them.
+RUNS_PAGE_LIMIT = 500
 
 CANONICAL_EVENT_TYPES = frozenset(
     {
@@ -240,6 +247,36 @@ V2_TABLE_STATEMENTS = (
     "INSERT OR IGNORE INTO store_scrub (id, pending) VALUES (1, 0)",
 )
 
+# v3's own tables: the outgoing webhook queue and, per run, how far the sweep
+# has read that run's events. `delivery` is identity("webhook", run_id, seq),
+# so a resend after a crash carries the id the first attempt carried, and the
+# unique key over (run_id, seq) keeps one event to one row. No column of an
+# older table changes, so this step is two tables and a version.
+V3_TABLE_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS webhook_cursor (
+        run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+        last_seq INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS webhook_outbox (
+        delivery TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        seq INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        state TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT,
+        response_status INTEGER,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        delivered_at TEXT,
+        UNIQUE (run_id, seq)
+    )
+    """,
+)
+
 # v1 kept the snapshot of its one turn on the run row. Each turn now owns its
 # own, so the upgrade copies the run's onto the turn it belongs to. A fresh
 # store holds no row, so the same statement changes nothing there.
@@ -254,6 +291,30 @@ V2_BACKFILL = """
         )
     WHERE revision_sha IS NULL AND tree_sha IS NULL
 """
+
+
+@dataclass(frozen=True)
+class RunsPage:
+    """One page of runs, and whether the store holds more of them."""
+
+    runs: list[dict[str, object]]
+    has_more: bool
+
+
+@dataclass(frozen=True)
+class StreamBatch:
+    """What an open event stream reads on one pass, in one snapshot.
+
+    The run's state and its events are read together, because a run's last
+    event and the state that settles it are written by one transaction: a
+    settled state with nothing after the cursor means the stream has seen the
+    whole run. `last_seq` is the run's own last event, which is what a client
+    that reconnects past the end is told.
+    """
+
+    state: str
+    last_seq: int
+    events: list[dict[str, object]]
 
 
 @dataclass(frozen=True)
@@ -1393,12 +1454,12 @@ def _require_preparable_version(conn: sqlite3.Connection) -> None:
     """Refuse a store the prepare step cannot bring to this version, before
     WAL changes the header of the file."""
     version, has_tables = _store_version(conn)
-    if version in (SCHEMA_VERSION, 1) or (version == 0 and not has_tables):
+    if version in MIGRATABLE_VERSIONS or (version == 0 and not has_tables):
         return
     raise _wrong_version(version)
 
 
-def _migrate_store(conn: sqlite3.Connection) -> None:
+def _migrate_to_v2(conn: sqlite3.Connection) -> None:
     """Bring a v1 store to v2: the columns it lacks, v2's own tables, and each
     v1 run's snapshot copied onto the turn it belongs to."""
     for table, columns in V2_COLUMNS.items():
@@ -1412,6 +1473,33 @@ def _migrate_store(conn: sqlite3.Connection) -> None:
     for statement in V2_TABLE_STATEMENTS:
         conn.execute(statement)
     conn.execute(V2_BACKFILL)
+
+
+def _migrate_to_v3(conn: sqlite3.Connection) -> None:
+    """Bring a v2 store to v3: the two webhook tables, and no row rewritten."""
+    for statement in V3_TABLE_STATEMENTS:
+        conn.execute(statement)
+
+
+# Each step and the version it lands on, in order. A store at a version below
+# one of these takes that step, so a v1 store and a v2 store share the last
+# leg, and one more version is one more row.
+MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
+    (2, _migrate_to_v2),
+    (3, _migrate_to_v3),
+)
+# The versions the prepare step can bring forward: the first schema, and every
+# version a step lands on.
+MIGRATABLE_VERSIONS = frozenset({1, *(version for version, _ in MIGRATIONS)})
+
+
+def _migrate_store(conn: sqlite3.Connection) -> None:
+    """Run every step this store still needs, inside the caller's
+    transaction."""
+    version, _ = _store_version(conn)
+    for target, step in MIGRATIONS:
+        if version < target:
+            step(conn)
 
 
 def _prepare_schema(conn: sqlite3.Connection) -> None:
@@ -1428,11 +1516,44 @@ def _prepare_schema(conn: sqlite3.Connection) -> None:
     if version == 0 and not has_tables:
         for statement in SCHEMA_V1_STATEMENTS:
             conn.execute(statement)
+        # The header still reads 0 until this transaction commits, and every
+        # step is above 0, so the fresh schema takes all of them.
         version = 1
-    if version != 1:
+    if version not in MIGRATABLE_VERSIONS:
         raise _wrong_version(version)
     _migrate_store(conn)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+# Which runs the write transaction on this thread has written an event for.
+# A transaction is one thread's, and a nested one is impossible (two write
+# transactions on one store from one thread would deadlock), so the set is
+# thread-local and the wakeups happen when the outermost one commits.
+class _Writing(threading.local):
+    """The set this thread's write transaction collects, or None outside
+    one."""
+
+    woken: set[str] | None = None
+
+
+_WRITING = _Writing()
+
+
+def _event_written(run_id: str) -> None:
+    if _WRITING.woken is not None:
+        _WRITING.woken.add(run_id)
+
+
+def _serialize_event(row: sqlite3.Row) -> dict[str, object]:
+    """One event as every surface prints it: the page, the stream and, from
+    D11, a webhook delivery. One builder, so they cannot differ."""
+    return {
+        "seq": int(row["seq"]),
+        "turn_id": row["turn_id"],
+        "type": row["type"],
+        "created_at": row["created_at"],
+        "payload": json.loads(row["payload_json"]),
+    }
 
 
 def _insert_event(
@@ -1446,6 +1567,7 @@ def _insert_event(
 ) -> int:
     if event_type not in CANONICAL_EVENT_TYPES:
         raise ValueError(f"unsupported canonical event type: {event_type}")
+    _event_written(run_id)
     row = conn.execute(
         "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM events WHERE run_id = ?",
         (run_id,),
@@ -1480,6 +1602,28 @@ class RunStore:
 
     @contextmanager
     def _write_tx(self, *, prepare: bool = False) -> Iterator[sqlite3.Connection]:
+        """One write transaction, and the wakeup its commit owes a stream.
+
+        An open event stream reads its events from this store, so a wakeup
+        before the commit would show it nothing and a wakeup after a rollback
+        would be about events that do not exist. Both are avoided by waking
+        the run's streams here, once the transaction this thread opened has
+        committed. A process with no stream open does nothing but drop the
+        set.
+        """
+        woken: set[str] = set()
+        outer = _WRITING.woken
+        _WRITING.woken = woken
+        try:
+            with self._transaction(prepare=prepare) as conn:
+                yield conn
+        finally:
+            _WRITING.woken = outer
+        for run_id in sorted(woken):
+            wakeup.notify(run_id)
+
+    @contextmanager
+    def _transaction(self, *, prepare: bool = False) -> Iterator[sqlite3.Connection]:
         """One write transaction on this root's store.
 
         Only the prepare step creates the state directory and the database
@@ -1765,6 +1909,7 @@ class RunStore:
         prompt_digest: dict[str, int | str],
         created_at: str,
         replay: MessageKey | None = None,
+        check_state: Callable[[RunState], None] | None = None,
     ) -> dict[str, object]:
         """Queue another turn of this run, for `message` or `resume`.
 
@@ -1772,18 +1917,27 @@ class RunStore:
         may only start after a restart. It is cleared the moment the turn
         stops waiting (W1).
 
-        With a replay key the key decides before the run's state does: an
+        With a replay key the key decides before the run's state rules do: an
         identical request returns the turn it queued and queues nothing more,
         and any other request that carries the key is refused.
+
+        `check_state` is asked about the state this transaction read, before
+        the key is looked up and before anything is written. It raises to
+        refuse, and the transaction then writes nothing: it is where a caller
+        judges a run that has changed since the request read it. It comes
+        before the key because the scope a turn needs depends on the run's
+        state, so a key may not outlive the scope its holder has lost.
         """
         if replay is not None:
             _validate_idempotency_claim(replay.key, replay.request_sha256)
         with self._write_tx() as conn:
+            view = _read_view(conn, run_id)
+            if check_state is not None and view.state is not None:
+                check_state(view.state)
             if replay is not None:
                 replayed_seq = _lookup_message_key(conn, run_id=run_id, replay=replay)
                 if replayed_seq is not None:
                     return _queued_turn(conn, run_id=run_id, seq=replayed_seq)
-            view = _read_view(conn, run_id)
             outcome = transitions.apply(view, transitions.TurnQueued(action=action))
             if isinstance(outcome, Refusal):
                 raise RunError(outcome.code, outcome.message, run_id=run_id)
@@ -2502,6 +2656,223 @@ class RunStore:
                 ),
             )
 
+    def sweep_webhooks(
+        self, *, types: frozenset[str], at: str, settled_since: str, limit: int
+    ) -> int:
+        """Queue every event of a run worth looking at that the policy accepts
+        and no earlier pass has queued, and answer with how many rows this
+        pass added.
+
+        One transaction. It reads `events`, so an event a command-line process
+        committed is queued beside the daemon's own: who wrote the event does
+        not matter. `seq` is per run, monotonic and never reused, so a cursor
+        row cannot skip an event or read one twice.
+
+        A run's cursor row is dropped once the run has settled and fallen out
+        of the window this sweep reads, which is the first moment no later
+        event can arrive for it. Dropping it earlier would make the next pass
+        read the run from its first event again.
+        """
+        active = ",".join("?" * len(transitions.ACTIVE_RUN_STATES))
+        states = tuple(str(state) for state in sorted(transitions.ACTIVE_RUN_STATES))
+        queued = 0
+        with self._write_tx() as conn:
+            conn.execute(
+                f"""
+                DELETE FROM webhook_cursor WHERE run_id IN (
+                    SELECT run_id FROM runs
+                    WHERE state NOT IN ({active})
+                      AND (finished_at IS NULL OR finished_at < ?)
+                )
+                """,
+                (*states, settled_since),
+            )
+            rows = conn.execute(
+                f"""
+                SELECT run_id, repo FROM runs
+                WHERE state IN ({active})
+                   OR (finished_at IS NOT NULL AND finished_at >= ?)
+                ORDER BY run_id
+                """,
+                (*states, settled_since),
+            ).fetchall()
+            for run in rows:
+                run_id = str(run["run_id"])
+                cursor = conn.execute(
+                    "SELECT last_seq FROM webhook_cursor WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                last_seq = 0 if cursor is None else int(cursor["last_seq"])
+                events = conn.execute(
+                    """
+                    SELECT seq, type FROM events
+                    WHERE run_id = ? AND seq > ? ORDER BY seq LIMIT ?
+                    """,
+                    (run_id, last_seq, limit),
+                ).fetchall()
+                if not events:
+                    continue
+                for event in events:
+                    if str(event["type"]) not in types:
+                        continue
+                    seq = int(event["seq"])
+                    added = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO webhook_outbox (
+                            delivery, run_id, seq, type, state, attempts,
+                            next_attempt_at, created_at
+                        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+                        """,
+                        (
+                            webhooks.delivery_id(run_id, seq),
+                            run_id,
+                            seq,
+                            str(event["type"]),
+                            webhooks.PENDING,
+                            at,
+                            at,
+                        ),
+                    )
+                    queued += added.rowcount
+                conn.execute(
+                    """
+                    INSERT INTO webhook_cursor (run_id, last_seq) VALUES (?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET last_seq = excluded.last_seq
+                    """,
+                    (run_id, int(events[-1]["seq"])),
+                )
+        return queued
+
+    def read_due_webhooks(self, *, at: str, limit: int) -> list[webhooks.Delivery]:
+        """The pending rows that may be sent now, oldest first, each with the
+        event it carries. The event is read here, so a sender builds a body
+        without a second read of the store."""
+        try:
+            with self._read_conn() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT outbox.delivery AS delivery, outbox.run_id AS run_id,
+                           outbox.seq AS seq, outbox.type AS type,
+                           outbox.attempts AS attempts, runs.repo AS repo,
+                           events.turn_id AS turn_id,
+                           events.created_at AS created_at,
+                           events.payload_json AS payload_json
+                    FROM webhook_outbox AS outbox
+                    JOIN runs ON runs.run_id = outbox.run_id
+                    JOIN events ON events.run_id = outbox.run_id
+                                AND events.seq = outbox.seq
+                    WHERE outbox.state = ?
+                      AND (outbox.next_attempt_at IS NULL
+                           OR outbox.next_attempt_at <= ?)
+                    ORDER BY outbox.rowid LIMIT ?
+                    """,
+                    (webhooks.PENDING, at, limit),
+                ).fetchall()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        return [
+            webhooks.Delivery(
+                delivery=str(row["delivery"]),
+                run_id=str(row["run_id"]),
+                repo=str(row["repo"]),
+                seq=int(row["seq"]),
+                type=str(row["type"]),
+                attempts=int(row["attempts"]),
+                event=_serialize_event(row),
+            )
+            for row in rows
+        ]
+
+    def start_webhook_attempt(self, *, delivery: str, at: str) -> int | None:
+        """Count an attempt on this row and say when the next one may run, and
+        answer with the count. None means another pass has already settled the
+        row, so this one must not send it.
+
+        The count and the backoff go in before the send, as the usage outbox
+        does, so a send that never returns still leaves the row waiting."""
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT attempts FROM webhook_outbox WHERE delivery = ? AND state = ?",
+                (delivery, webhooks.PENDING),
+            ).fetchone()
+            if row is None:
+                return None
+            attempts = int(row["attempts"]) + 1
+            conn.execute(
+                """
+                UPDATE webhook_outbox SET attempts = ?, next_attempt_at = ?
+                WHERE delivery = ? AND state = ?
+                """,
+                (
+                    attempts,
+                    webhooks.next_attempt(at, attempts),
+                    delivery,
+                    webhooks.PENDING,
+                ),
+            )
+            return attempts
+
+    def mark_webhook_delivered(self, *, delivery: str, at: str, status: int) -> None:
+        """The destination took this delivery. Guarded on pending, so a row
+        another pass has settled keeps what it holds."""
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE webhook_outbox
+                SET state = ?, delivered_at = ?, next_attempt_at = NULL,
+                    response_status = ?, reason = NULL
+                WHERE delivery = ? AND state = ?
+                """,
+                (webhooks.DELIVERED, at, status, delivery, webhooks.PENDING),
+            )
+
+    def fail_webhook(
+        self, *, delivery: str, reason: str, status: int | None = None
+    ) -> None:
+        """This delivery will not be made. Fail closed means it is recorded
+        rather than dropped, so `run webhook status` can say what happened.
+        `delivered_at` stays empty: nothing was delivered."""
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE webhook_outbox
+                SET state = ?, reason = ?, response_status = ?,
+                    next_attempt_at = NULL
+                WHERE delivery = ? AND state = ?
+                """,
+                (webhooks.FAILED, reason, status, delivery, webhooks.PENDING),
+            )
+
+    def webhook_summary(self) -> dict[str, object]:
+        """How the outbox stands, for `run webhook status`: the count of each
+        state and the reason the last failure recorded. No URL, no key, no
+        path."""
+        try:
+            with self._read_conn() as conn:
+                counts = conn.execute(
+                    "SELECT state, COUNT(*) AS rows FROM webhook_outbox GROUP BY state"
+                ).fetchall()
+                last = conn.execute(
+                    """
+                    SELECT reason FROM webhook_outbox
+                    WHERE state = ? AND reason IS NOT NULL
+                    ORDER BY rowid DESC LIMIT 1
+                    """,
+                    (webhooks.FAILED,),
+                ).fetchone()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        states = {str(row["state"]): int(row["rows"]) for row in counts}
+        return {
+            "pending": states.get(webhooks.PENDING, 0),
+            "delivered": states.get(webhooks.DELIVERED, 0),
+            "failed": states.get(webhooks.FAILED, 0),
+            "last_reason": None if last is None else str(last["reason"]),
+        }
+
     def settle_background_run(
         self,
         *,
@@ -2818,22 +3189,40 @@ class RunStore:
                 before_commit(outcome.run_state, reason)
 
     def list_runs(
-        self, *, repo: str | None, state: str | None
-    ) -> list[dict[str, object]]:
+        self,
+        *,
+        repo: str | None,
+        state: str | None,
+        repos: frozenset[str] | None = None,
+        limit: int = RUNS_PAGE_LIMIT,
+    ) -> RunsPage:
+        """One page of runs, newest first.
+
+        `repos` is the set of repositories the caller may see at all, filtered
+        in SQL so a run of another repository is never read, let alone served.
+        `repo` is the caller's own filter inside that set. The page holds at
+        most `limit` runs and says whether the store has more, so the command
+        line and a route truncate alike instead of one of them silently
+        dropping the rest.
+        """
+        sql = [
+            "SELECT * FROM runs",
+            "WHERE (? IS NULL OR repo = ?) AND (? IS NULL OR state = ?)",
+        ]
+        parameters: list[object] = [repo, repo, state, state]
+        if repos is not None:
+            allowed = sorted(repos)
+            names = ",".join("?" * len(allowed))
+            sql.append(f"AND repo IN ({names})" if allowed else "AND 0")
+            parameters.extend(allowed)
+        sql.append("ORDER BY created_at DESC, run_id DESC LIMIT ?")
+        parameters.append(limit + 1)
         try:
             with self._read_conn() as conn:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM runs
-                    WHERE (:repo IS NULL OR repo = :repo)
-                      AND (:state IS NULL OR state = :state)
-                    ORDER BY created_at DESC, run_id DESC
-                    """,
-                    {"repo": repo, "state": state},
-                ).fetchall()
+                rows = conn.execute(" ".join(sql), parameters).fetchall()
         except sqlite3.OperationalError as error:
             if "no such table" in str(error).lower():
-                return []
+                return RunsPage(runs=[], has_more=False)
             raise RunError(
                 "store_unavailable", "runs database could not be read"
             ) from None
@@ -2841,7 +3230,10 @@ class RunStore:
             raise RunError(
                 "store_unavailable", "runs database could not be read"
             ) from None
-        return [_serialize_run(row) for row in rows]
+        return RunsPage(
+            runs=[_serialize_run(row) for row in rows[:limit]],
+            has_more=len(rows) > limit,
+        )
 
     def show_run(self, run_id: str) -> dict[str, object]:
         row, turns, events = self._read_run(
@@ -2953,14 +3345,52 @@ class RunStore:
                 _serialize_turn(turn, steers.get(int(turn["turn_id"]), []))
                 for turn in turn_rows
             ],
-            [
-                {
-                    "seq": int(event["seq"]),
-                    "turn_id": event["turn_id"],
-                    "type": event["type"],
-                    "created_at": event["created_at"],
-                    "payload": json.loads(event["payload_json"]),
-                }
-                for event in event_rows
-            ],
+            [_serialize_event(event) for event in event_rows],
+        )
+
+    def stream_batch(self, run_id: str, *, after_seq: int, limit: int) -> StreamBatch:
+        """One pass of an open event stream: the run's state, its last event's
+        seq, and at most `limit` events after the cursor, in seq order.
+
+        The events are the page's own objects, built by the same function, so
+        a stream and a page cannot drift apart. A stream never reads from a
+        queue of what another writer announced: every frame it sends comes
+        from this query, so concurrent producers can neither reorder an event
+        nor hide one.
+        """
+        if not _whole_number_in(after_seq, 0, EVENTS_MAX_CURSOR):
+            raise RunError(
+                "invalid_cursor",
+                f"after_seq must be a whole number from 0 to {EVENTS_MAX_CURSOR}",
+            )
+        try:
+            with self._read_conn() as conn:
+                row = conn.execute(
+                    "SELECT state FROM runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    raise RunError("run_not_found", "run was not found")
+                last = conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) AS last_seq FROM events "
+                    "WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
+                event_rows = conn.execute(
+                    """
+                    SELECT seq, turn_id, type, created_at, payload_json
+                    FROM events
+                    WHERE run_id = ? AND seq > ?
+                    ORDER BY seq ASC
+                    LIMIT ?
+                    """,
+                    (run_id, after_seq, limit),
+                ).fetchall()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        return StreamBatch(
+            state=str(row["state"]),
+            last_seq=int(last["last_seq"]),
+            events=[_serialize_event(event) for event in event_rows],
         )
