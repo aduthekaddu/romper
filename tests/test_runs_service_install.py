@@ -3,6 +3,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,19 @@ own() {
 }
 unit() { printf 'unit %s\n' "$*" >> "$T/calls"; }
 apt_install() { printf 'apt_install %s\n' "$*" >> "$T/calls"; }
+forget() {
+  printf 'forget %s\n' "$1" >> "$T/calls"
+  [[ ! -f $OWNED ]] || { grep -vxF "$1" "$OWNED" > "$T/kept" || true; }
+  [[ ! -f $T/kept ]] || mv "$T/kept" "$OWNED"
+}
+# The pinned install script, delivered only when a test put one at
+# $T/hermes-script. With none, the download fails the way it does on a host
+# that cannot reach the vendor, and the step is expected to leave no runtime.
+fetch() {
+  printf 'fetch %s %s\n' "$1" "$2" >> "$T/calls"
+  [[ -f $T/hermes-script ]] || die "could not download $1"
+  command install -m 0755 "$T/hermes-script" "$3"
+}
 put() {
   printf 'put %s %s %s\n' "${1##*/}" "$2" "$3" >> "$T/calls"
   command install -D -m "$3" "$1" "$2"
@@ -197,6 +211,14 @@ def run_installer(
             (held / "raw_sha256").write_text(f"{loaded_hash}\n")
         else:
             (held / "raw_sha256").unlink(missing_ok=True)
+    # The pinned Hermes recipe the runtime step reads. A test that builds the
+    # runtime writes its own recipe and install script under $T, as
+    # tests/test_runs_hermes_runtime_install.py does; every other test reads
+    # the recipe romper ships and leaves the download failing, which is the
+    # step's own no-runtime path.
+    hermes_catalog = tmp_path / "catalog" / "hermes.toml"
+    if not hermes_catalog.is_file():
+        hermes_catalog = ROOT / "catalog" / "hermes.toml"
     # No flag or environment variable moves a host path, so the test rewrites
     # the paths the step names and leaves the rest of it alone.
     assert INSTALLER.is_file(), f"{INSTALLER} does not exist"
@@ -223,6 +245,18 @@ def run_installer(
         )
         .replace("runtime=/run/romper-runs", f"runtime={tmp_path}/runtime/romper-runs")
         .replace(
+            "hermes_catalog=/opt/romper/share/catalog/hermes.toml",
+            f"hermes_catalog={hermes_catalog}",
+        )
+        .replace(
+            "hermes_runtimes=/opt/romper/apps/hermes-run",
+            f"hermes_runtimes={tmp_path}/apps/hermes-run",
+        )
+        .replace(
+            "romper_python=/opt/romper/tools/romper/bin/python",
+            f"romper_python={sys.executable}",
+        )
+        .replace(
             "profiles=/sys/kernel/security/apparmor/profiles",
             f"profiles={profiles}",
         )
@@ -247,7 +281,14 @@ def run_installer(
         assert outside not in code, f"the step still names {outside}"
     return subprocess.run(
         ["bash", "-c", program],
-        env=os.environ | {"T": str(tmp_path), "ROMPER_REMOTE": str(remote)},
+        env=os.environ
+        | {
+            "T": str(tmp_path),
+            "ROMPER_REMOTE": str(remote),
+            # The step makes a temporary directory of its own for the install
+            # script it downloads. Keep it inside the test's root.
+            "TMPDIR": str(tmp_path),
+        },
         capture_output=True,
         text=True,
         check=False,
@@ -696,13 +737,15 @@ def run_uninstall(
     stop_fails: bool = False,
     stays_active: bool = False,
     query_fails: bool = False,
+    ledger: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess:
     """Run uninstall.sh's removal phase, which starts after its ownership gate.
 
     The knobs are `run_wheel_install`'s: `load` is systemd's `LoadState`,
     `active` whether the daemon still runs, `stays_active` whether a stop
     leaves it running, and `query_fails` whether systemd answers the state
-    question at all.
+    question at all. `ledger` adds paths to the ownership ledger beside the
+    ones this harness records, for what a later step of setup created.
     """
     state = tmp_path / "lib" / "runs"
     state.mkdir(parents=True)
@@ -714,7 +757,15 @@ def run_uninstall(
     units.mkdir()
     (units / "romper-runs.service").write_text("[Unit]\n")
     (tmp_path / "owned").write_text(
-        f"{units}/romper-runs.service\n{state}\n{audit}\n",
+        "".join(
+            f"{line}\n"
+            for line in (
+                f"{units}/romper-runs.service",
+                str(state),
+                str(audit),
+                *ledger,
+            )
+        )
     )
     if active:
         (tmp_path / "active").touch()
