@@ -74,16 +74,19 @@ class FakeDisplays:
         self.runtime = root / "runtime"
         self.runtime.mkdir()
         self.uid = os.geteuid() if uid is None else uid
-        self.records: dict[str, display_module.DisplaySession] = {}
+        self.sessions: dict[str, display_module.DisplaySession] = {}
         self.calls: list[tuple[str, object]] = []
         self.sockets: list[socket_module.socket] = []
         self.on_start = None
+        # Whether `systemctl stop` refuses. The real manager raises before it
+        # removes the record, so a refused stop leaves the display held.
+        self.fail_stop = False
         # The invocation the display's unit is running, as systemd reports it.
         self.invocation = "b" * 32
 
     def reserve(self, *, kind, display=None, env=None):
         assert kind == display_module.RUN_KIND
-        number = 78 + len(self.records)
+        number = 78 + len(self.sessions)
         name = display or f":{number}"
         record = display_module.DisplaySession(
             name,
@@ -94,9 +97,12 @@ class FakeDisplays:
             secrets.token_hex(16),
             kind,
         )
-        self.records[name] = record
+        self.sessions[name] = record
         self.calls.append(("reserve", (name, env)))
         return record
+
+    def records(self, kind):
+        return [one for one in self.sessions.values() if one.kind == kind]
 
     def start_reserved(self, record):
         self.calls.append(("start", record.display))
@@ -119,7 +125,7 @@ class FakeDisplays:
         return True
 
     def stop(self, display, *, expected_generation=None, kind=None):
-        record = self.records.get(display)
+        record = self.sessions.get(display)
         if record is None:
             raise ValueError("display is not managed by romper")
         if kind is not None and record.kind != kind:
@@ -127,7 +133,9 @@ class FakeDisplays:
         if expected_generation is not None and record.generation != expected_generation:
             raise ValueError(f"{display} is not the display the caller was given")
         self.calls.append(("stop", display))
-        del self.records[display]
+        if self.fail_stop:
+            raise ValueError("display lifecycle command failed")
+        del self.sessions[display]
 
     def close(self) -> None:
         for listener in self.sockets:
@@ -295,6 +303,64 @@ def _reserve(manager, env: LocalRunsEnv, *, key: str, gui: bool):
         actor="local-cli",
         gui=gui,
     )
+
+
+def test_a_release_whose_stop_failed_keeps_the_display_on_the_row(
+    displays, gui_store
+) -> None:
+    """A display the stop could not end stays this run's, so something asks
+    again.
+
+    The row is the only record that asks for the stop: the manager removes the
+    display's own record only after `systemctl stop` returns, so clearing the
+    row after a refused stop leaves a server running and a number taken that
+    nothing names. Before this, the row was cleared whatever the stop did.
+    """
+    from romper.runs import driver
+
+    layout, runs, env = gui_store
+    run_id = _gui_run(layout, runs, env)
+    lease = driver.acquire_display(
+        layout, runs, run_id=run_id, gui=GuiConfig(enabled=True)
+    )
+    displays.fail_stop = True
+    assert not driver.release_display(
+        runs, run_id=run_id, number=lease.display, generation=lease.generation
+    )
+    assert _row(runs, run_id) == (1, lease.display, lease.generation)
+    assert displays.records(display_module.RUN_KIND) == [
+        displays.sessions[f":{lease.display}"]
+    ]
+
+    # The next release ends it, and only then does the row stop naming it.
+    displays.fail_stop = False
+    assert driver.release_display(
+        runs, run_id=run_id, number=lease.display, generation=lease.generation
+    )
+    assert _row(runs, run_id) == (1, None, None)
+    assert displays.records(display_module.RUN_KIND) == []
+
+
+def test_an_acquire_that_could_not_undo_its_start_leaves_the_row_to_say_so(
+    displays, gui_store
+) -> None:
+    """A display this run was given and could not give back is still named by
+    its row, so the run's settle and the next start both find it."""
+    from romper.runs import driver
+
+    layout, runs, env = gui_store
+    run_id = _gui_run(layout, runs, env)
+
+    def fail(record):
+        displays.fail_stop = True
+        raise OSError("the display unit did not start")
+
+    displays.on_start = fail
+    with pytest.raises(OSError):
+        driver.acquire_display(layout, runs, run_id=run_id, gui=GuiConfig(enabled=True))
+    record = displays.sessions[":78"]
+    assert _row(runs, run_id) == (1, 78, record.generation)
+    assert displays.records(display_module.RUN_KIND) == [record]
 
 
 def test_a_screen_is_part_of_what_an_idempotency_key_asked_for(
