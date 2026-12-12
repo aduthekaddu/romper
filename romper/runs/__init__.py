@@ -33,6 +33,11 @@ MAX_CONCURRENCY_LIMIT = 16
 # from needing anything of the desktop account to measure.
 DEFAULT_GUI_SIZE = "1280x800"
 GUI_SIZE_RE = re.compile(r"[1-9][0-9]{2,3}x[1-9][0-9]{2,3}")
+# `[runs.gui] max_recording_seconds`: how long one turn's recording may run.
+# One file per turn is bounded by this and by the recorder's own byte cap
+# (O6), and there is no retention budget past the run's own directory (O7).
+DEFAULT_RECORDING_SECONDS = 3600
+MAX_RECORDING_SECONDS = 86400
 # Why a run that asked for a screen is refused: this root gives none.
 GUI_UNAVAILABLE = "gui_unavailable"
 # Why a run that may have a screen gets none: the display did not come up as
@@ -166,6 +171,8 @@ class GuiConfig:
 
     enabled: bool = False
     size: str = DEFAULT_GUI_SIZE
+    # The bound on one turn's recording. The recording itself is E11's.
+    max_recording_seconds: int = DEFAULT_RECORDING_SECONDS
 
 
 @dataclass(frozen=True)
@@ -426,9 +433,15 @@ def parse_gui_table(runs: object) -> GuiConfig:
     if not isinstance(runs, dict) or "gui" not in runs:
         return GuiConfig()
     gui = runs["gui"]
-    if not isinstance(gui, dict) or not set(gui) <= {"enabled", "size"}:
+    if not isinstance(gui, dict) or not set(gui) <= {
+        "enabled",
+        "size",
+        "max_recording_seconds",
+    }:
         raise RunError(
-            "invalid_config", "[runs.gui] may set only enabled and size (runs.gui)"
+            "invalid_config",
+            "[runs.gui] may set only enabled, size and max_recording_seconds "
+            "(runs.gui)",
         )
     enabled = gui.get("enabled", False)
     if not isinstance(enabled, bool):
@@ -440,7 +453,18 @@ def parse_gui_table(runs: object) -> GuiConfig:
             "runs.gui.size must be a screen size like 1280x800, from 100 to 9999 "
             "pixels each way",
         )
-    return GuiConfig(enabled=enabled, size=size)
+    seconds = gui.get("max_recording_seconds", DEFAULT_RECORDING_SECONDS)
+    if (
+        not isinstance(seconds, int)
+        or isinstance(seconds, bool)
+        or not 1 <= seconds <= MAX_RECORDING_SECONDS
+    ):
+        raise RunError(
+            "invalid_config",
+            "runs.gui.max_recording_seconds must be a whole number of seconds "
+            f"from 1 to {MAX_RECORDING_SECONDS}",
+        )
+    return GuiConfig(enabled=enabled, size=size, max_recording_seconds=seconds)
 
 
 def _concurrency_limit(value: object, key: str) -> int:

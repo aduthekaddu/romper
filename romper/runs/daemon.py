@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING
 from romper.runs import (
     RunError,
     RunsConfig,
+    artifacts,
     driver,
     launcher,
     scopes,
@@ -391,6 +392,15 @@ def _drain_recorded_scope(layout: RunsLayout, run: store.ActiveRun) -> str | Non
     return driver.drain_scope(layout, record, None)
 
 
+def _settle_recorded_artifacts(
+    runs: store.RunStore, run: store.ActiveRun | None
+) -> None:
+    """Settle every artifact a run of an earlier daemon left recording, by the
+    exact unit each row names. It runs before the display is released, because
+    the recorder's unit is bound to that display."""
+    artifacts.settle_recorded(runs, run, clock=driver.MonotonicClock())
+
+
 def _release_recorded_display(
     runs: store.RunStore, run: store.ActiveRun | None
 ) -> None:
@@ -429,6 +439,7 @@ def _settle_run(
     # The worker is proven gone before the display it drew on is released, so
     # nothing of the run can still be drawing when the display stops.
     undrained = _drain_recorded_scope(layout, run)
+    _settle_recorded_artifacts(runs, run)
     _release_recorded_display(runs, run)
     if undrained is not None:
         # A scope that may still hold a process is a worker that may still

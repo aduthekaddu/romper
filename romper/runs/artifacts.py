@@ -1,0 +1,460 @@
+"""What a run leaves behind as a file, and who may ever read it.
+
+Today one kind: a recording of one turn of a GUI run (O6). The rules it lives
+by are the opposite of the desktop recorder's, which is why this is a small
+module of its own rather than a parameter of `romper/record.py:Recorder`
+(Q11). A desktop recording is `root:romper 0640` under
+`/var/lib/romper/recordings/`, listed and served by `romper-web` to anyone past
+Cloudflare Access. A run artifact is root-only, mode 0600 in a 0700 directory
+inside the run's own directory, and reaches a client only through a run token
+that holds `runs:read` and the run's repository. Parameterizing the desktop
+recorder would put those two one argument apart; the only thing they share is
+`record.valid_video`, which is a pure check.
+
+The order is the slice's invariant 3. The row is written first, with the exact
+unit name, and only then does that unit start, so a daemon that dies in between
+leaves the next one the one unit to stop and never a name it guessed. At the
+turn's settle the daemon stops that unit, reads the file, and writes `complete`
+with the size and the digest or `failed` with a reason. Nothing here raises at
+the driver: a recording that fails is the artifact's own failure and never the
+run's (Q13).
+"""
+
+import hashlib
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from romper import display as display_module
+from romper import record
+from romper.runs import DEFAULT_RECORDING_SECONDS, GuiConfig, _run_capture
+from romper.runs.layout import ARTIFACTS, RunsLayout
+from romper.runs.store import ArtifactRecord, RunStore
+
+# The one kind of artifact a run produces. The directory every artifact of a
+# run lives in is the layout's, re-exported here because this module is what
+# writes in it.
+RECORDING = "recording"
+# What an artifact's row says about it. A row is `recording` from the moment it
+# is written until the settle reads the file.
+STATE_RECORDING = "recording"
+STATE_COMPLETE = "complete"
+STATE_FAILED = "failed"
+STATES = (STATE_RECORDING, STATE_COMPLETE, STATE_FAILED)
+# One kind, one media type, one suffix. A client's `Content-Type` comes from
+# here and never from the file or from the request.
+MEDIA_TYPES = {RECORDING: "video/mp4"}
+SUFFIXES = {RECORDING: ".mp4"}
+# The unit one recording runs in. The id is the whole variable part, so a unit
+# name can hold nothing a client ever sent.
+UNIT_PREFIX = "romper-run-record-"
+ARTIFACT_ID_RE = re.compile(r"[0-9a-f]{32}")
+# Why an artifact is `failed`. Each is the artifact's own reason and never a
+# run's: no code here reaches a client as a refusal.
+RECORDER_UNAVAILABLE = "recorder_unavailable"
+RECORDING_UNPLAYABLE = "recording_unplayable"
+DAEMON_RESTARTED = "daemon_restarted"
+# The most bytes one recording may hold. It is not a configuration key: it is
+# the ceiling the kernel and ffmpeg are both given, so one turn can never fill
+# the host's disk however long its screen is busy. How long one may run is
+# `[runs.gui] max_recording_seconds`, whose default this re-exports.
+MAX_RECORDING_BYTES = 2 * 1024**3
+# The event every settled artifact appends, which is one of the canonical event
+# types the store already holds.
+ARTIFACT_EVENT = "artifact.created"
+
+
+def new_artifact_id() -> str:
+    return secrets.token_hex(16)
+
+
+def artifact_id(value: object) -> str:
+    """This id, if it is one. Every name built from an id goes through here,
+    so neither a unit name nor a file name can hold anything else."""
+    if not isinstance(value, str) or not ARTIFACT_ID_RE.fullmatch(value):
+        raise ValueError("invalid artifact id")
+    return value
+
+
+def recorder_unit(value: object) -> str:
+    return f"{UNIT_PREFIX}{artifact_id(value)}"
+
+
+def artifact_name(value: object, kind: str = RECORDING) -> str:
+    return f"{artifact_id(value)}{SUFFIXES[kind]}"
+
+
+@dataclass(frozen=True)
+class Recording:
+    """One recording while it runs: the row's id, the exact unit, the file it
+    writes and the display it reads. It lives in the daemon's memory, beside
+    the display lease it was taken with."""
+
+    artifact_id: str
+    unit: str
+    name: str
+    path: Path
+    display: int
+    generation: str
+    authority: Path
+    screen: str
+    seconds: int
+    limit_bytes: int
+
+
+def capture_request(recording: Recording) -> _run_capture.CaptureRequest:
+    return _run_capture.CaptureRequest(
+        path=recording.path,
+        display=f":{recording.display}",
+        authority=recording.authority,
+        screen=recording.screen,
+        seconds=recording.seconds,
+        limit_bytes=recording.limit_bytes,
+    )
+
+
+def capture_environment(recording: Recording) -> dict[str, str]:
+    """The environment this recording's unit is started with. It carries paths
+    and bounds and no secret: the X cookie is named, never copied."""
+    return _run_capture.capture_environment(capture_request(recording))
+
+
+class RecorderUnits:
+    """The transient unit one recording runs in.
+
+    The unit is bound to the run's own display and to the run service, so it
+    goes when either goes, and it is stopped with an interrupt so ffmpeg
+    finishes the file it was writing. Every call names one unit in full; no
+    call lists units and none holds a pattern.
+    """
+
+    def __init__(self, runner=subprocess.run) -> None:
+        self.runner = runner
+
+    def start(self, recording: Recording) -> None:
+        display_unit = display_module.display_unit(
+            f":{recording.display}", display_module.RUN_KIND
+        )
+        result = self.runner(
+            [
+                "systemd-run",
+                "--quiet",
+                "--collect",
+                f"--unit={recording.unit}",
+                f"--property=BindsTo={display_unit}",
+                f"--property=After={display_unit}",
+                "--property=BindsTo=romper-runs.service",
+                "--property=KillSignal=SIGINT",
+                "--property=KillMode=mixed",
+                "--property=TimeoutStopSec=30",
+                "--property=UMask=0077",
+                *[
+                    f"--setenv={key}={value}"
+                    for key, value in sorted(capture_environment(recording).items())
+                ],
+                sys.executable,
+                "-I",
+                "-m",
+                _run_capture.__name__,
+            ],
+            capture_output=True,
+            timeout=30,
+        )
+        if result.returncode:
+            raise ValueError("recorder unit failed to start")
+
+    def stop(self, unit: str) -> None:
+        # The name is read back through `unit_id`, so a row the store somehow
+        # holds cannot reach systemd unchecked.
+        checked = recorder_unit(unit_id(unit))
+        result = self.runner(
+            ["systemctl", "stop", f"{checked}.service"],
+            capture_output=True,
+            timeout=90,
+        )
+        if result.returncode:
+            raise ValueError("recorder unit failed to stop")
+
+
+def unit_id(unit: object) -> str:
+    """The artifact id a recorder unit's name holds, or a refusal."""
+    if not isinstance(unit, str) or not unit.startswith(UNIT_PREFIX):
+        raise ValueError("not a run recorder unit")
+    return artifact_id(unit[len(UNIT_PREFIX) :])
+
+
+def recorder_units() -> RecorderUnits:
+    """The one recorder every run artifact is written by. It is a function so a
+    test can hand the run path its own."""
+    return RecorderUnits()
+
+
+def artifacts_dir(layout: RunsLayout, run_id: str) -> Path:
+    return layout.run_dir(run_id) / ARTIFACTS
+
+
+def open_artifacts_dir(layout: RunsLayout, run_dir_fd: int) -> int:
+    """The run's own artifacts directory, made on first use. It is a private
+    0700 directory of the trusted user, like the snapshot store beside it, and
+    it is never one of the two directories the worker is given."""
+    try:
+        return layout.open_run_subdir(run_dir_fd, ARTIFACTS)
+    except OSError:
+        return layout.open_run_subdir(run_dir_fd, ARTIFACTS, create=True)
+
+
+def start(
+    layout: RunsLayout,
+    runs: RunStore,
+    run_dir_fd: int,
+    *,
+    run_id: str,
+    turn_id: int,
+    turn_seq: int,
+    screen,
+    gui: GuiConfig,
+    clock,
+) -> Recording | None:
+    """Record this turn, or leave it unrecorded and say why on its own row.
+
+    The row comes first and carries the exact unit, so the unit this daemon is
+    about to start is already named by something durable. A failure anywhere
+    after that settles the row `failed` and returns None: the turn runs on
+    unrecorded, because a recording is evidence attached to a run and never a
+    condition of it (Q13).
+    """
+    ident = new_artifact_id()
+    name = artifact_name(ident)
+    recording = Recording(
+        artifact_id=ident,
+        unit=recorder_unit(ident),
+        name=name,
+        path=artifacts_dir(layout, run_id) / name,
+        display=screen.display,
+        generation=screen.generation,
+        authority=screen.authority,
+        screen=gui.size,
+        seconds=gui.max_recording_seconds,
+        limit_bytes=MAX_RECORDING_BYTES,
+    )
+    try:
+        dir_fd = open_artifacts_dir(layout, run_dir_fd)
+        os.close(dir_fd)
+        runs.insert_artifact(
+            artifact_id=recording.artifact_id,
+            run_id=run_id,
+            turn_id=turn_id,
+            kind=RECORDING,
+            name=recording.name,
+            media_type=MEDIA_TYPES[RECORDING],
+            unit=recording.unit,
+            display=recording.display,
+            display_generation=recording.generation,
+            created_at=clock.now(),
+        )
+    except BaseException:
+        # Nothing was recorded and nothing was started, so there is no row to
+        # settle and no unit to stop.
+        return None
+    try:
+        recorder_units().start(recording)
+    except BaseException:
+        _settle_row(
+            runs,
+            run_id=run_id,
+            recording=recording,
+            turn_seq=turn_seq,
+            state=STATE_FAILED,
+            reason=RECORDER_UNAVAILABLE,
+            clock=clock,
+        )
+        return None
+    return recording
+
+
+def settle(
+    runs: RunStore,
+    *,
+    run_id: str,
+    recording: Recording,
+    turn_seq: int = 1,
+    clock,
+) -> None:
+    """Stop this recording's own unit, read what it left, and write the row.
+
+    The unit is stopped by the exact name the row holds and waited for, so the
+    file is finished before it is read. A file that is not a playable video is
+    `failed` with a reason rather than a partial artifact a client could
+    fetch. Nothing raises: this runs in a turn's teardown.
+    """
+    try:
+        recorder_units().stop(recording.unit)
+    except BaseException:
+        pass
+    state = STATE_FAILED
+    reason: str | None = RECORDING_UNPLAYABLE
+    size: int | None = None
+    digest: str | None = None
+    try:
+        info = recording.path.lstat()
+        if (
+            stat.S_ISREG(info.st_mode)
+            and info.st_size > 0
+            and record.valid_video(recording.path)
+        ):
+            size, digest = _file_digest(recording.path)
+            state, reason = STATE_COMPLETE, None
+    except (OSError, ValueError):
+        pass
+    _settle_row(
+        runs,
+        run_id=run_id,
+        recording=recording,
+        turn_seq=turn_seq,
+        state=state,
+        reason=reason,
+        size=size,
+        digest=digest,
+        clock=clock,
+    )
+
+
+def settle_recorded(runs: RunStore, run, *, clock) -> None:
+    """Settle every recording a run of an earlier daemon left running.
+
+    Its row names the exact unit, which is stopped by that name and no other;
+    the artifact is then `failed`, because nothing proved what the file holds
+    and this daemon did not start the recorder. A run that recorded nothing
+    has no row, so there is nothing to do.
+    """
+    if run is None:
+        return
+    for row in runs.recording_artifacts(run.run_id):
+        try:
+            recorder_units().stop(row.unit)
+        except BaseException:
+            pass
+        runs.settle_artifact(
+            run_id=run.run_id,
+            artifact_id=row.artifact_id,
+            state=STATE_FAILED,
+            size=None,
+            sha256=None,
+            reason=DAEMON_RESTARTED,
+            finished_at=clock.now(),
+            event=_event_payload(
+                artifact_id=row.artifact_id,
+                turn_seq=row.turn_seq,
+                state=STATE_FAILED,
+                size=None,
+                digest=None,
+            ),
+        )
+
+
+def _file_digest(path: Path) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    size = 0
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            while chunk := handle.read(1024 * 1024):
+                digest.update(chunk)
+                size += len(chunk)
+    finally:
+        os.close(fd)
+    return size, digest.hexdigest()
+
+
+def _event_payload(
+    *,
+    artifact_id: str,
+    turn_seq: int | None,
+    state: str,
+    size: int | None,
+    digest: str | None,
+) -> dict[str, object]:
+    """What the run's event log says about one artifact: what it is and what
+    became of it. It carries no path, as the artifact object does not."""
+    payload: dict[str, object] = {
+        "artifact_id": artifact_id,
+        "kind": RECORDING,
+        "media_type": MEDIA_TYPES[RECORDING],
+        "state": state,
+    }
+    if turn_seq is not None:
+        payload["turn_seq"] = turn_seq
+    if size is not None:
+        payload["bytes"] = size
+    if digest is not None:
+        payload["sha256"] = digest
+    return payload
+
+
+def _settle_row(
+    runs: RunStore,
+    *,
+    run_id: str,
+    recording: Recording,
+    turn_seq: int,
+    state: str,
+    reason: str | None,
+    size: int | None = None,
+    digest: str | None = None,
+    clock,
+) -> None:
+    try:
+        runs.settle_artifact(
+            run_id=run_id,
+            artifact_id=recording.artifact_id,
+            state=state,
+            size=size,
+            sha256=digest,
+            reason=reason,
+            finished_at=clock.now(),
+            event=_event_payload(
+                artifact_id=recording.artifact_id,
+                turn_seq=turn_seq,
+                state=state,
+                size=size,
+                digest=digest,
+            ),
+        )
+    except BaseException:
+        pass
+
+
+__all__ = [
+    "ARTIFACTS",
+    "ARTIFACT_EVENT",
+    "DAEMON_RESTARTED",
+    "DEFAULT_RECORDING_SECONDS",
+    "MAX_RECORDING_BYTES",
+    "MEDIA_TYPES",
+    "RECORDER_UNAVAILABLE",
+    "RECORDING",
+    "RECORDING_UNPLAYABLE",
+    "STATES",
+    "STATE_COMPLETE",
+    "STATE_FAILED",
+    "STATE_RECORDING",
+    "ArtifactRecord",
+    "Recording",
+    "RecorderUnits",
+    "artifact_id",
+    "artifact_name",
+    "artifacts_dir",
+    "capture_environment",
+    "new_artifact_id",
+    "open_artifacts_dir",
+    "recorder_unit",
+    "recorder_units",
+    "settle",
+    "settle_recorded",
+    "start",
+]

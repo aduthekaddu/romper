@@ -425,6 +425,17 @@ class ActiveRun:
 
 
 @dataclass(frozen=True)
+class ArtifactRecord:
+    """One artifact a run left still recording, as recovery reads it: the row's
+    id, the exact unit to stop, and the turn the event belongs to."""
+
+    artifact_id: str
+    run_id: str
+    unit: str
+    turn_seq: int | None
+
+
+@dataclass(frozen=True)
 class StopRequestResult:
     settled_run: dict[str, object] | None = None
     needs_wait: bool = False
@@ -1617,6 +1628,28 @@ def _event_written(run_id: str) -> None:
         _WRITING.woken.add(run_id)
 
 
+def _serialize_artifact(row: sqlite3.Row) -> dict[str, object]:
+    """One artifact as every surface answers it.
+
+    It carries no path and no unit: a client learns what the file is, what
+    became of it, and the digest to check what it fetched. The host's own
+    fields (the file name, the display, the recorder unit) stay in the store.
+    """
+    return {
+        "artifact_id": str(row["artifact_id"]),
+        "run_id": str(row["run_id"]),
+        "turn_seq": None if row["turn_seq"] is None else int(row["turn_seq"]),
+        "kind": str(row["kind"]),
+        "media_type": str(row["media_type"]),
+        "state": str(row["state"]),
+        "bytes": None if row["bytes"] is None else int(row["bytes"]),
+        "sha256": _optional_text(row["sha256"]),
+        "reason": _optional_text(row["reason"]),
+        "created_at": str(row["created_at"]),
+        "finished_at": _optional_text(row["finished_at"]),
+    }
+
+
 def _serialize_event(row: sqlite3.Row) -> dict[str, object]:
     """One event as every surface prints it: the page, the stream and, from
     D11, a webhook delivery. One builder, so they cannot differ."""
@@ -2310,6 +2343,159 @@ class RunStore:
                 (run_id, display, generation),
             )
             return cursor.rowcount == 1
+
+    def insert_artifact(
+        self,
+        *,
+        artifact_id: str,
+        run_id: str,
+        turn_id: int | None,
+        kind: str,
+        name: str,
+        media_type: str,
+        unit: str,
+        display: int,
+        display_generation: str,
+        created_at: str,
+    ) -> None:
+        """Name the file this turn is about to leave, and the exact unit that
+        writes it, before that unit exists.
+
+        A run that asked for no screen gets no artifact, because a recording
+        reads a display the run would not have. The row goes in `recording`
+        and only the settle moves it, so a daemon that died in between leaves
+        a row that names one unit to stop (invariant 3).
+        """
+        if not 78 <= display <= 199 or not DISPLAY_GENERATION_RE.fullmatch(
+            display_generation
+        ):
+            raise RunError(
+                "store_unavailable",
+                "an artifact row takes the display its run holds and the "
+                "generation that display was reserved with",
+            )
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT gui FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                raise RunError("run_not_found", "run was not found")
+            if int(row["gui"]) != 1:
+                raise RunError(
+                    "store_unavailable", "run asked for no display of its own"
+                )
+            conn.execute(
+                """
+                INSERT INTO artifacts (
+                    artifact_id, run_id, turn_id, kind, name, media_type,
+                    state, display, display_generation, unit, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'recording', ?, ?, ?, ?)
+                """,
+                (
+                    artifact_id,
+                    run_id,
+                    turn_id,
+                    kind,
+                    name,
+                    media_type,
+                    display,
+                    display_generation,
+                    unit,
+                    created_at,
+                ),
+            )
+
+    def settle_artifact(
+        self,
+        *,
+        run_id: str,
+        artifact_id: str,
+        state: str,
+        size: int | None,
+        sha256: str | None,
+        reason: str | None,
+        finished_at: str,
+        event: dict[str, object] | None = None,
+    ) -> bool:
+        """Write what became of one artifact, once.
+
+        The guard holds the row to `recording`, so a settle that follows a
+        recovery, or a second settle of the same turn, changes nothing and
+        appends no second event. True when this call is the one that settled
+        it.
+        """
+        if state not in ("complete", "failed"):
+            raise RunError("store_unavailable", "an artifact settles complete or failed")
+        with self._write_tx() as conn:
+            cursor = conn.execute(
+                "UPDATE artifacts SET state = ?, bytes = ?, sha256 = ?, "
+                "reason = ?, finished_at = ? "
+                "WHERE artifact_id = ? AND run_id = ? AND state = 'recording'",
+                (state, size, sha256, reason, finished_at, artifact_id, run_id),
+            )
+            if cursor.rowcount != 1:
+                return False
+            if event is not None:
+                turn_id = conn.execute(
+                    "SELECT turn_id FROM artifacts WHERE artifact_id = ?",
+                    (artifact_id,),
+                ).fetchone()["turn_id"]
+                _insert_event(
+                    conn,
+                    run_id=run_id,
+                    turn_id=None if turn_id is None else int(turn_id),
+                    event_type="artifact.created",
+                    created_at=finished_at,
+                    payload=event,
+                )
+            return True
+
+    def recording_artifacts(self, run_id: str) -> list[ArtifactRecord]:
+        """Every artifact of this run that is still `recording`, with the unit
+        each one names. Recovery reads this and stops those units alone."""
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                "SELECT a.artifact_id, a.run_id, a.unit, t.seq AS turn_seq "
+                "FROM artifacts AS a LEFT JOIN turns AS t ON t.turn_id = a.turn_id "
+                "WHERE a.run_id = ? AND a.state = 'recording' "
+                "ORDER BY a.created_at, a.artifact_id",
+                (run_id,),
+            ).fetchall()
+        return [
+            ArtifactRecord(
+                artifact_id=str(row["artifact_id"]),
+                run_id=str(row["run_id"]),
+                unit=str(row["unit"] or ""),
+                turn_seq=None if row["turn_seq"] is None else int(row["turn_seq"]),
+            )
+            for row in rows
+        ]
+
+    def list_artifacts(self, run_id: str) -> list[dict[str, object]]:
+        """Every artifact of this run, oldest first, as the three surfaces
+        answer it. No row carries a path: the bytes come from the one fetch."""
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                "SELECT a.*, t.seq AS turn_seq "
+                "FROM artifacts AS a LEFT JOIN turns AS t ON t.turn_id = a.turn_id "
+                "WHERE a.run_id = ? ORDER BY a.created_at, a.artifact_id",
+                (run_id,),
+            ).fetchall()
+        return [_serialize_artifact(row) for row in rows]
+
+    def read_artifact(self, run_id: str, artifact_id: str) -> dict[str, object] | None:
+        """One artifact of this run, with the file name a fetch opens. None
+        when this run has no such artifact."""
+        with self._read_conn() as conn:
+            row = conn.execute(
+                "SELECT a.*, t.seq AS turn_seq "
+                "FROM artifacts AS a LEFT JOIN turns AS t ON t.turn_id = a.turn_id "
+                "WHERE a.run_id = ? AND a.artifact_id = ?",
+                (run_id, artifact_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return {**_serialize_artifact(row), "name": str(row["name"])}
 
     def record_scope_invocation_id(
         self, *, run_id: str, turn_id: int, invocation_id: str

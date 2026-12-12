@@ -165,9 +165,13 @@ def _only_row(runs: RunStore, run_id: str) -> dict[str, object]:
 
 
 def _one_turn(runs: RunStore, run_id: str) -> int:
+    """This run's one turn, claiming it first when nothing has."""
     claim = runs.claim_run(run_id)
-    assert claim is not None
-    return claim.turn_id
+    if claim is not None:
+        return claim.turn_id
+    active = runs.read_active_run(run_id)
+    assert active is not None
+    return active.turn_id
 
 
 def _record_one(
@@ -178,7 +182,7 @@ def _record_one(
     *,
     seconds: int = RECORD_SECONDS,
 ) -> artifacts.Recording | None:
-    run_dir_fd = layout.open_run_dir(run_id, create=True)
+    run_dir_fd = _run_dir_fd(layout, run_id)
     try:
         return artifacts.start(
             layout,
@@ -195,6 +199,15 @@ def _record_one(
         )
     finally:
         os.close(run_dir_fd)
+
+
+def _run_dir_fd(layout: RunsLayout, run_id: str) -> int:
+    """This run's directory, made on first use, as the daemon's own paths
+    open it."""
+    try:
+        return layout.open_run_dir(run_id, create=False)
+    except OSError:
+        return layout.open_run_dir(run_id, create=True)
 
 
 def _owner_and_mode(path: Path) -> tuple[int, int]:
@@ -390,6 +403,7 @@ def test_daemon_restart_mid_recording_settles_the_artifact_failed_and_the_run_in
     run_id = _gui_run_row(layout, runs, env)
     fake = recorder(fail_start=False)
 
+    _ready_workspace(layout, runs, env, run_id)
     recording = _record_one(layout, runs, run_id, _lease(95, Path("/nonexistent")))
     assert recording is not None
     assert _only_row(runs, run_id)["state"] == artifacts.STATE_RECORDING
@@ -449,23 +463,18 @@ def test_a_gui_turn_records_one_artifact_and_stops_it_at_the_settle(
     )
 
 
-def _drive_one_turn(
-    layout: RunsLayout,
-    runs: RunStore,
-    env: LocalRunsEnv,
-    run_id: str,
-    lease: DisplayLease,
-    bwrap: Path,
-) -> str:
-    """Build this run's workspace and drive its one turn with a screen, the
-    way the daemon's own claimed-run path does."""
+def _ready_workspace(
+    layout: RunsLayout, runs: RunStore, env: LocalRunsEnv, run_id: str
+):
+    """Claim this run and build the checkout its worker would get, the way the
+    daemon's own claimed-run path does. The claim it returns is what a turn
+    is driven from."""
     from romper.runs import worktree
 
     claim = runs.claim_run(run_id)
     assert claim is not None
     run_dir = layout.run_dir(run_id)
     run_dir_fd = layout.open_run_dir(run_id, create=True)
-    lock_fd: int | None = None
     try:
         codex.ensure_codex_fixture_available()
         repo = RepoConfig(slug="scratch", path=env.scratch_repo, base_ref=BASE_REF)
@@ -475,6 +484,24 @@ def _drive_one_turn(
             run_dir_fd, run_dir, src_git_dir, repo.base_ref, claim.base_sha, layout
         )
         runs.mark_worktree_ready(run_id)
+    finally:
+        os.close(run_dir_fd)
+    return claim
+
+
+def _drive_one_turn(
+    layout: RunsLayout,
+    runs: RunStore,
+    env: LocalRunsEnv,
+    run_id: str,
+    lease: DisplayLease,
+    bwrap: Path,
+) -> str:
+    """Drive this run's one turn with a screen."""
+    claim = _ready_workspace(layout, runs, env, run_id)
+    run_dir_fd = layout.open_run_dir(run_id, create=False)
+    lock_fd: int | None = None
+    try:
         lock_fd = driver.take_worker_lock(layout, run_dir_fd)
         return driver.drive_turn(
             layout,
@@ -570,7 +597,7 @@ def test_the_capture_module_opens_its_file_once_and_never_names_it_to_ffmpeg(
     )
     argv = run_capture.capture_argv(request)
     assert str(path) not in argv
-    assert str(tmp_path) not in " ".join(part for part in argv if part != str(path))
+    assert path.name not in " ".join(argv)
     assert argv[-1] == "pipe:1"
     assert "--fsize=1048576" in argv
     assert f"DISPLAY={request.display}" in argv
@@ -628,17 +655,19 @@ def test_the_media_type_comes_from_the_fixed_table(gui_store) -> None:
 
 def test_the_gui_table_takes_a_recording_cap(runs_env: LocalRunsEnv) -> None:
     """The one bound an operator sets on a recording's length."""
-    from romper.runs import RunError, parse_runs_table
+    from romper.runs import RunError, parse_gui_table, parse_runs_table
 
     repos = {"scratch": {"path": "/repos/scratch", "base_ref": "refs/heads/main"}}
-    table = parse_runs_table(
-        {"repos": repos, "gui": {"enabled": True, "max_recording_seconds": 60}}
-    )
-    assert table is not None and table.gui.max_recording_seconds == 60
+    table = {"repos": repos, "gui": {"enabled": True, "max_recording_seconds": 60}}
+    assert parse_runs_table(table) is not None
+    assert parse_gui_table(table).max_recording_seconds == 60
     assert GuiConfig().max_recording_seconds == artifacts.DEFAULT_RECORDING_SECONDS
     for bad in (0, -1, "60", 86401):
         with pytest.raises(RunError) as refused:
             parse_runs_table({"repos": repos, "gui": {"max_recording_seconds": bad}})
+        assert refused.value.code == "invalid_config"
+        with pytest.raises(RunError) as refused:
+            parse_gui_table({"gui": {"max_recording_seconds": bad}})
         assert refused.value.code == "invalid_config"
         assert "runs.gui" in str(refused.value)
 

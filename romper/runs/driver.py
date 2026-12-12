@@ -24,6 +24,7 @@ from romper.runs import (
     RepoConfig,
     RunError,
     SandboxConfig,
+    artifacts,
     codex,
     egress,
     launcher,
@@ -34,6 +35,7 @@ from romper.runs import (
 )
 from romper.runs.layout import HOME, WORKTREE, RunsLayout, RunsMode
 from romper.runs.transitions import RunState, Snapshot, TurnOutcome
+
 
 # The scope's own TimeoutStopSec, so a stop here never outlasts systemd's.
 SCOPE_GRACE_SECONDS = 5.0
@@ -363,6 +365,7 @@ def drive_turn(
     stop_lock: AbstractContextManager[bool] | None = None,
     turn_timeout: int = DEFAULT_TURN_TIMEOUT_MINUTES,
     screen: launcher.DisplayLease | None = None,
+    gui: GuiConfig | None = None,
 ) -> str:
     """Run the fixture turn, polling for a stop, an interrupt and the turn's
     timeout, then snapshot and settle.
@@ -378,10 +381,16 @@ def drive_turn(
     `egress_watch` says what way out this turn's worker gets, and whether the
     rules that judge it still enforce the plan this root has. Each turn asks
     again, because a turn that waited behind another may have waited a while.
+
+    A turn with a screen is recorded, one recording per turn (O6). The
+    recording is started before the worker and stopped at the teardown, and
+    neither call can fail this turn: an artifact is evidence attached to a
+    run, never a condition of it (Q13).
     """
     run_dir = layout.run_dir(run_id)
     scope = start_scope(layout, runs, run_id=run_id, turn_id=turn_id, turn_seq=turn_seq)
     session: codex.CodexFixtureSession | None = None
+    recording: artifacts.Recording | None = None
     undrained: str | None = None
     started = False
     # The code of a failure this driver found while the turn ran. The settle
@@ -402,6 +411,17 @@ def drive_turn(
         )
         if screen is not None:
             check_display_live(screen)
+            recording = artifacts.start(
+                layout,
+                runs,
+                run_dir_fd,
+                run_id=run_id,
+                turn_id=turn_id,
+                turn_seq=turn_seq,
+                screen=screen,
+                gui=GuiConfig(enabled=True) if gui is None else gui,
+                clock=clock,
+            )
         session = codex.CodexFixtureSession.start(
             worktree=run_dir / WORKTREE,
             home_dir=run_dir / HOME,
@@ -561,6 +581,16 @@ def drive_turn(
         if session is not None:
             session.close()
         undrained = drain_scope(layout, scope, handle)
+        if recording is not None:
+            # The worker is gone, so the recorder has every frame of this turn
+            # there will be. Its own unit is stopped here and its row settled.
+            artifacts.settle(
+                runs,
+                run_id=run_id,
+                recording=recording,
+                turn_seq=turn_seq,
+                clock=clock,
+            )
     if undrained is not None:
         raise RunError(SCOPE_UNDRAINED, f"the run scope is not drained: {undrained}")
 
@@ -723,6 +753,7 @@ def drive_claimed_run(
                 stop_lock=stop_lock,
                 turn_timeout=turn_timeout,
                 screen=screen,
+                gui=gui,
             )
             if settled != RunState.STARTING:
                 return
