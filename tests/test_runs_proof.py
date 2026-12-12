@@ -865,17 +865,111 @@ def test_kept_entry_failing_its_digest_fails_the_phase(monkeypatch, want):
     assert failed and all(name.endswith(broken) for name in failed), failed
 
 
+def _entries(runs_smoke):
+    return runs_smoke.GONE + runs_smoke.KEPT + runs_smoke.RESTORED
+
+
 def test_every_host_readback_compiles():
     """Each readback runs on the host, where no test reaches it, so the
     Python it sends is compiled here."""
     import runs_smoke
 
     sources = [
-        entry.argv[entry.argv.index("-c") + 1]
-        for entry in runs_smoke.GONE + runs_smoke.KEPT + runs_smoke.RESTORED
-        if "-c" in entry.argv
+        entry.argv[entry.argv.index("python3") + 3]
+        for entry in _entries(runs_smoke)
+        if "python3" in entry.argv
     ]
 
-    assert sources
+    assert len(sources) > 10
     for source in sources:
         compile(source, "<readback>", "exec")
+
+
+def test_two_entries_share_a_readback_only_to_go_and_come_back():
+    """One name is one question, so two entries that share a name share
+    their readback. The fake host answers such a readback from the state it
+    is in, which holds only while what the uninstall leaves is nothing."""
+    import runs_smoke
+
+    names: dict[str, set] = {}
+    commands: dict[tuple, list] = {}
+    for entry in _entries(runs_smoke):
+        names.setdefault(entry.name, set()).add(entry.argv)
+        commands.setdefault(entry.argv, []).append(entry)
+
+    assert all(len(argvs) == 1 for argvs in names.values()), names
+    for entries in commands.values():
+        gone = [entry for entry in entries if entry in runs_smoke.GONE]
+        if len(entries) > 1:
+            assert [entry.want for entry in gone] == [runs_smoke.ABSENT], entries
+
+
+def test_the_uninstall_phase_runs_only_when_it_is_asked_for(tmp_path, monkeypatch):
+    """It takes the host down for minutes, so the default drive never runs
+    it and the flag names it."""
+    import sys
+
+    import runs_smoke
+
+    ran = []
+    monkeypatch.setattr(runs_smoke, "Host", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runs_smoke, "drive", lambda *a: ran.append("drive"))
+    monkeypatch.setattr(runs_smoke, "uninstall_drive", lambda *a: ran.append("phase"))
+    argv = ["runs_smoke.py", "--local", "--out", str(tmp_path)]
+
+    monkeypatch.setattr(sys, "argv", argv)
+    runs_smoke.main()
+    assert ran == ["drive"]
+
+    monkeypatch.setattr(sys, "argv", [*argv, "--uninstall-reinstall"])
+    runs_smoke.main()
+    assert ran == ["drive", "phase"]
+
+
+@pytest.mark.parametrize(
+    ("status", "runs", "token", "resume"),
+    [
+        (
+            200,
+            [{"run_id": "r1", "state": "interrupted", "resumable": True}],
+            "PASS",
+            "PASS",
+        ),
+        (200, [{"run_id": "r1", "state": "completed"}], "PASS", "INCONCLUSIVE"),
+        (401, [], "FAIL", "stopped"),
+    ],
+)
+def test_the_token_and_the_run_from_before_the_uninstall_are_read_back(
+    status, runs, token, resume
+):
+    """The bearer minted before the uninstall reads the reinstalled
+    service's runs, and the run it left interrupted resumes. A refused read
+    stops the phase, which the drive reports as a failure."""
+    import runs_smoke
+    from mcp_smoke import ProofError
+
+    class Listing(Answering):
+        def __init__(self):
+            super().__init__(status, {"runs": runs})
+            self.calls = []
+
+        def call(self, step, fields):
+            self.calls.append(step)
+            return super().call(step, fields)
+
+    remote = Listing()
+    report = runs_smoke.Report()
+
+    runs_smoke.surviving_token(remote, report)
+    if resume == "stopped":
+        with pytest.raises(ProofError):
+            runs_smoke.resumes_after_reinstall(remote, report)
+    else:
+        runs_smoke.resumes_after_reinstall(remote, report)
+
+    verdicts = {check.name: check.verdict for check in report.checks}
+    assert verdicts["surviving token"] is runs_smoke.Verdict[token]
+    assert verdicts.get("surviving resume") == (
+        None if resume == "stopped" else runs_smoke.Verdict[resume]
+    )
+    assert remote.calls.count("stop") == (1 if resume == "PASS" else 0)

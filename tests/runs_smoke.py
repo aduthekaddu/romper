@@ -22,11 +22,15 @@ email and home path replaced by a placeholder, so they can be published.
 
 import argparse
 import hashlib
+import io
 import ipaddress
 import json
 import os
 import re
+import shlex
 import subprocess
+import tarfile
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -38,7 +42,19 @@ from typing import Protocol
 
 import httpx
 from mcp_smoke import PYTHON, ProofError, create_token, failure_details
-from runs_host_proof import EGRESS_REACHED, PROBE_REACHED, PROBE_REFUSALS, RUNS_DIR
+from runs_host_proof import (
+    EGRESS_REACHED,
+    PROBE_REACHED,
+    PROBE_REFUSALS,
+    RUN_PUBLISHED_PORT,
+    RUN_RESERVED_PORT,
+    RUN_SERVE_RECORD,
+    RUN_SERVICE_RUNTIME,
+    RUN_SERVICE_SOCKET,
+    RUN_TOKENS_DIR,
+    RUNS_DIR,
+    SANDBOX_BINARY,
+)
 
 from romper import cli
 from romper.mcp import tokens as desktop_tokens
@@ -49,6 +65,10 @@ from romper.runs.errors import error_status
 from romper.runs.transitions import SETTLED_RUN_STATES, STEER_DELIVERY, Action
 
 ROMPER = "/opt/romper/bin/romper"
+# This checkout, which `./setup` and `romper uninstall` run from.
+CHECKOUT = Path(__file__).resolve().parents[1]
+# A wheel build, a copy and an installer run on a 4-core host.
+DEPLOY_SECONDS = 1800
 # What stops a drive part way: the report says so and the run exits 1. Anything
 # else is a bug in this file and keeps its traceback.
 FAILURES = (
@@ -420,6 +440,61 @@ class Host:
     def python(self, source: str, *args: str) -> bytes:
         """Run Python as root with the installed romper importable."""
         return self.command(["sudo", "-n", PYTHON, "-c", dedent(source), *args])
+
+    def uninstall(self) -> str:
+        """Take romper off the host and answer the command that did it.
+
+        Never --cloudflare: the uninstall this proof makes keeps /etc/romper,
+        the run data, the accounts, the packages and the Cloudflare objects.
+        """
+        return self._deploy(
+            ["uv", "run", "--locked", "romper", "uninstall"], "uninstall.sh"
+        )
+
+    def setup(self) -> str:
+        """Install this checkout on the host and answer the command."""
+        return self._deploy(["./setup"], "install.sh")
+
+    def _deploy(self, argv: list[str], script: str) -> str:
+        """Run one documented entry point from this checkout.
+
+        A host that verifies itself has no SSH to itself, so there the same
+        staged tree and the same script run under `sudo -n`, which is what
+        `romper node install` and `romper uninstall` do over SSH
+        (romper/provision/ssh.py). The proof states that difference.
+        """
+        if self.remote is not None:
+            return self._checkout_command([*argv, self.remote.host])
+        with tempfile.TemporaryDirectory(prefix="romper-stage-") as stage:
+            files = {}
+            if script == "install.sh":
+                wheel = ssh.build_wheel(CHECKOUT, Path(stage))
+                files = {
+                    wheel.name: wheel,
+                    "romper.toml": CHECKOUT / "romper.toml",
+                    "catalog": CHECKOUT / "catalog",
+                }
+            tree = Path(stage) / "tree"
+            with tarfile.open(
+                fileobj=io.BytesIO(ssh.bundle(CHECKOUT / "remote", files))
+            ) as bundle:
+                bundle.extractall(tree, filter="data")
+            return self._checkout_command(
+                ["sudo", "-n", "bash", str(tree / "remote" / script), str(tree)]
+            )
+
+    def _checkout_command(self, argv: list[str]) -> str:
+        """Run one command in the checkout and answer it as it was run. Only
+        a failed command's output is kept, privately."""
+        result = subprocess.run(
+            argv, cwd=CHECKOUT, capture_output=True, timeout=DEPLOY_SECONDS, check=False
+        )
+        if result.returncode:
+            path = self.evidence / f"deploy-failure-{uuid.uuid4().hex}.private"
+            path.write_bytes(result.stdout + result.stderr)
+            path.chmod(0o600)
+            raise ProofError(f"{argv[0]} exited {result.returncode}")
+        return shlex.join(argv)
 
 
 def step(name: str) -> Step:
@@ -1315,6 +1390,731 @@ def restart_phase(rest: Remote, host: Host, report: Report) -> None:
         host.attempt(["sudo", "-n", "systemctl", "stop", unrelated])
 
 
+# The uninstall and reinstall phase: section 4 of the 3F plan.
+#
+# What the readbacks name is written out here, as tests/runs_host_proof.py
+# writes its own paths out, instead of read from romper: a path romper renamed
+# must fail this check rather than follow it. The uninstall takes
+# /opt/romper with it, so every readback runs in the host's own python3 or
+# in coreutils, never in the installed interpreter.
+UNIT_FILES = "/etc/systemd/system"
+DISPLAY_SERVICE = "romper-run-display@.service"
+OPT = "/opt/romper"
+HERMES_RUNTIME = f"{OPT}/apps/hermes-run"
+# The Xvfb cookie helper, which is what sits in libexec beside the sandbox
+# copy. The egress helper the plan names there is the slirp4netns package, at
+# /usr/bin, and a package survives the uninstall.
+DISPLAY_HELPER = f"{OPT}/libexec/romper-run-xauth"
+LINK = "/usr/local/bin/romper"
+ETC = "/etc/romper"
+SECRETS = f"{ETC}/secrets"
+RUNS_CREDENTIALS = f"{SECRETS}/runs"
+WEBHOOK_KEY = f"{SECRETS}/runs-webhook.key"
+SERVICE_ENVIRONMENT = f"{ETC}/romper.env"
+FIREWALL_RULESET = f"{ETC}/nftables.nft"
+CLOUDFLARE_RECORD = f"{ETC}/cloudflare.json"
+APP_PROFILE = "/etc/profile.d/romper-apps.sh"
+APPARMOR_PROFILE = "/etc/apparmor.d/romper-run-bwrap"
+APPARMOR_POLICIES = "/sys/kernel/security/apparmor/profiles"
+APPARMOR_NAME = "romper-run-bwrap"
+DATABASE = f"{RUNS_DIR}/runs.sqlite3"
+AUDIT_LOG = "/var/log/romper/runs-audit.jsonl"
+OWNED_LEDGER = "/var/lib/romper/owned"
+PACKAGE_LEDGER = "/var/lib/romper/packages"
+USAGE_DATABASE = "/var/lib/romper/usage/usage.sqlite3"
+RECORDINGS = "/var/lib/romper/recordings"
+ACCOUNTS = ("romper", "romper-tunnel", "romper-run")
+# The HTTPS ports romper's own two Serve entries hold. The MCP one is written
+# out for the same reason as the paths above.
+MCP_PUBLISHED_PORT = 8443
+ROMPER_SERVE_PORTS = (str(MCP_PUBLISHED_PORT), str(RUN_PUBLISHED_PORT))
+# What the firewall table must carry again after the reinstall: the reserved
+# run port and the addresses the uid-997 guards keep a worker away from.
+FIREWALL_GUARDS = (
+    str(RUN_RESERVED_PORT),
+    "169.254.0.0/16",
+    "100.64.0.0/10",
+    "fd7a:115c:a1e0::/48",
+    "fd00:ec2::254",
+)
+# The ledger lines a plain uninstall leaves: the run data, the run log and the
+# token store stay, and every line for what it removed is forgotten.
+LEDGER_LINES = (RUN_TOKENS_DIR, RUNS_DIR, AUDIT_LOG)
+
+
+def root(*argv: str) -> tuple[str, ...]:
+    """One readback, run as root."""
+    return ("sudo", "-n", *argv)
+
+
+def mode_of(path: str) -> tuple[str, ...]:
+    """A path's mode and owner, which is nothing at all once it is gone."""
+    return root("stat", "-c", "%a %U:%G", path)
+
+
+def reads(source: str, *args: object) -> tuple[str, ...]:
+    """A readback in the host's own python3 and its standard library."""
+    return root("python3", "-I", "-c", source, *(str(arg) for arg in args))
+
+
+# Two ways to answer with many things in one line. `digested` stands for the
+# lines it read, so one short line carries the whole group and no file
+# content, name or prompt reaches the report; `shown` prints the lines
+# themselves, for a group small enough to read.
+_LINES = """
+import hashlib
+def digested(label, lines):
+    joined = "\\n".join(sorted(lines))
+    print(label, len(lines), hashlib.sha256(joined.encode()).hexdigest()[:16])
+def shown(label, lines):
+    print(label, len(lines), "; ".join(sorted(lines)))
+"""
+_STORE = """
+import sqlite3, sys
+def rows(path, query, *values):
+    conn = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn.execute(query, values).fetchall()
+"""
+# The store's schema version and the runs it holds. A reinstall over a
+# surviving store migrates nothing, so this line must not move.
+STORE_RUNS = (
+    _LINES
+    + _STORE
+    + """
+version = rows(sys.argv[1], "PRAGMA user_version")[0][0]
+held = rows(sys.argv[1], "SELECT run_id FROM runs")
+digested("version %s runs" % version, [str(row["run_id"]) for row in held])
+"""
+)
+# The rows the uninstall itself adds, by settling the run left active: the
+# reinstall must add none of its own.
+STORE_ROWS = (
+    _STORE
+    + """
+counts = [
+    rows(sys.argv[1], "SELECT COUNT(*) FROM " + table)[0][0]
+    for table in ("turns", "events", "artifacts")
+]
+print("turns %d events %d artifacts %d" % tuple(counts))
+"""
+)
+# The run left active on purpose. Stopping the daemon is the only shutdown
+# path 3B's invariant 5 has never been proven against, so after the uninstall
+# no run is still live and every run it settled carries a verified snapshot.
+STORE_SETTLED = (
+    _STORE
+    + """
+live = rows(
+    sys.argv[1], "SELECT COUNT(*) FROM runs WHERE state IN ('queued', 'running')"
+)[0][0]
+unverified = rows(
+    sys.argv[1],
+    "SELECT COUNT(*) FROM runs WHERE state IN ('interrupted', 'stopped')"
+    " AND (snapshot_status IS NULL OR snapshot_status != 'verified')",
+)[0][0]
+print("live %d unverified %d" % (live, unverified))
+"""
+)
+# A run that completed before the uninstall cannot change afterwards, so its
+# snapshot values and its last seq are what the reinstalled service must
+# still answer with, and its snapshot repository must still hold both refs.
+COMPLETED_RUNS = (
+    _LINES
+    + _STORE
+    + """
+import subprocess
+lines = []
+for run in rows(
+    sys.argv[1],
+    "SELECT run_id, revision_sha, tree_sha, snapshot_status FROM runs"
+    " WHERE state = 'completed'",
+):
+    run_id = str(run["run_id"])
+    last = rows(
+        sys.argv[1], "SELECT MAX(seq) FROM events WHERE run_id = ?", run_id
+    )[0][0]
+    refs = []
+    for ref in ("refs/romper/base", "refs/romper/latest"):
+        git = subprocess.run(
+            [
+                "git",
+                "--git-dir",
+                "%s/%s/snapshots.git" % (sys.argv[2], run_id),
+                "rev-parse",
+                ref,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        refs.append(git.stdout.strip() if git.returncode == 0 else "absent")
+    lines.append(
+        " ".join(
+            [
+                run_id,
+                str(run["revision_sha"]),
+                str(run["tree_sha"]),
+                str(run["snapshot_status"]),
+                str(last),
+            ]
+            + refs
+        )
+    )
+digested("completed runs", lines)
+"""
+)
+# Every run keeps its own directory, its worktree, its snapshot repository
+# and its artifacts directory, with the owners and modes romper gave them.
+RUN_DIRECTORIES = (
+    _LINES
+    + """
+import os, stat, sys
+lines = []
+for name in sorted(os.listdir(sys.argv[1])):
+    run = os.path.join(sys.argv[1], name)
+    if not os.path.isdir(run):
+        continue
+    parts = [name]
+    for part in (".", "worktree", "snapshots.git", "artifacts"):
+        try:
+            info = os.lstat(os.path.join(run, part))
+        except OSError:
+            parts.append("%s absent" % part)
+            continue
+        parts.append(
+            "%s %o %d:%d"
+            % (part, stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid)
+        )
+    lines.append(" ".join(parts))
+digested("run directories", lines)
+"""
+)
+# One line per artifact the store holds: the row's size and digest, and the
+# file's own mode and digest. A file that changed, or a row that lost its
+# digest, moves this line.
+ARTIFACT_FILES = (
+    _LINES
+    + _STORE
+    + """
+import os, stat
+lines = []
+for artifact in rows(
+    sys.argv[1], "SELECT run_id, name, state, bytes, sha256 FROM artifacts"
+):
+    path = os.path.join(
+        sys.argv[2], str(artifact["run_id"]), "artifacts", str(artifact["name"])
+    )
+    try:
+        info = os.lstat(path)
+        with open(path, "rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        held = "%o %d:%d %d %s" % (
+            stat.S_IMODE(info.st_mode),
+            info.st_uid,
+            info.st_gid,
+            info.st_size,
+            digest,
+        )
+    except OSError:
+        held = "absent"
+    lines.append(
+        " ".join(
+            [
+                str(artifact["run_id"]),
+                str(artifact["name"]),
+                str(artifact["state"]),
+                str(artifact["bytes"]),
+                str(artifact["sha256"]),
+                held,
+            ]
+        )
+    )
+digested("artifacts", lines)
+"""
+)
+# What the usage ledger holds for every agent on this host. The reinstall
+# must not count a turn a second time.
+USAGE_TOTALS = (
+    _STORE
+    + """
+totals = rows(
+    sys.argv[1],
+    "SELECT COUNT(*), SUM(input), SUM(output), SUM(cache_read), SUM(cache_write)"
+    " FROM events",
+)[0]
+print("events %s tokens %s %s %s %s" % tuple(str(value) for value in totals))
+"""
+)
+# The ownership ledger's lines for the runs service and its state.
+LEDGER = (
+    _LINES
+    + """
+import sys
+lines = []
+with open(sys.argv[1]) as handle:
+    for line in handle:
+        line = line.strip()
+        if "runs" in line or "romper-run" in line:
+            lines.append(line)
+shown("runs lines", lines)
+"""
+)
+# The three accounts romper made, each still in its own group only.
+ACCOUNT_GROUPS = (
+    _LINES
+    + """
+import grp, pwd, sys
+lines = []
+for name in sys.argv[1:]:
+    try:
+        account = pwd.getpwnam(name)
+    except KeyError:
+        lines.append("%s absent" % name)
+        continue
+    groups = sorted(
+        group.gr_name
+        for group in grp.getgrall()
+        if name in group.gr_mem or group.gr_gid == account.pw_gid
+    )
+    lines.append(
+        "%s %d:%d %s" % (name, account.pw_uid, account.pw_gid, ",".join(groups))
+    )
+shown("accounts", lines)
+"""
+)
+# Every package romper recorded installing is still installed.
+PACKAGES = """
+import subprocess, sys
+recorded = []
+try:
+    with open(sys.argv[1]) as handle:
+        recorded = sorted({line.strip() for line in handle if line.strip()})
+except OSError:
+    pass
+installed = 0
+for package in recorded:
+    asked = subprocess.run(
+        ["dpkg-query", "-W", "-f", "${db:Status-Status}", package],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    installed += asked.stdout.strip() == "installed"
+print("recorded %d installed %d" % (len(recorded), installed))
+"""
+# /etc/romper, its secret stores and the webhook key, by mode and owner. A
+# directory also answers how many files it holds and the modes they have,
+# never a name under the token or credential store and never any content.
+ETC_MODES = (
+    _LINES
+    + """
+import os, stat, sys
+lines = []
+for path in sys.argv[1:]:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        lines.append("%s absent" % path)
+        continue
+    held = "%s %o %d:%d" % (
+        path,
+        stat.S_IMODE(info.st_mode),
+        info.st_uid,
+        info.st_gid,
+    )
+    if stat.S_ISDIR(info.st_mode):
+        modes = set()
+        names = os.listdir(path)
+        for name in names:
+            inner = os.lstat(os.path.join(path, name))
+            modes.add("%o" % stat.S_IMODE(inner.st_mode))
+        held += " files %d modes %s" % (len(names), ",".join(sorted(modes)))
+    lines.append(held)
+shown("etc", lines)
+"""
+)
+# Which HTTPS ports Tailscale Serve holds: romper's own, or every other
+# entry. One readback answers the uninstall in both directions, so romper's
+# entries go and the operator's are untouched. Tailscale not answering is not
+# an answer that an entry is gone.
+SERVE_PORTS = """
+import json, subprocess, sys
+asked = subprocess.run(
+    ["tailscale", "serve", "status", "--json"],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+if asked.returncode != 0:
+    raise SystemExit(1)
+config = json.loads(asked.stdout or "{}") or {}
+mine = set(sys.argv[2:])
+kept = [port for port in sorted(config.get("TCP") or {}) if (port in mine) == (
+    sys.argv[1] == "romper"
+)]
+print(len(kept), *kept)
+"""
+# What the firewall table carries. The table itself not being there is no
+# answer at all, which is what the uninstall must leave.
+FIREWALL_TABLE = """
+import subprocess, sys
+asked = subprocess.run(
+    ["nft", "list", "table", "inet", "romper"],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+if asked.returncode != 0:
+    raise SystemExit(1)
+print(" ".join("%s=%d" % (want, want in asked.stdout) for want in sys.argv[1:]))
+"""
+# The load-bearing readback of the reinstall: a daemon from a fresh
+# /opt/romper opens the store it did not create and answers from it, so the
+# rows in the file and the runs the service lists agree.
+STORE_AND_DAEMON = (
+    _STORE
+    + """
+import json, subprocess
+held = rows(sys.argv[1], "SELECT COUNT(*) FROM runs")[0][0]
+asked = subprocess.run(
+    [sys.argv[2], "run", "list", "--json"],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+listed = "none"
+if asked.returncode == 0:
+    listed = len(json.loads(asked.stdout)["runs"])
+print("store %s daemon %s" % (held, listed))
+"""
+)
+
+# A readback found nothing: it printed nothing, or it could not run at all.
+ABSENT = "absent"
+# The reading this entry had before the uninstall. The digests are these.
+SAME = "<as before the uninstall>"
+# The reading it had after the uninstall, for a thing the uninstall itself
+# moves by settling the run left active. The reinstall may not move it again.
+STILL = "<as after the uninstall>"
+
+
+@dataclass(frozen=True)
+class Entry:
+    """One thing section 4 names, how root reads it back, and what the
+    readback must answer: `ABSENT`, `SAME`, `STILL`, or the exact text.
+
+    Every readback prints its answer, so nothing printed means nothing is
+    there. Each one reads a mode, an owner, a load state, a count or a
+    digest, never a secret's content and never a prompt. Two entries share a
+    name and a readback when the same question has two answers at two
+    moments, as a runtime directory that must go and then come back.
+    """
+
+    name: str
+    argv: tuple[str, ...]
+    want: str
+
+
+# Gone after `romper uninstall HOST`, with no --cloudflare.
+GONE: tuple[Entry, ...] = (
+    Entry(
+        "runs unit load",
+        root("systemctl", "show", "-P", "LoadState", SERVICE),
+        "not-found",
+    ),
+    Entry("runs unit file", mode_of(f"{UNIT_FILES}/{SERVICE}"), ABSENT),
+    Entry(
+        "display unit load",
+        root("systemctl", "show", "-P", "LoadState", DISPLAY_SERVICE),
+        "not-found",
+    ),
+    Entry("display unit file", mode_of(f"{UNIT_FILES}/{DISPLAY_SERVICE}"), ABSENT),
+    Entry("romper tree", mode_of(OPT), ABSENT),
+    Entry("hermes runtime", mode_of(HERMES_RUNTIME), ABSENT),
+    Entry("sandbox copy", mode_of(SANDBOX_BINARY), ABSENT),
+    Entry("display helper", mode_of(DISPLAY_HELPER), ABSENT),
+    Entry("cli link", root("readlink", LINK), ABSENT),
+    Entry("firewall table", reads(FIREWALL_TABLE, RUN_RESERVED_PORT), ABSENT),
+    Entry("apparmor profile", mode_of(APPARMOR_PROFILE), ABSENT),
+    Entry(
+        "apparmor policy",
+        root("grep", "-c", "-F", APPARMOR_NAME, APPARMOR_POLICIES),
+        ABSENT,
+    ),
+    Entry("service environment", mode_of(SERVICE_ENVIRONMENT), ABSENT),
+    Entry("firewall ruleset", mode_of(FIREWALL_RULESET), ABSENT),
+    Entry("runtime directory", mode_of(RUN_SERVICE_RUNTIME), ABSENT),
+    Entry("app profile", mode_of(APP_PROFILE), ABSENT),
+    # `romper uninstall` runs `run serve disable` while the CLI is still
+    # there, which takes the entry and its record. cleanup_etc, which would
+    # remove the record on its own, runs only with --cloudflare.
+    Entry("serve record", mode_of(RUN_SERVE_RECORD), ABSENT),
+    Entry("serve entries", reads(SERVE_PORTS, "romper", *ROMPER_SERVE_PORTS), "0"),
+    Entry("run processes", root("pgrep", "-u", RUN_ACCOUNT), ABSENT),
+    Entry(
+        "run scopes",
+        root(
+            "systemctl",
+            "list-units",
+            "--no-legend",
+            "--plain",
+            "--state=active",
+            "romper-run-*.scope",
+        ),
+        ABSENT,
+    ),
+    Entry("settled runs", reads(STORE_SETTLED, DATABASE), "live 0 unverified 0"),
+)
+
+# Kept by the same uninstall, read back after it and again after the
+# reinstall. A plain uninstall keeps /etc/romper, so the run token store, the
+# run credentials and the webhook key stay: 3C and 3D read as if they went,
+# and cleanup_etc runs only with --cloudflare (3F plan risk 5).
+KEPT: tuple[Entry, ...] = (
+    Entry("run data", mode_of(RUNS_DIR), "710 root:romper-run"),
+    Entry("run directories", reads(RUN_DIRECTORIES, RUNS_DIR), SAME),
+    Entry("store", reads(STORE_RUNS, DATABASE), SAME),
+    Entry("store rows", reads(STORE_ROWS, DATABASE), STILL),
+    Entry("completed runs", reads(COMPLETED_RUNS, DATABASE, RUNS_DIR), SAME),
+    Entry("artifacts", reads(ARTIFACT_FILES, DATABASE, RUNS_DIR), SAME),
+    Entry("run log", mode_of(AUDIT_LOG), "600 root:root"),
+    # The log records a digest of each prompt and never the prompt (3B).
+    Entry("run log prompts", root("grep", "-c", "-F", PROMPT, AUDIT_LOG), ABSENT),
+    Entry("usage ledger", reads(USAGE_TOTALS, USAGE_DATABASE), STILL),
+    Entry(
+        "ownership ledger",
+        reads(LEDGER, OWNED_LEDGER),
+        f"runs lines {len(LEDGER_LINES)} " + "; ".join(sorted(LEDGER_LINES)),
+    ),
+    Entry("accounts", reads(ACCOUNT_GROUPS, *ACCOUNTS), SAME),
+    Entry("packages", reads(PACKAGES, PACKAGE_LEDGER), SAME),
+    Entry("recordings", mode_of(RECORDINGS), SAME),
+    Entry(
+        "etc",
+        reads(ETC_MODES, ETC, SECRETS, RUN_TOKENS_DIR, RUNS_CREDENTIALS, WEBHOOK_KEY),
+        SAME,
+    ),
+    Entry("tailscale", root("systemctl", "is-active", "tailscaled"), "active"),
+    Entry(
+        "unrelated serve entries",
+        reads(SERVE_PORTS, "other", *ROMPER_SERVE_PORTS),
+        SAME,
+    ),
+    Entry("cloudflare record", mode_of(CLOUDFLARE_RECORD), SAME),
+)
+
+# Brought back by `./setup HOST` in the same session.
+RESTORED: tuple[Entry, ...] = (
+    Entry("runs unit", root("systemctl", "is-active", SERVICE), "active"),
+    Entry(
+        "display unit",
+        root("systemctl", "show", "-P", "FragmentPath", DISPLAY_SERVICE),
+        f"{UNIT_FILES}/{DISPLAY_SERVICE}",
+    ),
+    Entry(
+        "firewall guards",
+        reads(FIREWALL_TABLE, *FIREWALL_GUARDS),
+        " ".join(f"{guard}=1" for guard in FIREWALL_GUARDS),
+    ),
+    Entry(
+        "apparmor policy enforced",
+        root("grep", "-c", "-F", f"{APPARMOR_NAME} (enforce)", APPARMOR_POLICIES),
+        "1",
+    ),
+    Entry("runtime directory", mode_of(RUN_SERVICE_RUNTIME), "700 root:root"),
+    Entry("service socket", mode_of(RUN_SERVICE_SOCKET), "600 root:root"),
+    Entry("cli link", root("readlink", LINK), f"{OPT}/bin/romper"),
+    Entry("installed cli", root(ROMPER, "--version"), SAME),
+    Entry("store and daemon", reads(STORE_AND_DAEMON, DATABASE, ROMPER), SAME),
+)
+
+
+def read_back(host: Host, entry: Entry) -> str:
+    """What one readback answers now. A readback that printed nothing, or
+    could not run, found nothing."""
+    code, printed = host.attempt(list(entry.argv))
+    text = printed.decode(errors="replace").strip()
+    return ABSENT if code or not text else text
+
+
+def readings(host: Host, entries: Iterable[Entry]) -> dict[str, str]:
+    """Each named readback, run once, whichever groups name it."""
+    answers: dict[str, str] = {}
+    for entry in entries:
+        if entry.name not in answers:
+            answers[entry.name] = read_back(host, entry)
+    return answers
+
+
+def pre_uninstall(host: Host) -> dict[str, str]:
+    """Every entry's reading while romper is still installed: the digest set
+    the comparisons after the uninstall and the reinstall are made against."""
+    return readings(host, GONE + KEPT + RESTORED)
+
+
+def _wanted(
+    entries: Iterable[Entry], before: Mapping[str, str], settled: Mapping[str, str]
+) -> dict[str, str | None]:
+    """What each entry must read now: its own text, its reading before the
+    uninstall, or its reading after the uninstall. None means there is
+    nothing to compare against yet, so surviving at all is the whole check.
+    """
+    wanted: dict[str, str | None] = {}
+    for entry in entries:
+        if entry.want == SAME:
+            wanted[entry.name] = before.get(entry.name)
+        elif entry.want == STILL:
+            wanted[entry.name] = settled.get(entry.name)
+        else:
+            wanted[entry.name] = entry.want
+    return wanted
+
+
+def _judge_kept(
+    report: Report,
+    moment: str,
+    entries: Iterable[Entry],
+    wanted: Mapping[str, str | None],
+    now: Mapping[str, str],
+) -> None:
+    for entry in entries:
+        reading = now[entry.name]
+        want = wanted[entry.name]
+        if want is None:
+            verdict = Verdict.PASS if reading != ABSENT else Verdict.FAIL
+            detail = f"read {reading}; the reinstall must not change it"
+        elif reading == want:
+            verdict, detail = Verdict.PASS, f"read {reading}"
+        else:
+            verdict, detail = Verdict.FAIL, f"read {reading}, wanted {want}"
+        report.add(f"{moment} {entry.name}", verdict, detail)
+
+
+def _judge_gone(
+    report: Report, moment: str, before: Mapping[str, str], now: Mapping[str, str]
+) -> None:
+    """Each thing the uninstall must have taken. One that already read this
+    way before it proves nothing, as a probe no boundary ever stopped."""
+    for entry in GONE:
+        reading = now[entry.name]
+        if before.get(entry.name, ABSENT) == entry.want:
+            verdict = Verdict.INCONCLUSIVE
+            detail = f"read {reading}, and read the same before the uninstall"
+        elif reading == entry.want:
+            verdict, detail = Verdict.PASS, f"read {reading}"
+        else:
+            verdict, detail = Verdict.FAIL, f"read {reading}, wanted {entry.want}"
+        report.add(f"{moment} {entry.name}", verdict, detail)
+
+
+def _unchanged(
+    report: Report,
+    name: str,
+    entries: Iterable[Entry],
+    before: Mapping[str, str],
+    now: Mapping[str, str],
+) -> None:
+    moved = sorted(e.name for e in entries if now[e.name] != before[e.name])
+    report.add(
+        name,
+        Verdict.FAIL if moved else Verdict.PASS,
+        f"{len(moved)} readings moved" + (f": {', '.join(moved)}" if moved else ""),
+    )
+
+
+def uninstall_phase(host: Host, before: Mapping[str, str], report: Report) -> None:
+    """Section 4 in order, inside one host session: the uninstall, what it
+    must have taken and what must have survived it, a second uninstall that
+    changes nothing, the reinstall, what it must bring back, and a second
+    setup that changes nothing.
+
+    `before` is `pre_uninstall`'s digest set. Without a reading for every
+    entry it compares, each comparison afterwards would pass on nothing, so
+    the phase refuses before it changes the host.
+    """
+    blank = sorted(
+        entry.name
+        for entry in KEPT + RESTORED
+        if entry.want in (SAME,) and before.get(entry.name, ABSENT) == ABSENT
+    )
+    if blank:
+        raise ProofError(
+            "nothing was read before the uninstall for: " + ", ".join(blank)
+        )
+    # `romper apps expected` needs the installed CLI, which this phase takes
+    # away, so the session must already hold the saved file (section 4).
+    if os.environ.get("reuse_expected") != "1":
+        raise ProofError(
+            "the host session must set reuse_expected=1 before the uninstall"
+        )
+    report.add("uninstall command", Verdict.PASS, host.uninstall())
+    settled = readings(host, GONE + KEPT)
+    _judge_gone(report, "uninstall", before, settled)
+    _judge_kept(report, "uninstall", KEPT, _wanted(KEPT, before, {}), settled)
+    report.add("second uninstall command", Verdict.PASS, host.uninstall())
+    _unchanged(
+        report, "second uninstall", GONE + KEPT, settled, readings(host, GONE + KEPT)
+    )
+    report.add("setup command", Verdict.PASS, host.setup())
+    back = readings(host, KEPT + RESTORED)
+    _judge_kept(
+        report,
+        "reinstall",
+        KEPT + RESTORED,
+        _wanted(KEPT + RESTORED, before, settled),
+        back,
+    )
+    report.add("second setup command", Verdict.PASS, host.setup())
+    _unchanged(
+        report, "second setup", KEPT + RESTORED, back, readings(host, KEPT + RESTORED)
+    )
+
+
+def surviving_token(remote: Remote, report: Report) -> None:
+    """A bearer minted before the uninstall still reads this host's runs over
+    the tailnet: the token store survived and the new service reads it."""
+    answer = remote.call("list", {})
+    report.add(
+        "surviving token",
+        Verdict.PASS if answer.ok else Verdict.FAIL,
+        f"the bearer minted before the uninstall read the runs: {_said(answer)}",
+    )
+
+
+def _runs_of(answer: Answer) -> list[dict]:
+    body = _body(answer)
+    held = body["runs"] if isinstance(body, dict) else body
+    return [run for run in held if isinstance(run, dict)]
+
+
+def resumes_after_reinstall(remote: Remote, report: Report) -> None:
+    """The run interrupted before the uninstall resumes on the worktree and
+    the snapshot that survived it."""
+    waiting = [
+        run
+        for run in _runs_of(remote.call("list", {}))
+        if run.get("state") == "interrupted" and run.get("resumable") is True
+    ]
+    if not waiting:
+        report.add(
+            "surviving resume",
+            Verdict.INCONCLUSIVE,
+            "no run was left interrupted and resumable before the uninstall",
+        )
+        return
+    run_id = str(waiting[0]["run_id"])
+    answer = remote.call("resume", {"run_id": run_id, "prompt": PROMPT})
+    try:
+        report.add(
+            "surviving resume",
+            Verdict.PASS if answer.ok else Verdict.FAIL,
+            f"the run interrupted before the uninstall answered {_said(answer)}",
+        )
+    finally:
+        remote.call("stop", {"run_id": run_id})
+
+
 # Mint one run token in a host terminal and print its bearer only once the
 # host's own token records authenticate it, as mcp_smoke mints a desktop one.
 MINT = """
@@ -1517,6 +2317,39 @@ def drive(host: Host, out: Path, report: Report) -> None:
             report.add(left.name, Verdict.INCONCLUSIVE, "no calls yet")
 
 
+def uninstall_drive(host: Host, out: Path, report: Report) -> None:
+    """Section 4's phase, and the two readbacks that need a bearer from
+    before the uninstall.
+
+    The bearer is minted first, so what reads the runs after the reinstall is
+    a token the uninstall could have taken and did not, and it is revoked
+    however the phase ends.
+    """
+    name = f"proof-{uuid.uuid4().hex[:8]}-survivor"
+    revoke = ["sudo", "-n", ROMPER, "run", "token", "revoke", name]
+    scopes_, repo = RUN_TOKENS["owner"]
+    try:
+        bearer = host.python(MINT, name, ",".join(sorted(scopes_)), repo).decode()
+        report.withhold(bearer)
+        uninstall_phase(host, pre_uninstall(host), report)
+        url = json.loads(host.python(URL))["url"]
+        with httpx.Client(base_url=url, timeout=60, trust_env=False) as http:
+            remote = Rest(http, f"Bearer {bearer}")
+            _phase(report, "surviving token", lambda: surviving_token(remote, report))
+            _phase(
+                report,
+                "surviving resume",
+                lambda: resumes_after_reinstall(remote, report),
+            )
+    finally:
+        left = host.attempt(revoke)[0]
+        report.add(
+            "cleanup tokens",
+            Verdict.FAIL if left else Verdict.PASS,
+            f"the proof token minted before the uninstall {'stayed' if left else 'was revoked'}",
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -1524,6 +2357,13 @@ def main() -> int:
     parser.add_argument("host", nargs="?", metavar="HOST", help="SSH destination")
     parser.add_argument(
         "--local", action="store_true", help="drive this machine without SSH"
+    )
+    parser.add_argument(
+        "--uninstall-reinstall",
+        action="store_true",
+        help="uninstall romper and install it again, and read back what "
+        "must be gone, what must survive and what must come back. It stops "
+        "the desktop for minutes, so the operator asks for it by name.",
     )
     parser.add_argument(
         "--out", type=Path, required=True, help="private evidence directory"
@@ -1535,8 +2375,9 @@ def main() -> int:
     args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
     args.out.chmod(0o700)
     report = Report()
+    phase = uninstall_drive if args.uninstall_reinstall else drive
     try:
-        drive(
+        phase(
             Host(None if args.local else args.host, evidence=args.out),
             args.out,
             report,
