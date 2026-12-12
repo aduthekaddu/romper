@@ -387,8 +387,13 @@ def test_the_runtime_check_refuses_a_tree_another_account_could_change(host, kin
     elif kind == "other-writable program":
         binary.chmod(0o757)
     else:
+        # A link to a program that is a program, so only reading the link
+        # itself tells romper the tree is not the one setup built.
+        elsewhere = host.root / "elsewhere"
+        elsewhere.write_text("#!/usr/bin/env bash\nexit 0\n")
+        elsewhere.chmod(0o755)
         binary.unlink()
-        binary.symlink_to(host.root / "elsewhere")
+        binary.symlink_to(elsewhere)
 
     reason = hermes.runtime_reason(host, recipe)
 
