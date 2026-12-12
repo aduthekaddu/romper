@@ -18,6 +18,7 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
 from test_runs_agents_e2e import (
     FAKE_CODEX,
     LOG_DIR_ENV,
@@ -29,11 +30,16 @@ from test_runs_credential_e2e import (
     CLI_TIMEOUT_SECONDS,
     LAX_UMASK,
     _audit_records,
+    _credential_root,
     _host_command,
     _output,
     _payload,
     _secrets_dir,
 )
+from test_runs_host_layout import RUN_USER, TRUSTED_UID
+
+from romper.runs import RunError, credentials
+from romper.runs.layout import RunsLayout
 
 pytest_plugins = ["test_runs_core_e2e"]
 
@@ -190,3 +196,60 @@ def test_credential_login_tells_the_operator_to_use_a_separate_account(
     ).stdout
     assert "separate" in help_text
     assert "login" in help_text
+
+
+def _host_layout(root: Path) -> RunsLayout:
+    """The host layout the CLI builds, on a temporary root, with this test
+    user standing in for root and for the run account."""
+    return RunsLayout.host(root=root, trusted_uid=TRUSTED_UID, run_user=RUN_USER)
+
+
+def test_an_account_file_the_store_could_not_read_back_is_refused(
+    tmp_path: Path,
+) -> None:
+    """What a login hands back is bounded by what a stored credential may be,
+    not only by what arrives.
+
+    A stored record carries the kind and the generation beside the account
+    file, so a file that is inside the arrival bound can still make a record
+    past the stored bound. The reader refuses such a record by its size, and
+    `set`, `clear` and `login` all read the current record before they write,
+    so storing one would leave a store no CLI command could fix. The write
+    refuses it instead, and the store stays the store.
+    """
+    shape = json.dumps({"tokens": {"refresh_token": ""}})
+    filler = credentials.MAX_AUTH_BYTES - len(shape)
+    raw = json.dumps({"tokens": {"refresh_token": "x" * filler}}).encode("utf-8")
+    assert len(raw) == credentials.MAX_AUTH_BYTES, "the file is inside the bound"
+    auth = credentials.parse_login_result(raw)
+    layout = _host_layout(_credential_root(tmp_path))
+    try:
+        with pytest.raises(RunError) as refusal:
+            credentials.set_account(layout, "codex", auth, expect_generation=0)
+
+        assert refusal.value.code == "credential_too_large"
+        # The store still answers, and a clear still gets through it.
+        assert (
+            credentials.read_credential(layout, "codex").kind
+            is credentials.CredentialKind.NONE
+        )
+        assert credentials.clear_credential(layout, "codex").generation == 1
+    finally:
+        layout.close()
+
+
+def test_a_login_result_nested_deeper_than_the_parser_reads_is_refused(
+    tmp_path: Path,
+) -> None:
+    """A login's bytes are a `romper-run` process's own, so no shape of them
+    is a traceback: nesting inside the byte bound that the JSON parser cannot
+    walk is refused the way bad JSON is, and the operator is told nothing was
+    stored."""
+    depth = 15_000
+    raw = b"[" * depth + b"]" * depth
+    assert len(raw) <= credentials.MAX_AUTH_BYTES, "the file is inside the bound"
+
+    with pytest.raises(RunError) as refusal:
+        credentials.parse_login_result(raw)
+
+    assert refusal.value.code == "invalid_login"
