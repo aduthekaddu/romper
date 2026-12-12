@@ -626,3 +626,67 @@ def test_a_ledger_write_keeps_the_lock_a_live_read_holds(tmp_path):
             raise
     assert writer.wait(timeout=60) == 0
     assert ledger.report(now=NOW, agent="codex")["value"][0]["monthly_usd"] == "20"
+
+
+def _own_locks(path: Path) -> list[str]:
+    """This process's POSIX record locks on the file at path, from /proc/locks."""
+    inode = f":{os.stat(path).st_ino}"
+    pid = str(os.getpid())
+    lines = Path("/proc/locks").read_text().splitlines()
+    return [
+        line
+        for line in lines
+        if pid in line.split() and any(f.endswith(inode) for f in line.split())
+    ]
+
+
+def test_the_first_ledger_write_keeps_a_lock_taken_as_the_file_appears(
+    tmp_path, monkeypatch
+):
+    """Closing a descriptor on the ledger drops the locks of every live
+    connection in this process, and the first write creates the file. A live
+    read can take its lock the moment the file appears, so the new file must
+    reach its path with no descriptor of this process open on it (#79)."""
+    ledger = Ledger(tmp_path / "usage.db")
+    live = []
+    survived = []
+    real_open, real_link, real_connect = os.open, os.link, sqlite3.connect
+
+    def read_the_ledger():
+        read = real_connect(ledger.path, timeout=0)
+        read.execute("BEGIN")
+        read.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        live.append(read)
+        assert _own_locks(ledger.path), "the live read took no lock"
+
+    def is_the_ledger(value):
+        return isinstance(value, str | Path) and Path(value) == ledger.path
+
+    def watched_open(path, *arguments, **keywords):
+        descriptor = real_open(path, *arguments, **keywords)
+        if is_the_ledger(path) and not live:
+            read_the_ledger()
+        return descriptor
+
+    def watched_link(source, target, *arguments, **keywords):
+        real_link(source, target, *arguments, **keywords)
+        if is_the_ledger(target) and not live:
+            read_the_ledger()
+
+    def watched_connect(*arguments, **keywords):
+        # The write opens the ledger: its file check is over. The live read
+        # must still hold its lock here, and then ends so the write can commit.
+        if live and not survived:
+            survived.append(_own_locks(ledger.path))
+            live.pop().close()
+        return real_connect(*arguments, **keywords)
+
+    monkeypatch.setattr(os, "open", watched_open)
+    monkeypatch.setattr(os, "link", watched_link)
+    monkeypatch.setattr(sqlite3, "connect", watched_connect)
+    try:
+        assert ledger.ingest("host", batch(record()))["inserted"] == 1
+    finally:
+        for read in live:
+            read.close()
+    assert survived and survived[0], "the write dropped the live read's lock"
