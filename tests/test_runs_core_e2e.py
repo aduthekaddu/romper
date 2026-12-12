@@ -3776,6 +3776,31 @@ def _shown_without_events(runs_env: LocalRunsEnv, run_id: str) -> dict[str, obje
     return payload
 
 
+def _open_read_snapshot(runs_env: LocalRunsEnv) -> sqlite3.Connection:
+    """One read-only snapshot of the runs database, open until it is closed.
+
+    SQLite empties the WAL when a writer closes, but never the frames a
+    reader may still need, and a read-only connection cannot empty it. So
+    while this snapshot is open, every writer that closes leaves its frames
+    in the WAL, which is where a loaded host leaves them too (#90).
+    """
+    database = runs_env.state_dir / "runs.sqlite3"
+    conn = sqlite3.connect(
+        f"{database.as_uri()}?mode=ro",
+        uri=True,
+        timeout=CLI_TIMEOUT_SECONDS,
+        isolation_level=None,
+    )
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN DEFERRED")
+        conn.execute("SELECT count(*) FROM runs").fetchone()
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 def test_list_reports_runs_newest_first_with_filters_and_writes_nothing(
     unserved_runs_env: LocalRunsEnv,
     run_daemon,
@@ -3789,15 +3814,21 @@ def test_list_reports_runs_newest_first_with_filters_and_writes_nothing(
     # database and the audit log.
     daemon = run_daemon(runs_env.local_root, runs_env.config_path)
     assert daemon.notify == "READY=1", daemon.output()
-    run_ids: list[str] = []
-    for prompt in ("SYNTHETIC-LIST-FIRST", "SYNTHETIC-LIST-SECOND"):
-        created = _create_scratch_run(runs_env, prompt)
+    created = _create_scratch_run(runs_env, "SYNTHETIC-LIST-FIRST")
+    assert created.returncode == 0, _cli_output(created)
+    first_id = str(json.loads(created.stdout)["run_id"])
+    # One held snapshot keeps every writer that closes meanwhile from
+    # emptying the WAL, so the WAL holds frames below however this host is
+    # loaded, rather than on the timing that made this test flaky (#90).
+    held = _open_read_snapshot(runs_env)
+    try:
+        created = _create_scratch_run(runs_env, "SYNTHETIC-LIST-SECOND")
         assert created.returncode == 0, _cli_output(created)
-        run_ids.append(json.loads(created.stdout)["run_id"])
-    first_id, second_id = run_ids
-    # The daemon polls the database, so stop it before reading the file tree.
-    # One read after that lets SQLite drain the WAL its last write left.
-    daemon.stop()
+        second_id = str(json.loads(created.stdout)["run_id"])
+        # The daemon polls the database, so stop it before reading the tree.
+        daemon.stop()
+    finally:
+        held.close()
     assert _list_runs(runs_env, "--json").returncode == 0
     before = _file_tree_state(runs_env.local_root)
 
