@@ -419,6 +419,28 @@ def _release_recorded_display(
     )
 
 
+def _readable_run_displays(manager) -> list[tuple[int, str]]:
+    """Every run display record this daemon can read, as its number and its
+    generation.
+
+    One record is one lease, so each file is read on its own: a record whose
+    bytes, fields or number this daemon cannot read is a number it cannot
+    release safely, and that one number stays for the next start (B9) while
+    every other orphan still goes. `DisplayManager.records` reads them as one
+    list, which gives up every number on the first file it cannot read.
+    """
+    found = []
+    for path in sorted(manager.directory.glob("*.json")):
+        try:
+            record = display.DisplaySession(**display.read_record(path))
+            number = display.display_number(record.display)
+        except (OSError, TypeError, ValueError):
+            continue
+        if record.kind == display.RUN_KIND:
+            found.append((number, record.generation))
+    return found
+
+
 def _release_unnamed_displays(
     layout: RunsLayout, runs: store.RunStore, audit: RunsAudit
 ) -> None:
@@ -441,13 +463,8 @@ def _release_unnamed_displays(
     runs.clear_settled_displays()
     named = runs.named_displays()
     manager = driver.display_manager()
-    try:
-        records = manager.records(display.RUN_KIND)
-    except (OSError, ValueError):
-        return
-    for record in records:
-        number = display.display_number(record.display)
-        if (number, record.generation) in named:
+    for number, generation in _readable_run_displays(manager):
+        if (number, generation) in named:
             continue
         try:
             audit.record_display_release(display=number)
@@ -455,7 +472,7 @@ def _release_unnamed_displays(
             raise RunError(
                 "audit_unavailable", "audit log could not be written safely"
             ) from None
-        driver._stop_display(manager, number=number, generation=record.generation)
+        driver._stop_display(manager, number=number, generation=generation)
 
 
 def _settle_run(

@@ -166,3 +166,57 @@ def test_a_stop_right_after_ffmpeg_starts_leaves_no_ffmpeg_and_a_settled_record(
     finally:
         if _running(pid):
             os.kill(pid, signal.SIGKILL)
+
+
+def test_a_stop_whose_ffmpeg_has_already_gone_settles_the_recording(
+    running_recording, monkeypatch
+):
+    """ffmpeg can finish in the moment between its start and the stop the
+    recorder has to pass on to it: it hits its own duration or size limit, and
+    the recorder's handler reaps it while reading whether it is still running.
+    The process group is then gone, and the stop cannot be delivered to it. A
+    recorder that treats that as a failure skips its wait and its state check
+    and saves a recording that finished as failed."""
+    recorder, record = running_recording
+    monkeypatch.setattr(
+        "romper.record.desktop.current_env", lambda **kwargs: {"DISPLAY": ":78"}
+    )
+    monkeypatch.setattr("romper.record.desktop.as_desktop_user", lambda argv, env: argv)
+    monkeypatch.setattr(
+        "romper.record.grp.getgrnam", lambda name: SimpleNamespace(gr_gid=os.getegid())
+    )
+    monkeypatch.setattr("romper.record.os.fchown", lambda *args: None)
+    monkeypatch.setattr(
+        "romper.record.subprocess.run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, b"320 240\n"),
+    )
+    # What ffmpeg left behind is a playable file, so the only thing that can
+    # fail this recording is the stop the recorder could not deliver.
+    monkeypatch.setattr("romper.record.valid_video", lambda path: True)
+    start = subprocess.Popen
+
+    def ffmpeg_then_stop(argv, **kwargs):
+        # ffmpeg as the recorder starts it, finishing at once, with the stop
+        # arriving while it starts, as the test above has it.
+        process = start(["true"], **kwargs)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return process
+
+    monkeypatch.setattr("romper.record.subprocess.Popen", ffmpeg_then_stop)
+    # The group the stop is passed to has gone, which is what the kernel says
+    # about a process group whose last member has been reaped.
+    gone = []
+    real_killpg = os.killpg
+
+    def killpg(pid: int, number: int) -> None:
+        if not gone:
+            gone.append((pid, number))
+            raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))
+        real_killpg(pid, number)
+
+    monkeypatch.setattr("romper.record.os.killpg", killpg)
+
+    capture(record.id)
+
+    assert [number for _, number in gone] == [signal.SIGINT]
+    assert recorder.get(record.id).state == "complete"

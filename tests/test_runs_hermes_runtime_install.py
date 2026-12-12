@@ -91,12 +91,16 @@ class Hermes:
     log: Path
 
 
-def _fixture(tmp_path: Path, *, pinned: str | None = None) -> Hermes:
+def _fixture(
+    tmp_path: Path, *, pinned: str | None = None, repo_above: bool = False
+) -> Hermes:
     """The install script `fetch` delivers and the recipe the step reads.
 
     The script copies a git checkout it was given into the home it runs with,
     and records what setup handed it. `pinned` is the commit the recipe names,
-    so a test can pin a commit the script's own checkout is not at.
+    so a test can pin a commit the script's own checkout is not at, and
+    `repo_above` leaves the checkout's path a plain directory with the
+    repository one level above it instead.
     """
     source = tmp_path / "hermes-source"
     binary = source / INSIDE
@@ -113,8 +117,9 @@ def _fixture(tmp_path: Path, *, pinned: str | None = None) -> Hermes:
     script.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        f'printf -- "--\\nhome=%s\\npwd=%s\\nargs=%s\\nenv=%s\\n" "$HOME" "$PWD" '
-        f'"$*" "$(compgen -e | sort | tr "\\n" " ")" >> "{log}"\n'
+        f'printf -- "--\\nhome=%s\\npwd=%s\\nargs=%s\\npath=%s\\nenv=%s\\n" '
+        f'"$HOME" "$PWD" "$*" "$PATH" '
+        f'"$(compgen -e | sort | tr "\\n" " ")" >> "{log}"\n'
         f'mkdir -p "$HOME/{Path(CHECKOUT).parent}"\n'
         f'cp -R "{source}" "$HOME/{CHECKOUT}"\n'
         # A vendor script sets its own modes, and this one leaves a settings
@@ -123,6 +128,15 @@ def _fixture(tmp_path: Path, *, pinned: str | None = None) -> Hermes:
         f'printf "defaults\\n" > "$HOME/{CHECKOUT}/.env"\n'
         f'chmod 0666 "$HOME/{CHECKOUT}/.env"\n'
         f'chmod 0777 "$HOME/{Path(BINARY).parent}" "$HOME/{CHECKOUT}"\n'
+        # A script whose build left no checkout of its own, inside a tree that
+        # holds a repository of its own at the pinned commit: what is at the
+        # checkout's path is then a plain directory, and only a reader that
+        # looks nowhere else says so.
+        + (
+            f'rm -rf "$HOME/{CHECKOUT}/.git"\ncp -R "{source}/.git" "$HOME/.git"\n'
+            if repo_above
+            else ""
+        )
     )
     recipe = tmp_path / "catalog" / "hermes.toml"
     recipe.parent.mkdir(exist_ok=True)
@@ -275,6 +289,85 @@ def test_installer_leaves_the_desktop_hermes_install_alone(tmp_path):
     assert ".hermes" not in code
 
 
+# The commands setup runs, and hands a vendor script, come from romper's own
+# list of trusted directories, not from whatever started setup.
+TRUSTED_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def test_installer_gives_the_install_script_a_fixed_path(tmp_path, monkeypatch):
+    """What the vendor's script runs as root must not come from the caller.
+
+    Setup passes the script an environment of six variables, and `PATH` is the
+    one that decides which program each name in it runs. A caller's own `PATH`
+    would choose those programs.
+    """
+    fixture = _fixture(tmp_path)
+    monkeypatch.setenv("PATH", f"{tmp_path}/theirs:{os.environ['PATH']}")
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert _script_log(fixture)["path"] == TRUSTED_PATH
+
+
+def test_the_commit_check_reads_neither_a_caller_s_git_nor_its_repository(
+    tmp_path, monkeypatch
+):
+    """The commit check must read the checkout setup built and nothing else.
+
+    Two things in a caller's environment would otherwise answer it: `PATH`
+    chooses which `git` runs, and `GIT_DIR` names the repository that git
+    reads, whatever directory it is run in. Either one could have setup accept
+    and record a tree whose checkout is at the wrong commit, so the check runs
+    a git of romper's own PATH with an environment of nothing at all.
+    """
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    (decoy / "README.md").write_text("another repository\n")
+    _git(decoy, "-c", "init.defaultBranch=main", "init", "--quiet")
+    _git(decoy, "add", "-A")
+    _git(decoy, "commit", "--quiet", "-m", "The commit the recipe pins")
+    fixture = _fixture(tmp_path, pinned=_head(decoy))
+    assert fixture.commit != fixture.pinned
+    # A git of the caller's own, which answers with the commit the recipe
+    # pins whatever it is asked about.
+    theirs = tmp_path / "theirs"
+    theirs.mkdir()
+    (theirs / "git").write_text(
+        f"#!/usr/bin/env bash\nprintf '%s\\n' {fixture.pinned}\n"
+    )
+    (theirs / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{theirs}:{os.environ['PATH']}")
+    monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(decoy))
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "Hermes runs are unavailable" in _said(tmp_path)
+    assert not _runtime(tmp_path).exists()
+    assert str(_runtime(tmp_path)) not in _ledger(tmp_path)
+
+
+def test_installer_refuses_a_tree_whose_checkout_is_no_checkout(tmp_path):
+    """A plain directory at the checkout's path is not a checkout.
+
+    Read from inside such a directory, git answers from the first repository
+    above it, so a check that names no repository of its own reads a commit
+    from a tree the catalog never pinned and accepts a runtime with no pinned
+    checkout in it at all.
+    """
+    fixture = _fixture(tmp_path, repo_above=True)
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert fixture.log.is_file(), "the step never ran the script"
+    assert "Hermes runs are unavailable" in _said(tmp_path)
+    assert not _runtime(tmp_path).exists()
+    assert str(_runtime(tmp_path)) not in _ledger(tmp_path)
+
+
 def test_installer_builds_the_runtime_once(tmp_path):
     """A second setup keeps the tree it built, records it once, and runs no
     install script again."""
@@ -292,22 +385,54 @@ def test_installer_builds_the_runtime_once(tmp_path):
     assert _script_log(fixture)["home"] == str(_runtime(tmp_path))
 
 
-def test_installer_stops_at_a_runtime_tree_romper_did_not_record(tmp_path):
-    """A tree at that path that romper did not create is somebody else's, and
-    setup replaces nothing of theirs."""
-    _fixture(tmp_path)
+def test_installer_leaves_a_runtime_tree_romper_did_not_record_and_goes_on(tmp_path):
+    """A tree at that path that romper did not create is somebody else's.
+
+    Setup replaces nothing of theirs, builds no runtime beside it, and
+    finishes: Hermes is the one agent that is then unavailable, as it is for
+    every other reason this step can fail (plan 4.2 and risk 5).
+    """
+    fixture = _fixture(tmp_path)
     planted = _runtime(tmp_path)
     planted.mkdir(parents=True)
     (planted / "theirs").write_text("not romper's\n")
 
     result = run_installer(tmp_path)
 
-    assert result.returncode == 1
-    assert "did not create it" in result.stderr
+    assert result.returncode == 0, result.stderr
     assert (planted / "theirs").read_text() == "not romper's\n"
+    assert "did not create it" in _said(tmp_path)
+    assert "Hermes runs are unavailable" in _said(tmp_path)
+    # Nothing was downloaded, nothing ran, and nothing was recorded.
+    assert not fixture.log.exists()
+    assert not any(line.startswith("fetch ") for line in calls(tmp_path))
+    assert str(planted) not in _ledger(tmp_path)
+    # The run daemon is installed and started, as every other setup does it.
+    assert "unit romper-runs.service" in calls(tmp_path)
+
+
+def test_installer_goes_on_when_it_cannot_read_the_hermes_recipe(tmp_path):
+    """The recipe is the only thing that says what to build and from where.
+
+    A stage whose copy of it cannot be read leaves setup with no runtime to
+    build, and that ends Hermes runs, not the setup: every other agent's runs
+    need nothing of this step.
+    """
+    (tmp_path / "catalog").mkdir()
+    (tmp_path / "catalog" / "hermes.toml").write_text("version = \n")
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "Hermes runs are unavailable" in _said(tmp_path)
+    assert not (tmp_path / "apps").exists()
+    assert not any(line.startswith("fetch ") for line in calls(tmp_path))
+    assert "unit romper-runs.service" in calls(tmp_path)
 
 
 def test_uninstall_removes_only_the_run_runtime(tmp_path):
+    """With no marker in it, `/opt/romper` is not romper's to remove, so each
+    tree under it is judged on its own record."""
     runtime = tmp_path / "opt" / "apps" / "hermes-run" / VERSION
     (runtime / CHECKOUT).mkdir(parents=True)
     (runtime / CHECKOUT / "README.md").write_text("the run runtime\n")
@@ -324,7 +449,42 @@ def test_uninstall_removes_only_the_run_runtime(tmp_path):
     assert not runtime.exists()
     assert str(runtime) not in _ledger(tmp_path)
     assert (foreign / "theirs").read_text() == "not romper's\n"
-    assert str(foreign) in result.stdout
+    # With no marker the folder is not romper's to remove, so the tree it has
+    # no record of stays, and uninstall says exactly that.
+    assert f"Left {foreign}" in result.stdout
+    assert (tmp_path / "opt").is_dir()
+    assert _bytes(tmp_path / "homes" / "romper" / ".hermes") == desktop
+
+
+def test_uninstall_names_the_runtime_trees_it_removes_with_romper_s_folder(tmp_path):
+    """`/opt/romper` is romper's own folder, and uninstall removes it whole.
+
+    A tree under it that romper did not record goes with it, so saying it was
+    left in place would be untrue: the next line removes it. Uninstall names
+    what goes, and the desktop's install, which is not under that folder,
+    stays where it is.
+    """
+    opt = tmp_path / "opt"
+    runtime = opt / "apps" / "hermes-run" / VERSION
+    (runtime / CHECKOUT).mkdir(parents=True)
+    (runtime / CHECKOUT / "README.md").write_text("the run runtime\n")
+    foreign = runtime.parent / "9.9.9"
+    foreign.mkdir()
+    (foreign / "theirs").write_text("not romper's\n")
+    (opt / "bin").mkdir()
+    # The marker install.sh writes into the folder it created. With it,
+    # uninstall removes the folder; without it, the folder is not romper's to
+    # remove and the trees under it are read one at a time.
+    (opt / "marker").write_text("romper\n")
+    desktop = _desktop_install(tmp_path)
+
+    result = run_uninstall(tmp_path, ledger=(str(runtime),))
+
+    assert result.returncode == 0, result.stderr
+    assert not opt.exists()
+    assert str(runtime) not in _ledger(tmp_path)
+    assert f"Removing {foreign} with {opt}" in result.stdout
+    assert f"Left {foreign}" not in result.stdout
     assert _bytes(tmp_path / "homes" / "romper" / ".hermes") == desktop
 
 
