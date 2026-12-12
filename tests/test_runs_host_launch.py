@@ -71,6 +71,24 @@ def _mounts(argv: list[str], option: str) -> list[tuple[str, str]]:
     ]
 
 
+def _remounts(argv: list[str]) -> list[str]:
+    """Every mount this argv remounts read-only, in the order it does."""
+    return [
+        argv[at + 1]
+        for at, part in enumerate(argv)
+        if part == "--remount-ro" and at + 1 < len(argv)
+    ]
+
+
+def _tmpfs(argv: list[str]) -> list[str]:
+    """Every tmpfs this argv mounts, in the order it does."""
+    return [
+        argv[at + 1]
+        for at, part in enumerate(argv)
+        if part == "--tmpfs" and at + 1 < len(argv)
+    ]
+
+
 def _unit(run_id: str) -> str:
     return scopes.unit_name(run_id, 1)
 
@@ -161,6 +179,12 @@ def test_host_worker_runs_as_the_run_account_in_its_own_bound_scope(
         ("/usr", "/usr"),
         (str(FIXTURE), "/opt/romper-fixture/codex_fixture.py"),
     ]
+    # bubblewrap made the sandbox root and its /dev, which leaves both the
+    # worker's to write into until they are remounted, after every mount.
+    # /dev/shm is a plain directory inside that /dev, so it gets a tmpfs of
+    # its own: a remount reaches one mount alone, which leaves it writable.
+    assert _tmpfs(argv) == ["/dev/shm", "/tmp", "/run/codex"]
+    assert _remounts(argv) == ["/dev", "/"]
     assert argv[-5:] == [
         "--",
         "/usr/bin/python3",
@@ -205,6 +229,12 @@ def test_host_walker_reads_the_checkout_read_only_in_the_same_sandbox(
         ("/usr", "/usr"),
         (str(WALKER), "/opt/romper-walker/walker.py"),
     ]
+    # The walker runs in the worker's sandbox, so it shares its shared memory
+    # and writes nowhere else either.
+    assert _tmpfs(argv) == ["/dev/shm", "/tmp"]
+    assert _remounts(argv) == ["/dev", "/"]
+    assert _tmpfs(local) == []
+    assert _remounts(local) == []
     assert argv[-(len(LIMITS) + 6) :] == [
         "/usr/bin/python3",
         "-I",
@@ -313,9 +343,9 @@ def _recorded_scope(layout: RunsLayout, run_id: str) -> list[tuple[str | None, .
 
 
 def _add_turn_row(layout: RunsLayout, run_id: str, *, seq: int) -> int:
-    """Put one more queued turn in a run and return its turn_id. No command
-    makes a second turn in this slice, so a test that needs one writes the row
-    itself, which is the state the store's rule has to refuse."""
+    """Put one more queued turn in a run and return its turn_id. `resume`
+    queues one through the store, but never on a run that is already active,
+    so a test that needs one beside a running turn writes the row itself."""
     with sqlite3.connect(layout.database) as conn:
         cursor = conn.execute(
             "INSERT INTO turns (run_id, seq, state, created_at, prompt_length,"
@@ -337,6 +367,9 @@ def _worktree_ready(layout: RunsLayout, run_id: str) -> bool:
 
 def _queued_host_run(layout: RunsLayout, run_id: str, base_sha: str) -> store.RunClaim:
     runs = RunStore(layout)
+    # Only a daemon's prepare step builds the store, and these tests drive the
+    # driver with no daemon, so they build it here first.
+    runs.prepare_store()
     runs.create_run(
         run_id=run_id,
         repo="scratch",
@@ -489,7 +522,7 @@ def test_host_run_that_cannot_hand_over_its_worktree_stays_unready(
         layout.close()
 
 
-def test_a_run_records_one_worker_scope_and_only_when_it_is_ready(
+def test_each_turn_records_one_worker_scope_and_only_when_it_is_ready(
     tmp_path: Path,
 ) -> None:
     root = _host_root(tmp_path)
@@ -517,21 +550,26 @@ def test_a_run_records_one_worker_scope_and_only_when_it_is_ready(
                 run_id=run_id, turn_id=claim.turn_id, unit=scopes.unit_name(run_id, 2)
             )
         assert again.value.code == "store_unavailable"
-        # And a second turn of the same run is refused too: recovery reads the
-        # scope of the first turn, so a unit named on any other turn would be
-        # one no stop can reach. No command makes a second turn in this slice,
-        # so the row goes in behind the store.
+        # A later turn names its own scope, because each turn runs its own
+        # worker in its own unit, and a stop reads the scope of the turn the
+        # daemon is driving.
         second = _add_turn_row(layout, run_id, seq=2)
+        second_unit = scopes.unit_name(run_id, 2)
+        runs.record_scope_unit(run_id=run_id, turn_id=second, unit=second_unit)
+        assert _recorded_scope(layout, run_id) == [(unit, None), (second_unit, None)]
         with pytest.raises(RunError) as elsewhere:
             runs.record_scope_unit(
-                run_id=run_id, turn_id=second, unit=scopes.unit_name(run_id, 2)
+                run_id=run_id, turn_id=second, unit=scopes.unit_name(run_id, 3)
             )
         assert elsewhere.value.code == "store_unavailable"
 
         runs.record_scope_invocation_id(
             run_id=run_id, turn_id=claim.turn_id, invocation_id=INVOCATION
         )
-        assert _recorded_scope(layout, run_id) == [(unit, INVOCATION), (None, None)]
+        assert _recorded_scope(layout, run_id) == [
+            (unit, INVOCATION),
+            (second_unit, None),
+        ]
     finally:
         layout.close()
 
@@ -567,6 +605,7 @@ def _running_host_run(
     """One run left as a crash leaves it: worktree ready, worker running, its
     scope recorded."""
     runs = RunStore(layout)
+    runs.prepare_store()
     runs.create_run(
         run_id=run_id,
         repo="scratch",
@@ -588,6 +627,8 @@ def _running_host_run(
     runs.mark_running(
         run_id=run_id,
         turn_id=claim.turn_id,
+        turn_seq=claim.turn_seq,
+        delivery=claim.delivery,
         started_at="2026-01-01T00:00:01+00:00",
         base_sha="0" * 40,
         message_at="2026-01-01T00:00:01+00:00",

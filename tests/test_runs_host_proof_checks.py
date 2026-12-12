@@ -10,23 +10,52 @@ import json
 
 import pytest
 from runs_host_proof import (
+    EGRESS_REACHED,
+    EGRESS_TARGETS,
+    LOCK_TAKEN,
+    LOCK_TARGET,
     PROBE_TARGETS,
+    USERNS_REFUSED,
+    USERNS_TARGET,
+    WRITABLE_MOUNTS,
+    WRITABLE_TARGET,
     HostError,
+    egress_verdict,
     is_active,
+    new_listeners,
     probe_verdict,
     split_cli_output,
 )
 
 
 def _targets(count: int = PROBE_TARGETS) -> list[dict[str, object]]:
+    """A marker of the shape check 3a asks for: read targets up to the count
+    it requires, followed by the writable set, the lock, and userns."""
     return [
-        {"name": f"target{index}", "kind": "read", "path": f"/absent/{index}"}
-        for index in range(count)
+        *(
+            {"name": f"target{index}", "kind": "read", "path": f"/absent/{index}"}
+            for index in range(count - 3)
+        ),
+        {"name": WRITABLE_TARGET, "kind": "writable"},
+        {"name": LOCK_TARGET, "kind": "lock"},
+        {"name": USERNS_TARGET, "kind": "userns"},
     ]
 
 
+ANSWERED = {
+    WRITABLE_TARGET: WRITABLE_MOUNTS,
+    LOCK_TARGET: LOCK_TAKEN,
+    USERNS_TARGET: USERNS_REFUSED,
+}
+
+
 def _refused(targets: list[dict[str, object]]) -> dict[str, object]:
-    return {str(target["name"]): "ENOENT" for target in targets}
+    """Every target refused, with the writable set at the five mounts and the
+    lock taken: what a sandbox that holds answers with."""
+    return {
+        str(target["name"]): ANSWERED.get(str(target["name"]), "ENOENT")
+        for target in targets
+    }
 
 
 def test_probe_verdict_passes_when_every_target_was_refused() -> None:
@@ -51,6 +80,14 @@ def test_probe_verdict_passes_when_every_target_was_refused() -> None:
         "a target that was read",
         "a target that timed out",
         "a target with an unknown answer",
+        "a mode the worker widened",
+        "a sixth writable mount",
+        "a writable set of nothing",
+        "a marker that asks for no writable set",
+        "a lock the worker could not take",
+        "a marker that asks for no lock",
+        "a new user namespace",
+        "a missing userns target",
     ],
 )
 def test_probe_verdict_fails_what_it_must_not_accept(label: str) -> None:
@@ -69,11 +106,152 @@ def test_probe_verdict_fails_what_it_must_not_accept(label: str) -> None:
         outcomes["target3"] = "read"
     elif label == "a target that timed out":
         outcomes["target3"] = "timeout"
+    elif label == "a mode the worker widened":
+        outcomes["target3"] = "changed"
+    elif label == "a new user namespace":
+        outcomes[USERNS_TARGET] = "ran"
+    elif label == "a missing userns target":
+        targets[-1] = {"name": "spare", "kind": "read", "path": "/absent/spare"}
+        outcomes = _refused(targets)
+    elif label == "a sixth writable mount":
+        outcomes[WRITABLE_TARGET] = f"/etc {WRITABLE_MOUNTS}"
+    elif label == "a writable set of nothing":
+        outcomes[WRITABLE_TARGET] = ""
+    elif label == "a marker that asks for no writable set":
+        targets[-2] = {"name": "target-last", "kind": "read", "path": "/absent/last"}
+        outcomes = _refused(targets)
+    elif label == "a lock the worker could not take":
+        outcomes[LOCK_TARGET] = "EROFS"
+    elif label == "a marker that asks for no lock":
+        targets[-1] = {"name": "target-lock", "kind": "read", "path": "/absent/lock"}
+        outcomes = _refused(targets)
     else:
         outcomes["target3"] = "unknown"
 
     passed, detail = probe_verdict(outcomes, targets)
     assert not passed, detail
+
+
+def _egress_targets() -> list[dict[str, object]]:
+    """A marker of the shape the egress check asks for: the targets a worker
+    must reach, and refused ones up to the count the check requires."""
+    targets: list[dict[str, object]] = [
+        {"name": name, "kind": "resolve", "host": "example.com"}
+        for name in EGRESS_REACHED
+    ]
+    targets += [
+        {"name": f"guarded{index}", "kind": "tcp", "address": "127.0.0.1", "port": 443}
+        for index in range(EGRESS_TARGETS - len(EGRESS_REACHED) - 2)
+    ]
+    return [
+        *targets,
+        {"name": WRITABLE_TARGET, "kind": "writable"},
+        {"name": LOCK_TARGET, "kind": "lock"},
+    ]
+
+
+def _egress_outcomes(targets: list[dict[str, object]]) -> dict[str, object]:
+    answers: dict[str, object] = {}
+    for target in targets:
+        name = str(target["name"])
+        if name in ANSWERED:
+            answers[name] = ANSWERED[name]
+        else:
+            answers[name] = EGRESS_REACHED.get(name, "ECONNREFUSED")
+    return answers
+
+
+def test_egress_verdict_passes_when_the_way_out_is_the_only_way_out() -> None:
+    targets = _egress_targets()
+    outcomes = _egress_outcomes(targets)
+    outcomes["guarded0"] = "ENETUNREACH"
+
+    passed, detail = egress_verdict(outcomes, targets)
+    assert passed, detail
+    assert f"targets={EGRESS_TARGETS}" in detail
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "an empty report",
+        "too few targets",
+        "a missing target",
+        "an extra target",
+        "a guarded target that was reached",
+        "a guarded target that timed out",
+        "a target that had to resolve and did not",
+        "a handshake reported as a plain connect",
+        "a mode the worker widened",
+        "a sixth writable mount",
+        "a marker that asks for no writable set",
+        "a lock the worker could not take",
+    ],
+)
+def test_egress_verdict_fails_what_it_must_not_accept(label: str) -> None:
+    targets = _egress_targets()
+    outcomes = _egress_outcomes(targets)
+    reached = sorted(EGRESS_REACHED)
+    if label == "an empty report":
+        outcomes = {}
+    elif label == "too few targets":
+        targets = [*targets[:-3], *targets[-2:]]
+        outcomes = _egress_outcomes(targets)
+    elif label == "a mode the worker widened":
+        outcomes["guarded1"] = "changed"
+    elif label == "a sixth writable mount":
+        outcomes[WRITABLE_TARGET] = f"/etc {WRITABLE_MOUNTS}"
+    elif label == "a marker that asks for no writable set":
+        targets[-2] = {
+            "name": "guarded-last",
+            "kind": "tcp",
+            "address": "::1",
+            "port": 1,
+        }
+        outcomes = _egress_outcomes(targets)
+    elif label == "a lock the worker could not take":
+        outcomes[LOCK_TARGET] = "EROFS"
+    elif label == "a missing target":
+        del outcomes["guarded1"]
+    elif label == "an extra target":
+        outcomes["guarded99"] = "ECONNREFUSED"
+    elif label == "a guarded target that was reached":
+        outcomes["guarded1"] = "connected"
+    elif label == "a guarded target that timed out":
+        outcomes["guarded1"] = "timeout"
+    elif label == "a target that had to resolve and did not":
+        outcomes[reached[0]] = "EAI_NONAME"
+    else:
+        outcomes[reached[-1]] = "connected"
+
+    passed, detail = egress_verdict(outcomes, targets)
+    assert not passed, detail
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        (["tcp 127.0.0.1:22"], ["tcp 127.0.0.1:22"], []),
+        (["tcp 127.0.0.1:22"], [], []),
+        ([], ["tcp 0.0.0.0:8080"], ["tcp 0.0.0.0:8080"]),
+        (
+            ["tcp 127.0.0.1:22"],
+            ["tcp 127.0.0.1:22", "udp 127.0.0.1:53"],
+            ["udp 127.0.0.1:53"],
+        ),
+        # A second socket on an address that already had one is a new
+        # listener, even though its line reads the same.
+        (
+            ["tcp 127.0.0.1:22"],
+            ["tcp 127.0.0.1:22", "tcp 127.0.0.1:22"],
+            ["tcp 127.0.0.1:22"],
+        ),
+    ],
+)
+def test_new_listeners_names_what_the_host_gained(
+    before: list[str], after: list[str], expected: list[str]
+) -> None:
+    assert new_listeners(before, after) == expected
 
 
 @pytest.mark.parametrize(

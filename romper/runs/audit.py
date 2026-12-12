@@ -11,6 +11,9 @@ from romper.runs.layout import AUDIT_FILE, RunsLayout
 
 MAX_BYTES = 10 * 1024 * 1024
 PREVIOUS_FILE = f"{AUDIT_FILE}.1"
+# Every request that asks to change a run that already exists. A refusal of
+# one of these is recorded as a denial of that action.
+MUTATING_ACTIONS = frozenset({"stop", "interrupt", "message", "resume", "steer"})
 
 
 def digest_text(value: str) -> dict[str, int | str]:
@@ -179,16 +182,96 @@ class RunsAudit:
         self.append(record)
         return timestamp
 
-    def record_stop(self, *, run_id: str, repo: str) -> str:
+    def record_turn(
+        self,
+        *,
+        action: str,
+        run_id: str,
+        repo: str,
+        prompt: str,
+        idempotency_key: str | None = None,
+        reason: str | None = None,
+    ) -> str:
+        """Record one more turn asked for on a run that already exists. The
+        prompt is a digest, as in every record: the text stays in the store,
+        and a replay key is a digest too. A `reason` names why the request was
+        denied before anything was stored."""
+        timestamp = datetime.now(UTC).isoformat()
+        record: dict[str, object] = {
+            "time": timestamp,
+            "actor": "local-cli",
+            "action": action,
+            "outcome": "requested" if reason is None else "denied",
+        }
+        if reason is not None:
+            record["reason"] = reason
+        record["run_id"] = run_id
+        record["repo"] = repo
+        record["prompt"] = digest_text(prompt)
+        if idempotency_key is not None:
+            record["idempotency_key"] = _digest_key(idempotency_key)
+        self.append(record)
+        return timestamp
+
+    def record_credential(self, *, operation: str, agent: str, kind: str) -> str:
+        """Record a credential change before it happens. The record names the
+        action, the agent and the kind that is being stored. A login is
+        recorded once the agent has signed in and before the account file is
+        stored, so a login that never got that far records nothing. The value never
+        appears, here or anywhere else, not even as a digest."""
+        if operation not in ("set", "login", "clear"):
+            raise ValueError("a credential record names only set, login or clear")
         timestamp = datetime.now(UTC).isoformat()
         self.append(
             {
                 "time": timestamp,
                 "actor": "local-cli",
-                "action": "stop",
+                "action": f"credential_{operation}",
+                "outcome": "requested",
+                "agent": agent,
+                "kind": kind,
+            }
+        )
+        return timestamp
+
+    def record_control(self, *, action: str, run_id: str, repo: str) -> str:
+        """Record a stop or an interrupt of a run before it is asked for."""
+        if action not in ("stop", "interrupt"):
+            raise ValueError("a control record names only stop or interrupt")
+        timestamp = datetime.now(UTC).isoformat()
+        self.append(
+            {
+                "time": timestamp,
+                "actor": "local-cli",
+                "action": action,
                 "outcome": "requested",
                 "run_id": run_id,
                 "repo": repo,
             }
         )
         return timestamp
+
+    def record_denied(
+        self, *, action: str, run_id: str, repo: str | None, reason: str
+    ) -> None:
+        """Record that a request on an existing run was refused, with the code
+        it was refused for.
+
+        Every refusal leaves a denial, whoever refused it. A request the store
+        refused has the request's own record before this one; one for a run
+        this host does not hold is refused before any request and names no
+        repository, because only the run it asked for could name one.
+        """
+        if action not in MUTATING_ACTIONS:
+            raise ValueError(f"a denial record names one of {sorted(MUTATING_ACTIONS)}")
+        record: dict[str, object] = {
+            "time": datetime.now(UTC).isoformat(),
+            "actor": "local-cli",
+            "action": action,
+            "outcome": "denied",
+            "reason": reason,
+            "run_id": run_id,
+        }
+        if repo is not None:
+            record["repo"] = repo
+        self.append(record)

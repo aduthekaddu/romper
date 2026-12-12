@@ -24,6 +24,8 @@ from romper.runs.layout import RunsLayout
 from romper.runs.worktree import prepare_run_workspace, resolve_source_repo
 
 FIXTURE_OUTPUT = "fixture-output.txt"
+# What each turn's worker records about itself in its checkout.
+FIXTURE_TURNS = "fixture-turns.jsonl"
 
 
 @pytest.fixture
@@ -165,7 +167,7 @@ def test_create_pins_configured_base_ref_not_source_head(
         "snapshot_base": main_sha,
         "revision_parent": main_sha,
         "worktree_head": main_sha,
-        "worktree_entries": ["README.md", FIXTURE_OUTPUT],
+        "worktree_entries": ["README.md", FIXTURE_OUTPUT, FIXTURE_TURNS],
     }
     assert _source_state(repo, local_root) == source_before
 
@@ -202,7 +204,7 @@ def test_background_create_pins_configured_base_ref_not_source_head(
         "snapshot_base": main_sha,
         "revision_parent": main_sha,
         "worktree_head": main_sha,
-        "worktree_entries": ["README.md", FIXTURE_OUTPUT],
+        "worktree_entries": ["README.md", FIXTURE_OUTPUT, FIXTURE_TURNS],
     }
     assert _source_state(repo, local_root) == source_before
 
@@ -258,6 +260,51 @@ def test_config_refuses_missing_short_or_head_base_ref(
     assert _outcome(result, payload) == _completed("scratch", main_sha), _cli_output(
         result
     )
+
+
+def test_config_refuses_bad_turn_timeout(local_root: Path, run_daemon) -> None:
+    """`[runs] turn_timeout` is a whole number of minutes from 1 to 1440. Any
+    other value is refused with the key named, before anything is stored;
+    both ends of the range are accepted."""
+    repo = local_root / "repos" / "scratch"
+    main_sha = _seed_scratch_repo(repo, ceiling=local_root)
+    repo_keys = {"path": str(repo), "base_ref": "refs/heads/main"}
+
+    def write(turn_timeout: str) -> Path:
+        config = _write_config(local_root, {"scratch": repo_keys})
+        config.write_text(
+            f"[runs]\nturn_timeout = {turn_timeout}\n\n{config.read_text('utf-8')}",
+            encoding="utf-8",
+        )
+        return config
+
+    refused = ("0", "1441", "-5", "1.5", '"120"', "true", "[1]")
+    outcomes: dict[str, object] = {}
+    for value in refused:
+        result, payload = _create(local_root, write(value), "scratch")
+        message = payload.get("message")
+        outcomes[value] = {
+            "returncode": result.returncode,
+            "error": payload.get("error"),
+            "names the key": isinstance(message, str)
+            and "runs.turn_timeout" in message,
+        }
+    assert outcomes == {
+        value: {"returncode": 1, "error": "invalid_config", "names the key": True}
+        for value in refused
+    }
+    _assert_no_run_state(local_root)
+    assert not (local_root / "logs").exists()
+
+    for value in ("1", "1440"):
+        config = write(value)
+        daemon = run_daemon(local_root, config)
+        assert daemon.notify == "READY=1", daemon.output()
+        result, payload = _create(local_root, config, "scratch")
+        assert _outcome(result, payload) == _completed("scratch", main_sha), (
+            _cli_output(result)
+        )
+        assert daemon.stop() == 0, daemon.output()
 
 
 def test_create_refuses_base_ref_missing_from_repo(
@@ -329,12 +376,18 @@ def test_create_selects_among_several_configured_repos(
     assert _run_files(local_root, alpha_run["run_id"])["worktree_entries"] == [
         "README.md",
         FIXTURE_OUTPUT,
+        FIXTURE_TURNS,
     ]
     assert _run_files(local_root, beta_run["run_id"]) == {
         "snapshot_base": tagged_sha,
         "revision_parent": tagged_sha,
         "worktree_head": tagged_sha,
-        "worktree_entries": ["README.md", "beta.txt", FIXTURE_OUTPUT],
+        "worktree_entries": [
+            "README.md",
+            "beta.txt",
+            FIXTURE_OUTPUT,
+            FIXTURE_TURNS,
+        ],
     }
 
     listed = _run_romper_cli(
@@ -470,3 +523,51 @@ def _outcome_of(call: Callable[..., object], *args: object) -> str:
     except RunError as error:
         return error.code
     return "accepted"
+
+
+def test_config_refuses_a_sandbox_way_out_that_is_half_named(
+    local_root: Path,
+) -> None:
+    """`[runs.sandbox]` egress and resolver are one way out, so one without the
+    other is refused with the key named, and so is a resolver that is not a
+    plain address or an egress path that is not absolute. Nothing is stored."""
+    repo = local_root / "repos" / "scratch"
+    _seed_scratch_repo(repo, ceiling=local_root)
+    repo_keys = {"path": str(repo), "base_ref": "refs/heads/main"}
+
+    def write(table: str) -> Path:
+        config = _write_config(local_root, {"scratch": repo_keys})
+        config.write_text(
+            f'{config.read_text("utf-8")}\n[runs.sandbox]\nbwrap = "/usr/bin/bwrap"\n{table}',
+            encoding="utf-8",
+        )
+        return config
+
+    refused = {
+        "a helper with no resolver": 'egress = "/usr/bin/slirp4netns"\n',
+        "a resolver with no helper": 'resolver = "10.0.0.53"\n',
+        "a relative helper": 'egress = "slirp4netns"\nresolver = "10.0.0.53"\n',
+        "a resolver that is a name": (
+            'egress = "/usr/bin/slirp4netns"\nresolver = "dns.example.com"\n'
+        ),
+        "a resolver with a prefix": (
+            'egress = "/usr/bin/slirp4netns"\nresolver = "10.0.0.53/32"\n'
+        ),
+        "a key of its own": (
+            'egress = "/usr/bin/slirp4netns"\nresolver = "10.0.0.53"\nhelper = "x"\n'
+        ),
+    }
+    outcomes: dict[str, object] = {}
+    for label, table in refused.items():
+        result, payload = _create(local_root, write(table), "scratch")
+        message = payload.get("message")
+        outcomes[label] = {
+            "returncode": result.returncode,
+            "error": payload.get("error"),
+            "names the table": isinstance(message, str) and "runs.sandbox" in message,
+        }
+    assert outcomes == {
+        label: {"returncode": 1, "error": "invalid_config", "names the table": True}
+        for label in refused
+    }
+    _assert_no_run_state(local_root)

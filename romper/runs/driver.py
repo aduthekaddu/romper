@@ -14,16 +14,24 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from romper.runs import (
+    CODEX_WORKER,
+    DEFAULT_TURN_TIMEOUT_MINUTES,
+    FIXTURE_WORKER,
+    AgentConfig,
     RepoConfig,
     RunError,
     SandboxConfig,
     codex,
+    egress,
     launcher,
+    readiness,
     scopes,
     store,
+    usage,
     worktree,
 )
 from romper.runs.layout import HOME, WORKTREE, RunsLayout, RunsMode
+from romper.runs.transitions import RunState, Snapshot, TurnOutcome
 
 # The scope's own TimeoutStopSec, so a stop here never outlasts systemd's.
 SCOPE_GRACE_SECONDS = 5.0
@@ -32,6 +40,28 @@ SCOPE_GRACE_SECONDS = 5.0
 INVOCATION_WAIT_SECONDS = 5.0
 # Why a run whose scope would not drain is failed closed.
 SCOPE_UNDRAINED = "scope_undrained"
+# Why a resumed run whose checkout no longer holds its snapshot is refused.
+WORKTREE_CHANGED = "worktree_changed"
+# How long one minute of `[runs] turn_timeout` is. The fault driver scales it
+# down, so no test waits a real minute.
+SECONDS_PER_MINUTE = 60.0
+# How many events one turn's worker may have stored (C19). Past it the event
+# is counted and dropped, and `run.finished` says how many were dropped. A
+# denial romper owes a record goes through `record_approval`, which this never
+# touches, so no approval record can be dropped.
+MAX_TURN_EVENTS = 5000
+
+
+class LaunchFailed(Exception):
+    """A launch that failed before its worker accepted the turn's input.
+
+    The turn never started, so the run settles through the launch failure
+    path, which snapshots what the checkout holds before it writes the row.
+    """
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 class MonotonicClock:
@@ -73,6 +103,8 @@ def staged_snapshot_refs(
     *,
     run_id: str,
     revision_sha: str,
+    turn_seq: int,
+    previous_revision: str | None,
 ) -> Iterator[Callable[[], None]]:
     """Publish a snapshot's refs inside a settle, then keep or clear them by
     the committed row.
@@ -88,7 +120,14 @@ def staged_snapshot_refs(
     def publish() -> None:
         nonlocal staged
         staged = True
-        worktree.publish_snapshot_refs(run_dir_fd, run_dir, revision_sha, layout)
+        worktree.publish_snapshot_refs(
+            run_dir_fd,
+            run_dir,
+            revision_sha,
+            layout,
+            turn_seq=turn_seq,
+            previous_revision=previous_revision,
+        )
 
     try:
         yield publish
@@ -97,7 +136,12 @@ def staged_snapshot_refs(
             try:
                 if runs.show_run(run_id)["revision_sha"] != revision_sha:
                     worktree.clear_snapshot_refs(
-                        run_dir_fd, run_dir, revision_sha, layout
+                        run_dir_fd,
+                        run_dir,
+                        revision_sha,
+                        layout,
+                        turn_seq=turn_seq,
+                        previous_revision=previous_revision,
                     )
             except (RunError, OSError):
                 pass
@@ -153,30 +197,70 @@ def drive_turn(
     run_id: str,
     turn_id: int,
     turn_seq: int = 1,
+    delivery: str = store.Delivery.INITIAL.value,
     base_sha: str,
+    parent_sha: str | None = None,
+    thread_id: str | None = None,
+    prompt: str | None,
     prompt_digest: dict[str, int | str],
     clock: MonotonicClock,
     lock_fd: int,
+    pin: readiness.PinnedBinary | None = None,
     sandbox: SandboxConfig | None = None,
+    egress_watch: egress.EgressWatch | None = None,
     stopping: Callable[[], bool] | None = None,
     stop_lock: AbstractContextManager[bool] | None = None,
-) -> None:
-    """Run the fixture turn, polling for stop, then snapshot and settle."""
+    turn_timeout: int = DEFAULT_TURN_TIMEOUT_MINUTES,
+) -> str:
+    """Run the fixture turn, polling for a stop, an interrupt and the turn's
+    timeout, then snapshot and settle.
+
+    `parent_sha` is the revision this turn builds on: the run's base commit
+    for its first turn, and the revision the last verified turn left for a
+    later one. A failure before the worker accepts the input raises
+    `LaunchFailed`, because the turn never started; one after it settles the
+    turn `failed` with the checkout the worker left. Returns the state the
+    settle left the run in: `starting` when another turn is queued behind
+    this one.
+
+    `egress_watch` says what way out this turn's worker gets, and whether the
+    rules that judge it still enforce the plan this root has. Each turn asks
+    again, because a turn that waited behind another may have waited a while.
+    """
     run_dir = layout.run_dir(run_id)
     scope = start_scope(layout, runs, run_id=run_id, turn_id=turn_id, turn_seq=turn_seq)
-    launch = (
-        launcher.local_launch(sandbox)
-        if scope is None
-        else launcher.host_launch(layout, scope)
-    )
-    session: codex.CodexFixtureSession | None = None
+    session: codex.CodexSession | None = None
     undrained: str | None = None
+    started = False
+    # The code of a failure this driver found while the turn ran. The settle
+    # ranks it above a stop, so the run reports what ended the turn.
+    failure: str | None = None
+    outcome = TurnOutcome.COMPLETED
+    # What this turn's worker had stored, and what the cap turned away.
+    events_stored = 0
+    events_dropped = 0
     try:
-        session = codex.CodexFixtureSession.start(
+        way_out = (
+            None if egress_watch is None else egress_watch.worker(egress_watch.check())
+        )
+        launch = (
+            launcher.local_launch(sandbox, way_out)
+            if scope is None
+            else launcher.host_launch(layout, scope, way_out)
+        )
+        session = codex.CodexSession.start(
             worktree=run_dir / WORKTREE,
             home_dir=run_dir / HOME,
             lock_fd=lock_fd,
             sandbox=launch,
+            thread_id=thread_id,
+            pinned=pin,
+            layout=layout,
+            startup_timeout=(
+                codex.FIXTURE_TIMEOUT_SECONDS
+                if pin is None
+                else codex.HANDSHAKE_DEADLINE_SECONDS
+            ),
         )
         if scope is not None:
             # The worker answered its first frame, so systemd-run has started
@@ -190,16 +274,39 @@ def drive_turn(
                 runs.record_scope_invocation_id(
                     run_id=run_id, turn_id=turn_id, invocation_id=invocation_id
                 )
-        runs.mark_running(
-            run_id=run_id,
-            turn_id=turn_id,
-            started_at=clock.now(),
-            base_sha=base_sha,
-            message_at=clock.now(),
-            prompt_digest=prompt_digest,
-        )
+        opened_thread = session.thread_id
+
+        def record_started() -> None:
+            # The worker accepted the input, so the turn is its own from here,
+            # and a failure is the turn's own.
+            nonlocal started
+            runs.mark_running(
+                run_id=run_id,
+                turn_id=turn_id,
+                turn_seq=turn_seq,
+                delivery=delivery,
+                started_at=clock.now(),
+                base_sha=base_sha,
+                message_at=clock.now(),
+                prompt_digest=prompt_digest,
+                thread_id=opened_thread,
+            )
+            started = True
+
+        def event_fits() -> bool:
+            # C19: what the worker chose to send is capped per turn. Past the
+            # cap the event is counted and dropped, so a worker can fill
+            # neither the store nor the memory of this thread.
+            nonlocal events_dropped
+            if events_stored < MAX_TURN_EVENTS:
+                return True
+            events_dropped += 1
+            return False
 
         def record_event(event_type: str, payload: dict[str, object]) -> None:
+            nonlocal events_stored
+            if not event_fits():
+                return
             runs.append_event(
                 run_id=run_id,
                 turn_id=turn_id,
@@ -207,15 +314,94 @@ def drive_turn(
                 created_at=clock.now(),
                 payload=payload,
             )
+            events_stored += 1
 
+        def record_usage(reported: usage.Advance | usage.Fault) -> None:
+            # The running totals are durable on the turn row, overwritten on
+            # every accepted advance, so the settle and recovery read what the
+            # worker reported however the turn ends and whatever the event cap
+            # turned away. The event that says it is written in the same
+            # transaction, while the cap allows one.
+            nonlocal events_stored
+            if isinstance(reported, usage.Fault):
+                runs.record_turn_usage(
+                    run_id=run_id,
+                    turn_id=turn_id,
+                    state=reported.state.value,
+                    model=None,
+                    counts=None,
+                    created_at=clock.now(),
+                    event=None,
+                )
+                return
+            stores_event = event_fits()
+            runs.record_turn_usage(
+                run_id=run_id,
+                turn_id=turn_id,
+                state=usage.UsageState.COUNTING.value,
+                model=reported.model,
+                counts=reported.counts.values(),
+                created_at=clock.now(),
+                event=(
+                    {
+                        "turn_seq": turn_seq,
+                        "model": reported.model,
+                        "counts": usage.counts_payload(reported.counts),
+                    }
+                    if stores_event
+                    else None
+                ),
+            )
+            if stores_event:
+                events_stored += 1
+
+        def record_approval(payload: dict[str, object]) -> None:
+            # D8: this commit comes before the reply the session writes. A
+            # crash in between leaves a record with no reply, and the worker
+            # dies with the daemon having been granted nothing.
+            runs.append_event(
+                run_id=run_id,
+                turn_id=turn_id,
+                event_type="approval.requested",
+                created_at=clock.now(),
+                payload={"turn_seq": turn_seq, **payload},
+            )
+
+        def settle_steer(seq: int, code: str | None) -> None:
+            runs.settle_steer(run_id=run_id, seq=seq, code=code, settled_at=clock.now())
+
+        timeout_seconds = turn_timeout * SECONDS_PER_MINUTE
         outcome = session.run_turn(
-            prompt_digest=prompt_digest,
+            prompt=prompt or "",
             on_event=record_event,
-            should_stop=lambda: runs.is_stop_requested(run_id),
+            on_started=record_started,
+            on_request=record_approval,
+            on_usage=record_usage,
+            read_control=lambda: runs.read_control(run_id),
+            check_egress=(
+                None if egress_watch is None else egress.EgressPoll(egress_watch)
+            ),
             should_abandon=stopping,
-            timeout=codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS,
+            claim_steer=lambda seq: runs.claim_steer(run_id=run_id, seq=seq),
+            on_steer=settle_steer,
+            idle_timeout=(
+                codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS
+                if pin is None
+                else timeout_seconds + codex.CANCEL_GRACE_SECONDS
+            ),
+            turn_timeout=timeout_seconds,
         )
-        session.verify_exited()
+        if not session.escalated:
+            # A worker the driver had to stop is reaped below instead.
+            session.verify_exited()
+    except RunError as error:
+        if not started:
+            raise LaunchFailed(error.code) from error
+        # The worker had accepted the input, so this is the turn's own
+        # failure: it settles with the checkout the worker left, by the
+        # ranking, instead of failing the run with no snapshot.
+        failure = error.code
+        outcome = TurnOutcome.FAILED
     finally:
         # Nothing of this turn may still write to the run before it is read,
         # and a launch that never finished its handshake leaves a scope too.
@@ -226,7 +412,10 @@ def drive_turn(
     if undrained is not None:
         raise RunError(SCOPE_UNDRAINED, f"the run scope is not drained: {undrained}")
 
-    snapshot = worktree.capture_snapshot(run_dir_fd, run_dir, base_sha, layout)
+    previous_revision = parent_sha if turn_seq > 1 else None
+    snapshot = worktree.capture_snapshot(
+        run_dir_fd, run_dir, parent_sha or base_sha, layout, turn_seq=turn_seq
+    )
     # The daemon sets its stop flag under the same lock. A stop that came
     # first leaves the run to the daemon, which settles it as a restart
     # would; a commit that came first stays (invariant 5).
@@ -239,16 +428,33 @@ def drive_turn(
             run_dir,
             run_id=run_id,
             revision_sha=snapshot.revision_sha,
+            turn_seq=turn_seq,
+            previous_revision=previous_revision,
         ) as publish_refs:
-            runs.settle_background_run(
+            settled = runs.settle_background_run(
                 run_id=run_id,
                 turn_id=turn_id,
                 revision_sha=snapshot.revision_sha,
                 tree_sha=snapshot.tree_sha,
                 finished_at=clock.now(),
-                force_stopped=(outcome == "stopped"),
+                turn_outcome=outcome,
+                failure=failure,
+                events_dropped=events_dropped,
+                worker_counts=(
+                    None
+                    if pin is None or session is None
+                    else {
+                        "frames": session.reader.frames_read,
+                        "bytes": session.reader.bytes_read,
+                        "items_started": session.items_started,
+                        "peak_open_items": session.peak_open_items,
+                        "paths_skipped": session.paths_skipped,
+                        "events": events_stored,
+                    }
+                ),
                 before_commit=publish_refs,
             )
+    return str(settled["state"])
 
 
 def drive_claimed_run(
@@ -257,12 +463,15 @@ def drive_claimed_run(
     claim: store.RunClaim,
     *,
     sandbox: SandboxConfig | None = None,
+    settings: AgentConfig | None = None,
     stopping: Callable[[], bool] | None = None,
     stop_lock: AbstractContextManager[bool] | None = None,
+    turn_timeout: int = DEFAULT_TURN_TIMEOUT_MINUTES,
 ) -> None:
-    """Build a claimed run's workspace, then drive its turn. Any error
-    settles the run failed. A shutdown instead leaves the run as it is, for
-    the daemon to settle with the recovery table."""
+    """Build a claimed run's workspace, then drive its turns: the claimed
+    one, and each turn queued behind it, on the checkout the turn before it
+    left. Any error settles the run failed. A shutdown instead leaves the run
+    as it is, for the daemon to settle with the recovery table."""
     runs = store.RunStore(layout)
     clock = MonotonicClock()
     run_dir_fd: int | None = None
@@ -274,45 +483,123 @@ def drive_claimed_run(
         abandon_if_stopping(stopping)
         store.check_worker(claim.worker)
         launcher.check_worker_launch(layout)
+        egress_watch = egress.watch_for(layout, sandbox)
+        # Asked before a workspace exists, so a root whose rules do not
+        # enforce the plan it has now builds nothing at all.
+        egress_watch.check()
         if repo is None:
             raise RunError(
                 "repo_not_allowed", "repository is not in the run daemon's config"
             )
-        run_dir_fd = layout.open_run_dir(claim.run_id, create=True)
         run_dir = layout.run_dir(claim.run_id)
-        src_git_dir, _ = worktree.resolve_source_repo(layout, repo.path, repo.base_ref)
-        worktree.validate_base_tree(src_git_dir, claim.base_sha, layout)
-        codex.ensure_codex_fixture_available()
-        worktree.prepare_run_workspace(
-            run_dir_fd, run_dir, src_git_dir, repo.base_ref, claim.base_sha, layout
-        )
-        # The handover comes first: a run marked ready always has a worktree
-        # its own worker can write and the recovery walker can read (A3).
-        layout.give_worker_dirs(run_dir_fd, run_dir)
+        resumed = claim.delivery != store.Delivery.INITIAL.value
+        if resumed:
+            # A resumed run meets the directory and the checkout its own
+            # earlier worker left behind, so nothing is built here. The
+            # checkout is held to the revision the run settled on, and one
+            # that changed, or is gone, fails the launch with no worker
+            # started and no snapshot of its own.
+            try:
+                run_dir_fd = layout.open_run_dir(claim.run_id, create=False)
+            except OSError as error:
+                raise LaunchFailed(WORKTREE_CHANGED) from error
+            if claim.worker == FIXTURE_WORKER:
+                codex.ensure_codex_fixture_available()
+            try:
+                worktree.check_resumed_worktree(
+                    run_dir_fd, run_dir, layout, tree_sha=str(claim.tree_sha or "")
+                )
+            except RunError as error:
+                raise LaunchFailed(error.code) from error
+        else:
+            run_dir_fd = layout.open_run_dir(claim.run_id, create=True)
+            if claim.worker == FIXTURE_WORKER:
+                codex.ensure_codex_fixture_available()
+            src_git_dir, _ = worktree.resolve_source_repo(
+                layout, repo.path, repo.base_ref
+            )
+            worktree.validate_base_tree(src_git_dir, claim.base_sha, layout)
+            worktree.prepare_run_workspace(
+                run_dir_fd, run_dir, src_git_dir, repo.base_ref, claim.base_sha, layout
+            )
+            # The handover comes first: a run marked ready always has a
+            # worktree its own worker can write and the recovery walker can
+            # read (A3).
+            layout.give_worker_dirs(run_dir_fd, run_dir)
         runs.mark_worktree_ready(claim.run_id)
-        # No worker starts once the daemon is stopping: the run then has a
-        # ready worktree and no worker, which the table settles interrupted.
-        abandon_if_stopping(stopping)
-        lock_fd = take_worker_lock(layout, run_dir_fd)
-        drive_turn(
-            layout,
-            runs,
-            run_dir_fd,
-            run_id=claim.run_id,
-            turn_id=claim.turn_id,
-            turn_seq=claim.turn_seq,
-            base_sha=claim.base_sha,
-            prompt_digest=claim.prompt_digest,
-            clock=clock,
-            lock_fd=lock_fd,
-            sandbox=sandbox,
-            stopping=stopping,
-            stop_lock=stop_lock,
-        )
+        while True:
+            # No worker starts once the daemon is stopping: the run then has a
+            # ready worktree and no worker, which the table settles
+            # interrupted.
+            abandon_if_stopping(stopping)
+            # D3: the one read of the run before each launch.
+            if runs.is_stop_requested(claim.run_id):
+                # A stop committed before this turn's worker was spawned, so
+                # none is: the run settles stopped with what its checkout
+                # holds.
+                abort_launch(
+                    layout,
+                    runs,
+                    run_dir_fd,
+                    claim=claim,
+                    clock=clock,
+                    stopping=stopping,
+                    stop_lock=stop_lock,
+                )
+                return
+            if lock_fd is None:
+                lock_fd = take_worker_lock(layout, run_dir_fd)
+            pin = (
+                readiness.require_pinned_binary(
+                    layout, settings or AgentConfig(agent="codex")
+                )
+                if claim.worker == CODEX_WORKER
+                else None
+            )
+            settled = drive_turn(
+                layout,
+                runs,
+                run_dir_fd,
+                run_id=claim.run_id,
+                turn_id=claim.turn_id,
+                turn_seq=claim.turn_seq,
+                delivery=claim.delivery,
+                base_sha=claim.base_sha,
+                parent_sha=claim.revision_sha,
+                thread_id=claim.thread_id,
+                prompt=claim.prompt,
+                prompt_digest=claim.prompt_digest,
+                clock=clock,
+                lock_fd=lock_fd,
+                pin=pin,
+                sandbox=sandbox,
+                egress_watch=egress_watch,
+                stopping=stopping,
+                stop_lock=stop_lock,
+                turn_timeout=turn_timeout,
+            )
+            if settled != RunState.STARTING:
+                return
+            # The turn settled with another queued behind it, which launches
+            # under this claim with no new check: the checkout is the one the
+            # turn just captured.
+            following = runs.read_launch(claim.run_id)
+            if following is None:
+                return
+            claim = following
     except codex.WorkerAbandoned:
         # The daemon settles this run before it exits, so the row is left
         # exactly as it is and no event is appended here.
         pass
+    except LaunchFailed as failure:
+        fail_launch(
+            layout,
+            runs,
+            run_dir_fd,
+            claim=claim,
+            code=failure.code,
+            clock=clock,
+        )
     except RunError as error:
         fail_run(runs, claim.run_id, claim.turn_id, error.code, clock)
     except BaseException:
@@ -325,6 +612,124 @@ def drive_claimed_run(
             os.close(run_dir_fd)
 
 
+def fail_launch(
+    layout: RunsLayout,
+    runs: store.RunStore,
+    run_dir_fd: int | None,
+    *,
+    claim: store.RunClaim,
+    code: str,
+    clock: MonotonicClock,
+) -> None:
+    """Settle a launch that never reached its worker's first reply.
+
+    What the checkout holds is captured first, so a run whose launch failed
+    after its workspace was ready is still resumable from the work that is
+    there. A capture that cannot be trusted settles the run closed with no
+    revision of its own.
+    """
+    snapshot = None
+    if run_dir_fd is not None and code != WORKTREE_CHANGED:
+        try:
+            snapshot = worktree.capture_snapshot(
+                run_dir_fd,
+                layout.run_dir(claim.run_id),
+                claim.revision_sha or claim.base_sha,
+                layout,
+                turn_seq=claim.turn_seq,
+            )
+        except (RunError, OSError):
+            snapshot = None
+    if snapshot is None:
+        try:
+            runs.fail_launch(
+                run_id=claim.run_id,
+                turn_id=claim.turn_id,
+                code=code,
+                snapshot=Snapshot.FAILED,
+                finished_at=clock.now(),
+            )
+        except (RunError, OSError):
+            pass
+        return
+    previous_revision = claim.revision_sha if claim.turn_seq > 1 else None
+    try:
+        with staged_snapshot_refs(
+            runs,
+            layout,
+            run_dir_fd,
+            layout.run_dir(claim.run_id),
+            run_id=claim.run_id,
+            revision_sha=snapshot.revision_sha,
+            turn_seq=claim.turn_seq,
+            previous_revision=previous_revision,
+        ) as publish_refs:
+            runs.fail_launch(
+                run_id=claim.run_id,
+                turn_id=claim.turn_id,
+                code=code,
+                snapshot=Snapshot.VERIFIED,
+                finished_at=clock.now(),
+                revision=(snapshot.revision_sha, snapshot.tree_sha),
+                before_commit=publish_refs,
+            )
+    except (RunError, OSError):
+        pass
+
+
+def abort_launch(
+    layout: RunsLayout,
+    runs: store.RunStore,
+    run_dir_fd: int,
+    *,
+    claim: store.RunClaim,
+    clock: MonotonicClock,
+    stopping: Callable[[], bool] | None = None,
+    stop_lock: AbstractContextManager[bool] | None = None,
+) -> None:
+    """Settle a launch a stop ended before its worker was spawned, with a
+    snapshot of the checkout it had marked ready. Like a turn's settle, it
+    publishes and commits under the daemon's stop lock."""
+    run_dir = layout.run_dir(claim.run_id)
+    try:
+        snapshot = worktree.capture_snapshot(
+            run_dir_fd,
+            run_dir,
+            claim.revision_sha or claim.base_sha,
+            layout,
+            turn_seq=claim.turn_seq,
+        )
+    except (RunError, OSError) as error:
+        runs.abort_launch(
+            run_id=claim.run_id,
+            turn_id=claim.turn_id,
+            snapshot=Snapshot.FAILED,
+            code=error.code if isinstance(error, RunError) else "snapshot_unsafe",
+            finished_at=clock.now(),
+        )
+        return
+    with stop_lock if stop_lock is not None else nullcontext():
+        abandon_if_stopping(stopping)
+        with staged_snapshot_refs(
+            runs,
+            layout,
+            run_dir_fd,
+            run_dir,
+            run_id=claim.run_id,
+            revision_sha=snapshot.revision_sha,
+            turn_seq=claim.turn_seq,
+            previous_revision=claim.revision_sha if claim.turn_seq > 1 else None,
+        ) as publish_refs:
+            runs.abort_launch(
+                run_id=claim.run_id,
+                turn_id=claim.turn_id,
+                snapshot=Snapshot.VERIFIED,
+                finished_at=clock.now(),
+                revision=(snapshot.revision_sha, snapshot.tree_sha),
+                before_commit=publish_refs,
+            )
+
+
 def fail_run(
     runs: store.RunStore, run_id: str, turn_id: int, reason: str, clock: MonotonicClock
 ) -> None:
@@ -335,7 +740,6 @@ def fail_run(
             turn_id=turn_id,
             reason=reason,
             finished_at=clock.now(),
-            snapshot_status="failed",
         )
     except (RunError, OSError):
         pass

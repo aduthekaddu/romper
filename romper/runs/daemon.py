@@ -21,12 +21,21 @@ import socket
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
-from enum import Enum
 
-from romper.runs import RunError, RunsConfig, driver, launcher, scopes, store, worktree
+from romper.runs import (
+    RunError,
+    RunsConfig,
+    driver,
+    launcher,
+    scopes,
+    store,
+    transitions,
+    usage,
+    worktree,
+)
 from romper.runs.audit import RunsAudit
 from romper.runs.layout import RunsLayout, lock_is_held
+from romper.runs.transitions import Drain, Settle, Snapshot, needs_snapshot
 
 POLL_INTERVAL_SECONDS = 0.1
 # A CLI probe holds a shared lock for a moment. Outwait it before refusing.
@@ -49,9 +58,6 @@ SHUTDOWN_JOIN_SECONDS = 20.0
 # that turns out to need longer; either way the run stays active for the next
 # start (invariant 5).
 SETTLE_RESERVE_SECONDS = DRAIN_GRACE_SECONDS + worktree.GIT_TIMEOUT_SECONDS
-# How many times one settle decides a run again after its state moved. Only a
-# stop moves an active run that no thread owns, and only once.
-SETTLE_ATTEMPTS = 2
 # Why a run that a dead daemon left active could not be finished.
 CRASH_REASON = "daemon_crashed"
 # Why a run its own daemon could not finish before it stopped.
@@ -65,7 +71,9 @@ SNAPSHOT_UNSAFE_REASON = "snapshot_unsafe"
 STALE_REFS_REASON = "snapshot_refs_stale"
 # The store's own refusal: a failure of the database, not of a run.
 STORE_UNAVAILABLE = "store_unavailable"
-SNAPSHOT_STATES = frozenset({"starting", "running", "stopping"})
+# How long one pass of the usage outbox may spend. A pass before READY=1 and a
+# pass at the end of a stop get the same bound, inside the stop's own budget.
+USAGE_PASS_SECONDS = 5.0
 
 
 class ShutdownExpired(BaseException):
@@ -151,65 +159,35 @@ class Shutdown:
         signal.setitimer(signal.ITIMER_REAL, 0)
 
 
-class Drain(Enum):
-    """Whether a run's worker can still write to its run directory."""
-
-    NOT_NEEDED = "not_needed"
-    FREE = "free"
-    HELD = "held"
-
-
-class Snapshot(Enum):
-    """What capturing the worker's unfinished work produced."""
-
-    NOT_NEEDED = "not_needed"
-    VERIFIED = "verified"
-    FAILED = "failed"
-
-
-@dataclass(frozen=True)
-class Settle:
-    """The row recovery writes for one run."""
-
-    state: str
-    snapshot_status: str
-    resumable: int
-
-
-FAILED_SETTLE = Settle("failed", "failed", 0)
-
-
-def needs_snapshot(state: str, worktree_ready: bool) -> bool:
-    """Whether this run's worktree must be captured before it settles."""
-    return worktree_ready and state in SNAPSHOT_STATES
-
-
 def decide(
     *, state: str, worktree_ready: bool, drain: Drain, snapshot: Snapshot
 ) -> Settle | None:
-    """The recovery rule table. None leaves the run as it is.
+    """What a daemon start or shutdown writes for one active run. None leaves
+    the run as it is.
 
-    It reads no disk and writes nothing, so a shutdown can apply the same
-    rules as a restart.
+    The rule table itself lives in `transitions.apply`, with every other run
+    and turn transition, so recovery, shutdown and the commands cannot drift
+    apart. This reads no disk and writes nothing, so the caller can record the
+    decision before the store writes it.
     """
-    if state not in store.ACTIVE_RUN_STATES:
+    if state not in transitions.ACTIVE_RUN_STATES:
         raise ValueError(f"{state} is not an active run state")
-    if state == "queued":
-        # It never started, so it is simply claimed again.
+    outcome = transitions.apply(
+        transitions.RunView(
+            state=transitions.RunState(state), worktree_ready=worktree_ready
+        ),
+        transitions.RecoveryObserved(drain=drain, snapshot=snapshot),
+    )
+    assert isinstance(outcome, transitions.Outcome)
+    if outcome.run_state is None:
         return None
-    if drain is Drain.HELD or snapshot is Snapshot.FAILED:
-        # Fail closed: a worker that may still write, and work that cannot be
-        # captured safely, are never reported as resumable.
-        return FAILED_SETTLE
-    if not worktree_ready:
-        # Nothing durable was built, so there is nothing to capture or resume.
-        # A requested stop still happened.
-        return Settle("stopped", "pending", 0) if state == "stopping" else FAILED_SETTLE
-    if snapshot is not Snapshot.VERIFIED:
-        return FAILED_SETTLE
-    if state == "stopping":
-        return Settle("stopped", "verified", 1)
-    return Settle("interrupted", "verified", 1)
+    assert outcome.snapshot_status is not None
+    assert outcome.resumable is not None
+    return Settle(
+        state=outcome.run_state.value,
+        snapshot_status=outcome.snapshot_status.value,
+        resumable=outcome.resumable,
+    )
 
 
 def _take_lock(lock_fd: int) -> None:
@@ -292,29 +270,27 @@ def _commit_hooks(
     audit: RunsAudit,
     run: store.ActiveRun,
     *,
-    outcome: str,
-    reason: str | None,
     before_commit: Callable[[], None] | None,
     shutdown: Shutdown | None,
-) -> Callable[[], None]:
+) -> Callable[[transitions.RunState, str | None], None]:
     """What one settle does inside its write, before the row commits.
 
     The refs go first, so no committed row names a snapshot that is not on
     disk. The record goes next, so no run settles unrecorded, and it goes
-    inside the write: a settle the guarded write sends back to decide again
-    has recorded nothing to take back, so one settle leaves one record, and
-    that record names the state the row took. A record that cannot be written
-    raises, which rolls the write back and stops the daemon (B9).
+    inside the write, after the store decided the row from the state it
+    holds: one settle leaves one record, and that record names the state the
+    row took. A record that cannot be written raises, which rolls the write
+    back and stops the daemon (B9).
     """
 
-    def hooks() -> None:
+    def hooks(outcome: transitions.RunState, reason: str | None) -> None:
         if before_commit is not None:
             before_commit()
         if shutdown is not None:
             shutdown.begin_write()
         try:
             audit.record_recovery(
-                run_id=run.run_id, repo=run.repo, outcome=outcome, reason=reason
+                run_id=run.run_id, repo=run.repo, outcome=outcome.value, reason=reason
             )
         except (OSError, ValueError):
             raise RunError(
@@ -336,53 +312,29 @@ def _settle(
     before_commit: Callable[[], None] | None = None,
     shutdown: Shutdown | None = None,
 ) -> None:
-    """Decide this run from the state the store holds now, then write and
-    record that decision under the same state.
+    """Write and record what the rule table decides for this run.
 
-    The row is read again here, as late as it can be, and the guarded write
-    refuses any other state. So a stop that commits `stopping` while the
-    worker drained or the worktree was captured settles the run stopped, not
-    interrupted, and a run that settled itself meanwhile is left alone.
+    The store decides inside its write transaction, from the state the row
+    holds then. So a stop that commits `stopping` while the worker drained or
+    the worktree was captured settles the run stopped, not interrupted, and a
+    run that settled itself meanwhile is left alone.
     """
-    for _ in range(SETTLE_ATTEMPTS):
-        current = runs.read_active_run(run.run_id)
-        if current is None:
-            return
-        settle = decide(
-            state=current.state,
-            worktree_ready=current.worktree_ready,
+    try:
+        runs.settle_recovered_run(
+            run_id=run.run_id,
             drain=drain,
             snapshot=snapshot,
+            finished_at=driver.MonotonicClock().now(),
+            revision_sha=None if captured is None else captured.revision_sha,
+            tree_sha=None if captured is None else captured.tree_sha,
+            reason=reason,
+            before_commit=_commit_hooks(
+                audit, run, before_commit=before_commit, shutdown=shutdown
+            ),
         )
-        if settle is None:
-            return
-        try:
-            found = runs.settle_recovered_run(
-                run_id=current.run_id,
-                turn_id=current.turn_id,
-                expected_state=current.state,
-                state=settle.state,
-                snapshot_status=settle.snapshot_status,
-                resumable=settle.resumable,
-                finished_at=driver.MonotonicClock().now(),
-                revision_sha=None if captured is None else captured.revision_sha,
-                tree_sha=None if captured is None else captured.tree_sha,
-                reason=reason if settle.state == "failed" else None,
-                before_commit=_commit_hooks(
-                    audit,
-                    current,
-                    outcome=settle.state,
-                    reason=reason if settle.state == "failed" else None,
-                    before_commit=before_commit,
-                    shutdown=shutdown,
-                ),
-            )
-        finally:
-            if shutdown is not None:
-                shutdown.end_write()
-        if found is None:
-            return
-    raise RunError("store_unavailable", "run state kept changing while it was settled")
+    finally:
+        if shutdown is not None:
+            shutdown.end_write()
 
 
 def _drain_recorded_scope(layout: RunsLayout, run: store.ActiveRun) -> str | None:
@@ -460,17 +412,22 @@ def _settle_run(
     try:
         run_dir = layout.run_dir(run.run_id)
         try:
-            # A published ref of a run that has not settled names a snapshot
-            # no row claims: an earlier attempt published it and died before
-            # its commit. An active row names no revision in this slice, so
-            # every published ref here is that and goes before the retry, which
-            # could not publish over it (#51). A slice that carries a verified
-            # revision across turns has to keep the ref its row names.
-            worktree.clear_snapshot_refs(run_dir_fd, run_dir, None, layout)
+            # A published ref of an active turn names a snapshot no committed
+            # row claims: an earlier attempt published it and died before its
+            # commit. So this turn's ref goes, and `latest` goes back to the
+            # revision the run's row names, before the retry publishes (#51).
+            worktree.clear_snapshot_refs(
+                run_dir_fd,
+                run_dir,
+                None,
+                layout,
+                turn_seq=run.turn_seq,
+                previous_revision=run.revision_sha,
+            )
         except (RunError, OSError):
-            # They could not be deleted, so the store still holds refs no row
-            # names. The run fails closed with that as its reason, rather than
-            # one that reads like a settle which cleaned up after itself.
+            # They could not be put back, so the store still holds refs no
+            # row names. The run fails closed with that as its reason, rather
+            # than one that reads like a settle which cleaned up after itself.
             _settle(
                 runs,
                 audit,
@@ -483,7 +440,11 @@ def _settle_run(
             return
         try:
             snapshot = worktree.capture_snapshot(
-                run_dir_fd, run_dir, run.base_sha, layout
+                run_dir_fd,
+                run_dir,
+                run.revision_sha or run.base_sha,
+                layout,
+                turn_seq=run.turn_seq,
             )
         except (RunError, OSError) as error:
             _settle(
@@ -509,6 +470,8 @@ def _settle_run(
                 run_dir,
                 run_id=run.run_id,
                 revision_sha=snapshot.revision_sha,
+                turn_seq=run.turn_seq,
+                previous_revision=(run.revision_sha if run.turn_seq > 1 else None),
             ) as publish_refs:
                 staged = _Publish(publish_refs)
                 _settle(
@@ -582,6 +545,21 @@ def _settle_dropped(
         )
 
 
+def _deliver_usage(
+    layout: RunsLayout, runs: store.RunStore, *, seconds: float = USAGE_PASS_SECONDS
+) -> None:
+    """One bounded pass of the usage outbox. It is never allowed to hold up
+    readiness or a stop: a ledger another writer holds, or one that refuses the
+    write, leaves its rows pending with their backoff for a later pass."""
+    if seconds <= 0:
+        return
+    usage.deliver(
+        runs,
+        ledger=layout.usage_database,
+        deadline=time.monotonic() + seconds,
+    )
+
+
 def _notify(message: str) -> None:
     """Send one sd_notify message when NOTIFY_SOCKET names a socket path or an
     @ abstract address. Readiness is a report, so a socket nobody reads from
@@ -642,6 +620,17 @@ def shut_down(
             deadline=deadline,
             shutdown=shutdown,
         )
+    # What this stop settled goes out now, inside what is left of the budget,
+    # so a turn's cost does not wait for the next start. A store that cannot
+    # be read here changes nothing: the rows stay for that start.
+    try:
+        _deliver_usage(
+            layout,
+            runs,
+            seconds=min(USAGE_PASS_SECONDS, deadline - time.monotonic()),
+        )
+    except (RunError, OSError):
+        pass
 
 
 def _serve_until_stopped(
@@ -656,10 +645,18 @@ def _serve_until_stopped(
     until a stop arrives, then settle what this daemon owns inside the stop's
     budget. The budget's timer can cut any of it short."""
     recover(layout, runs, audit, shutdown=shutdown)
+    # A crash between a prompt's clearing commit and its checkpoint leaves the
+    # flag set, so the scrub is retried here before anything else can read
+    # this store, and then on every poll.
+    runs.scrub_cleared_prompts(runs.read_daemon_work().scrub_pending)
+    # What an earlier daemon settled but never sent goes out before this one
+    # serves, so a restart does not wait for its first poll.
+    _deliver_usage(layout, runs)
     if not shutdown.requested:
         _notify("READY=1")
     while not shutdown.requested:
-        for run_id in runs.queued_run_ids():
+        work = runs.read_daemon_work()
+        for run_id in work.queued_run_ids:
             if shutdown.requested:
                 break
             claim = runs.claim_run(run_id)
@@ -677,6 +674,8 @@ def _serve_until_stopped(
                     args=(layout, config.repos.get(claim.repo), claim),
                     kwargs={
                         "sandbox": config.sandbox,
+                        "settings": config.agent("codex"),
+                        "turn_timeout": config.turn_timeout,
                         "stopping": lambda: shutdown.requested,
                         "stop_lock": shutdown.lock,
                     },
@@ -703,6 +702,9 @@ def _serve_until_stopped(
             # A stop settles what the threads left, so this pass runs only
             # while the daemon serves.
             _settle_dropped(layout, runs, audit, dropped, shutdown)
+        runs.scrub_cleared_prompts(work.scrub_pending)
+        if work.usage_pending:
+            _deliver_usage(layout, runs)
         time.sleep(POLL_INTERVAL_SECONDS)
     shut_down(layout, runs, audit, threads, shutdown)
 
@@ -718,7 +720,7 @@ def serve(layout: RunsLayout, config: RunsConfig) -> int:
     try:
         _take_lock(lock_fd)
         runs = store.RunStore(layout)
-        runs.check_schema()
+        runs.prepare_store()
         audit = RunsAudit(layout)
         shutdown = Shutdown(SHUTDOWN_BUDGET_SECONDS)
         signal.signal(signal.SIGALRM, shutdown.expire)

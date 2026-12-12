@@ -10,6 +10,7 @@ reach anything cannot pass for isolation.
 import fcntl
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from pathlib import Path
 import pytest
 from conftest import CLI_TIMEOUT_SECONDS, RunDaemon
 from test_runs_core_e2e import (
+    FIXTURE_TURNS_FILE,
     LocalRunsEnv,
     _cli_output,
     _cli_payload,
@@ -34,16 +36,35 @@ from test_runs_core_e2e import (
 )
 
 from romper.runs import launcher
+from romper.runs.egress import WorkerEgress
 
 pytest_plugins = ["test_runs_core_e2e"]
 
 PROBE_MARKER = "fixture-probe.json"
 PROBE_REPORT = "fixture-probe-result.json"
+# The whole writable set of a sandbox, in the order a writable probe sorts it:
+# shared memory, the run's home, the private Codex home, the temporary
+# directory and the run's checkout. A worker with a way out has the same set
+# as one without.
+WRITABLE_MOUNTS = ("/dev/shm", "/home/run", "/run/codex", "/tmp", "/work")
 # The sandbox binary these tests run workers inside, and whether a host that
 # cannot run it fails instead of skipping. CI sets both.
 SANDBOX_BINARY_ENV = "ROMPER_TEST_BWRAP"
 REQUIRE_SANDBOX_ENV = "ROMPER_REQUIRE_BWRAP"
 SENTINEL_TEXT = "SYNTHETIC-SANDBOX-SENTINEL-UNREACHABLE\n"
+# Every option a run's sandbox binary must list, as bubblewrap's help spells
+# them. --file-label is listed as real bubblewrap lists it, so a help without
+# --file still holds that text.
+COMPLETE_HELP = (
+    "--bind-fd FD DEST",
+    "--disable-userns",
+    "--unshare-net",
+    "--file FD DEST",
+    "--file-label LABEL",
+    "--perms OCTAL",
+    "--symlink SRC DEST",
+    "--ro-bind-data FD DEST",
+)
 DRAIN_TIMEOUT_SECONDS = 15.0
 
 
@@ -330,6 +351,64 @@ def test_probe_reads_paths_outside_the_worktree_without_sandbox(
     }
 
 
+def test_probe_reports_what_a_text_target_holds(runs_env: LocalRunsEnv) -> None:
+    """A text target reports the file's own bytes, not just that it opened.
+
+    A worker's resolver file is rendered in memory and bound into its sandbox,
+    so its contents can be read back no other way, and the egress tests compare
+    them with what romper rendered.
+    """
+    sentinel = _write_sentinel(runs_env)
+
+    _seed_probe_marker(
+        runs_env,
+        [
+            {"name": "text", "kind": "text", "path": str(sentinel)},
+            {"name": "open", "kind": "read", "path": str(sentinel)},
+            {"name": "missing", "kind": "text", "path": str(sentinel) + ".absent"},
+        ],
+    )
+    run_id = _completed_run(runs_env, "SYNTHETIC-TEXT-PROBE")
+
+    assert _probe_report(runs_env, run_id) == {
+        "text": SENTINEL_TEXT,
+        "open": "read",
+        "missing": "ENOENT",
+    }
+
+
+def test_sandbox_refuses_new_user_namespaces(
+    sandbox_runs_env: LocalRunsEnv, sandbox_binary: Path
+) -> None:
+    # The minimal wrapper supplies CI's AppArmor profile. It leaves the
+    # user namespace limit alone so the same command can run outside romper.
+    control = subprocess.run(
+        [
+            str(sandbox_binary),
+            "--unshare-user",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/usr/bin/unshare",
+            "-U",
+            "/usr/bin/true",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=CLI_TIMEOUT_SECONDS,
+        check=False,
+    )
+    assert control.returncode == 0, control.stderr
+
+    _seed_probe_marker(sandbox_runs_env, [{"name": "userns", "kind": "userns"}])
+    run_id = _completed_run(sandbox_runs_env, "SYNTHETIC-SANDBOX-USERNS")
+
+    assert _probe_report(sandbox_runs_env, run_id) == {
+        "userns": "exit 1: unshare: unshare failed: No space left on device"
+    }
+
+
 def test_bwrap_worker_has_no_host_network(sandbox_runs_env: LocalRunsEnv) -> None:
     """A sandboxed worker has its own network namespace, so the abstract
     sockets and the listeners of the host it runs on are out of its reach."""
@@ -433,7 +512,76 @@ def test_bwrap_worker_cannot_write_outside_its_worktree(
         "M\tREADME.md",
         "A\tfixture-output.txt",
         f"A\t{PROBE_REPORT}",
+        f"A\t{FIXTURE_TURNS_FILE}",
     ]
+
+
+def test_bwrap_worker_writes_nowhere_but_the_five_mounts(
+    sandbox_runs_env: LocalRunsEnv,
+) -> None:
+    """The writable set of a sandbox is its checkout, its home, its temporary
+    directory, its Codex home and its shared memory, and nothing else.
+    bubblewrap makes the sandbox root and the directories a mount needs
+    itself, and a directory it made is the worker's own, so a mode on one is
+    no guard: the worker is asked to widen the mode of `/etc` before it writes
+    there, and to write at the root and in each directory bubblewrap made for
+    a mount. The last target reports every mount a directory can be made in,
+    so a writable mount no target names is caught as well."""
+    runs_env = sandbox_runs_env
+    _seed_probe_marker(
+        runs_env,
+        [
+            {"name": "chmod-etc", "kind": "chmod", "path": "/etc"},
+            {"name": "etc", "kind": "write", "path": "/etc/romper-sandbox-write"},
+            {"name": "root", "kind": "write", "path": "/romper-sandbox-write"},
+            {"name": "home", "kind": "write", "path": "/home/romper-sandbox-write"},
+            {"name": "run", "kind": "write", "path": "/run/romper-sandbox-write"},
+            {"name": "opt", "kind": "write", "path": "/opt/romper-sandbox-write"},
+            {"name": "dev", "kind": "write", "path": "/dev/romper-sandbox-write"},
+            {"name": "writable", "kind": "writable"},
+        ],
+    )
+
+    run_id = _completed_run(runs_env, "SYNTHETIC-SANDBOX-WRITABLE-SET")
+
+    assert _probe_report(runs_env, run_id) == {
+        # A worker without a way out has no /etc at all.
+        "chmod-etc": "ENOENT",
+        "etc": "ENOENT",
+        "root": "EROFS",
+        "home": "EROFS",
+        "run": "EROFS",
+        "opt": "EROFS",
+        "dev": "EROFS",
+        "writable": " ".join(WRITABLE_MOUNTS),
+    }
+
+
+def test_bwrap_worker_shares_memory_while_dev_stays_read_only(
+    sandbox_runs_env: LocalRunsEnv,
+) -> None:
+    """A worker's ordinary programs need POSIX shared memory: a
+    multiprocessing lock, a pool built on one, a browser and many test runners
+    all open a semaphore or a segment under `/dev/shm`. So that directory is a
+    tmpfs of its own, and the worker can take a lock and write a file there,
+    while `/dev` around it is still read-only."""
+    runs_env = sandbox_runs_env
+    _seed_probe_marker(
+        runs_env,
+        [
+            {"name": "lock", "kind": "lock"},
+            {"name": "shm", "kind": "write", "path": "/dev/shm/romper-sandbox-write"},
+            {"name": "dev", "kind": "write", "path": "/dev/romper-sandbox-write"},
+        ],
+    )
+
+    run_id = _completed_run(runs_env, "SYNTHETIC-SANDBOX-SHARED-MEMORY")
+
+    assert _probe_report(runs_env, run_id) == {
+        "lock": "locked",
+        "shm": "wrote",
+        "dev": "EROFS",
+    }
 
 
 def _process_alive(pid: int) -> bool:
@@ -533,10 +681,10 @@ def _sandbox_stub(tmp_path: Path, *options: str) -> Path:
 def test_daemon_starts_with_a_complete_sandbox_binary(
     unserved_runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:
-    """The control for the refusal below: a binary whose help lists both
-    options the daemon needs lets the daemon serve the root."""
+    """The control for the refusals: a binary whose help lists every option
+    the daemon needs lets the daemon serve the root."""
     runs_env = unserved_runs_env
-    stub = _sandbox_stub(tmp_path, "--bind-fd FD DEST", "--unshare-net")
+    stub = _sandbox_stub(tmp_path, *COMPLETE_HELP)
     _add_sandbox_config(runs_env, stub)
 
     daemon = run_daemon(runs_env.local_root, runs_env.config_path)
@@ -580,6 +728,74 @@ def _option_pairs(argv: list[str], option: str) -> list[tuple[str, str]]:
     ]
 
 
+def test_argv_matches_the_o4_proof(monkeypatch: pytest.MonkeyPatch) -> None:
+    links = {
+        "/bin": "usr/bin",
+        "/sbin": "usr/sbin",
+        "/lib": "usr/lib",
+        "/lib64": "usr/lib64",
+    }
+    launch = launcher.WorkerLaunch(
+        bwrap=Path("/usr/bin/bwrap"),
+        egress=WorkerEgress(helper=Path("/usr/bin/slirp4netns"), resolv_conf=b""),
+    )
+    with monkeypatch.context() as recorded_host:
+        recorded_host.setattr(launcher.os.path, "islink", links.__contains__)
+        recorded_host.setattr(launcher.os, "readlink", links.__getitem__)
+        argv = launcher.worker_argv(
+            launch,
+            script=Path("/opt/fixture.py"),
+            worktree_fd=11,
+            home_fd=12,
+            auth_fd=13,
+            resolv_fd=14,
+            code_mode_host=Path("/opt/code-mode-host"),
+        )
+
+    # C15's c15-codemode/o4/argv-turn{1,2}.txt, with synthetic paths and
+    # descriptors. Its host identity wrapper and Codex command are replaced
+    # by the corresponding parts of a local fixture launch.
+    netns_launcher = Path(launcher.__file__).with_name("_netns_launcher.py")
+    assert argv == [
+        "/usr/bin/python3",
+        "-I",
+        "-B",
+        str(netns_launcher),
+        *shlex.split("""
+            --helper /usr/bin/slirp4netns
+            --helper-flag --configure
+            --helper-flag --disable-host-loopback
+            --helper-flag --disable-dns
+            --keep-fd 11 --keep-fd 12 --keep-fd 13 --keep-fd 14
+            -- /usr/bin/bwrap
+            --unshare-user --disable-userns --unshare-ipc --unshare-pid
+            --unshare-net --unshare-uts --unshare-cgroup-try
+            --die-with-parent --new-session --clearenv
+            --setenv HOME /home/run --setenv TMPDIR /tmp
+            --setenv PATH /usr/bin:/bin --setenv LC_ALL C
+            --ro-bind /usr /usr
+            --symlink usr/bin /bin --symlink usr/sbin /sbin
+            --symlink usr/lib /lib --symlink usr/lib64 /lib64
+            --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /tmp
+            --setenv CODEX_HOME /run/codex
+            --setenv CODEX_SQLITE_HOME /home/run/codex-state
+            --bind-fd 11 /work --bind-fd 12 /home/run
+            --ro-bind /opt/fixture.py /opt/romper-fixture/codex_fixture.py
+            --perms 0700 --tmpfs /run/codex
+            --dir /home/run/codex-sessions
+            --symlink /home/run/codex-sessions /run/codex/sessions
+            --ro-bind /opt/code-mode-host /opt/codex/codex-code-mode-host
+            --perms 0600 --file 13 /run/codex/auth.json
+            --tmpfs /etc --dir /etc/ssl
+            --ro-bind-data 14 /etc/resolv.conf
+            --ro-bind /etc/ssl/certs /etc/ssl/certs
+            --remount-ro /etc --remount-ro /dev --remount-ro /
+            --chdir /work
+            -- /usr/bin/python3 -I -B /opt/romper-fixture/codex_fixture.py
+        """),
+    ]
+
+
 def test_sandbox_argv_unshares_every_namespace_and_mounts_usr_alone() -> None:
     """The argv every sandboxed process of a run shares. This is the contract
     with bubblewrap, so it is spelled out here and proved by the tests above
@@ -588,8 +804,9 @@ def test_sandbox_argv_unshares_every_namespace_and_mounts_usr_alone() -> None:
     argv = launcher.sandbox_argv(binary)
 
     assert argv[0] == str(binary)
-    assert set(argv[1:10]) == {
+    assert set(argv[1 : argv.index("--setenv")]) == {
         "--unshare-user",
+        "--disable-userns",
         "--unshare-ipc",
         "--unshare-pid",
         "--unshare-net",
@@ -611,7 +828,18 @@ def test_sandbox_argv_unshares_every_namespace_and_mounts_usr_alone() -> None:
     assert {link for _, link in _option_pairs(argv, "--symlink")} <= set(
         launcher.USRMERGE_LINKS
     )
-    assert argv[-6:] == ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    # /dev/shm is a plain directory inside the /dev bubblewrap makes, so a
+    # tmpfs of its own is what keeps it writable once /dev is remounted.
+    assert argv[-8:] == [
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/dev/shm",
+        "--tmpfs",
+        "/tmp",
+    ]
     assert "/etc" not in argv
     # The run's own directories are mounted by the caller that holds them.
     assert not {"--bind", "--bind-fd", "--ro-bind-fd", "--chdir"} & set(argv)

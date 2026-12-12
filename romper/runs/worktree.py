@@ -55,9 +55,16 @@ SAFE_TREE_MODES = frozenset({"100644", "100755"})
 SNAPSHOT_AUTHOR_NAME = "Romper Snapshot"
 SNAPSHOT_AUTHOR_EMAIL = "you@example.com"
 SNAPSHOT_REF_BASE = "refs/romper/base"
-SNAPSHOT_REF_FIRST = "refs/romper/snapshots/1"
+SNAPSHOT_REF_PREFIX = "refs/romper/snapshots"
 SNAPSHOT_REF_LATEST = "refs/romper/latest"
-SNAPSHOT_PUBLISHED_REFS = (SNAPSHOT_REF_FIRST, SNAPSHOT_REF_LATEST)
+
+
+def snapshot_ref(turn_seq: int) -> str:
+    """The ref that names what one turn left behind."""
+    if turn_seq < 1:
+        raise RunError("git_failed", "turn sequence number is invalid")
+    return f"{SNAPSHOT_REF_PREFIX}/{turn_seq}"
+
 
 HEX2_RE = re.compile(r"[0-9a-f]{2}")
 HEX38_RE = re.compile(r"[0-9a-f]{38}")
@@ -2112,33 +2119,20 @@ def _verify_snapshots_store(
     return run_dir / SNAPSHOTS
 
 
-def capture_snapshot(
+def _write_worktree_tree(
     run_dir_fd: int,
     run_dir: Path,
-    parent_sha: str,
     layout: RunsLayout,
-) -> SnapshotResult:
-    ceiling = layout.git_ceiling
-    if not valid_sha40(parent_sha):
-        raise SnapshotUnsafeError("trusted snapshot parent commit is invalid")
-    snapshots_git = _verify_snapshots_store(
-        run_dir_fd,
-        run_dir,
-        layout,
-        unsafe_error=True,
-    )
-    verified_parent = _run_git_text(
-        "--git-dir",
-        str(snapshots_git),
-        "rev-parse",
-        "--verify",
-        f"{parent_sha}^{{commit}}",
-        cwd=run_dir,
-        ceiling=ceiling,
-    ).strip()
-    if verified_parent != parent_sha:
-        raise SnapshotUnsafeError("trusted snapshot parent commit is missing")
+    *,
+    snapshots_git: Path,
+) -> str:
+    """The tree object of what the worker's checkout holds now.
 
+    The checkout is read as the worker owns it and nothing it holds is
+    followed. This writes objects into the trusted store and no ref, so a
+    caller can compare the tree without publishing anything.
+    """
+    ceiling = layout.git_ceiling
     try:
         wt_fd = os.open(
             WORKTREE,
@@ -2164,16 +2158,8 @@ def capture_snapshot(
         run_dir=run_dir,
         ceiling=ceiling,
     )
-
     with tempfile.TemporaryDirectory(dir=run_dir, prefix=".index-") as tmp_dir:
-        index_path = Path(tmp_dir) / "index"
-        index_env = {
-            "GIT_INDEX_FILE": str(index_path),
-            "GIT_AUTHOR_NAME": SNAPSHOT_AUTHOR_NAME,
-            "GIT_AUTHOR_EMAIL": SNAPSHOT_AUTHOR_EMAIL,
-            "GIT_COMMITTER_NAME": SNAPSHOT_AUTHOR_NAME,
-            "GIT_COMMITTER_EMAIL": SNAPSHOT_AUTHOR_EMAIL,
-        }
+        index_env = {"GIT_INDEX_FILE": str(Path(tmp_dir) / "index")}
         _run_git_bytes(
             "--git-dir",
             str(snapshots_git),
@@ -2209,24 +2195,92 @@ def capture_snapshot(
             ceiling=ceiling,
             extra_env=index_env,
         ).strip()
-        if not valid_sha40(tree_sha):
-            raise RunError("git_failed", "snapshot tree object id is invalid")
-        revision_sha = _run_git_text(
-            "--git-dir",
-            str(snapshots_git),
-            "commit-tree",
-            tree_sha,
-            "-p",
-            parent_sha,
-            "-m",
-            "romper snapshot 1",
-            cwd=run_dir,
-            ceiling=ceiling,
-            extra_env=index_env,
-        ).strip()
-        if not valid_sha40(revision_sha):
-            raise RunError("git_failed", "snapshot commit id is invalid")
+    if not valid_sha40(tree_sha):
+        raise RunError("git_failed", "snapshot tree object id is invalid")
+    return tree_sha
 
+
+def check_resumed_worktree(
+    run_dir_fd: int,
+    run_dir: Path,
+    layout: RunsLayout,
+    *,
+    tree_sha: str,
+) -> None:
+    """Refuse a checkout that changed since the run's last verified snapshot.
+
+    A resumed run meets the checkout its own worker left behind. Nothing but
+    that worker may have touched it, so the tree it holds now must be the tree
+    the last verified snapshot recorded. This publishes no commit and no ref.
+    """
+    if not valid_sha40(tree_sha):
+        raise RunError("worktree_changed", "run has no verified tree to resume from")
+    snapshots_git = _verify_snapshots_store(
+        run_dir_fd, run_dir, layout, unsafe_error=True
+    )
+    current = _write_worktree_tree(
+        run_dir_fd, run_dir, layout, snapshots_git=snapshots_git
+    )
+    if current != tree_sha:
+        raise RunError(
+            "worktree_changed", "run checkout changed since its last snapshot"
+        )
+
+
+def capture_snapshot(
+    run_dir_fd: int,
+    run_dir: Path,
+    parent_sha: str,
+    layout: RunsLayout,
+    *,
+    turn_seq: int = 1,
+) -> SnapshotResult:
+    """Commit what the worker of this turn left in the checkout, on top of the
+    revision it started from."""
+    ceiling = layout.git_ceiling
+    if not valid_sha40(parent_sha):
+        raise SnapshotUnsafeError("trusted snapshot parent commit is invalid")
+    snapshots_git = _verify_snapshots_store(
+        run_dir_fd,
+        run_dir,
+        layout,
+        unsafe_error=True,
+    )
+    verified_parent = _run_git_text(
+        "--git-dir",
+        str(snapshots_git),
+        "rev-parse",
+        "--verify",
+        f"{parent_sha}^{{commit}}",
+        cwd=run_dir,
+        ceiling=ceiling,
+    ).strip()
+    if verified_parent != parent_sha:
+        raise SnapshotUnsafeError("trusted snapshot parent commit is missing")
+
+    tree_sha = _write_worktree_tree(
+        run_dir_fd, run_dir, layout, snapshots_git=snapshots_git
+    )
+    revision_sha = _run_git_text(
+        "--git-dir",
+        str(snapshots_git),
+        "commit-tree",
+        tree_sha,
+        "-p",
+        parent_sha,
+        "-m",
+        f"romper snapshot {turn_seq}",
+        cwd=run_dir,
+        ceiling=ceiling,
+        extra_env={
+            "GIT_AUTHOR_NAME": SNAPSHOT_AUTHOR_NAME,
+            "GIT_AUTHOR_EMAIL": SNAPSHOT_AUTHOR_EMAIL,
+            "GIT_COMMITTER_NAME": SNAPSHOT_AUTHOR_NAME,
+            "GIT_COMMITTER_EMAIL": SNAPSHOT_AUTHOR_EMAIL,
+        },
+    ).strip()
+    if not valid_sha40(revision_sha):
+        raise RunError("git_failed", "snapshot commit id is invalid")
     return SnapshotResult(revision_sha=revision_sha, tree_sha=tree_sha)
 
 
@@ -2235,7 +2289,15 @@ def publish_snapshot_refs(
     run_dir: Path,
     revision_sha: str,
     layout: RunsLayout,
+    *,
+    turn_seq: int = 1,
+    previous_revision: str | None = None,
 ) -> None:
+    """Name this turn's snapshot and move `latest` onto it.
+
+    `latest` moves by compare and swap from the revision this turn resumed
+    from, so a publish that read a stale row moves nothing.
+    """
     ceiling = layout.git_ceiling
     if not valid_sha40(revision_sha):
         raise RunError("git_failed", "snapshot commit id is invalid")
@@ -2254,7 +2316,8 @@ def publish_snapshot_refs(
         raise RunError("git_failed", "candidate snapshot commit could not be verified")
     tx_lines = [
         "start",
-        *(f"create {ref} {revision_sha}" for ref in SNAPSHOT_PUBLISHED_REFS),
+        f"create {snapshot_ref(turn_seq)} {revision_sha}",
+        f"update {SNAPSHOT_REF_LATEST} {revision_sha} {previous_revision or ''}",
         "prepare",
         "commit",
     ]
@@ -2276,44 +2339,50 @@ def clear_snapshot_refs(
     run_dir: Path,
     revision_sha: str | None,
     layout: RunsLayout,
+    *,
+    turn_seq: int = 1,
+    previous_revision: str | None = None,
 ) -> None:
-    """Delete the published snapshot refs that name `revision_sha`, or every
-    published ref when it is None.
+    """Undo a publish whose settle did not commit: this turn's ref goes, and
+    `latest` goes back to `previous_revision`, the revision the committed row
+    still names, or goes too when there is none. With a revision, only refs
+    that name it change; with none, the refs change whatever they name.
 
-    Each delete names the commit its ref holds, so a ref that changed since
+    Each change names the commit its ref holds, so a ref that changed since
     the read is refused instead of lost.
     """
     ceiling = layout.git_ceiling
     if revision_sha is not None and not valid_sha40(revision_sha):
         return
     snapshots_git = _verify_snapshots_store(run_dir_fd, run_dir, layout)
+    published = (snapshot_ref(turn_seq), SNAPSHOT_REF_LATEST)
     existing = _run_git_text(
         "--git-dir",
         str(snapshots_git),
         "for-each-ref",
         "--format=%(refname) %(objectname)",
-        *SNAPSHOT_PUBLISHED_REFS,
+        *published,
         cwd=run_dir,
         ceiling=ceiling,
         error_message="could not inspect snapshot references",
     )
-    to_delete: list[tuple[str, str]] = []
+    tx_lines: list[str] = []
     for line in existing.splitlines():
         ref_name, sep, oid = line.partition(" ")
-        if (
-            sep == " "
-            and ref_name in SNAPSHOT_PUBLISHED_REFS
-            and (revision_sha is None or oid == revision_sha)
-        ):
-            to_delete.append((ref_name, oid))
-    if not to_delete:
+        if sep != " " or ref_name not in published:
+            continue
+        if revision_sha is not None and oid != revision_sha:
+            continue
+        if ref_name == SNAPSHOT_REF_LATEST and previous_revision is not None:
+            if oid != previous_revision:
+                tx_lines.append(
+                    f"update {SNAPSHOT_REF_LATEST} {previous_revision} {oid}"
+                )
+        else:
+            tx_lines.append(f"delete {ref_name} {oid}")
+    if not tx_lines:
         return
-    tx_lines = [
-        "start",
-        *(f"delete {ref} {oid}" for ref, oid in to_delete),
-        "prepare",
-        "commit",
-    ]
+    tx_lines = ["start", *tx_lines, "prepare", "commit"]
     _run_git_bytes(
         "--git-dir",
         str(snapshots_git),

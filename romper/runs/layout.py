@@ -30,6 +30,11 @@ from romper.runs import (
 
 DATABASE = "runs.sqlite3"
 AUDIT_FILE = "runs-audit.jsonl"
+# The usage ledger a run's turns are recorded in. On a host it is the ledger
+# `romper usage` reads and writes, which the installer leaves root-owned with
+# group `romper` and mode 0640. A local root keeps its own beside its runs, so
+# a test reads the file its own runs wrote.
+USAGE_DATABASE = "usage.sqlite3"
 WORKTREE = "worktree"
 HOME = "home"
 SNAPSHOTS = "snapshots.git"
@@ -55,16 +60,22 @@ SHARED_WRITE_FIX = (
     "run chmod -R go-w on the repository and chmod go-w on its parent directories"
 )
 
+# One file per agent's run credential lives here, inside the private secrets
+# directory the installer creates. Root alone may read or write either.
+RUNS_SECRETS_DIR = "runs"
+
 _STATE_DIR = "state"
 _DAEMON_LOCK = "daemon.lock"
 _WORKER_LOCK = "worker.lock"
 _RUNS_DIR = "runs"
 _LOGS_DIR = "logs"
+_USAGE_DIR = "usage"
 _RESERVED_DIRS = frozenset({_LOGS_DIR, _STATE_DIR})
 # The host's own places, each relative to the layout's root, so that Tier 1 can
 # build the whole tree under a temporary directory. The installer creates all
 # four; the daemon creates only the run directories inside the first.
 _HOST_STATE_PARTS = ("var", "lib", "romper", _RUNS_DIR)
+_HOST_USAGE_PARTS = ("var", "lib", "romper", _USAGE_DIR)
 _HOST_LOGS_PARTS = ("var", "log", "romper")
 _HOST_RUNTIME_PARTS = ("run", "romper-runs")
 _HOST_SETTINGS_PARTS = ("etc", "romper", "romper.toml")
@@ -73,6 +84,23 @@ _HOST_SANDBOX_PARTS = ("opt", "romper", "libexec", "romper-run-bwrap")
 _HOST_CGROUP_PARTS = ("sys", "fs", "cgroup")
 # The only host directory a worker's sandbox mounts.
 _USR_DIR = "usr"
+_HOST_SECRETS_PARTS = ("etc", "romper", "secrets")
+# The egress helper B16's run step installs, and the two commands and one file
+# the worker egress plan is read from. A sandboxed worker's only way out is the
+# helper, and the plan is what the loaded rules are checked against.
+_HOST_EGRESS_HELPER_PARTS = ("usr", "bin", "slirp4netns")
+_HOST_NFT_PARTS = ("usr", "sbin", "nft")
+_HOST_IP_PARTS = ("usr", "sbin", "ip")
+_HOST_RESOLV_CONF_PARTS = ("run", "systemd", "resolve", "resolv.conf")
+# A real host's own paths, for help text, documentation, and the installer
+# helpers that run before the host has a run state directory. Every other
+# caller reads the path it uses from its own layout.
+HOST_SECRETS_DIR = Path("/").joinpath(*_HOST_SECRETS_PARTS, RUNS_SECRETS_DIR)
+HOST_SETTINGS = Path("/").joinpath(*_HOST_SETTINGS_PARTS)
+HOST_IP_BINARY = Path("/").joinpath(*_HOST_IP_PARTS)
+HOST_NFT_BINARY = Path("/").joinpath(*_HOST_NFT_PARTS)
+HOST_EGRESS_HELPER = Path("/").joinpath(*_HOST_EGRESS_HELPER_PARTS)
+HOST_RESOLV_CONF = Path("/").joinpath(*_HOST_RESOLV_CONF_PARTS)
 
 
 class RunsMode(Enum):
@@ -362,6 +390,16 @@ class RunsLayout:
         return self.state_dir / DATABASE
 
     @property
+    def usage_database(self) -> Path:
+        """The usage ledger this root's turns are recorded in. Its own writer
+        creates it and owns its mode; nothing here opens it."""
+        return (
+            self.root.joinpath(*_HOST_USAGE_PARTS, USAGE_DATABASE)
+            if self.mode is RunsMode.HOST
+            else self.root / _USAGE_DIR / USAGE_DATABASE
+        )
+
+    @property
     def settings(self) -> Path:
         """The file a host run command reads its [runs] section from."""
         return self.root.joinpath(*_HOST_SETTINGS_PARTS)
@@ -372,6 +410,30 @@ class RunsLayout:
         Only this copy carries the AppArmor profile that lets it create a user
         namespace, and only root and the run account may run it."""
         return self.root.joinpath(*_HOST_SANDBOX_PARTS)
+
+    @property
+    def egress_helper(self) -> Path:
+        """The helper that carries a host worker's traffic out of its own
+        network namespace (host mode only). It runs as the run account, so
+        every socket it opens is judged by the rules that judge the account."""
+        return self.root.joinpath(*_HOST_EGRESS_HELPER_PARTS)
+
+    @property
+    def nft_binary(self) -> Path:
+        """What the loaded firewall ruleset is read with (host mode only), so
+        the plan a launch is checked against is the one the kernel holds."""
+        return self.root.joinpath(*_HOST_NFT_PARTS)
+
+    @property
+    def ip_binary(self) -> Path:
+        """What this host's own routes are read with (host mode only)."""
+        return self.root.joinpath(*_HOST_IP_PARTS)
+
+    @property
+    def resolv_conf(self) -> Path:
+        """The file this host's own resolvers are read from (host mode only).
+        A worker never gets this file: its own is rendered from the plan."""
+        return self.root.joinpath(*_HOST_RESOLV_CONF_PARTS)
 
     def check_sandbox_binary(self) -> None:
         """Prove the installed sandbox copy is the file D2 describes, before
@@ -436,6 +498,74 @@ class RunsLayout:
         """The one host directory a worker's sandbox mounts (host mode only).
         The launcher reads it to refuse what it must not carry inside."""
         return self.root / _USR_DIR
+
+    def host_path(self, absolute: Path) -> Path:
+        """One of the host's own absolute paths, under this layout's root.
+
+        Every path a run reads is rooted here, so Tier 1 can build the whole
+        tree under a temporary directory; a host's own root is `/`, where this
+        is the path itself. Readiness reads the app catalog and the program it
+        installed through it.
+        """
+        return self.root.joinpath(*absolute.parts[1:])
+
+    @property
+    def secrets_dir(self) -> Path:
+        """Where the host keeps one credential file per agent."""
+        return self.root.joinpath(*_HOST_SECRETS_PARTS, RUNS_SECRETS_DIR)
+
+    def open_secrets_dir(self, *, create: bool) -> int | None:
+        """Open the directory that holds the run credentials.
+
+        Only a host has one, and only its owner may reach it or the private
+        secrets directory above it. Returns None when the directory does not
+        exist yet and the caller is only reading, so a status reads as absent.
+        Every other refusal is `credential_store_unsafe`, so a credential is
+        never written through a path somebody else could have redirected.
+        """
+        if self.mode is not RunsMode.HOST:
+            raise RunError(
+                "credential_store_unsafe",
+                "a local root holds no run credential; the host keeps each one "
+                f"in {HOST_SECRETS_DIR}",
+            )
+        try:
+            parent_fd = self.open_dir_chain(self.root_fd, _HOST_SECRETS_PARTS)
+        except OSError as error:
+            raise RunError("credential_store_unsafe", str(error)) from None
+        try:
+            # The private rule covers both directories: this one checks the
+            # secrets directory above before it opens or creates its own.
+            return open_private_subdir(parent_fd, RUNS_SECRETS_DIR, create=create)
+        except OSError as error:
+            if isinstance(error, FileNotFoundError) and not create:
+                return None
+            raise RunError(
+                "credential_store_unsafe",
+                f"{self.secrets_dir} must be a directory owned by uid "
+                f"{self.trusted_uid} that nobody else can reach: {error}",
+            ) from None
+        finally:
+            os.close(parent_fd)
+
+    def verify_secrets_dir(self, dir_fd: int) -> None:
+        """Prove this descriptor is still the directory its path names, by
+        walking the root down to it again with the same rules."""
+        expected = os.fstat(dir_fd)
+        check_fd = self.open_secrets_dir(create=False)
+        if check_fd is None:
+            raise RunError(
+                "credential_store_unsafe", f"{self.secrets_dir} is no longer there"
+            )
+        try:
+            current = os.fstat(check_fd)
+        finally:
+            os.close(check_fd)
+        if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
+            raise RunError(
+                "credential_store_unsafe",
+                f"{self.secrets_dir} changed while the credential was written",
+            )
 
     @property
     def git_ceiling(self) -> Path:

@@ -24,14 +24,37 @@ class Event:
     record: Record
 
 
-def _counts(value: dict) -> Counts:
-    cached = number(value.get("cached_input_tokens", 0))
-    written = number(value.get("cache_write_input_tokens", 0))
+def token_counts(
+    *,
+    input_tokens: object,
+    output_tokens: object,
+    cached_input_tokens: object = 0,
+    cache_write_input_tokens: object = 0,
+) -> Counts:
+    """The four counts romper keeps, from one Codex token breakdown.
+
+    Codex counts its cached and written input inside the input total, so both
+    come back out of it. The session log and the app-server's own
+    `thread/tokenUsage/updated` carry these numbers under different names and
+    must map the same way, so `romper/runs/usage.py` reads a worker's live
+    totals through this function too: one mapping, changed in one place.
+    """
+    cached = number(cached_input_tokens)
+    written = number(cache_write_input_tokens)
     return Counts(
-        number(number(value["input_tokens"]) - cached - written),
-        number(value["output_tokens"]),
+        number(number(input_tokens) - cached - written),
+        number(output_tokens),
         cached,
         written,
+    )
+
+
+def _counts(value: dict) -> Counts:
+    return token_counts(
+        input_tokens=value["input_tokens"],
+        output_tokens=value["output_tokens"],
+        cached_input_tokens=value.get("cached_input_tokens", 0),
+        cache_write_input_tokens=value.get("cache_write_input_tokens", 0),
     )
 
 

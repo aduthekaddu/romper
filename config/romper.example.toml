@@ -66,7 +66,13 @@ install = "all"
 # Optional encrypted backup: append config/backup.example.toml to this file.
 # All prompts, secrets and timers stay on the host.
 
-# Optional coding runs. Each [runs.repos.SLUG] table approves one repository on
+# Optional coding runs. A turn that runs longer than turn_timeout minutes (1 to
+# 1440, 120 when unset) is interrupted, and the turns queued behind it are
+# cancelled.
+# [runs]
+# turn_timeout = 120
+#
+# Each [runs.repos.SLUG] table approves one repository on
 # the host that runs may start from, with the full ref each run checks out.
 # romper run create --repo SLUG names the slug, never a path. The path must be
 # absolute, and every directory from / down to it must belong to root, be no
@@ -74,3 +80,33 @@ install = "all"
 # [runs.repos.scratch]
 # path = "/srv/romper-repos/scratch.git"
 # base_ref = "refs/heads/main"
+
+# Where a run worker resolves names. Put 1 to 3 resolver addresses in place of
+# RESOLVER, each a plain IPv4 or IPv6 address, never a name. Each one opens UDP
+# and TCP port 53 to that address for the romper-run account, and nothing else.
+# A private address is allowed and is your opt-in: a worker can then send any
+# bytes to that address's port 53 and resolve every private name that server
+# answers. Loopback, link-local, cloud metadata and tailnet addresses stay
+# refused, and listing one is an error. Without this list a worker uses this
+# host's own upstream servers, and only the public ones; a private one is
+# dropped, so on a host whose only server is private, setup stops and names
+# this key once [runs.repos] is set. A worker reaches no other private
+# address, and none of this host's own neighbours on its links.
+# [runs.egress]
+# dns = ["RESOLVER"]
+
+# Which worker each coding agent's runs use. Without a table an agent runs
+# romper's own bundled fixture, which needs no binary and no credential.
+# worker = "codex" runs the agent's own CLI instead, which needs a romper
+# adapter for it, the binary the app catalog pins, a stored credential and a
+# worker egress plan the loaded firewall rules enforce.
+# [host] sudo romper run agents says which of those this host has.
+# binary and binary_sha256 name a build of the CLI to run in place of the one
+# the catalog pins; romper runs it only when its digest is the one named here,
+# so the two keys go together. They name one file, so a build named here runs
+# with no code-mode host beside it and its agent can run no command at all;
+# the catalog's own pin installs both files.
+# [runs.agents.codex]
+# worker = "fixture"
+# binary = "/opt/codex/codex"
+# binary_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"

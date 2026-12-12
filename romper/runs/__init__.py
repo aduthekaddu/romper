@@ -5,7 +5,7 @@ import re
 import stat
 import tempfile
 import tomllib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,10 +14,25 @@ if TYPE_CHECKING:
 
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_IDEMPOTENCY_KEY_LENGTH = 128
+# `[runs] turn_timeout`, in whole minutes.
+DEFAULT_TURN_TIMEOUT_MINUTES = 120
+MIN_TURN_TIMEOUT_MINUTES = 1
+MAX_TURN_TIMEOUT_MINUTES = 1440
 REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+# A worker's own thread id, as the pinned protocol shapes it.
+THREAD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+# Why a launch failed when the thread it was to resume has no rollout.
+THREAD_MISSING = "thread_missing"
 SHA40_RE = re.compile(r"[0-9a-f]{40}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
 BASE_REF_PREFIXES = ("refs/heads/", "refs/tags/")
+# The coding agents a run can name, and the workers one of them can run on:
+# romper's own bundled fixture, or the agent's real CLI.
+AGENTS = ("codex",)
+FIXTURE_WORKER = "fixture"
+CODEX_WORKER = "codex"
+WORKERS = (FIXTURE_WORKER, CODEX_WORKER)
 
 
 class RunError(RuntimeError):
@@ -49,11 +64,42 @@ class RepoConfig:
 
 
 @dataclass(frozen=True)
+class SandboxEgress:
+    """The way out a local root gives its sandboxed workers: the helper that
+    carries their traffic, and the one resolver their `/etc/resolv.conf` names.
+    One value, because a worker with a way out and no resolver could reach only
+    numeric addresses. A host reads both from its own egress plan."""
+
+    helper: Path
+    resolver: str
+
+
+@dataclass(frozen=True)
 class SandboxConfig:
     """The [runs.sandbox] table: the bubblewrap copy every worker of this local
-    root runs inside. A host run uses the installed copy instead."""
+    root runs inside, and the way out those workers are given. A host run uses
+    the installed copy and the host's own egress plan instead."""
 
     bwrap: Path
+    egress: SandboxEgress | None = None
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    """One `[runs.agents.<agent>]` table: which worker that agent's runs use,
+    and the binary this root pins for it.
+
+    With no table an agent runs on the bundled fixture, as every root did
+    before this version. `binary` and `binary_sha256` name a build of the
+    agent's own CLI to run instead of the one the app catalog pins, and a root
+    that names one names its digest too: romper runs a pinned binary only when
+    it checked the digest first.
+    """
+
+    agent: str
+    worker: str = FIXTURE_WORKER
+    binary: Path | None = None
+    binary_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +109,14 @@ class RunsConfig:
 
     repos: dict[str, RepoConfig]
     sandbox: SandboxConfig | None
+    # How long one turn may run, in minutes, before the driver interrupts it.
+    turn_timeout: int = DEFAULT_TURN_TIMEOUT_MINUTES
+    agents: dict[str, AgentConfig] = field(default_factory=dict)
+
+    def agent(self, name: str) -> AgentConfig:
+        """What this config says about one agent, named or not."""
+        configured = self.agents.get(name)
+        return AgentConfig(agent=name) if configured is None else configured
 
 
 def valid_repo_slug(value: object) -> bool:
@@ -81,6 +135,10 @@ def valid_run_id(value: object) -> bool:
     )
 
 
+def valid_thread_id(value: object) -> bool:
+    return isinstance(value, str) and bool(THREAD_ID_RE.fullmatch(value))
+
+
 def valid_sha40(value: object) -> bool:
     return isinstance(value, str) and bool(SHA40_RE.fullmatch(value))
 
@@ -91,6 +149,17 @@ def valid_idempotency_key(value: object) -> bool:
         and 1 <= len(value) <= MAX_IDEMPOTENCY_KEY_LENGTH
         and all(33 <= ord(char) <= 126 for char in value)
     )
+
+
+def check_idempotency_key(value: object) -> None:
+    """Refuse a replay key no caller may use. Every command that takes one
+    refuses it in the same words, so a caller learns the rule once."""
+    if not valid_idempotency_key(value):
+        raise RunError(
+            "invalid_idempotency_key",
+            f"idempotency key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} "
+            "printable non-whitespace ASCII characters",
+        )
 
 
 def valid_git_ref_name(ref: str) -> bool:
@@ -139,22 +208,164 @@ def _valid_absolute_path(value: object) -> bool:
 
 def _parse_sandbox_table(sandbox: object) -> SandboxConfig:
     """Check the shape of a [runs.sandbox] table. Only a local root may set
-    one, so this is not part of the shared [runs] check."""
-    if not isinstance(sandbox, dict) or set(sandbox) != {"bwrap"}:
-        raise RunError("invalid_config", "[runs.sandbox] may set only bwrap")
+    one, so this is not part of the shared [runs] check.
+
+    `egress` and `resolver` stand in for a host's egress plan: a local root has
+    no firewall rules of its own, so it names the helper and the one resolver
+    its workers get instead of reading them off this machine.
+    """
+    from romper.runs.egress import plain_address
+
+    if not isinstance(sandbox, dict) or not {"bwrap"} <= set(sandbox) <= {
+        "bwrap",
+        "egress",
+        "resolver",
+    }:
+        raise RunError(
+            "invalid_config",
+            "[runs.sandbox] must set bwrap and may set only egress and "
+            "resolver beside it",
+        )
     bwrap = sandbox["bwrap"]
     if not _valid_absolute_path(bwrap):
         raise RunError(
             "invalid_config", "[runs.sandbox].bwrap must be an absolute binary path"
         )
-    return SandboxConfig(bwrap=Path(str(bwrap)))
+    egress = sandbox.get("egress")
+    resolver = sandbox.get("resolver")
+    if (egress is None) != (resolver is None):
+        raise RunError(
+            "invalid_config",
+            "[runs.sandbox] egress and resolver go together: a worker with a "
+            "helper and no resolver resolves no name, and a resolver with no "
+            "helper is out of its reach (runs.sandbox.egress)",
+        )
+    if egress is None:
+        return SandboxConfig(bwrap=Path(str(bwrap)))
+    if not _valid_absolute_path(egress):
+        raise RunError(
+            "invalid_config",
+            "[runs.sandbox] egress must be an absolute binary path "
+            "(runs.sandbox.egress)",
+        )
+    return SandboxConfig(
+        bwrap=Path(str(bwrap)),
+        egress=SandboxEgress(
+            helper=Path(str(egress)),
+            resolver=plain_address(resolver, "runs.sandbox.resolver"),
+        ),
+    )
+
+
+def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
+    """Check the shape of the `[runs.agents]` tables, and return them.
+
+    Reads no path from disk, so a host path passes on any machine, and the
+    owner's Mac refuses a bad table before it reaches a host.
+    """
+    if not isinstance(runs, dict) or "agents" not in runs:
+        return {}
+    agents = runs["agents"]
+    if not isinstance(agents, dict) or not agents:
+        raise RunError(
+            "invalid_config", "[runs.agents] must declare at least one agent"
+        )
+    parsed: dict[str, AgentConfig] = {}
+    for name, section in agents.items():
+        key = f"runs.agents.{name}"
+        if name not in AGENTS:
+            raise RunError(
+                "invalid_config",
+                f"[runs.agents] names no agent {name!r}; the agents are "
+                f"{', '.join(AGENTS)}",
+            )
+        if not isinstance(section, dict) or not set(section) <= {
+            "worker",
+            "binary",
+            "binary_sha256",
+        }:
+            raise RunError(
+                "invalid_config",
+                f"[{key}] may set only worker, binary and binary_sha256",
+            )
+        worker = section.get("worker", FIXTURE_WORKER)
+        if worker not in WORKERS:
+            raise RunError(
+                "invalid_config",
+                f"{key}.worker must be one of {', '.join(WORKERS)}",
+            )
+        binary = section.get("binary")
+        digest = section.get("binary_sha256")
+        if (binary is None) != (digest is None):
+            raise RunError(
+                "invalid_config",
+                f"[{key}] binary and binary_sha256 go together: romper runs a "
+                f"pinned binary only when it checked its digest first "
+                f"({key}.binary_sha256)",
+            )
+        if binary is not None:
+            if not _valid_absolute_path(binary):
+                raise RunError(
+                    "invalid_config", f"{key}.binary must be an absolute binary path"
+                )
+            if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+                raise RunError(
+                    "invalid_config",
+                    f"{key}.binary_sha256 must be 64 lowercase hex characters",
+                )
+        parsed[name] = AgentConfig(
+            agent=name,
+            worker=str(worker),
+            binary=None if binary is None else Path(str(binary)),
+            binary_sha256=None if digest is None else str(digest),
+        )
+    return parsed
+
+
+def parse_turn_timeout(runs: dict[str, object]) -> int:
+    """`[runs] turn_timeout`: whole minutes from 1 to 1440, 120 when unset."""
+    value = runs.get("turn_timeout", DEFAULT_TURN_TIMEOUT_MINUTES)
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or not MIN_TURN_TIMEOUT_MINUTES <= value <= MAX_TURN_TIMEOUT_MINUTES
+    ):
+        raise RunError(
+            "invalid_config",
+            f"runs.turn_timeout must be a whole number of minutes from "
+            f"{MIN_TURN_TIMEOUT_MINUTES} to {MAX_TURN_TIMEOUT_MINUTES}",
+        )
+    return value
 
 
 def parse_runs_table(runs: object) -> dict[str, RepoConfig]:
-    """Check the shape of a [runs] table. Reads no file, so a host path
-    passes on any machine."""
-    if not isinstance(runs, dict) or set(runs) != {"repos"}:
-        raise RunError("invalid_config", "[runs] may contain only [runs.repos]")
+    """Check the shape of a [runs] table, and return its repositories. Reads
+    no file, so a host path passes on any machine.
+
+    It checks [runs.egress] as well, so every reader of this table refuses a
+    bad resolver list, the owner's Mac included. The import is deferred
+    because the egress rules read this module's own RunError.
+    """
+    from romper.runs.egress import parse_egress_table
+
+    if not isinstance(runs, dict) or not set(runs) <= {
+        "repos",
+        "egress",
+        "agents",
+        "turn_timeout",
+    }:
+        raise RunError(
+            "invalid_config",
+            "[runs] may contain only turn_timeout, [runs.repos], [runs.egress] "
+            "and [runs.agents]",
+        )
+    parse_egress_table(runs)
+    parse_agents_table(runs)
+    parse_turn_timeout(runs)
+    if "repos" not in runs:
+        raise RunError(
+            "invalid_config", "[runs.repos] must declare at least one repository"
+        )
     repos = runs["repos"]
     if not isinstance(repos, dict) or not repos:
         raise RunError(
@@ -552,10 +763,13 @@ def _decode_config(raw: bytes) -> dict:
     return data
 
 
-def _read_host_toml(layout: "RunsLayout") -> dict:
+def read_host_settings(path: Path, trusted_uid: int = 0) -> dict:
     """Read the host's settings file. It belongs to root alone, so the check is
-    the file itself: a regular single-link file nobody else can read."""
-    path = layout.settings
+    the file itself: a regular single-link file nobody else can read.
+
+    It takes the path and the owner, not a layout, because the installer reads
+    the settings before the host has a run state directory to check.
+    """
     try:
         cfg_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -566,7 +780,7 @@ def _read_host_toml(layout: "RunsLayout") -> dict:
         info = os.fstat(cfg_fd)
         if (
             not stat.S_ISREG(info.st_mode)
-            or info.st_uid != layout.trusted_uid
+            or info.st_uid != trusted_uid
             or info.st_nlink != 1
             or info.st_mode & 0o077
             or info.st_size > MAX_CONFIG_BYTES
@@ -574,7 +788,7 @@ def _read_host_toml(layout: "RunsLayout") -> dict:
             raise RunError(
                 "invalid_config",
                 f"{path} must be a single-link regular file owned by uid "
-                f"{layout.trusted_uid} that nobody else can read",
+                f"{trusted_uid} that nobody else can read",
             )
         with os.fdopen(cfg_fd, "rb") as handle:
             cfg_fd = -1
@@ -595,7 +809,7 @@ def load_host_config(layout: "RunsLayout") -> RunsConfig:
     host without one answers for the runs it already has and approves no
     repository. Only a local root may name a sandbox binary, so a host config
     that names one is refused with the rest of the section."""
-    data = _read_host_toml(layout)
+    data = read_host_settings(layout.settings, layout.trusted_uid)
     if "runs" not in data:
         return RunsConfig(repos={}, sandbox=None)
     return RunsConfig(
@@ -604,6 +818,8 @@ def load_host_config(layout: "RunsLayout") -> RunsConfig:
             for slug, repo in parse_runs_table(data["runs"]).items()
         },
         sandbox=None,
+        turn_timeout=parse_turn_timeout(data["runs"]),
+        agents=parse_agents_table(data["runs"]),
     )
 
 
@@ -648,6 +864,8 @@ def load_local_config(
             slug: _local_repo(layout, local_root, repo) for slug, repo in repos.items()
         },
         sandbox=None if sandbox is None else _parse_sandbox_table(sandbox),
+        turn_timeout=parse_turn_timeout(runs),
+        agents=parse_agents_table(runs),
     )
 
 

@@ -1,0 +1,3862 @@
+{
+  "generator": "scripts/codex_protocol_subset.py",
+  "methods": {
+    "account/chatgptAuthTokens/refresh": {
+      "direction": "server_request",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "previousAccountId": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "reason": {
+            "kind": "unchecked",
+            "name": "ChatgptAuthTokensRefreshReason"
+          }
+        },
+        "required": [
+          "reason"
+        ]
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "accessToken": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "chatgptAccountId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "chatgptPlanType": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "accessToken",
+          "chatgptAccountId"
+        ]
+      }
+    },
+    "applyPatchApproval": {
+      "direction": "server_request",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "callId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "conversationId": {
+            "kind": "unchecked",
+            "name": "ThreadId"
+          },
+          "fileChanges": {
+            "kind": "object",
+            "nullable": false,
+            "properties": {},
+            "required": []
+          },
+          "grantRoot": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "reason": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "callId",
+          "conversationId",
+          "fileChanges"
+        ]
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "decision": {
+            "kind": "ref",
+            "name": "ReviewDecision"
+          }
+        },
+        "required": [
+          "decision"
+        ]
+      }
+    },
+    "attestation/generate": {
+      "direction": "server_request",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {},
+        "required": []
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "token": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "token"
+        ]
+      }
+    },
+    "execCommandApproval": {
+      "direction": "server_request",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "approvalId": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "callId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "command": {
+            "items": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "kind": "array",
+            "nullable": false
+          },
+          "conversationId": {
+            "kind": "unchecked",
+            "name": "ThreadId"
+          },
+          "cwd": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "parsedCmd": {
+            "items": {
+              "kind": "unchecked",
+              "name": "ParsedCommand"
+            },
+            "kind": "array",
+            "nullable": false
+          },
+          "reason": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "callId",
+          "command",
+          "conversationId",
+          "cwd",
+          "parsedCmd"
+        ]
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "decision": {
+            "kind": "ref",
+            "name": "ReviewDecision"
+          }
+        },
+        "required": [
+          "decision"
+        ]
+      }
+    },
+    "initialize": {
+      "direction": "client_request",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "capabilities": {
+            "kind": "unchecked",
+            "name": "InitializeCapabilities",
+            "nullable": true
+          },
+          "clientInfo": {
+            "kind": "ref",
+            "name": "ClientInfo"
+          }
+        },
+        "required": [
+          "clientInfo"
+        ]
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "codexHome": {
+            "kind": "unchecked",
+            "name": "AbsolutePathBuf"
+          },
+          "platformFamily": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "platformOs": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "userAgent": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "codexHome",
+          "platformFamily",
+          "platformOs",
+          "userAgent"
+        ]
+      }
+    },
+    "initialized": {
+      "direction": "client_notification",
+      "params": {
+        "kind": "unchecked"
+      }
+    },
+    "item/commandExecution/requestApproval": {
+      "direction": "server_request",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "approvalId": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "command": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "commandActions": {
+            "items": {
+              "kind": "unchecked",
+              "name": "CommandAction"
+            },
+            "kind": "array",
+            "nullable": true
+          },
+          "cwd": {
+            "kind": "unchecked",
+            "name": "LegacyAppPathString",
+            "nullable": true
+          },
+          "environmentId": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "itemId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "kind": {
+            "kind": "unchecked",
+            "name": "CommandExecutionApprovalKind"
+          },
+          "networkApprovalContext": {
+            "kind": "unchecked",
+            "name": "NetworkApprovalContext",
+            "nullable": true
+          },
+          "proposedExecpolicyAmendment": {
+            "items": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "kind": "array",
+            "nullable": true
+          },
+          "proposedNetworkPolicyAmendments": {
+            "items": {
+              "kind": "unchecked",
+              "name": "NetworkPolicyAmendment"
+            },
+            "kind": "array",
+            "nullable": true
+          },
+          "reason": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "startedAtMs": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "integer"
+            ]
+          },
+          "threadId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "turnId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "itemId",
+          "startedAtMs",
+          "threadId",
+          "turnId"
+        ]
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "decision": {
+            "kind": "ref",
+            "name": "CommandExecutionApprovalDecision"
+          }
+        },
+        "required": [
+          "decision"
+        ]
+      }
+    },
+    "item/completed": {
+      "direction": "server_notification",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "completedAtMs": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "integer"
+            ]
+          },
+          "item": {
+            "kind": "ref",
+            "name": "ThreadItem"
+          },
+          "threadId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "turnId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "completedAtMs",
+          "item",
+          "threadId",
+          "turnId"
+        ]
+      }
+    },
+    "item/fileChange/requestApproval": {
+      "direction": "server_request",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "grantRoot": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "itemId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "reason": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "startedAtMs": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "integer"
+            ]
+          },
+          "threadId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "turnId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "itemId",
+          "startedAtMs",
+          "threadId",
+          "turnId"
+        ]
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "decision": {
+            "kind": "ref",
+            "name": "FileChangeApprovalDecision"
+          }
+        },
+        "required": [
+          "decision"
+        ]
+      }
+    },
+    "item/permissions/requestApproval": {
+      "direction": "server_request",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "cwd": {
+            "kind": "unchecked",
+            "name": "LegacyAppPathString"
+          },
+          "environmentId": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "itemId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "permissions": {
+            "kind": "unchecked",
+            "name": "RequestPermissionProfile"
+          },
+          "reason": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "startedAtMs": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "integer"
+            ]
+          },
+          "threadId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "turnId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "cwd",
+          "itemId",
+          "permissions",
+          "startedAtMs",
+          "threadId",
+          "turnId"
+        ]
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "permissions": {
+            "kind": "unchecked",
+            "name": "GrantedPermissionProfile"
+          },
+          "scope": {
+            "kind": "unchecked",
+            "name": "PermissionGrantScope"
+          },
+          "strictAutoReview": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "boolean"
+            ]
+          }
+        },
+        "required": [
+          "permissions"
+        ]
+      }
+    },
+    "item/started": {
+      "direction": "server_notification",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "item": {
+            "kind": "ref",
+            "name": "ThreadItem"
+          },
+          "startedAtMs": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "integer"
+            ]
+          },
+          "threadId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "turnId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "item",
+          "startedAtMs",
+          "threadId",
+          "turnId"
+        ]
+      }
+    },
+    "item/tool/call": {
+      "direction": "server_request",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "arguments": {
+            "kind": "unchecked"
+          },
+          "callId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "namespace": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "threadId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "tool": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "turnId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "arguments",
+          "callId",
+          "threadId",
+          "tool",
+          "turnId"
+        ]
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "contentItems": {
+            "items": {
+              "kind": "unchecked",
+              "name": "DynamicToolCallOutputContentItem"
+            },
+            "kind": "array",
+            "nullable": false
+          },
+          "success": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "boolean"
+            ]
+          }
+        },
+        "required": [
+          "contentItems",
+          "success"
+        ]
+      }
+    },
+    "item/tool/requestUserInput": {
+      "direction": "server_request",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "autoResolutionMs": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "integer"
+            ]
+          },
+          "isBlocking": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "boolean"
+            ]
+          },
+          "itemId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "questions": {
+            "items": {
+              "kind": "unchecked",
+              "name": "ToolRequestUserInputQuestion"
+            },
+            "kind": "array",
+            "nullable": false
+          },
+          "threadId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "turnId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "isBlocking",
+          "itemId",
+          "questions",
+          "threadId",
+          "turnId"
+        ]
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "answers": {
+            "kind": "object",
+            "nullable": false,
+            "properties": {},
+            "required": []
+          }
+        },
+        "required": [
+          "answers"
+        ]
+      }
+    },
+    "mcpServer/elicitation/request": {
+      "direction": "server_request",
+      "params": {
+        "kind": "oneOf",
+        "nullable": false,
+        "variants": [
+          {
+            "kind": "object",
+            "nullable": false,
+            "properties": {
+              "_meta": {
+                "kind": "unchecked"
+              },
+              "message": {
+                "kind": "scalar",
+                "nullable": false,
+                "types": [
+                  "string"
+                ]
+              },
+              "mode": {
+                "kind": "enum",
+                "values": [
+                  "form"
+                ]
+              },
+              "requestedSchema": {
+                "kind": "unchecked",
+                "name": "McpElicitationSchema"
+              }
+            },
+            "required": [
+              "message",
+              "mode",
+              "requestedSchema"
+            ]
+          },
+          {
+            "kind": "object",
+            "nullable": false,
+            "properties": {
+              "_meta": {
+                "kind": "unchecked"
+              },
+              "message": {
+                "kind": "scalar",
+                "nullable": false,
+                "types": [
+                  "string"
+                ]
+              },
+              "mode": {
+                "kind": "enum",
+                "values": [
+                  "openai/form"
+                ]
+              },
+              "requestedSchema": {
+                "kind": "unchecked"
+              }
+            },
+            "required": [
+              "message",
+              "mode",
+              "requestedSchema"
+            ]
+          },
+          {
+            "kind": "object",
+            "nullable": false,
+            "properties": {
+              "_meta": {
+                "kind": "unchecked"
+              },
+              "message": {
+                "kind": "scalar",
+                "nullable": false,
+                "types": [
+                  "string"
+                ]
+              },
+              "mode": {
+                "kind": "enum",
+                "values": [
+                  "openaiForm"
+                ]
+              },
+              "requestedSchema": {
+                "kind": "unchecked"
+              }
+            },
+            "required": [
+              "message",
+              "mode",
+              "requestedSchema"
+            ]
+          },
+          {
+            "kind": "object",
+            "nullable": false,
+            "properties": {
+              "_meta": {
+                "kind": "unchecked"
+              },
+              "elicitationId": {
+                "kind": "scalar",
+                "nullable": false,
+                "types": [
+                  "string"
+                ]
+              },
+              "message": {
+                "kind": "scalar",
+                "nullable": false,
+                "types": [
+                  "string"
+                ]
+              },
+              "mode": {
+                "kind": "enum",
+                "values": [
+                  "url"
+                ]
+              },
+              "url": {
+                "kind": "scalar",
+                "nullable": false,
+                "types": [
+                  "string"
+                ]
+              }
+            },
+            "required": [
+              "elicitationId",
+              "message",
+              "mode",
+              "url"
+            ]
+          }
+        ]
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "_meta": {
+            "kind": "unchecked"
+          },
+          "action": {
+            "kind": "ref",
+            "name": "McpServerElicitationAction"
+          },
+          "content": {
+            "kind": "unchecked"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    "thread/resume": {
+      "direction": "client_request",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "approvalPolicy": {
+            "kind": "ref",
+            "name": "AskForApproval",
+            "nullable": true
+          },
+          "approvalsReviewer": {
+            "kind": "ref",
+            "name": "ApprovalsReviewer",
+            "nullable": true
+          },
+          "baseInstructions": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "config": {
+            "kind": "object",
+            "nullable": true,
+            "properties": {},
+            "required": []
+          },
+          "cwd": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "developerInstructions": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "excludeTurns": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "boolean"
+            ]
+          },
+          "model": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "modelProvider": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "personality": {
+            "kind": "unchecked",
+            "name": "Personality",
+            "nullable": true
+          },
+          "sandbox": {
+            "kind": "ref",
+            "name": "SandboxMode",
+            "nullable": true
+          },
+          "serviceTier": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "threadId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "threadId"
+        ]
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "approvalPolicy": {
+            "kind": "ref",
+            "name": "AskForApproval"
+          },
+          "approvalsReviewer": {
+            "kind": "ref",
+            "name": "ApprovalsReviewer"
+          },
+          "collaborationMode": {
+            "kind": "unchecked",
+            "name": "CollaborationMode",
+            "nullable": true
+          },
+          "cwd": {
+            "kind": "unchecked",
+            "name": "AbsolutePathBuf"
+          },
+          "disabledPluginIds": {
+            "items": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "kind": "array",
+            "nullable": false
+          },
+          "instructionSources": {
+            "items": {
+              "kind": "unchecked",
+              "name": "LegacyAppPathString"
+            },
+            "kind": "array",
+            "nullable": false
+          },
+          "itemsBackwardsCursor": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "model": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "modelProvider": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "reasoningEffort": {
+            "kind": "unchecked",
+            "name": "ReasoningEffort",
+            "nullable": true
+          },
+          "sandbox": {
+            "kind": "ref",
+            "name": "SandboxPolicy"
+          },
+          "serviceTier": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "thread": {
+            "kind": "ref",
+            "name": "Thread"
+          },
+          "turnsBackwardsCursor": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "approvalPolicy",
+          "approvalsReviewer",
+          "cwd",
+          "model",
+          "modelProvider",
+          "sandbox",
+          "thread"
+        ]
+      }
+    },
+    "thread/start": {
+      "direction": "client_request",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "approvalPolicy": {
+            "kind": "ref",
+            "name": "AskForApproval",
+            "nullable": true
+          },
+          "approvalsReviewer": {
+            "kind": "ref",
+            "name": "ApprovalsReviewer",
+            "nullable": true
+          },
+          "baseInstructions": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "config": {
+            "kind": "object",
+            "nullable": true,
+            "properties": {},
+            "required": []
+          },
+          "cwd": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "developerInstructions": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "ephemeral": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "boolean"
+            ]
+          },
+          "model": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "modelProvider": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "personality": {
+            "kind": "unchecked",
+            "name": "Personality",
+            "nullable": true
+          },
+          "sandbox": {
+            "kind": "ref",
+            "name": "SandboxMode",
+            "nullable": true
+          },
+          "serviceName": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "serviceTier": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "sessionStartSource": {
+            "kind": "unchecked",
+            "name": "ThreadStartSource",
+            "nullable": true
+          },
+          "threadSource": {
+            "kind": "unchecked",
+            "name": "ThreadSource",
+            "nullable": true
+          }
+        },
+        "required": []
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "approvalPolicy": {
+            "kind": "ref",
+            "name": "AskForApproval"
+          },
+          "approvalsReviewer": {
+            "kind": "ref",
+            "name": "ApprovalsReviewer"
+          },
+          "cwd": {
+            "kind": "unchecked",
+            "name": "AbsolutePathBuf"
+          },
+          "disabledPluginIds": {
+            "items": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "kind": "array",
+            "nullable": false
+          },
+          "instructionSources": {
+            "items": {
+              "kind": "unchecked",
+              "name": "LegacyAppPathString"
+            },
+            "kind": "array",
+            "nullable": false
+          },
+          "model": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "modelProvider": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "reasoningEffort": {
+            "kind": "unchecked",
+            "name": "ReasoningEffort",
+            "nullable": true
+          },
+          "sandbox": {
+            "kind": "ref",
+            "name": "SandboxPolicy"
+          },
+          "serviceTier": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "thread": {
+            "kind": "ref",
+            "name": "Thread"
+          }
+        },
+        "required": [
+          "approvalPolicy",
+          "approvalsReviewer",
+          "cwd",
+          "model",
+          "modelProvider",
+          "sandbox",
+          "thread"
+        ]
+      }
+    },
+    "thread/tokenUsage/updated": {
+      "direction": "server_notification",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "threadId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "tokenUsage": {
+            "kind": "ref",
+            "name": "ThreadTokenUsage"
+          },
+          "turnId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "threadId",
+          "tokenUsage",
+          "turnId"
+        ]
+      }
+    },
+    "turn/completed": {
+      "direction": "server_notification",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "threadId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "turn": {
+            "kind": "ref",
+            "name": "Turn"
+          }
+        },
+        "required": [
+          "threadId",
+          "turn"
+        ]
+      }
+    },
+    "turn/interrupt": {
+      "direction": "client_request",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "threadId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "turnId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "threadId",
+          "turnId"
+        ]
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {},
+        "required": []
+      }
+    },
+    "turn/start": {
+      "direction": "client_request",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "approvalPolicy": {
+            "kind": "ref",
+            "name": "AskForApproval",
+            "nullable": true
+          },
+          "approvalsReviewer": {
+            "kind": "ref",
+            "name": "ApprovalsReviewer",
+            "nullable": true
+          },
+          "clientUserMessageId": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "cwd": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "disabledPluginIds": {
+            "items": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "kind": "array",
+            "nullable": true
+          },
+          "effort": {
+            "kind": "unchecked",
+            "name": "ReasoningEffort",
+            "nullable": true
+          },
+          "input": {
+            "items": {
+              "kind": "ref",
+              "name": "UserInput"
+            },
+            "kind": "array",
+            "nullable": false
+          },
+          "model": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "outputSchema": {
+            "kind": "unchecked"
+          },
+          "parentTurnId": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "personality": {
+            "kind": "unchecked",
+            "name": "Personality",
+            "nullable": true
+          },
+          "rootTurnId": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "sandboxPolicy": {
+            "kind": "ref",
+            "name": "SandboxPolicy",
+            "nullable": true
+          },
+          "serviceTier": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "serviceTierForTurn": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "summary": {
+            "kind": "unchecked",
+            "name": "ReasoningSummary",
+            "nullable": true
+          },
+          "threadId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "toolOutput": {
+            "kind": "unchecked",
+            "name": "TurnToolOutput",
+            "nullable": true
+          },
+          "turnTrigger": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "input",
+          "threadId"
+        ]
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "turn": {
+            "kind": "ref",
+            "name": "Turn"
+          }
+        },
+        "required": [
+          "turn"
+        ]
+      }
+    },
+    "turn/started": {
+      "direction": "server_notification",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "threadId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "turn": {
+            "kind": "ref",
+            "name": "Turn"
+          }
+        },
+        "required": [
+          "threadId",
+          "turn"
+        ]
+      }
+    },
+    "turn/steer": {
+      "direction": "client_request",
+      "params": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "clientUserMessageId": {
+            "kind": "scalar",
+            "nullable": true,
+            "types": [
+              "string"
+            ]
+          },
+          "expectedTurnId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          },
+          "input": {
+            "items": {
+              "kind": "ref",
+              "name": "UserInput"
+            },
+            "kind": "array",
+            "nullable": false
+          },
+          "threadId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "expectedTurnId",
+          "input",
+          "threadId"
+        ]
+      },
+      "result": {
+        "kind": "object",
+        "nullable": false,
+        "properties": {
+          "turnId": {
+            "kind": "scalar",
+            "nullable": false,
+            "types": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "turnId"
+        ]
+      }
+    }
+  },
+  "source": "codex app-server generate-json-schema",
+  "types": {
+    "ApprovalsReviewer": {
+      "kind": "enum",
+      "values": [
+        "auto_review",
+        "guardian_subagent",
+        "user"
+      ]
+    },
+    "AskForApproval": {
+      "kind": "oneOf",
+      "nullable": false,
+      "variants": [
+        {
+          "kind": "enum",
+          "values": [
+            "never",
+            "on-request",
+            "untrusted"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "granular": {
+              "kind": "object",
+              "nullable": false,
+              "properties": {
+                "mcp_elicitations": {
+                  "kind": "scalar",
+                  "nullable": false,
+                  "types": [
+                    "boolean"
+                  ]
+                },
+                "request_permissions": {
+                  "kind": "scalar",
+                  "nullable": false,
+                  "types": [
+                    "boolean"
+                  ]
+                },
+                "rules": {
+                  "kind": "scalar",
+                  "nullable": false,
+                  "types": [
+                    "boolean"
+                  ]
+                },
+                "sandbox_approval": {
+                  "kind": "scalar",
+                  "nullable": false,
+                  "types": [
+                    "boolean"
+                  ]
+                },
+                "skill_approval": {
+                  "kind": "scalar",
+                  "nullable": false,
+                  "types": [
+                    "boolean"
+                  ]
+                }
+              },
+              "required": [
+                "mcp_elicitations",
+                "rules",
+                "sandbox_approval"
+              ]
+            }
+          },
+          "required": [
+            "granular"
+          ]
+        }
+      ]
+    },
+    "ClientInfo": {
+      "kind": "object",
+      "nullable": false,
+      "properties": {
+        "name": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "string"
+          ]
+        },
+        "title": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "string"
+          ]
+        },
+        "version": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "string"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ]
+    },
+    "CommandExecutionApprovalDecision": {
+      "kind": "oneOf",
+      "nullable": false,
+      "variants": [
+        {
+          "kind": "enum",
+          "values": [
+            "accept"
+          ]
+        },
+        {
+          "kind": "enum",
+          "values": [
+            "acceptForSession"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "acceptWithExecpolicyAmendment": {
+              "kind": "object",
+              "nullable": false,
+              "properties": {
+                "execpolicy_amendment": {
+                  "items": {
+                    "kind": "scalar",
+                    "nullable": false,
+                    "types": [
+                      "string"
+                    ]
+                  },
+                  "kind": "array",
+                  "nullable": false
+                }
+              },
+              "required": [
+                "execpolicy_amendment"
+              ]
+            }
+          },
+          "required": [
+            "acceptWithExecpolicyAmendment"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "applyNetworkPolicyAmendment": {
+              "kind": "object",
+              "nullable": false,
+              "properties": {
+                "network_policy_amendment": {
+                  "kind": "unchecked",
+                  "name": "NetworkPolicyAmendment"
+                }
+              },
+              "required": [
+                "network_policy_amendment"
+              ]
+            }
+          },
+          "required": [
+            "applyNetworkPolicyAmendment"
+          ]
+        },
+        {
+          "kind": "enum",
+          "values": [
+            "decline"
+          ]
+        },
+        {
+          "kind": "enum",
+          "values": [
+            "cancel"
+          ]
+        }
+      ]
+    },
+    "CommandExecutionStatus": {
+      "kind": "enum",
+      "values": [
+        "completed",
+        "declined",
+        "failed",
+        "inProgress"
+      ]
+    },
+    "FileChangeApprovalDecision": {
+      "kind": "oneOf",
+      "nullable": false,
+      "variants": [
+        {
+          "kind": "enum",
+          "values": [
+            "accept"
+          ]
+        },
+        {
+          "kind": "enum",
+          "values": [
+            "acceptForSession"
+          ]
+        },
+        {
+          "kind": "enum",
+          "values": [
+            "decline"
+          ]
+        },
+        {
+          "kind": "enum",
+          "values": [
+            "cancel"
+          ]
+        }
+      ]
+    },
+    "FileUpdateChange": {
+      "kind": "object",
+      "nullable": false,
+      "properties": {
+        "diff": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "string"
+          ]
+        },
+        "kind": {
+          "kind": "ref",
+          "name": "PatchChangeKind"
+        },
+        "path": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "string"
+          ]
+        }
+      },
+      "required": [
+        "diff",
+        "kind",
+        "path"
+      ]
+    },
+    "McpServerElicitationAction": {
+      "kind": "enum",
+      "values": [
+        "accept",
+        "cancel",
+        "decline"
+      ]
+    },
+    "PatchApplyStatus": {
+      "kind": "enum",
+      "values": [
+        "completed",
+        "declined",
+        "failed",
+        "inProgress"
+      ]
+    },
+    "PatchChangeKind": {
+      "kind": "oneOf",
+      "nullable": false,
+      "variants": [
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "type": {
+              "kind": "enum",
+              "values": [
+                "add"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "type": {
+              "kind": "enum",
+              "values": [
+                "delete"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "move_path": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "string"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "update"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "ReviewDecision": {
+      "kind": "oneOf",
+      "nullable": false,
+      "variants": [
+        {
+          "kind": "enum",
+          "values": [
+            "approved"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "approved_execpolicy_amendment": {
+              "kind": "object",
+              "nullable": false,
+              "properties": {
+                "proposed_execpolicy_amendment": {
+                  "items": {
+                    "kind": "scalar",
+                    "nullable": false,
+                    "types": [
+                      "string"
+                    ]
+                  },
+                  "kind": "array",
+                  "nullable": false
+                }
+              },
+              "required": [
+                "proposed_execpolicy_amendment"
+              ]
+            }
+          },
+          "required": [
+            "approved_execpolicy_amendment"
+          ]
+        },
+        {
+          "kind": "enum",
+          "values": [
+            "approved_for_session"
+          ]
+        },
+        {
+          "kind": "enum",
+          "values": [
+            "approved_mcp_policy_amendment"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "network_policy_amendment": {
+              "kind": "object",
+              "nullable": false,
+              "properties": {
+                "network_policy_amendment": {
+                  "kind": "unchecked",
+                  "name": "NetworkPolicyAmendment"
+                }
+              },
+              "required": [
+                "network_policy_amendment"
+              ]
+            }
+          },
+          "required": [
+            "network_policy_amendment"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "denied": {
+              "kind": "object",
+              "nullable": false,
+              "properties": {
+                "rejection": {
+                  "kind": "scalar",
+                  "nullable": false,
+                  "types": [
+                    "string"
+                  ]
+                }
+              },
+              "required": [
+                "rejection"
+              ]
+            }
+          },
+          "required": [
+            "denied"
+          ]
+        },
+        {
+          "kind": "enum",
+          "values": [
+            "timed_out"
+          ]
+        },
+        {
+          "kind": "enum",
+          "values": [
+            "abort"
+          ]
+        }
+      ]
+    },
+    "SandboxMode": {
+      "kind": "enum",
+      "values": [
+        "danger-full-access",
+        "read-only",
+        "workspace-write"
+      ]
+    },
+    "SandboxPolicy": {
+      "kind": "oneOf",
+      "nullable": false,
+      "variants": [
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "type": {
+              "kind": "enum",
+              "values": [
+                "dangerFullAccess"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "networkAccess": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "boolean"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "readOnly"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "networkAccess": {
+              "kind": "unchecked",
+              "name": "NetworkAccess"
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "externalSandbox"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "excludeSlashTmp": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "boolean"
+              ]
+            },
+            "excludeTmpdirEnvVar": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "boolean"
+              ]
+            },
+            "networkAccess": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "boolean"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "workspaceWrite"
+              ]
+            },
+            "writableRoots": {
+              "items": {
+                "kind": "unchecked",
+                "name": "AbsolutePathBuf"
+              },
+              "kind": "array",
+              "nullable": false
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "SessionSource": {
+      "kind": "oneOf",
+      "nullable": false,
+      "variants": [
+        {
+          "kind": "enum",
+          "values": [
+            "appServer",
+            "cli",
+            "exec",
+            "unknown",
+            "vscode"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "custom": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            }
+          },
+          "required": [
+            "custom"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "subAgent": {
+              "kind": "unchecked",
+              "name": "SubAgentSource"
+            }
+          },
+          "required": [
+            "subAgent"
+          ]
+        }
+      ]
+    },
+    "Thread": {
+      "kind": "object",
+      "nullable": false,
+      "properties": {
+        "agentNickname": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "string"
+          ]
+        },
+        "agentRole": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "string"
+          ]
+        },
+        "cliVersion": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "string"
+          ]
+        },
+        "createdAt": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "integer"
+          ]
+        },
+        "cwd": {
+          "kind": "unchecked",
+          "name": "AbsolutePathBuf"
+        },
+        "ephemeral": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "boolean"
+          ]
+        },
+        "forkedFromId": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "string"
+          ]
+        },
+        "gitInfo": {
+          "kind": "unchecked",
+          "name": "GitInfo",
+          "nullable": true
+        },
+        "historyMode": {
+          "kind": "unchecked",
+          "name": "ThreadHistoryMode"
+        },
+        "id": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "string"
+          ]
+        },
+        "model": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "string"
+          ]
+        },
+        "modelProvider": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "string"
+          ]
+        },
+        "name": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "string"
+          ]
+        },
+        "originator": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "string"
+          ]
+        },
+        "parentThreadId": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "string"
+          ]
+        },
+        "path": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "string"
+          ]
+        },
+        "preview": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "string"
+          ]
+        },
+        "projectId": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "string"
+          ]
+        },
+        "reasoningEffort": {
+          "kind": "unchecked",
+          "name": "ReasoningEffort",
+          "nullable": true
+        },
+        "recencyAt": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "integer"
+          ]
+        },
+        "section": {
+          "kind": "unchecked",
+          "name": "ThreadSection",
+          "nullable": true
+        },
+        "sectionEnteredAt": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "integer"
+          ]
+        },
+        "sessionId": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "string"
+          ]
+        },
+        "source": {
+          "kind": "ref",
+          "name": "SessionSource"
+        },
+        "status": {
+          "kind": "ref",
+          "name": "ThreadStatus"
+        },
+        "threadSource": {
+          "kind": "unchecked",
+          "name": "ThreadSource",
+          "nullable": true
+        },
+        "turns": {
+          "items": {
+            "kind": "ref",
+            "name": "Turn"
+          },
+          "kind": "array",
+          "nullable": false
+        },
+        "updatedAt": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "integer"
+          ]
+        }
+      },
+      "required": [
+        "cliVersion",
+        "createdAt",
+        "cwd",
+        "ephemeral",
+        "id",
+        "modelProvider",
+        "preview",
+        "projectId",
+        "sessionId",
+        "source",
+        "status",
+        "turns",
+        "updatedAt"
+      ]
+    },
+    "ThreadItem": {
+      "kind": "oneOf",
+      "nullable": false,
+      "variants": [
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "clientId": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "string"
+              ]
+            },
+            "content": {
+              "items": {
+                "kind": "ref",
+                "name": "UserInput"
+              },
+              "kind": "array",
+              "nullable": false
+            },
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "userMessage"
+              ]
+            }
+          },
+          "required": [
+            "content",
+            "id",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "fragments": {
+              "items": {
+                "kind": "unchecked",
+                "name": "HookPromptFragment"
+              },
+              "kind": "array",
+              "nullable": false
+            },
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "hookPrompt"
+              ]
+            }
+          },
+          "required": [
+            "fragments",
+            "id",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "delivery": {
+              "kind": "unchecked",
+              "name": "AgentMessageDelivery",
+              "nullable": true
+            },
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "memoryCitation": {
+              "kind": "unchecked",
+              "name": "MemoryCitation",
+              "nullable": true
+            },
+            "phase": {
+              "kind": "unchecked",
+              "name": "MessagePhase",
+              "nullable": true
+            },
+            "questions": {
+              "items": {
+                "kind": "unchecked",
+                "name": "AsyncUserInputQuestion"
+              },
+              "kind": "array",
+              "nullable": true
+            },
+            "text": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "agentMessage"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "text",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "name": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "namespace": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "string"
+              ]
+            },
+            "output": {
+              "kind": "unchecked",
+              "name": "FunctionCallOutputBody"
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "functionCallOutput"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "output",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "text": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "plan"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "text",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "content": {
+              "items": {
+                "kind": "scalar",
+                "nullable": false,
+                "types": [
+                  "string"
+                ]
+              },
+              "kind": "array",
+              "nullable": false
+            },
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "summary": {
+              "items": {
+                "kind": "scalar",
+                "nullable": false,
+                "types": [
+                  "string"
+                ]
+              },
+              "kind": "array",
+              "nullable": false
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "reasoning"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "aggregatedOutput": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "string"
+              ]
+            },
+            "command": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "commandActions": {
+              "items": {
+                "kind": "unchecked",
+                "name": "CommandAction"
+              },
+              "kind": "array",
+              "nullable": false
+            },
+            "cwd": {
+              "kind": "unchecked",
+              "name": "LegacyAppPathString"
+            },
+            "durationMs": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "integer"
+              ]
+            },
+            "exitCode": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "integer"
+              ]
+            },
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "pluginId": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "string"
+              ]
+            },
+            "processId": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "string"
+              ]
+            },
+            "scriptPath": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "string"
+              ]
+            },
+            "source": {
+              "kind": "unchecked",
+              "name": "CommandExecutionSource"
+            },
+            "status": {
+              "kind": "ref",
+              "name": "CommandExecutionStatus"
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "commandExecution"
+              ]
+            }
+          },
+          "required": [
+            "command",
+            "commandActions",
+            "cwd",
+            "id",
+            "status",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "changes": {
+              "items": {
+                "kind": "ref",
+                "name": "FileUpdateChange"
+              },
+              "kind": "array",
+              "nullable": false
+            },
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "status": {
+              "kind": "ref",
+              "name": "PatchApplyStatus"
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "fileChange"
+              ]
+            }
+          },
+          "required": [
+            "changes",
+            "id",
+            "status",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "appContext": {
+              "kind": "unchecked",
+              "name": "McpToolCallAppContext",
+              "nullable": true
+            },
+            "arguments": {
+              "kind": "unchecked"
+            },
+            "durationMs": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "integer"
+              ]
+            },
+            "error": {
+              "kind": "unchecked",
+              "name": "McpToolCallError",
+              "nullable": true
+            },
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "mcpAppResourceUri": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "string"
+              ]
+            },
+            "mcpAppUi": {
+              "kind": "unchecked",
+              "name": "McpAppUi",
+              "nullable": true
+            },
+            "pluginId": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "string"
+              ]
+            },
+            "readOnlyHint": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "boolean"
+              ]
+            },
+            "result": {
+              "kind": "unchecked",
+              "name": "McpToolCallResult",
+              "nullable": true
+            },
+            "server": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "status": {
+              "kind": "unchecked",
+              "name": "McpToolCallStatus"
+            },
+            "tool": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "mcpToolCall"
+              ]
+            }
+          },
+          "required": [
+            "arguments",
+            "id",
+            "server",
+            "status",
+            "tool",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "arguments": {
+              "kind": "unchecked"
+            },
+            "contentItems": {
+              "items": {
+                "kind": "unchecked",
+                "name": "DynamicToolCallOutputContentItem"
+              },
+              "kind": "array",
+              "nullable": true
+            },
+            "durationMs": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "integer"
+              ]
+            },
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "namespace": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "string"
+              ]
+            },
+            "status": {
+              "kind": "unchecked",
+              "name": "DynamicToolCallStatus"
+            },
+            "success": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "boolean"
+              ]
+            },
+            "tool": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "dynamicToolCall"
+              ]
+            }
+          },
+          "required": [
+            "arguments",
+            "id",
+            "status",
+            "tool",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "agentsStates": {
+              "kind": "object",
+              "nullable": false,
+              "properties": {},
+              "required": []
+            },
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "model": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "string"
+              ]
+            },
+            "prompt": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "string"
+              ]
+            },
+            "reasoningEffort": {
+              "kind": "unchecked",
+              "name": "ReasoningEffort",
+              "nullable": true
+            },
+            "receiverThreadIds": {
+              "items": {
+                "kind": "scalar",
+                "nullable": false,
+                "types": [
+                  "string"
+                ]
+              },
+              "kind": "array",
+              "nullable": false
+            },
+            "senderThreadId": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "status": {
+              "kind": "unchecked",
+              "name": "CollabAgentToolCallStatus"
+            },
+            "tool": {
+              "kind": "unchecked",
+              "name": "CollabAgentTool"
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "collabAgentToolCall"
+              ]
+            }
+          },
+          "required": [
+            "agentsStates",
+            "id",
+            "receiverThreadIds",
+            "senderThreadId",
+            "status",
+            "tool",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "agentPath": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "agentThreadId": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "kind": {
+              "kind": "unchecked",
+              "name": "SubAgentActivityKind"
+            },
+            "model": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "string"
+              ]
+            },
+            "reasoningEffort": {
+              "kind": "unchecked",
+              "name": "ReasoningEffort",
+              "nullable": true
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "subAgentActivity"
+              ]
+            }
+          },
+          "required": [
+            "agentPath",
+            "agentThreadId",
+            "id",
+            "kind",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "action": {
+              "kind": "unchecked",
+              "name": "WebSearchAction",
+              "nullable": true
+            },
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "query": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "results": {
+              "items": {
+                "kind": "unchecked"
+              },
+              "kind": "array",
+              "nullable": true
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "webSearch"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "query",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "path": {
+              "kind": "unchecked",
+              "name": "LegacyAppPathString"
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "imageView"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "path",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "durationMs": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "integer"
+              ]
+            },
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "sleep"
+              ]
+            }
+          },
+          "required": [
+            "durationMs",
+            "id",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "failure": {
+              "kind": "unchecked",
+              "name": "ImageGenerationFailure",
+              "nullable": true
+            },
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "result": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "revisedPrompt": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "string"
+              ]
+            },
+            "savedPath": {
+              "kind": "unchecked",
+              "name": "AbsolutePathBuf",
+              "nullable": true
+            },
+            "status": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "transparentBackground": {
+              "kind": "scalar",
+              "nullable": true,
+              "types": [
+                "boolean"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "imageGeneration"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "result",
+            "status",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "review": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "enteredReviewMode"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "review",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "review": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "exitedReviewMode"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "review",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "id": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "contextCompaction"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "type"
+          ]
+        }
+      ]
+    },
+    "ThreadStatus": {
+      "kind": "oneOf",
+      "nullable": false,
+      "variants": [
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "type": {
+              "kind": "enum",
+              "values": [
+                "notLoaded"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "type": {
+              "kind": "enum",
+              "values": [
+                "idle"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "type": {
+              "kind": "enum",
+              "values": [
+                "systemError"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "activeFlags": {
+              "items": {
+                "kind": "unchecked",
+                "name": "ThreadActiveFlag"
+              },
+              "kind": "array",
+              "nullable": false
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "active"
+              ]
+            }
+          },
+          "required": [
+            "activeFlags",
+            "type"
+          ]
+        }
+      ]
+    },
+    "ThreadTokenUsage": {
+      "kind": "object",
+      "nullable": false,
+      "properties": {
+        "last": {
+          "kind": "ref",
+          "name": "TokenUsageBreakdown"
+        },
+        "modelContextWindow": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "integer"
+          ]
+        },
+        "total": {
+          "kind": "ref",
+          "name": "TokenUsageBreakdown"
+        }
+      },
+      "required": [
+        "last",
+        "total"
+      ]
+    },
+    "TokenUsageBreakdown": {
+      "kind": "object",
+      "nullable": false,
+      "properties": {
+        "cacheWriteInputTokens": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "integer"
+          ]
+        },
+        "cachedInputTokens": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "integer"
+          ]
+        },
+        "inputTokens": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "integer"
+          ]
+        },
+        "outputTokens": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "integer"
+          ]
+        },
+        "reasoningOutputTokens": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "integer"
+          ]
+        },
+        "totalTokens": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "integer"
+          ]
+        }
+      },
+      "required": [
+        "cachedInputTokens",
+        "inputTokens",
+        "outputTokens",
+        "reasoningOutputTokens",
+        "totalTokens"
+      ]
+    },
+    "Turn": {
+      "kind": "object",
+      "nullable": false,
+      "properties": {
+        "completedAt": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "integer"
+          ]
+        },
+        "durationMs": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "integer"
+          ]
+        },
+        "error": {
+          "kind": "unchecked",
+          "name": "TurnError",
+          "nullable": true
+        },
+        "id": {
+          "kind": "scalar",
+          "nullable": false,
+          "types": [
+            "string"
+          ]
+        },
+        "items": {
+          "items": {
+            "kind": "ref",
+            "name": "ThreadItem"
+          },
+          "kind": "array",
+          "nullable": false
+        },
+        "itemsView": {
+          "kind": "ref",
+          "name": "TurnItemsView"
+        },
+        "rootTurnId": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "string"
+          ]
+        },
+        "startedAt": {
+          "kind": "scalar",
+          "nullable": true,
+          "types": [
+            "integer"
+          ]
+        },
+        "status": {
+          "kind": "ref",
+          "name": "TurnStatus"
+        }
+      },
+      "required": [
+        "id",
+        "items",
+        "status"
+      ]
+    },
+    "TurnItemsView": {
+      "kind": "oneOf",
+      "nullable": false,
+      "variants": [
+        {
+          "kind": "enum",
+          "values": [
+            "notLoaded"
+          ]
+        },
+        {
+          "kind": "enum",
+          "values": [
+            "summary"
+          ]
+        },
+        {
+          "kind": "enum",
+          "values": [
+            "full"
+          ]
+        }
+      ]
+    },
+    "TurnStatus": {
+      "kind": "enum",
+      "values": [
+        "completed",
+        "failed",
+        "inProgress",
+        "interrupted"
+      ]
+    },
+    "UserInput": {
+      "kind": "oneOf",
+      "nullable": false,
+      "variants": [
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "text": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "text_elements": {
+              "items": {
+                "kind": "unchecked",
+                "name": "TextElement"
+              },
+              "kind": "array",
+              "nullable": false
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "text"
+              ]
+            }
+          },
+          "required": [
+            "text",
+            "type"
+          ]
+        },
+        {
+          "kind": "oneOf",
+          "nullable": false,
+          "variants": [
+            {
+              "kind": "object",
+              "nullable": false,
+              "properties": {
+                "url": {
+                  "kind": "scalar",
+                  "nullable": false,
+                  "types": [
+                    "string"
+                  ]
+                }
+              },
+              "required": [
+                "url"
+              ]
+            },
+            {
+              "kind": "object",
+              "nullable": false,
+              "properties": {
+                "fileId": {
+                  "kind": "scalar",
+                  "nullable": false,
+                  "types": [
+                    "string"
+                  ]
+                }
+              },
+              "required": [
+                "fileId"
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "detail": {
+              "kind": "unchecked",
+              "name": "ImageDetail",
+              "nullable": true
+            },
+            "path": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "localImage"
+              ]
+            }
+          },
+          "required": [
+            "path",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "type": {
+              "kind": "enum",
+              "values": [
+                "audio"
+              ]
+            },
+            "url": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "path": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "localAudio"
+              ]
+            }
+          },
+          "required": [
+            "path",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "name": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "path": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "skill"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "path",
+            "type"
+          ]
+        },
+        {
+          "kind": "object",
+          "nullable": false,
+          "properties": {
+            "name": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "path": {
+              "kind": "scalar",
+              "nullable": false,
+              "types": [
+                "string"
+              ]
+            },
+            "type": {
+              "kind": "enum",
+              "values": [
+                "mention"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "path",
+            "type"
+          ]
+        }
+      ]
+    }
+  }
+}

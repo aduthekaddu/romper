@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from test_runs_core_e2e import (
     FIXTURE_PARTIAL_FILE,
+    FIXTURE_TURNS_FILE,
     LocalRunsEnv,
     _cli_output,
     _cli_payload,
@@ -101,6 +102,7 @@ def test_diff_reads_trusted_snapshot_not_worker_checkout(
         "files": [
             {"path": "README.md", "status": "modified"},
             {"path": "fixture-output.txt", "status": "added"},
+            {"path": FIXTURE_TURNS_FILE, "status": "added"},
         ],
         "patch": expected_patch,
     }

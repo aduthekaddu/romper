@@ -37,7 +37,7 @@ from test_runs_core_e2e import (
     _wait_for_run_state,
     _wait_group_gone,
 )
-from test_runs_daemon_e2e import _held_daemon_lock
+from test_runs_daemon_e2e import _build_store, _held_daemon_lock
 
 from romper.runs import daemon as daemon_mod
 
@@ -157,6 +157,8 @@ def test_restart_interrupts_running_run_with_verified_snapshot(
     assert FIXTURE_PARTIAL_FILE in listed.split(), listed
     assert _finished_event(payload) == {
         "status": "interrupted",
+        "turn_seq": 1,
+        "cancelled_turns": [],
         "snapshot_status": "verified",
         "revision_sha": revision,
         "tree_sha": payload["tree_sha"],
@@ -198,6 +200,8 @@ def test_restart_fails_run_that_died_before_worktree_ready(
     assert payload["tree_sha"] is None, payload
     assert _finished_event(payload) == {
         "status": "failed",
+        "turn_seq": 1,
+        "cancelled_turns": [],
         "reason": "daemon_crashed",
         "snapshot_status": "failed",
     }
@@ -276,6 +280,8 @@ def test_restart_fails_closed_on_unsafe_recovery_snapshot(
     assert payload["revision_sha"] is None, payload
     assert _finished_event(payload) == {
         "status": "failed",
+        "turn_seq": 1,
+        "cancelled_turns": [],
         "reason": "snapshot_unsafe",
         "snapshot_status": "failed",
     }
@@ -312,6 +318,8 @@ def test_restart_fails_a_run_whose_worker_is_still_alive(
         assert payload["revision_sha"] is None, payload
         assert _finished_event(payload) == {
             "status": "failed",
+            "turn_seq": 1,
+            "cancelled_turns": [],
             "reason": "worker_unavailable",
             "snapshot_status": "failed",
         }
@@ -349,6 +357,8 @@ def test_restart_fails_a_run_whose_run_directory_is_gone(
     assert payload["revision_sha"] is None, payload
     assert _finished_event(payload) == {
         "status": "failed",
+        "turn_seq": 1,
+        "cancelled_turns": [],
         "reason": "snapshot_unsafe",
         "snapshot_status": "failed",
     }
@@ -524,6 +534,8 @@ def test_restart_fails_a_run_whose_stale_refs_it_cannot_clear(
     assert payload["revision_sha"] is None, payload
     assert _finished_event(payload) == {
         "status": "failed",
+        "turn_seq": 1,
+        "cancelled_turns": [],
         "reason": "snapshot_refs_stale",
         "snapshot_status": "failed",
     }
@@ -701,6 +713,7 @@ def test_settle_write_that_outlasts_the_hard_stop_ends_the_process(
 def test_restart_runs_runs_left_queued(runs_env: LocalRunsEnv, run_daemon) -> None:
     """Recovery settles nothing that never started: a queued run waits for the
     new daemon to claim it."""
+    _build_store(runs_env)
     with _held_daemon_lock(runs_env):
         first_id = _start_background_run(runs_env, "SYNTHETIC-RECOVERY-QUEUED-1")
         second_id = _start_background_run(runs_env, "SYNTHETIC-RECOVERY-QUEUED-2")

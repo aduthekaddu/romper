@@ -15,6 +15,7 @@ import pytest
 from conftest import assert_no_per_run_lock
 from test_runs_core_e2e import (
     FIXTURE_PARTIAL_FILE,
+    FIXTURE_TURNS_FILE,
     STUBBORN_HOLD,
     TERMINAL_RUN_STATES,
     LocalRunsEnv,
@@ -44,6 +45,10 @@ from test_runs_core_e2e import (
     _wait_for_run_state,
     _wait_group_gone,
 )
+
+from romper.runs.daemon import POLL_INTERVAL_SECONDS
+from romper.runs.layout import RunsLayout
+from romper.runs.store import SCHEMA_VERSION, RunStore
 
 pytest_plugins = ["test_runs_core_e2e"]
 
@@ -143,8 +148,17 @@ def _held_daemon_lock(runs_env: LocalRunsEnv) -> Iterator[None]:
         os.close(lock_fd)
 
 
+def _build_store(runs_env: LocalRunsEnv) -> None:
+    """Build this root's store the way its daemon does. Only a daemon's
+    prepare step creates one, so a test that queues runs with no daemon
+    running stands in for the daemon that built the store before it stopped.
+    """
+    RunStore(RunsLayout.local(runs_env.local_root)).prepare_store()
+
+
 def _queue_runs_for_no_daemon(runs_env: LocalRunsEnv, prompts: list[str]) -> list[str]:
     """Queue runs that no daemon claims yet."""
+    _build_store(runs_env)
     with _held_daemon_lock(runs_env):
         run_ids = []
         for prompt in prompts:
@@ -245,7 +259,7 @@ def test_daemon_signals_ready_and_runs_a_queued_run(
     snapshots_git = _assert_trusted_snapshot(runs_env, shown)
     assert _git_store(
         runs_env, snapshots_git, "ls-tree", "--name-only", "-r", str(shown["tree_sha"])
-    ).splitlines() == ["README.md", "fixture-output.txt"]
+    ).splitlines() == ["README.md", "fixture-output.txt", FIXTURE_TURNS_FILE]
     run_dir = _run_dir(runs_env, run_id)
     assert sorted(path.name for path in run_dir.iterdir()) == DAEMON_RUN_ENTRIES
     assert_no_per_run_lock(runs_env.local_root)
@@ -351,6 +365,8 @@ def test_store_refuses_a_run_with_a_worker_it_does_not_run(
         time.sleep(0.1)
     assert last["payload"] == {
         "status": "failed",
+        "turn_seq": 1,
+        "cancelled_turns": [],
         "reason": "store_unavailable",
         "snapshot_status": "failed",
     }, page
@@ -439,7 +455,9 @@ def test_stop_waits_for_a_daemon_run_that_ignores_cancel(
     runs_env: LocalRunsEnv, run_daemon
 ) -> None:
     # The fixture ignores cancel, so the daemon settles the run only after its
-    # cancel grace, which outlasts stop's grace for a run with no owner.
+    # cancel grace, which outlasts stop's grace for a run with no owner. It
+    # then stops the worker itself, which is an exit romper caused: the
+    # drained checkout is captured and the stop holds.
     _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
     daemon = _start(run_daemon, runs_env)
     assert daemon.notify == "READY=1", daemon.output()
@@ -451,9 +469,9 @@ def test_stop_waits_for_a_daemon_run_that_ignores_cancel(
         stop_result, payload = _cli_payload(
             runs_env, _run_id_args(runs_env, "stop", run_id)
         )
-        assert stop_result.returncode == 1, _cli_output(stop_result)
-        assert payload["error"] == "worker_timeout", payload
-        assert payload["state"] == "failed", payload
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+        assert payload["state"] == "stopped", payload
+        assert payload["snapshot_status"] == "verified", payload
         assert _wait_group_gone(pids) == [], pids
         assert daemon.proc.poll() is None, daemon.output()
     finally:
@@ -603,6 +621,11 @@ def test_create_that_reserved_under_a_stopping_daemon_is_run_by_the_next(
     )
     try:
         _wait_for_observer_line(observer, {"fault": "hold_after_reprobe"})
+        # The create holds the store's write lock from here until the release,
+        # and the daemon reads the store on every poll. Wait past a few polls,
+        # so the stop that follows is certain to meet that lock rather than
+        # meeting it only when host load stretches this window.
+        time.sleep(3 * POLL_INTERVAL_SECONDS)
         assert daemon.stop() == 0, daemon.output()
         release.touch()
         created = _finish_cli(creator)
@@ -655,7 +678,10 @@ def test_create_wait_reports_daemon_loss(runs_env: LocalRunsEnv, run_daemon) -> 
         assert payload["revision_sha"] is None, payload
         # The whole run, as a later show reports it: nothing settled it.
         _, shown = _cli_payload(runs_env, _run_id_args(runs_env, "show", run_id))
-        run_fields = {key: value for key, value in shown.items() if key != "events"}
+        run_row_only = ("events", "turns", "last_verified_revision")
+        run_fields = {
+            key: value for key, value in shown.items() if key not in run_row_only
+        }
         assert {key: payload.get(key) for key in run_fields} == run_fields, payload
     finally:
         if creator is not None and creator.poll() is None:
@@ -663,7 +689,9 @@ def test_create_wait_reports_daemon_loss(runs_env: LocalRunsEnv, run_daemon) -> 
         _kill_leftover_group(pids)
 
 
-@pytest.mark.parametrize("version", [0, 2])
+@pytest.mark.parametrize(
+    "version", [0, 3], ids=["version_zero_with_tables", "unknown_version"]
+)
 def test_store_refuses_unknown_schema_version(
     runs_env: LocalRunsEnv, run_daemon, version: int
 ) -> None:
@@ -762,7 +790,7 @@ def test_store_refuses_an_unknown_schema_version_after_recovering_its_wal(
     runs_env.state_dir.mkdir(mode=0o700)
     db_path = runs_env.state_dir / "runs.sqlite3"
     wal_path = db_path.with_name(f"{db_path.name}-wal")
-    _plant_store_with_hot_wal(tmp_path / "seed", db_path, version=2)
+    _plant_store_with_hot_wal(tmp_path / "seed", db_path, version=SCHEMA_VERSION + 1)
     before, wal_before = db_path.read_bytes(), wal_path.read_bytes()
 
     observer = tmp_path / "readonly-recovery.jsonl"
@@ -804,8 +832,15 @@ def test_store_refuses_a_schema_version_its_wal_alone_carries(
     runs_env.state_dir.mkdir(mode=0o700)
     db_path = runs_env.state_dir / "runs.sqlite3"
     wal_path = db_path.with_name(f"{db_path.name}-wal")
-    _plant_store_with_hot_wal(tmp_path / "seed", db_path, version=1, logged_version=2)
-    assert _header_schema_version(db_path) == 1, "the header must still read 1"
+    _plant_store_with_hot_wal(
+        tmp_path / "seed",
+        db_path,
+        version=SCHEMA_VERSION,
+        logged_version=SCHEMA_VERSION + 1,
+    )
+    assert _header_schema_version(db_path) == SCHEMA_VERSION, (
+        "the header must still read the version this romper reads"
+    )
     before, wal_before = db_path.read_bytes(), wal_path.read_bytes()
 
     observer = tmp_path / "readonly-recovery.jsonl"
@@ -885,10 +920,12 @@ def _append_page_one_frame(
 def _plant_v1_store_whose_log_names_v2(
     runs_env: LocalRunsEnv, seed_dir: Path, shape: str
 ) -> None:
-    """A version 1 runs database romper made, whose write-ahead log carries
-    a page one naming version 2 that no committed transaction holds: written
-    and never committed, or committed and then overwritten by a later commit
-    of version 1."""
+    """A runs database romper made, at the version it reads, whose write-ahead
+    log carries a page one naming the next version that no committed
+    transaction holds: written and never committed, or committed and then
+    overwritten by a later commit of the current version. (3B wrote this with
+    versions 1 and 2; with 3C's schema they are 2 and 3.)"""
+    _build_store(runs_env)
     with _held_daemon_lock(runs_env):
         created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-WAL-SHAPE"))
     assert created.returncode == 0, _cli_output(created)
@@ -901,8 +938,8 @@ def _plant_v1_store_whose_log_names_v2(
     try:
         reader.execute("SELECT COUNT(*) FROM runs").fetchone()
         if shape == "superseded":
-            writer.execute("PRAGMA user_version = 2")
-        writer.execute("PRAGMA user_version = 1")
+            writer.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+        writer.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         writer.close()
         if shape == "uncommitted":
             # The same frame with a commit mark is a committed version 2, so
@@ -915,15 +952,22 @@ def _plant_v1_store_whose_log_names_v2(
                 )
             control_db = control / seed.name
             _append_page_one_frame(
-                control.joinpath(f"{seed.name}-wal"), control_db, version=2, commit=True
+                control.joinpath(f"{seed.name}-wal"),
+                control_db,
+                version=SCHEMA_VERSION + 1,
+                commit=True,
             )
             check = sqlite3.connect(f"{control_db.as_uri()}?mode=ro", uri=True)
             try:
-                assert check.execute("PRAGMA user_version").fetchone()[0] == 2
+                version = check.execute("PRAGMA user_version").fetchone()[0]
+                assert version == SCHEMA_VERSION + 1
             finally:
                 check.close()
             _append_page_one_frame(
-                seed.with_name(f"{seed.name}-wal"), seed, version=2, commit=False
+                seed.with_name(f"{seed.name}-wal"),
+                seed,
+                version=SCHEMA_VERSION + 1,
+                commit=False,
             )
         # The reader holds the log open, so the writer's close left it there.
         for suffix in ("", "-wal"):
@@ -939,9 +983,9 @@ def test_store_opens_a_v1_store_whose_log_names_v2_in_no_commit(
     runs_env: LocalRunsEnv, tmp_path: Path, shape: str
 ) -> None:
     """Q7 refuses the version the last committed transaction holds, not a
-    page the log carries. A version 2 page one that no commit holds leaves a
-    version 1 store, which a read that must rebuild the log index first, and
-    a create, both open."""
+    page the log carries. A next-version page one that no commit holds leaves
+    a store at the current version, which a read that must rebuild the log
+    index first, and a create, both open."""
     _plant_v1_store_whose_log_names_v2(runs_env, tmp_path / "seed", shape)
 
     observer = tmp_path / "readonly-recovery.jsonl"
@@ -973,7 +1017,9 @@ def test_store_opens_a_committed_v1_over_a_v2_header_after_recovering_its_wal(
     """Q7 refuses the version the last committed transaction holds, not the
     one a checkpoint left in the header. A header that names version 2 under
     a committed version 1 in the log is a version 1 store, which a read that
-    must rebuild the log index first opens."""
+    must rebuild the log index first opens. (Versions 2 and 3 with 3C's
+    schema.)"""
+    _build_store(runs_env)
     with _held_daemon_lock(runs_env):
         created = runs_env.run_cli(*_create_args(runs_env, "SYNTHETIC-WAL-HEADER-V2"))
     assert created.returncode == 0, _cli_output(created)
@@ -983,7 +1029,7 @@ def test_store_opens_a_committed_v1_over_a_v2_header_after_recovering_its_wal(
     seed.write_bytes(database.read_bytes())
     checkpointed = sqlite3.connect(seed)
     try:
-        checkpointed.execute("PRAGMA user_version = 2")
+        checkpointed.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
         checkpointed.commit()
     finally:
         # The last connection's close checkpoints version 2 into the header.
@@ -992,7 +1038,7 @@ def test_store_opens_a_committed_v1_over_a_v2_header_after_recovering_its_wal(
     writer = sqlite3.connect(seed, isolation_level=None)
     try:
         reader.execute("SELECT COUNT(*) FROM runs").fetchone()
-        writer.execute("PRAGMA user_version = 1")
+        writer.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         writer.close()
         # The reader holds the log open, so the writer's close left it there.
         for suffix in ("", "-wal"):
@@ -1001,7 +1047,9 @@ def test_store_opens_a_committed_v1_over_a_v2_header_after_recovering_its_wal(
             target.chmod(0o600)
     finally:
         reader.close()
-    assert _header_schema_version(database) == 2, "the header must still read 2"
+    assert _header_schema_version(database) == SCHEMA_VERSION + 1, (
+        "the header must still read the next version"
+    )
 
     observer = tmp_path / "readonly-recovery.jsonl"
     listed = subprocess.run(
@@ -1071,10 +1119,10 @@ def test_daemon_starts_when_another_writer_creates_the_schema_first(
         runs_env,
         launcher=_fault_launcher("schema_race", observer, runs_env.local_root),
     )
-    # The other writer committed schema version 1 right after this daemon
-    # read the version of the new, empty store.
+    # The other writer committed the current schema version right after this
+    # daemon read the version of the new, empty store.
     assert _observer_lines(observer) == [
-        {"fault": "schema_race", "committed_version": 1}
+        {"fault": "schema_race", "committed_version": 2}
     ], daemon.output()
     assert daemon.notify == "READY=1", daemon.output()
 

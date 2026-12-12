@@ -16,6 +16,31 @@ def _append_observer_line(observer_path: Path, payload: dict[str, object]) -> No
         os.fsync(handle.fileno())
 
 
+def _install_frame_observer(frames_path: Path) -> None:
+    """Record one line per JSON-RPC frame, with the direction it travelled. The
+    protocol test reads them back and checks each frame against the pinned
+    schema, so it needs no Codex binary. Frames go to their own file: the
+    launch observer's callers compare its lines one by one."""
+    from romper.runs import codex as codex_mod
+
+    original_send = codex_mod._send_frame
+
+    def wrapped_send(proc: object, payload: dict[str, object]) -> None:
+        _append_observer_line(frames_path, {"direction": "to_worker", "frame": payload})
+        original_send(proc, payload)
+
+    codex_mod._send_frame = wrapped_send
+
+    original_parse = codex_mod._parse_frame
+
+    def wrapped_parse(raw_line: bytes) -> dict[str, object]:
+        frame = original_parse(raw_line)
+        _append_observer_line(frames_path, {"direction": "from_worker", "frame": frame})
+        return frame
+
+    codex_mod._parse_frame = wrapped_parse
+
+
 def _install_fixture_observer(observer_path: Path) -> None:
     """Record one line per worker launch: its worktree, its home, the argv the
     session really ran, and the PID it started. In the sandbox that PID is the
@@ -23,7 +48,7 @@ def _install_fixture_observer(observer_path: Path) -> None:
     sandbox PID namespace."""
     from romper.runs import codex as codex_mod
 
-    original_start = codex_mod.CodexFixtureSession.start
+    original_start = codex_mod.CodexSession.start
 
     def wrapped_start(*args: object, **kwargs: object) -> object:
         session = original_start(*args, **kwargs)
@@ -39,7 +64,7 @@ def _install_fixture_observer(observer_path: Path) -> None:
         )
         return session
 
-    codex_mod.CodexFixtureSession.start = wrapped_start
+    codex_mod.CodexSession.start = wrapped_start
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -53,6 +78,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--observer", type=Path, required=True)
     parser.add_argument("--romper-bin", type=Path, required=True)
+    parser.add_argument("--frames", type=Path)
     parsed = parser.parse_args(driver_argv)
 
     if not parsed.romper_bin.is_file() or not os.access(parsed.romper_bin, os.X_OK):
@@ -61,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     _install_fixture_observer(parsed.observer)
+    if parsed.frames is not None:
+        _install_frame_observer(parsed.frames)
     sys.argv = [str(parsed.romper_bin), *cli_argv]
     runpy.run_path(str(parsed.romper_bin), run_name="__main__")
     return 0

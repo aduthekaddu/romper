@@ -184,12 +184,14 @@ def test_events_refuses_bad_cursor_limit_and_unknown_run(
     runs_env = unserved_runs_env
     # Contract: a bad --after-seq exits 1 with invalid_cursor, a --limit
     # outside 1 to 1000 with invalid_limit, and an unknown run with
-    # run_not_found. No refusal prints events or writes a file: an empty root
-    # gets no database, and a used root keeps its audit log byte for byte.
+    # run_not_found. A root whose daemon has not built the store yet has no
+    # run to report, so it refuses with store_unavailable. No refusal prints
+    # events or writes a file: an empty root gets no database, and a used root
+    # keeps its audit log byte for byte.
     unknown_run = "0123456789abcdef"
     empty = _events(runs_env, unknown_run)
     assert empty.returncode == 1, _cli_output(empty)
-    assert json.loads(empty.stdout)["error"] == "run_not_found", empty.stdout
+    assert json.loads(empty.stdout)["error"] == "store_unavailable", empty.stdout
     assert not runs_env.state_dir.exists()
 
     run_id = _quiet_completed_run(runs_env, run_daemon, "SYNTHETIC-EVENTS-REFUSALS")

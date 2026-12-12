@@ -569,14 +569,18 @@ def test_create_show_completes_with_trusted_snapshot(
     worktree_entries = sorted(
         path.name for path in expected_worktree.iterdir() if path.name != ".git"
     )
-    assert worktree_entries == ["README.md", "fixture-output.txt"]
+    assert worktree_entries == ["README.md", "fixture-output.txt", FIXTURE_TURNS_FILE]
     worktree_status = _run_git(
         expected_worktree,
         "status",
         "--porcelain",
         ceiling=runs_env.local_root,
     ).stdout.splitlines()
-    assert set(worktree_status) == {" M README.md", "?? fixture-output.txt"}
+    assert set(worktree_status) == {
+        " M README.md",
+        "?? fixture-output.txt",
+        f"?? {FIXTURE_TURNS_FILE}",
+    }
     assert (
         _run_git(
             expected_worktree,
@@ -637,7 +641,7 @@ def test_create_show_completes_with_trusted_snapshot(
         "--name-only",
         "-r",
         tree_sha,
-    ).splitlines() == ["README.md", "fixture-output.txt"]
+    ).splitlines() == ["README.md", "fixture-output.txt", FIXTURE_TURNS_FILE]
     assert _git_store(
         runs_env,
         snapshots_git,
@@ -648,7 +652,11 @@ def test_create_show_completes_with_trusted_snapshot(
         "-r",
         runs_env.base_sha,
         revision_sha,
-    ).splitlines() == ["M\tREADME.md", "A\tfixture-output.txt"]
+    ).splitlines() == [
+        "M\tREADME.md",
+        "A\tfixture-output.txt",
+        f"A\t{FIXTURE_TURNS_FILE}",
+    ]
     assert (
         _run_git_bytes(
             runs_env.local_root,
@@ -1101,6 +1109,8 @@ def test_create_refuses_linked_scratch_checkout(
 
 FAULT_DRIVER_SCRIPT = Path(__file__).resolve().with_name("_runs_cli_fault_driver.py")
 POST_WORKER_FIFO_NAME = "fixture-post-worker.fifo"
+# What each turn's worker records about itself in its checkout.
+FIXTURE_TURNS_FILE = "fixture-turns.jsonl"
 
 
 def _fault_launcher(
@@ -1374,7 +1384,7 @@ def test_failed_settlement_does_not_publish_snapshot(
     worktree_entries = sorted(
         path.name for path in expected_worktree.iterdir() if path.name != ".git"
     )
-    assert worktree_entries == ["README.md", "fixture-output.txt"]
+    assert worktree_entries == ["README.md", "fixture-output.txt", FIXTURE_TURNS_FILE]
 
     snapshots_git = run_dir / "snapshots.git"
     assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
@@ -1426,7 +1436,7 @@ def test_failed_settlement_does_not_publish_snapshot(
         "--name-only",
         "-r",
         captured_tree_sha,
-    ).splitlines() == ["README.md", "fixture-output.txt"]
+    ).splitlines() == ["README.md", "fixture-output.txt", FIXTURE_TURNS_FILE]
     assert (
         _run_git_bytes(
             runs_env.local_root,
@@ -1552,6 +1562,7 @@ def test_capture_refuses_fixture_fifo_after_worker(
         "README.md",
         "fixture-output.txt",
         POST_WORKER_FIFO_NAME,
+        FIXTURE_TURNS_FILE,
     ]
 
     event_times = _assert_failed_run_readbacks(
@@ -1785,6 +1796,7 @@ def test_show_uses_coherent_read_snapshot(
     ]
     assert "run.finished" not in running_event_types
     assert running_events[2].get("payload") == {
+        "turn_seq": 1,
         "delivery": "initial",
         "prompt": _prompt_digest(prompt),
     }
@@ -1829,9 +1841,12 @@ def test_show_uses_coherent_read_snapshot(
     assert completed_events[-1].get("type") == "run.finished"
     assert completed_events[-1].get("payload") == {
         "status": "completed",
+        "turn_seq": 1,
+        "cancelled_turns": [],
         "snapshot_status": "verified",
         "revision_sha": revision_sha,
         "tree_sha": tree_sha,
+        "events_dropped": 0,
     }
     completed_event_times = [
         _parse_utc(event.get("created_at")) for event in completed_events
@@ -1890,7 +1905,7 @@ def test_show_uses_coherent_read_snapshot(
     assert output_bytes.strip()
     assert sorted(
         path.name for path in expected_worktree.iterdir() if path.name != ".git"
-    ) == ["README.md", "fixture-output.txt"]
+    ) == ["README.md", "fixture-output.txt", FIXTURE_TURNS_FILE]
 
     snapshots_git = run_dir / "snapshots.git"
     assert snapshots_git.is_dir() and not snapshots_git.is_symlink()
@@ -1935,7 +1950,11 @@ def test_show_uses_coherent_read_snapshot(
         "-r",
         runs_env.base_sha,
         revision_sha,
-    ).splitlines() == ["M\tREADME.md", "A\tfixture-output.txt"]
+    ).splitlines() == [
+        "M\tREADME.md",
+        "A\tfixture-output.txt",
+        f"A\t{FIXTURE_TURNS_FILE}",
+    ]
     assert (
         _run_git_bytes(
             runs_env.local_root,
@@ -2234,14 +2253,18 @@ def test_create_idempotency_replay_and_conflict(
     assert "file.changed" in event_types[3:-1]
     assert "message.assistant" in event_types[3:-1]
     assert json.loads(str(event_rows[2]["payload_json"])) == {
+        "turn_seq": 1,
         "delivery": "initial",
         "prompt": first_digest,
     }
     assert json.loads(str(event_rows[-1]["payload_json"])) == {
         "status": "completed",
+        "turn_seq": 1,
+        "cancelled_turns": [],
         "snapshot_status": "verified",
         "revision_sha": revision_sha,
         "tree_sha": tree_sha,
+        "events_dropped": 0,
     }
     event_times = [_parse_utc(row["created_at"]) for row in event_rows]
     assert event_times == sorted(event_times)
@@ -2273,11 +2296,19 @@ def test_create_idempotency_replay_and_conflict(
         "-r",
         runs_env.base_sha,
         revision_sha,
-    ).splitlines() == ["M\tREADME.md", "A\tfixture-output.txt"]
+    ).splitlines() == [
+        "M\tREADME.md",
+        "A\tfixture-output.txt",
+        f"A\t{FIXTURE_TURNS_FILE}",
+    ]
     assert state_before["run_dirs"] == [run_id]
     assert state_before["worktrees"] == [expected_worktree]
     assert state_before["snapshots_stores"] == [snapshots_git]
-    assert state_before["worktree_entries"] == ["README.md", "fixture-output.txt"]
+    assert state_before["worktree_entries"] == [
+        "README.md",
+        "fixture-output.txt",
+        FIXTURE_TURNS_FILE,
+    ]
     readme_bytes = state_before["readme_bytes"]
     output_bytes = state_before["output_bytes"]
     assert isinstance(readme_bytes, bytes)
@@ -3453,9 +3484,12 @@ def test_local_lifecycle_review_stop_drains_fixture_and_child_before_snapshot(
     assert events[-1].get("type") == "run.finished"
     assert events[-1].get("payload") == {
         "status": "stopped",
+        "turn_seq": 1,
+        "cancelled_turns": [],
         "snapshot_status": "verified",
         "revision_sha": revision_sha,
         "tree_sha": tree_sha,
+        "events_dropped": 0,
     }
 
     db_path = runs_env.state_dir / "runs.sqlite3"
@@ -3685,6 +3719,8 @@ def test_stop_during_starting_settles_the_run_and_its_create(
     assert event_types[-1] == "run.finished"
     assert events[-1].get("payload") == {
         "status": "stopped",
+        "turn_seq": 1,
+        "cancelled_turns": [],
         "snapshot_status": "verified",
         "revision_sha": revision_sha,
         "tree_sha": tree_sha,
@@ -3766,13 +3802,20 @@ def _list_json(runs_env: LocalRunsEnv, *args: str) -> dict[str, object]:
     return json.loads(listed.stdout)
 
 
-def _shown_without_events(runs_env: LocalRunsEnv, run_id: str) -> dict[str, object]:
+# What `show` reports beyond the run's own row. `list` and a refusal that
+# knows the run report the row alone, so a comparison with either drops these.
+SHOW_ONLY_FIELDS = ("events", "turns", "last_verified_revision")
+
+
+def _shown_run_row(runs_env: LocalRunsEnv, run_id: str) -> dict[str, object]:
+    """A run as `show` reports its own row, without what only `show` adds."""
     shown = runs_env.run_cli(
         "run", "show", run_id, "--local-root", str(runs_env.local_root), "--json"
     )
     assert shown.returncode == 0, _cli_output(shown)
     payload = json.loads(shown.stdout)
-    del payload["events"]
+    for field in SHOW_ONLY_FIELDS:
+        del payload[field]
     return payload
 
 
@@ -3869,9 +3912,7 @@ def test_list_reports_runs_newest_first_with_filters_and_writes_nothing(
     for result in (listed, by_state, other_state, by_repo, as_text):
         assert result.returncode == 0, _cli_output(result)
 
-    expected = [
-        _shown_without_events(runs_env, run_id) for run_id in (second_id, first_id)
-    ]
+    expected = [_shown_run_row(runs_env, run_id) for run_id in (second_id, first_id)]
     assert expected[0]["created_at"] > expected[1]["created_at"]
 
     assert json.loads(listed.stdout) == {"runs": expected}
@@ -3890,10 +3931,11 @@ def test_list_on_empty_root_and_refusals_create_no_state(
     # A run daemon serving this root would create the state this test
     # checks is absent, so no daemon runs here.
     runs_env = unserved_runs_env
-    # Contract: with no database yet, list prints {"runs": []} and creates no
-    # state, database, or audit log. An unknown --state is an argparse usage
-    # error (exit 2). --repo needs --config, and a slug the config does not
-    # approve is refused with repo_not_allowed. None of these write a file.
+    # Contract: with no database yet, list refuses with store_unavailable and
+    # creates no state, database, or audit log, because only this root's run
+    # daemon builds the store. An unknown --state is an argparse usage error
+    # (exit 2). --repo needs --config, and a slug the config does not approve
+    # is refused with repo_not_allowed. None of these write a file.
     before = _file_tree_state(runs_env.local_root)
 
     empty = _list_runs(runs_env, "--json")
@@ -3908,8 +3950,8 @@ def test_list_on_empty_root_and_refusals_create_no_state(
     )
     no_config = _list_runs(runs_env, "--repo", "scratch", "--json")
 
-    assert empty.returncode == 0, _cli_output(empty)
-    assert json.loads(empty.stdout) == {"runs": []}
+    assert empty.returncode == 1, _cli_output(empty)
+    assert json.loads(empty.stdout).get("error") == "store_unavailable", empty.stdout
 
     assert bad_state.returncode == 2, _cli_output(bad_state)
     assert bad_state.stdout == ""
@@ -3991,7 +4033,7 @@ def test_list_filters_by_repo_and_state_together(
         for result in (scratch_completed, other_completed, scratch_failed)
     )
     entries = {
-        run_id: _shown_without_events(runs_env, run_id)
+        run_id: _shown_run_row(runs_env, run_id)
         for run_id in (s_done, o_done, s_failed)
     }
     assert [
@@ -4021,15 +4063,16 @@ def test_list_filters_by_repo_and_state_together(
         }, args
 
 
-def test_list_on_database_without_tables_lists_nothing(
+def test_list_on_database_without_tables_is_refused(
     unserved_runs_env: LocalRunsEnv,
 ) -> None:
     # A run daemon serving this root would create the state this test
     # checks is absent, so no daemon runs here.
     runs_env = unserved_runs_env
-    # Contract: a writer creates the database file before its first schema
-    # transaction. If it stops in between, list on that empty file prints no
-    # runs, exits 0, and changes no file.
+    # Contract: the daemon's prepare step creates the database file before it
+    # builds the schema. If it stops in between, the file holds no schema and
+    # no version, so every reader refuses it with store_unavailable and only
+    # the daemon's next start builds it. Nothing on disk changes.
     runs_env.state_dir.mkdir(mode=0o700)
     runs_env.state_dir.chmod(0o700)
     db_path = runs_env.state_dir / "runs.sqlite3"
@@ -4040,10 +4083,13 @@ def test_list_on_database_without_tables_lists_nothing(
     as_json = _list_runs(runs_env, "--json")
     as_text = _list_runs(runs_env)
 
-    assert as_json.returncode == 0, _cli_output(as_json)
-    assert json.loads(as_json.stdout) == {"runs": []}
-    assert as_text.returncode == 0, _cli_output(as_text)
-    assert (as_text.stdout, as_text.stderr) == ("", "")
+    assert as_json.returncode == 1, _cli_output(as_json)
+    assert json.loads(as_json.stdout).get("error") == "store_unavailable", (
+        as_json.stdout
+    )
+    assert as_text.returncode == 1, _cli_output(as_text)
+    assert as_text.stdout == ""
+    assert "schema version 0" in as_text.stderr, as_text.stderr
     assert _file_tree_state(runs_env.local_root) == before
 
 
@@ -4170,6 +4216,15 @@ def _start_background_run(runs_env: LocalRunsEnv, prompt: str, *extra: str) -> s
     return run_id
 
 
+def _turn_reasons(shown: dict[str, object]) -> list[tuple[object, object]]:
+    """Each turn's state and why. A run carries no reason of its own, so this
+    is what names the code a run settled for."""
+    turns = shown.get("turns")
+    if not isinstance(turns, list):
+        return []
+    return [(turn.get("state"), turn.get("reason")) for turn in turns]
+
+
 def _wait_for_run_state(
     runs_env: LocalRunsEnv,
     run_id: str,
@@ -4185,7 +4240,7 @@ def _wait_for_run_state(
             return payload
         assert time.monotonic() < deadline, (
             f"run {run_id} stayed {payload.get('state')!r}, expected one of "
-            f"{sorted(states)}"
+            f"{sorted(states)}; its turns are {_turn_reasons(payload)}"
         )
         time.sleep(0.1)
 
@@ -4387,15 +4442,18 @@ def test_stop_fails_closed_on_unsafe_worktree_entry(
 
 def test_stop_unknown_or_invalid_run_id_creates_no_database(
     unserved_runs_env: LocalRunsEnv,
+    run_daemon,
 ) -> None:
-    # A run daemon serving this root would create the state this test
-    # checks is absent, so no daemon runs here.
+    # Contract: a root whose daemon has not built the store yet has no run to
+    # stop, so stop refuses with store_unavailable and builds nothing; an
+    # invalid id is refused before the store is opened at all. Once the
+    # daemon has built the store, an unknown id is run_not_found.
     runs_env = unserved_runs_env
     unknown, unknown_payload = _cli_payload(
         runs_env, _run_id_args(runs_env, "stop", "0123456789abcdef")
     )
     assert unknown.returncode == 1, _cli_output(unknown)
-    assert unknown_payload.get("error") == "run_not_found", unknown_payload
+    assert unknown_payload.get("error") == "store_unavailable", unknown_payload
 
     invalid, invalid_payload = _cli_payload(
         runs_env, _run_id_args(runs_env, "stop", "../escape")
@@ -4405,6 +4463,14 @@ def test_stop_unknown_or_invalid_run_id_creates_no_database(
 
     assert not (runs_env.state_dir / "runs.sqlite3").exists()
     assert not (runs_env.state_dir / "runs").exists()
+
+    daemon = run_daemon(runs_env.local_root, runs_env.config_path)
+    assert daemon.notify == "READY=1", daemon.output()
+    served, served_payload = _cli_payload(
+        runs_env, _run_id_args(runs_env, "stop", "0123456789abcdef")
+    )
+    assert served.returncode == 1, _cli_output(served)
+    assert served_payload.get("error") == "run_not_found", served_payload
 
 
 STUBBORN_HOLD = "stubborn\n"
@@ -4423,9 +4489,11 @@ def test_stop_kills_held_fixture_group_that_ignores_cancel(
         stop_result, stop_payload = _cli_payload(
             runs_env, _run_id_args(runs_env, "stop", run_id)
         )
-        assert stop_result.returncode == 1, _cli_output(stop_result)
-        assert stop_payload.get("error") == "worker_timeout", stop_payload
-        assert stop_payload.get("state") == "failed", stop_payload
+        # Stopping a worker that ignored the interrupt is an exit romper
+        # caused, so the drained checkout is captured and the stop holds.
+        assert stop_result.returncode == 0, _cli_output(stop_result)
+        assert stop_payload.get("state") == "stopped", stop_payload
+        assert stop_payload.get("snapshot_status") == "verified", stop_payload
         assert _wait_group_gone(pids) == [], (
             f"fixture group {pids} survived stop of run {run_id}"
         )
@@ -4440,7 +4508,12 @@ def test_create_wait_reports_the_fixture_timeout_that_kills_the_group(
     tmp_path: Path,
 ) -> None:
     """A held turn that ignores cancel reaches the run thread's fixture
-    timeout: the group is killed, the run fails, and create --wait reports it."""
+    timeout: the group is killed, the run fails, and create --wait reports it.
+
+    The timeout is a failure the driver found while the turn ran, so the
+    ranking settles it with the checkout the killed worker left: the run
+    reports `worker_timeout` and stays resumable from that revision (rank 2
+    of the settle ranking)."""
     runs_env = unserved_runs_env
     _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
     observer = tmp_path / "short-fixture-timeout.jsonl"
@@ -4461,9 +4534,9 @@ def test_create_wait_reports_the_fixture_timeout_that_kills_the_group(
         assert result.returncode == 1, _cli_output(result)
         assert payload.get("error") == "worker_timeout", payload
         assert payload.get("state") == "failed", payload
-        assert payload.get("snapshot_status") == "failed", payload
-        assert payload.get("resumable") is False, payload
-        assert payload.get("revision_sha") is None, payload
+        assert payload.get("snapshot_status") == "verified", payload
+        assert payload.get("resumable") is True, payload
+        assert SHA40_RE.fullmatch(str(payload.get("revision_sha"))), payload
         run_id = payload.get("run_id")
         assert isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id), payload
         pids = _wait_for_hold_ready(runs_env, run_id, timeout=0.0)

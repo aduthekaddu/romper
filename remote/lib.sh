@@ -126,8 +126,8 @@ cleanup_etc() {
   rm -f "$ETC/romper.toml" "$ETC/romper.env" "$ETC/nftables.nft" \
     "$ETC/cloudflare.json" "$ETC/tailscale.json" \
     "$ETC/secrets/cloudflare-api-token" "$ETC/secrets/tunnel-token" \
-    "$ETC/secrets/tailscale-auth-key"
-  rmdir "$ETC/secrets" "$ETC" 2>/dev/null || true
+    "$ETC/secrets/tailscale-auth-key" "$ETC/secrets/runs/codex.json"
+  rmdir "$ETC/secrets/runs" "$ETC/secrets" "$ETC" 2>/dev/null || true
   if [[ -e $ETC || -L $ETC ]]; then
     log "Kept $ETC"
     while IFS= read -r path; do log "Kept $path"; done < <(find "$ETC" -mindepth 1 -print)

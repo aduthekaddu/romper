@@ -110,4 +110,20 @@ jobs:
           # a green run proves the sandbox tests ran. The skip list says which
           # tests this runner skipped and why.
           echo "PYTEST_ADDOPTS=-rs" >> "$GITHUB_ENV"
+      # A sandboxed worker's only way out is the egress helper a romper host
+      # installs, so the tests of what it carries, and of what a worker still
+      # cannot reach through it, need the same package here.
+      - name: Install the run egress helper
+        if: runner.environment == 'github-hosted'
+        run: |
+          if ! command -v slirp4netns >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends slirp4netns
+          fi
+          slirp4netns --version
+          # The helper is used at the path a romper host installs it at, which
+          # is where the package puts it and the one path Ubuntu's own
+          # AppArmor profile grants user namespaces to.
+          test -x /usr/bin/slirp4netns
+          echo "ROMPER_REQUIRE_EGRESS=1" >> "$GITHUB_ENV"
       - run: make check

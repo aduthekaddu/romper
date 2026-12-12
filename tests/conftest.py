@@ -292,7 +292,12 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
         *,
         launcher: Sequence[str] = (),
         expect_ready: bool = True,
+        host: bool = False,
     ) -> RunDaemon:
+        """With expect_ready off, return as soon as the process is started: a
+        test whose fault gate holds the daemon before it reports readiness
+        would otherwise spend the whole ready timeout waiting for a message
+        that cannot arrive yet."""
         name = str(len(started))
         notify_path = work / f"{name}.sock"
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -306,10 +311,11 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
                     *(launcher or [romper_executable()]),
                     "run",
                     "daemon",
-                    "--config",
-                    str(config),
-                    "--local-root",
-                    str(local_root),
+                    *(
+                        []
+                        if host
+                        else ["--config", str(config), "--local-root", str(local_root)]
+                    ),
                     "--json",
                 ],
                 cwd=local_root,
@@ -321,9 +327,6 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
         daemon = RunDaemon(proc, None, Path(out.name), Path(err.name), sock)
         started.append((daemon, local_root))
         if not expect_ready:
-            # A test that holds this daemon before it can report anything
-            # reads the socket itself, rather than waiting for a message it
-            # has arranged never to come.
             return daemon
         deadline = time.monotonic() + READY_TIMEOUT_SECONDS
         while time.monotonic() < deadline:

@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from romper import catalog
+from romper.runs.launcher import CODEX_CODE_MODE_HOST
 
 ROOT = Path(__file__).resolve().parent.parent
 SHA = "a" * 64
@@ -84,6 +85,26 @@ def test_romper_ships_each_apparmor_profile_a_build_uses():
             assert f"profile {recipe.apparmor} /opt/romper/apps/{recipe.id}/" in (
                 profile.read_text()
             )
+
+
+def test_codex_pins_the_code_mode_host_beside_its_binary():
+    """The Codex an agent runs commands through needs a second executable,
+    which it looks for next to its own binary, so the catalog installs it from
+    the same pinned release under the name the binary looks for.
+
+    It is run by the run account, which holds no supplementary group at all,
+    so everyone may run it; nothing on romper's PATH has to reach it and it
+    creates no user namespace, so it needs neither a link nor a profile.
+    """
+    recipe = catalog.load(ROOT / "catalog")["codex"]
+    extras = {extra.path: extra for extra in recipe.extras}
+    assert CODEX_CODE_MODE_HOST in extras, sorted(extras)
+    host = extras[CODEX_CODE_MODE_HOST]
+    assert host.member == f"{CODEX_CODE_MODE_HOST}-x86_64-unknown-linux-musl"
+    release = recipe.source.download.url.rsplit("/", 1)[0]
+    assert host.download.url == f"{release}/{host.member}.tar.gz"
+    assert host.mode == 0o755 and host.group == "root"
+    assert host.link is None and host.apparmor is None
 
 
 def test_every_romper_icon_exists():

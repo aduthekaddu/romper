@@ -14,32 +14,62 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from romper.runs import (
-    MAX_IDEMPOTENCY_KEY_LENGTH,
+    FIXTURE_WORKER,
+    THREAD_MISSING,
+    WORKERS,
     RunError,
-    valid_idempotency_key,
+    check_idempotency_key,
+    transitions,
+    usage,
     valid_sha40,
+    valid_thread_id,
 )
-from romper.runs.layout import DATABASE, RunsLayout
+from romper.runs.layout import DATABASE, RunsLayout, RunsMode
+from romper.runs.transitions import (
+    Control,
+    Delivery,
+    NewTurn,
+    Outcome,
+    Refusal,
+    RunState,
+    RunView,
+    SnapshotStatus,
+    SteerState,
+    SteerView,
+    TurnOutcome,
+    TurnState,
+    TurnView,
+)
+from romper.usage.model import COUNT_FIELDS, Counts
 
 WAL_SUFFIX = "-wal"
 DB_SIDECARS = (f"{DATABASE}{WAL_SUFFIX}", f"{DATABASE}-shm", f"{DATABASE}-journal")
+# The turn the daemon's driver owns: the active turn if the run has one,
+# else the lowest-seq queued turn. One definition, because a claim and
+# crash recovery have to mean the same turn.
+DRIVEN_TURN_SQL = """
+    SELECT turn_id FROM turns
+    WHERE run_id = runs.run_id
+      AND state IN ('running', 'interrupting', 'queued')
+    ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END, seq
+    LIMIT 1
+"""
 LOCAL_CLI_ACTOR = "local-cli"
 BUSY_TIMEOUT_MS = 10_000
 BUSY_RETRY_SECONDS = 10.0
-RUN_STATES = (
-    "queued",
-    "starting",
-    "running",
-    "stopping",
-    "completed",
-    "interrupted",
-    "stopped",
-    "failed",
+# The scrub step never blocks the daemon's poll loop: it retries on the next one.
+SCRUB_BUSY_TIMEOUT_MS = 100
+RUN_STATES = tuple(state.value for state in RunState)
+ACTIVE_RUN_STATES = frozenset(transitions.ACTIVE_RUN_STATES)
+# The states a turn ends in. A turn that reaches one is settled, and what it
+# cost goes to the outbox in the same transaction (D9).
+SETTLED_TURN_STATES = frozenset(TurnState) - frozenset(
+    {TurnState.QUEUED, *transitions.ACTIVE_TURN_STATES}
 )
-ACTIVE_RUN_STATES = frozenset({"queued", "starting", "running", "stopping"})
-SCHEMA_VERSION = 1
-# The only worker 3B runs. runs.worker has no CHECK, so 3C can add one.
-FIXTURE_WORKER = "fixture"
+SCHEMA_VERSION = 2
+# The turn columns that hold what this turn has cost, in the ledger's order.
+USAGE_COUNT_COLUMNS = tuple(f"usage_{field}" for field in COUNT_FIELDS)
+USAGE_DUE_SQL = "state = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 EVENTS_DEFAULT_LIMIT = 100
 EVENTS_MAX_LIMIT = 1000
@@ -63,7 +93,7 @@ CANONICAL_EVENT_TYPES = frozenset(
     }
 )
 
-SCHEMA_STATEMENTS = (
+SCHEMA_V1_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS runs (
         run_id TEXT PRIMARY KEY,
@@ -128,6 +158,103 @@ SCHEMA_STATEMENTS = (
     """,
 )
 
+# Every column schema v2 holds that v1's tables do not, in the order an
+# upgrade adds them. The migration adds the ones a store lacks rather than a
+# fixed list, so one path builds a fresh store, upgrades a v1 one, and heals
+# a v1 store built before a column of its own version existed: B19 added the
+# two scope columns to the v1 DDL without bumping the version.
+V2_COLUMNS = {
+    "runs": (("adapter_thread_id", "TEXT"),),
+    "turns": (
+        ("scope_unit", "TEXT"),
+        ("scope_invocation_id", "TEXT"),
+        ("delivery", "TEXT NOT NULL DEFAULT 'initial'"),
+        ("prompt", "TEXT"),
+        ("revision_sha", "TEXT"),
+        ("tree_sha", "TEXT"),
+        ("snapshot_status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ("reason", "TEXT"),
+        ("usage_state", "TEXT NOT NULL DEFAULT 'none'"),
+        ("usage_model", "TEXT"),
+        ("usage_input", "INTEGER"),
+        ("usage_output", "INTEGER"),
+        ("usage_cache_read", "INTEGER"),
+        ("usage_cache_write", "INTEGER"),
+    ),
+}
+
+V2_TABLE_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS steers (
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        seq INTEGER NOT NULL,
+        turn_id INTEGER NOT NULL REFERENCES turns(turn_id),
+        state TEXT NOT NULL,
+        prompt_length INTEGER NOT NULL,
+        prompt_sha256 TEXT NOT NULL,
+        prompt TEXT,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        settled_at TEXT,
+        PRIMARY KEY (run_id, seq)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS usage_outbox (
+        event_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        turn_id INTEGER NOT NULL UNIQUE REFERENCES turns(turn_id),
+        agent TEXT NOT NULL,
+        model TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        input INTEGER NOT NULL,
+        output INTEGER NOT NULL,
+        cache_read INTEGER NOT NULL,
+        cache_write INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        reason TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT,
+        delivered_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS message_keys (
+        actor TEXT NOT NULL,
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        key TEXT NOT NULL,
+        request_sha256 TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target_seq INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (actor, run_id, key)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS store_scrub (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        pending INTEGER NOT NULL
+    )
+    """,
+    "INSERT OR IGNORE INTO store_scrub (id, pending) VALUES (1, 0)",
+)
+
+# v1 kept the snapshot of its one turn on the run row. Each turn now owns its
+# own, so the upgrade copies the run's onto the turn it belongs to. A fresh
+# store holds no row, so the same statement changes nothing there.
+V2_BACKFILL = """
+    UPDATE turns SET
+        revision_sha = (
+            SELECT revision_sha FROM runs WHERE runs.run_id = turns.run_id
+        ),
+        tree_sha = (SELECT tree_sha FROM runs WHERE runs.run_id = turns.run_id),
+        snapshot_status = (
+            SELECT snapshot_status FROM runs WHERE runs.run_id = turns.run_id
+        )
+    WHERE revision_sha IS NULL AND tree_sha IS NULL
+"""
+
 
 @dataclass(frozen=True)
 class CreateRunResult:
@@ -136,6 +263,13 @@ class CreateRunResult:
     replayed_run: dict[str, object] | None = None
     # The new run as this transaction committed it.
     created_run: dict[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class DaemonWork:
+    queued_run_ids: list[str]
+    scrub_pending: int
+    usage_pending: bool
 
 
 @dataclass(frozen=True)
@@ -150,6 +284,16 @@ class RunClaim:
     base_sha: str
     created_at: str
     prompt_digest: dict[str, int | str]
+    # How this turn's input arrived. A resumed turn meets a checkout that is
+    # already there and a revision to check it against.
+    delivery: str = Delivery.INITIAL.value
+    # The raw input of a turn that waited in the store for a daemon.
+    prompt: str | None = None
+    # The worker thread this run's turns run on, once one accepted a turn.
+    thread_id: str | None = None
+    # The last revision this run verified, which a resumed turn resumes from.
+    revision_sha: str | None = None
+    tree_sha: str | None = None
 
 
 @dataclass(frozen=True)
@@ -158,10 +302,14 @@ class ActiveRun:
 
     run_id: str
     turn_id: int
+    turn_seq: int
     repo: str
     state: str
     worktree_ready: bool
     base_sha: str
+    # The revision the run's last verified turn left, which a later turn
+    # builds on. None while no turn has verified one.
+    revision_sha: str | None = None
     # The scope a host worker ran in, as the launch recorded it. A local run
     # has none, and a host run has none before its launch.
     scope_unit: str | None = None
@@ -178,8 +326,13 @@ def _whole_number_in(value: object, low: int, high: int) -> bool:
     return type(value) is int and low <= value <= high
 
 
-def _check_private_db_file(fd: int, state_fd: int, name: str) -> None:
-    info = os.fstat(fd)
+def _check_private_db_file(state_fd: int, name: str) -> None:
+    """Refuse a database this user does not hold as a private single-link
+    regular file. It reads the entry and never opens the file: closing any
+    descriptor on it drops every lock this process holds on it, including the
+    one SQLite holds for each live connection, and another process's last
+    close would then delete the log under them (#77)."""
+    info = os.lstat(name, dir_fd=state_fd)
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_uid != os.geteuid()
@@ -187,12 +340,22 @@ def _check_private_db_file(fd: int, state_fd: int, name: str) -> None:
         or info.st_nlink != 1
     ):
         raise OSError("runs database must be a private single-link regular file")
-    entry = os.lstat(name, dir_fd=state_fd)
-    if not stat.S_ISREG(entry.st_mode) or (entry.st_dev, entry.st_ino) != (
-        info.st_dev,
-        info.st_ino,
-    ):
-        raise OSError("runs database path changed while opening")
+
+
+def _create_db_file(state_fd: int, name: str) -> None:
+    """Create the database file when there is none. A file this call created
+    is a new one, so closing its descriptor drops no lock a connection
+    holds."""
+    try:
+        fd = os.open(
+            name,
+            os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=state_fd,
+        )
+    except FileExistsError:
+        return
+    os.close(fd)
 
 
 def _check_sidecar(state_fd: int, name: str) -> None:
@@ -217,8 +380,23 @@ def _needs_wal_recovery(error: sqlite3.OperationalError) -> bool:
     return getattr(error, "sqlite_errorname", "") == "SQLITE_READONLY_RECOVERY"
 
 
-def _open_read_tx(database: Path) -> sqlite3.Connection:
-    """Open one read-only transaction on the runs database."""
+def _truncate_wal(database: Path) -> bool:
+    """Checkpoint every frame of the WAL into the database and truncate it.
+    True only when nothing blocked it and no frame was left behind."""
+    conn = sqlite3.connect(database, timeout=10, isolation_level=None)
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {SCRUB_BUSY_TIMEOUT_MS}")
+        result = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+    return tuple(result) == (0, 0, 0)
+
+
+def _open_read_tx(database: Path, *, prepare: bool = False) -> sqlite3.Connection:
+    """Open one read-only transaction on the runs database. Only the prepare
+    step accepts a store it can still bring to this version."""
     conn = sqlite3.connect(
         f"{database.as_uri()}?mode=ro", uri=True, timeout=10, isolation_level=None
     )
@@ -227,7 +405,10 @@ def _open_read_tx(database: Path) -> sqlite3.Connection:
         conn.execute("PRAGMA query_only = ON")
         conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         conn.execute("BEGIN DEFERRED")
-        _schema_is_new(conn)
+        if prepare:
+            _require_preparable_version(conn)
+        else:
+            _require_current_version(conn)
         return conn
     except BaseException:
         conn.close()
@@ -251,7 +432,9 @@ def _recover_wal(database: Path) -> None:
         conn.close()
 
 
-def _open_committed_read_tx(database: Path) -> sqlite3.Connection:
+def _open_committed_read_tx(
+    database: Path, *, prepare: bool = False
+) -> sqlite3.Connection:
     """Open one read-only transaction on what the last commit holds, and
     refuse another schema version.
 
@@ -261,12 +444,12 @@ def _open_committed_read_tx(database: Path) -> sqlite3.Connection:
     first, so the version read is still the last commit's, never the header's.
     """
     try:
-        return _open_read_tx(database)
+        return _open_read_tx(database, prepare=prepare)
     except sqlite3.OperationalError as error:
         if not _needs_wal_recovery(error):
             raise
     _recover_wal(database)
-    return _open_read_tx(database)
+    return _open_read_tx(database, prepare=prepare)
 
 
 def _is_sqlite_busy(error: sqlite3.OperationalError) -> bool:
@@ -285,6 +468,9 @@ def _begin_write_tx(conn: sqlite3.Connection) -> None:
             if mode_row is None or str(mode_row[0]).lower() != "wal":
                 conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
+            # Prompt text lives in this file while a turn is queued, so the
+            # pages a clear frees are zeroed rather than left to be reused.
+            conn.execute("PRAGMA secure_delete = ON")
             conn.execute("BEGIN IMMEDIATE")
             return
         except sqlite3.OperationalError as error:
@@ -312,12 +498,7 @@ def _validate_idempotency_claim(
     idempotency_key: str,
     request_sha256: str | None,
 ) -> str:
-    if not valid_idempotency_key(idempotency_key):
-        raise RunError(
-            "invalid_idempotency_key",
-            f"idempotency key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} "
-            "printable non-whitespace ASCII characters",
-        )
+    check_idempotency_key(idempotency_key)
     if not isinstance(request_sha256, str) or not SHA256_HEX_RE.fullmatch(
         request_sha256
     ):
@@ -364,6 +545,77 @@ def _lookup_existing_claim(
     return _resolve_replayed_run(existing_run, expected_repo=repo)
 
 
+@dataclass(frozen=True)
+class MessageKey:
+    """A replayable request of one run: the caller's key and the digest of
+    what it asked for. The actor scopes the key, as the table's primary key
+    (actor, run_id, key) does."""
+
+    key: str
+    request_sha256: str
+    actor: str = LOCAL_CLI_ACTOR
+
+
+def _lookup_message_key(
+    conn: sqlite3.Connection, *, run_id: str, replay: MessageKey
+) -> int | None:
+    """The seq a replay of this request returns, or None when the key is new.
+
+    Every caller runs this inside its write transaction and before it reads
+    the transition's view, so a replay never re-applies a transition and
+    never refuses on the run's state. The digest separates the two outcomes a
+    stored key has: the same request replays, any other request is refused.
+    """
+    row = conn.execute(
+        """
+        SELECT request_sha256, action, target_seq
+        FROM message_keys
+        WHERE actor = ? AND run_id = ? AND key = ?
+        """,
+        (replay.actor, run_id, replay.key),
+    ).fetchone()
+    if row is None:
+        return None
+    if not hmac.compare_digest(str(row["request_sha256"]), replay.request_sha256):
+        raise RunError(
+            "idempotency_conflict",
+            f"idempotency key is already bound to a different {row['action']} "
+            f"request on run {run_id}",
+            run_id=run_id,
+        )
+    return int(row["target_seq"])
+
+
+def _insert_message_key(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    replay: MessageKey,
+    action: str,
+    target_seq: int,
+    created_at: str,
+) -> None:
+    """Bind the key to what this transaction applied, in that transaction, so
+    no stored key names a transition that was never written. The action is
+    part of the digest, so one key can only ever name one of them."""
+    conn.execute(
+        """
+        INSERT INTO message_keys (
+            actor, run_id, key, request_sha256, action, target_seq, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            replay.actor,
+            run_id,
+            replay.key,
+            replay.request_sha256,
+            action,
+            target_seq,
+            created_at,
+        ),
+    )
+
+
 def _optional_text(value: object) -> str | None:
     """One nullable text column, as the row holds it."""
     return None if value is None else str(value)
@@ -371,7 +623,7 @@ def _optional_text(value: object) -> str | None:
 
 def check_worker(worker: object) -> None:
     """Refuse a stored worker this romper does not run."""
-    if worker != FIXTURE_WORKER:
+    if worker not in WORKERS:
         raise RunError(
             "store_unavailable", "run names a worker this romper does not run"
         )
@@ -395,6 +647,64 @@ def _serialize_run(row: sqlite3.Row) -> dict[str, object]:
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],
     }
+
+
+def _serialize_usage(row: sqlite3.Row) -> dict[str, object] | None:
+    """The ledger counts accepted for this turn, or None when it has none."""
+    state = str(row["usage_state"])
+    if state == "none":
+        return None
+    return {
+        "state": state,
+        "model": row["usage_model"],
+        "input": row["usage_input"],
+        "output": row["usage_output"],
+        "cache_read": row["usage_cache_read"],
+        "cache_write": row["usage_cache_write"],
+    }
+
+
+def _serialize_turn(
+    row: sqlite3.Row, steers: list[dict[str, object]]
+) -> dict[str, object]:
+    """One turn as a caller sees it. The prompt is its digest, never its
+    text."""
+    return {
+        "seq": int(row["seq"]),
+        "state": row["state"],
+        "delivery": row["delivery"],
+        "reason": row["reason"],
+        "prompt": {
+            "length": int(row["prompt_length"]),
+            "sha256": str(row["prompt_sha256"]),
+        },
+        "revision_sha": row["revision_sha"],
+        "tree_sha": row["tree_sha"],
+        "snapshot_status": row["snapshot_status"],
+        "created_at": row["created_at"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+        "usage": _serialize_usage(row),
+        "steers": steers,
+    }
+
+
+def _last_verified_revision(
+    turns: list[dict[str, object]],
+) -> dict[str, object] | None:
+    """The newest turn a caller can read a revision from, or None."""
+    for turn in reversed(turns):
+        if (
+            turn["snapshot_status"] == SnapshotStatus.VERIFIED.value
+            and valid_sha40(turn["revision_sha"])
+            and valid_sha40(turn["tree_sha"])
+        ):
+            return {
+                "turn_seq": turn["seq"],
+                "revision_sha": turn["revision_sha"],
+                "tree_sha": turn["tree_sha"],
+            }
+    return None
 
 
 def _parse_utc_timestamp(value: object) -> datetime | None:
@@ -438,6 +748,15 @@ def _monotonic_timestamp(
     return candidate if floor_dt == candidate_dt else floor_dt.isoformat()
 
 
+def _later(candidate: str, floor: str) -> str:
+    """The later of two timestamps this store wrote."""
+    candidate_dt = _parse_utc_timestamp(candidate)
+    floor_dt = _parse_utc_timestamp(floor)
+    if candidate_dt is None or floor_dt is None:
+        return candidate
+    return candidate if candidate_dt >= floor_dt else floor
+
+
 def _failure_reason(conn: sqlite3.Connection, run_id: str) -> str:
     row = conn.execute(
         """
@@ -459,42 +778,104 @@ def _failure_reason(conn: sqlite3.Connection, run_id: str) -> str:
     return reason if isinstance(reason, str) and reason else "run_failed"
 
 
-def _stop_queued_run(
-    conn: sqlite3.Connection, run_id: str, requested_at: str
-) -> dict[str, object]:
-    """Settle a queued run as stopped. It never started, so it has no worktree,
-    no snapshot, and cannot resume."""
-    finished_at = _monotonic_timestamp(conn, run_id, requested_at)
-    conn.execute(
-        "UPDATE runs SET state = 'stopped', resumable = 0, finished_at = ? "
-        "WHERE run_id = ?",
-        (finished_at, run_id),
-    )
-    turn_id = conn.execute(
-        "SELECT turn_id FROM turns WHERE run_id = ? AND seq = 1", (run_id,)
-    ).fetchone()["turn_id"]
-    conn.execute(
-        "UPDATE turns SET state = 'stopped', finished_at = ? WHERE turn_id = ?",
-        (finished_at, turn_id),
-    )
-    row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-    _insert_event(
-        conn,
+def _parsed_thread_id(value: object) -> str | None:
+    """A stored thread id, or None. A value a worker sent is parsed where it
+    is read, so a row written by an older romper cannot reach a request."""
+    text = _optional_text(value)
+    if text is None:
+        return None
+    if not valid_thread_id(text):
+        raise RunError("store_unavailable", "stored worker thread id is invalid")
+    return text
+
+
+def _unsupported(run_id: str, state: object) -> RunError:
+    return RunError(
+        "store_unavailable",
+        "run has an unsupported state",
         run_id=run_id,
-        turn_id=turn_id,
-        event_type="run.finished",
-        created_at=finished_at,
-        payload={"status": "stopped", "snapshot_status": row["snapshot_status"]},
+        state=str(state),
     )
-    return _serialize_run(row)
 
 
-ACTIVE_RUN_QUERY = """
+def _read_view(conn: sqlite3.Connection, run_id: str) -> RunView:
+    """What the transition table judges this run's next event against, read
+    inside the write transaction that will apply it."""
+    row = conn.execute(
+        """
+        SELECT state, snapshot_status, worktree_ready, resumable, base_sha,
+               revision_sha, tree_sha
+        FROM runs WHERE run_id = ?
+        """,
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        return RunView(state=None)
+    try:
+        state = RunState(str(row["state"]))
+        snapshot_status = SnapshotStatus(str(row["snapshot_status"]))
+    except ValueError:
+        raise _unsupported(run_id, row["state"]) from None
+    turns = []
+    for turn_row in conn.execute(
+        "SELECT turn_id, seq, state FROM turns WHERE run_id = ? ORDER BY seq",
+        (run_id,),
+    ).fetchall():
+        try:
+            turn_state = TurnState(str(turn_row["state"]))
+        except ValueError:
+            raise _unsupported(run_id, turn_row["state"]) from None
+        turns.append(
+            TurnView(
+                turn_id=int(turn_row["turn_id"]),
+                seq=int(turn_row["seq"]),
+                state=turn_state,
+            )
+        )
+    active = [turn for turn in turns if turn.state in transitions.ACTIVE_TURN_STATES]
+    if len(active) > 1:
+        raise _unsupported(run_id, row["state"])
+    steers = []
+    if active:
+        for steer_row in conn.execute(
+            "SELECT seq, state FROM steers WHERE run_id = ? AND turn_id = ? "
+            "ORDER BY seq",
+            (run_id, active[0].turn_id),
+        ).fetchall():
+            try:
+                steer_state = SteerState(str(steer_row["state"]))
+            except ValueError:
+                raise _unsupported(run_id, steer_row["state"]) from None
+            steers.append(SteerView(seq=int(steer_row["seq"]), state=steer_state))
+    return RunView(
+        state=state,
+        snapshot_status=snapshot_status,
+        worktree_ready=bool(row["worktree_ready"]),
+        resumable=bool(row["resumable"]),
+        has_verified_revision=(
+            snapshot_status is SnapshotStatus.VERIFIED
+            and valid_sha40(row["base_sha"])
+            and valid_sha40(row["revision_sha"])
+            and valid_sha40(row["tree_sha"])
+        ),
+        active_turn=active[0] if active else None,
+        queued_turns=tuple(turn for turn in turns if turn.state is TurnState.QUEUED),
+        steers=tuple(steers),
+        turns=tuple(turns),
+        failure_reason=(
+            _failure_reason(conn, run_id) if state is RunState.FAILED else None
+        ),
+    )
+
+
+# A run left active, with the turn its driver owns.
+ACTIVE_RUN_QUERY = f"""
     SELECT runs.run_id, runs.repo, runs.state, runs.worktree_ready,
-           runs.base_sha, turns.turn_id, turns.scope_unit,
-           turns.scope_invocation_id
+           runs.base_sha, runs.revision_sha, turns.turn_id, turns.seq,
+           turns.scope_unit, turns.scope_invocation_id
     FROM runs JOIN turns
-        ON turns.run_id = runs.run_id AND turns.seq = 1
+        ON turns.run_id = runs.run_id
+        AND turns.turn_id = ({DRIVEN_TURN_SQL})
     WHERE runs.state IN ('queued', 'starting', 'running', 'stopping')
 """
 
@@ -503,43 +884,555 @@ def _active_run(row: sqlite3.Row) -> ActiveRun:
     return ActiveRun(
         run_id=str(row["run_id"]),
         turn_id=int(row["turn_id"]),
+        turn_seq=int(row["seq"]),
         repo=str(row["repo"]),
         state=str(row["state"]),
         worktree_ready=bool(row["worktree_ready"]),
         base_sha=str(row["base_sha"]),
+        revision_sha=_optional_text(row["revision_sha"]),
         scope_unit=_optional_text(row["scope_unit"]),
         scope_invocation_id=_optional_text(row["scope_invocation_id"]),
     )
 
 
-def _schema_is_new(conn: sqlite3.Connection) -> bool:
-    """True for an empty database. Refuse any schema version but ours.
+def _launch(conn: sqlite3.Connection, run_id: str) -> RunClaim:
+    """What driving the run's next turn needs, read with its run."""
+    row = conn.execute(
+        f"""
+        SELECT runs.repo, runs.worker, runs.base_sha, runs.created_at,
+               runs.adapter_thread_id, runs.revision_sha, runs.tree_sha,
+               turns.turn_id, turns.seq, turns.delivery, turns.prompt,
+               turns.prompt_length, turns.prompt_sha256
+        FROM runs JOIN turns
+            ON turns.run_id = runs.run_id
+            AND turns.turn_id = ({DRIVEN_TURN_SQL})
+        WHERE runs.run_id = ?
+        """,
+        (run_id,),
+    ).fetchone()
+    return RunClaim(
+        run_id=run_id,
+        turn_id=int(row["turn_id"]),
+        turn_seq=int(row["seq"]),
+        repo=str(row["repo"]),
+        worker=str(row["worker"]),
+        base_sha=str(row["base_sha"]),
+        created_at=str(row["created_at"]),
+        prompt_digest={
+            "length": int(row["prompt_length"]),
+            "sha256": str(row["prompt_sha256"]),
+        },
+        delivery=str(row["delivery"]),
+        prompt=_optional_text(row["prompt"]),
+        thread_id=_parsed_thread_id(row["adapter_thread_id"]),
+        revision_sha=_optional_text(row["revision_sha"]),
+        tree_sha=_optional_text(row["tree_sha"]),
+    )
 
-    One statement reads the version and whether any table exists, so a writer
-    that creates the schema cannot commit between the two reads.
+
+@dataclass(frozen=True)
+class QueuedPrompt:
+    """The input of a turn this outcome appends. The text is stored only while
+    the turn is queued (O8), and only when a daemon has to read it later; the
+    digest stays for good."""
+
+    text: str | None
+    digest: dict[str, int | str]
+
+
+def _insert_turn(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    new_turn: NewTurn,
+    created_at: str,
+    prompt: QueuedPrompt,
+) -> tuple[int, int]:
+    """Append one turn to this run, and answer its id and its seq. The only
+    place a turn row is created."""
+    cursor = conn.execute(
+        """
+        INSERT INTO turns (
+            run_id, seq, state, created_at, started_at, finished_at,
+            prompt_length, prompt_sha256, prompt, delivery
+        )
+        SELECT ?, COALESCE(MAX(seq), 0) + 1, ?, ?, NULL, NULL, ?, ?, ?, ?
+        FROM turns WHERE run_id = ?
+        """,
+        (
+            run_id,
+            new_turn.state.value,
+            created_at,
+            prompt.digest["length"],
+            prompt.digest["sha256"],
+            prompt.text,
+            new_turn.delivery.value,
+            run_id,
+        ),
+    )
+    turn_id = int(cursor.lastrowid or 0)
+    seq = int(
+        conn.execute("SELECT seq FROM turns WHERE turn_id = ?", (turn_id,)).fetchone()[
+            "seq"
+        ]
+    )
+    return turn_id, seq
+
+
+def _insert_steer(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    turn_id: int,
+    created_at: str,
+    prompt: QueuedPrompt,
+) -> int:
+    """Append one pending steer to the active turn. The only place a steer
+    row is created. Its text stays only until the driver claims it (W1)."""
+    seq = int(
+        conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM steers WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()[0]
+    )
+    conn.execute(
+        """
+        INSERT INTO steers (
+            run_id, seq, turn_id, state, prompt_length, prompt_sha256, prompt,
+            reason, created_at, settled_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)
+        """,
+        (
+            run_id,
+            seq,
+            turn_id,
+            SteerState.PENDING.value,
+            prompt.digest["length"],
+            prompt.digest["sha256"],
+            prompt.text,
+            created_at,
+        ),
+    )
+    return seq
+
+
+def _queued_turn(
+    conn: sqlite3.Connection, *, run_id: str, seq: int
+) -> dict[str, object]:
+    """What `message` and `resume` reply: the run and the turn the request
+    owns, as this transaction holds them. A replay reads the same shape, so
+    the caller cannot tell a first call from a replay of it."""
+    row = conn.execute(
+        "SELECT seq, state, delivery FROM turns WHERE run_id = ? AND seq = ?",
+        (run_id, seq),
+    ).fetchone()
+    run = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    return {
+        **_serialize_run(run),
+        "turn": {
+            "seq": int(row["seq"]),
+            "state": str(row["state"]),
+            "delivery": str(row["delivery"]),
+        },
+    }
+
+
+def _steer_row(conn: sqlite3.Connection, run_id: str, seq: int) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT seq, state, reason, prompt, prompt_length, prompt_sha256 FROM steers WHERE run_id = ? AND seq = ?",
+        (run_id, seq),
+    ).fetchone()
+    if row is None:
+        raise RunError("store_unavailable", "steer was not found", run_id=run_id)
+    return row
+
+
+def _serialize_steer(row: sqlite3.Row) -> dict[str, object]:
+    return {"seq": int(row["seq"]), "state": str(row["state"]), "reason": row["reason"]}
+
+
+def _queue_turn_usage(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    turn_id: int,
+    turn_seq: int,
+    at: str | None,
+    host: bool,
+) -> None:
+    """Write what one settling turn owes the usage ledger, in the settle's own
+    transaction, so no settled turn is left without its outbox row (D9).
+
+    The counts come from the turn row, which the driver overwrote on every
+    accepted advance, so a turn nobody drove to its end still records what its
+    worker reported.
+
+    `at` is when the turn finished, and the row is timed by it. A turn a stop
+    cancels while it is still queued has no such time and nothing to record,
+    which is the one way a turn ends without one.
+    """
+    row = conn.execute(
+        """
+        SELECT turns.usage_state AS usage_state, turns.usage_model AS usage_model,
+               turns.usage_input AS usage_input, turns.usage_output AS usage_output,
+               turns.usage_cache_read AS usage_cache_read,
+               turns.usage_cache_write AS usage_cache_write,
+               runs.worker AS worker
+        FROM turns JOIN runs ON runs.run_id = turns.run_id
+        WHERE turns.turn_id = ? AND turns.run_id = ?
+        """,
+        (turn_id, run_id),
+    ).fetchone()
+    if row is None:
+        raise RunError("store_unavailable", "run has no such turn")
+    entry = usage.outbox_entry(
+        usage_state=str(row["usage_state"]),
+        model=_optional_text(row["usage_model"]),
+        counts=Counts(
+            *(
+                0 if row[column] is None else int(row[column])
+                for column in USAGE_COUNT_COLUMNS
+            )
+        ),
+        fixture_worker=host and row["worker"] == FIXTURE_WORKER,
+    )
+    if entry is None:
+        return
+    if at is None:
+        raise ValueError("a turn that ends with counts needs the time it finished")
+    conn.execute(
+        """
+        INSERT INTO usage_outbox (
+            event_id, run_id, turn_id, agent, model, timestamp, observed_at,
+            input, output, cache_read, cache_write, state, reason
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            usage.event_id(run_id, turn_seq),
+            run_id,
+            turn_id,
+            usage.AGENT,
+            entry.model,
+            at,
+            at,
+            *entry.counts.values(),
+            entry.state,
+            entry.reason,
+        ),
+    )
+
+
+def _write_outcome(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    view: RunView,
+    outcome: Outcome,
+    at: str | None = None,
+    revision: tuple[str, str] | None = None,
+    prompt: QueuedPrompt | None = None,
+    events: tuple[tuple[str, str, dict[str, object]], ...] = (),
+    host: bool,
+) -> int | None:
+    """Write one outcome of the transition table. The only place a run's or a
+    turn's state changes.
+
+    Every update is guarded on the state the view read, so a writer that lost
+    its race writes nothing. The events the outcome names are written in the
+    same transaction, so no settled run is left without its `run.finished`.
+    Returns the id of the turn it appended, or the seq of the steer it
+    appended, if any: one outcome never appends both.
+
+    W1 belongs here too: a turn that leaves `queued`, and a steer that leaves
+    `pending`, lose their raw prompt text, and the same transaction tells the
+    daemon's scrub step that cleared bytes may still sit in the WAL.
+
+    So does the usage outbox: every turn this outcome ends leaves its row here,
+    whichever settle wrote the outcome, and a turn with counts and no time to
+    put on them is refused. `host` says this root is a host, where a synthetic
+    worker's counts are skipped rather than queued; it has no default, so an
+    outcome that ends a turn cannot be written without saying which root it is
+    on.
+    """
+    if tuple(event[0] for event in events) != outcome.events:
+        raise ValueError(
+            f"outcome needs events {outcome.events}, "
+            f"not {tuple(event[0] for event in events)}"
+        )
+    columns: list[str] = []
+    params: list[object] = []
+    if outcome.run_state is not None:
+        columns.append("state = ?")
+        params.append(outcome.run_state.value)
+    if outcome.worktree_ready is not None:
+        columns.append("worktree_ready = ?")
+        params.append(outcome.worktree_ready)
+    if outcome.snapshot_status is not None:
+        columns.append("snapshot_status = ?")
+        params.append(outcome.snapshot_status.value)
+    if outcome.resumable is not None:
+        columns.append("resumable = ?")
+        params.append(outcome.resumable)
+    if revision is not None:
+        columns += ["revision_sha = ?", "tree_sha = ?"]
+        params += [revision[0], revision[1]]
+    elif outcome.clears_revision:
+        columns += ["revision_sha = NULL", "tree_sha = NULL"]
+    if at is not None:
+        if outcome.settles_run:
+            columns.append("finished_at = ?")
+            params.append(at)
+        elif outcome.starts_turn:
+            columns.append("started_at = ?")
+            params.append(at)
+    if columns:
+        cursor = conn.execute(
+            f"UPDATE runs SET {', '.join(columns)} WHERE run_id = ? AND state = ?",
+            (*params, run_id, str(view.state)),
+        )
+        if cursor.rowcount != 1:
+            raise RunError(
+                "store_unavailable", "run state changed before its outcome was written"
+            )
+    known = {turn.turn_id: turn for turn in view.queued_turns}
+    if view.active_turn is not None:
+        known[view.active_turn.turn_id] = view.active_turn
+    settling = view.settling_turn
+    cleared_prompt = False
+    settled_turns: list[tuple[int, int]] = []
+    for change in outcome.turns:
+        turn = known.get(change.turn_id)
+        if turn is None:
+            raise RunError("store_unavailable", "run has no such turn")
+        turn_columns = ["state = ?"]
+        turn_params: list[object] = [change.state.value]
+        if at is not None and change.state is not TurnState.INTERRUPTING:
+            turn_columns.append(
+                "started_at = ?"
+                if change.state is TurnState.RUNNING
+                else "finished_at = ?"
+            )
+            turn_params.append(at)
+        if change.reason is not None:
+            turn_columns.append("reason = ?")
+            turn_params.append(change.reason)
+        if turn.state is TurnState.QUEUED:
+            # W1: the turn is no longer waiting for a worker, so its raw text
+            # has no reader left.
+            turn_columns.append("prompt = NULL")
+            cleared_prompt = True
+        if settling is not None and change.turn_id == settling.turn_id:
+            if outcome.snapshot_status is not None:
+                turn_columns.append("snapshot_status = ?")
+                turn_params.append(outcome.snapshot_status.value)
+            if revision is not None:
+                turn_columns += ["revision_sha = ?", "tree_sha = ?"]
+                turn_params += [revision[0], revision[1]]
+        cursor = conn.execute(
+            f"UPDATE turns SET {', '.join(turn_columns)} "
+            "WHERE turn_id = ? AND run_id = ? AND state = ?",
+            (*turn_params, change.turn_id, run_id, turn.state.value),
+        )
+        if cursor.rowcount != 1:
+            raise RunError(
+                "store_unavailable", "turn state changed before its outcome was written"
+            )
+        if change.state in SETTLED_TURN_STATES:
+            settled_turns.append((change.turn_id, change.seq))
+    for settled_id, settled_seq in settled_turns:
+        _queue_turn_usage(
+            conn,
+            run_id=run_id,
+            turn_id=settled_id,
+            turn_seq=settled_seq,
+            at=at,
+            host=host,
+        )
+    steers = {steer.seq: steer for steer in view.steers}
+    for steer_change in outcome.steers:
+        steer = steers.get(steer_change.seq)
+        if steer is None or view.active_turn is None:
+            raise RunError("store_unavailable", "run has no such steer")
+        steer_columns = ["state = ?", "reason = ?"]
+        steer_params: list[object] = [steer_change.state.value, steer_change.reason]
+        if at is not None and steer_change.state in (
+            SteerState.DELIVERED,
+            SteerState.REJECTED,
+        ):
+            steer_columns.append("settled_at = ?")
+            steer_params.append(at)
+        if steer.state is SteerState.PENDING:
+            # W1: the steer is no longer waiting for the driver.
+            steer_columns.append("prompt = NULL")
+            cleared_prompt = True
+        cursor = conn.execute(
+            f"UPDATE steers SET {', '.join(steer_columns)} "
+            "WHERE run_id = ? AND seq = ? AND turn_id = ? AND state = ?",
+            (
+                *steer_params,
+                run_id,
+                steer.seq,
+                view.active_turn.turn_id,
+                steer.state.value,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise RunError(
+                "store_unavailable",
+                "steer state changed before its outcome was written",
+            )
+    new_steer_seq: int | None = None
+    new_turn_id: int | None = None
+    new_turn_seq: int | None = None
+    if outcome.new_steer:
+        if prompt is None or at is None or view.active_turn is None:
+            raise ValueError("a new steer needs its turn, prompt and time")
+        # A steer's seq counts per run and a turn's id counts across the
+        # store, so each kind keeps its own name: an event names a turn id,
+        # and a seq that reached that name would be read as another turn.
+        new_steer_seq = _insert_steer(
+            conn,
+            run_id=run_id,
+            turn_id=view.active_turn.turn_id,
+            created_at=at,
+            prompt=prompt,
+        )
+    if outcome.new_turn is not None:
+        if prompt is None or at is None:
+            raise ValueError("a new turn needs its prompt and the time it arrived")
+        new_turn_id, new_turn_seq = _insert_turn(
+            conn,
+            run_id=run_id,
+            new_turn=outcome.new_turn,
+            created_at=at,
+            prompt=prompt,
+        )
+    if cleared_prompt:
+        conn.execute(
+            "UPDATE store_scrub SET pending = pending + 1 WHERE id = 1",
+        )
+    event_turn: int | None = None
+    event_seq: int | None = None
+    if settling is not None:
+        event_turn, event_seq = settling.turn_id, settling.seq
+    elif outcome.turns:
+        event_turn, event_seq = outcome.turns[0].turn_id, outcome.turns[0].seq
+    elif new_turn_id is not None:
+        event_turn, event_seq = new_turn_id, new_turn_seq
+    for event_type, created_at, payload in events:
+        if event_seq is not None:
+            # Every payload names the turn it belongs to, so a client can map
+            # an event to a turn it has read: the row's own turn id is in no
+            # reply (3C-A2-3). A caller that named the seq itself keeps it.
+            payload = {"turn_seq": event_seq, **payload}
+        if event_type == "run.finished":
+            # Every settle says which turns behind the one the run ended on
+            # never ran, whichever path settled it.
+            payload = {
+                **payload,
+                "cancelled_turns": list(outcome.cancelled_turns),
+            }
+        _insert_event(
+            conn,
+            run_id=run_id,
+            turn_id=event_turn,
+            event_type=event_type,
+            created_at=created_at,
+            payload=payload,
+        )
+    return new_turn_id if new_turn_id is not None else new_steer_seq
+
+
+def _refuse(refusal: Refusal) -> RunError:
+    """The error a caller the daemon owns raises for a refusal. A run it holds
+    cannot disappear, so a missing run is a broken store, not a bad request."""
+    code = "store_unavailable" if refusal.code == "run_not_found" else refusal.code
+    return RunError(code, refusal.message)
+
+
+def _store_version(conn: sqlite3.Connection) -> tuple[int, bool]:
+    """This store's schema version and whether it holds any table at all.
+
+    One statement reads both, so a writer that creates the schema cannot
+    commit between the two reads.
     """
     version, has_tables = conn.execute(
         "SELECT user_version, EXISTS (SELECT 1 FROM sqlite_master) "
         "FROM pragma_user_version"
     ).fetchone()
-    if version == SCHEMA_VERSION:
-        return False
-    if version == 0 and not has_tables:
-        return True
-    raise RunError(
+    return int(version), bool(has_tables)
+
+
+def _wrong_version(version: int) -> RunError:
+    return RunError(
         "store_unavailable",
         f"runs database has schema version {version}; this romper reads "
         f"version {SCHEMA_VERSION}",
     )
 
 
-def _ensure_schema(conn: sqlite3.Connection) -> None:
-    # Decide inside the write transaction: another writer may have created
-    # the schema since this connection first checked it.
-    if _schema_is_new(conn):
-        for stmt in SCHEMA_STATEMENTS:
-            conn.execute(stmt)
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+def _no_store() -> RunError:
+    """A root whose run daemon has not built the store yet. Only the daemon
+    builds one, so a command that finds none refuses instead of creating it."""
+    return RunError(
+        "store_unavailable",
+        "this root has no runs database; its run daemon builds it",
+    )
+
+
+def _require_current_version(conn: sqlite3.Connection) -> None:
+    """Refuse every store but one at this version. Only the daemon's prepare
+    step builds a store or brings one forward."""
+    version, _ = _store_version(conn)
+    if version != SCHEMA_VERSION:
+        raise _wrong_version(version)
+
+
+def _require_preparable_version(conn: sqlite3.Connection) -> None:
+    """Refuse a store the prepare step cannot bring to this version, before
+    WAL changes the header of the file."""
+    version, has_tables = _store_version(conn)
+    if version in (SCHEMA_VERSION, 1) or (version == 0 and not has_tables):
+        return
+    raise _wrong_version(version)
+
+
+def _migrate_store(conn: sqlite3.Connection) -> None:
+    """Bring a v1 store to v2: the columns it lacks, v2's own tables, and each
+    v1 run's snapshot copied onto the turn it belongs to."""
+    for table, columns in V2_COLUMNS.items():
+        present = {
+            str(row["name"])
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        for column, definition in columns:
+            if column not in present:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    for statement in V2_TABLE_STATEMENTS:
+        conn.execute(statement)
+    conn.execute(V2_BACKFILL)
+
+
+def _prepare_schema(conn: sqlite3.Connection) -> None:
+    """Bring this store to the current version inside the open transaction.
+
+    A store with no table is built from B8's frozen v1 DDL and then migrated,
+    so a fresh store and an upgraded one come out of one path. It is decided
+    inside the transaction, because another writer may have built the schema
+    since this connection first looked.
+    """
+    version, has_tables = _store_version(conn)
+    if version == SCHEMA_VERSION:
+        return
+    if version == 0 and not has_tables:
+        for statement in SCHEMA_V1_STATEMENTS:
+            conn.execute(statement)
+        version = 1
+    if version != 1:
+        raise _wrong_version(version)
+    _migrate_store(conn)
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 def _insert_event(
@@ -579,23 +1472,34 @@ class RunStore:
     def __init__(self, layout: RunsLayout) -> None:
         self.layout = layout
 
+    @property
+    def _host(self) -> bool:
+        """Whether this root is the host's own. Only the usage outbox asks it:
+        a synthetic worker's counts never reach the host's ledger."""
+        return self.layout.mode is RunsMode.HOST
+
     @contextmanager
-    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+    def _write_tx(self, *, prepare: bool = False) -> Iterator[sqlite3.Connection]:
+        """One write transaction on this root's store.
+
+        Only the prepare step creates the state directory and the database
+        file, and only it may build or migrate the schema. Every other writer
+        meets a store the daemon already built at this version, or refuses.
+        """
         self.layout.verify_root()
-        state_fd = self.layout.open_state_dir(create=True)
+        try:
+            state_fd = self.layout.open_state_dir(create=prepare)
+        except FileNotFoundError:
+            raise _no_store() from None
         try:
             for sidecar in DB_SIDECARS:
                 _check_sidecar(state_fd, sidecar)
-            db_fd = os.open(
-                DATABASE,
-                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
-                0o600,
-                dir_fd=state_fd,
-            )
+            if prepare:
+                _create_db_file(state_fd, DATABASE)
             try:
-                _check_private_db_file(db_fd, state_fd, DATABASE)
-            finally:
-                os.close(db_fd)
+                _check_private_db_file(state_fd, DATABASE)
+            except FileNotFoundError:
+                raise _no_store() from None
         finally:
             os.close(state_fd)
 
@@ -604,7 +1508,7 @@ class RunStore:
         # closing it checkpoints the log into the file as well (B6), so a
         # refusal that came from the connection would come too late.
         try:
-            _open_committed_read_tx(self.layout.database).close()
+            _open_committed_read_tx(self.layout.database, prepare=prepare).close()
         except sqlite3.Error:
             raise RunError(
                 "store_unavailable", "runs database could not be read"
@@ -620,10 +1524,15 @@ class RunStore:
         conn.row_factory = sqlite3.Row
         committed = False
         try:
-            # Refuse another version before WAL changes the header of the file.
-            _schema_is_new(conn)
+            # Refuse a version this caller cannot use before WAL changes the
+            # header of the file.
+            if prepare:
+                _require_preparable_version(conn)
+            else:
+                _require_current_version(conn)
             _begin_write_tx(conn)
-            _ensure_schema(conn)
+            if prepare:
+                _prepare_schema(conn)
             yield conn
             conn.execute("COMMIT")
             committed = True
@@ -652,37 +1561,28 @@ class RunStore:
                 if not committed:
                     raise
 
-    def _has_verified_read_db(self) -> bool:
+    def _verify_read_db(self) -> None:
+        """Refuse a store this root does not hold as a private single-link
+        file. A root with none has no runs to read, and no reader creates
+        one."""
         self.layout.verify_root()
         try:
             state_fd = self.layout.open_state_dir(create=False)
         except FileNotFoundError:
-            return False
+            raise _no_store() from None
         try:
             for sidecar in DB_SIDECARS:
                 _check_sidecar(state_fd, sidecar)
             try:
-                db_fd = os.open(
-                    DATABASE,
-                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                    dir_fd=state_fd,
-                )
+                _check_private_db_file(state_fd, DATABASE)
             except FileNotFoundError:
-                return False
-            try:
-                _check_private_db_file(db_fd, state_fd, DATABASE)
-            finally:
-                os.close(db_fd)
+                raise _no_store() from None
         finally:
             os.close(state_fd)
-        return True
 
     @contextmanager
-    def _maybe_read_conn(self) -> Iterator[sqlite3.Connection | None]:
-        if not self._has_verified_read_db():
-            yield None
-            return
-
+    def _read_conn(self) -> Iterator[sqlite3.Connection]:
+        self._verify_read_db()
         self.layout.verify_root()
         try:
             conn = _open_committed_read_tx(self.layout.database)
@@ -704,13 +1604,6 @@ class RunStore:
         finally:
             conn.close()
 
-    @contextmanager
-    def _read_conn(self) -> Iterator[sqlite3.Connection]:
-        with self._maybe_read_conn() as conn:
-            if conn is None:
-                raise RunError("run_not_found", "run was not found")
-            yield conn
-
     def lookup_idempotency_claim(
         self,
         *,
@@ -724,9 +1617,7 @@ class RunStore:
             request_sha256,
         )
         try:
-            with self._maybe_read_conn() as conn:
-                if conn is None:
-                    return None
+            with self._read_conn() as conn:
                 has_table = conn.execute(
                     """
                     SELECT 1
@@ -758,6 +1649,8 @@ class RunStore:
         base_sha: str,
         created_at: str,
         prompt_digest: dict[str, int | str],
+        prompt: str | None = None,
+        worker: str = FIXTURE_WORKER,
         idempotency_key: str | None = None,
         request_sha256: str | None = None,
         actor: str = LOCAL_CLI_ACTOR,
@@ -782,6 +1675,14 @@ class RunStore:
                         claimed=False,
                         replayed_run=replayed_run,
                     )
+            created = transitions.apply(
+                _read_view(conn, run_id), transitions.RunCreated()
+            )
+            if isinstance(created, Refusal):
+                raise _refuse(created)
+            assert created.run_state is not None
+            assert created.snapshot_status is not None
+            assert created.new_turn is not None
             conn.execute(
                 """
                 INSERT INTO runs (
@@ -791,7 +1692,7 @@ class RunStore:
                     worker
                 )
                 VALUES (
-                    ?, ?, ?, 'queued', 'pending', 0, 0, ?, ?, NULL, NULL, ?, NULL, NULL,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL,
                     ?
                 )
                 """,
@@ -799,35 +1700,35 @@ class RunStore:
                     run_id,
                     repo,
                     agent,
+                    created.run_state.value,
+                    created.snapshot_status.value,
+                    created.resumable,
+                    created.worktree_ready,
                     worktree,
                     base_sha,
                     created_at,
-                    FIXTURE_WORKER,
+                    worker,
                 ),
             )
-            cursor = conn.execute(
-                """
-                INSERT INTO turns (
-                    run_id, seq, state, created_at, started_at, finished_at,
-                    prompt_length, prompt_sha256
-                )
-                VALUES (?, 1, 'queued', ?, NULL, NULL, ?, ?)
-                """,
-                (
-                    run_id,
-                    created_at,
-                    prompt_digest["length"],
-                    prompt_digest["sha256"],
-                ),
+            turn_id, turn_seq = _insert_turn(
+                conn,
+                run_id=run_id,
+                new_turn=created.new_turn,
+                created_at=created_at,
+                prompt=QueuedPrompt(text=prompt, digest=prompt_digest),
             )
-            turn_id = int(cursor.lastrowid)
             _insert_event(
                 conn,
                 run_id=run_id,
                 turn_id=turn_id,
                 event_type="run.queued",
                 created_at=created_at,
-                payload={"repo": repo, "agent": agent, "base_sha": base_sha},
+                payload={
+                    "turn_seq": turn_seq,
+                    "repo": repo,
+                    "agent": agent,
+                    "base_sha": base_sha,
+                },
             )
             if idempotency_key is not None and validated_digest is not None:
                 conn.execute(
@@ -855,32 +1756,134 @@ class RunStore:
                 claimed=True, turn_id=turn_id, created_run=_serialize_run(created)
             )
 
-    def check_schema(self) -> None:
-        """Create the schema in a new database; refuse another version."""
-        with self._write_tx():
+    def queue_turn(
+        self,
+        *,
+        run_id: str,
+        action: transitions.Action,
+        prompt: str,
+        prompt_digest: dict[str, int | str],
+        created_at: str,
+        replay: MessageKey | None = None,
+    ) -> dict[str, object]:
+        """Queue another turn of this run, for `message` or `resume`.
+
+        The raw text is stored with the turn, because the daemon that reads it
+        may only start after a restart. It is cleared the moment the turn
+        stops waiting (W1).
+
+        With a replay key the key decides before the run's state does: an
+        identical request returns the turn it queued and queues nothing more,
+        and any other request that carries the key is refused.
+        """
+        if replay is not None:
+            _validate_idempotency_claim(replay.key, replay.request_sha256)
+        with self._write_tx() as conn:
+            if replay is not None:
+                replayed_seq = _lookup_message_key(conn, run_id=run_id, replay=replay)
+                if replayed_seq is not None:
+                    return _queued_turn(conn, run_id=run_id, seq=replayed_seq)
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(view, transitions.TurnQueued(action=action))
+            if isinstance(outcome, Refusal):
+                raise RunError(outcome.code, outcome.message, run_id=run_id)
+            effective_created_at = _monotonic_timestamp(conn, run_id, created_at)
+            # A settled run goes back in the queue and says so; a turn queued
+            # behind an active run is reported when it starts.
+            turn_id = _write_outcome(
+                conn,
+                run_id=run_id,
+                view=view,
+                outcome=outcome,
+                at=effective_created_at,
+                prompt=QueuedPrompt(text=prompt, digest=prompt_digest),
+                events=tuple(
+                    (
+                        event_type,
+                        effective_created_at,
+                        {"action": str(action), "prompt": prompt_digest},
+                    )
+                    for event_type in outcome.events
+                ),
+                host=self._host,
+            )
+            seq = int(
+                conn.execute(
+                    "SELECT seq FROM turns WHERE turn_id = ?", (turn_id,)
+                ).fetchone()["seq"]
+            )
+            if replay is not None:
+                _insert_message_key(
+                    conn,
+                    run_id=run_id,
+                    replay=replay,
+                    action=action.value,
+                    target_seq=seq,
+                    created_at=effective_created_at,
+                )
+            return _queued_turn(conn, run_id=run_id, seq=seq)
+
+    def prepare_store(self) -> None:
+        """Build this root's store, or bring it to the current version.
+
+        The daemon runs this once, while it holds the daemon lock and before
+        it reports readiness. It is the only path that creates the database
+        file or changes its schema.
+        """
+        with self._write_tx(prepare=True):
             pass
 
-    def queued_run_ids(self) -> list[str]:
-        """Daemon runs waiting to start, oldest first."""
+    def read_daemon_work(self) -> DaemonWork:
+        """Read the work the daemon may have to do in one short snapshot.
+
+        Reading the scrub flag takes no write lock. A write lock on every
+        daemon poll could wait on a create that holds the lock while it probes
+        the daemon. If the wait times out, the daemon exits with a store error.
+        """
         try:
-            with self._maybe_read_conn() as conn:
-                if conn is None:
-                    return []
-                rows = conn.execute(
+            with self._read_conn() as conn:
+                queued = conn.execute(
                     "SELECT run_id FROM runs WHERE state = 'queued' ORDER BY rowid"
                 ).fetchall()
+                maintenance = conn.execute(
+                    "SELECT COALESCE((SELECT pending FROM store_scrub WHERE id = 1), 0), "
+                    f"EXISTS(SELECT 1 FROM usage_outbox WHERE {USAGE_DUE_SQL})",
+                    (usage.PENDING, usage.at(datetime.now(UTC))),
+                ).fetchone()
         except sqlite3.Error:
             raise RunError(
                 "store_unavailable", "runs database could not be read"
             ) from None
-        return [str(row["run_id"]) for row in rows]
+        return DaemonWork(
+            [str(row["run_id"]) for row in queued],
+            int(maintenance[0]),
+            bool(maintenance[1]),
+        )
+
+    def scrub_cleared_prompts(self, pending: int) -> None:
+        """Truncate the WAL while a cleared prompt's bytes may still sit in
+        it, and clear the flag only once they cannot.
+
+        SQLite keeps the old copy of a page in the WAL until a checkpoint
+        passes it, so clearing the column is not enough on its own. Only a
+        checkpoint that was not blocked and passed every frame lets the flag
+        go. The next daemon poll retries a scrub that remains pending.
+        """
+        if not pending or not _truncate_wal(self.layout.database):
+            return
+        with self._write_tx() as conn:
+            # Guarded on the value this step checkpointed for: a clear that
+            # committed since then raised it, and its own bytes are not
+            # covered by that checkpoint.
+            conn.execute(
+                "UPDATE store_scrub SET pending = 0 WHERE id = 1 AND pending = ?",
+                (pending,),
+            )
 
     def active_runs(self) -> list[ActiveRun]:
         """Every run still active, oldest first, for crash recovery."""
         try:
-            with self._maybe_read_conn() as conn:
-                if conn is None:
-                    return []
+            with self._read_conn() as conn:
                 rows = conn.execute(
                     f"{ACTIVE_RUN_QUERY} ORDER BY runs.rowid"
                 ).fetchall()
@@ -898,9 +1901,7 @@ class RunStore:
         scan read before the drain and the capture.
         """
         try:
-            with self._maybe_read_conn() as conn:
-                if conn is None:
-                    return None
+            with self._read_conn() as conn:
                 row = conn.execute(
                     f"{ACTIVE_RUN_QUERY} AND runs.run_id = ?", (run_id,)
                 ).fetchone()
@@ -913,36 +1914,23 @@ class RunStore:
     def claim_run(self, run_id: str) -> RunClaim | None:
         """Move a queued daemon run to starting. None if it is no longer queued."""
         with self._write_tx() as conn:
-            cursor = conn.execute(
-                "UPDATE runs SET state = 'starting' WHERE run_id = ? "
-                "AND state = 'queued'",
-                (run_id,),
-            )
-            if cursor.rowcount != 1:
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(view, transitions.RunClaimed())
+            if isinstance(outcome, Refusal):
                 return None
-            row = conn.execute(
-                """
-                SELECT runs.repo, runs.worker, runs.base_sha, runs.created_at,
-                       turns.turn_id, turns.seq,
-                       turns.prompt_length, turns.prompt_sha256
-                FROM runs JOIN turns ON turns.run_id = runs.run_id AND turns.seq = 1
-                WHERE runs.run_id = ?
-                """,
-                (run_id,),
-            ).fetchone()
-            return RunClaim(
-                run_id=run_id,
-                turn_id=int(row["turn_id"]),
-                turn_seq=int(row["seq"]),
-                repo=str(row["repo"]),
-                worker=str(row["worker"]),
-                base_sha=str(row["base_sha"]),
-                created_at=str(row["created_at"]),
-                prompt_digest={
-                    "length": int(row["prompt_length"]),
-                    "sha256": str(row["prompt_sha256"]),
-                },
+            _write_outcome(
+                conn, run_id=run_id, view=view, outcome=outcome, host=self._host
             )
+            return _launch(conn, run_id)
+
+    def read_launch(self, run_id: str) -> RunClaim | None:
+        """The turn the driver launches next under its claim, once the turn
+        before it settled the run back to starting. None when the run has no
+        launching turn."""
+        with self._read_conn() as conn:
+            if _read_view(conn, run_id).launching_turn is None:
+                return None
+            return _launch(conn, run_id)
 
     def release_claim(self, run_id: str) -> bool:
         """Put a claim back in the queue, when nothing was built for it.
@@ -952,36 +1940,33 @@ class RunStore:
         for the next daemon rather than failing work that never ran (B10).
         """
         with self._write_tx() as conn:
-            cursor = conn.execute(
-                "UPDATE runs SET state = 'queued' WHERE run_id = ? "
-                "AND state = 'starting' AND worktree_ready = 0",
-                (run_id,),
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(view, transitions.ClaimReleased())
+            if isinstance(outcome, Refusal):
+                return False
+            _write_outcome(
+                conn, run_id=run_id, view=view, outcome=outcome, host=self._host
             )
-            return cursor.rowcount == 1
+            return True
 
     def mark_worktree_ready(self, run_id: str) -> None:
         with self._write_tx() as conn:
-            cursor = conn.execute(
-                "UPDATE runs SET worktree_ready = 1 WHERE run_id = ? "
-                "AND state IN ('starting', 'stopping')",
-                (run_id,),
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(view, transitions.WorktreeVerified())
+            if isinstance(outcome, Refusal):
+                raise _refuse(outcome)
+            _write_outcome(
+                conn, run_id=run_id, view=view, outcome=outcome, host=self._host
             )
-            if cursor.rowcount != 1:
-                raise RunError(
-                    "store_unavailable",
-                    "run state changed before its worktree was ready",
-                )
 
     def record_scope_unit(self, *, run_id: str, turn_id: int, unit: str) -> None:
-        """Name the scope this run's worker is about to run in.
+        """Name the scope this turn's worker is about to run in.
 
-        It is written before the launch and only once in the run: a run whose
-        worktree is ready and none of whose turns names a scope is a run no
-        worker has started. A second scope anywhere in the run is refused,
-        because recovery reads the scope of the run's first turn, so a unit
-        recorded on any other turn would be one no stop can reach. A run has
-        one turn in this slice; the slice that adds follow-up turns has to
-        change this rule and that read together.
+        It is written before the launch and only once per turn: a turn whose
+        run has a ready worktree and that names no scope is a turn no worker
+        has started. A second scope on the same turn is refused, because a
+        stop reaches only the unit the turn names. Each turn has its own
+        scope, and recovery reads the scope of the turn it is settling.
         """
         with self._write_tx() as conn:
             ready = conn.execute(
@@ -996,17 +1981,9 @@ class RunStore:
                 raise RunError(
                     "store_unavailable", "run is not ready for a worker to start"
                 )
-            recorded = conn.execute(
-                "SELECT COUNT(*) AS taken FROM turns "
-                "WHERE run_id = ? AND scope_unit IS NOT NULL",
-                (run_id,),
-            ).fetchone()
-            if int(recorded["taken"]):
-                raise RunError(
-                    "store_unavailable", "run already recorded a worker scope"
-                )
             cursor = conn.execute(
-                "UPDATE turns SET scope_unit = ? WHERE turn_id = ? AND run_id = ?",
+                "UPDATE turns SET scope_unit = ? "
+                "WHERE turn_id = ? AND run_id = ? AND scope_unit IS NULL",
                 (unit, turn_id, run_id),
             )
             if cursor.rowcount != 1:
@@ -1036,67 +2013,258 @@ class RunStore:
         *,
         run_id: str,
         turn_id: int,
+        turn_seq: int,
+        delivery: str,
         started_at: str,
         base_sha: str,
         message_at: str,
         prompt_digest: dict[str, int | str],
+        thread_id: str | None = None,
     ) -> dict[str, object]:
+        """The worker accepted this turn's input.
+
+        A thread id reaches the store here, not at the reply that opened the
+        thread: a stored id always names a thread that accepted a turn, so a
+        resume of it has a rollout to find.
+        """
+        if thread_id is not None and not valid_thread_id(thread_id):
+            raise RunError("worker_protocol_error", "worker thread id is invalid")
         with self._write_tx() as conn:
-            existing = conn.execute(
-                "SELECT state FROM runs WHERE run_id = ?", (run_id,)
-            ).fetchone()
-            if existing is None:
-                raise RunError("run_not_found", "run was not found")
-            current_state = str(existing["state"])
-            if current_state not in ("queued", "starting", "stopping"):
-                raise RunError("store_unavailable", "run state changed before start")
-            next_state = "stopping" if current_state == "stopping" else "running"
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(view, transitions.TurnStarted(turn_id=turn_id))
+            if isinstance(outcome, Refusal):
+                raise _refuse(outcome)
             effective_started_at = _monotonic_timestamp(conn, run_id, started_at)
-            cursor = conn.execute(
-                """
-                UPDATE runs
-                SET state = ?, worktree_ready = 1, started_at = ?
-                WHERE run_id = ? AND state = ?
-                """,
-                (next_state, effective_started_at, run_id, current_state),
+            # The user message follows the start, so it never predates it.
+            effective_message_at = _later(
+                _monotonic_timestamp(conn, run_id, message_at), effective_started_at
             )
-            if cursor.rowcount != 1:
-                raise RunError("store_unavailable", "run state changed before start")
-            conn.execute(
-                """
-                UPDATE turns
-                SET state = 'running', started_at = ?
-                WHERE turn_id = ? AND run_id = ?
-                """,
-                (effective_started_at, turn_id, run_id),
-            )
-            _insert_event(
+            resumed = delivery != Delivery.INITIAL.value
+            _write_outcome(
                 conn,
                 run_id=run_id,
-                turn_id=turn_id,
-                event_type="run.started",
-                created_at=effective_started_at,
-                payload={"base_sha": base_sha},
+                view=view,
+                outcome=outcome,
+                at=effective_started_at,
+                events=(
+                    (
+                        "run.started",
+                        effective_started_at,
+                        {
+                            "turn_seq": turn_seq,
+                            "base_sha": base_sha,
+                            "resumed": resumed,
+                        },
+                    ),
+                    (
+                        "message.user",
+                        effective_message_at,
+                        {
+                            "turn_seq": turn_seq,
+                            "delivery": delivery,
+                            "prompt": prompt_digest,
+                        },
+                    ),
+                ),
+                host=self._host,
             )
-            effective_message_at = _monotonic_timestamp(conn, run_id, message_at)
-            _insert_event(
-                conn,
-                run_id=run_id,
-                turn_id=turn_id,
-                event_type="message.user",
-                created_at=effective_message_at,
-                payload={"delivery": "initial", "prompt": prompt_digest},
-            )
+            if thread_id is not None:
+                # Only the first turn that a thread accepted writes the id; a
+                # later turn of the same thread leaves the stored one alone.
+                conn.execute(
+                    "UPDATE runs SET adapter_thread_id = ? "
+                    "WHERE run_id = ? AND adapter_thread_id IS NULL",
+                    (thread_id, run_id),
+                )
             row = conn.execute(
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
             return _serialize_run(row)
 
+    def request_steer(
+        self,
+        *,
+        run_id: str,
+        prompt: str,
+        prompt_digest: dict[str, int | str],
+        created_at: str,
+        replay: MessageKey | None = None,
+    ) -> dict[str, object]:
+        """Store a pending steer of the running turn for its driver to send.
+
+        With a replay key the key decides before the run's state does: an
+        identical request returns the steer it stored, whatever state that
+        steer has reached, and stores nothing more.
+        """
+        if replay is not None:
+            _validate_idempotency_claim(replay.key, replay.request_sha256)
+        with self._write_tx() as conn:
+            if replay is not None:
+                replayed_seq = _lookup_message_key(conn, run_id=run_id, replay=replay)
+                if replayed_seq is not None:
+                    return {
+                        "run_id": run_id,
+                        "steer": _serialize_steer(
+                            _steer_row(conn, run_id, replayed_seq)
+                        ),
+                    }
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(view, transitions.SteerRequested())
+            if isinstance(outcome, Refusal):
+                raise RunError(outcome.code, outcome.message, run_id=run_id)
+            effective_created_at = _monotonic_timestamp(conn, run_id, created_at)
+            seq = _write_outcome(
+                conn,
+                run_id=run_id,
+                view=view,
+                outcome=outcome,
+                at=effective_created_at,
+                prompt=QueuedPrompt(text=prompt, digest=prompt_digest),
+                host=self._host,
+            )
+            assert seq is not None
+            if replay is not None:
+                _insert_message_key(
+                    conn,
+                    run_id=run_id,
+                    replay=replay,
+                    action=transitions.STEER_DELIVERY,
+                    target_seq=seq,
+                    created_at=effective_created_at,
+                )
+            return {
+                "run_id": run_id,
+                "steer": _serialize_steer(_steer_row(conn, run_id, seq)),
+            }
+
+    def read_steer(self, run_id: str, seq: int) -> dict[str, object]:
+        with self._read_conn() as conn:
+            return _serialize_steer(_steer_row(conn, run_id, seq))
+
+    def claim_steer(self, *, run_id: str, seq: int) -> str | None:
+        """Return a pending steer's text and clear it in the claim transaction."""
+        with self._write_tx() as conn:
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(view, transitions.SteerClaimed(seq=seq))
+            if isinstance(outcome, Refusal):
+                return None
+            text = _steer_row(conn, run_id, seq)["prompt"]
+            if not isinstance(text, str):
+                raise RunError("store_unavailable", "pending steer has no prompt")
+            _write_outcome(
+                conn, run_id=run_id, view=view, outcome=outcome, host=self._host
+            )
+            return text
+
+    def settle_steer(
+        self, *, run_id: str, seq: int, code: str | None, settled_at: str
+    ) -> None:
+        """Write the worker's reply to a sent steer. A steer the turn's end
+        settled already keeps its row."""
+        with self._write_tx() as conn:
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(
+                view, transitions.SteerSettled(seq=seq, code=code)
+            )
+            if isinstance(outcome, Refusal):
+                return
+            at = _monotonic_timestamp(conn, run_id, settled_at)
+            row = _steer_row(conn, run_id, seq)
+            assert view.active_turn is not None
+            _write_outcome(
+                conn,
+                run_id=run_id,
+                view=view,
+                outcome=outcome,
+                at=at,
+                events=tuple(
+                    (
+                        event_type,
+                        at,
+                        {
+                            "turn_seq": view.active_turn.seq,
+                            "delivery": transitions.STEER_DELIVERY,
+                            "prompt": {
+                                "length": int(row["prompt_length"]),
+                                "sha256": str(row["prompt_sha256"]),
+                            },
+                        },
+                    )
+                    for event_type in outcome.events
+                ),
+                host=self._host,
+            )
+
+    def request_interrupt(self, *, run_id: str, requested_at: str) -> int:
+        """Mark the active turn interrupting for its driver, and reject its
+        pending steers. Returns the seq of the turn the caller waits on."""
+        with self._write_tx() as conn:
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(view, transitions.InterruptRequested())
+            if isinstance(outcome, Refusal):
+                raise RunError(
+                    outcome.code,
+                    f"run {run_id}: {outcome.message}",
+                    run_id=run_id,
+                    state=None if view.state is None else view.state.value,
+                )
+            assert view.active_turn is not None
+            _write_outcome(
+                conn,
+                run_id=run_id,
+                view=view,
+                outcome=outcome,
+                at=_monotonic_timestamp(conn, run_id, requested_at),
+                host=self._host,
+            )
+            return view.active_turn.seq
+
+    def read_turn(self, run_id: str, seq: int) -> dict[str, object]:
+        with self._read_conn() as conn:
+            row = conn.execute(
+                "SELECT seq, state, reason FROM turns WHERE run_id = ? AND seq = ?",
+                (run_id, seq),
+            ).fetchone()
+            if row is None:
+                raise RunError("store_unavailable", "turn was not found", run_id=run_id)
+            return {
+                "seq": int(row["seq"]),
+                "state": str(row["state"]),
+                "reason": row["reason"],
+            }
+
+    def read_control(self, run_id: str) -> tuple[Control, int | None]:
+        """Read the operator's action and the oldest pending steer (D5 and D6)."""
+        try:
+            with self._read_conn() as conn:
+                row = conn.execute(
+                    """
+                    SELECT runs.state AS run_state, turns.state AS turn_state,
+                           (SELECT MIN(steers.seq) FROM steers
+                            WHERE steers.run_id = runs.run_id
+                              AND steers.turn_id = turns.turn_id
+                              AND steers.state = 'pending'
+                              AND turns.state = 'running') AS steer_seq
+                    FROM runs LEFT JOIN turns ON turns.run_id = runs.run_id
+                    AND turns.state IN ('running', 'interrupting')
+                    WHERE runs.run_id = ?
+                    """,
+                    (run_id,),
+                ).fetchone()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        if row is None or row["run_state"] == RunState.STOPPING:
+            return Control.STOP, None
+        if row["turn_state"] == TurnState.INTERRUPTING:
+            return Control.INTERRUPT, None
+        seq = row["steer_seq"]
+        return Control.RUN, None if seq is None else int(seq)
+
     def is_stop_requested(self, run_id: str) -> bool:
         try:
-            with self._maybe_read_conn() as conn:
-                if conn is None:
-                    return False
+            with self._read_conn() as conn:
                 row = conn.execute(
                     "SELECT state FROM runs WHERE run_id = ?",
                     (run_id,),
@@ -1108,79 +2276,58 @@ class RunStore:
             ) from None
 
     def request_stop(self, *, run_id: str, requested_at: str) -> StopRequestResult:
-        if not self._has_verified_read_db():
-            raise RunError("run_not_found", "run was not found")
+        self._verify_read_db()
         with self._write_tx() as conn:
-            row = conn.execute(
-                "SELECT * FROM runs WHERE run_id = ?",
-                (run_id,),
-            ).fetchone()
-            if row is None:
+            view = _read_view(conn, run_id)
+            if view.state is None:
                 raise RunError("run_not_found", "run was not found")
-            state = str(row["state"])
-            if state == "stopped":
-                # A run stopped before it started has no worktree to snapshot.
-                if int(row["worktree_ready"]) == 1 and (
-                    str(row["snapshot_status"]) != "verified"
-                    or not valid_sha40(row["base_sha"])
-                    or not valid_sha40(row["revision_sha"])
-                    or not valid_sha40(row["tree_sha"])
-                ):
-                    raise RunError(
-                        "run_failed",
-                        f"stopped run {run_id} does not have a verified snapshot",
-                        run_id=run_id,
-                        state=state,
+            outcome = transitions.apply(view, transitions.StopRequested())
+            if isinstance(outcome, Refusal):
+                raise RunError(
+                    outcome.code,
+                    f"run {run_id}: {outcome.message}",
+                    run_id=run_id,
+                    state=view.state.value,
+                )
+            if outcome.changes_nothing:
+                # Already stopped, or already stopping with the driver on it.
+                if view.state is RunState.STOPPED:
+                    row = conn.execute(
+                        "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+                    ).fetchone()
+                    return StopRequestResult(
+                        settled_run=_serialize_run(row), needs_wait=False
                     )
-                return StopRequestResult(
-                    settled_run=_serialize_run(row),
-                    needs_wait=False,
-                )
-            if state == "completed":
-                raise RunError(
-                    "run_already_completed",
-                    f"run {run_id} already completed",
-                    run_id=run_id,
-                    state=state,
-                )
-            if state == "interrupted":
-                raise RunError(
-                    "run_interrupted",
-                    f"run {run_id} is already interrupted",
-                    run_id=run_id,
-                    state=state,
-                )
-            if state == "failed":
-                raise RunError(
-                    _failure_reason(conn, run_id),
-                    f"run {run_id} already failed",
-                    run_id=run_id,
-                    state=state,
-                )
-            if state == "queued":
-                # No daemon thread holds a queued run, so stop settles it here.
-                return StopRequestResult(
-                    settled_run=_stop_queued_run(conn, run_id, requested_at),
-                    needs_wait=False,
-                )
-            if state in ("starting", "running"):
-                conn.execute(
-                    """
-                    UPDATE runs
-                    SET state = 'stopping'
-                    WHERE run_id = ? AND state IN ('starting', 'running')
-                    """,
-                    (run_id,),
+                return StopRequestResult(needs_wait=True)
+            if not outcome.settles_run:
+                _write_outcome(
+                    conn, run_id=run_id, view=view, outcome=outcome, host=self._host
                 )
                 return StopRequestResult(needs_wait=True)
-            if state == "stopping":
-                return StopRequestResult(needs_wait=True)
-            raise RunError(
-                "store_unavailable",
-                "run has an unsupported state",
+            # No daemon thread holds a queued run, so the stop settles it here.
+            finished_at = _monotonic_timestamp(conn, run_id, requested_at)
+            _write_outcome(
+                conn,
                 run_id=run_id,
-                state=state,
+                view=view,
+                outcome=outcome,
+                at=finished_at,
+                events=(
+                    (
+                        "run.finished",
+                        finished_at,
+                        {
+                            "status": outcome.run_state.value,
+                            "snapshot_status": view.snapshot_status.value,
+                        },
+                    ),
+                ),
+                host=self._host,
             )
+            row = conn.execute(
+                "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            return StopRequestResult(settled_run=_serialize_run(row), needs_wait=False)
 
     def read_run_for_stop(self, run_id: str) -> tuple[dict[str, object], str | None]:
         try:
@@ -1227,6 +2374,134 @@ class RunStore:
                 payload=payload,
             )
 
+    def record_turn_usage(
+        self,
+        *,
+        run_id: str,
+        turn_id: int,
+        state: str,
+        model: str | None,
+        counts: tuple[int, int, int, int] | None,
+        created_at: str,
+        event: dict[str, object] | None,
+    ) -> None:
+        """Write what this turn's worker has reported, and the `usage.updated`
+        that says it, in one transaction.
+
+        `counts` is None for a fault, which changes the state alone and leaves
+        the last counts this turn accepted on the row. `event` is None when the
+        turn's event cap has no room left for one, so the counts are still
+        written: the row is what the settle and recovery read, and no cap can
+        truncate it.
+        """
+        # Only a turn that is still its worker's own takes counts: the settle
+        # queues what the row holds for the outbox, so a write after it would
+        # never be sent (3C-A2-2).
+        active = ", ".join("?" for _ in transitions.ACTIVE_TURN_STATES)
+        states = tuple(sorted(transitions.ACTIVE_TURN_STATES))
+        with self._write_tx() as conn:
+            if counts is None:
+                cursor = conn.execute(
+                    "UPDATE turns SET usage_state = ? WHERE turn_id = ? "
+                    f"AND run_id = ? AND state IN ({active})",
+                    (state, turn_id, run_id, *states),
+                )
+            else:
+                assignments = ", ".join(
+                    f"{column} = ?" for column in USAGE_COUNT_COLUMNS
+                )
+                cursor = conn.execute(
+                    "UPDATE turns SET usage_state = ?, usage_model = ?, "
+                    f"{assignments} WHERE turn_id = ? AND run_id = ? "
+                    f"AND state IN ({active})",
+                    (state, model, *counts, turn_id, run_id, *states),
+                )
+            if cursor.rowcount != 1:
+                raise RunError(
+                    "store_unavailable", "turn changed before its usage was written"
+                )
+            if event is not None:
+                _insert_event(
+                    conn,
+                    run_id=run_id,
+                    turn_id=turn_id,
+                    event_type="usage.updated",
+                    created_at=created_at,
+                    payload=event,
+                )
+
+    def read_due_usage(self, *, at: str, limit: int) -> list[usage.OutboxRow]:
+        """The outbox rows the ledger is owed and may be sent now, oldest
+        first. A pass with nothing to send takes no write lock."""
+        try:
+            with self._read_conn() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM usage_outbox
+                    WHERE {USAGE_DUE_SQL}
+                    ORDER BY rowid LIMIT ?
+                    """,
+                    (usage.PENDING, at, limit),
+                ).fetchall()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        return [
+            usage.OutboxRow(
+                event_id=str(row["event_id"]),
+                agent=str(row["agent"]),
+                model=str(row["model"]),
+                timestamp=str(row["timestamp"]),
+                observed_at=str(row["observed_at"]),
+                counts=Counts(*(int(row[field]) for field in COUNT_FIELDS)),
+            )
+            for row in rows
+        ]
+
+    def mark_usage_delivered(self, *, event_id: str, at: str) -> None:
+        """The ledger holds this row. The attempt it took was counted before
+        it was made, so nothing is counted here. Guarded on pending, so a row
+        another pass has settled keeps what it holds."""
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE usage_outbox
+                SET state = ?, delivered_at = ?, next_attempt_at = NULL
+                WHERE event_id = ? AND state = ?
+                """,
+                (usage.DELIVERED, at, event_id, usage.PENDING),
+            )
+
+    def start_usage_attempt(self, *, event_id: str, at: str) -> None:
+        """Count an attempt on this row before it is made, and say when the
+        next one may run.
+
+        The count and the backoff go in before the send, not after a failure,
+        so a send that never returns is still counted: a row whose record
+        kills the daemon that sends it waits longer each time instead of
+        being retried at once for ever."""
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT attempts FROM usage_outbox WHERE event_id = ? AND state = ?",
+                (event_id, usage.PENDING),
+            ).fetchone()
+            if row is None:
+                return
+            attempts = int(row["attempts"]) + 1
+            conn.execute(
+                """
+                UPDATE usage_outbox SET attempts = ?, next_attempt_at = ?
+                WHERE event_id = ? AND state = ?
+                """,
+                (
+                    attempts,
+                    usage.next_attempt(at, attempts),
+                    event_id,
+                    usage.PENDING,
+                ),
+            )
+
     def settle_background_run(
         self,
         *,
@@ -1235,78 +2510,70 @@ class RunStore:
         revision_sha: str,
         tree_sha: str,
         finished_at: str,
-        force_stopped: bool = False,
+        turn_outcome: TurnOutcome = TurnOutcome.COMPLETED,
+        failure: str | None = None,
+        events_dropped: int = 0,
+        worker_counts: dict[str, int] | None = None,
         before_commit: Callable[[], None] | None = None,
     ) -> dict[str, object]:
+        """Settle the turn the driver drove, with the snapshot it captured.
+
+        `failure` is the code of a failure the driver found while the turn ran;
+        the ranking puts it above a stop that arrived first.
+
+        `events_dropped` is how many of the worker's events this turn's cap
+        turned away (C19). Only a driver counts them, so only this settle
+        carries the count; the launch, recovery and shutdown settles write a
+        `run.finished` without it.
+        """
         if not valid_sha40(revision_sha) or not valid_sha40(tree_sha):
             raise RunError("git_failed", "snapshot identifiers are invalid")
         with self._write_tx() as conn:
-            existing = conn.execute(
-                "SELECT state FROM runs WHERE run_id = ?",
-                (run_id,),
-            ).fetchone()
-            if existing is None:
-                raise RunError("store_unavailable", "run disappeared before settlement")
-            current_state = str(existing["state"])
-            if current_state == "stopping":
-                target_state = "stopped"
-            elif current_state == "running" and not force_stopped:
-                target_state = "completed"
-            else:
-                raise RunError(
-                    "store_unavailable", "run state changed before settlement"
-                )
-            effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
-            cursor = conn.execute(
-                """
-                UPDATE runs
-                SET state = ?,
-                    snapshot_status = 'verified',
-                    resumable = 1,
-                    revision_sha = ?,
-                    tree_sha = ?,
-                    finished_at = ?
-                WHERE run_id = ? AND state = ?
-                """,
-                (
-                    target_state,
-                    revision_sha,
-                    tree_sha,
-                    effective_finished_at,
-                    run_id,
-                    current_state,
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(
+                view,
+                transitions.TurnReported(
+                    turn_id=turn_id, outcome=turn_outcome, failure=failure
                 ),
             )
-            if cursor.rowcount != 1:
-                raise RunError(
-                    "store_unavailable", "run state changed before settlement"
-                )
-            turn_cursor = conn.execute(
-                """
-                UPDATE turns
-                SET state = ?, finished_at = ?
-                WHERE turn_id = ?
-                  AND run_id = ?
-                  AND state IN ('queued', 'running', 'interrupting')
-                """,
-                (target_state, effective_finished_at, turn_id, run_id),
-            )
-            if turn_cursor.rowcount != 1:
-                raise RunError(
-                    "store_unavailable", "turn state changed before settlement"
-                )
-            _insert_event(
+            if isinstance(outcome, Refusal):
+                raise _refuse(outcome)
+            assert outcome.run_state is not None
+            effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
+            # A turn with another queued behind it sends the run back to
+            # starting, which settles nothing and so finishes nothing.
+            _write_outcome(
                 conn,
                 run_id=run_id,
-                turn_id=turn_id,
-                event_type="run.finished",
-                created_at=effective_finished_at,
-                payload={
-                    "status": target_state,
-                    "snapshot_status": "verified",
-                    "revision_sha": revision_sha,
-                    "tree_sha": tree_sha,
-                },
+                view=view,
+                outcome=outcome,
+                at=effective_finished_at,
+                revision=(revision_sha, tree_sha),
+                events=tuple(
+                    (
+                        event_type,
+                        effective_finished_at,
+                        {
+                            "status": outcome.run_state.value,
+                            **(
+                                {}
+                                if outcome.reason is None
+                                else {"reason": outcome.reason}
+                            ),
+                            "snapshot_status": "verified",
+                            "revision_sha": revision_sha,
+                            "tree_sha": tree_sha,
+                            "events_dropped": events_dropped,
+                            **(
+                                {"worker_counts": worker_counts}
+                                if worker_counts is not None
+                                else {}
+                            ),
+                        },
+                    )
+                    for event_type in outcome.events
+                ),
+                host=self._host,
             )
             row = conn.execute(
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
@@ -1323,151 +2590,238 @@ class RunStore:
         turn_id: int,
         reason: str,
         finished_at: str,
-        snapshot_status: str = "failed",
     ) -> None:
         with self._write_tx() as conn:
-            effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
-            cursor = conn.execute(
-                """
-                UPDATE runs
-                SET state = 'failed',
-                    snapshot_status = ?,
-                    resumable = 0,
-                    revision_sha = NULL,
-                    tree_sha = NULL,
-                    finished_at = ?
-                WHERE run_id = ? AND state IN ('queued', 'starting', 'running', 'stopping')
-                """,
-                (snapshot_status, effective_finished_at, run_id),
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(
+                view, transitions.DriverFailed(turn_id=turn_id, code=reason)
             )
-            if cursor.rowcount != 1:
+            if isinstance(outcome, Refusal):
+                # A run that settled already keeps its committed row.
                 return
-            conn.execute(
-                """
-                UPDATE turns
-                SET state = 'failed', finished_at = ?
-                WHERE turn_id = ? AND run_id = ?
-                """,
-                (effective_finished_at, turn_id, run_id),
-            )
-            _insert_event(
+            assert outcome.snapshot_status is not None
+            effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
+            _write_outcome(
                 conn,
                 run_id=run_id,
-                turn_id=turn_id,
-                event_type="run.finished",
-                created_at=effective_finished_at,
-                payload={
-                    "status": "failed",
-                    "reason": reason,
-                    "snapshot_status": snapshot_status,
-                },
+                view=view,
+                outcome=outcome,
+                at=effective_finished_at,
+                events=(
+                    (
+                        "run.finished",
+                        effective_finished_at,
+                        {
+                            "status": "failed",
+                            "reason": reason,
+                            "snapshot_status": outcome.snapshot_status.value,
+                        },
+                    ),
+                ),
+                host=self._host,
             )
+
+    def fail_launch(
+        self,
+        *,
+        run_id: str,
+        turn_id: int,
+        code: str,
+        snapshot: transitions.Snapshot,
+        finished_at: str,
+        revision: tuple[str, str] | None = None,
+        before_commit: Callable[[], None] | None = None,
+    ) -> None:
+        """Write a launch that failed before its worker accepted the input.
+
+        `thread_missing` means the stored thread has no rollout left, so the
+        id goes with it and the next turn starts a new thread.
+        """
+        if revision is not None and not (
+            valid_sha40(revision[0]) and valid_sha40(revision[1])
+        ):
+            raise RunError("git_failed", "snapshot identifiers are invalid")
+        with self._write_tx() as conn:
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(
+                view,
+                transitions.StartFailed(turn_id=turn_id, code=code, snapshot=snapshot),
+            )
+            if isinstance(outcome, Refusal):
+                # A run that settled already keeps its committed row.
+                return
+            assert outcome.snapshot_status is not None
+            effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
+            payload: dict[str, object] = {
+                "status": "failed",
+                "reason": code,
+                "snapshot_status": outcome.snapshot_status.value,
+            }
+            if revision is not None:
+                payload["revision_sha"] = revision[0]
+                payload["tree_sha"] = revision[1]
+            _write_outcome(
+                conn,
+                run_id=run_id,
+                view=view,
+                outcome=outcome,
+                at=effective_finished_at,
+                revision=revision,
+                events=(("run.finished", effective_finished_at, payload),),
+                host=self._host,
+            )
+            if code == THREAD_MISSING:
+                conn.execute(
+                    "UPDATE runs SET adapter_thread_id = NULL WHERE run_id = ?",
+                    (run_id,),
+                )
+            if before_commit is not None:
+                before_commit()
+
+    def abort_launch(
+        self,
+        *,
+        run_id: str,
+        turn_id: int,
+        snapshot: transitions.Snapshot,
+        finished_at: str,
+        code: str | None = None,
+        revision: tuple[str, str] | None = None,
+        before_commit: Callable[[], None] | None = None,
+    ) -> None:
+        """Write a launch a stop ended before its worker was spawned."""
+        if revision is not None and not (
+            valid_sha40(revision[0]) and valid_sha40(revision[1])
+        ):
+            raise RunError("git_failed", "snapshot identifiers are invalid")
+        with self._write_tx() as conn:
+            view = _read_view(conn, run_id)
+            outcome = transitions.apply(
+                view,
+                transitions.LaunchAborted(
+                    turn_id=turn_id, snapshot=snapshot, code=code
+                ),
+            )
+            if isinstance(outcome, Refusal):
+                raise _refuse(outcome)
+            assert outcome.run_state is not None
+            assert outcome.snapshot_status is not None
+            effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
+            payload: dict[str, object] = {"status": outcome.run_state.value}
+            if outcome.run_state is RunState.FAILED:
+                payload["reason"] = outcome.reason
+            payload["snapshot_status"] = outcome.snapshot_status.value
+            if revision is not None and outcome.run_state is RunState.STOPPED:
+                payload["revision_sha"] = revision[0]
+                payload["tree_sha"] = revision[1]
+            else:
+                revision = None
+            _write_outcome(
+                conn,
+                run_id=run_id,
+                view=view,
+                outcome=outcome,
+                at=effective_finished_at,
+                revision=revision,
+                events=(("run.finished", effective_finished_at, payload),),
+                host=self._host,
+            )
+            if before_commit is not None:
+                before_commit()
 
     def settle_recovered_run(
         self,
         *,
         run_id: str,
-        turn_id: int,
-        expected_state: str,
-        state: str,
-        snapshot_status: str,
-        resumable: int,
+        drain: transitions.Drain,
+        snapshot: transitions.Snapshot,
         finished_at: str,
         revision_sha: str | None = None,
         tree_sha: str | None = None,
         reason: str | None = None,
-        before_commit: Callable[[], None] | None = None,
-    ) -> str | None:
-        """Write what recovery decided for one active run, under the state it
-        decided from.
+        before_commit: Callable[[RunState, str | None], None] | None = None,
+    ) -> None:
+        """Decide and write what a daemon start or shutdown leaves of one
+        active run.
 
-        Returns None when it wrote the decision, or the state the row holds
-        instead, which is every answer the caller needs: a run that moved to
-        another active state (a stop that commits `stopping` while the worker
-        drains) has to be decided again, and a run that settled meanwhile has
-        no decision left to write. One guarded write is the only place a
-        recovered run changes state.
+        The transition table is asked here, inside the write transaction, so
+        the row is decided from the state it holds now: a stop that committed
+        `stopping` while the worker drained settles the run stopped, not
+        interrupted, and a run that settled meanwhile is left alone.
+        `before_commit` gets the state the row takes and the reason it
+        reports, so the caller records what is written, once.
         """
         if revision_sha is not None and (
             not valid_sha40(revision_sha) or not valid_sha40(tree_sha)
         ):
             raise RunError("git_failed", "snapshot identifiers are invalid")
         with self._write_tx() as conn:
-            existing = conn.execute(
-                "SELECT state FROM runs WHERE run_id = ?", (run_id,)
-            ).fetchone()
-            if existing is None:
+            view = _read_view(conn, run_id)
+            if view.state is None:
                 raise RunError("store_unavailable", "run disappeared before recovery")
-            current_state = str(existing["state"])
-            if current_state != expected_state:
-                return current_state
-            effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
-            cursor = conn.execute(
-                """
-                UPDATE runs
-                SET state = ?,
-                    snapshot_status = ?,
-                    resumable = ?,
-                    revision_sha = ?,
-                    tree_sha = ?,
-                    finished_at = ?
-                WHERE run_id = ? AND state = ?
-                """,
-                (
-                    state,
-                    snapshot_status,
-                    resumable,
-                    revision_sha,
-                    tree_sha,
-                    effective_finished_at,
-                    run_id,
-                    current_state,
+            if view.state not in transitions.ACTIVE_RUN_STATES:
+                return
+            outcome = transitions.apply(
+                view,
+                transitions.RecoveryObserved(
+                    drain=drain, snapshot=snapshot, code=reason
                 ),
             )
-            if cursor.rowcount != 1:
-                raise RunError("store_unavailable", "run state changed during recovery")
-            turn_cursor = conn.execute(
-                """
-                UPDATE turns
-                SET state = ?, finished_at = ?
-                WHERE turn_id = ?
-                  AND run_id = ?
-                  AND state IN ('queued', 'running', 'interrupting')
-                """,
-                (state, effective_finished_at, turn_id, run_id),
-            )
-            if turn_cursor.rowcount != 1:
-                raise RunError(
-                    "store_unavailable", "turn state changed during recovery"
+            if isinstance(outcome, Refusal):
+                raise _refuse(outcome)
+            if outcome.changes_nothing:
+                return
+            if outcome.run_state is None:
+                # A queued run stays queued for its next turn; only the turns
+                # behind that one are cancelled, and the run settles nothing.
+                _write_outcome(
+                    conn,
+                    run_id=run_id,
+                    view=view,
+                    outcome=outcome,
+                    at=_monotonic_timestamp(conn, run_id, finished_at),
+                    host=self._host,
                 )
+                return
+            assert outcome.run_state is not None
+            assert outcome.snapshot_status is not None
+            if outcome.run_state is not RunState.FAILED:
+                reason = None
+            keeps_revision = (
+                outcome.snapshot_status is SnapshotStatus.VERIFIED
+                and revision_sha is not None
+                and tree_sha is not None
+            )
+            effective_finished_at = _monotonic_timestamp(conn, run_id, finished_at)
             payload: dict[str, object] = {
-                "status": state,
-                "snapshot_status": snapshot_status,
+                "status": outcome.run_state.value,
+                "snapshot_status": outcome.snapshot_status.value,
             }
             if reason is not None:
                 payload["reason"] = reason
-            if revision_sha is not None:
+            if keeps_revision:
                 payload["revision_sha"] = revision_sha
                 payload["tree_sha"] = tree_sha
-            _insert_event(
+            _write_outcome(
                 conn,
                 run_id=run_id,
-                turn_id=turn_id,
-                event_type="run.finished",
-                created_at=effective_finished_at,
-                payload=payload,
+                view=view,
+                outcome=outcome,
+                at=effective_finished_at,
+                revision=(
+                    (str(revision_sha), str(tree_sha)) if keeps_revision else None
+                ),
+                events=(("run.finished", effective_finished_at, payload),),
+                host=self._host,
             )
             if before_commit is not None:
-                before_commit()
-            return None
+                before_commit(outcome.run_state, reason)
 
     def list_runs(
         self, *, repo: str | None, state: str | None
     ) -> list[dict[str, object]]:
         try:
-            with self._maybe_read_conn() as conn:
-                if conn is None:
-                    return []
+            with self._read_conn() as conn:
                 rows = conn.execute(
                     """
                     SELECT * FROM runs
@@ -1490,8 +2844,15 @@ class RunStore:
         return [_serialize_run(row) for row in rows]
 
     def show_run(self, run_id: str) -> dict[str, object]:
-        row, events = self._read_run(run_id, after_seq=0, limit=None)
-        return {**_serialize_run(row), "events": events}
+        row, turns, events = self._read_run(
+            run_id, after_seq=0, limit=None, with_turns=True
+        )
+        return {
+            **_serialize_run(row),
+            "turns": turns,
+            "last_verified_revision": _last_verified_revision(turns),
+            "events": events,
+        }
 
     def events_page(
         self,
@@ -1510,7 +2871,9 @@ class RunStore:
                 "invalid_limit",
                 f"limit must be a whole number from 1 to {EVENTS_MAX_LIMIT}",
             )
-        _, events = self._read_run(run_id, after_seq=after_seq, limit=limit + 1)
+        _, _, events = self._read_run(
+            run_id, after_seq=after_seq, limit=limit + 1, with_turns=False
+        )
         page = events[:limit]
         return {
             "run_id": run_id,
@@ -1520,10 +2883,16 @@ class RunStore:
         }
 
     def _read_run(
-        self, run_id: str, *, after_seq: int, limit: int | None
-    ) -> tuple[sqlite3.Row, list[dict[str, object]]]:
-        """Read the run's row and its events after after_seq, in seq order,
-        at most limit of them, in one read transaction."""
+        self, run_id: str, *, after_seq: int, limit: int | None, with_turns: bool
+    ) -> tuple[sqlite3.Row, list[dict[str, object]], list[dict[str, object]]]:
+        """Read the run's row, its events after after_seq in seq order, at
+        most limit of them, and with `with_turns` its turns and their steers,
+        in one read transaction.
+
+        A caller that answers with events alone asks for no turn: a stream
+        reads a page on every tick, so reading every turn and every steer of
+        the run for it is a cost that repeats per tick per stream (3C-A2-4).
+        """
         try:
             with self._read_conn() as conn:
                 row = conn.execute(
@@ -1531,6 +2900,24 @@ class RunStore:
                 ).fetchone()
                 if row is None:
                     raise RunError("run_not_found", "run was not found")
+                turn_rows = (
+                    conn.execute(
+                        "SELECT * FROM turns WHERE run_id = ? ORDER BY seq", (run_id,)
+                    ).fetchall()
+                    if with_turns
+                    else []
+                )
+                steer_rows = (
+                    conn.execute(
+                        """
+                        SELECT turn_id, seq, state, reason
+                        FROM steers WHERE run_id = ? ORDER BY seq
+                        """,
+                        (run_id,),
+                    ).fetchall()
+                    if with_turns
+                    else []
+                )
                 event_rows = conn.execute(
                     """
                     SELECT seq, turn_id, type, created_at, payload_json
@@ -1551,13 +2938,29 @@ class RunStore:
             raise RunError(
                 "store_unavailable", "runs database could not be read"
             ) from None
-        return row, [
-            {
-                "seq": int(event["seq"]),
-                "turn_id": event["turn_id"],
-                "type": event["type"],
-                "created_at": event["created_at"],
-                "payload": json.loads(event["payload_json"]),
-            }
-            for event in event_rows
-        ]
+        steers: dict[int, list[dict[str, object]]] = {}
+        for steer in steer_rows:
+            steers.setdefault(int(steer["turn_id"]), []).append(
+                {
+                    "seq": int(steer["seq"]),
+                    "state": steer["state"],
+                    "reason": steer["reason"],
+                }
+            )
+        return (
+            row,
+            [
+                _serialize_turn(turn, steers.get(int(turn["turn_id"]), []))
+                for turn in turn_rows
+            ],
+            [
+                {
+                    "seq": int(event["seq"]),
+                    "turn_id": event["turn_id"],
+                    "type": event["type"],
+                    "created_at": event["created_at"],
+                    "payload": json.loads(event["payload_json"]),
+                }
+                for event in event_rows
+            ],
+        )

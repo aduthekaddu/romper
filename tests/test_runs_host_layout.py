@@ -18,6 +18,7 @@ import stat
 from pathlib import Path
 
 import pytest
+from _runs_egress_stubs import HostEgress
 from test_runs_core_e2e import _seed_scratch_repo
 
 from romper.runs import RepoConfig, RunError, driver, load_host_config
@@ -44,16 +45,27 @@ def _mkdir(path: Path, mode: int) -> Path:
 
 
 def _host_root(tmp_path: Path) -> Path:
-    """A root laid out the way B16 leaves a host: the runs directory is
-    root-owned, group `romper-run`, mode 0710, and nothing above it is
-    writable by group or others."""
+    """A root laid out the way setup leaves a host: the runs directory is
+    root-owned, group `romper-run`, mode 0710, nothing above it is writable by
+    group or others, and the worker egress plan the firewall loaded is the one
+    this host has."""
     root = _mkdir(tmp_path.resolve() / "host", 0o755)
     current = root
     for part in HOST_RUNS_PARTS:
         current = _mkdir(current / part, 0o755)
     current.chmod(RUNS_DIR_MODE)
     os.chown(current, TRUSTED_UID, RUN_GID)
+    _host_egress(root)
     return root
+
+
+def _host_egress(root: Path) -> HostEgress:
+    """This host's egress answers, with the plan it has now loaded: a host
+    whose firewall step has run. Writing them again changes nothing, so a test
+    that has only the root reads them back with this."""
+    egress = HostEgress(root)
+    egress.loads_the_plan()
+    return egress
 
 
 def _runs_dir(root: Path) -> Path:
@@ -495,7 +507,9 @@ def test_host_audit_log_writes_under_a_group_writable_log_dir(tmp_path: Path) ->
     logs = _host_logs_dir(root, log_mode=0o775)
     layout = _host_layout(root)
     try:
-        RunsAudit(layout).record_stop(run_id="hostaudit1", repo="scratch")
+        RunsAudit(layout).record_control(
+            action="stop", run_id="hostaudit1", repo="scratch"
+        )
     finally:
         layout.close()
 
@@ -521,7 +535,9 @@ def test_host_audit_log_refuses_an_audit_dir_others_may_reach(
     with pytest.raises((RunError, OSError)):
         layout = _host_layout(root, **changes)
         try:
-            RunsAudit(layout).record_stop(run_id="hostaudit2", repo="scratch")
+            RunsAudit(layout).record_control(
+                action="stop", run_id="hostaudit2", repo="scratch"
+            )
         finally:
             layout.close()
 
@@ -660,6 +676,8 @@ def test_host_placeholder_launcher_fails_run_before_workspace(tmp_path: Path) ->
     layout = _host_layout(root)
     try:
         runs = RunStore(layout)
+        # No daemon runs here, so this test builds the store the way one does.
+        runs.prepare_store()
         run_id = "hostplaceholder1"
         runs.create_run(
             run_id=run_id,
