@@ -5,7 +5,7 @@ import secrets
 import shlex
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 
 from romper.catalog import Recipe
@@ -58,8 +58,10 @@ def session_pid(runner: Runner = subprocess.run) -> int | None:
     return int(pids[0]) if result.returncode == 0 and pids else None
 
 
-def session_env(pid: int, proc: Path = Path("/proc")) -> dict[str, str]:
-    """The desktop session's own environment, limited to SESSION_VARS."""
+def session_env(
+    pid: int, proc: Path = Path("/proc"), names: Collection[str] = SESSION_VARS
+) -> dict[str, str]:
+    """A desktop process's own environment, limited to names."""
     try:
         raw = (proc / str(pid) / "environ").read_bytes()
     except OSError as error:
@@ -69,7 +71,7 @@ def session_env(pid: int, proc: Path = Path("/proc")) -> dict[str, str]:
     env = {}
     for item in raw.split(b"\0"):
         key, sep, value = item.decode(errors="replace").partition("=")
-        if sep and key in SESSION_VARS:
+        if sep and key in names:
             env[key] = value
     if "DISPLAY" not in env or "DBUS_SESSION_BUS_ADDRESS" not in env:
         raise DesktopError("the desktop session has no display or session bus")
