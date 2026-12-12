@@ -309,6 +309,16 @@ sandbox process. The process resumes the stored thread when the run has one.
 The daemon records command start, bounded command output and command finish
 events. A settled Codex turn's event includes frame, byte, item and event counts.
 
+A `[runs.agents.<key>]` table with `command` and `binary_sha256` selects the
+generic `cli` worker. `command` is an array whose first value is an absolute
+path. On a host, root must own the executable and only root may write it.
+Use `{prompt_file}` once to pass the sandbox path of the read-only prompt
+file. An optional `{session}` expands to the stored session ID, or to an empty
+string on the first turn. The worker emits one JSON object per line. It can
+start with `{"type":"session","id":"session-id"}` to supply a resume ID, emit
+assistant text with `{"type":"message","text":"..."}`, and finish with
+`{"type":"done","outcome":"completed"}` and a zero exit status.
+
 ### Mandatory Red/Green E2E loop for every sub-slice
 
 Every sub-slice and behavioral increment MUST follow this strict Red/Green sequence with **E2E tests at the real public entry point as the sole test mechanism** (no post-hoc unit tests written after implementation):

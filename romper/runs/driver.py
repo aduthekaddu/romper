@@ -372,6 +372,7 @@ def drive_turn(
     lock_fd: int,
     spec: AdapterSpec = ADAPTERS[FIXTURE_WORKER],
     pin: readiness.PinnedBinary | None = None,
+    settings: AgentConfig | None = None,
     sandbox: SandboxConfig | None = None,
     egress_watch: egress.EgressWatch | None = None,
     stopping: Callable[[], bool] | None = None,
@@ -446,6 +447,8 @@ def drive_turn(
                 thread_id=thread_id,
                 pinned=pin,
                 display=screen,
+                prompt=prompt or "",
+                settings=settings,
             ),
         )
         if scope is not None:
@@ -460,7 +463,6 @@ def drive_turn(
                 runs.record_scope_invocation_id(
                     run_id=run_id, turn_id=turn_id, invocation_id=invocation_id
                 )
-        opened_thread = session.thread_id
 
         def record_started() -> None:
             # The worker accepted the input, so the turn is its own from here,
@@ -475,7 +477,7 @@ def drive_turn(
                 base_sha=base_sha,
                 message_at=clock.now(),
                 prompt_digest=prompt_digest,
-                thread_id=opened_thread,
+                thread_id=session.thread_id,
             )
             started = True
 
@@ -755,7 +757,7 @@ def drive_claimed_run(
                 readiness.require_pinned_binary(
                     layout, settings or AgentConfig(agent=spec.key)
                 )
-                if spec.catalog_id is not None
+                if spec.requires_pin
                 else None
             )
             settled = drive_turn(
@@ -775,6 +777,7 @@ def drive_claimed_run(
                 lock_fd=lock_fd,
                 spec=spec,
                 pin=pin,
+                settings=settings,
                 sandbox=sandbox,
                 egress_watch=egress_watch,
                 stopping=stopping,

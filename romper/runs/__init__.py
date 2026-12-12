@@ -59,7 +59,8 @@ BASE_REF_PREFIXES = ("refs/heads/", "refs/tags/")
 AGENTS = ("codex",)
 FIXTURE_WORKER = "fixture"
 CODEX_WORKER = "codex"
-WORKERS = (FIXTURE_WORKER, CODEX_WORKER)
+CLI_WORKER = "cli"
+WORKERS = (FIXTURE_WORKER, CODEX_WORKER, CLI_WORKER)
 
 
 class RunError(RuntimeError):
@@ -156,6 +157,7 @@ class AgentConfig:
     binary: Path | None = None
     binary_sha256: str | None = None
     max_concurrent: int = DEFAULT_AGENT_MAX_CONCURRENT
+    arguments: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -350,6 +352,37 @@ def _parse_sandbox_table(sandbox: object) -> SandboxConfig:
     )
 
 
+PROMPT_FILE_ARG = "{prompt_file}"
+SESSION_ARG = "{session}"
+COMMAND_FIELD_RE = re.compile(r"\{prompt_file\}|\{session\}")
+
+
+def _parse_cli_command(command: object, key: str) -> tuple[str, tuple[str, ...]]:
+    if (
+        not isinstance(command, list)
+        or not command
+        or any(not isinstance(arg, str) or "\0" in arg for arg in command)
+    ):
+        raise RunError("invalid_config", f"{key}.command must be an argv array")
+    binary, *arguments = command
+    if "{" in binary or "}" in binary:
+        raise RunError(
+            "invalid_config",
+            f"{key}.command cannot use a placeholder as its executable",
+        )
+    fields = [field for arg in arguments for field in COMMAND_FIELD_RE.findall(arg)]
+    if (
+        fields.count(PROMPT_FILE_ARG) != 1
+        or fields.count(SESSION_ARG) > 1
+        or any(re.search(r"[{}]", COMMAND_FIELD_RE.sub("", arg)) for arg in arguments)
+    ):
+        raise RunError(
+            "invalid_config",
+            f"{key}.command needs one {{prompt_file}} and may use {{session}} once",
+        )
+    return binary, tuple(arguments)
+
+
 def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
     """Check the shape of the `[runs.agents]` tables, and return them.
 
@@ -367,23 +400,14 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
     parsed: dict[str, AgentConfig] = {}
     for name, section in agents.items():
         key = f"runs.agents.{name}"
-        if name not in AGENTS:
-            raise RunError(
-                "invalid_config",
-                f"[runs.agents] names no agent {name!r}; the agents are "
-                f"{', '.join(AGENTS)}",
-            )
         if not isinstance(section, dict) or not set(section) <= {
             "worker",
             "binary",
             "binary_sha256",
+            "command",
             "max_concurrent",
         }:
-            raise RunError(
-                "invalid_config",
-                f"[{key}] may set only worker, binary, binary_sha256 and "
-                "max_concurrent",
-            )
+            raise RunError("invalid_config", f"[{key}] has unknown fields")
         limit_key = f"{key}.max_concurrent"
         max_concurrent = _concurrency_limit(
             section.get("max_concurrent", DEFAULT_AGENT_MAX_CONCURRENT), limit_key
@@ -392,13 +416,25 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
             raise RunError(
                 "invalid_config", f"{limit_key} must not exceed runs.max_concurrent"
             )
-        worker = section.get("worker", FIXTURE_WORKER)
+        default_worker = CLI_WORKER if "command" in section else FIXTURE_WORKER
+        worker = section.get("worker", default_worker)
+        if name not in AGENTS and (worker != CLI_WORKER or not valid_repo_slug(name)):
+            raise RunError("invalid_config", f"[runs.agents] names no agent {name!r}")
         if worker not in WORKERS:
             raise RunError(
                 "invalid_config",
                 f"{key}.worker must be one of {', '.join(WORKERS)}",
             )
         binary = section.get("binary")
+        arguments: tuple[str, ...] = ()
+        if worker == CLI_WORKER:
+            if binary is not None:
+                raise RunError(
+                    "invalid_config", f"[{key}] use command with the cli worker"
+                )
+            binary, arguments = _parse_cli_command(section.get("command"), key)
+        elif "command" in section:
+            raise RunError("invalid_config", f"{key}.command requires the cli worker")
         digest = section.get("binary_sha256")
         if (binary is None) != (digest is None):
             raise RunError(
@@ -423,6 +459,7 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
             binary=None if binary is None else Path(str(binary)),
             binary_sha256=None if digest is None else str(digest),
             max_concurrent=max_concurrent,
+            arguments=arguments,
         )
     return parsed
 

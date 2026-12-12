@@ -168,8 +168,6 @@ class LocalRunManager:
     ) -> Created:
         """Return the run this create owns: a new queued row, or the run an
         identical request this actor already claimed."""
-        if agent != "codex":
-            raise RunError("unsupported_agent", "only the codex adapter is supported")
         if idempotency_key is not None:
             check_idempotency_key(idempotency_key)
 

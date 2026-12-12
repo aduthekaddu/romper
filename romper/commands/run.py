@@ -11,7 +11,6 @@ from pathlib import Path
 from romper import config as host_config
 from romper.provision import host
 from romper.runs import (
-    AGENTS,
     LOCAL_CLI,
     MAX_IDEMPOTENCY_KEY_LENGTH,
     RunError,
@@ -102,8 +101,8 @@ def register(subparsers) -> None:
     create.add_argument(
         "--agent",
         required=True,
-        choices=AGENTS,
-        help="worker adapter",
+        metavar="AGENT",
+        help="built-in or configured agent",
     )
     create.add_argument("--prompt", required=True, help="prompt text")
     create.add_argument(

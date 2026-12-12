@@ -4,11 +4,13 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from romper.runs import CODEX_WORKER, FIXTURE_WORKER
+from romper.runs import CLI_WORKER, CODEX_WORKER, FIXTURE_WORKER
 from romper.runs.adapters.base import (
     Adapter,
     AdapterSpec,
     Interrupt,
+    NdjsonEvent,
+    NdjsonFrames,
     Resume,
     Steer,
     TmpfsFile,
@@ -30,6 +32,24 @@ SIGNAL_FIXTURE = "fixture-sigint"
 CODEX_CREDENTIAL = TmpfsFile(Path("/run/codex/auth.json"), 0o600)
 
 ADAPTERS = {
+    CLI_WORKER: AdapterSpec(
+        key=CLI_WORKER,
+        catalog_id=None,
+        transport=Transport.NDJSON_ONESHOT,
+        steer=Steer.NONE,
+        interrupt=Interrupt.SIGINT,
+        resume=Resume.SESSION,
+        usage=Usage.NONE,
+        credential=None,
+        gui=False,
+        ledger_agent=None,
+        ndjson=NdjsonFrames(
+            kind="/type",
+            session=("session", "/id"),
+            terminal=("done", "/outcome"),
+            events=(NdjsonEvent("message", "message.assistant", (("text", "/text"),)),),
+        ),
+    ),
     CODEX_WORKER: AdapterSpec(
         key=CODEX_WORKER,
         catalog_id="codex",
@@ -70,7 +90,16 @@ def _app_server() -> Adapter:
     return CodexAdapter()
 
 
-TRANSPORTS: dict[Transport, Callable[[], Adapter]] = {Transport.APP_SERVER: _app_server}
+def _ndjson() -> Adapter:
+    from romper.runs.adapters.ndjson import NdjsonAdapter
+
+    return NdjsonAdapter()
+
+
+TRANSPORTS: dict[Transport, Callable[[], Adapter]] = {
+    Transport.APP_SERVER: _app_server,
+    Transport.NDJSON_ONESHOT: _ndjson,
+}
 
 
 def adapter_for(spec: AdapterSpec) -> Adapter:

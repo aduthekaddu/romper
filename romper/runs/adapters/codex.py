@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import posixpath
-import selectors
 import signal
 import string
 import subprocess
@@ -35,6 +34,14 @@ from romper.runs.adapters.base import (
     WorkerAbandoned,
     signal_group,
 )
+from romper.runs.adapters.stdio import (
+    FrameReader,
+    _close_stream,
+    _reap_process_group,
+)
+from romper.runs.adapters.stdio import (
+    WorkerExited as _WorkerExited,
+)
 from romper.runs.audit import digest_text
 from romper.runs.layout import WORKTREE_MOUNT, RunsLayout
 from romper.runs.transitions import WORKER_REJECTED, Control, TurnOutcome
@@ -52,9 +59,6 @@ BACKGROUND_FIXTURE_TIMEOUT_SECONDS = 50.0
 # end the turn, before it stops the worker itself.
 CANCEL_GRACE_SECONDS = 10.0
 EXIT_GRACE_SECONDS = 10.0
-GROUP_TERM_GRACE_SECONDS = 2.0
-GROUP_REAP_TIMEOUT_SECONDS = 3.0
-STOP_POLL_INTERVAL_SECONDS = 0.1
 # What one turn's worker may send, and what it may be sent (C19). Each bound
 # is a module attribute, so the fault driver scales it down and no test waits
 # for a real one. There is no bound on how many frames a turn may send: the
@@ -62,8 +66,6 @@ STOP_POLL_INTERVAL_SECONDS = 0.1
 #
 # How much of its stdout romper reads at once, and the longest line it reads
 # at all. A line over the limit is refused whichever chunk carries its end.
-READ_CHUNK_BYTES = 64 * 1024
-MAX_FRAME_BYTES = 1024 * 1024
 # Everything one turn may read from its worker's stdout.
 MAX_TURN_OUTPUT_BYTES = 256 * 1024 * 1024
 # How many items a worker may have started and not finished at one time.
@@ -261,85 +263,9 @@ def _parse_frame(raw_line: bytes) -> dict[str, object]:
     return frame
 
 
-class _WorkerExited(RunError):
-    pass
-
-
-class _FrameReader:
+class _FrameReader(FrameReader):
     def __init__(self, stdout_fd: int) -> None:
-        self._fd = stdout_fd
-        self._buf = bytearray()
-        # Everything this reader has taken from the worker, against the bound
-        # on what one turn may read.
-        self.bytes_read = 0
-        self.frames_read = 0
-        self._next_poll = time.monotonic() + STOP_POLL_INTERVAL_SECONDS
-        self._selector = selectors.DefaultSelector()
-        self._selector.register(stdout_fd, selectors.EVENT_READ)
-
-    def close(self) -> None:
-        try:
-            self._selector.unregister(self._fd)
-        except (KeyError, ValueError):
-            pass
-        self._selector.close()
-
-    def read_frame(
-        self,
-        deadline: float,
-        *,
-        on_poll: Callable[[], bool] | None = None,
-    ) -> dict[str, object] | None:
-        while True:
-            now = time.monotonic()
-            if on_poll is not None and self._next_poll <= now < deadline:
-                self._next_poll = now + STOP_POLL_INTERVAL_SECONDS
-                if on_poll():
-                    return None
-                now = time.monotonic()
-            # The line's own length decides, so where its end falls inside a
-            # chunk changes nothing: a line romper has read past the limit is
-            # refused whether its newline has arrived or not.
-            newline = self._buf.find(b"\n")
-            if newline != -1:
-                if newline > MAX_FRAME_BYTES:
-                    raise RunError(
-                        WORKER_PROTOCOL_ERROR,
-                        "codex fixture sent a line past the limit",
-                    )
-                raw_line = bytes(self._buf[:newline])
-                del self._buf[: newline + 1]
-                self.frames_read += 1
-                return _parse_frame(raw_line)
-            if len(self._buf) > MAX_FRAME_BYTES:
-                raise RunError(
-                    WORKER_PROTOCOL_ERROR, "codex fixture sent a line past the limit"
-                )
-            remaining = deadline - now
-            if remaining <= 0:
-                raise RunError("worker_timeout", "codex fixture timed out")
-            wait_seconds = remaining
-            if on_poll is not None:
-                wait_seconds = min(remaining, max(0.0, self._next_poll - now))
-            events = self._selector.select(timeout=wait_seconds)
-            if not events:
-                continue
-            try:
-                chunk = os.read(self._fd, READ_CHUNK_BYTES)
-            except OSError:
-                raise RunError(
-                    "worker_failed", "failed reading from codex fixture"
-                ) from None
-            if not chunk:
-                raise _WorkerExited(
-                    "worker_failed", "codex fixture exited unexpectedly"
-                )
-            self.bytes_read += len(chunk)
-            if self.bytes_read > MAX_TURN_OUTPUT_BYTES:
-                raise RunError(
-                    WORKER_OUTPUT_LIMIT, "codex fixture sent more than one turn reads"
-                )
-            self._buf.extend(chunk)
+        super().__init__(stdout_fd, _parse_frame, MAX_TURN_OUTPUT_BYTES)
 
 
 class _FrameWriter:
@@ -430,46 +356,6 @@ def _initialize(writer: _FrameWriter, reader: _FrameReader, deadline: float) -> 
     if not isinstance(reply.get("result"), dict) or "error" in reply:
         raise RunError("worker_failed", "Codex initialize failed")
     _send_frame(writer, {"jsonrpc": "2.0", "method": "initialized"})
-
-
-def _close_stream(stream: IO[bytes] | None) -> None:
-    if stream is not None:
-        try:
-            stream.close()
-        except OSError:
-            pass
-
-
-def _await_leader_exit(proc: subprocess.Popen[bytes], timeout: float) -> None:
-    # The fixture's stdout pipe is open only in the fixture itself, so EOF
-    # marks its exit without reaping it.
-    if proc.stdout is None or proc.stdout.closed:
-        return
-    fd = proc.stdout.fileno()
-    deadline = time.monotonic() + timeout
-    with selectors.DefaultSelector() as selector:
-        selector.register(fd, selectors.EVENT_READ)
-        while (remaining := deadline - time.monotonic()) > 0:
-            if selector.select(timeout=remaining):
-                try:
-                    if not os.read(fd, 4096):
-                        return
-                except OSError:
-                    return
-
-
-def _reap_process_group(proc: subprocess.Popen[bytes]) -> None:
-    _close_stream(proc.stdin)
-    signal_group(proc, signal.SIGTERM)
-    if proc.returncode is None:
-        _await_leader_exit(proc, GROUP_TERM_GRACE_SECONDS)
-    signal_group(proc, signal.SIGKILL)
-    _close_stream(proc.stdout)
-    _close_stream(proc.stderr)
-    try:
-        proc.wait(timeout=GROUP_REAP_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 def _valid_reported_path(value: str) -> bool:

@@ -150,8 +150,8 @@ def check_ready_to_create(layout: RunsLayout, config: RunsConfig, agent: str) ->
     real agent process per `create`, and it surfaces as `start_failed` at the
     launch instead.
     """
-    if agent not in AGENTS:
-        return
+    if agent not in AGENTS and agent not in config.agents:
+        raise RunError("unsupported_agent", "agent is not configured")
     ready = _agent_report(layout, config, agent, handshake=False)
     if not ready.reasons:
         return
@@ -168,7 +168,7 @@ def _agent_report(
 ) -> AgentReport:
     setting = config.agent(agent)
     spec = ADAPTERS[setting.worker]
-    if spec.catalog_id is None:
+    if not spec.requires_pin:
         # The bundled fixture is romper's own: no binary, no credential and no
         # adapter stand between a root and a fixture run.
         return AgentReport(
@@ -180,9 +180,13 @@ def _agent_report(
             reasons=(),
         )
     reasons: list[Reason] = []
-    launch, sandbox_reason = _sandbox(layout, config)
     pinned, binary_reason = _pinned_binary(layout, setting)
-    credential, credential_reason = _credential(layout, agent)
+    if binary_reason is not None and setting.arguments:
+        return AgentReport(agent, setting.worker, None, "absent", (binary_reason,))
+    launch, sandbox_reason = _sandbox(layout, config)
+    credential, credential_reason = (
+        ("absent", None) if spec.credential is None else _credential(layout, agent)
+    )
     way_out, egress_reason = _egress(layout, config)
     for reason in (sandbox_reason, binary_reason, credential_reason, egress_reason):
         if reason is not None:
@@ -255,7 +259,11 @@ def _pinned_binary(
 
 def require_pinned_binary(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
     pinned = _pin(layout, setting)
-    _check_digest(pinned)
+    if setting.arguments:
+        fd = launcher.open_command(pinned.path, pinned.sha256, layout.trusted_uid)
+        os.close(fd)
+    else:
+        _check_digest(pinned)
     return pinned
 
 
@@ -268,8 +276,9 @@ def _pin(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
         )
     installed = layout.host_path(catalog.HOST_CATALOG)
     directory = installed if installed.is_dir() else catalog.REPO_CATALOG
+    spec = ADAPTERS.get(setting.agent)
     try:
-        recipe = catalog.load(directory).get(ADAPTERS[setting.agent].catalog_id)
+        recipe = None if spec is None else catalog.load(directory).get(spec.catalog_id)
     except catalog.CatalogError as error:
         raise RunError(
             "binary_mismatch", f"the app catalog cannot be read: {error}"

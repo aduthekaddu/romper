@@ -29,7 +29,7 @@ from test_runs_queue_e2e import (
 from test_runs_resume_e2e import _shown
 from test_runs_steer_e2e import _steer, _steer_rows
 
-from romper.runs.adapters import ADAPTERS, SIGNAL_FIXTURE, Steer
+from romper.runs.adapters import ADAPTERS, SIGNAL_FIXTURE, Steer, Transport
 from romper.runs.audit import digest_text
 from romper.runs.driver import MonotonicClock
 from romper.runs.layout import RunsLayout
@@ -141,7 +141,10 @@ def test_interrupt_without_a_protocol_frame_settles_interrupted(
         _kill_leftover_group(pids)
 
 
-@pytest.mark.parametrize("worker", ADAPTERS)
+@pytest.mark.parametrize(
+    "worker",
+    [key for key, spec in ADAPTERS.items() if spec.transport is Transport.APP_SERVER],
+)
 def test_steer_refusal_comes_from_the_capability_row(
     unserved_runs_env, run_daemon, tmp_path, worker
 ):

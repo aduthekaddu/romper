@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from romper.runs import launcher, usage
+    from romper.runs import AgentConfig, launcher, usage
     from romper.runs.egress import WorkerEgress
     from romper.runs.layout import RunsLayout
     from romper.runs.readiness import PinnedBinary, Reason
@@ -62,6 +62,21 @@ CredentialTarget = TmpfsFile | BoundData
 
 
 @dataclass(frozen=True)
+class NdjsonEvent:
+    kind: str
+    event: str
+    fields: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class NdjsonFrames:
+    kind: str
+    session: tuple[str, str]
+    terminal: tuple[str, str]
+    events: tuple[NdjsonEvent, ...]
+
+
+@dataclass(frozen=True)
 class AdapterSpec:
     key: str
     catalog_id: str | None
@@ -73,6 +88,11 @@ class AdapterSpec:
     credential: CredentialTarget | None
     gui: bool
     ledger_agent: str | None
+    ndjson: NdjsonFrames | None = None
+
+    @property
+    def requires_pin(self) -> bool:
+        return self.catalog_id is not None or self.ndjson is not None
 
 
 @dataclass(frozen=True)
@@ -85,6 +105,8 @@ class LaunchContext:
     pinned: PinnedBinary | None
     thread_id: str | None
     display: launcher.DisplayLease | None
+    prompt: str = ""
+    settings: AgentConfig | None = None
 
 
 @dataclass(frozen=True)

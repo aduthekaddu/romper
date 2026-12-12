@@ -47,7 +47,13 @@ def main():
     record = {
         "prompt_sha256": hashlib.sha256(prompt).hexdigest(),
         "session_arg": session,
-        "process": [os.stat("/proc/self/ns/pid").st_ino, time.monotonic_ns()],
+        "process": [
+            os.stat("/proc/self/ns/pid").st_ino,
+            read_regular(f"/proc/{os.getpid()}/stat")
+            .rsplit(b")", 1)[1]
+            .split()[19]
+            .decode(),
+        ],
     }
     if prompt.startswith(b"SYNTHETIC-ARGV"):
         inspected = subprocess.run(

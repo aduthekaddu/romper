@@ -15,12 +15,10 @@ from test_runs_core_e2e import (
 )
 from test_runs_queue_e2e import _queue, _release_turn, _settled, _start, _worktree
 from test_runs_resume_e2e import _events, _resume, _run_row, _snapshot_ref
-from test_runs_sandbox_e2e import (
-    _add_sandbox_config,
-    sandbox_binary,  # noqa: F401
-)
+from test_runs_sandbox_e2e import _add_sandbox_config
+from test_runs_steer_e2e import _steer, _steer_rows
 
-pytest_plugins = ["test_runs_core_e2e"]
+pytest_plugins = ["test_runs_core_e2e", "test_runs_sandbox_e2e"]
 
 ONESHOT = Path(__file__).parent / "fixtures" / "runs" / "ndjson_oneshot_fixture.py"
 SESSION = "ndjson-session-42"
@@ -52,7 +50,7 @@ def _configure(
 
 
 @pytest.fixture
-def oneshot_env(unserved_runs_env, sandbox_binary, run_daemon):  # noqa: F811
+def oneshot_env(unserved_runs_env, sandbox_binary, run_daemon):
     env = unserved_runs_env
     _add_sandbox_config(env, sandbox_binary)
     _configure(env)
@@ -107,6 +105,9 @@ def test_oneshot_resume_passes_the_stored_session_key(oneshot_env):
 def test_oneshot_queue_runs_a_second_turn_in_a_new_process(oneshot_env):
     run_id = _create(oneshot_env, "hold")
     _wait_for_run_state(oneshot_env, run_id, frozenset({"running", "failed"}))
+    code, refused = _steer(oneshot_env, run_id, "steer unsupported")
+    assert (code, refused["error"]) == (1, "steer_unsupported")
+    assert _steer_rows(oneshot_env, run_id) == []
     _queue(oneshot_env, run_id, "second", seq=2)
     _release_turn(oneshot_env, run_id)
     assert _settled(oneshot_env, run_id)["state"] == "completed"
@@ -133,16 +134,12 @@ def test_generic_cli_refuses_a_relative_command(unserved_runs_env):
 
 
 @pytest.mark.parametrize("mode", [0o720, 0o702], ids=["group", "other"])
-def test_generic_cli_refuses_a_group_writable_command(
-    unserved_runs_env, sandbox_binary, mode  # noqa: F811
-):
-    _add_sandbox_config(unserved_runs_env, sandbox_binary)
+def test_generic_cli_refuses_a_group_writable_command(unserved_runs_env, mode):
     _configure(unserved_runs_env, mode=mode)
     _refused(unserved_runs_env, "agent_not_ready", "binary_mismatch")
 
 
-def test_generic_cli_refuses_a_digest_mismatch(unserved_runs_env, sandbox_binary):  # noqa: F811
-    _add_sandbox_config(unserved_runs_env, sandbox_binary)
+def test_generic_cli_refuses_a_digest_mismatch(unserved_runs_env):
     _configure(unserved_runs_env, mismatch=True)
     _refused(unserved_runs_env, "agent_not_ready", "binary_mismatch")
 
@@ -151,4 +148,4 @@ def test_unparsable_frame_fails_the_turn_with_worker_protocol_error(oneshot_env)
     run_id = _create(oneshot_env, "malformed")
     settled = _settled(oneshot_env, run_id)
     assert settled["state"] == "failed"
-    assert settled["turns"][0]["failure_code"] == "worker_protocol_error"
+    assert settled["turns"][0]["reason"] == "worker_protocol_error"

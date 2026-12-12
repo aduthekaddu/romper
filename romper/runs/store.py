@@ -405,6 +405,7 @@ class RunClaim:
     # Whether this run asked for a screen. The display itself is reserved by
     # the daemon that drives the run, not by the row.
     gui: bool = False
+    agent: str = "codex"
 
 
 @dataclass(frozen=True)
@@ -1066,7 +1067,7 @@ def _launch(conn: sqlite3.Connection, run_id: str) -> RunClaim:
     row = conn.execute(
         f"""
         SELECT runs.repo, runs.worker, runs.base_sha, runs.created_at,
-               runs.adapter_thread_id, runs.revision_sha, runs.tree_sha,
+               runs.agent, runs.adapter_thread_id, runs.revision_sha, runs.tree_sha,
                runs.gui,
                turns.turn_id, turns.seq, turns.delivery, turns.prompt,
                turns.prompt_length, turns.prompt_sha256
@@ -1095,6 +1096,7 @@ def _launch(conn: sqlite3.Connection, run_id: str) -> RunClaim:
         revision_sha=_optional_text(row["revision_sha"]),
         tree_sha=_optional_text(row["tree_sha"]),
         gui=bool(row["gui"]),
+        agent=str(row["agent"]),
     )
 
 
