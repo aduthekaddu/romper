@@ -451,6 +451,38 @@ def test_uninstall_removes_only_the_run_runtime(tmp_path):
     assert _bytes(tmp_path / "homes" / "romper" / ".hermes") == desktop
 
 
+def test_uninstall_names_the_runtime_trees_it_removes_with_romper_s_folder(tmp_path):
+    """`/opt/romper` is romper's own folder, and uninstall removes it whole.
+
+    A tree under it that romper did not record goes with it, so saying it was
+    left in place would be untrue: the next line removes it. Uninstall names
+    what goes, and the desktop's install, which is not under that folder,
+    stays where it is.
+    """
+    opt = tmp_path / "opt"
+    runtime = opt / "apps" / "hermes-run" / VERSION
+    (runtime / CHECKOUT).mkdir(parents=True)
+    (runtime / CHECKOUT / "README.md").write_text("the run runtime\n")
+    foreign = runtime.parent / "9.9.9"
+    foreign.mkdir()
+    (foreign / "theirs").write_text("not romper's\n")
+    (opt / "bin").mkdir()
+    # The marker install.sh writes into the folder it created. With it,
+    # uninstall removes the folder; without it, the folder is not romper's to
+    # remove and the trees under it are read one at a time.
+    (opt / "marker").write_text("romper\n")
+    desktop = _desktop_install(tmp_path)
+
+    result = run_uninstall(tmp_path, ledger=(str(runtime),))
+
+    assert result.returncode == 0, result.stderr
+    assert not opt.exists()
+    assert str(runtime) not in _ledger(tmp_path)
+    assert f"Removing {foreign} with {opt}" in result.stdout
+    assert f"Left {foreign}" not in result.stdout
+    assert _bytes(tmp_path / "homes" / "romper" / ".hermes") == desktop
+
+
 def _build_runtime(tree: Path) -> Path:
     """The runtime tree the way setup leaves it: the program inside the pinned
     checkout, owned by this user, writable by nobody else."""
