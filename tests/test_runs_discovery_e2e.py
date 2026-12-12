@@ -12,6 +12,19 @@ or this host's own name. The readiness code is held to the same boundary from
 the other side: an AST scan refuses an import of the desktop modules, because
 `romper/signin.py` reads a desktop login and a desktop login is not run
 readiness.
+
+The file name decides when these tests run, and that matters. A readiness
+report reads the stored credential, and `credentials.handover` hardens the
+process that asks: hard `RLIMIT_CORE` 0 and the dumpable flag cleared, for
+good. These tests ask for a report in this process, so any test that needs an
+unhardened runner has to be collected before them. Two do, and both raise
+their own hard core limit, which a hardened runner can no longer do:
+`test_runs_agents_e2e.py::test_credential_readers_start_their_children_with_no_core_dumps`
+and `test_runs_credential_e2e.py::test_credential_commands_are_not_dumpable`.
+`test_runs_rest_write_e2e.py` has hardened the runner the same way since
+before this file existed, so `credential` < `discovery` < `rest` is an order
+the suite already leaned on; this name is what holds it. One pytest process
+per file would retire the constraint instead.
 """
 
 import ast
