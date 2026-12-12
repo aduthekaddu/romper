@@ -464,7 +464,7 @@ def test_agents_reports_the_fixture_worker_as_ready(tmp_path: Path) -> None:
         },
         "concurrency": {"limit": 1, "active": 0},
         "status": "ready",
-        "verified": ["worker"],
+        "verified": ["worker", "transport"],
         "reasons": [],
     }
     plain = _run_agents(root)
@@ -477,7 +477,7 @@ def test_agents_reports_the_fixture_worker_as_ready(tmp_path: Path) -> None:
         "  capabilities: steer=protocol interrupt=protocol resume=thread "
         "usage=protocol gui=true\n"
         "  concurrency: limit=1 active=0\n"
-        "  verified: worker\n"
+        "  verified: worker transport\n"
     ) in plain.stdout, _output(plain)
 
 

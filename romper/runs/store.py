@@ -73,7 +73,7 @@ ACTIVE_RUN_STATES = frozenset(transitions.ACTIVE_RUN_STATES)
 SETTLED_TURN_STATES = frozenset(TurnState) - frozenset(
     {TurnState.QUEUED, *transitions.ACTIVE_TURN_STATES}
 )
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # The turn columns that hold what this turn has cost, in the ledger's order.
 USAGE_COUNT_COLUMNS = tuple(f"usage_{field}" for field in COUNT_FIELDS)
 USAGE_DUE_SQL = "state = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
@@ -339,6 +339,16 @@ V4_TABLE_STATEMENTS = (
     """,
 )
 
+# v5's column on `runs`: whether this run still holds its agent's slot because
+# nothing proved its worker gone. It is written by the settle that could not
+# prove the drain, and cleared only by a pass that proves the worker gone, so
+# the scheduler counts a possibly live worker and starts no second one beside
+# it. A store upgraded while a worker ran starts at 0, which is what the
+# version it came from recorded; the daemon that runs the step settles every
+# run it still finds active before it claims anything, and that settle writes
+# the column.
+V5_COLUMNS = {"runs": (("worker_held", "INTEGER NOT NULL DEFAULT 0"),)}
+
 
 @dataclass(frozen=True)
 class RunsPage:
@@ -374,10 +384,26 @@ class CreateRunResult:
 
 
 @dataclass(frozen=True)
+class HeldWorker:
+    """A settled run that still holds its agent's slot, with the scope its last
+    launch recorded. Nothing proved this worker gone, so the scheduler keeps
+    counting the run until a drain does. A local run and a run that never
+    launched name no scope."""
+
+    run_id: str
+    scope_unit: str | None
+    scope_invocation_id: str | None
+
+
+@dataclass(frozen=True)
 class DaemonWork:
     queued_run_ids: list[str]
     scrub_pending: int
     usage_pending: bool
+    # Every run whose slot is held by a worker nothing has proven gone. It is
+    # read with the rest of the poll's work, so the loop still opens one
+    # connection for all of it.
+    held_workers: list[HeldWorker]
 
 
 @dataclass(frozen=True)
@@ -1028,10 +1054,40 @@ ACTIVE_RUN_QUERY = f"""
 """
 
 
-# The states in which a run holds one of the scheduler's slots. The claim
-# transaction counts these, and so does every surface that reports how many
-# slots are held, so the count a client reads is the count that gates it.
-SLOT_HELD_SQL = "'starting', 'running', 'stopping'"
+# When a run holds one of the scheduler's slots, as a predicate over `runs`:
+# while it is starting, running or stopping, and after that for as long as
+# `worker_held` says nothing has proven its worker gone. A run that settled
+# with an undrained scope or a worker lock still held may have a process that
+# writes and spends, so its slot stays taken until a drain proves otherwise
+# and no second worker of that agent starts beside it. The claim transaction
+# counts these rows, and so does every surface that reports how many slots
+# are held, so the count a client reads is the count that gates it.
+SLOT_HELD_SQL = (
+    "(runs.state IN ('starting', 'running', 'stopping') OR runs.worker_held = 1)"
+)
+
+# Every run whose slot is held by a worker nothing proved gone, with the scope
+# its last launch recorded, so the drain that frees the slot asks about the
+# exact unit that launch named and never a name it guessed.
+HELD_WORKER_QUERY = """
+    SELECT runs.run_id, held.scope_unit, held.scope_invocation_id
+    FROM runs
+    LEFT JOIN turns AS held ON held.turn_id = (
+        SELECT turn_id FROM turns
+        WHERE turns.run_id = runs.run_id AND turns.scope_unit IS NOT NULL
+        ORDER BY turns.turn_id DESC LIMIT 1
+    )
+    WHERE runs.worker_held = 1
+    ORDER BY runs.rowid
+"""
+
+# A resume enqueues a new turn on an existing run. The turn ID is assigned
+# under the store's write lock, so it orders both fresh runs and resumes.
+QUEUED_RUN_SQL = f"""
+    SELECT runs.run_id, runs.agent, turns.turn_id
+    FROM runs JOIN turns ON turns.turn_id = ({DRIVEN_TURN_SQL})
+    WHERE runs.state = 'queued'
+"""
 
 
 class QueueStatus(TypedDict):
@@ -1044,17 +1100,17 @@ def _queue_status(
 ) -> QueueStatus | None:
     row = conn.execute(
         f"""
-        WITH active AS (
-            SELECT agent FROM runs WHERE state IN ({SLOT_HELD_SQL})
+        WITH queued AS ({QUEUED_RUN_SQL}), active AS (
+            SELECT agent FROM runs WHERE {SLOT_HELD_SQL}
         )
         SELECT waiting.agent,
                (SELECT COUNT(*) FROM active) AS global_active,
                (SELECT COUNT(*) FROM active WHERE agent = waiting.agent) AS agent_active,
-               (SELECT COUNT(*) FROM runs AS earlier
-                WHERE earlier.state = 'queued' AND earlier.agent = waiting.agent
-                  AND earlier.rowid < waiting.rowid) AS position
-        FROM runs AS waiting
-        WHERE waiting.run_id = ? AND waiting.state = 'queued'
+               (SELECT COUNT(*) FROM queued AS earlier
+                WHERE earlier.agent = waiting.agent
+                  AND earlier.turn_id < waiting.turn_id) AS position
+        FROM queued AS waiting
+        WHERE waiting.run_id = ?
         """,
         (run_id,),
     ).fetchone()
@@ -1317,6 +1373,29 @@ def _queue_turn_usage(
             entry.reason,
         ),
     )
+
+
+def _held_workers(conn: sqlite3.Connection) -> list[HeldWorker]:
+    """Every run whose slot a worker nothing proved gone still holds, read on
+    the caller's connection."""
+    return [
+        HeldWorker(
+            run_id=str(row["run_id"]),
+            scope_unit=_optional_text(row["scope_unit"]),
+            scope_invocation_id=_optional_text(row["scope_invocation_id"]),
+        )
+        for row in conn.execute(HELD_WORKER_QUERY).fetchall()
+    ]
+
+
+def _hold_worker(conn: sqlite3.Connection, run_id: str) -> None:
+    """Keep this run's slot until something proves its worker gone.
+
+    It is written in the same transaction as the settle that could not prove
+    the drain, and before that settle's own refusals can return, so a crash in
+    between can only leave the slot held, never free beside a live worker.
+    """
+    conn.execute("UPDATE runs SET worker_held = 1 WHERE run_id = ?", (run_id,))
 
 
 def _write_outcome(
@@ -1633,6 +1712,12 @@ def _migrate_to_v4(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migrate_to_v5(conn: sqlite3.Connection) -> None:
+    """Bring a v4 store to v5: the held-worker column on `runs`, and no row
+    rewritten."""
+    _add_columns(conn, V5_COLUMNS)
+
+
 # Each step and the version it lands on, in order. A store at a version below
 # one of these takes that step, so a v1 store and a v2 store share the last
 # leg, and one more version is one more row.
@@ -1640,6 +1725,7 @@ MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (2, _migrate_to_v2),
     (3, _migrate_to_v3),
     (4, _migrate_to_v4),
+    (5, _migrate_to_v5),
 )
 # The versions the prepare step can bring forward: the first schema, and every
 # version a step lands on.
@@ -2177,13 +2263,14 @@ class RunStore:
         try:
             with self._read_conn() as conn:
                 queued = conn.execute(
-                    "SELECT run_id FROM runs WHERE state = 'queued' ORDER BY rowid"
+                    f"SELECT run_id FROM ({QUEUED_RUN_SQL}) ORDER BY turn_id"
                 ).fetchall()
                 maintenance = conn.execute(
                     "SELECT COALESCE((SELECT pending FROM store_scrub WHERE id = 1), 0), "
                     f"EXISTS(SELECT 1 FROM usage_outbox WHERE {USAGE_DUE_SQL})",
                     (usage.PENDING, usage.at(datetime.now(UTC))),
                 ).fetchone()
+                held = _held_workers(conn)
         except sqlite3.Error:
             raise RunError(
                 "store_unavailable", "runs database could not be read"
@@ -2192,6 +2279,7 @@ class RunStore:
             [str(row["run_id"]) for row in queued],
             int(maintenance[0]),
             bool(maintenance[1]),
+            held,
         )
 
     def scrub_cleared_prompts(self, pending: int) -> None:
@@ -2229,7 +2317,7 @@ class RunStore:
                 rows = conn.execute(
                     f"""
                     SELECT agent, COUNT(*) AS held FROM runs
-                    WHERE state IN ({SLOT_HELD_SQL})
+                    WHERE {SLOT_HELD_SQL}
                     GROUP BY agent
                     """
                 ).fetchall()
@@ -2238,6 +2326,27 @@ class RunStore:
                 "store_unavailable", "runs database could not be read"
             ) from None
         return {str(row["agent"]): int(row["held"]) for row in rows}
+
+    def held_workers(self) -> list[HeldWorker]:
+        """Every run whose slot is held by a worker nothing proved gone, oldest
+        first. A store with no database holds no run at all."""
+        if not self.layout.database.is_file():
+            return []
+        try:
+            with self._read_conn() as conn:
+                return _held_workers(conn)
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+
+    def release_held_worker(self, run_id: str) -> None:
+        """Give back the slot a settled run kept while its worker might still
+        have been writing. Only a caller that has just proven that worker gone
+        calls it, and it writes nothing else: the run itself settled when the
+        drain was still unproven and keeps the row it settled with."""
+        with self._write_tx() as conn:
+            conn.execute("UPDATE runs SET worker_held = 0 WHERE run_id = ?", (run_id,))
 
     def active_runs(self) -> list[ActiveRun]:
         """Every run still active, oldest first, for crash recovery."""
@@ -2272,15 +2381,12 @@ class RunStore:
 
     def claim_run(self, run_id: str) -> RunClaim | None:
         """Move the first eligible run of its agent to starting."""
+        if self._scheduler is None:
+            raise RunError("store_unavailable", "claim requires a scheduler config")
         with self._write_tx() as conn:
-            if self._scheduler is not None:
-                queue = _queue_status(conn, run_id, self._scheduler)
-                if (
-                    queue is None
-                    or queue["blocked_by"] is not None
-                    or queue["position"]
-                ):
-                    return None
+            queue = _queue_status(conn, run_id, self._scheduler)
+            if queue is None or queue["blocked_by"] is not None or queue["position"]:
+                return None
             view = _read_view(conn, run_id)
             outcome = transitions.apply(view, transitions.RunClaimed())
             if isinstance(outcome, Refusal):
@@ -3418,8 +3524,15 @@ class RunStore:
         turn_id: int,
         reason: str,
         finished_at: str,
+        worker_held: bool = False,
     ) -> None:
+        """Settle an active run failed. `worker_held` says the driver could not
+        prove this run's worker gone, which keeps the run's slot."""
         with self._write_tx() as conn:
+            if worker_held:
+                # Written before the transition is even asked, so a run that
+                # settled meanwhile still keeps the slot its worker may hold.
+                _hold_worker(conn, run_id)
             view = _read_view(conn, run_id)
             outcome = transitions.apply(
                 view, transitions.DriverFailed(turn_id=turn_id, code=reason)
@@ -3578,12 +3691,17 @@ class RunStore:
         interrupted, and a run that settled meanwhile is left alone.
         `before_commit` gets the state the row takes and the reason it
         reports, so the caller records what is written, once.
+
+        A `held` drain is a worker this pass could not prove gone, so the run
+        keeps its slot whatever the table then writes.
         """
         if revision_sha is not None and (
             not valid_sha40(revision_sha) or not valid_sha40(tree_sha)
         ):
             raise RunError("git_failed", "snapshot identifiers are invalid")
         with self._write_tx() as conn:
+            if drain is transitions.Drain.HELD:
+                _hold_worker(conn, run_id)
             view = _read_view(conn, run_id)
             if view.state is None:
                 raise RunError("store_unavailable", "run disappeared before recovery")

@@ -32,7 +32,16 @@ from test_runs_host_layout import (
     _seeded_repo,
 )
 
-from romper.runs import RepoConfig, RunError, daemon, driver, launcher, scopes, store
+from romper.runs import (
+    RepoConfig,
+    RunError,
+    RunsConfig,
+    daemon,
+    driver,
+    launcher,
+    scopes,
+    store,
+)
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.layout import HOME, WORKTREE, RunsLayout
 from romper.runs.store import RunStore
@@ -366,7 +375,7 @@ def _worktree_ready(layout: RunsLayout, run_id: str) -> bool:
 
 
 def _queued_host_run(layout: RunsLayout, run_id: str, base_sha: str) -> store.RunClaim:
-    runs = RunStore(layout)
+    runs = RunStore(layout, scheduler=RunsConfig(repos={}, sandbox=None))
     # Only a daemon's prepare step builds the store, and these tests drive the
     # driver with no daemon, so they build it here first.
     runs.prepare_store()
@@ -433,6 +442,44 @@ def test_host_run_hands_its_worker_dirs_over_before_it_is_ready(
         # never reached a frame, so no invocation id was pinned.
         assert _recorded_scope(layout, run_id) == [(_unit(run_id), None)]
         assert runs.active_runs() == []
+    finally:
+        layout.close()
+
+
+def test_launch_failure_with_an_undrained_scope_never_captures_the_checkout(
+    tmp_path: Path, unchecked_launch: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _host_root(tmp_path)
+    repo, base_sha = _seeded_repo(root)
+    layout = _host_layout(root)
+    run_id = "hostscopefail1"
+    captured = []
+
+    def refuse_launch(*args, **kwargs):
+        raise RunError("worker_failed", "synthetic launch failure")
+
+    def capture(*args, **kwargs):
+        captured.append(True)
+        raise RunError("git_failed", "synthetic snapshot refusal")
+
+    monkeypatch.setattr(launcher, "host_launch", refuse_launch)
+    monkeypatch.setattr(driver, "drain_scope", lambda *args: "still populated")
+    monkeypatch.setattr(driver.worktree, "capture_snapshot", capture)
+    try:
+        claim = _queued_host_run(layout, run_id, base_sha)
+        driver.drive_claimed_run(
+            layout, RepoConfig(slug="scratch", path=repo, base_ref=BASE_REF), claim
+        )
+        runs = RunStore(layout)
+        run = runs.show_run(run_id)
+        assert captured == []
+        assert _finished_reasons(runs, run_id) == [driver.SCOPE_UNDRAINED]
+        assert (run["state"], run["snapshot_status"], run["resumable"]) == (
+            "failed",
+            "failed",
+            False,
+        )
+        assert runs.active_counts() == {"codex": 1}
     finally:
         layout.close()
 
@@ -604,7 +651,7 @@ def _running_host_run(
 ) -> None:
     """One run left as a crash leaves it: worktree ready, worker running, its
     scope recorded."""
-    runs = RunStore(layout)
+    runs = RunStore(layout, scheduler=RunsConfig(repos={}, sandbox=None))
     runs.prepare_store()
     runs.create_run(
         run_id=run_id,
@@ -679,6 +726,10 @@ def test_host_recovery_stops_the_recorded_scope_and_fails_closed_when_it_will_no
                 ["--signal=SIGKILL", unit],
             ]
             assert _finished_reasons(runs, run_id) == [driver.SCOPE_UNDRAINED]
+            assert runs.active_counts() == {"codex": 1}
+            systemd.scope(unit, populated=0, reply=_show(unit))
+            daemon.recover(layout, runs, RunsAudit(layout))
+            assert runs.active_counts() == {}
         else:
             assert kills == [], "a foreign scope is never signalled"
             assert _finished_reasons(runs, run_id) == [driver.SCOPE_UNDRAINED]

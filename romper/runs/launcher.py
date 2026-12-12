@@ -63,6 +63,7 @@ PROMPT_MOUNT = "/run/romper-prompt"
 NDJSON_WRAPPER_MOUNT = "/opt/romper-ndjson-worker.py"
 _NDJSON_WRAPPER = Path(__file__).resolve().with_name("_ndjson_worker.py")
 MAX_COMMAND_BYTES = 1024 * 1024 * 1024
+HASH_CHUNK_BYTES = 1024 * 1024
 FIXTURE_MOUNT = "/opt/romper-fixture/codex_fixture.py"
 WALKER_MOUNT = "/opt/romper-walker/walker.py"
 LOGIN_MOUNT = "/opt/romper-login/codex_login.py"
@@ -1088,6 +1089,18 @@ def _memfd_holding(content: bytes, name: str) -> int:
     return fd
 
 
+def pinned_digest(fd: int, *, byte_limit: int) -> str:
+    """Hash at most the limit, and read one extra byte to detect growth."""
+    digest = hashlib.sha256()
+    remaining = byte_limit
+    while chunk := os.read(fd, min(HASH_CHUNK_BYTES, remaining + 1)):
+        remaining -= len(chunk)
+        if remaining < 0:
+            raise RunError("binary_mismatch", "the pinned file exceeds its byte limit")
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def open_command(path: Path, digest: str, trusted_uid: int) -> int:
     """Return the checked descriptor so the sandbox mounts the same file."""
     if not path.is_absolute():
@@ -1110,8 +1123,7 @@ def open_command(path: Path, digest: str, trusted_uid: int) -> int:
             raise RunError(
                 "binary_mismatch", "the worker command is not a trusted executable"
             )
-        with open(fd, "rb", closefd=False) as source:
-            checked = hashlib.file_digest(source, "sha256").hexdigest()
+        checked = pinned_digest(fd, byte_limit=MAX_COMMAND_BYTES)
         if checked != digest:
             raise RunError(
                 "binary_mismatch", "the worker command does not match its digest"

@@ -16,6 +16,7 @@ from romper.runs.adapters.base import (
     Interrupt,
     LaunchContext,
     ProbeContext,
+    ProbeResult,
     Resume,
     WorkerAbandoned,
 )
@@ -32,7 +33,6 @@ from romper.runs.transitions import Control, TurnOutcome
 
 if TYPE_CHECKING:
     from romper.runs import usage
-    from romper.runs.readiness import Reason
 
 HANDSHAKE_SECONDS = 30.0
 CANCEL_GRACE_SECONDS = 10.0
@@ -151,8 +151,8 @@ class AcpAdapter:
     # report says so by listing no `handshake` among the checks that passed.
     has_handshake = False
 
-    def readiness(self, spec: AdapterSpec, probe: ProbeContext) -> Reason | None:
-        return None
+    def readiness(self, spec: AdapterSpec, probe: ProbeContext) -> ProbeResult:
+        return ProbeResult.SKIPPED
 
     def check_available(self, spec: AdapterSpec) -> None:
         return

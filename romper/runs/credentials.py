@@ -30,12 +30,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from romper.runs import AGENTS, RunError, valid_repo_slug
+from romper.runs import RunError, valid_repo_slug
 from romper.runs.adapters.base import BoundData
 from romper.runs.layout import RunsLayout
 
 __all__ = [
-    "AGENTS",
     "Credential",
     "CredentialKind",
     "account_file",
@@ -114,11 +113,7 @@ def harden_credential_process() -> None:
 def check_agent(agent: str) -> str:
     """Validate a name before using it to address a credential file."""
     if not valid_repo_slug(agent):
-        raise RunError(
-            "unknown_agent",
-            f"no agent named {agent!r} holds a run credential; "
-            f"the agents are {', '.join(AGENTS)}",
-        )
+        raise RunError("unknown_agent", "the run agent name is invalid")
     return agent
 
 

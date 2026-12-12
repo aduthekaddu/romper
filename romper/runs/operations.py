@@ -28,6 +28,7 @@ from romper.runs import (
     Caller,
     RunError,
     RunsConfig,
+    Transport,
     check_idempotency_key,
     readiness,
     valid_idempotency_key,
@@ -224,12 +225,17 @@ def agent_reports(
     """Every agent's readiness, probed once.
 
     Each call probes: there is no cache, so the answer is about the root as it
-    stands. The command line reads these reports, because it prints the
-    sentence each missing prerequisite carries; a remote caller gets
-    `read_agents`, which is these reports serialized.
+    stands. The command line renders the reports as text and a remote caller
+    gets `read_agents`, which is their JSON form; both carry a missing
+    prerequisite as its code alone.
     """
     authorize(caller, RunAction.AGENTS, None)
-    return readiness.report(layout, config, active=RunStore(layout).active_counts())
+    return readiness.report(
+        layout,
+        config,
+        active=RunStore(layout).active_counts(),
+        allow_account_probe=caller.transport is Transport.CLI,
+    )
 
 
 def read_agents(

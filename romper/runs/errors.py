@@ -62,6 +62,7 @@ HTTP_STATUS: Mapping[str, int] = {
     # the caller's way on.
     "audit_unavailable": 503,
     "daemon_unavailable": 503,
+    "readiness_busy": 503,
     "store_unavailable": 503,
     "too_many_streams": 503,
 }

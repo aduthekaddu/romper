@@ -41,6 +41,7 @@ from test_runs_queue_e2e import (
 from test_runs_resume_e2e import _resume, _shown
 from test_runs_worker_bounds_e2e import _RawFixture, _seed_marker
 
+from romper.runs import RunsConfig
 from romper.runs.audit import digest_text
 from romper.runs.layout import WORKTREE, RunsLayout
 from romper.runs.store import RunStore
@@ -874,7 +875,7 @@ def test_fixture_usage_is_skipped_on_a_host_layout(tmp_path: Path) -> None:
         root=_host_root(tmp_path), trusted_uid=os.getuid(), run_user=RUN_USER
     )
     try:
-        runs = RunStore(layout)
+        runs = RunStore(layout, scheduler=RunsConfig(repos={}, sandbox=None))
         runs.prepare_store()
         run_id = "hostusage1"
         created = runs.create_run(

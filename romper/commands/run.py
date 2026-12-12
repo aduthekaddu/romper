@@ -369,9 +369,7 @@ def register(subparsers) -> None:
         choices=("set", "login", "status", "clear"),
         help="set, login, status or clear",
     )
-    credential.add_argument(
-        "agent", metavar="AGENT", help=f"coding agent ({', '.join(credentials.AGENTS)})"
-    )
+    credential.add_argument("agent", metavar="AGENT", help="run agent name")
     credential.add_argument("--json", action="store_true", help="print JSON")
     # A credential belongs to the host alone, so there is no local-root mode,
     # and a login reads the host's own settings for the binary it signs in.

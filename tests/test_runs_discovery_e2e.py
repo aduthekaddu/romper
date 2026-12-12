@@ -28,11 +28,18 @@ per file would retire the constraint instead.
 """
 
 import ast
+import hashlib
 import json
+import os
 import socket
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from pathlib import Path
+from queue import Queue
+from threading import Event
 
 import httpx
+import pytest
 from test_runs_agents_e2e import (
     FAKE_CODEX,
     SYNTHETIC_KEY,
@@ -48,8 +55,20 @@ from test_runs_core_e2e import LocalRunsEnv, _cli_output, _cli_payload, _create_
 from test_runs_mcp_e2e import _call, _tool
 from test_runs_rest_read_e2e import RestService
 
-from romper.runs import AGENTS, FIXTURE_WORKER
+from romper.runs import (
+    FIXTURE_WORKER,
+    LOCAL_CLI,
+    AgentConfig,
+    RunError,
+    RunsConfig,
+    credentials,
+    egress,
+    launcher,
+    operations,
+    readiness,
+)
 from romper.runs.adapters import ADAPTERS, SIGNAL_FIXTURE, TRANSPORTS, adapter_for
+from romper.runs.layout import RunsLayout
 from romper.runs.tokens import SCOPE_READ, SCOPES
 
 pytest_plugins = ["test_runs_core_e2e", "test_runs_rest_read_e2e"]
@@ -105,22 +124,57 @@ def _row(payload: object, agent: str) -> dict:
 
 
 def test_agents_lists_every_registry_row_once(tmp_path: Path) -> None:
-    """One row per adapter row, once each, in registry order. Every agent
-    `create` accepts is among them: an agent a client may ask for is an agent
-    it can discover first. The other way round is not pinned, because the
-    registry holds rows `AGENTS` does not name yet, and discovery is how a
-    client learns they are there at all."""
+    """List each built-in agent once, in registry order."""
     assert _agent_rows(), "the registry holds no adapter row a run can name"
-    assert set(AGENTS) <= set(_agent_rows()), (
-        "every agent create accepts is an adapter row discovery reports"
+    root, _ = _agents_root(
+        tmp_path / "root",
+        "[runs.agents.claude]\nmax_concurrent = 1\n"
+        "[runs.agents.acp]\nmax_concurrent = 1\n",
     )
-    root, _ = _agents_root(tmp_path / "root", "")
 
     result = _run_agents(root, "--json")
 
     assert result.returncode == 0, _output(result)
     rows = _rows(json.loads(result.stdout))
     assert [row["agent"] for row in rows] == _agent_rows(), _output(result)
+    assert all((row["worker"], row["status"]) == ("fixture", "ready") for row in rows)
+
+
+def test_create_can_use_the_default_fixture_on_each_discovered_agent(rest) -> None:
+    bearer = rest.bearer(scopes=tuple(sorted(SCOPES)))
+    listed = _rest_agents(rest, bearer)
+    assert listed.status_code == 200, listed.text
+    for row in _rows(listed.json()):
+        assert (row["worker"], row["status"]) == ("fixture", "ready"), row
+        created = rest.post(
+            "/v1/runs",
+            bearer,
+            json={"repo": "scratch", "agent": row["agent"], "prompt": "fixture run"},
+        )
+        assert created.status_code == 201, (row["agent"], created.text)
+
+
+def test_configured_agent_is_discoverable_and_uses_the_same_create_gate(
+    runs_env: LocalRunsEnv,
+) -> None:
+    with runs_env.config_path.open("a", encoding="utf-8") as config:
+        config.write(
+            '\n[runs.agents.mine]\nworker = "cli"\n'
+            'command = ["/nonexistent", "{prompt_file}"]\n'
+            f'binary_sha256 = "{"0" * 64}"\n'
+        )
+
+    listed, payload = _cli_payload(runs_env, _agents_args(runs_env))
+    assert listed.returncode == 0, _cli_output(listed)
+    row = _row(payload, "mine")
+    assert row["worker"] == "cli", row
+
+    args = _create_args(runs_env, "custom worker")
+    args[args.index("--agent") + 1] = "mine"
+    created, body = _cli_payload(runs_env, args)
+    assert created.returncode == 1, _cli_output(created)
+    assert body["error"] == "agent_not_ready", body
+    assert body["reasons"] == row["reasons"], body
 
 
 def test_ready_lists_only_the_checks_that_passed(tmp_path: Path) -> None:
@@ -135,14 +189,21 @@ def test_ready_lists_only_the_checks_that_passed(tmp_path: Path) -> None:
     row = _row(json.loads(result.stdout), "codex")
     assert row["status"] == "not_ready", row
     assert row["reasons"] == ["sandbox_unavailable"], row
-    assert row["verified"] == ["worker", "binary", "digest", "credential", "egress"]
+    assert row["verified"] == [
+        "worker",
+        "transport",
+        "binary",
+        "digest",
+        "credential",
+        "egress",
+    ]
 
     fixture, _ = _agents_root(tmp_path / "fixture", _agents_table(worker="fixture"))
     ready = _run_agents(fixture, "--json")
     assert ready.returncode == 0, _output(ready)
     one = _row(json.loads(ready.stdout), "codex")
     assert one["status"] == "ready", one
-    assert one["verified"] == ["worker"], one
+    assert one["verified"] == ["worker", "transport"], one
     assert "handshake" not in one["verified"], one
 
 
@@ -185,7 +246,7 @@ def test_every_row_reports_what_its_own_transport_needs(tmp_path: Path) -> None:
     for agent in ("agy", "cursor-agent"):
         assert rows[agent]["status"] == "not_ready", rows[agent]
         assert rows[agent]["reasons"] == ["credential_channel_absent"], rows[agent]
-        assert rows[agent]["verified"] == ["worker"], rows[agent]
+        assert rows[agent]["verified"] == ["worker", "transport"], rows[agent]
 
     # A runtime tree is resolved, not hashed, so a root without one fails the
     # binary check and reaches no digest.
@@ -199,6 +260,7 @@ def test_every_row_reports_what_its_own_transport_needs(tmp_path: Path) -> None:
         assert rows[agent]["credential"] == "absent", rows[agent]
         assert rows[agent]["verified"] == [
             "worker",
+            "transport",
             "binary",
             "digest",
             "credential",
@@ -232,13 +294,41 @@ def test_create_refuses_a_row_whose_adapter_names_no_credential_file(
     assert body["reasons"] == ["credential_channel_absent"], body
 
 
+def test_discovery_and_create_refuse_a_missing_transport(
+    rest: RestService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delitem(TRANSPORTS, ADAPTERS["fixture"].transport)
+    bearer = rest.bearer(scopes=tuple(sorted(SCOPES)))
+    refused = rest.post(
+        "/v1/runs",
+        bearer,
+        json={"repo": "scratch", "agent": "codex", "prompt": "fixture run"},
+    )
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"] == "agent_not_ready"
+    assert refused.json()["reasons"] == ["adapter_unavailable"]
+
+    answered = _rest_agents(rest, bearer)
+    assert answered.status_code == 200, answered.text
+    row = _row(answered.json(), "codex")
+    assert row["status"] == "not_ready", row
+    assert row["verified"] == ["worker"], row
+    assert row["reasons"] == refused.json()["reasons"], row
+
+
 def test_every_transport_says_whether_it_has_a_network_free_handshake() -> None:
     """The lever behind the line above: a transport that cannot shake hands
     with the network unshared says so, so its rows are `ready` with no
     `handshake` entry instead of claiming a check they never ran."""
     assert TRANSPORTS, "the registry implements no transport"
-    for transport, build in TRANSPORTS.items():
-        assert isinstance(build().has_handshake, bool), transport
+    assert {
+        str(transport): build().has_handshake for transport, build in TRANSPORTS.items()
+    } == {
+        str(ADAPTERS["codex"].transport): True,
+        str(ADAPTERS["acp"].transport): False,
+        str(ADAPTERS["cli"].transport): False,
+        str(ADAPTERS["claude"].transport): False,
+    }
 
 
 def test_agents_output_carries_no_path_credential_or_host_name(
@@ -249,7 +339,10 @@ def test_agents_output_carries_no_path_credential_or_host_name(
     from romper.runs.readiness import AGENT_FIELDS, CHECKS
 
     root, _ = _prepared(tmp_path / "root")
-    _write_host_settings(root, _agents_table(), hostname=CONFIGURED_HOSTNAME)
+    pinned = tmp_path / "missing-pinned-executable"
+    _write_host_settings(
+        root, _agents_table(binary=pinned), hostname=CONFIGURED_HOSTNAME
+    )
 
     result = _run_agents(root, "--json")
 
@@ -268,22 +361,51 @@ def test_agents_output_carries_no_path_credential_or_host_name(
 
     plain = _run_agents(root)
     assert plain.returncode == 0, _output(plain)
-    # The operator's own terminal keeps the sentence each missing prerequisite
-    # carries, which names the file they have to fix; every other line it
-    # prints is held to the same rule the serialized answer is.
-    reasons = {
-        code for row in _rows(json.loads(result.stdout)) for code in row["reasons"]
-    }
-    said = [
-        line
-        for line in plain.stdout.splitlines()
-        if not any(line.startswith(f"  {code}: ") for code in reasons)
-    ]
-    for text in (result.stdout, *said):
-        for marker in (*PATH_MARKERS, CONFIGURED_HOSTNAME, socket.gethostname()):
+    assert "binary_mismatch" in plain.stdout
+    for text in (result.stdout, plain.stdout):
+        for marker in (
+            *PATH_MARKERS,
+            str(pinned),
+            CONFIGURED_HOSTNAME,
+            socket.gethostname(),
+        ):
             assert marker not in text, (marker, text)
         assert SYNTHETIC_KEY not in text, text
-    assert said, plain.stdout
+
+
+@pytest.mark.parametrize("mode", ["app-server", "command"])
+def test_pin_hash_refuses_a_file_that_grows_past_the_size_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    binary = tmp_path / "synthetic-worker"
+    binary.write_bytes(b"1234")
+    binary.chmod(0o700)
+    monkeypatch.setattr(readiness, "MAX_BINARY_BYTES", 4)
+    monkeypatch.setattr(launcher, "MAX_COMMAND_BYTES", 4)
+
+    def check_pin(contents: bytes) -> None:
+        digest = hashlib.sha256(contents).hexdigest()
+        if mode == "app-server":
+            readiness._check_file_digest(readiness.PinnedFile(binary, digest))
+        else:
+            os.close(launcher.open_command(binary, digest, os.getuid()))
+
+    check_pin(b"1234")
+    inode = binary.stat().st_ino
+    fstat = os.fstat
+
+    def grow_after_check(fd: int) -> os.stat_result:
+        info = fstat(fd)
+        if info.st_ino == inode and info.st_size == 4:
+            with binary.open("ab") as worker:
+                worker.write(b"5")
+        return info
+
+    monkeypatch.setattr(os, "fstat", grow_after_check)
+    with pytest.raises(RunError) as refused:
+        check_pin(b"12345")
+    assert refused.value.code == "binary_mismatch"
+    assert binary.read_bytes() == b"12345"
 
 
 def test_readiness_imports_no_desktop_module() -> None:
@@ -418,6 +540,109 @@ def test_agents_needs_read_scope_and_refuses_an_mcp_token(
 
     rest.tokens.revoke("with-read")
     assert _rest_agents(rest, with_read).status_code == 401
+
+
+def test_rest_and_mcp_discovery_refuse_promptly_when_probes_are_full(
+    rest: RestService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered = Queue()
+    release = Event()
+
+    def hold_report(*args, **kwargs):
+        entered.put(None)
+        assert release.wait(15), "test did not release the reports"
+        return []
+
+    monkeypatch.setattr(readiness, "report", hold_report)
+    bearer = rest.bearer()
+    without_read = rest.bearer("without-read", scopes=tuple(SCOPES - {SCOPE_READ}))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        call_rest = pool.submit(_rest_agents, rest, bearer)
+        call_mcp = pool.submit(_tool, rest, bearer, AGENTS_TOOL, {})
+        try:
+            entered.get(timeout=10)
+            entered.get(timeout=10)
+            extra_rest = pool.submit(_rest_agents, rest, bearer)
+            extra_mcp = pool.submit(_tool, rest, bearer, AGENTS_TOOL, {})
+            _, pending = wait([extra_rest, extra_mcp], timeout=5)
+            assert not pending, "discovery waited for an occupied probe slot"
+            assert extra_rest.result().status_code == 503
+            assert extra_rest.result().json()["error"] == "readiness_busy"
+            refused, body = extra_mcp.result()
+            assert refused is True and body["error"] == "readiness_busy", body
+            assert _rest_agents(rest, without_read).status_code == 403
+            refused, body = _tool(rest, without_read, AGENTS_TOOL, {})
+            assert refused is True and body["error"] == "insufficient_scope", body
+        finally:
+            release.set()
+        assert call_rest.result().status_code == 200
+        assert call_mcp.result() == (False, {"agents": []})
+    assert _rest_agents(rest, bearer).status_code == 200
+
+
+@pytest.mark.parametrize("appeared_after_check", [False, True])
+def test_remote_discovery_does_not_start_an_account_probe(
+    rest: RestService, monkeypatch: pytest.MonkeyPatch, appeared_after_check: bool
+) -> None:
+    account = credentials.Credential(
+        kind=credentials.CredentialKind.ACCOUNT, generation=2, auth={"tokens": {}}
+    )
+    checked = (
+        credentials.Credential(
+            kind=credentials.CredentialKind.API_KEY, generation=1, key=SYNTHETIC_KEY
+        )
+        if appeared_after_check
+        else account
+    )
+    absent = credentials.Credential(kind=credentials.CredentialKind.NONE, generation=0)
+    setting = AgentConfig(
+        "codex", worker="codex", binary=FAKE_CODEX, binary_sha256=_fake_codex_sha256()
+    )
+    agent_setting = RunsConfig.agent
+    monkeypatch.setattr(
+        RunsConfig,
+        "agent",
+        lambda config, name: (
+            setting if name == "codex" else agent_setting(config, name)
+        ),
+    )
+    monkeypatch.setattr(
+        credentials,
+        "read_credential",
+        lambda layout, agent: checked if agent == "codex" else absent,
+    )
+    monkeypatch.setattr(credentials, "handover", lambda *args: nullcontext(account))
+    sandbox = launcher.WorkerLaunch(bwrap=FAKE_CODEX)
+    way_out = egress.WorkerEgress(helper=FAKE_CODEX, resolv_conf=b"")
+    monkeypatch.setattr(readiness, "_sandbox", lambda *args: (sandbox, None))
+    monkeypatch.setattr(readiness, "_egress", lambda *args: (way_out, None))
+    probes = []
+
+    def start_probe(launch, *, auth_file, **kwargs):
+        probes.append((launch.egress, auth_file is not None))
+        raise RunError("worker_failed", "synthetic probe stopped before spawning")
+
+    monkeypatch.setattr(launcher, "start_probe", start_probe)
+    bearer = rest.bearer()
+    answered = _rest_agents(rest, bearer)
+    assert answered.status_code == 200, answered.text
+    refused, called = _tool(rest, bearer, AGENTS_TOOL, {})
+    assert refused is False, called
+    assert probes == []
+    for payload in (answered.json(), called):
+        row = _row(payload, "codex")
+        assert row["credential"] == checked.status
+        assert row["status"] == "ready", row
+        assert "handshake" not in row["verified"], row
+
+    layout = RunsLayout.local(rest.env.local_root)
+    try:
+        operations.agent_reports(
+            layout, RunsConfig(repos={}, sandbox=None), caller=LOCAL_CLI
+        )
+    finally:
+        layout.close()
+    assert probes == [(way_out, True)]
 
 
 def test_agents_counts_the_runs_of_a_root_with_no_store(tmp_path: Path) -> None:

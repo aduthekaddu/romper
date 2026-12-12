@@ -15,7 +15,6 @@ the account file in its private Codex home. The shared credential lock
 keeps a probe from handing over a credential after `clear` returns.
 """
 
-import hashlib
 import hmac
 import os
 import selectors
@@ -29,10 +28,8 @@ from typing import BinaryIO
 
 from romper import apps, catalog
 from romper.runs import (
-    AGENTS,
     CODEX_WORKER,
     COMMAND_WORKERS,
-    FIXTURE_WORKER,
     AgentConfig,
     RunError,
     RunsConfig,
@@ -40,11 +37,12 @@ from romper.runs import (
     egress,
     launcher,
 )
-from romper.runs.adapters import ADAPTERS, SIGNAL_FIXTURE, adapter_for, hermes
+from romper.runs.adapters import ADAPTERS, AGENT_KEYS, TRANSPORTS, hermes
 from romper.runs.adapters.base import (
     AdapterSpec,
     BoundData,
     ProbeContext,
+    ProbeResult,
     Transport,
     capability_words,
     credential_target,
@@ -58,7 +56,6 @@ from romper.runs.layout import RunsLayout, RunsMode
 # read as `binary_mismatch`. The bound keeps a hash from reading a file without
 # end; it is not a statement about how large an agent may be.
 MAX_BINARY_BYTES = 1024 * 1024 * 1024
-HASH_CHUNK_BYTES = 1024 * 1024
 # How long a device-code login may take, from the spawn to the account file.
 # The operator has to open a URL and type a code, so it is minutes, not
 # seconds; a login that never finishes is ended rather than left running.
@@ -69,16 +66,12 @@ LOGIN_POLL_SECONDS = 0.1
 LOGIN_EXIT_GRACE_SECONDS = 2.0
 LOGIN_CHUNK_BYTES = 16 * 1024
 
-# romper's own bundled workers. A run can be configured onto one of them, but
-# no client can ask for one: they are what a root runs with no binary and no
-# credential, so they are workers and never agents.
-FIXTURE_WORKERS = frozenset({FIXTURE_WORKER, SIGNAL_FIXTURE})
-
 # The checks a report runs, in the order it runs them. `verified` names the
 # ones that passed, so a report never claims a check it skipped: a transport
 # with no network-free handshake has no `handshake` entry, and neither has a
 # report that stopped before it got there.
 CHECK_WORKER = "worker"
+CHECK_TRANSPORT = "transport"
 CHECK_SANDBOX = "sandbox"
 CHECK_BINARY = "binary"
 CHECK_DIGEST = "digest"
@@ -87,6 +80,7 @@ CHECK_EGRESS = "egress"
 CHECK_HANDSHAKE = "handshake"
 CHECKS = (
     CHECK_WORKER,
+    CHECK_TRANSPORT,
     CHECK_SANDBOX,
     CHECK_BINARY,
     CHECK_DIGEST,
@@ -114,14 +108,9 @@ AGENT_FIELDS = frozenset(
 )
 
 
-def agent_keys() -> tuple[str, ...]:
-    """Every agent a run can name, in the order the registry holds them.
-
-    The registry is the one list: an adapter row is an agent, except romper's
-    own fixtures. So a new row is discovered, and gated before a `create`
-    stores anything, without an edit here.
-    """
-    return tuple(key for key in ADAPTERS if key not in FIXTURE_WORKERS)
+def agent_keys(config: RunsConfig) -> tuple[str, ...]:
+    """Every agent a run can name, built-ins first in registry order."""
+    return tuple(dict.fromkeys((*AGENT_KEYS, *config.agents)))
 
 
 @dataclass(frozen=True)
@@ -185,8 +174,13 @@ class AgentReport:
 
     def lines(self) -> list[str]:
         """The same answer for an operator's terminal: the headline, what the
-        worker can do, its share of the limits, the checks that passed, and a
-        sentence per prerequisite that is missing."""
+        worker can do, its share of the limits, the checks that passed, and the
+        code of each prerequisite that is missing.
+
+        The code is all a reason publishes. A reason's sentence is internal
+        text: it is built from whatever error the check hit, so it can name a
+        file, a uid or this host, and a worker's own refusal can reach it. The
+        code names the check to fix; the settings name the file."""
         words = capability_words(self.capabilities)
         slots = self.concurrency
         return [
@@ -195,7 +189,7 @@ class AgentReport:
             + " ".join(f"{key}={_word(value)}" for key, value in words.items()),
             f"  concurrency: limit={slots.limit} active={slots.active}",
             f"  verified: {' '.join(self.verified) or 'none'}",
-            *(f"  {reason.code}: {reason.message}" for reason in self.reasons),
+            *(f"  {reason.code}" for reason in self.reasons),
         ]
 
     def headline(self) -> str:
@@ -274,6 +268,7 @@ def report(
     *,
     active: Mapping[str, int],
     handshake: bool = True,
+    allow_account_probe: bool = False,
 ) -> list[AgentReport]:
     """Every agent's readiness, in the order the registry holds the rows.
 
@@ -282,8 +277,15 @@ def report(
     runs are the store's to count.
     """
     return [
-        _agent_report(layout, config, agent, handshake=handshake, active=active)
-        for agent in agent_keys()
+        _agent_report(
+            layout,
+            config,
+            agent,
+            handshake=handshake,
+            active=active,
+            allow_account_probe=allow_account_probe,
+        )
+        for agent in agent_keys(config)
     ]
 
 
@@ -293,7 +295,7 @@ def check_ready_to_create(layout: RunsLayout, config: RunsConfig, agent: str) ->
     real agent process per `create`, and it surfaces as `start_failed` at the
     launch instead.
     """
-    if agent not in AGENTS and agent not in config.agents:
+    if agent not in agent_keys(config):
         raise RunError("unsupported_agent", "agent is not configured")
     # No slot counts: this asks whether the root could start the agent at all,
     # and the scheduler is what holds a claim against the limit.
@@ -310,23 +312,35 @@ def _agent_report(
     *,
     handshake: bool,
     active: Mapping[str, int],
+    allow_account_probe: bool = False,
 ) -> AgentReport:
     setting = config.agent(agent)
     spec = ADAPTERS[setting.worker]
     concurrency = Concurrency(limit=setting.max_concurrent, active=active.get(agent, 0))
-    if not spec.requires_pin:
-        # The bundled fixture is romper's own: no binary, no credential and no
-        # adapter stand between a root and a fixture run.
-        return AgentReport(
-            agent=agent,
-            worker=setting.worker,
-            version=None,
-            # Which kind it holds, if any; the fixture needs none.
-            credential=_credential(layout, agent)[0],
-            capabilities=spec,
-            concurrency=concurrency,
-            verified=(CHECK_WORKER,),
+    report = AgentReport(
+        agent=agent,
+        worker=setting.worker,
+        version=None,
+        credential="absent",
+        capabilities=spec,
+        concurrency=concurrency,
+        verified=(CHECK_WORKER,),
+    )
+    # Check 2: the row names a transport this build implements. Without one
+    # nothing can speak to the worker, so no later check is worth running and
+    # `create` has to refuse the row too.
+    transport = TRANSPORTS.get(spec.transport)
+    if transport is None:
+        reason = Reason(
+            "adapter_unavailable", "the worker has no transport implementation"
         )
+        return replace(report, reasons=(reason,))
+    adapter = transport()
+    report = replace(report, verified=(CHECK_WORKER, CHECK_TRANSPORT))
+    if not spec.requires_pin:
+        # The bundled fixture is romper's own: past the transport, no binary
+        # and no credential stand between a root and a fixture run.
+        return replace(report, credential=_credential(layout, agent)[0])
     target = credential_target(spec, setting)
     if spec.catalog_id is not None and target is None:
         # A row the catalog installs but that names no file to hand a
@@ -335,30 +349,12 @@ def _agent_report(
             "credential_channel_absent",
             "this adapter declares no file for a run credential",
         )
-        return AgentReport(
-            agent=agent,
-            worker=setting.worker,
-            version=None,
-            credential="absent",
-            capabilities=spec,
-            concurrency=concurrency,
-            verified=(CHECK_WORKER,),
-            reasons=(reason,),
-        )
+        return replace(report, reasons=(reason,))
     pinned, binary_reason = _pinned_binary(layout, setting)
     if binary_reason is not None and setting.worker in COMMAND_WORKERS:
         # A command row with no command to run: the one thing to fix, and
         # nothing else was looked at, so nothing else is reported either way.
-        return AgentReport(
-            agent=agent,
-            worker=setting.worker,
-            version=None,
-            credential="absent",
-            capabilities=spec,
-            concurrency=concurrency,
-            verified=(CHECK_WORKER,),
-            reasons=(binary_reason,),
-        )
+        return replace(report, reasons=(binary_reason,))
     launch, sandbox_reason = _sandbox(layout, config)
     credential, credential_reason = (
         ("absent", None)
@@ -382,32 +378,31 @@ def _agent_report(
             pinned = None
     checks.append((CHECK_CREDENTIAL, credential_reason))
     checks.append((CHECK_EGRESS, egress_reason))
-    verified: list[str] = [CHECK_WORKER]
+    verified = list(report.verified)
     reasons: list[Reason] = []
     for name, reason in checks:
         if reason is None:
             verified.append(name)
         else:
             reasons.append(reason)
-    if handshake and not reasons and launch is not None and pinned is not None:
-        adapter = adapter_for(spec)
-        # A transport with no network-free handshake is judged by the checks
-        # above alone, and its report says so by listing no `handshake`.
-        if adapter.has_handshake:
-            handshake_reason = adapter.readiness(
-                spec, ProbeContext(layout, launch, pinned, way_out)
-            )
-            if handshake_reason is None:
-                verified.append(CHECK_HANDSHAKE)
-            else:
-                reasons.append(handshake_reason)
-    return AgentReport(
-        agent=agent,
-        worker=setting.worker,
+    if (
+        handshake
+        and adapter.has_handshake
+        and not reasons
+        and launch is not None
+        and pinned is not None
+    ):
+        result = adapter.readiness(
+            spec, ProbeContext(layout, launch, pinned, way_out, allow_account_probe)
+        )
+        if result is ProbeResult.VERIFIED:
+            verified.append(CHECK_HANDSHAKE)
+        elif isinstance(result, Reason):
+            reasons.append(result)
+    return replace(
+        report,
         version=None if pinned is None else pinned.version,
         credential=credential,
-        capabilities=spec,
-        concurrency=concurrency,
         verified=tuple(verified),
         reasons=tuple(reasons),
     )
@@ -590,25 +585,23 @@ def _check_file_digest(file: PinnedFile) -> None:
     except OSError as error:
         raise RunError(
             "binary_mismatch",
-            f"the pinned agent file {file.path} cannot be read ({error.strerror})",
+            f"the pinned agent file cannot be read ({error.strerror})",
         ) from None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BINARY_BYTES:
             raise RunError(
                 "binary_mismatch",
-                f"the pinned agent file {file.path} must be a regular file "
+                "the pinned agent file must be a regular file "
                 f"of at most {MAX_BINARY_BYTES} bytes",
             )
-        digest = hashlib.sha256()
-        while chunk := os.read(fd, HASH_CHUNK_BYTES):
-            digest.update(chunk)
+        digest = launcher.pinned_digest(fd, byte_limit=MAX_BINARY_BYTES)
     finally:
         os.close(fd)
-    if not hmac.compare_digest(digest.hexdigest(), file.sha256):
+    if not hmac.compare_digest(digest, file.sha256):
         raise RunError(
             "binary_mismatch",
-            f"the file at {file.path} is not the one this root pins, so "
+            "the pinned agent file is not the one this root pins, so "
             "romper will not run it",
         )
 

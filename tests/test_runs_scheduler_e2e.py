@@ -30,8 +30,9 @@ from test_runs_queue_e2e import (
     _start,
     _worktree,
 )
-from test_runs_resume_e2e import P1, _shown
+from test_runs_resume_e2e import P1, _resume, _shown
 
+from romper.runs import RunError, RunsConfig
 from romper.runs.audit import digest_text
 from romper.runs.driver import MonotonicClock
 from romper.runs.layout import RunsLayout
@@ -156,6 +157,56 @@ def test_fifo_order_within_one_agent(runs_env, run_daemon, tmp_path) -> None:
     finished = [_complete(runs_env, run_id) for run_id in run_ids]
     for earlier, later in pairwise(finished):
         assert _event_time(earlier, "run.finished") <= _event_time(later, "run.started")
+
+
+def test_resumed_run_joins_the_tail_of_its_agent_queue(runs_env, run_daemon) -> None:
+    _start(run_daemon, runs_env)
+    old = _gated_run(runs_env)
+    _complete(runs_env, old)
+    blocker = _gated_run(runs_env)
+    waiting = _start_background_run(runs_env, P1)
+
+    resumed = _resume(runs_env, old, P1)
+    assert resumed.returncode == 0, _cli_output(resumed)
+    _assert_queued(runs_env, waiting, 0, "agent_limit")
+    _assert_queued(runs_env, old, 1, "agent_limit")
+    layout = RunsLayout.local(runs_env.local_root)
+    try:
+        assert RunStore(layout).read_daemon_work().queued_run_ids == [waiting, old]
+    finally:
+        layout.close()
+
+    _complete(runs_env, blocker)
+    _complete(runs_env, waiting)
+    _wait_for_run_state(runs_env, old, COMPLETED)
+
+
+def test_claim_refuses_to_skip_the_first_run_of_an_agent(runs_env) -> None:
+    layout = RunsLayout.local(runs_env.local_root)
+    try:
+        runs = RunStore(layout, scheduler=RunsConfig(repos={}, sandbox=None))
+        runs.prepare_store()
+        first = _reserve_fixture(runs, runs_env, "codex")
+        second = _reserve_fixture(runs, runs_env, "codex")
+
+        assert runs.claim_run(second) is None
+        assert runs.claim_run(first) is not None
+    finally:
+        layout.close()
+
+
+def test_claim_requires_the_daemons_scheduler(runs_env) -> None:
+    layout = RunsLayout.local(runs_env.local_root)
+    try:
+        runs = RunStore(layout)
+        runs.prepare_store()
+        run_id = _reserve_fixture(runs, runs_env, "codex")
+
+        with pytest.raises(RunError, match="scheduler"):
+            runs.claim_run(run_id)
+        assert runs.show_run(run_id)["state"] == "queued"
+    finally:
+        layout.close()
 
 
 def test_limit_is_never_exceeded_under_a_burst(runs_env, run_daemon, tmp_path) -> None:

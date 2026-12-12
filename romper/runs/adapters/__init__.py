@@ -241,6 +241,10 @@ ADAPTERS[SIGNAL_FIXTURE] = replace(
     interrupt=Interrupt.SIGINT,
 )
 
+AGENT_KEYS = tuple(
+    key for key in ADAPTERS if key not in (FIXTURE_WORKER, SIGNAL_FIXTURE)
+)
+
 
 def _app_server() -> Adapter:
     from romper.runs.adapters.codex import CodexAdapter
