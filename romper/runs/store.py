@@ -499,6 +499,23 @@ class ArtifactRecord:
     turn_seq: int | None
 
 
+# The fields recovery reads about an artifact row, for the two questions it
+# asks of them: what a run left to settle, and what still claims a stop.
+RECORDING_WORK_SQL = (
+    "SELECT a.artifact_id, a.run_id, a.unit, t.seq AS turn_seq "
+    "FROM artifacts AS a LEFT JOIN turns AS t ON t.turn_id = a.turn_id"
+)
+
+
+def _artifact_record(row) -> ArtifactRecord:
+    return ArtifactRecord(
+        artifact_id=str(row["artifact_id"]),
+        run_id=str(row["run_id"]),
+        unit=str(row["unit"] or ""),
+        turn_seq=None if row["turn_seq"] is None else int(row["turn_seq"]),
+    )
+
+
 @dataclass(frozen=True)
 class StopRequestResult:
     settled_run: dict[str, object] | None = None
@@ -2732,21 +2749,31 @@ class RunStore:
         """
         with self._read_conn() as conn:
             rows = conn.execute(
-                "SELECT a.artifact_id, a.run_id, a.unit, t.seq AS turn_seq "
-                "FROM artifacts AS a LEFT JOIN turns AS t ON t.turn_id = a.turn_id "
+                f"{RECORDING_WORK_SQL} "
                 "WHERE a.run_id = ? AND (a.state = 'recording' OR a.recorder = ?) "
                 "ORDER BY a.created_at, a.artifact_id",
                 (run_id, RECORDER_RUNNING),
             ).fetchall()
-        return [
-            ArtifactRecord(
-                artifact_id=str(row["artifact_id"]),
-                run_id=str(row["run_id"]),
-                unit=str(row["unit"] or ""),
-                turn_seq=None if row["turn_seq"] is None else int(row["turn_seq"]),
-            )
-            for row in rows
-        ]
+        return [_artifact_record(row) for row in rows]
+
+    def held_recorders(self) -> list[ArtifactRecord]:
+        """Every artifact row that still claims a stop for its recorder, over
+        every run this store holds, with the unit each one names.
+
+        The claim is a fact about a unit, not about a run: a stop this host
+        could not see take leaves the claim, and the run's own row settles
+        after that, in its own teardown or in the start that settles what a
+        crash left. A pass that read the active runs for claims therefore
+        found none of those rows again. This one reads the claims themselves,
+        so no run state can decide whether the stop is still owed.
+        """
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"{RECORDING_WORK_SQL} "
+                "WHERE a.recorder = ? ORDER BY a.created_at, a.artifact_id",
+                (RECORDER_RUNNING,),
+            ).fetchall()
+        return [_artifact_record(row) for row in rows]
 
     def drop_recorder_claim(self, *, run_id: str, artifact_id: str) -> None:
         """Record that this host has seen this artifact's recorder stop.

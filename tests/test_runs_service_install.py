@@ -31,6 +31,7 @@ def shipped_helper(name: str) -> str:
     end = text.index("\n}\n", start)
     return text[start : end + 3]
 
+
 # Stand-ins for the lib.sh helpers 96-runs.sh calls. The ownership ledger, the
 # modes and the paths are real, so each test reads back what the step wrote.
 # Only the calls a test user cannot make are recorded instead: install's owner

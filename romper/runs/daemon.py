@@ -702,9 +702,17 @@ def recover(
     *,
     shutdown: Shutdown | None = None,
 ) -> None:
-    """Settle every run an earlier daemon left active, then give back the slot
-    of every run whose worker is proven gone and release every run display no
-    active run names, before serving.
+    """Ask every recorder an artifact row still claims to stop, settle every
+    run an earlier daemon left active, then give back the slot of every run
+    whose worker is proven gone and release every run display no active run
+    names, before serving.
+
+    The recorders are asked first because everything below hands a display
+    back and a recorder draws on one. A claim says this host has not seen that
+    unit stop, and the row holding it outlives the run that made it, so no run
+    state can say whether the stop is still owed. Each run's own settle asks
+    again for its own rows, because a shutdown and a dropped thread settle
+    runs with no pass in front of them.
 
     A stop that arrives during the pass ends the settles, so the stop's own
     budget starts without waiting for runs this daemon will never serve. The
@@ -712,6 +720,7 @@ def recover(
     them reaches stays active for the next start (invariant 5), with its
     display.
     """
+    artifacts.release_held_recorders(runs)
     for run in runs.active_runs():
         if shutdown is not None and shutdown.requested:
             break

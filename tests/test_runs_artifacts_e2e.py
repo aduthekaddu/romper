@@ -628,9 +628,15 @@ def test_a_recorder_no_stop_proved_gone_is_stopped_at_the_next_start(
 
     daemon.recover(layout, runs, RunsAudit(layout))
 
-    # The next start asked for that unit again, by the name the row holds.
+    # The next start asked for that unit again, by the name the row holds:
+    # once in the pass over every held claim, which runs before anything of
+    # the start hands a display back, and once in this run's own settle, which
+    # releases this run's display. A run settled by a shutdown or by a thread
+    # that ended has no pass in front of it, so the settle keeps its own ask,
+    # and a unit that will not stop is asked twice at one start.
     assert stuck.calls == [
         ("start", recording.unit),
+        ("stop", recording.unit),
         ("stop", recording.unit),
         ("stop", recording.unit),
     ]
