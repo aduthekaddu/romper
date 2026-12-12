@@ -3662,14 +3662,14 @@ class RunStore:
         )
 
     def show_run(
-        self, run_id: str, *, queue_config: RunsConfig | None = None
+        self, run_id: str, *, load_queue_config: Callable[[], RunsConfig] | None = None
     ) -> dict[str, object]:
         row, turns, events, queue = self._read_run(
             run_id,
             after_seq=0,
             limit=None,
             with_turns=True,
-            queue_config=queue_config,
+            load_queue_config=load_queue_config,
         )
         result = {
             **_serialize_run(row),
@@ -3716,7 +3716,7 @@ class RunStore:
         after_seq: int,
         limit: int | None,
         with_turns: bool,
-        queue_config: RunsConfig | None = None,
+        load_queue_config: Callable[[], RunsConfig] | None = None,
     ) -> tuple[
         sqlite3.Row,
         list[dict[str, object]],
@@ -3725,7 +3725,7 @@ class RunStore:
     ]:
         """Read the run's row, its events after after_seq in seq order, at
         most limit of them, with `with_turns` its turns and their steers, and
-        with `queue_config` where a queued run waits, in one read transaction.
+        with `load_queue_config` where a queued run waits, in one read transaction.
 
         A caller that answers with events alone asks for no turn: a stream
         reads a page on every tick, so reading every turn and every steer of
@@ -3739,8 +3739,8 @@ class RunStore:
                 if row is None:
                     raise RunError("run_not_found", "run was not found")
                 queue = (
-                    _queue_status(conn, run_id, queue_config)
-                    if queue_config is not None and row["state"] == "queued"
+                    _queue_status(conn, run_id, load_queue_config())
+                    if load_queue_config is not None and row["state"] == "queued"
                     else None
                 )
                 turn_rows = (
