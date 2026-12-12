@@ -19,6 +19,7 @@ import json
 import socket
 from pathlib import Path
 
+import httpx
 from test_runs_agents_e2e import (
     SYNTHETIC_KEY,
     _agents_root,
@@ -29,11 +30,17 @@ from test_runs_agents_e2e import (
     _write_host_settings,
 )
 from test_runs_core_e2e import LocalRunsEnv, _cli_output, _cli_payload, _create_args
+from test_runs_mcp_e2e import _call, _tool
+from test_runs_rest_read_e2e import RestService
 
 from romper.runs import AGENTS, FIXTURE_WORKER
 from romper.runs.adapters import ADAPTERS, SIGNAL_FIXTURE, TRANSPORTS
+from romper.runs.tokens import SCOPE_READ, SCOPES
 
-pytest_plugins = ["test_runs_core_e2e"]
+pytest_plugins = ["test_runs_core_e2e", "test_runs_rest_read_e2e"]
+
+AGENTS_PATH = "/v1/agents"
+AGENTS_TOOL = "agents_list"
 
 # The adapter rows a run can name. Every other row is one of romper's own
 # bundled fixtures: a worker a run runs on, never an agent a client asks for.
@@ -150,10 +157,20 @@ def test_agents_output_carries_no_path_credential_or_host_name(
 
     plain = _run_agents(root)
     assert plain.returncode == 0, _output(plain)
-    for text in (result.stdout, plain.stdout):
+    # The operator's own terminal keeps the sentence each missing prerequisite
+    # carries, which names the file they have to fix; every other line it
+    # prints is held to the same rule the serialized answer is.
+    reasons = {code for row in _rows(json.loads(result.stdout)) for code in row["reasons"]}
+    said = [
+        line
+        for line in plain.stdout.splitlines()
+        if not any(line.startswith(f"  {code}: ") for code in reasons)
+    ]
+    for text in (result.stdout, *said):
         for marker in (*PATH_MARKERS, CONFIGURED_HOSTNAME, socket.gethostname()):
             assert marker not in text, (marker, text)
         assert SYNTHETIC_KEY not in text, text
+    assert said, plain.stdout
 
 
 def test_readiness_imports_no_desktop_module() -> None:
@@ -203,6 +220,80 @@ def test_create_refuses_a_not_ready_agent_with_its_reasons(
     assert body["error"] == "agent_not_ready", _cli_output(refused)
     assert body["reasons"], body
     assert body["reasons"] == row["reasons"], body
+
+
+def _rest_agents(rest: RestService, bearer: str) -> httpx.Response:
+    return rest.get(AGENTS_PATH, bearer)
+
+
+def test_agents_output_matches_across_cli_mcp_and_rest(rest: RestService) -> None:
+    """One question, one answer. The three surfaces call the same operation,
+    so the bytes they serialize are the same bytes."""
+    bearer = rest.bearer()
+
+    answered = _rest_agents(rest, bearer)
+    assert answered.status_code == 200, answered.text
+    assert answered.headers["cache-control"] == "no-store"
+    rows = _rows(answered.json())
+    assert [row["agent"] for row in rows] == _agent_rows(), rows
+
+    refused, called = _tool(rest, bearer, AGENTS_TOOL, {})
+    assert refused is False, called
+    assert called == answered.json()
+
+    listed = rest.env.run_cli(
+        "run",
+        "agents",
+        "--config",
+        str(rest.env.config_path),
+        "--local-root",
+        str(rest.env.local_root),
+        "--json",
+    )
+    assert listed.returncode == 0, _cli_output(listed)
+    assert json.loads(listed.stdout) == answered.json()
+
+    # The answer carries nothing of this host on any of the three surfaces.
+    for text in (answered.text, json.dumps(called), listed.stdout):
+        for marker in (*PATH_MARKERS, socket.gethostname()):
+            assert marker not in text, (marker, text)
+
+
+def test_agents_needs_read_scope_and_refuses_an_mcp_token(
+    rest: RestService,
+) -> None:
+    """`runs:read`, and a run token of this service: a desktop MCP token
+    authenticates nothing here, so a token that drives the desktop cannot ask
+    what a run could use."""
+    from romper.mcp.tokens import Tokens
+
+    desktop = Tokens(rest.env.local_root / "mcp-tokens").add("desktop-client")
+    for bearer in (None, "not-a-run-token", desktop):
+        answered = _rest_agents(rest, bearer)
+        assert answered.status_code == 401, answered.text
+        assert answered.content == b""
+        assert answered.headers.get("WWW-Authenticate") == "Bearer"
+        called = _call(rest, bearer, "tools/call", {"name": AGENTS_TOOL})
+        assert called.status_code == 401, called.text
+
+    without = rest.bearer("without-read", scopes=tuple(sorted(SCOPES - {SCOPE_READ})))
+    denied = _rest_agents(rest, without)
+    assert denied.status_code == 403, denied.text
+    assert denied.json() == {
+        "error": "insufficient_scope",
+        "message": "the token's scopes do not allow this action",
+    }
+    refused, body = _tool(rest, without, AGENTS_TOOL, {})
+    assert refused is True, body
+    assert body["error"] == "insufficient_scope", body
+
+    with_read = rest.bearer("with-read", scopes=(SCOPE_READ,), repos=())
+    allowed = _rest_agents(rest, with_read)
+    assert allowed.status_code == 200, allowed.text
+    assert _rows(allowed.json()), allowed.text
+
+    rest.tokens.revoke("with-read")
+    assert _rest_agents(rest, with_read).status_code == 401
 
 
 def test_agents_counts_the_runs_of_a_root_with_no_store(tmp_path: Path) -> None:
