@@ -185,3 +185,153 @@ def test_an_item_the_owner_added_keeps_the_launcher(tmp_path):
     assert xfconf.plugin_items[16] == ["5678.desktop"]
     assert not (folder / "1234.desktop").exists()
     assert (folder / "5678.desktop").exists()
+
+
+# -- restarting the panel ------------------------------------------------------
+
+MANAGER = "local/HOSTNAME:@/tmp/.ICE-unix/40"
+ENV = {
+    "DISPLAY": ":77",
+    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/romper/bus",
+    "HOME": "/home/romper",
+}
+
+
+def assignments(argv):
+    return dict(arg.split("=", 1) for arg in argv if "=" in arg)
+
+
+class FakePanels:
+    """The romper user's xfce4-panel processes as pgrep, /proc and the
+    panel's own commands show them, with xfce4-panel 4.18's rules: a panel
+    that starts while another holds its display's session bus quits at once,
+    --restart has the old panel start the new one before it exits, and
+    --restart with no panel running becomes the panel and does not return.
+    A panel told to quit exits exit_takes seconds later, or never when None.
+    A fresh start brings up `starts` panels."""
+
+    def __init__(self, proc, *, exit_takes=1.0, starts=1):
+        self.proc = proc
+        self.exit_takes = exit_takes
+        self.starts = starts
+        self.now = 0.0
+        self.envs = {}
+        self.exits = {}
+        self.next_pid = 500
+
+    def run(self, display=":77", manager=MANAGER):
+        pid = self.next_pid
+        self.next_pid += 1
+        env = {"DISPLAY": display, "DBUS_SESSION_BUS_ADDRESS": f"bus-{display}"}
+        if manager:
+            env["SESSION_MANAGER"] = manager
+        self.envs[pid] = env
+        (self.proc / str(pid)).mkdir()
+        environ = b"".join(f"{k}={v}\0".encode() for k, v in env.items())
+        (self.proc / str(pid) / "environ").write_bytes(environ)
+        return pid
+
+    def running(self, display=None):
+        for pid, at in list(self.exits.items()):
+            if self.now >= at:
+                del self.exits[pid], self.envs[pid]
+                (self.proc / str(pid) / "environ").unlink()
+                (self.proc / str(pid)).rmdir()
+        return [
+            pid
+            for pid, env in sorted(self.envs.items())
+            if display in (None, env["DISPLAY"])
+        ]
+
+    def start(self, display, manager, count=1):
+        if not self.running(display):
+            for _ in range(count):
+                self.run(display, manager)
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def runner(self, argv, **kwargs):
+        if argv[0] == "pgrep":
+            assert argv == ["pgrep", "-u", desktop.USER, "-x", "xfce4-panel"]
+            out = "".join(f"{pid}\n" for pid in self.running())
+            return subprocess.CompletedProcess(argv, 0 if out else 1, out, "")
+        env = assignments(argv)
+        owners = self.running(env["DISPLAY"])
+        if argv[-1] == "--restart" and not owners:
+            self.start(env["DISPLAY"], env.get("SESSION_MANAGER"))
+            raise AssertionError("xfce4-panel --restart runs as the panel")
+        assert argv[-1] in ("--quit", "--restart") and owners, argv
+        if self.exit_takes is not None:
+            self.exits.setdefault(owners[0], self.now + self.exit_takes)
+        if argv[-1] == "--restart":
+            self.start(env["DISPLAY"], self.envs[owners[0]].get("SESSION_MANAGER"))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def popen(self, argv, **kwargs):
+        assert argv[-1] == "xfce4-panel"
+        env = assignments(argv)
+        self.start(env["DISPLAY"], env.get("SESSION_MANAGER"), self.starts)
+
+
+def restart(panels):
+    dock.restart_panel(
+        ENV,
+        runner=panels.runner,
+        popen=panels.popen,
+        sleep=panels.sleep,
+        clock=panels.clock,
+        proc=panels.proc,
+    )
+
+
+def test_a_restart_leaves_one_new_panel_in_the_xfce_session(tmp_path):
+    panels = FakePanels(tmp_path)
+    old = panels.run()
+    restart(panels)
+    panels.sleep(30)
+    new = panels.running(":77")
+    assert len(new) == 1 and new != [old]
+    assert panels.envs[new[0]]["SESSION_MANAGER"] == MANAGER
+
+
+def test_a_restart_with_no_panel_running_starts_one(tmp_path):
+    panels = FakePanels(tmp_path)
+    restart(panels)
+    panels.sleep(30)
+    assert len(panels.running(":77")) == 1
+
+
+def test_a_restart_leaves_the_panels_of_other_displays_alone(tmp_path):
+    panels = FakePanels(tmp_path)
+    other = panels.run(":78")
+    panels.run()
+    restart(panels)
+    panels.sleep(30)
+    assert panels.running(":78") == [other]
+    assert len(panels.running(":77")) == 1
+
+
+def test_no_panel_after_a_restart_is_an_error(tmp_path):
+    panels = FakePanels(tmp_path, starts=0)
+    panels.run()
+    with pytest.raises(dock.DockError, match="0 panels run on :77"):
+        restart(panels)
+
+
+def test_two_panels_after_a_restart_is_an_error(tmp_path):
+    panels = FakePanels(tmp_path, starts=2)
+    panels.run()
+    with pytest.raises(dock.DockError, match="2 panels run on :77"):
+        restart(panels)
+
+
+def test_a_panel_that_never_exits_is_an_error(tmp_path):
+    panels = FakePanels(tmp_path, exit_takes=None)
+    old = panels.run()
+    with pytest.raises(dock.DockError, match="did not quit"):
+        restart(panels)
+    assert panels.running(":77") == [old]

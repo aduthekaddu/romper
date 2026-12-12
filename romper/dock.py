@@ -10,6 +10,7 @@ in the running session; the panel then restarts to show them.
 import contextlib
 import json
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -193,7 +194,14 @@ def sync(
     return changed
 
 
-def restart_panel(env: dict[str, str], runner: Runner = subprocess.run) -> None:
+def restart_panel(
+    env: dict[str, str],
+    runner: Runner = subprocess.run,
+    popen: Callable[..., subprocess.Popen] = subprocess.Popen,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    proc: Path = Path("/proc"),
+) -> None:
     runner(
         desktop.as_desktop_user(["xfce4-panel", "--restart"], env),
         capture_output=True,
