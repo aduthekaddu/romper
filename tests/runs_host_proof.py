@@ -2892,15 +2892,28 @@ except (OSError, ValueError) as error:
 print(json.dumps(value))
 """
 
+# What the file a GUI turn leaves is read for, in the order step 8 reads it.
+# The first is the recording itself: a host that configured a screen and gave
+# the run one has to leave a completed artifact, and everything after it needs
+# that file to read anything at all.
+ARTIFACT_CLAIMS = (
+    "8: the GUI turn left one completed artifact",
+    "8: the file one GUI turn left is root's alone",
+    "8: the bytes the CLI copies out match the digest the row holds",
+    "8: the artifact routes with no bearer are 401",
+    "8: a repo-scoped read token lists the run's artifact",
+    "8: the bytes the byte route serves match the digest the row holds",
+    "8: a token for another repository is refused 403 on both routes",
+    "8: the desktop's recording pages show nothing of the run",
+    "8: a desktop recording of the same session is listed and served",
+)
 # What the GUI step proves, named here so a host with no screen configured
 # reports every one of them BLOCKED rather than silently proving none.
 GUI_CLAIMS = (
     "7: the run's display is its own and runs as the run account",
     "7: the worker reaches its own display and no display beside it",
     "7: stopping the run releases exactly its own display",
-    "8: the file one GUI turn left is root's alone",
-    "8: the bytes the CLI copies out match the digest the row holds",
-    "8: the desktop's recording pages show nothing of the run",
+    *ARTIFACT_CLAIMS,
 )
 
 
@@ -3035,24 +3048,23 @@ def check_3e_artifacts(
 
     rows = artifact_rows(host, "3e-artifact-rows", run_id)
     finished = [row for row in rows if row.get("state") == "complete"]
+    reasons = sorted({str(row.get("state")) for row in rows})
+    # This host configured a screen, the run was given one and its turn ran,
+    # so a recording that never completed is the recorder failing. That is the
+    # regression this step exists to catch, and a blocked verdict would hide
+    # it; the claims after it have no file to read and say so.
+    proof.check(
+        ARTIFACT_CLAIMS[0],
+        bool(finished),
+        f"rows={len(rows)} states={reasons}",
+    )
     if not finished:
-        reasons = sorted({str(row.get("state")) for row in rows})
-        proof.blocked(
-            "8: the file one GUI turn left is root's alone",
-            f"the run left no finished artifact: rows={len(rows)} states={reasons}",
-        )
-        proof.blocked(
-            "8: the bytes the CLI copies out match the digest the row holds",
-            "no finished artifact",
-        )
-        proof.blocked(
-            "8: the desktop's recording pages show nothing of the run",
-            "no finished artifact",
-        )
+        for name in ARTIFACT_CLAIMS[1:]:
+            proof.blocked(name, "the run left no completed artifact to read")
         return
     artifact = finished[-1]
-    name = str(artifact.get("name"))
-    path = f"{RUNS_DIR}/{run_id}/{ARTIFACTS_DIR}/{name}"
+    artifact_name = str(artifact.get("name"))
+    path = f"{RUNS_DIR}/{run_id}/{ARTIFACTS_DIR}/{artifact_name}"
     root = (accounts["root_uid"], accounts["root_gid"])
     as_run = host.sh(
         "3e-artifact-as-run",
@@ -3068,11 +3080,11 @@ def check_3e_artifacts(
     copied = host.sh(
         "3e-artifact-copy",
         f"work=$(mktemp -d) && {ROMPER} run artifacts {shlex.quote(run_id)} "
-        f'--out "$work" >/dev/null && sha256sum "$work"/{shlex.quote(name)} '
+        f'--out "$work" >/dev/null && sha256sum "$work"/{shlex.quote(artifact_name)} '
         '| cut -d" " -f1 && rm -rf "$work"\n',
     ).strip()
     proof.check(
-        "8: the file one GUI turn left is root's alone",
+        ARTIFACT_CLAIMS[1],
         *artifact_file_verdict(
             owners(host, "3e-artifact-owner", [path]).get(path),
             root,
@@ -3083,7 +3095,7 @@ def check_3e_artifacts(
         ),
     )
     proof.check(
-        "8: the bytes the CLI copies out match the digest the row holds",
+        ARTIFACT_CLAIMS[2],
         bool(copied) and copied == str(artifact.get("sha256") or ""),
         f"digests_match={bool(copied) and copied == artifact.get('sha256')}",
     )
@@ -3100,7 +3112,7 @@ def check_3e_artifacts(
         for index, path in enumerate(routes)
     ]
     proof.check(
-        "8: the artifact routes with no bearer are 401",
+        ARTIFACT_CLAIMS[3],
         all(code == RUN_UNAUTHORIZED for code in unsigned),
         f"codes={unsigned}",
     )
@@ -3108,7 +3120,7 @@ def check_3e_artifacts(
         listed = answer_with_bearer(host, "3e-artifact-rest", tokens["read"], routes[0])
         named = json.dumps(listed) if listed is not None else ""
         proof.check(
-            "8: a repo-scoped read token lists the run's artifact",
+            ARTIFACT_CLAIMS[4],
             artifact_id in named,
             f"listed={isinstance(listed, dict)}",
         )
@@ -3116,13 +3128,13 @@ def check_3e_artifacts(
             host, "3e-artifact-bytes", tokens["read"], routes[1]
         )
         proof.check(
-            "8: the bytes the byte route serves match the digest the row holds",
+            ARTIFACT_CLAIMS[5],
             *artifact_bytes_verdict(status, digest, str(artifact.get("sha256") or "")),
         )
     else:
         for name in (
-            "8: a repo-scoped read token lists the run's artifact",
-            "8: the bytes the byte route serves match the digest the row holds",
+            ARTIFACT_CLAIMS[4],
+            ARTIFACT_CLAIMS[5],
         ):
             proof.blocked(name, "no --token-file: a bearer is printed to a terminal")
     if "other-repo" in tokens:
@@ -3133,20 +3145,20 @@ def check_3e_artifacts(
             for index, path in enumerate(routes)
         ]
         proof.check(
-            "8: a token for another repository is refused 403 on both routes",
+            ARTIFACT_CLAIMS[6],
             all(code == "403" for code in answered),
             f"codes={answered}",
         )
     else:
         proof.blocked(
-            "8: a token for another repository is refused 403 on both routes",
+            ARTIFACT_CLAIMS[6],
             "no --other-repo-token-file",
         )
     control = control_recording(host, "3e-control")
     if control is None:
         for name in (
-            "8: the desktop's recording pages show nothing of the run",
-            "8: a desktop recording of the same session is listed and served",
+            ARTIFACT_CLAIMS[7],
+            ARTIFACT_CLAIMS[8],
         ):
             proof.blocked(name, "this host made no desktop recording to pair with")
         return
@@ -3161,11 +3173,11 @@ def check_3e_artifacts(
         host, "3e-web-control-bytes", accounts, WEB_VIDEO.format(ident=control)
     )
     proof.check(
-        "8: the desktop's recording pages show nothing of the run",
+        ARTIFACT_CLAIMS[7],
         *web_denial_verdict(listings, run_bytes, artifact_id, control),
     )
     proof.check(
-        "8: a desktop recording of the same session is listed and served",
+        ARTIFACT_CLAIMS[8],
         *web_control_verdict(listings, control_bytes, control),
     )
 
