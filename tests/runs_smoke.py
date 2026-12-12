@@ -32,13 +32,25 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
-from mcp_smoke import ProofError
+import httpx
+from mcp_smoke import ProofError, failure_details
 
 from romper import cli
 from romper.provision.ssh import Remote
 from romper.runs import mcp_tools, server, store
 
 ROMPER = "/opt/romper/bin/romper"
+# What stops a drive part way: the report says so and the run exits 1. Anything
+# else is a bug in this file and keeps its traceback.
+FAILURES = (
+    ProofError,
+    OSError,
+    ValueError,
+    TimeoutError,
+    subprocess.SubprocessError,
+    ExceptionGroup,
+    httpx.HTTPError,
+)
 
 
 @dataclass(frozen=True)
@@ -409,7 +421,21 @@ def main() -> int:
     args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
     args.out.chmod(0o700)
     report = Report()
-    drive(Host(None if args.local else args.host, evidence=args.out), args.out, report)
+    try:
+        drive(
+            Host(None if args.local else args.host, evidence=args.out),
+            args.out,
+            report,
+        )
+    except FAILURES as error:
+        # The facts carry types, statuses and errno values, never a message.
+        details = args.out / "failure-details.json"
+        details.write_text(json.dumps(failure_details(error)))
+        details.chmod(0o600)
+        reason = str(error) if isinstance(error, ProofError) else type(error).__name__
+        report.add(
+            "drive", Verdict.FAIL, f"stopped: {reason}; live runs proof incomplete"
+        )
     return report.write(args.out)
 
 
