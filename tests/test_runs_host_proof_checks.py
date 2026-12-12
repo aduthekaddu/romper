@@ -1210,7 +1210,8 @@ def test_web_bytes_hashes_a_video_on_the_host_and_carries_none_of_it(
     under test is the proof's own and what answers it is a curl that writes a
     real MP4: to the file the script named, or to its own stdout when the
     script named none, which is what a readback that carried the bytes would
-    get."""
+    get. It refuses a file the account it drops to could not write, which is
+    what `mktemp -d` alone leaves: a directory only root may write in."""
     video = tmp_path / "video.mp4"
     video.write_bytes(MP4_BYTES)
     prelude = (
@@ -1223,6 +1224,10 @@ def test_web_bytes_hashes_a_video_on_the_host_and_carries_none_of_it(
         "      *) shift;;\n"
         "    esac\n"
         "  done\n"
+        '  if [ -n "$out" ] && [ ! -w "$out" ]; then\n'
+        '    echo "curl: (23) Failure writing output to $out" >&2\n'
+        "    return 23\n"
+        "  fi\n"
         f'  if [ -n "$out" ]; then cat {video} > "$out"; else cat {video}; fi\n'
         "  printf \"${fmt//'%{http_code}'/200}\"\n"
         "}\n"

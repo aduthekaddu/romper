@@ -1216,7 +1216,13 @@ def check_restart_and_crash(
         if blocked is not None:
             for claim in INTERRUPT_CLAIMS:
                 proof.blocked(f"{label}: {claim}", blocked)
-            stop_runs(proof, f"stop-{label.split()[1]}", [run_id], f"{label}")
+            stop_runs(
+                proof,
+                f"stop-{label.split()[1]}",
+                [run_id],
+                "the step the service was not interrupted for",
+                step=label.split()[0],
+            )
             continue
         host.sh(f"interrupt-{label.split()[1]}", f"{interrupt} || true")
         host.sh(
@@ -2577,11 +2583,21 @@ def web_bytes(
     it: the status, the digest of the bytes and how many there were. A video
     is bytes, not text, so it is hashed and counted on the host and never
     crosses this pipe: `Host._run` decodes what it reads as UTF-8, and an MP4
-    would end the whole proof on the first byte that is not."""
+    would end the whole proof on the first byte that is not.
+
+    The file the bytes land in is made before the privileges are dropped and
+    given to the account that fetches them: `mktemp -d` makes a directory only
+    root may write in, and curl as the desktop account could not open a file
+    inside it. Root reads the file back, and the directory goes with it."""
     text = host.sh(
         label,
         "set +e\n"
         "work=$(mktemp -d)\n"
+        'printf "" > "$work/bytes"\n'
+        f"chown {accounts['desktop_uid']}:{accounts['desktop_gid']} "
+        '"$work/bytes"\n'
+        'chmod 0600 "$work/bytes"\n'
+        'chmod 0711 "$work"\n'
         f"setpriv --reuid={accounts['desktop_uid']} "
         f"--regid={accounts['desktop_gid']} --clear-groups /usr/bin/curl -sS "
         f"-o \"$work/bytes\" -w '{WEB_STATUS}%{{http_code}}\\n' "
