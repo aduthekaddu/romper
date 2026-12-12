@@ -301,7 +301,10 @@ def test_agents_output_carries_no_path_credential_or_host_name(
     from romper.runs.readiness import AGENT_FIELDS, CHECKS
 
     root, _ = _prepared(tmp_path / "root")
-    _write_host_settings(root, _agents_table(), hostname=CONFIGURED_HOSTNAME)
+    pinned = tmp_path / "missing-pinned-executable"
+    _write_host_settings(
+        root, _agents_table(binary=pinned), hostname=CONFIGURED_HOSTNAME
+    )
 
     result = _run_agents(root, "--json")
 
@@ -320,22 +323,16 @@ def test_agents_output_carries_no_path_credential_or_host_name(
 
     plain = _run_agents(root)
     assert plain.returncode == 0, _output(plain)
-    # The operator's own terminal keeps the sentence each missing prerequisite
-    # carries, which names the file they have to fix; every other line it
-    # prints is held to the same rule the serialized answer is.
-    reasons = {
-        code for row in _rows(json.loads(result.stdout)) for code in row["reasons"]
-    }
-    said = [
-        line
-        for line in plain.stdout.splitlines()
-        if not any(line.startswith(f"  {code}: ") for code in reasons)
-    ]
-    for text in (result.stdout, *said):
-        for marker in (*PATH_MARKERS, CONFIGURED_HOSTNAME, socket.gethostname()):
+    assert "binary_mismatch" in plain.stdout
+    for text in (result.stdout, plain.stdout):
+        for marker in (
+            *PATH_MARKERS,
+            str(pinned),
+            CONFIGURED_HOSTNAME,
+            socket.gethostname(),
+        ):
             assert marker not in text, (marker, text)
         assert SYNTHETIC_KEY not in text, text
-    assert said, plain.stdout
 
 
 def test_readiness_imports_no_desktop_module() -> None:
