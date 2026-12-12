@@ -373,3 +373,28 @@ def test_transports_send_each_step_as_its_route_and_its_tool():
         "name": "run_get",
         "arguments": {"run_id": "r1"},
     }
+
+
+def _events(*seqs):
+    return [{"seq": seq, "type": "message.assistant", "payload": {}} for seq in seqs]
+
+
+@pytest.mark.parametrize(
+    ("stream", "flaw"),
+    [
+        ((1, 2, 4), "gap at seq 4"),
+        ((1, 2, 2, 3), "repeat at seq 2"),
+        ((1, 3, 2), "reorder at seq 2"),
+    ],
+)
+def test_event_join_rejects_a_gap_a_repeat_and_a_reorder(stream, flaw):
+    import runs_smoke
+    from mcp_smoke import ProofError
+
+    whole = _events(*range(1, max(stream) + 1))
+
+    # The page and the command agree on every seq; only the stream is flawed.
+    with pytest.raises(ProofError, match=f"^stream: {flaw}$"):
+        runs_smoke.join_events(
+            {"page": whole, "stream": _events(*stream), "cli": whole}
+        )
