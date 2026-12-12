@@ -23,12 +23,15 @@ import stat
 import subprocess
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import BinaryIO
 
 from romper import apps, catalog
 from romper.runs import (
+    AGENTS,
+    CODEX_WORKER,
+    COMMAND_WORKERS,
     FIXTURE_WORKER,
     AgentConfig,
     RunError,
@@ -37,8 +40,15 @@ from romper.runs import (
     egress,
     launcher,
 )
-from romper.runs.adapters import ADAPTERS, SIGNAL_FIXTURE, adapter_for
-from romper.runs.adapters.base import AdapterSpec, ProbeContext, capability_words
+from romper.runs.adapters import ADAPTERS, SIGNAL_FIXTURE, adapter_for, hermes
+from romper.runs.adapters.base import (
+    AdapterSpec,
+    BoundData,
+    ProbeContext,
+    Transport,
+    capability_words,
+    credential_target,
+)
 from romper.runs.adapters.codex import _close_stream, _reap_process_group
 from romper.runs.layout import RunsLayout, RunsMode
 
@@ -251,6 +261,13 @@ class NotReady(RunError):
         self.reasons = [reason.code for reason in reasons]
 
 
+# What a row's pin is: a file this root hashes, or a runtime tree the resolver
+# beside the registry proved. `RUNTIME_CHECKS` maps the rows that resolve to a
+# tree instead of a file.
+WorkerPin = PinnedBinary | hermes.Runtime
+RUNTIME_CHECKS = {"hermes": (hermes.runtime_reason, hermes.runtime)}
+
+
 def report(
     layout: RunsLayout,
     config: RunsConfig,
@@ -276,8 +293,10 @@ def check_ready_to_create(layout: RunsLayout, config: RunsConfig, agent: str) ->
     real agent process per `create`, and it surfaces as `start_failed` at the
     launch instead.
     """
-    if agent not in agent_keys():
-        return
+    if agent not in AGENTS and agent not in config.agents:
+        raise RunError("unsupported_agent", "agent is not configured")
+    # No slot counts: this asks whether the root could start the agent at all,
+    # and the scheduler is what holds a claim against the limit.
     ready = _agent_report(layout, config, agent, handshake=False, active={})
     if not ready.reasons:
         return
@@ -295,7 +314,7 @@ def _agent_report(
     setting = config.agent(agent)
     spec = ADAPTERS[setting.worker]
     concurrency = Concurrency(limit=setting.max_concurrent, active=active.get(agent, 0))
-    if setting.worker in FIXTURE_WORKERS:
+    if not spec.requires_pin:
         # The bundled fixture is romper's own: no binary, no credential and no
         # adapter stand between a root and a fixture run.
         return AgentReport(
@@ -308,9 +327,46 @@ def _agent_report(
             concurrency=concurrency,
             verified=(CHECK_WORKER,),
         )
-    launch, sandbox_reason = _sandbox(layout, config)
+    target = credential_target(spec, setting)
+    if spec.catalog_id is not None and target is None:
+        # A row the catalog installs but that names no file to hand a
+        # credential to cannot be given one, so no later check can pass.
+        reason = Reason(
+            "credential_channel_absent",
+            "this adapter declares no file for a run credential",
+        )
+        return AgentReport(
+            agent=agent,
+            worker=setting.worker,
+            version=None,
+            credential="absent",
+            capabilities=spec,
+            concurrency=concurrency,
+            verified=(CHECK_WORKER,),
+            reasons=(reason,),
+        )
     pinned, binary_reason = _pinned_binary(layout, setting)
-    credential, credential_reason = _credential(layout, agent)
+    if binary_reason is not None and setting.worker in COMMAND_WORKERS:
+        # A command row with no command to run: the one thing to fix, and
+        # nothing else was looked at, so nothing else is reported either way.
+        return AgentReport(
+            agent=agent,
+            worker=setting.worker,
+            version=None,
+            credential="absent",
+            capabilities=spec,
+            concurrency=concurrency,
+            verified=(CHECK_WORKER,),
+            reasons=(binary_reason,),
+        )
+    launch, sandbox_reason = _sandbox(layout, config)
+    credential, credential_reason = (
+        ("absent", None)
+        if target is None
+        else _credential(
+            layout, agent, target if isinstance(target, BoundData) else None
+        )
+    )
     way_out, egress_reason = _egress(layout, config)
     # Each check that ran, with the reason it failed or None. A check that
     # never ran is in neither list: a digest is only checked for a file this
@@ -318,7 +374,7 @@ def _agent_report(
     checks: list[tuple[str, Reason | None]] = [(CHECK_SANDBOX, sandbox_reason)]
     checks.append((CHECK_BINARY, binary_reason))
     if pinned is not None:
-        digest_reason = _digest(pinned)
+        digest_reason = _digest(layout, setting, pinned)
         checks.append((CHECK_DIGEST, digest_reason))
         if digest_reason is not None:
             # A file that is not the file the pin names is no version to
@@ -357,7 +413,11 @@ def _agent_report(
     )
 
 
-def _credential(layout: RunsLayout, agent: str) -> tuple[str, Reason | None]:
+def _credential(
+    layout: RunsLayout,
+    agent: str,
+    target: BoundData | None = None,
+) -> tuple[str, Reason | None]:
     """The kind of credential this root holds, and why it cannot be handed to
     a worker. The value itself stays inside the credentials module: a report
     never holds it, so nothing a report prints can carry it.
@@ -372,6 +432,11 @@ def _credential(layout: RunsLayout, agent: str) -> tuple[str, Reason | None]:
             f"no {agent} credential is stored; type one with "
             f"'sudo romper run credential set {agent}'",
         )
+    if target is not None:
+        try:
+            credentials.bound_files(credential, target)
+        except RunError as error:
+            return credential.status, Reason(error.code, error.message)
     return credential.status, None
 
 
@@ -400,30 +465,49 @@ def _sandbox(
 
 def _pinned_binary(
     layout: RunsLayout, setting: AgentConfig
-) -> tuple[PinnedBinary | None, Reason | None]:
-    """The binary this root pins for this agent, before any digest is read."""
+) -> tuple[WorkerPin | None, Reason | None]:
+    """What this root pins for this agent, before any digest is read."""
     try:
         return _pin(layout, setting), None
     except RunError as error:
         return None, Reason(error.code, error.message)
 
 
-def _digest(pinned: PinnedBinary) -> Reason | None:
+def _verify_pin(layout: RunsLayout, setting: AgentConfig, pinned: WorkerPin) -> None:
+    """Hold this pin to the files it names, in the way its row needs.
+
+    A command is opened the way the launcher will open it, so a report refuses
+    what a launch would refuse. An app server's files are hashed. A runtime
+    tree carries no digest of its own: the resolver that returned it is what
+    proved it, so there is nothing left here to check.
+    """
+    if isinstance(pinned, hermes.Runtime):
+        return
+    if ADAPTERS[setting.worker].transport is not Transport.APP_SERVER:
+        fd = launcher.open_command(pinned.path, pinned.sha256, layout.trusted_uid)
+        os.close(fd)
+    else:
+        _check_digest(pinned)
+
+
+def _digest(
+    layout: RunsLayout, setting: AgentConfig, pinned: WorkerPin
+) -> Reason | None:
     """Whether every file this pin covers is the file the pin names."""
     try:
-        _check_digest(pinned)
+        _verify_pin(layout, setting, pinned)
     except RunError as error:
         return Reason(error.code, error.message)
     return None
 
 
-def require_pinned_binary(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
+def require_pinned_binary(layout: RunsLayout, setting: AgentConfig) -> WorkerPin:
     pinned = _pin(layout, setting)
-    _check_digest(pinned)
+    _verify_pin(layout, setting, pinned)
     return pinned
 
 
-def _pin(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
+def _pin(layout: RunsLayout, setting: AgentConfig) -> WorkerPin:
     """What this root pins: the build its config names, or the one the app
     catalog pins and `romper apps` installed."""
     if setting.binary is not None and setting.binary_sha256 is not None:
@@ -432,14 +516,28 @@ def _pin(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
         )
     installed = layout.host_path(catalog.HOST_CATALOG)
     directory = installed if installed.is_dir() else catalog.REPO_CATALOG
+    spec = ADAPTERS[setting.worker]
     try:
-        recipe = catalog.load(directory).get(ADAPTERS[setting.agent].catalog_id)
+        recipe = catalog.load(directory).get(spec.catalog_id)
     except catalog.CatalogError as error:
         raise RunError(
             "binary_mismatch", f"the app catalog cannot be read: {error}"
         ) from None
-    digest = None if recipe is None else recipe.source.download
-    if recipe is None or digest is None or digest.binary_sha256 is None:
+    resolvers = RUNTIME_CHECKS.get(spec.key)
+    if recipe is not None and resolvers is not None:
+        check, resolve = resolvers
+        reason = check(layout, recipe)
+        if reason is not None:
+            raise RunError(reason.code, reason.message)
+        return resolve(layout, recipe)
+    digest = None
+    if recipe is not None and (download := recipe.source.download) is not None:
+        digest = (
+            download.sha256
+            if recipe.source.format == "binary"
+            else download.binary_sha256
+        )
+    if recipe is None or digest is None:
         raise RunError(
             "binary_mismatch",
             f"the app catalog pins no {setting.agent} binary to run, so "
@@ -448,9 +546,13 @@ def _pin(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
     binary = layout.host_path(apps.binary_path(recipe))
     return PinnedBinary(
         path=binary,
-        sha256=digest.binary_sha256,
+        sha256=digest,
         version=recipe.version,
-        code_mode_host=_code_mode_host(recipe, binary, setting.agent),
+        code_mode_host=(
+            _code_mode_host(recipe, binary, setting.agent)
+            if spec.transport is Transport.APP_SERVER
+            else None
+        ),
     )
 
 
@@ -560,8 +662,9 @@ def run_login(
     the code it prints, with every byte but printable ASCII, tab and newline
     removed, and at most `MAX_LOGIN_OUTPUT_BYTES` of it in all.
     """
-    setting = config.agent(agent)
+    setting = replace(config.agent(agent), worker=CODEX_WORKER)
     pinned = require_pinned_binary(layout, setting)
+    assert isinstance(pinned, PinnedBinary)
     started_from = credentials.read_credential(layout, agent).generation
     launch, reason = _sandbox(layout, config)
     if launch is None:

@@ -3,19 +3,15 @@
 from __future__ import annotations
 
 import json
-import os
 import posixpath
-import selectors
 import signal
-import string
 import subprocess
 import time
-from collections import deque
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 from romper.runs import (
     THREAD_MISSING,
@@ -26,6 +22,7 @@ from romper.runs import (
     usage,
     valid_thread_id,
 )
+from romper.runs.adapters.approval import recorded_method, request_digest
 from romper.runs.adapters.base import (
     SIGNAL_INTERRUPT_GRACE_SECONDS,
     AdapterSpec,
@@ -35,7 +32,18 @@ from romper.runs.adapters.base import (
     WorkerAbandoned,
     signal_group,
 )
-from romper.runs.audit import digest_text
+from romper.runs.adapters.stdio import (
+    MAX_TURN_OUTPUT_BYTES,
+    WORKER_OUTPUT_LIMIT,
+    WORKER_PROTOCOL_ERROR,
+    FrameReader,
+    _close_stream,
+    _reap_process_group,
+)
+from romper.runs.adapters.stdio import FrameWriter as _FrameWriter
+from romper.runs.adapters.stdio import (
+    WorkerExited as _WorkerExited,
+)
 from romper.runs.layout import WORKTREE_MOUNT, RunsLayout
 from romper.runs.transitions import WORKER_REJECTED, Control, TurnOutcome
 
@@ -52,20 +60,6 @@ BACKGROUND_FIXTURE_TIMEOUT_SECONDS = 50.0
 # end the turn, before it stops the worker itself.
 CANCEL_GRACE_SECONDS = 10.0
 EXIT_GRACE_SECONDS = 10.0
-GROUP_TERM_GRACE_SECONDS = 2.0
-GROUP_REAP_TIMEOUT_SECONDS = 3.0
-STOP_POLL_INTERVAL_SECONDS = 0.1
-# What one turn's worker may send, and what it may be sent (C19). Each bound
-# is a module attribute, so the fault driver scales it down and no test waits
-# for a real one. There is no bound on how many frames a turn may send: the
-# bytes, the items and the stored events are what cost anything.
-#
-# How much of its stdout romper reads at once, and the longest line it reads
-# at all. A line over the limit is refused whichever chunk carries its end.
-READ_CHUNK_BYTES = 64 * 1024
-MAX_FRAME_BYTES = 1024 * 1024
-# Everything one turn may read from its worker's stdout.
-MAX_TURN_OUTPUT_BYTES = 256 * 1024 * 1024
 # How many items a worker may have started and not finished at one time.
 MAX_OPEN_ITEMS = 64
 # How much of one item's output romper keeps. The rest is counted, not kept.
@@ -74,10 +68,6 @@ MAX_ITEM_OUTPUT_BYTES = 16 * 1024
 # ledger accepts, so a name past its own limit is still read and refused where
 # the counts are recorded, not where the thread opened.
 MAX_MODEL_LENGTH = 1024
-# How long one frame may wait for the worker to accept it. Writes are
-# non-blocking and queued, so a worker that stops reading its stdin stops
-# nothing else; one that never reads fails its turn here.
-WRITE_DEADLINE_SECONDS = 5.0
 # JSON-RPC ids this client uses, one per request it sends.
 INITIALIZE_ID = 1
 THREAD_OPEN_ID = 2
@@ -130,11 +120,6 @@ MAX_REPORTED_PATH_BYTES = 4096
 # the protocol's own words, and when it asked past the limit below.
 APPROVAL_REFUSED = "approval_refused"
 APPROVAL_LIMIT = "approval_limit"
-# Why a turn ends when its worker sent more than one turn reads, sent what no
-# frame can be read from, or would not take what romper sent it (C19).
-WORKER_OUTPUT_LIMIT = "worker_output_limit"
-WORKER_PROTOCOL_ERROR = "worker_protocol_error"
-WORKER_UNRESPONSIVE = "worker_unresponsive"
 # How many server requests romper records and answers in one turn, and in one
 # launch. The last of them is refused and fails it, whatever it asked for, so
 # a worker can neither keep a run waiting nor fill its event log.
@@ -194,33 +179,6 @@ DENIALS: dict[str, Denial] = {
 # (`item/tool/requestUserInput`, `item/tool/call`, `attestation/generate`),
 # the token refresh romper never answers, and anything romper has not seen.
 NO_DENIAL = Denial("other", None, None)
-# What a record keeps of a request's method: a name of this shape and length,
-# or `UNNAMED_METHOD`. Every method the protocol defines is shorter and holds
-# only these characters.
-MAX_METHOD_LENGTH = 64
-METHOD_CHARS = frozenset(string.ascii_letters + string.digits + "/._-")
-UNNAMED_METHOD = "unknown"
-
-
-def request_digest(params: object) -> dict[str, int | str]:
-    """What romper keeps of a server request: its length and its digest. The
-    request's own text is never stored, logged or reported (O8)."""
-    return digest_text(json.dumps(params, sort_keys=True, separators=(",", ":")))
-
-
-def recorded_method(method: str) -> str:
-    """What a record keeps of the method a worker named: a method-shaped name,
-    or a fixed word.
-
-    The worker writes this string, and a frame holds up to a mebibyte of it.
-    Without this the record is a place for a worker to store its own text
-    (3C-B-3). A record whose name romper drops still says what kind of request
-    it was and carries the request's digest, so a reader loses nothing it could
-    act on.
-    """
-    if 0 < len(method) <= MAX_METHOD_LENGTH and set(method) <= METHOD_CHARS:
-        return method
-    return UNNAMED_METHOD
 
 
 def turn_timed_out(started: float, limit: float | None) -> bool:
@@ -261,138 +219,9 @@ def _parse_frame(raw_line: bytes) -> dict[str, object]:
     return frame
 
 
-class _WorkerExited(RunError):
-    pass
-
-
-class _FrameReader:
+class _FrameReader(FrameReader):
     def __init__(self, stdout_fd: int) -> None:
-        self._fd = stdout_fd
-        self._buf = bytearray()
-        # Everything this reader has taken from the worker, against the bound
-        # on what one turn may read.
-        self.bytes_read = 0
-        self.frames_read = 0
-        self._next_poll = time.monotonic() + STOP_POLL_INTERVAL_SECONDS
-        self._selector = selectors.DefaultSelector()
-        self._selector.register(stdout_fd, selectors.EVENT_READ)
-
-    def close(self) -> None:
-        try:
-            self._selector.unregister(self._fd)
-        except (KeyError, ValueError):
-            pass
-        self._selector.close()
-
-    def read_frame(
-        self,
-        deadline: float,
-        *,
-        on_poll: Callable[[], bool] | None = None,
-    ) -> dict[str, object] | None:
-        while True:
-            now = time.monotonic()
-            if on_poll is not None and self._next_poll <= now < deadline:
-                self._next_poll = now + STOP_POLL_INTERVAL_SECONDS
-                if on_poll():
-                    return None
-                now = time.monotonic()
-            # The line's own length decides, so where its end falls inside a
-            # chunk changes nothing: a line romper has read past the limit is
-            # refused whether its newline has arrived or not.
-            newline = self._buf.find(b"\n")
-            if newline != -1:
-                if newline > MAX_FRAME_BYTES:
-                    raise RunError(
-                        WORKER_PROTOCOL_ERROR,
-                        "codex fixture sent a line past the limit",
-                    )
-                raw_line = bytes(self._buf[:newline])
-                del self._buf[: newline + 1]
-                self.frames_read += 1
-                return _parse_frame(raw_line)
-            if len(self._buf) > MAX_FRAME_BYTES:
-                raise RunError(
-                    WORKER_PROTOCOL_ERROR, "codex fixture sent a line past the limit"
-                )
-            remaining = deadline - now
-            if remaining <= 0:
-                raise RunError("worker_timeout", "codex fixture timed out")
-            wait_seconds = remaining
-            if on_poll is not None:
-                wait_seconds = min(remaining, max(0.0, self._next_poll - now))
-            events = self._selector.select(timeout=wait_seconds)
-            if not events:
-                continue
-            try:
-                chunk = os.read(self._fd, READ_CHUNK_BYTES)
-            except OSError:
-                raise RunError(
-                    "worker_failed", "failed reading from codex fixture"
-                ) from None
-            if not chunk:
-                raise _WorkerExited(
-                    "worker_failed", "codex fixture exited unexpectedly"
-                )
-            self.bytes_read += len(chunk)
-            if self.bytes_read > MAX_TURN_OUTPUT_BYTES:
-                raise RunError(
-                    WORKER_OUTPUT_LIMIT, "codex fixture sent more than one turn reads"
-                )
-            self._buf.extend(chunk)
-
-
-class _FrameWriter:
-    """Every frame romper sends its worker, written as its stdin accepts it.
-
-    The worker's stdin is non-blocking and the frames wait in this queue, so a
-    worker that stops reading can never stop the driver from reading frames or
-    from reading what the operator asked for. A frame the worker has not taken
-    within `WRITE_DEADLINE_SECONDS` fails the turn: nothing romper does from
-    then on could reach that worker (C19).
-    """
-
-    def __init__(self, stdin: IO[bytes]) -> None:
-        self._stdin = stdin
-        self._fd = stdin.fileno()
-        os.set_blocking(self._fd, False)
-        # Each frame with the time by which the worker must have taken it. The
-        # frame at the front is the one being written.
-        self._queue: deque[tuple[bytes, float]] = deque()
-        self._written = 0
-
-    @property
-    def pending_bytes(self) -> int:
-        """What romper has handed this writer and the worker has not taken."""
-        return sum(len(data) for data, _ in self._queue) - self._written
-
-    def send(self, data: bytes) -> None:
-        self._queue.append((data, time.monotonic() + WRITE_DEADLINE_SECONDS))
-        self.pump()
-
-    def pump(self) -> bool:
-        """Write what the worker will take now. Always False: a frame still
-        waiting is no reason for a reader to stop waiting for its own."""
-        while self._queue:
-            data, deadline = self._queue[0]
-            try:
-                self._written += os.write(self._fd, memoryview(data)[self._written :])
-            except BlockingIOError:
-                pass
-            except OSError:
-                raise RunError(
-                    "worker_failed", "failed writing to codex fixture"
-                ) from None
-            if self._written < len(data):
-                if time.monotonic() >= deadline:
-                    raise RunError(
-                        WORKER_UNRESPONSIVE,
-                        f"codex fixture left {self.pending_bytes} bytes unread",
-                    )
-                return False
-            self._queue.popleft()
-            self._written = 0
-        return False
+        super().__init__(stdout_fd, _parse_frame, MAX_TURN_OUTPUT_BYTES)
 
 
 def _send_frame(writer: _FrameWriter, payload: dict[str, object]) -> None:
@@ -430,46 +259,6 @@ def _initialize(writer: _FrameWriter, reader: _FrameReader, deadline: float) -> 
     if not isinstance(reply.get("result"), dict) or "error" in reply:
         raise RunError("worker_failed", "Codex initialize failed")
     _send_frame(writer, {"jsonrpc": "2.0", "method": "initialized"})
-
-
-def _close_stream(stream: IO[bytes] | None) -> None:
-    if stream is not None:
-        try:
-            stream.close()
-        except OSError:
-            pass
-
-
-def _await_leader_exit(proc: subprocess.Popen[bytes], timeout: float) -> None:
-    # The fixture's stdout pipe is open only in the fixture itself, so EOF
-    # marks its exit without reaping it.
-    if proc.stdout is None or proc.stdout.closed:
-        return
-    fd = proc.stdout.fileno()
-    deadline = time.monotonic() + timeout
-    with selectors.DefaultSelector() as selector:
-        selector.register(fd, selectors.EVENT_READ)
-        while (remaining := deadline - time.monotonic()) > 0:
-            if selector.select(timeout=remaining):
-                try:
-                    if not os.read(fd, 4096):
-                        return
-                except OSError:
-                    return
-
-
-def _reap_process_group(proc: subprocess.Popen[bytes]) -> None:
-    _close_stream(proc.stdin)
-    signal_group(proc, signal.SIGTERM)
-    if proc.returncode is None:
-        _await_leader_exit(proc, GROUP_TERM_GRACE_SECONDS)
-    signal_group(proc, signal.SIGKILL)
-    _close_stream(proc.stdout)
-    _close_stream(proc.stderr)
-    try:
-        proc.wait(timeout=GROUP_REAP_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 def _valid_reported_path(value: str) -> bool:

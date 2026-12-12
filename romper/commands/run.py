@@ -11,7 +11,7 @@ from pathlib import Path
 from romper import config as host_config
 from romper.provision import host
 from romper.runs import (
-    AGENTS,
+    CODEX_WORKER,
     LOCAL_CLI,
     MAX_IDEMPOTENCY_KEY_LENGTH,
     RunError,
@@ -23,11 +23,15 @@ from romper.runs import (
     load_host_config,
     load_local_config,
     operations,
+    parse_agents_table,
     parse_count,
+    read_host_settings,
     readiness,
     valid_run_id,
     webhooks,
 )
+from romper.runs.adapters import ADAPTERS
+from romper.runs.adapters.base import BoundData, credential_target
 from romper.runs.audit import RunsAudit
 from romper.runs.errors import error_body
 from romper.runs.layout import (
@@ -102,8 +106,8 @@ def register(subparsers) -> None:
     create.add_argument(
         "--agent",
         required=True,
-        choices=AGENTS,
-        help="worker adapter",
+        metavar="AGENT",
+        help="built-in or configured agent",
     )
     create.add_argument("--prompt", required=True, help="prompt text")
     create.add_argument(
@@ -343,6 +347,7 @@ def register(subparsers) -> None:
         description=(
             "[host] Store, show or clear the run-only credential of one coding "
             "agent. 'set' reads one line at a prompt without echo and keeps it "
+            "(an API key for Codex or a JSON account file for a configured file channel) "
             f"in {HOST_SECRETS_DIR}, which root alone can read; it is never "
             "printed, logged or passed in a command line. "
             "'login' signs the agent's own CLI in inside the run sandbox with "
@@ -809,7 +814,11 @@ def _emit_credential(
     return 0
 
 
-def _run_credential(args: argparse.Namespace, layout: RunsLayout) -> int:
+def _run_credential(
+    args: argparse.Namespace,
+    layout: RunsLayout,
+    target: BoundData | None = None,
+) -> int:
     """set, status or clear for one agent's run credential."""
     if args.operation == "status":
         return _emit_credential(
@@ -822,6 +831,32 @@ def _run_credential(args: argparse.Namespace, layout: RunsLayout) -> int:
     credentials.check_store(layout)
     if args.operation == "login":
         return _run_login(args, layout)
+    if args.operation == "set" and args.agent != CODEX_WORKER:
+        if target is None:
+            raise RunError(
+                "credential_channel_absent", "this adapter declares no credential file"
+            )
+        previous = credentials.read_credential(layout, args.agent)
+        line = credentials.read_secret_line(f"{args.agent} account JSON (not shown): ")
+        try:
+            auth = credentials.parse_login_result(line.encode("utf-8"))
+        except RunError:
+            raise RunError(
+                "invalid_credential", "enter one JSON object on one line"
+            ) from None
+        credentials.bound_files(
+            credentials.Credential(
+                kind=credentials.CredentialKind.ACCOUNT,
+                generation=previous.generation,
+                auth=auth,
+            ),
+            target,
+        )
+        _audit_credential(args, layout, "account")
+        stored = credentials.set_account(
+            layout, args.agent, auth, expect_generation=previous.generation
+        )
+        return _emit_credential(args.agent, stored, as_json=args.json)
     key = (
         credentials.parse_credential_line(
             credentials.read_secret_line(f"{args.agent} API key (not shown): ")
@@ -829,7 +864,16 @@ def _run_credential(args: argparse.Namespace, layout: RunsLayout) -> int:
         if args.operation == "set"
         else None
     )
-    kind = "api_key" if key is not None else "none"
+    _audit_credential(args, layout, "api_key" if key is not None else "none")
+    stored = (
+        credentials.set_api_key(layout, args.agent, key)
+        if key is not None
+        else credentials.clear_credential(layout, args.agent)
+    )
+    return _emit_credential(args.agent, stored, as_json=args.json)
+
+
+def _audit_credential(args: argparse.Namespace, layout: RunsLayout, kind: str) -> None:
     try:
         RunsAudit(layout).record_credential(
             operation=args.operation, agent=args.agent, kind=kind
@@ -838,12 +882,6 @@ def _run_credential(args: argparse.Namespace, layout: RunsLayout) -> int:
         raise RunError(
             "audit_unavailable", "audit log could not be written safely"
         ) from None
-    stored = (
-        credentials.set_api_key(layout, args.agent, key)
-        if key is not None
-        else credentials.clear_credential(layout, args.agent)
-    )
-    return _emit_credential(args.agent, stored, as_json=args.json)
 
 
 def _open_tokens(layout: RunsLayout) -> RunsTokens:
@@ -950,14 +988,7 @@ def _run_login(args: argparse.Namespace, layout: RunsLayout) -> int:
     signed_in = readiness.run_login(
         layout, _load_config(args, layout), args.agent, output=sys.stderr.buffer
     )
-    try:
-        RunsAudit(layout).record_credential(
-            operation="login", agent=args.agent, kind="account"
-        )
-    except (OSError, ValueError):
-        raise RunError(
-            "audit_unavailable", "audit log could not be written safely"
-        ) from None
+    _audit_credential(args, layout, "account")
     stored = credentials.set_account(
         layout,
         args.agent,
@@ -977,7 +1008,23 @@ def run(args: argparse.Namespace) -> int:
             credentials.harden_credential_process()
             credentials.check_agent(args.agent)
             layout = _open_layout(args)
-            return _run_credential(args, layout)
+            target = None
+            if args.agent != CODEX_WORKER:
+                if args.operation == "login":
+                    raise RunError(
+                        "invalid_credential", "device login is only available for Codex"
+                    )
+                settings = read_host_settings(layout.settings, layout.trusted_uid)
+                agents = (
+                    parse_agents_table(settings["runs"]) if "runs" in settings else {}
+                )
+                agent = agents.get(args.agent)
+                if agent is None:
+                    raise RunError("unknown_agent", "the run agent is not configured")
+                declared = credential_target(ADAPTERS[agent.worker], agent)
+                if isinstance(declared, BoundData):
+                    target = declared
+            return _run_credential(args, layout, target)
 
         if args.action == "agents":
             layout = _open_layout(args)

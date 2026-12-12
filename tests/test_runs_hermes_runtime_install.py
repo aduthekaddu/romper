@@ -1,0 +1,408 @@
+"""The standalone Hermes runtime a coding run drives.
+
+A run gets its own copy of the pinned Hermes tree under `/opt`, built by
+`96-runs.sh` from the same script and the same commit the catalog pins, owned
+by root and writable by nobody else. The desktop's install, in the `romper`
+account's home, is never read, changed or removed: no sandbox mounts that home
+and its sign-ins are the desktop's.
+
+Setup runs the vendor's own install script, so these tests stand a script of
+their own in its place, the way 3B's installer tests stand in for systemd and
+apt: it writes a git checkout and a program under the home it is given, as
+that script does, and the step's checks then read back what it left. Nothing
+here runs the real script, reaches the network, touches `/opt` or
+`/home/romper`, or needs root. Every path is under a temporary root.
+"""
+
+import os
+import stat
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+from test_runs_host_layout import _host_layout, _host_root
+from test_runs_service_install import INSTALLER, calls, run_installer, run_uninstall
+
+from romper import catalog
+
+ROOT = Path(__file__).resolve().parent.parent
+RECIPE = ROOT / "catalog" / "hermes.toml"
+# What the recipe says, read once so a version bump moves these tests with it.
+PINNED = catalog.load_file(RECIPE)
+VERSION = PINNED.version
+# Where the vendor's script puts its checkout and its program, relative to the
+# home it is given, and where the program sits inside the checkout.
+CHECKOUT = PINNED.source.checkout.removeprefix("~/")
+BINARY = PINNED.source.binary.removeprefix("~/")
+INSIDE = BINARY.removeprefix(f"{CHECKOUT}/")
+
+
+def _git(repo: Path, *args: str) -> str:
+    """git inside REPO, with this machine's hooks, excludes, signing key and
+    identity left out, as the run tests do."""
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    environment.update(
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_CEILING_DIRECTORIES=str(repo.parent),
+    )
+    return subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.excludesFile=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=Romper Test",
+            "-c",
+            "user.email=you@example.com",
+            *args,
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
+def _head(checkout: Path) -> str:
+    return _git(checkout, "rev-parse", "--verify", "HEAD^{commit}").strip()
+
+
+@dataclass(frozen=True)
+class Hermes:
+    """A stand-in for the vendor's install script, and the recipe that pins
+    it: the commit the script's checkout is at, and the commit the recipe
+    says it must be at."""
+
+    commit: str
+    pinned: str
+    url: str
+    sha256: str
+    log: Path
+
+
+def _fixture(tmp_path: Path, *, pinned: str | None = None) -> Hermes:
+    """The install script `fetch` delivers and the recipe the step reads.
+
+    The script copies a git checkout it was given into the home it runs with,
+    and records what setup handed it. `pinned` is the commit the recipe names,
+    so a test can pin a commit the script's own checkout is not at.
+    """
+    source = tmp_path / "hermes-source"
+    binary = source / INSIDE
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/usr/bin/env bash\nexit 0\n")
+    binary.chmod(0o755)
+    (source / "README.md").write_text("synthetic Hermes fixture\n")
+    _git(source, "-c", "init.defaultBranch=main", "init", "--quiet")
+    _git(source, "add", "-A")
+    _git(source, "commit", "--quiet", "-m", "Synthetic Hermes fixture")
+    commit = _head(source)
+    log = tmp_path / "script-log"
+    script = tmp_path / "hermes-script"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'printf -- "--\\nhome=%s\\npwd=%s\\nargs=%s\\nenv=%s\\n" "$HOME" "$PWD" '
+        f'"$*" "$(compgen -e | sort | tr "\\n" " ")" >> "{log}"\n'
+        f'mkdir -p "$HOME/{Path(CHECKOUT).parent}"\n'
+        f'cp -R "{source}" "$HOME/{CHECKOUT}"\n'
+        # A vendor script sets its own modes, and this one leaves a settings
+        # file and a directory that anybody may write, as a script with a
+        # loose umask does.
+        f'printf "defaults\\n" > "$HOME/{CHECKOUT}/.env"\n'
+        f'chmod 0666 "$HOME/{CHECKOUT}/.env"\n'
+        f'chmod 0777 "$HOME/{Path(BINARY).parent}" "$HOME/{CHECKOUT}"\n'
+    )
+    recipe = tmp_path / "catalog" / "hermes.toml"
+    recipe.parent.mkdir(exist_ok=True)
+    text = RECIPE.read_text()
+    recipe.write_text(text.replace(PINNED.source.commit, pinned or commit))
+    read = catalog.load_file(recipe)
+    assert read.source.commit == (pinned or commit)
+    return Hermes(
+        commit=commit,
+        pinned=pinned or commit,
+        url=read.source.download.url,
+        sha256=read.source.download.sha256,
+        log=log,
+    )
+
+
+def _desktop_install(tmp_path: Path) -> dict[str, tuple[int, bytes]]:
+    """The Hermes install the desktop uses, in the `romper` account's home,
+    with a sign-in beside it. Nothing of a run's may read or change it."""
+    home = tmp_path / "homes" / "romper" / ".hermes"
+    (home / "hermes-agent" / ".hermes" / "bin").mkdir(parents=True)
+    (home / "hermes-agent" / ".hermes" / "bin" / "hermes").write_text("desktop\n")
+    (home / "auth.json").write_text('{"token": "the desktop sign-in"}\n')
+    (home / "auth.json").chmod(0o600)
+    return _bytes(home)
+
+
+def _bytes(tree: Path) -> dict[str, tuple[int, bytes]]:
+    """Every file under TREE, by relative path, with its mode."""
+    return {
+        str(path.relative_to(tree)): (
+            stat.S_IMODE(path.lstat().st_mode),
+            path.read_bytes() if path.is_file() else b"",
+        )
+        for path in sorted(tree.rglob("*"))
+    }
+
+
+def _runtime(tmp_path: Path) -> Path:
+    return tmp_path / "apps" / "hermes-run" / VERSION
+
+
+def _writable_by_others(tree: Path) -> list[Path]:
+    """Every path in TREE an account other than its owner may write."""
+    return [path for path in sorted(tree.rglob("*")) if path.lstat().st_mode & 0o022]
+
+
+def _ledger(tmp_path: Path) -> list[str]:
+    path = tmp_path / "owned"
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def _said(tmp_path: Path) -> str:
+    """What the step told the operator, as lib.sh's log would print it."""
+    path = tmp_path / "log"
+    return path.read_text() if path.exists() else ""
+
+
+def _script_log(fixture: Hermes) -> dict[str, str]:
+    """What setup handed the install script, from the one run it made."""
+    lines = fixture.log.read_text().splitlines()
+    assert lines.count("--") == 1, f"the script ran {lines.count('--')} times"
+    return dict(line.split("=", 1) for line in lines if line != "--")
+
+
+def test_installer_builds_the_runtime_outside_the_desktop_home(tmp_path):
+    desktop = _desktop_install(tmp_path)
+    fixture = _fixture(tmp_path)
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    tree = _runtime(tmp_path)
+    checkout = tree / CHECKOUT
+    binary = tree / BINARY
+    # The tree the launcher binds: the pinned checkout, the program inside it,
+    # and no part of it writable by anyone but its owner.
+    assert binary.is_file() and not binary.is_symlink()
+    assert _head(checkout) == fixture.commit
+    assert _writable_by_others(tree) == []
+    assert f"chown -R root:root {tree}" in calls(tmp_path)
+    # Only the script the recipe pins, at the digest it pins.
+    assert f"fetch {fixture.url} {fixture.sha256}" in calls(tmp_path)
+    # Recorded, so uninstall knows romper made it.
+    assert str(tree) in _ledger(tmp_path)
+    # Setup gave the script a home under /opt, nothing of romper's own
+    # environment, and no answer to read.
+    log = _script_log(fixture)
+    assert log["home"] == str(tree)
+    assert log["pwd"] == str(tree)
+    assert log["args"] == f"--commit {fixture.pinned} --non-interactive"
+    # The six setup sets, and PWD and SHLVL, which the script's own shell
+    # sets. Nothing of romper's own environment reaches a vendor script.
+    assert log["env"].split() == [
+        "HOME",
+        "LANG",
+        "LOGNAME",
+        "PATH",
+        "PWD",
+        "SHLVL",
+        "TERM",
+        "USER",
+    ]
+    # The desktop's install is still every byte it was.
+    assert _bytes(tmp_path / "homes" / "romper" / ".hermes") == desktop
+
+
+def test_installer_refuses_a_checkout_at_another_commit(tmp_path):
+    """A script that leaves a checkout at another commit leaves no runtime.
+
+    The bytes of the script are the pinned ones, so a checkout at another
+    commit means the tree it built is not the pinned tree. Setup keeps none of
+    it, and the agent reads `runtime_absent` until a later setup gets it right.
+    """
+    other = "0" * 39 + "1"
+    fixture = _fixture(tmp_path, pinned=other)
+
+    result = run_installer(tmp_path)
+
+    # The rest of setup is unharmed: a host keeps working and `hermes` runs
+    # are the only thing missing.
+    assert result.returncode == 0, result.stderr
+    assert "Hermes runs are unavailable" in _said(tmp_path)
+    assert fixture.log.is_file(), "the step never ran the script"
+    assert not _runtime(tmp_path).exists()
+    assert not any(
+        line.startswith(str(_runtime(tmp_path))) for line in _ledger(tmp_path)
+    )
+
+
+def test_installer_leaves_the_desktop_hermes_install_alone(tmp_path):
+    desktop_dir = tmp_path / "homes" / "romper" / ".hermes"
+    desktop = _desktop_install(tmp_path)
+    _fixture(tmp_path)
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert _bytes(desktop_dir) == desktop
+    assert not any(str(desktop_dir) in line for line in calls(tmp_path))
+    # The step names no path in that home at all: the checkout and the
+    # program it reads are the recipe's own paths, under the home setup hands
+    # the script, and that home is under /opt.
+    code = "\n".join(
+        line
+        for line in INSTALLER.read_text().splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    assert "/home" not in code
+    assert ".hermes" not in code
+
+
+def test_installer_builds_the_runtime_once(tmp_path):
+    """A second setup keeps the tree it built, records it once, and runs no
+    install script again."""
+    fixture = _fixture(tmp_path)
+    assert run_installer(tmp_path).returncode == 0
+    marker = _runtime(tmp_path) / CHECKOUT / "README.md"
+    before = marker.stat().st_mtime_ns
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert marker.stat().st_mtime_ns == before
+    assert _ledger(tmp_path).count(str(_runtime(tmp_path))) == 1
+    # _script_log fails when the script ran more than once.
+    assert _script_log(fixture)["home"] == str(_runtime(tmp_path))
+
+
+def test_installer_stops_at_a_runtime_tree_romper_did_not_record(tmp_path):
+    """A tree at that path that romper did not create is somebody else's, and
+    setup replaces nothing of theirs."""
+    _fixture(tmp_path)
+    planted = _runtime(tmp_path)
+    planted.mkdir(parents=True)
+    (planted / "theirs").write_text("not romper's\n")
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 1
+    assert "did not create it" in result.stderr
+    assert (planted / "theirs").read_text() == "not romper's\n"
+
+
+def test_uninstall_removes_only_the_run_runtime(tmp_path):
+    runtime = tmp_path / "opt" / "apps" / "hermes-run" / VERSION
+    (runtime / CHECKOUT).mkdir(parents=True)
+    (runtime / CHECKOUT / "README.md").write_text("the run runtime\n")
+    # A tree at a sibling version that romper did not record, and the
+    # desktop's own install.
+    foreign = runtime.parent / "9.9.9"
+    foreign.mkdir()
+    (foreign / "theirs").write_text("not romper's\n")
+    desktop = _desktop_install(tmp_path)
+
+    result = run_uninstall(tmp_path, ledger=(str(runtime),))
+
+    assert result.returncode == 0, result.stderr
+    assert not runtime.exists()
+    assert str(runtime) not in _ledger(tmp_path)
+    assert (foreign / "theirs").read_text() == "not romper's\n"
+    assert str(foreign) in result.stdout
+    assert _bytes(tmp_path / "homes" / "romper" / ".hermes") == desktop
+
+
+def _build_runtime(tree: Path) -> Path:
+    """The runtime tree the way setup leaves it: the program inside the pinned
+    checkout, owned by this user, writable by nobody else."""
+    binary = tree / BINARY
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/usr/bin/env bash\nexit 0\n")
+    binary.chmod(0o755)
+    for path in (tree, *binary.parents):
+        if path == tree or tree in path.parents:
+            path.chmod(0o755)
+    return tree
+
+
+@pytest.fixture
+def host(tmp_path):
+    layout = _host_layout(_host_root(tmp_path))
+    try:
+        yield layout
+    finally:
+        layout.close()
+
+
+def test_hermes_row_is_not_ready_without_the_runtime(host):
+    from romper.runs import AgentConfig, RunsConfig, readiness
+    from romper.runs.adapters import hermes
+
+    config = RunsConfig(
+        repos={},
+        sandbox=None,
+        agents={"hermes": AgentConfig("hermes", worker="hermes")},
+    )
+    report = readiness._agent_report(host, config, "hermes", handshake=False)
+    assert report.status == "not_ready"
+    assert "runtime_absent" in {reason.code for reason in report.reasons}
+
+    recipe = catalog.load_file(RECIPE)
+    absent = hermes.runtime_reason(host, recipe)
+    assert absent is not None and absent.code == "runtime_absent"
+
+    tree = _build_runtime(host.root.joinpath(*hermes.RUNTIME_PARENT.parts[1:], VERSION))
+    assert tree == hermes.runtime(host, recipe).tree
+    assert str(tree) in absent.message
+    assert hermes.runtime(host, recipe).binary == tree / BINARY
+    assert hermes.runtime_reason(host, recipe) is None
+    report = readiness._agent_report(host, config, "hermes", handshake=False)
+    assert "runtime_absent" not in {reason.code for reason in report.reasons}
+    assert report.version == recipe.version
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["group-writable tree", "other-writable program", "a link for the program"],
+)
+def test_the_runtime_check_refuses_a_tree_another_account_could_change(host, kind):
+    """A tree anyone but its owner can write is not the tree setup built, and
+    the program inside it is not the program the catalog pinned."""
+    from romper.runs.adapters import hermes
+
+    recipe = catalog.load_file(RECIPE)
+    tree = _build_runtime(host.root.joinpath(*hermes.RUNTIME_PARENT.parts[1:], VERSION))
+    assert hermes.runtime_reason(host, recipe) is None
+    binary = tree / BINARY
+    if kind == "group-writable tree":
+        tree.chmod(0o775)
+    elif kind == "other-writable program":
+        binary.chmod(0o757)
+    else:
+        # A link to a program that is a program, so only reading the link
+        # itself tells romper the tree is not the one setup built.
+        elsewhere = host.root / "elsewhere"
+        elsewhere.write_text("#!/usr/bin/env bash\nexit 0\n")
+        elsewhere.chmod(0o755)
+        binary.unlink()
+        binary.symlink_to(elsewhere)
+
+    reason = hermes.runtime_reason(host, recipe)
+
+    assert reason is not None and reason.code == "runtime_absent"

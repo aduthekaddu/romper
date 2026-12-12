@@ -33,6 +33,7 @@ bubblewrap copy. The whole chain is one process until bubblewrap execs the
 worker, so the daemon holds one handle for it and the scope owns the tree.
 """
 
+import hashlib
 import os
 import shutil
 import stat
@@ -42,11 +43,25 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from romper.runs import DISPLAY_UNAVAILABLE, RunError, SandboxConfig, scopes
+from romper.runs import (
+    COMMAND_FIELD_RE,
+    DISPLAY_UNAVAILABLE,
+    PROMPT_FILE_ARG,
+    SESSION_ARG,
+    RunError,
+    SandboxConfig,
+    scopes,
+)
 from romper.runs.adapters import CODEX_CREDENTIAL
+from romper.runs.adapters.hermes import Runtime
 from romper.runs.egress import HELPER_FLAGS, WorkerEgress
 from romper.runs.layout import HOME_MOUNT, WORKTREE_MOUNT, RunsLayout, RunsMode
 
+COMMAND_MOUNT = "/opt/romper-worker"
+PROMPT_MOUNT = "/run/romper-prompt"
+NDJSON_WRAPPER_MOUNT = "/opt/romper-ndjson-worker.py"
+_NDJSON_WRAPPER = Path(__file__).resolve().with_name("_ndjson_worker.py")
+MAX_COMMAND_BYTES = 1024 * 1024 * 1024
 FIXTURE_MOUNT = "/opt/romper-fixture/codex_fixture.py"
 WALKER_MOUNT = "/opt/romper-walker/walker.py"
 LOGIN_MOUNT = "/opt/romper-login/codex_login.py"
@@ -491,6 +506,28 @@ def netns_argv(egress: WorkerEgress, keep_fds: Sequence[int]) -> list[str]:
     return [*argv, "--"]
 
 
+@dataclass(frozen=True)
+class CommandLaunch:
+    program: int | Runtime
+    arguments: tuple[str, ...]
+    session: str
+    prompt_fd: int | None
+    interrupt_fd: int | None
+    credentials: tuple[tuple[Path, int], ...]
+    prompt_stdin: bool = False
+
+    @property
+    def fds(self) -> tuple[int, ...]:
+        return (
+            *(
+                fd
+                for fd in (self.program, self.prompt_fd, self.interrupt_fd)
+                if isinstance(fd, int)
+            ),
+            *(fd for _, fd in self.credentials),
+        )
+
+
 def worker_argv(
     launch: WorkerLaunch,
     *,
@@ -504,6 +541,7 @@ def worker_argv(
     display: DisplayLease | None = None,
     cookie_fd: int | None = None,
     keep_fds: Sequence[int] = (),
+    launch_command: CommandLaunch | None = None,
 ) -> list[str]:
     """How one sandboxed worker runs. Its checkout and its home are mounted
     from descriptors the caller already holds, and the bundled fixture is
@@ -521,7 +559,43 @@ def worker_argv(
     With `code_mode_host` the second executable the agent spawns to run a
     command is mounted read only beside the agent's own binary, where the
     agent looks for it."""
-    if binary is None:
+    if launch_command is not None:
+        program = launch_command.program
+        if isinstance(program, int):
+            entry = COMMAND_MOUNT
+            executable = ["--ro-bind", f"/proc/self/fd/{program}", entry]
+        else:
+            entry = str(program.sandbox_tree / program.binary.relative_to(program.tree))
+            executable = ["--ro-bind", str(program.tree), str(program.sandbox_tree)]
+        if launch_command.prompt_fd is not None:
+            executable += [
+                "--ro-bind-data",
+                str(launch_command.prompt_fd),
+                PROMPT_MOUNT,
+            ]
+        for path, credential_fd in launch_command.credentials:
+            executable += ["--ro-bind-data", str(credential_fd), str(path)]
+        fields = {PROMPT_FILE_ARG: PROMPT_MOUNT, SESSION_ARG: launch_command.session}
+        command = [
+            entry,
+            *(
+                COMMAND_FIELD_RE.sub(lambda match: fields[match[0]], arg)
+                for arg in launch_command.arguments
+            ),
+        ]
+        if launch_command.interrupt_fd is not None:
+            executable += ["--ro-bind", str(_NDJSON_WRAPPER), NDJSON_WRAPPER_MOUNT]
+            command = [
+                SANDBOX_PYTHON,
+                "-I",
+                "-B",
+                NDJSON_WRAPPER_MOUNT,
+                str(launch_command.interrupt_fd),
+                str(keep_fds[0]),
+                PROMPT_MOUNT if launch_command.prompt_stdin else "",
+                *command,
+            ]
+    elif binary is None:
         assert script is not None
         executable = ["--ro-bind", str(script), FIXTURE_MOUNT]
         command = [SANDBOX_PYTHON, "-I", "-B", FIXTURE_MOUNT]
@@ -529,14 +603,17 @@ def worker_argv(
         executable = ["--ro-bind", str(binary), CODEX_BINARY_MOUNT]
         args = CODEX_HANDSHAKE_ARGS if auth_fd is None else CODEX_ACCOUNT_HANDSHAKE_ARGS
         command = [CODEX_BINARY_MOUNT, *args]
-    inner = [
-        *sandbox_argv(launch.bwrap),
-        "--setenv",
-        "CODEX_HOME",
-        CODEX_HOME_MOUNT,
-        "--setenv",
-        "CODEX_SQLITE_HOME",
-        CODEX_SQLITE_HOME,
+    inner = sandbox_argv(launch.bwrap)
+    if launch_command is None:
+        inner += [
+            "--setenv",
+            "CODEX_HOME",
+            CODEX_HOME_MOUNT,
+            "--setenv",
+            "CODEX_SQLITE_HOME",
+            CODEX_SQLITE_HOME,
+        ]
+    inner += [
         "--bind-fd",
         str(worktree_fd),
         WORKTREE_MOUNT,
@@ -544,18 +621,19 @@ def worker_argv(
         str(home_fd),
         HOME_MOUNT,
         *executable,
-        # Each path below is made by bwrap inside the sandbox, after the run
-        # home is mounted, so no host path in the home is ever named here.
-        "--perms",
-        "0700",
-        "--tmpfs",
-        CODEX_HOME_MOUNT,
-        "--dir",
-        CODEX_SESSIONS_DIR,
-        "--symlink",
-        CODEX_SESSIONS_DIR,
-        CODEX_SESSIONS_MOUNT,
     ]
+    if launch_command is None:
+        inner += [
+            "--perms",
+            "0700",
+            "--tmpfs",
+            CODEX_HOME_MOUNT,
+            "--dir",
+            CODEX_SESSIONS_DIR,
+            "--symlink",
+            CODEX_SESSIONS_DIR,
+            CODEX_SESSIONS_MOUNT,
+        ]
     if code_mode_host is not None:
         inner += ["--ro-bind", str(code_mode_host), CODEX_CODE_MODE_HOST_MOUNT]
     if auth_fd is not None:
@@ -603,6 +681,8 @@ def worker_argv(
     ]
     if launch.egress is not None:
         mounted = [worktree_fd, home_fd, auth_fd, resolv_fd, cookie_fd]
+        if launch_command is not None:
+            mounted.extend(launch_command.fds)
         inner = [
             *netns_argv(
                 launch.egress,
@@ -945,7 +1025,7 @@ def _popen(
             pass_fds=pass_fds,
         )
     except OSError:
-        raise RunError("worker_failed", "could not launch codex fixture") from None
+        raise RunError("worker_failed", "could not launch worker") from None
 
 
 def _memfd_holding(content: bytes, name: str) -> int:
@@ -963,6 +1043,40 @@ def _memfd_holding(content: bytes, name: str) -> int:
     return fd
 
 
+def open_command(path: Path, digest: str, trusted_uid: int) -> int:
+    """Return the checked descriptor so the sandbox mounts the same file."""
+    if not path.is_absolute():
+        raise RunError("binary_mismatch", "the worker command must be absolute")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+    except OSError:
+        raise RunError(
+            "binary_mismatch", "the worker command cannot be opened"
+        ) from None
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != trusted_uid
+            or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or not info.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            or info.st_size > MAX_COMMAND_BYTES
+        ):
+            raise RunError(
+                "binary_mismatch", "the worker command is not a trusted executable"
+            )
+        with open(fd, "rb", closefd=False) as source:
+            checked = hashlib.file_digest(source, "sha256").hexdigest()
+        if checked != digest:
+            raise RunError(
+                "binary_mismatch", "the worker command does not match its digest"
+            )
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def start_worker(
     *,
     script: Path | None = None,
@@ -974,8 +1088,9 @@ def start_worker(
     binary: Path | None = None,
     code_mode_host: Path | None = None,
     display: DisplayLease | None = None,
+    launch_command: CommandLaunch | None = None,
 ) -> subprocess.Popen[bytes]:
-    """Start the bundled worker in its own process group, holding the run's
+    """Start the worker in its own process group, holding the run's
     worker lock through an inherited descriptor, so the lock stays taken while
     any process of that group can still write to the run.
 
@@ -991,10 +1106,10 @@ def start_worker(
     Without a sandbox there is no such home, so a credential is refused.
     """
     if sandbox is None:
-        if auth_file is not None or binary is not None:
+        if auth_file is not None or binary is not None or launch_command is not None:
             raise RunError(
                 "sandbox_unavailable",
-                "a Codex worker or credential requires the run sandbox",
+                "a pinned worker or credential requires the run sandbox",
             )
         if display is not None:
             raise RunError(
@@ -1033,6 +1148,7 @@ def start_worker(
                 sandbox.egress.resolv_conf, "romper-worker-resolv"
             )
             opened.append(resolv_fd)
+        inherited = () if launch_command is None else launch_command.fds
         return _popen(
             worker_argv(
                 sandbox,
@@ -1046,10 +1162,11 @@ def start_worker(
                 display=display,
                 cookie_fd=cookie_fd,
                 keep_fds=(lock_fd,),
+                launch_command=launch_command,
             ),
             cwd=None,
             env={} if sandbox.scope is None else dict(HOST_LAUNCH_ENV),
-            pass_fds=(lock_fd, *opened),
+            pass_fds=(lock_fd, *opened, *inherited),
         )
     finally:
         for fd in opened:

@@ -34,9 +34,11 @@ from pathlib import Path
 
 import httpx
 from test_runs_agents_e2e import (
+    FAKE_CODEX,
     SYNTHETIC_KEY,
     _agents_root,
     _agents_table,
+    _fake_codex_sha256,
     _output,
     _prepared,
     _run_agents,
@@ -47,7 +49,7 @@ from test_runs_mcp_e2e import _call, _tool
 from test_runs_rest_read_e2e import RestService
 
 from romper.runs import AGENTS, FIXTURE_WORKER
-from romper.runs.adapters import ADAPTERS, SIGNAL_FIXTURE, TRANSPORTS
+from romper.runs.adapters import ADAPTERS, SIGNAL_FIXTURE, TRANSPORTS, adapter_for
 from romper.runs.tokens import SCOPE_READ, SCOPES
 
 pytest_plugins = ["test_runs_core_e2e", "test_runs_rest_read_e2e"]
@@ -94,13 +96,23 @@ def _rows(payload: object) -> list[dict]:
     return rows
 
 
+def _row(payload: object, agent: str) -> dict:
+    """One agent's row out of the whole answer. The answer covers every row the
+    registry holds, so a test about one agent has to say which."""
+    rows = [row for row in _rows(payload) if row["agent"] == agent]
+    assert len(rows) == 1, (agent, payload)
+    return rows[0]
+
+
 def test_agents_lists_every_registry_row_once(tmp_path: Path) -> None:
-    """One row per adapter row, once each, in registry order, and those rows
-    are the agents `create` accepts: an agent a client can discover is an
-    agent it can then ask for."""
+    """One row per adapter row, once each, in registry order. Every agent
+    `create` accepts is among them: an agent a client may ask for is an agent
+    it can discover first. The other way round is not pinned, because the
+    registry holds rows `AGENTS` does not name yet, and discovery is how a
+    client learns they are there at all."""
     assert _agent_rows(), "the registry holds no adapter row a run can name"
-    assert set(_agent_rows()) == set(AGENTS), (
-        "every adapter row a run can name is an agent create accepts"
+    assert set(AGENTS) <= set(_agent_rows()), (
+        "every agent create accepts is an adapter row discovery reports"
     )
     root, _ = _agents_root(tmp_path / "root", "")
 
@@ -120,7 +132,7 @@ def test_ready_lists_only_the_checks_that_passed(tmp_path: Path) -> None:
     result = _run_agents(root, "--json")
 
     assert result.returncode == 0, _output(result)
-    [row] = _rows(json.loads(result.stdout))
+    row = _row(json.loads(result.stdout), "codex")
     assert row["status"] == "not_ready", row
     assert row["reasons"] == ["sandbox_unavailable"], row
     assert row["verified"] == ["worker", "binary", "digest", "credential", "egress"]
@@ -128,10 +140,96 @@ def test_ready_lists_only_the_checks_that_passed(tmp_path: Path) -> None:
     fixture, _ = _agents_root(tmp_path / "fixture", _agents_table(worker="fixture"))
     ready = _run_agents(fixture, "--json")
     assert ready.returncode == 0, _output(ready)
-    [one] = _rows(json.loads(ready.stdout))
+    one = _row(json.loads(ready.stdout), "codex")
     assert one["status"] == "ready", one
     assert one["verified"] == ["worker"], one
     assert "handshake" not in one["verified"], one
+
+
+def _own_worker_table() -> str:
+    """Every agent on the worker of its own name, as a root that wanted all of
+    them would write it. The two generic rows carry a command instead of a
+    catalog build, which is the only way a root names one."""
+    sha = _fake_codex_sha256()
+    tables = [
+        f'[runs.agents.{agent}]\nworker = "{agent}"\n'
+        for agent in ("codex", "claude", "grok", "agy", "cursor-agent", "opencode")
+    ]
+    tables.append(
+        f'[runs.agents.hermes]\nworker = "hermes"\n'
+        f'[runs.agents.acp]\nworker = "acp"\n'
+        f'command = ["{FAKE_CODEX}"]\nbinary_sha256 = "{sha}"\n'
+        f'[runs.agents.cli]\nworker = "cli"\n'
+        f'command = ["{FAKE_CODEX}", "{{prompt_file}}"]\nbinary_sha256 = "{sha}"\n'
+    )
+    return "\n".join(tables)
+
+
+def test_every_row_reports_what_its_own_transport_needs(tmp_path: Path) -> None:
+    """One root with every agent on its own worker. Each row is judged by what
+    that row needs, and `verified` and `reasons` say which: a row the catalog
+    installs but that names no file for a credential cannot be given one, a
+    row that resolves to a runtime tree pins no file to hash, and a row whose
+    transport has no network-free handshake never claims that check.
+    """
+    root, _ = _agents_root(tmp_path / "root", _own_worker_table())
+
+    result = _run_agents(root, "--json")
+
+    assert result.returncode == 0, _output(result)
+    rows = {row["agent"]: row for row in _rows(json.loads(result.stdout))}
+    assert list(rows) == _agent_rows(), _output(result)
+
+    # No file to hand a credential to, so nothing after the worker was looked
+    # at: the one thing to fix is the adapter's own, not this root's.
+    for agent in ("agy", "cursor-agent"):
+        assert rows[agent]["status"] == "not_ready", rows[agent]
+        assert rows[agent]["reasons"] == ["credential_channel_absent"], rows[agent]
+        assert rows[agent]["verified"] == ["worker"], rows[agent]
+
+    # A runtime tree is resolved, not hashed, so a root without one fails the
+    # binary check and reaches no digest.
+    assert "runtime_absent" in rows["hermes"]["reasons"], rows["hermes"]
+    assert "binary" not in rows["hermes"]["verified"], rows["hermes"]
+    assert "digest" not in rows["hermes"]["verified"], rows["hermes"]
+
+    # A generic row's command is the file it pins, and it needs no stored
+    # credential: the root that wrote the command says how the worker is paid.
+    for agent in ("acp", "cli"):
+        assert rows[agent]["credential"] == "absent", rows[agent]
+        assert rows[agent]["verified"] == [
+            "worker",
+            "binary",
+            "digest",
+            "credential",
+            "egress",
+        ], rows[agent]
+
+    for agent, row in rows.items():
+        if not adapter_for(ADAPTERS[agent]).has_handshake:
+            assert "handshake" not in row["verified"], row
+
+
+def test_create_refuses_a_row_whose_adapter_names_no_credential_file(
+    runs_env: LocalRunsEnv,
+) -> None:
+    """`create` is refused for a row discovery calls not ready, and the reason
+    is the adapter's missing credential channel rather than anything this root
+    could type in."""
+    with runs_env.config_path.open("a", encoding="utf-8") as handle:
+        handle.write(f"\n{_own_worker_table()}")
+
+    listed, payload = _cli_payload(runs_env, _agents_args(runs_env))
+    assert listed.returncode == 0, _cli_output(listed)
+    assert _row(payload, "agy")["reasons"] == ["credential_channel_absent"]
+
+    refused, body = _cli_payload(
+        runs_env, _create_args(runs_env, "agy run", "--agent", "agy")
+    )
+
+    assert refused.returncode == 1, _cli_output(refused)
+    assert body["error"] == "agent_not_ready", _cli_output(refused)
+    assert body["reasons"] == ["credential_channel_absent"], body
 
 
 def test_every_transport_says_whether_it_has_a_network_free_handshake() -> None:
@@ -226,7 +324,7 @@ def test_create_refuses_a_not_ready_agent_with_its_reasons(
 
     listed, payload = _cli_payload(runs_env, _agents_args(runs_env))
     assert listed.returncode == 0, _cli_output(listed)
-    [row] = _rows(payload)
+    row = _row(payload, "codex")
     assert row["status"] == "not_ready", row
 
     refused, body = _cli_payload(runs_env, _create_args(runs_env, "codex run"))
@@ -331,5 +429,5 @@ def test_agents_counts_the_runs_of_a_root_with_no_store(tmp_path: Path) -> None:
     result = _run_agents(root, "--json")
 
     assert result.returncode == 0, _output(result)
-    [row] = _rows(json.loads(result.stdout))
-    assert row["concurrency"] == {"limit": 1, "active": 0}, row
+    for row in _rows(json.loads(result.stdout)):
+        assert row["concurrency"] == {"limit": 1, "active": 0}, row

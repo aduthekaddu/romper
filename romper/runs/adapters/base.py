@@ -11,10 +11,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from romper.runs import launcher, usage
+    from romper.runs import AgentConfig, launcher, usage
     from romper.runs.egress import WorkerEgress
     from romper.runs.layout import RunsLayout
-    from romper.runs.readiness import PinnedBinary, Reason
+    from romper.runs.readiness import Reason, WorkerPin
     from romper.runs.transitions import Control, TurnOutcome
 
 
@@ -56,9 +56,47 @@ class TmpfsFile:
 @dataclass(frozen=True)
 class BoundData:
     path: Path
+    additional_paths: tuple[Path, ...] = ()
+
+    @property
+    def paths(self) -> tuple[Path, ...]:
+        return (self.path, *self.additional_paths)
 
 
 CredentialTarget = TmpfsFile | BoundData
+
+
+@dataclass(frozen=True)
+class NdjsonEvent:
+    kind: str
+    event: str
+    fields: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class NdjsonInput:
+    template: str
+    text: str
+
+
+@dataclass(frozen=True)
+class NdjsonFrames:
+    kind: str
+    session: tuple[str, str] | None
+    terminal: tuple[str, str] | None
+    events: tuple[NdjsonEvent, ...]
+    arguments: tuple[str, ...] = ()
+    resume_arguments: tuple[str, ...] = ()
+    prompt_stdin: bool = False
+    outcomes: tuple[tuple[str, str], ...] = (
+        ("completed", "completed"),
+        ("interrupted", "interrupted"),
+    )
+    input: NdjsonInput | None = None
+    usage_mapper: (
+        Callable[[], Callable[[dict[str, object]], usage.Advance | usage.Fault | None]]
+        | None
+    ) = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +111,20 @@ class AdapterSpec:
     credential: CredentialTarget | None
     gui: bool
     ledger_agent: str | None
+    ndjson: NdjsonFrames | None = None
+    acp_arguments: tuple[str, ...] = ()
+    flags_verified: bool = True
+
+    @property
+    def requires_pin(self) -> bool:
+        return self.catalog_id is not None or self.transport is not Transport.APP_SERVER
+
+
+def credential_target(
+    spec: AdapterSpec, setting: AgentConfig
+) -> CredentialTarget | None:
+    path = setting.credential_path
+    return spec.credential if path is None else BoundData(path)
 
 
 def capability_words(spec: AdapterSpec) -> dict[str, object]:
@@ -98,16 +150,18 @@ class LaunchContext:
     home_dir: Path
     lock_fd: int
     sandbox: launcher.WorkerLaunch | None
-    pinned: PinnedBinary | None
+    pinned: WorkerPin | None
     thread_id: str | None
     display: launcher.DisplayLease | None
+    prompt: str = ""
+    settings: AgentConfig | None = None
 
 
 @dataclass(frozen=True)
 class ProbeContext:
     layout: RunsLayout
     sandbox: launcher.WorkerLaunch
-    pinned: PinnedBinary
+    pinned: WorkerPin
     egress: WorkerEgress | None
 
 
