@@ -1,5 +1,7 @@
 import errno
 import os
+import signal
+import subprocess
 import time
 from types import SimpleNamespace
 
@@ -92,3 +94,68 @@ def test_capture_closes_output_after_ownership_failure(running_recording, monkey
     with pytest.raises(OSError) as closed:
         os.fstat(descriptors[0])
     assert closed.value.errno == errno.EBADF
+
+
+def _running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_a_stop_right_after_ffmpeg_starts_leaves_no_ffmpeg_and_a_settled_record(
+    running_recording, monkeypatch, tmp_path
+):
+    """systemd stops a recorder with a signal, and a person can stop a
+    recording the moment it starts. A stop that lands right after ffmpeg
+    started must still reach ffmpeg, which runs in a session of its own, and
+    settle the record. A recorder killed by that signal instead leaves ffmpeg
+    writing the file until its duration limit, and the record running."""
+    recorder, record = running_recording
+    monkeypatch.setattr(
+        "romper.record.desktop.current_env", lambda **kwargs: {"DISPLAY": ":78"}
+    )
+    monkeypatch.setattr("romper.record.desktop.as_desktop_user", lambda argv, env: argv)
+    monkeypatch.setattr(
+        "romper.record.grp.getgrnam", lambda name: SimpleNamespace(gr_gid=os.getegid())
+    )
+    monkeypatch.setattr("romper.record.os.fchown", lambda *args: None)
+    monkeypatch.setattr(
+        "romper.record.subprocess.run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, b"320 240\n"),
+    )
+    start = subprocess.Popen
+    encoder = tmp_path / "encoder.pid"
+
+    def ffmpeg_then_stop(argv, **kwargs):
+        # A stand-in for ffmpeg, started the way the recorder starts ffmpeg,
+        # and the stop arriving the moment it runs.
+        process = start(["sleep", "60"], **kwargs)
+        encoder.write_text(str(process.pid))
+        os.kill(os.getpid(), signal.SIGTERM)
+        return process
+
+    monkeypatch.setattr("romper.record.subprocess.Popen", ffmpeg_then_stop)
+    child = os.fork()
+    if child == 0:
+        try:
+            # What a recorder process starts with: the default action.
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            capture(record.id)
+            os._exit(0)
+        finally:
+            os._exit(1)
+    _, status = os.waitpid(child, 0)
+    pid = int(encoder.read_text())
+    try:
+        # The recorder ends itself, its ffmpeg is gone, and nothing was
+        # recorded, so the record is failed.
+        assert (
+            os.waitstatus_to_exitcode(status),
+            _running(pid),
+            recorder.get(record.id).state,
+        ) == (0, False, "failed")
+    finally:
+        if _running(pid):
+            os.kill(pid, signal.SIGKILL)
