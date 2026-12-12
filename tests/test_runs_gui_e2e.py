@@ -46,6 +46,7 @@ XVFB_READY_SECONDS = 20.0
 # The abstract address every X server binds beside its filesystem socket. A
 # worker in its own network namespace owns its own abstract namespace, so this
 # address reaches nothing of the host.
+SOCKET_LISTING = "import os\nprint(*sorted(os.listdir('/tmp/.X11-unix')))\n"
 ABSTRACT_PROBE = (
     "import socket, sys\n"
     "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
@@ -472,6 +473,16 @@ def test_gui_worker_cannot_reach_a_sibling_display(bwrap, screen) -> None:
     lease = _lease(mine)
     control = _in_sandbox(bwrap, lease, ["/usr/bin/xdpyinfo"])
     assert control.returncode == 0, control.stderr
+
+    # The worker's own `/tmp` is a fresh tmpfs holding exactly one socket, so
+    # no path to the sibling's exists inside at all.
+    listing = _in_sandbox(
+        bwrap,
+        lease,
+        [launcher.SANDBOX_PYTHON, "-I", "-c", SOCKET_LISTING],
+    )
+    assert listing.returncode == 0, listing.stderr
+    assert listing.stdout.split() == [f"X{mine.number}"]
 
     through_path = _in_sandbox(
         bwrap,
