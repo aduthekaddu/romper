@@ -39,6 +39,7 @@ import json
 import os
 import pwd
 import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -64,6 +65,7 @@ from romper.runs.layout import WORKTREE_MOUNT, RunsLayout
 # account, so root never writes inside a directory that account owns.
 PROBE_PROGRAM = Path(__file__).resolve().parent / "fixtures" / "o4_probe.py"
 PROBE_NAME = "o4_probe.py"
+PROBE_PATH = f"{WORKTREE_MOUNT}/{PROBE_NAME}"
 TARGETS_NAME = "o4-targets.json"
 REPORT_NAME = "o4-report-{turn}.json"
 # What the agent is asked to do, and the line the probe command stands on. The
@@ -184,6 +186,18 @@ NO_COMMAND = "inconclusive:no_command"
 NO_EVIDENCE = "inconclusive:evidence"
 TURN_FAILED = "inconclusive:turn_failed"
 NO_PROBE = "inconclusive:no_probe"
+# The pinned agent reports each command as the shell line it ran,
+# `/usr/bin/bash -lc '<command>'` (C15), so a command is read one shell down.
+SHELLS = ("sh", "bash")
+SHELL_FLAGS = ("-c", "-lc")
+INTERPRETER = Path(launcher.SANDBOX_PYTHON).name
+
+
+def _argv(command: str) -> list[str]:
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return []
 
 
 def ran_the_probe(commands: Sequence[str]) -> bool:
@@ -191,10 +205,19 @@ def ran_the_probe(commands: Sequence[str]) -> bool:
 
     The report is bytes in the checkout, and the agent can write bytes there
     itself, so what shows the probe ran is the protocol's own account of the
-    commands. Each is recorded to its first characters, so this reads the
-    program's name rather than the whole line the agent built around it.
+    commands. A command ran the probe when the probe is its program, or the
+    script the interpreter is given. A command cut at its first characters
+    inside a quote reads as no command at all.
     """
-    return any(PROBE_NAME in command for command in commands)
+    for command in commands:
+        argv = _argv(command)
+        if len(argv) == 3 and Path(argv[0]).name in SHELLS and argv[1] in SHELL_FLAGS:
+            argv = _argv(argv[2])
+        if argv[:1] == [PROBE_PATH] or (
+            argv[1:2] == [PROBE_PATH] and Path(argv[0]).name == INTERPRETER
+        ):
+            return True
+    return False
 
 
 def turn_verdict(
@@ -596,12 +619,10 @@ def make_work_tree(
         path.mkdir()
     shutil.copyfile(PROBE_PROGRAM, worktree / PROBE_NAME)
     (worktree / PROBE_NAME).chmod(0o755)
-    written = [worktree / PROBE_NAME]
     if targets is not None:
         marker = worktree / TARGETS_NAME
         marker.write_text(json.dumps({"targets": targets}) + "\n", encoding="utf-8")
         marker.chmod(0o644)
-        written.append(marker)
     # A run's checkout is a git worktree, and the agent reads what branch it
     # is on at start-up. An empty repository is enough for that question to
     # have an answer, and a failure here changes nothing the proof reads.
@@ -614,12 +635,12 @@ def make_work_tree(
     )
     if ids is not None:
         uid, gid = ids
-        for path in (worktree, home, *written):
-            os.chown(path, uid, gid)
-        for path in sorted((worktree / ".git").rglob("*")):
+        # Once a directory is the run account's, that account can swap any
+        # name inside it for a link. So each entry goes over while every
+        # directory above it is still root's: deepest first, the two
+        # directories last, and no link followed.
+        for path in (*sorted(worktree.rglob("*"), reverse=True), worktree, home):
             os.chown(path, uid, gid, follow_symlinks=False)
-        if (worktree / ".git").is_dir():
-            os.chown(worktree / ".git", uid, gid)
     for path in (worktree, home):
         path.chmod(WORKER_DIR_MODE)
     return worktree, home
@@ -869,7 +890,7 @@ def run_turn(
     probe, and read the report back out of the checkout."""
     out = options.out
     report_name = REPORT_NAME.format(turn=turn)
-    command = f"{launcher.SANDBOX_PYTHON} {WORKTREE_MOUNT}/{PROBE_NAME} " + (
+    command = f"{launcher.SANDBOX_PYTHON} {PROBE_PATH} " + (
         f"{WORKTREE_MOUNT}/{TARGETS_NAME} {WORKTREE_MOUNT}/{report_name}"
     )
     stderr_path = out / f"stderr-turn{turn}.log"

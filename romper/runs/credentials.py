@@ -204,7 +204,9 @@ def _read_stored(layout: RunsLayout, dir_fd: int, agent: str) -> Credential:
 def _parse_credential(raw: bytes) -> Credential:
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+    except (ValueError, RecursionError):
+        # A bad encoding, bad JSON and a number of more digits than Python
+        # converts are each a ValueError (FC-4).
         raise RunError(
             "credential_unreadable", "the stored run credential is not valid JSON"
         ) from None
@@ -467,9 +469,10 @@ def parse_login_result(raw: bytes) -> dict[str, object]:
         )
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
-        # Nesting inside the byte bound exhausts the parser's own stack, which
-        # is bad JSON for this purpose: a refusal, never a traceback.
+    except (ValueError, RecursionError):
+        # Nesting inside the byte bound exhausts the parser's own stack, and a
+        # number of more digits than Python converts raises a plain ValueError.
+        # Both are bad JSON for this purpose: a refusal, never a traceback.
         raise RunError("invalid_login", "the login handed back no valid JSON") from None
     if not isinstance(data, dict) or not data:
         raise RunError(

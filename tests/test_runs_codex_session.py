@@ -92,13 +92,16 @@ def _item(item: dict[str, object]) -> dict[str, object]:
     }
 
 
-def _file_change(path: str) -> dict[str, object]:
+def _file_change(*paths: str, status: str = "completed") -> dict[str, object]:
     return _item(
         {
             "type": "fileChange",
             "id": "scripted-patch",
-            "status": "completed",
-            "changes": [{"path": path, "kind": {"type": "add"}, "diff": "+a\n"}],
+            "status": status,
+            "changes": [
+                {"path": path, "kind": {"type": "add"}, "diff": "+a\n"}
+                for path in paths
+            ],
         }
     )
 
@@ -377,7 +380,8 @@ def test_a_request_record_keeps_no_text_of_the_workers_own(
 ) -> None:
     """A worker names the method of every request it sends, and romper records
     it. Only a method-shaped name is kept, so that key cannot carry a frame of
-    the worker's own text into the event store (3C-B-3)."""
+    the worker's own text into the event store (3C-B-3), and the error that
+    ends the turn keeps no more of it than the record does (FC-5)."""
     worker = scripted_worker(
         [
             _send(_started(), flush=False),
@@ -390,6 +394,7 @@ def test_a_request_record_keeps_no_text_of_the_workers_own(
         _run(worker, requests=requests)
 
     assert failure.value.code == "approval_refused"
+    assert method not in str(failure.value)
     assert [record["method"] for record in requests] == ["unknown"]
 
 
@@ -423,6 +428,35 @@ def test_sandboxed_patch_reports_checkout_paths_and_counts_skips(
     assert worker.session.paths_skipped == (1 if reported is None else 0)
 
 
+@pytest.mark.parametrize("status", ["failed", "declined"])
+def test_a_patch_that_was_not_applied_counts_no_skipped_path(scripted_worker, status):
+    """The skip count says how many paths of applied patches fell outside the
+    checkout. A patch that failed or was declined changed nothing, so its
+    paths are neither events nor skips."""
+    worker = scripted_worker(
+        _one_turn(_file_change("/tmp/x", status=status)), sandboxed_codex=True
+    )
+    events: list[tuple[str, dict[str, object]]] = []
+
+    assert _run(worker, events=events) is TurnOutcome.COMPLETED
+
+    assert events == []
+    assert worker.session.paths_skipped == 0
+
+
+def test_a_refused_patch_counts_no_skipped_path(scripted_worker):
+    """A patch with one path romper refuses ends the turn, and the paths
+    before it in the same patch count for nothing either."""
+    worker = scripted_worker(
+        _one_turn(_file_change("/tmp/x", "/work/.git/config")), sandboxed_codex=True
+    )
+
+    with pytest.raises(RunError, match="invalid fileChange path"):
+        _run(worker)
+
+    assert worker.session.paths_skipped == 0
+
+
 @pytest.mark.parametrize("path", ["/work", "/work/"])
 def test_sandboxed_patch_refuses_checkout_root(scripted_worker, path):
     worker = scripted_worker(_one_turn(_file_change(path)), sandboxed_codex=True)
@@ -447,6 +481,8 @@ def test_sandboxed_patch_refuses_checkout_root(scripted_worker, path):
         pytest.param("é" * 2048 + "x", id="over-4096-utf8-bytes"),
         pytest.param("/work/" + "é" * 2045 + "x", id="over-4096-absolute-path-bytes"),
         pytest.param("/work/a\ud800b", id="not-utf8"),
+        pytest.param("/work/.git/config", id="git-dir"),
+        pytest.param("/work/sub/.GIT/x", id="git-dir-any-case"),
     ],
 )
 def test_patch_refuses_invalid_path_text(scripted_worker, path):

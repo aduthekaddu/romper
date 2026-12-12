@@ -971,7 +971,9 @@ class CodexSession:
                     },
                 },
             )
-            raise RunError(code, f"codex fixture request {method} was refused")
+            raise RunError(
+                code, f"codex worker request {recorded_method(method)} was refused"
+            )
 
         while not (turn_completed and turn_responded):
             # A worker that floods frames never leaves the reader idle, so
@@ -1234,7 +1236,7 @@ class CodexSession:
             raise RunError("worker_failed", "codex worker item was invalid")
         item_id = item.get("id")
         if not isinstance(item_id, str) or not item_id:
-            raise RunError("worker_failed", "codex fixture item had no id")
+            raise RunError("worker_failed", "codex worker item had no id")
         return item_id
 
     def _read_item(
@@ -1248,7 +1250,7 @@ class CodexSession:
         carries its output; romper records one event with the part it keeps."""
         item = params.get("item")
         if not isinstance(item, dict):
-            raise RunError("worker_failed", "codex fixture item was invalid")
+            raise RunError("worker_failed", "codex worker item was invalid")
         item_type = item.get("type")
         if item_type == "fileChange":
             changes = item.get("changes")
@@ -1266,6 +1268,7 @@ class CodexSession:
                 )
             invalid_path = "codex worker emitted invalid fileChange path"
             reported = []
+            skipped = 0
             for change in changes:
                 kind = change.get("kind") if isinstance(change, dict) else None
                 kind_type = kind.get("type") if isinstance(kind, dict) else None
@@ -1287,7 +1290,7 @@ class CodexSession:
                     if changed_path != WORKTREE_MOUNT and not changed_path.startswith(
                         checkout_prefix
                     ):
-                        self.paths_skipped += 1
+                        skipped += 1
                         continue
                     changed_path = changed_path.removeprefix(checkout_prefix)
                 if any(
@@ -1299,6 +1302,7 @@ class CodexSession:
             # Only a patch that was applied changed the checkout.
             if status != "completed":
                 return
+            self.paths_skipped += skipped
             for changed_path, change_status in reported:
                 on_event(
                     "file.changed", {"path": changed_path, "status": change_status}
