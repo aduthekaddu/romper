@@ -59,12 +59,7 @@ Read the [slice 2 brief](../../../../docs/slices/v2-02-desktop.md) and the [desk
 
 ## v2 slice 3, cloud-agent run manager and live steering
 
-Read the [slice 3 brief](../../../../docs/slices/v2-03-runs.md). When implemented, add a dedicated `features/runs.md` recipe.
-
-- For Slice 3C, run the fixture suite and `tests/test_runs_codex_adapter_e2e.py` with bubblewrap and the egress helper. The latter uses the pinned stand-in for Codex. On the host, check `[host] sudo romper run agents --json` for `ready`, then run the real create and resume scenarios before spending any more model turns.
-- `[host] sudo romper run create`, `list`, `show`, `message`, `steer`, `interrupt`, `stop`, `resume`, `events`, `diff`, `artifacts`, and `agents` work end-to-end across the built-in worker adapters (`codex`, `claude`, `grok`, `agy`, `cursor-agent`, `opencode`, `hermes`) and the generic ACP and CLI adapters.
-- Both MCP run tools (`run_create`, `run_list`, `run_get`, `run_message`, `run_steer`, `run_interrupt`, `run_stop`, `run_resume`, `run_events`, `run_diff`, `run_artifacts`, `agents_list`) and REST endpoints (`POST /v1/runs`, `GET /v1/runs`, `GET /v1/runs/{id}`, `POST /v1/runs/{id}/messages`, `POST /v1/runs/{id}/interrupt`, `POST /v1/runs/{id}/stop`, `POST /v1/runs/{id}/resume`, `GET /v1/runs/{id}/events`, `GET /v1/runs/{id}/diff`, `GET /v1/runs/{id}/artifacts`, `GET /v1/agents`, and HMAC-SHA256 signed outgoing webhooks) drive the same `romper-runs.service` daemon.
-- Concurrent runs in the same repository execute in isolated worktrees and `romper-run` sandboxes without reading `/etc/romper/secrets/` or `/home/romper` outside their worktree and read-only auth bind mounts.
+Read the [slice 3 brief](../../../../docs/slices/v2-03-runs.md). Use the [runs recipe](../features/runs.md) and `tests/runs_smoke.py`.
 
 ## v2 slice 4, draft pull request publisher and bot triggers
 
