@@ -36,6 +36,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from romper import display
 from romper.runs import (
     RunError,
     RunsConfig,
@@ -50,7 +51,7 @@ from romper.runs import (
     worktree,
 )
 from romper.runs.audit import RunsAudit
-from romper.runs.layout import HTTP_SOCKET, RunsLayout, lock_is_held
+from romper.runs.layout import HTTP_SOCKET, RunsLayout, RunsMode, lock_is_held
 from romper.runs.transitions import Drain, Settle, Snapshot, needs_snapshot
 
 if TYPE_CHECKING:
@@ -418,6 +419,41 @@ def _release_recorded_display(
     )
 
 
+def _release_unnamed_displays(
+    layout: RunsLayout, runs: store.RunStore, audit: RunsAudit
+) -> None:
+    """Release every run display record no run row names.
+
+    A run's record is its lease, and it is written before the run's row names
+    it (invariant 3), so a daemon killed between the two leaves a number that
+    nothing else would ever release. Only a host daemon reserves run displays,
+    and it runs this before it claims a run, so no reservation of its own is
+    in flight. A record a row names is left to that run's settle, which
+    drains the worker first. Each record goes by its own number, generation
+    and kind, and one that cannot be read or stopped stays for the next start,
+    because a refusal here would refuse every start (B9).
+    """
+    if layout.mode is not RunsMode.HOST:
+        return
+    named = runs.named_displays()
+    manager = driver.display_manager()
+    try:
+        records = manager.records(display.RUN_KIND)
+    except (OSError, ValueError):
+        return
+    for record in records:
+        number = display.display_number(record.display)
+        if (number, record.generation) in named:
+            continue
+        try:
+            audit.record_display_release(display=number)
+        except (OSError, ValueError):
+            raise RunError(
+                "audit_unavailable", "audit log could not be written safely"
+            ) from None
+        driver._stop_display(manager, number=number, generation=record.generation)
+
+
 def _settle_run(
     layout: RunsLayout,
     runs: store.RunStore,
@@ -582,13 +618,15 @@ def recover(
     *,
     shutdown: Shutdown | None = None,
 ) -> None:
-    """Settle every run an earlier daemon left active, before serving.
+    """Release every run display no run row names, then settle every run an
+    earlier daemon left active, before serving.
 
     A stop that arrives during the pass ends it, so the stop's own budget
     starts without waiting for runs this daemon will never serve. The
     shutdown applies the same table to what is left, and a run neither of
     them reaches stays active for the next start (invariant 5).
     """
+    _release_unnamed_displays(layout, runs, audit)
     for run in runs.active_runs():
         if shutdown is not None and shutdown.requested:
             return

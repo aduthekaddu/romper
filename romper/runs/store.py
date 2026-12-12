@@ -2346,6 +2346,21 @@ class RunStore:
             ).fetchone()
         return row is not None
 
+    def named_displays(self) -> set[tuple[int, str]]:
+        """Every display a run row names, as its number and generation,
+        whatever state the run is in."""
+        try:
+            with self._read_conn() as conn:
+                rows = conn.execute(
+                    "SELECT display, display_generation FROM runs "
+                    "WHERE display IS NOT NULL"
+                ).fetchall()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        return {(int(row["display"]), row["display_generation"]) for row in rows}
+
     def clear_display(self, *, run_id: str, display: int, generation: str) -> bool:
         """Forget the display this run held, if its row still names that one.
 

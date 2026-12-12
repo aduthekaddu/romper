@@ -435,6 +435,26 @@ def test_a_display_record_no_run_row_names_is_released_at_the_next_start(
     ] == [("daemon", 78)], records
 
 
+def test_a_local_root_releases_no_display_record(host_displays, tmp_path) -> None:
+    """A local root never reserves a run display, so no record is ever its own:
+    the records belong to the host's daemon, whose rows this store cannot
+    read, and a local start leaves every one of them where it is."""
+    from romper.runs import daemon
+
+    _, _, manager, _ = host_displays
+    left = manager.reserve(kind=display_module.RUN_KIND)
+    root = tmp_path / "local"
+    root.mkdir(mode=0o700)
+    layout = RunsLayout.local(root)
+    try:
+        runs = RunStore(layout)
+        runs.prepare_store()
+        daemon.recover(layout, runs, RunsAudit(layout))
+    finally:
+        layout.close()
+    assert manager.records(display_module.RUN_KIND) == [left]
+
+
 def _free_display(x11: Path) -> int:
     for number in range(120, 200):
         if (

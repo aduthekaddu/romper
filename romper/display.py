@@ -167,6 +167,12 @@ class DisplayManager:
             for path in sorted(self.directory.glob("*.json"))
         ]
 
+    def records(self, kind: str) -> list[DisplaySession]:
+        """Every record of this kind, whatever its unit is doing. A run's
+        record is its lease, so for that kind this is every number a run was
+        given and has not released."""
+        return [record for record in self._records() if record.kind == kind]
+
     def _occupied(self, number: int) -> bool:
         """Whether something already holds this number: the X socket, or the
         lock file an X server writes beside the socket directory. Both are read
