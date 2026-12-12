@@ -504,7 +504,8 @@ def test_a_display_its_settle_could_not_stop_is_released_at_the_same_start(
     manager.runner = first_stop_fails
     daemon.recover(layout, runs, RunsAudit(layout))
 
-    assert refused == [["systemctl", "stop", "romper-run-display@78.service"]]
+    unit = display_module.display_unit(":78", display_module.RUN_KIND)
+    assert refused == [["systemctl", "stop", unit]]
     assert _row(runs, run_id) == (1, None, None)
     assert manager.records(display_module.RUN_KIND) == []
     assert _released(audit_log) == [("daemon", 78)]
