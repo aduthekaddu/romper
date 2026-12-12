@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from romper.runs import SESSION_ARG, RunError, valid_thread_id
+from romper.runs import PROMPT_FILE_ARG, SESSION_ARG, RunError, valid_thread_id
 from romper.runs.adapters.base import (
     SIGNAL_INTERRUPT_GRACE_SECONDS,
     AdapterSpec,
@@ -113,7 +113,15 @@ class NdjsonAdapter:
         proc = None
         try:
             proc = start_command(
-                spec, ctx, arguments, prompt=ctx.prompt, interrupt_fd=read_fd
+                spec,
+                ctx,
+                arguments,
+                prompt=ctx.prompt
+                if frames.prompt_stdin
+                or any(PROMPT_FILE_ARG in arg for arg in arguments)
+                else None,
+                interrupt_fd=read_fd,
+                prompt_stdin=frames.prompt_stdin,
             )
             return NdjsonSession(proc, spec, ctx.thread_id, resume, write_fd)
         except BaseException:

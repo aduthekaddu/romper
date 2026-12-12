@@ -6,7 +6,7 @@ import os
 import subprocess
 import sys
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -18,10 +18,10 @@ from test_runs_core_e2e import (
     _git_store,
     _read_table_rows,
 )
+from test_runs_egress_e2e import _add_egress_config
 from test_runs_ndjson_e2e import _create
 from test_runs_queue_e2e import _settled, _start, _worktree
-from test_runs_resume_e2e import _events, _snapshot_ref
-from test_runs_sandbox_e2e import _add_sandbox_config
+from test_runs_resume_e2e import _events, _run_row, _snapshot_ref
 from test_runs_usage_e2e import (
     _ledger_events,
     _outbox_rows,
@@ -34,7 +34,7 @@ from romper.runs.adapters import ADAPTERS
 from romper.runs.adapters.hermes import runtime
 from romper.runs.layout import RunsLayout, RunsMode
 
-pytest_plugins = ["test_runs_core_e2e", "test_runs_sandbox_e2e"]
+pytest_plugins = ["test_runs_core_e2e", "test_runs_egress_e2e"]
 
 CATALOG_ROWS = {
     "claude": "claude-code",
@@ -101,9 +101,13 @@ def _store_credential(env, row):
         )
 
 
+@dataclass(frozen=True)
 class RowEnv(LocalRunsEnv):
+    row: str = "cli"
+    behavior: str = "local_store"
+
     def launcher(self):
-        return _row_launcher("cli", "local_store")
+        return _row_launcher(self.row, self.behavior)
 
     def run_cli(self, *args, timeout=CLI_TIMEOUT_SECONDS):
         return subprocess.run(
@@ -116,22 +120,18 @@ class RowEnv(LocalRunsEnv):
         )
 
 
-class SyntheticChannelEnv(RowEnv):
-    def launcher(self):
-        row = next(
-            row
-            for row in NO_CREDENTIAL
-            if f"[runs.agents.{row}]" in self.config_path.read_text()
-        )
-        return _row_launcher(row, "synthetic_channel")
-
-
 def _row_launcher(row, behavior):
     return [sys.executable, str(Path(__file__).resolve()), row, behavior]
 
 
-def _setup(env, sandbox_binary, row):
-    _add_sandbox_config(env, sandbox_binary)
+@pytest.fixture
+def row_env(unserved_runs_env, sandbox_binary, egress_binary):
+    env = RowEnv(**vars(unserved_runs_env))
+    _add_egress_config(env, sandbox_binary, egress_binary)
+    return env
+
+
+def _setup(env, row):
     _install(env, row)
     if row != "cli":
         _store_credential(env, row)
@@ -140,21 +140,19 @@ def _setup(env, sandbox_binary, row):
 @pytest.mark.parametrize("row", CATALOG_ROWS)
 def test_each_row_drives_its_transport_fixture_to_completion(
     row,
-    unserved_runs_env,
-    sandbox_binary,
+    row_env,
     run_daemon,
 ):
-    env = RowEnv(**vars(unserved_runs_env))
-    _setup(env, sandbox_binary, row)
-    behavior = "synthetic_channel" if row in NO_CREDENTIAL else "local_store"
-    launcher = _row_launcher(row, behavior)
+    env = row_env
+    _setup(env, row)
     if row in NO_CREDENTIAL:
-        env = SyntheticChannelEnv(**vars(env))
-    _start(run_daemon, env, launcher=launcher)
+        env = replace(env, row=row, behavior="synthetic_channel")
+    _start(run_daemon, env, launcher=env.launcher())
 
     assert ADAPTERS[row].flags_verified is False
     run_id = _create(env, "catalog turn", "--wait", agent=row)
     assert _settled(env, run_id)["state"] == "completed"
+    assert _run_row(env, run_id)["adapter_thread_id"] == "catalog-fixture-session"
     revision = _snapshot_ref(env, run_id, "refs/romper/snapshots/1")
     store = env.state_dir / "runs" / run_id / "snapshots.git"
     assert (
@@ -173,12 +171,11 @@ def test_each_row_drives_its_transport_fixture_to_completion(
 )
 def test_each_row_s_credential_lands_only_through_its_declared_channel(
     row,
-    unserved_runs_env,
-    sandbox_binary,
+    row_env,
     run_daemon,
 ):
-    env = RowEnv(**vars(unserved_runs_env))
-    _setup(env, sandbox_binary, row)
+    env = row_env
+    _setup(env, row)
     _start(run_daemon, env, launcher=env.launcher())
     run_id = _create(env, "catalog turn", "--wait", agent=row)
     assert _settled(env, run_id)["state"] == "completed"
@@ -206,28 +203,26 @@ def test_each_row_s_credential_lands_only_through_its_declared_channel(
 @pytest.mark.parametrize("row", NO_CREDENTIAL)
 def test_a_row_without_a_credential_channel_is_not_ready(
     row,
-    unserved_runs_env,
-    sandbox_binary,
+    row_env,
     run_daemon,
 ):
-    env = RowEnv(**vars(unserved_runs_env))
-    _setup(env, sandbox_binary, row)
+    env = row_env
+    _setup(env, row)
     _start(run_daemon, env, launcher=env.launcher())
     result, payload = _cli_payload(
         env, _create_args(env, "catalog turn", "--agent", row)
     )
-    assert (result.returncode, payload["error"]) == (1, "agent_not_ready")
+    assert (result.returncode, payload.get("error")) == (1, "agent_not_ready")
     assert "credential_channel_absent" in payload["message"]
     assert _read_table_rows(env.state_dir / "runs.sqlite3", "runs") == []
 
 
 def test_usage_none_writes_no_outbox_row_and_leaves_the_ledger_empty(
-    unserved_runs_env,
-    sandbox_binary,
+    row_env,
     run_daemon,
 ):
-    env = RowEnv(**vars(unserved_runs_env))
-    _setup(env, sandbox_binary, "claude")
+    env = row_env
+    _setup(env, "claude")
     _start(run_daemon, env, launcher=env.launcher())
     run_id = _create(env, "catalog turn", "--wait", agent="claude")
     assert _settled(env, run_id)["state"] == "completed"
@@ -236,12 +231,11 @@ def test_usage_none_writes_no_outbox_row_and_leaves_the_ledger_empty(
 
 
 def test_usage_protocol_writes_exactly_one_row_per_turn(
-    unserved_runs_env,
-    sandbox_binary,
+    row_env,
     run_daemon,
 ):
-    env = RowEnv(**vars(unserved_runs_env))
-    _setup(env, sandbox_binary, "claude")
+    env = row_env
+    _setup(env, "claude")
     _start(run_daemon, env, launcher=_row_launcher("claude", "protocol_usage"))
     run_id = _create(env, "catalog turn", "--wait", agent="claude")
     assert _settled(env, run_id)["state"] == "completed"
@@ -252,12 +246,11 @@ def test_usage_protocol_writes_exactly_one_row_per_turn(
 
 
 def test_generic_adapters_are_skipped_in_the_ledger(
-    unserved_runs_env,
-    sandbox_binary,
+    row_env,
     run_daemon,
 ):
-    env = RowEnv(**vars(unserved_runs_env))
-    _setup(env, sandbox_binary, "cli")
+    env = row_env
+    _setup(env, "cli")
     _start(run_daemon, env, launcher=_row_launcher("cli", "protocol_usage"))
     run_id = _create(env, "catalog turn", "--wait", agent="cli")
     assert _settled(env, run_id)["state"] == "completed"

@@ -28,8 +28,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 
-from romper.runs import AGENTS, RunError
+from romper.runs import AGENTS, RunError, valid_repo_slug
+from romper.runs.adapters.base import BoundData
 from romper.runs.layout import RunsLayout
 
 __all__ = [
@@ -110,9 +112,8 @@ def harden_credential_process() -> None:
 
 
 def check_agent(agent: str) -> str:
-    """The agent a credential belongs to. An unknown name is refused before
-    any path is opened, so a typo reaches no directory."""
-    if agent not in AGENTS:
+    """Validate a name before using it to address a credential file."""
+    if not valid_repo_slug(agent):
         raise RunError(
             "unknown_agent",
             f"no agent named {agent!r} holds a run credential; "
@@ -450,6 +451,29 @@ def account_file(credential: Credential) -> bytes:
             "credential_missing", "no account login is stored for this agent"
         )
     return (json.dumps(credential.auth) + "\n").encode("utf-8")
+
+
+def bound_files(
+    credential: Credential, target: BoundData
+) -> tuple[tuple[Path, bytes], ...]:
+    """Give each declared mount its own JSON object."""
+    if not target.additional_paths:
+        return ((target.path, account_file(credential)),)
+    if credential.kind is not CredentialKind.ACCOUNT or credential.auth is None:
+        raise RunError(
+            "credential_missing", "no account login is stored for this agent"
+        )
+    files = []
+    for path in target.paths:
+        name = path.relative_to(target.path.parent).as_posix()
+        data = credential.auth.get(name)
+        if not isinstance(data, dict):
+            raise RunError(
+                "credential_unreadable",
+                "the stored account is missing a declared credential file",
+            )
+        files.append((path, (json.dumps(data) + "\n").encode("utf-8")))
+    return tuple(files)
 
 
 def parse_login_result(raw: bytes) -> dict[str, object]:

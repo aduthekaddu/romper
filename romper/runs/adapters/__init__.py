@@ -8,9 +8,11 @@ from romper.runs import ACP_WORKER, CLI_WORKER, CODEX_WORKER, FIXTURE_WORKER
 from romper.runs.adapters.base import (
     Adapter,
     AdapterSpec,
+    BoundData,
     Interrupt,
     NdjsonEvent,
     NdjsonFrames,
+    NdjsonInput,
     Resume,
     Steer,
     TmpfsFile,
@@ -30,6 +32,19 @@ from romper.runs.adapters.base import (
 SIGNAL_FIXTURE = "fixture-sigint"
 
 CODEX_CREDENTIAL = TmpfsFile(Path("/run/codex/auth.json"), 0o600)
+
+STREAM_JSON_FRAMES = NdjsonFrames(
+    kind="/type",
+    session=("system", "/session_id"),
+    terminal=("result", "/subtype"),
+    events=(
+        NdjsonEvent(
+            "assistant", "message.assistant", (("text", "/message/content/0/text"),)
+        ),
+    ),
+    resume_arguments=("--resume", "{session}"),
+    outcomes=(("success", "completed"), ("error_during_execution", "failed")),
+)
 
 ADAPTERS = {
     ACP_WORKER: AdapterSpec(
@@ -74,6 +89,136 @@ ADAPTERS = {
         gui=True,
         ledger_agent="codex",
     ),
+    "claude": AdapterSpec(
+        key="claude",
+        catalog_id="claude-code",
+        transport=Transport.NDJSON_BIDI,
+        steer=Steer.STDIN,
+        interrupt=Interrupt.SIGINT,
+        resume=Resume.SESSION,
+        usage=Usage.NONE,
+        credential=BoundData(Path("/home/run/.claude/.credentials.json")),
+        gui=True,
+        ledger_agent="claude",
+        flags_verified=False,
+        ndjson=replace(
+            STREAM_JSON_FRAMES,
+            arguments=(
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--input-format",
+                "stream-json",
+            ),
+            input=NdjsonInput(
+                template='{"type":"user","message":{"role":"user","content":[{"type":"text"}]}}',
+                text="/message/content/0/text",
+            ),
+        ),
+    ),
+    "grok": AdapterSpec(
+        key="grok",
+        catalog_id="grok",
+        transport=Transport.ACP,
+        steer=Steer.NONE,
+        interrupt=Interrupt.PROTOCOL,
+        resume=Resume.SESSION,
+        usage=Usage.NONE,
+        credential=BoundData(Path("/home/run/.grok/auth.json")),
+        gui=True,
+        ledger_agent="grok",
+        flags_verified=False,
+        acp_arguments=("agent", "stdio"),
+    ),
+    "agy": AdapterSpec(
+        key="agy",
+        catalog_id="agy",
+        transport=Transport.ACP,
+        steer=Steer.NONE,
+        interrupt=Interrupt.PROTOCOL,
+        resume=Resume.SESSION,
+        usage=Usage.NONE,
+        credential=None,
+        gui=True,
+        ledger_agent="agy",
+        flags_verified=False,
+        acp_arguments=("acp",),
+    ),
+    "cursor-agent": AdapterSpec(
+        key="cursor-agent",
+        catalog_id="cursor-agent",
+        transport=Transport.NDJSON_ONESHOT,
+        steer=Steer.NONE,
+        interrupt=Interrupt.SIGINT,
+        resume=Resume.SESSION,
+        usage=Usage.NONE,
+        credential=None,
+        gui=True,
+        ledger_agent="cursor-agent",
+        flags_verified=False,
+        ndjson=replace(
+            STREAM_JSON_FRAMES,
+            arguments=(
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--stream-partial-output",
+            ),
+            prompt_stdin=True,
+        ),
+    ),
+    "opencode": AdapterSpec(
+        key="opencode",
+        catalog_id="opencode",
+        transport=Transport.NDJSON_ONESHOT,
+        steer=Steer.NONE,
+        interrupt=Interrupt.SIGINT,
+        resume=Resume.SESSION,
+        usage=Usage.NONE,
+        credential=BoundData(Path("/home/run/.local/share/opencode/auth.json")),
+        gui=True,
+        ledger_agent="opencode",
+        flags_verified=False,
+        ndjson=NdjsonFrames(
+            kind="/type",
+            session=("step_start", "/sessionID"),
+            terminal=None,
+            events=(
+                NdjsonEvent("text", "message.assistant", (("text", "/part/text"),)),
+            ),
+            arguments=("run", "--format", "json"),
+            resume_arguments=("--session", "{session}"),
+            prompt_stdin=True,
+        ),
+    ),
+    "hermes": AdapterSpec(
+        key="hermes",
+        catalog_id="hermes",
+        transport=Transport.NDJSON_ONESHOT,
+        steer=Steer.NONE,
+        interrupt=Interrupt.SIGINT,
+        resume=Resume.SESSION,
+        usage=Usage.NONE,
+        credential=BoundData(
+            Path("/home/run/.hermes/auth.json"),
+            (
+                Path("/home/run/.hermes/nous_auth.json"),
+                Path("/home/run/.hermes/shared/nous_auth.json"),
+            ),
+        ),
+        gui=True,
+        ledger_agent="hermes",
+        flags_verified=False,
+        ndjson=NdjsonFrames(
+            kind="/type",
+            session=("session", "/session_id"),
+            terminal=("done", "/status"),
+            events=(NdjsonEvent("message", "message.assistant", (("text", "/text"),)),),
+            arguments=("chat", "--format", "stream-json"),
+            resume_arguments=("--resume", "{session}"),
+            prompt_stdin=True,
+        ),
+    ),
     FIXTURE_WORKER: AdapterSpec(
         key=FIXTURE_WORKER,
         catalog_id=None,
@@ -84,7 +229,7 @@ ADAPTERS = {
         usage=Usage.PROTOCOL,
         credential=None,
         gui=True,
-        ledger_agent=None,
+        ledger_agent="codex",
     ),
 }
 

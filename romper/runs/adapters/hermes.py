@@ -42,6 +42,14 @@ class Runtime:
     binary: Path
 
     @property
+    def version(self) -> str:
+        return self.tree.name
+
+    @property
+    def sandbox_tree(self) -> Path:
+        return RUNTIME_PARENT / self.version
+
+    @property
     def chain(self) -> tuple[Path, ...]:
         """The program and every directory from the tree down to it.
 

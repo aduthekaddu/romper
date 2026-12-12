@@ -371,7 +371,7 @@ def drive_turn(
     clock: MonotonicClock,
     lock_fd: int,
     spec: AdapterSpec = ADAPTERS[FIXTURE_WORKER],
-    pin: readiness.PinnedBinary | None = None,
+    pin: readiness.WorkerPin | None = None,
     settings: AgentConfig | None = None,
     sandbox: SandboxConfig | None = None,
     egress_watch: egress.EgressWatch | None = None,

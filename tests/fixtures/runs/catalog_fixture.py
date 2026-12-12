@@ -88,7 +88,8 @@ def ndjson(row):
         "hermes": ["chat", "--format", "stream-json"],
         "cli": ["/run/romper-prompt", ""],
     }
-    assert sys.argv[1:] == expected[row]
+    args = expected[row]
+    assert sys.argv[1 : 1 + len(args)] == args
     answer = f"{row} answer"
     if row == "claude":
         user = json.loads(sys.stdin.readline())
@@ -107,6 +108,7 @@ def ndjson(row):
     else:
         assert sys.stdin.read() == "catalog turn"
         if row == "opencode":
+            emit(type="step_start", sessionID=SESSION)
             emit(type="text", sessionID=SESSION, part={"text": answer})
         elif row == "cursor-agent":
             emit(type="system", subtype="init", session_id=SESSION)

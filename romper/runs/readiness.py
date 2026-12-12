@@ -22,13 +22,14 @@ import selectors
 import stat
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import BinaryIO
 
 from romper import apps, catalog
 from romper.runs import (
     AGENTS,
+    CODEX_WORKER,
     COMMAND_WORKERS,
     AgentConfig,
     RunError,
@@ -37,8 +38,13 @@ from romper.runs import (
     egress,
     launcher,
 )
-from romper.runs.adapters import ADAPTERS, adapter_for
-from romper.runs.adapters.base import ProbeContext
+from romper.runs.adapters import ADAPTERS, adapter_for, hermes
+from romper.runs.adapters.base import (
+    BoundData,
+    ProbeContext,
+    Transport,
+    credential_target,
+)
 from romper.runs.adapters.codex import _close_stream, _reap_process_group
 from romper.runs.layout import RunsLayout, RunsMode
 
@@ -136,6 +142,10 @@ class PinnedBinary:
         return (binary, self.code_mode_host)
 
 
+WorkerPin = PinnedBinary | hermes.Runtime
+RUNTIME_CHECKS = {"hermes": (hermes.runtime_reason, hermes.runtime)}
+
+
 def report(
     layout: RunsLayout, config: RunsConfig, *, handshake: bool = True
 ) -> list[AgentReport]:
@@ -180,13 +190,24 @@ def _agent_report(
             credential=_credential(layout, agent)[0],
             reasons=(),
         )
+    target = credential_target(spec, setting)
+    if spec.catalog_id is not None and target is None:
+        reason = Reason(
+            "credential_channel_absent",
+            "this adapter declares no file for a run credential",
+        )
+        return AgentReport(agent, setting.worker, None, "absent", (reason,))
     reasons: list[Reason] = []
     pinned, binary_reason = _pinned_binary(layout, setting)
     if binary_reason is not None and setting.worker in COMMAND_WORKERS:
         return AgentReport(agent, setting.worker, None, "absent", (binary_reason,))
     launch, sandbox_reason = _sandbox(layout, config)
     credential, credential_reason = (
-        ("absent", None) if spec.credential is None else _credential(layout, agent)
+        ("absent", None)
+        if target is None
+        else _credential(
+            layout, agent, target if isinstance(target, BoundData) else None
+        )
     )
     way_out, egress_reason = _egress(layout, config)
     for reason in (sandbox_reason, binary_reason, credential_reason, egress_reason):
@@ -207,7 +228,11 @@ def _agent_report(
     )
 
 
-def _credential(layout: RunsLayout, agent: str) -> tuple[str, Reason | None]:
+def _credential(
+    layout: RunsLayout,
+    agent: str,
+    target: BoundData | None = None,
+) -> tuple[str, Reason | None]:
     """The kind of credential this root holds, and why it cannot be handed to
     a worker. The value itself stays inside the credentials module: a report
     never holds it, so nothing a report prints can carry it.
@@ -222,6 +247,11 @@ def _credential(layout: RunsLayout, agent: str) -> tuple[str, Reason | None]:
             f"no {agent} credential is stored; type one with "
             f"'sudo romper run credential set {agent}'",
         )
+    if target is not None:
+        try:
+            credentials.bound_files(credential, target)
+        except RunError as error:
+            return credential.status, Reason(error.code, error.message)
     return credential.status, None
 
 
@@ -250,7 +280,7 @@ def _sandbox(
 
 def _pinned_binary(
     layout: RunsLayout, setting: AgentConfig
-) -> tuple[PinnedBinary | None, Reason | None]:
+) -> tuple[WorkerPin | None, Reason | None]:
     """The binary this root would run, once its digest is the pinned one."""
     try:
         return require_pinned_binary(layout, setting), None
@@ -258,9 +288,11 @@ def _pinned_binary(
         return None, Reason(error.code, error.message)
 
 
-def require_pinned_binary(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
+def require_pinned_binary(layout: RunsLayout, setting: AgentConfig) -> WorkerPin:
     pinned = _pin(layout, setting)
-    if setting.worker in COMMAND_WORKERS:
+    if isinstance(pinned, hermes.Runtime):
+        return pinned
+    if ADAPTERS[setting.worker].transport is not Transport.APP_SERVER:
         fd = launcher.open_command(pinned.path, pinned.sha256, layout.trusted_uid)
         os.close(fd)
     else:
@@ -268,7 +300,7 @@ def require_pinned_binary(layout: RunsLayout, setting: AgentConfig) -> PinnedBin
     return pinned
 
 
-def _pin(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
+def _pin(layout: RunsLayout, setting: AgentConfig) -> WorkerPin:
     """What this root pins: the build its config names, or the one the app
     catalog pins and `romper apps` installed."""
     if setting.binary is not None and setting.binary_sha256 is not None:
@@ -277,15 +309,28 @@ def _pin(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
         )
     installed = layout.host_path(catalog.HOST_CATALOG)
     directory = installed if installed.is_dir() else catalog.REPO_CATALOG
-    spec = ADAPTERS.get(setting.agent)
+    spec = ADAPTERS[setting.worker]
     try:
-        recipe = None if spec is None else catalog.load(directory).get(spec.catalog_id)
+        recipe = catalog.load(directory).get(spec.catalog_id)
     except catalog.CatalogError as error:
         raise RunError(
             "binary_mismatch", f"the app catalog cannot be read: {error}"
         ) from None
-    digest = None if recipe is None else recipe.source.download
-    if recipe is None or digest is None or digest.binary_sha256 is None:
+    resolvers = RUNTIME_CHECKS.get(spec.key)
+    if recipe is not None and resolvers is not None:
+        check, resolve = resolvers
+        reason = check(layout, recipe)
+        if reason is not None:
+            raise RunError(reason.code, reason.message)
+        return resolve(layout, recipe)
+    digest = None
+    if recipe is not None and (download := recipe.source.download) is not None:
+        digest = (
+            download.sha256
+            if recipe.source.format == "binary"
+            else download.binary_sha256
+        )
+    if recipe is None or digest is None:
         raise RunError(
             "binary_mismatch",
             f"the app catalog pins no {setting.agent} binary to run, so "
@@ -294,9 +339,13 @@ def _pin(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
     binary = layout.host_path(apps.binary_path(recipe))
     return PinnedBinary(
         path=binary,
-        sha256=digest.binary_sha256,
+        sha256=digest,
         version=recipe.version,
-        code_mode_host=_code_mode_host(recipe, binary, setting.agent),
+        code_mode_host=(
+            _code_mode_host(recipe, binary, setting.agent)
+            if spec.transport is Transport.APP_SERVER
+            else None
+        ),
     )
 
 
@@ -406,8 +455,9 @@ def run_login(
     the code it prints, with every byte but printable ASCII, tab and newline
     removed, and at most `MAX_LOGIN_OUTPUT_BYTES` of it in all.
     """
-    setting = config.agent(agent)
+    setting = replace(config.agent(agent), worker=CODEX_WORKER)
     pinned = require_pinned_binary(layout, setting)
+    assert isinstance(pinned, PinnedBinary)
     started_from = credentials.read_credential(layout, agent).generation
     launch, reason = _sandbox(layout, config)
     if launch is None:

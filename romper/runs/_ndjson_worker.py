@@ -5,10 +5,14 @@ import selectors
 import signal
 import subprocess
 import sys
+from contextlib import nullcontext
 
 
-def main(control_fd: int, lock_fd: int, command: list[str]) -> int:
-    proc = subprocess.Popen(command, start_new_session=True, pass_fds=(lock_fd,))
+def main(control_fd: int, lock_fd: int, prompt_file: str, command: list[str]) -> int:
+    with open(prompt_file, "rb") if prompt_file else nullcontext() as stdin:
+        proc = subprocess.Popen(
+            command, stdin=stdin, start_new_session=True, pass_fds=(lock_fd,)
+        )
     os.close(0)
     os.close(1)
     pidfd = os.pidfd_open(proc.pid)
@@ -34,4 +38,6 @@ def main(control_fd: int, lock_fd: int, command: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]))
+    raise SystemExit(
+        main(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4:])
+    )

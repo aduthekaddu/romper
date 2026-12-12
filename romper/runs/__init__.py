@@ -160,6 +160,7 @@ class AgentConfig:
     binary_sha256: str | None = None
     max_concurrent: int = DEFAULT_AGENT_MAX_CONCURRENT
     arguments: tuple[str, ...] = ()
+    credential_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -405,6 +406,11 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
         raise RunError(
             "invalid_config", "[runs.agents] must declare at least one agent"
         )
+    from romper.runs.adapters import ADAPTERS
+    from romper.runs.layout import HOME_MOUNT
+
+    catalog_workers = {spec.key for spec in ADAPTERS.values() if spec.catalog_id}
+    workers = (*WORKERS, *sorted(catalog_workers.difference(WORKERS)))
     parsed: dict[str, AgentConfig] = {}
     for name, section in agents.items():
         key = f"runs.agents.{name}"
@@ -413,6 +419,7 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
             "binary",
             "binary_sha256",
             "command",
+            "credential_path",
             "max_concurrent",
         }:
             raise RunError("invalid_config", f"[{key}] has unknown fields")
@@ -425,15 +432,30 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
                 "invalid_config", f"{limit_key} must not exceed runs.max_concurrent"
             )
         default_worker = CLI_WORKER if "command" in section else FIXTURE_WORKER
+        if name in catalog_workers and name not in AGENTS:
+            default_worker = name
         worker = section.get("worker", default_worker)
-        if name not in AGENTS and (
+        if name not in catalog_workers and (
             worker not in COMMAND_WORKERS or not valid_repo_slug(name)
         ):
             raise RunError("invalid_config", f"[runs.agents] names no agent {name!r}")
-        if worker not in WORKERS:
+        if worker not in workers:
             raise RunError(
                 "invalid_config",
-                f"{key}.worker must be one of {', '.join(WORKERS)}",
+                f"{key}.worker must be one of {', '.join(workers)}",
+            )
+        if worker in catalog_workers and worker != name:
+            raise RunError("invalid_config", f"{key}.worker belongs to another agent")
+        path = section.get("credential_path")
+        if path is not None and (
+            worker not in COMMAND_WORKERS
+            or not _valid_absolute_path(path)
+            or Path(path) == Path(HOME_MOUNT)
+            or not Path(path).is_relative_to(HOME_MOUNT)
+        ):
+            raise RunError(
+                "invalid_config",
+                f"{key}.credential_path must name a file below {HOME_MOUNT} for a cli or acp worker",
             )
         binary = section.get("binary")
         arguments: tuple[str, ...] = ()
@@ -472,6 +494,7 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
             binary_sha256=None if digest is None else str(digest),
             max_concurrent=max_concurrent,
             arguments=arguments,
+            credential_path=None if path is None else Path(path),
         )
     return parsed
 

@@ -5,7 +5,13 @@ import subprocess
 from contextlib import ExitStack
 
 from romper.runs import RunError, credentials, launcher
-from romper.runs.adapters.base import AdapterSpec, BoundData, LaunchContext
+from romper.runs.adapters.base import (
+    AdapterSpec,
+    BoundData,
+    LaunchContext,
+    credential_target,
+)
+from romper.runs.adapters.hermes import Runtime
 
 
 def start_command(
@@ -15,6 +21,7 @@ def start_command(
     *,
     prompt: str | None = None,
     interrupt_fd: int | None = None,
+    prompt_stdin: bool = False,
 ) -> subprocess.Popen[bytes]:
     if ctx.pinned is None or ctx.settings is None:
         raise RunError("binary_mismatch", "the worker needs a pinned command")
@@ -23,14 +30,24 @@ def start_command(
 
     with ExitStack() as opened:
         pin = ctx.pinned
-        command_fd = launcher.open_command(pin.path, pin.sha256, ctx.layout.trusted_uid)
-        opened.callback(os.close, command_fd)
+        program: int | Runtime
+        if isinstance(pin, Runtime):
+            program = pin
+        else:
+            program = launcher.open_command(
+                pin.path, pin.sha256, ctx.layout.trusted_uid
+            )
+            opened.callback(os.close, program)
         prompt_fd = None
         if prompt is not None:
             prompt_fd = launcher._memfd_holding(prompt.encode("utf-8"), "romper-prompt")
             opened.callback(os.close, prompt_fd)
-        bound_credential = None
-        target = spec.credential
+        bound_credentials = []
+        target = credential_target(spec, ctx.settings)
+        if target is None and spec.catalog_id is not None:
+            raise RunError(
+                "credential_channel_absent", "the worker has no credential file channel"
+            )
         if target is not None:
             if not isinstance(target, BoundData):
                 raise RunError(
@@ -39,11 +56,10 @@ def start_command(
             credential = opened.enter_context(
                 credentials.handover(ctx.layout, ctx.settings.agent)
             )
-            fd = launcher._memfd_holding(
-                credentials.account_file(credential), "romper-auth"
-            )
-            opened.callback(os.close, fd)
-            bound_credential = (target, fd)
+            for path, content in credentials.bound_files(credential, target):
+                fd = launcher._memfd_holding(content, "romper-auth")
+                opened.callback(os.close, fd)
+                bound_credentials.append((path, fd))
 
         return launcher.start_worker(
             worktree=ctx.worktree,
@@ -52,11 +68,12 @@ def start_command(
             sandbox=ctx.sandbox,
             display=ctx.display,
             launch_command=launcher.CommandLaunch(
-                command_fd=command_fd,
+                program=program,
                 arguments=arguments,
                 session=ctx.thread_id or "",
                 prompt_fd=prompt_fd,
                 interrupt_fd=interrupt_fd,
-                credential=bound_credential,
+                credentials=tuple(bound_credentials),
+                prompt_stdin=prompt_stdin,
             ),
         )

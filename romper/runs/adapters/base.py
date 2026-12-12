@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from romper.runs import AgentConfig, launcher, usage
     from romper.runs.egress import WorkerEgress
     from romper.runs.layout import RunsLayout
-    from romper.runs.readiness import PinnedBinary, Reason
+    from romper.runs.readiness import Reason, WorkerPin
     from romper.runs.transitions import Control, TurnOutcome
 
 
@@ -56,6 +56,11 @@ class TmpfsFile:
 @dataclass(frozen=True)
 class BoundData:
     path: Path
+    additional_paths: tuple[Path, ...] = ()
+
+    @property
+    def paths(self) -> tuple[Path, ...]:
+        return (self.path, *self.additional_paths)
 
 
 CredentialTarget = TmpfsFile | BoundData
@@ -82,6 +87,7 @@ class NdjsonFrames:
     events: tuple[NdjsonEvent, ...]
     arguments: tuple[str, ...] = ()
     resume_arguments: tuple[str, ...] = ()
+    prompt_stdin: bool = False
     outcomes: tuple[tuple[str, str], ...] = (
         ("completed", "completed"),
         ("interrupted", "interrupted"),
@@ -107,10 +113,18 @@ class AdapterSpec:
     ledger_agent: str | None
     ndjson: NdjsonFrames | None = None
     acp_arguments: tuple[str, ...] = ()
+    flags_verified: bool = True
 
     @property
     def requires_pin(self) -> bool:
         return self.catalog_id is not None or self.transport is not Transport.APP_SERVER
+
+
+def credential_target(
+    spec: AdapterSpec, setting: AgentConfig
+) -> CredentialTarget | None:
+    path = setting.credential_path
+    return spec.credential if path is None else BoundData(path)
 
 
 @dataclass(frozen=True)
@@ -120,7 +134,7 @@ class LaunchContext:
     home_dir: Path
     lock_fd: int
     sandbox: launcher.WorkerLaunch | None
-    pinned: PinnedBinary | None
+    pinned: WorkerPin | None
     thread_id: str | None
     display: launcher.DisplayLease | None
     prompt: str = ""
@@ -131,7 +145,7 @@ class LaunchContext:
 class ProbeContext:
     layout: RunsLayout
     sandbox: launcher.WorkerLaunch
-    pinned: PinnedBinary
+    pinned: WorkerPin
     egress: WorkerEgress | None
 
 

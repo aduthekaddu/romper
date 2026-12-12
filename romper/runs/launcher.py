@@ -53,7 +53,7 @@ from romper.runs import (
     scopes,
 )
 from romper.runs.adapters import CODEX_CREDENTIAL
-from romper.runs.adapters.base import BoundData
+from romper.runs.adapters.hermes import Runtime
 from romper.runs.egress import HELPER_FLAGS, WorkerEgress
 from romper.runs.layout import HOME_MOUNT, WORKTREE_MOUNT, RunsLayout, RunsMode
 
@@ -508,21 +508,24 @@ def netns_argv(egress: WorkerEgress, keep_fds: Sequence[int]) -> list[str]:
 
 @dataclass(frozen=True)
 class CommandLaunch:
-    command_fd: int
+    program: int | Runtime
     arguments: tuple[str, ...]
     session: str
     prompt_fd: int | None
     interrupt_fd: int | None
-    credential: tuple[BoundData, int] | None
+    credentials: tuple[tuple[Path, int], ...]
+    prompt_stdin: bool = False
 
     @property
     def fds(self) -> tuple[int, ...]:
-        common = tuple(
-            fd
-            for fd in (self.command_fd, self.prompt_fd, self.interrupt_fd)
-            if fd is not None
+        return (
+            *(
+                fd
+                for fd in (self.program, self.prompt_fd, self.interrupt_fd)
+                if isinstance(fd, int)
+            ),
+            *(fd for _, fd in self.credentials),
         )
-        return common if self.credential is None else (*common, self.credential[1])
 
 
 def worker_argv(
@@ -557,23 +560,24 @@ def worker_argv(
     command is mounted read only beside the agent's own binary, where the
     agent looks for it."""
     if launch_command is not None:
-        executable = [
-            "--ro-bind",
-            f"/proc/self/fd/{launch_command.command_fd}",
-            COMMAND_MOUNT,
-        ]
+        program = launch_command.program
+        if isinstance(program, int):
+            entry = COMMAND_MOUNT
+            executable = ["--ro-bind", f"/proc/self/fd/{program}", entry]
+        else:
+            entry = str(program.sandbox_tree / program.binary.relative_to(program.tree))
+            executable = ["--ro-bind", str(program.tree), str(program.sandbox_tree)]
         if launch_command.prompt_fd is not None:
             executable += [
                 "--ro-bind-data",
                 str(launch_command.prompt_fd),
                 PROMPT_MOUNT,
             ]
-        if launch_command.credential is not None:
-            target, credential_fd = launch_command.credential
-            executable += ["--ro-bind-data", str(credential_fd), str(target.path)]
+        for path, credential_fd in launch_command.credentials:
+            executable += ["--ro-bind-data", str(credential_fd), str(path)]
         fields = {PROMPT_FILE_ARG: PROMPT_MOUNT, SESSION_ARG: launch_command.session}
         command = [
-            COMMAND_MOUNT,
+            entry,
             *(
                 COMMAND_FIELD_RE.sub(lambda match: fields[match[0]], arg)
                 for arg in launch_command.arguments
@@ -588,6 +592,7 @@ def worker_argv(
                 NDJSON_WRAPPER_MOUNT,
                 str(launch_command.interrupt_fd),
                 str(keep_fds[0]),
+                PROMPT_MOUNT if launch_command.prompt_stdin else "",
                 *command,
             ]
     elif binary is None:

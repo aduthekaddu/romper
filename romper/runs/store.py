@@ -1255,6 +1255,9 @@ def _queue_turn_usage(
     ).fetchone()
     if row is None:
         raise RunError("store_unavailable", "run has no such turn")
+    ledger_agent = check_worker(row["worker"]).ledger_agent
+    if ledger_agent is None:
+        return
     entry = usage.outbox_entry(
         usage_state=str(row["usage_state"]),
         model=_optional_text(row["usage_model"]),
@@ -1282,7 +1285,7 @@ def _queue_turn_usage(
             usage.event_id(run_id, turn_seq),
             run_id,
             turn_id,
-            usage.AGENT,
+            ledger_agent,
             entry.model,
             at,
             at,
