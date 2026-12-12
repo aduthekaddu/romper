@@ -37,7 +37,7 @@ from textwrap import dedent
 from typing import Protocol
 
 import httpx
-from mcp_smoke import PYTHON, ProofError, failure_details
+from mcp_smoke import PYTHON, ProofError, create_token, failure_details
 from runs_host_proof import EGRESS_REACHED, PROBE_REACHED, PROBE_REFUSALS, RUNS_DIR
 
 from romper import cli
@@ -1314,11 +1314,205 @@ def restart_phase(rest: Remote, host: Host, report: Report) -> None:
         host.attempt(["sudo", "-n", "systemctl", "stop", unrelated])
 
 
+# Mint one run token in a host terminal and print its bearer only once the
+# host's own token records authenticate it, as mcp_smoke mints a desktop one.
+MINT = """
+import os, pty, re, select, subprocess, sys, time
+from romper.runs.layout import RunsLayout
+from romper.runs.tokens import RunsTokens
+name, scopes, repo = sys.argv[1:4]
+master, slave = pty.openpty()
+argv = ['/opt/romper/bin/romper', 'run', 'token', 'add', name, '--scope', scopes]
+p = subprocess.Popen([*argv, '--repo', repo], stdin=slave, stdout=slave, stderr=slave)
+os.close(slave)
+raw = bytearray()
+try:
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and p.poll() is None:
+        if select.select([master], [], [], 0.1)[0]:
+            try:
+                raw.extend(os.read(master, 65536))
+            except OSError:
+                break
+    if p.wait(timeout=2):
+        raise SystemExit(1)
+    tokens = RunsTokens(RunsLayout.host().tokens_dir)
+    for candidate in re.findall(rb'[A-Za-z0-9_-]{43,}', raw):
+        grant = tokens.authenticate(candidate.decode())
+        if grant is not None and grant.name == name:
+            sys.stdout.write(candidate.decode())
+            break
+    else:
+        raise SystemExit(1)
+finally:
+    if p.poll() is None:
+        p.terminate()
+        p.wait(timeout=5)
+    os.close(master)
+"""
+URL = """
+import json, subprocess
+from romper import config
+from romper.provision import tailscale
+name = tailscale.tailnet_name(tailscale.status(subprocess.run))
+print(json.dumps({"url": f"https://{name}:{config.RUNS_HTTPS_PORT}"}))
+"""
+# The drive's run tokens: what each record grants, and the one repository.
+RUN_TOKENS: dict[str, tuple[frozenset[str], str]] = {
+    "owner": (
+        frozenset({"runs:read", "runs:create", "runs:steer", "runs:stop"}),
+        REPO,
+    ),
+    "other": (frozenset({"runs:read"}), OTHER_REPO),
+    "publisher": (frozenset({"runs:publish"}), REPO),
+    "revoked": (frozenset({"runs:read"}), REPO),
+}
+# Desktop tokens the run gate must refuse, by their scope.
+DESKTOP_SCOPES = ("mcp", "mcp:exec", "usage-sync")
+# The steps a phase calls today. The rest wait for the phases 3E and F4
+# bring, and say so.
+DRIVEN = frozenset({"tokens", *(s.name for s in STEPS if s.tools)})
+
+
+def cli_readbacks(host: Host, rest: Remote, run_id: str, report: Report) -> None:
+    """`run show`, `events`, `diff` and `artifacts` over SSH answer what the
+    routes answer for the same settled run."""
+    for name in ("get", "events", "diff", "artifacts"):
+        same = host.cli(*step(name).commands[0].split(), run_id) == _body(
+            rest.call(name, {"run_id": run_id})
+        )
+        report.add(
+            f"cli {name}",
+            Verdict.PASS if same else Verdict.FAIL,
+            f"{step(name).commands[0]} and the route "
+            + ("agree" if same else "differ"),
+        )
+
+
+def idempotency_phase(rest: Remote, report: Report) -> None:
+    """One key replayed names one run; the same key with a changed prompt is
+    refused with 409."""
+    key = f"proof-{uuid.uuid4().hex}"
+    fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT, "idempotency_key": key}
+    first, again = rest.call("create", fields), rest.call("create", fields)
+    changed = rest.call("create", {**fields, "prompt": PROMPT + " changed"})
+    run_id = _body(first)["run_id"]
+    try:
+        replayed = again.ok and again.body == {**first.body, "replayed": True}
+        report.add(
+            "idempotency replay",
+            Verdict.PASS if replayed and not first.body["replayed"] else Verdict.FAIL,
+            f"first {first.status}, replay {again.status} names "
+            + ("the same run" if replayed else "another answer"),
+        )
+        conflict = _said(changed) == "409 idempotency_conflict"
+        report.add(
+            "idempotency conflict",
+            Verdict.PASS if conflict else Verdict.FAIL,
+            f"changed prompt answered {_said(changed)}",
+        )
+    finally:
+        rest.call("stop", {"run_id": run_id})
+
+
+def _phase(report: Report, name: str, work: Callable[[], object]) -> None:
+    """Run one phase, so a failure in it cannot mask the phases after it."""
+    try:
+        work()
+    except FAILURES as error:
+        reason = str(error) if isinstance(error, ProofError) else type(error).__name__
+        report.add(name, Verdict.FAIL, f"stopped: {reason}")
+
+
 def drive(host: Host, out: Path, report: Report) -> None:
-    """Run each step against the host. A step that makes no call yet is
-    INCONCLUSIVE, never PASS."""
-    for step in STEPS:
-        report.add(step.name, Verdict.INCONCLUSIVE, "no calls yet")
+    """Mint the proof tokens, run each phase over the tailnet, and revoke
+    every token the drive made. A step no phase calls yet is INCONCLUSIVE,
+    never PASS."""
+    prefix = f"proof-{uuid.uuid4().hex[:8]}"
+    minted: list[list[str]] = []
+    bearers: dict[str, str] = {}
+    try:
+        for label, (scopes_, repo) in RUN_TOKENS.items():
+            name = f"{prefix}-{label}"
+            minted.append(["sudo", "-n", ROMPER, "run", "token", "revoke", name])
+            bearers[label] = host.python(
+                MINT, name, ",".join(sorted(scopes_)), repo
+            ).decode()
+        for scope in DESKTOP_SCOPES:
+            name = f"{prefix}-{scope.replace(':', '-')}"
+            minted.append(["sudo", "-n", ROMPER, "token", "revoke", name])
+            bearers[scope] = create_token(host, name, scope)
+        for bearer in bearers.values():
+            report.withhold(bearer)
+        host.command(minted[list(RUN_TOKENS).index("revoked")])
+        report.add(
+            "tokens",
+            Verdict.PASS,
+            f"{len(bearers)} proof tokens minted in a host terminal",
+        )
+        url = json.loads(host.python(URL))["url"]
+        with httpx.Client(base_url=url, timeout=60, trust_env=False) as http:
+
+            def pair(authorization: str | None) -> tuple[Remote, Remote]:
+                return Rest(http, authorization), Mcp(http, authorization)
+
+            owner = pair(f"Bearer {bearers['owner']}")
+            tokens = {
+                label: Token(
+                    scopes_, frozenset({repo}), *pair(f"Bearer {bearers[label]}")
+                )
+                for label, (scopes_, repo) in RUN_TOKENS.items()
+                if label != "revoked"
+            }
+            bad = {
+                "missing": pair(None),
+                "malformed": pair("Bearer two words"),
+                "revoked": pair(f"Bearer {bearers['revoked']}"),
+                **{s: pair(f"Bearer {bearers[s]}") for s in DESKTOP_SCOPES},
+            }
+            settled: dict[str, str] = {}
+            _phase(
+                report, "parity", lambda: settled.update(run=dual_drive(*owner, report))
+            )
+            if run_id := settled.get("run"):
+                run = _body(owner[0].call("get", {"run_id": run_id}))
+                _phase(
+                    report, "cli", lambda: cli_readbacks(host, owner[0], run_id, report)
+                )
+                _phase(
+                    report,
+                    "auth",
+                    lambda: judge(report, "auth", auth_probes(owner, bad, run_id)),
+                )
+                _phase(
+                    report,
+                    "scope",
+                    lambda: judge(report, "scope", scope_probes(tokens, run)),
+                )
+            _phase(
+                report, "events", lambda: event_phase(owner[0], owner[1], host, report)
+            )
+            _phase(report, "idempotency", lambda: idempotency_phase(owner[0], report))
+            _phase(
+                report, "concurrency", lambda: concurrency_phase(owner[0], host, report)
+            )
+            _phase(report, "restart", lambda: restart_phase(owner[0], host, report))
+    finally:
+        bearers.clear()
+        # The revoked token is already gone, so only its revoke may fail.
+        left = [
+            argv[-1]
+            for argv in minted
+            if host.attempt(argv)[0] and not argv[-1].endswith("-revoked")
+        ]
+        report.add(
+            "cleanup tokens",
+            Verdict.FAIL if left else Verdict.PASS,
+            f"{len(minted) - len(left)} of {len(minted)} proof tokens revoked",
+        )
+    for left in STEPS:
+        if left.name not in DRIVEN:
+            report.add(left.name, Verdict.INCONCLUSIVE, "no calls yet")
 
 
 def main() -> int:

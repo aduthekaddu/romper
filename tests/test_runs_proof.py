@@ -699,3 +699,33 @@ def test_restart_phase_requires_an_unrelated_scope_to_survive(
     assert verdicts["restart unrelated scope"] is runs_smoke.Verdict[verdict]
     assert report.passed() is (verdict == "PASS"), report.text()
     assert service.calls.count("resume") == 2 and not host.unrelated
+
+
+def test_drive_revokes_every_token_it_minted_when_it_stops(tmp_path):
+    import runs_smoke
+    from mcp_smoke import ProofError
+
+    class Minting:
+        def __init__(self):
+            self.revoked = []
+            self.mints = 0
+
+        def python(self, source, *args):
+            self.mints += 1
+            if self.mints == 2:
+                raise ProofError("Private token terminal returned no credential")
+            return b"x" * 43
+
+        def attempt(self, argv):
+            self.revoked.append(argv[-1])
+            return 0, b""
+
+    host = Minting()
+    report = runs_smoke.Report()
+
+    with pytest.raises(ProofError):
+        runs_smoke.drive(host, tmp_path, report)
+
+    assert [name.rsplit("-", 1)[1] for name in host.revoked] == ["owner", "other"]
+    assert report.checks[-1].name == "cleanup tokens"
+    assert report.checks[-1].verdict is runs_smoke.Verdict.PASS
