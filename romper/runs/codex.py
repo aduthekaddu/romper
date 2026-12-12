@@ -6,6 +6,7 @@ reaped child process. Provides no configurable program or production sandbox.
 
 import json
 import os
+import posixpath
 import selectors
 import signal
 import string
@@ -1265,8 +1266,11 @@ class CodexSession:
                         "worker_failed", "codex fixture emitted invalid fileChange"
                     )
                 if self.sandboxed_codex and changed_path.startswith("/"):
+                    changed_path = posixpath.normpath("/" + changed_path.lstrip("/"))
                     checkout_prefix = f"{WORKTREE_MOUNT}/"
-                    if not changed_path.startswith(checkout_prefix):
+                    if changed_path != WORKTREE_MOUNT and not changed_path.startswith(
+                        checkout_prefix
+                    ):
                         self.paths_skipped += 1
                         continue
                     changed_path = changed_path.removeprefix(checkout_prefix)
