@@ -503,6 +503,7 @@ def test_a_host_resolver_on_an_address_this_host_holds_is_dropped(
     assert refusal.value.code == "invalid_config"
     assert "[runs.egress] dns" in refusal.value.message
 
+
 def test_a_listed_resolver_on_an_address_this_host_holds_is_refused(
     tmp_path: Path,
 ) -> None:

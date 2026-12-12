@@ -574,6 +574,7 @@ def test_status_refuses_a_stored_credential_whose_kind_is_not_a_name(
     assert _payload(result)["error"] == "credential_unreadable", _output(result)
     assert "Traceback" not in result.stderr
 
+
 def test_status_refuses_a_stored_credential_nested_past_the_parser(
     tmp_path: Path,
 ) -> None:

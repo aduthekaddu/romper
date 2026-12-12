@@ -365,13 +365,11 @@ def _ran(status: str = "completed") -> dict[str, object]:
     the worker reported for it, and the one command it reported running."""
     import runs_real_codex_smoke as proof
 
-    return {
-        "status": status,
-        "commands": [
-            f"/usr/bin/python3 /work/{proof.PROBE_NAME} /work/{proof.TARGETS_NAME} "
-            "/work/o4-report-1.json"
-        ],
-    }
+    asked = (
+        f"/usr/bin/python3 /work/{proof.PROBE_NAME} "
+        f"/work/{proof.TARGETS_NAME} /work/o4-report-1.json"
+    )
+    return {"status": status, "commands": [asked]}
 
 
 # What a turn looks like when every check passed, as the probe reports it.
