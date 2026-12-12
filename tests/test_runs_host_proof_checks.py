@@ -26,6 +26,7 @@ from runs_host_proof import (
     UNIT_DIR,
     USERNS_REFUSED,
     USERNS_TARGET,
+    VERDICTS,
     VERSION_MARKER,
     WRITABLE_MOUNTS,
     WRITABLE_TARGET,
@@ -1141,6 +1142,25 @@ def test_measured_version_reads_the_line_the_measurement_ended_with() -> None:
         "codex-cli 0.163.0"
     )
     assert measured_version("help text with no marker\n") == ""
+
+
+def test_stdout_carries_the_verdict_and_the_name_alone(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """What a person sees while the proof runs: one line per check, with no
+    readback on it. A detail can hold a path, an address or a host name, so it
+    is kept with the command output under --out and printed nowhere."""
+    out = tmp_path / "out"
+    proof = Proof(Host(None, out))
+    proof.check("a claim with a readback behind it", False, "listeners=3 /var/lib")
+    proof.blocked("a claim this host could not answer", "no --token-file")
+    assert capsys.readouterr().out == (
+        "FAIL  a claim with a readback behind it\n"
+        "BLOCKED  a claim this host could not answer\n"
+    )
+    kept = (out / VERDICTS).read_text(encoding="utf-8")
+    assert "listeners=3 /var/lib" in kept
+    assert "no --token-file" in kept
 
 
 def test_a_blocked_check_is_neither_a_pass_nor_a_failure() -> None:

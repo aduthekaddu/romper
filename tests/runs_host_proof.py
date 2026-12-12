@@ -157,6 +157,9 @@ RUN_STORE_VERSION = 5
 # What the service answers a request with no bearer, which is the only
 # readiness a remote client's door has.
 RUN_UNAUTHORIZED = "401"
+# Where every verdict and its detail is kept under --out. The detail is a
+# readback of a host, so it goes here and not to stdout.
+VERDICTS = "000-verdicts.private"
 
 
 # The three verdicts a check can reach. BLOCKED is not a pass: a claim this
@@ -297,6 +300,14 @@ class Host:
         if done.returncode:
             raise HostError(f"{label} exited {done.returncode}")
         return done.stdout
+
+    def keep(self, line: str) -> None:
+        """One line of the verdict file, which is the record of what this run
+        judged and what it read to judge it."""
+        kept = self.out / VERDICTS
+        with kept.open("a", encoding="utf-8") as handle:
+            handle.write(f"{line}\n")
+        kept.chmod(0o600)
 
     def sh(self, label: str, script: str) -> str:
         """Run a bash script as root and return its stdout."""
@@ -734,8 +745,13 @@ class Proof:
         self.record(name, BLOCKED, reason)
 
     def record(self, name: str, verdict: str, detail: str = "") -> None:
+        """One check's verdict. Stdout carries the verdict and the name and
+        nothing else: a detail is a readback of this host and can hold a path,
+        an address or a host name, so it is kept with the command output under
+        --out, where the whole run's evidence is."""
         self.results.append((name, verdict, detail))
-        print(f"{verdict}  {name}{f': {detail}' if detail else ''}")
+        self.host.keep(f"{verdict}  {name}{f': {detail}' if detail else ''}")
+        print(f"{verdict}  {name}")
 
     def failed(self) -> list[str]:
         return [name for name, verdict, _ in self.results if verdict == FAIL]
