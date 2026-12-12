@@ -2280,15 +2280,12 @@ class RunStore:
 
     def claim_run(self, run_id: str) -> RunClaim | None:
         """Move the first eligible run of its agent to starting."""
+        if self._scheduler is None:
+            raise RunError("store_unavailable", "claim requires a scheduler config")
         with self._write_tx() as conn:
-            if self._scheduler is not None:
-                queue = _queue_status(conn, run_id, self._scheduler)
-                if (
-                    queue is None
-                    or queue["blocked_by"] is not None
-                    or queue["position"]
-                ):
-                    return None
+            queue = _queue_status(conn, run_id, self._scheduler)
+            if queue is None or queue["blocked_by"] is not None or queue["position"]:
+                return None
             view = _read_view(conn, run_id)
             outcome = transitions.apply(view, transitions.RunClaimed())
             if isinstance(outcome, Refusal):

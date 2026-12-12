@@ -32,7 +32,14 @@ from test_runs_sandbox_e2e import (
 
 from romper import display as display_module
 from romper.display import DisplayManager
-from romper.runs import GuiConfig, RunError, launcher, parse_runs_table
+from romper.runs import (
+    AgentConfig,
+    GuiConfig,
+    RunError,
+    RunsConfig,
+    launcher,
+    parse_runs_table,
+)
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.driver import MonotonicClock
 from romper.runs.launcher import DisplayLease
@@ -165,7 +172,7 @@ def gui_runs_env(unserved_runs_env: LocalRunsEnv) -> LocalRunsEnv:
 @pytest.fixture
 def gui_store(gui_runs_env: LocalRunsEnv):
     layout = RunsLayout.local(gui_runs_env.local_root)
-    runs = RunStore(layout)
+    runs = RunStore(layout, scheduler=RunsConfig(repos={}, sandbox=None))
     runs.prepare_store()
     try:
         yield layout, runs, gui_runs_env
@@ -363,7 +370,14 @@ def host_displays(tmp_path, monkeypatch):
     logs = _host_logs_dir(root, log_mode=0o755)
     layout = _host_layout(root)
     try:
-        runs = RunStore(layout)
+        runs = RunStore(
+            layout,
+            scheduler=RunsConfig(
+                repos={},
+                sandbox=None,
+                agents={"codex": AgentConfig("codex", max_concurrent=2)},
+            ),
+        )
         runs.prepare_store()
         yield layout, runs, manager, logs / "runs-audit.jsonl"
     finally:

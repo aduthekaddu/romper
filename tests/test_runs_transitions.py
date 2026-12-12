@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from romper.runs import RunError
+from romper.runs import AgentConfig, RunError, RunsConfig
 from romper.runs.adapters import ADAPTERS
 from romper.runs.audit import digest_text
 from romper.runs.layout import WORKTREE, RunsLayout
@@ -78,7 +78,14 @@ def _store(tmp_path: Path) -> tuple[RunsLayout, RunStore]:
     root.mkdir(mode=0o700)
     root.chmod(0o700)
     layout = RunsLayout.local(root)
-    runs = RunStore(layout)
+    runs = RunStore(
+        layout,
+        scheduler=RunsConfig(
+            repos={},
+            sandbox=None,
+            agents={"codex": AgentConfig("codex", max_concurrent=2)},
+        ),
+    )
     # Only a run daemon builds a store, so these tests stand in for one before
     # they drive the write paths.
     runs.prepare_store()

@@ -32,7 +32,16 @@ from test_runs_host_layout import (
     _seeded_repo,
 )
 
-from romper.runs import RepoConfig, RunError, daemon, driver, launcher, scopes, store
+from romper.runs import (
+    RepoConfig,
+    RunError,
+    RunsConfig,
+    daemon,
+    driver,
+    launcher,
+    scopes,
+    store,
+)
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.layout import HOME, WORKTREE, RunsLayout
 from romper.runs.store import RunStore
@@ -366,7 +375,7 @@ def _worktree_ready(layout: RunsLayout, run_id: str) -> bool:
 
 
 def _queued_host_run(layout: RunsLayout, run_id: str, base_sha: str) -> store.RunClaim:
-    runs = RunStore(layout)
+    runs = RunStore(layout, scheduler=RunsConfig(repos={}, sandbox=None))
     # Only a daemon's prepare step builds the store, and these tests drive the
     # driver with no daemon, so they build it here first.
     runs.prepare_store()
@@ -641,7 +650,7 @@ def _running_host_run(
 ) -> None:
     """One run left as a crash leaves it: worktree ready, worker running, its
     scope recorded."""
-    runs = RunStore(layout)
+    runs = RunStore(layout, scheduler=RunsConfig(repos={}, sandbox=None))
     runs.prepare_store()
     runs.create_run(
         run_id=run_id,
