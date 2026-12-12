@@ -377,3 +377,44 @@ def test_teardown_ends_a_worker_that_recorded_no_marker(tmp_path: Path) -> None:
         if holder.poll() is None:
             holder.kill()
             holder.wait(timeout=GONE_TIMEOUT_SECONDS)
+
+
+def test_a_local_turn_proves_nothing_until_its_worker_was_reaped(
+    tmp_path: Path,
+) -> None:
+    """A local worker's own exit is the only proof a local root has.
+
+    A host worker runs in a scope, and the drain of that scope is what proves
+    nothing of the run can write any more. A local worker runs in a process
+    group instead, with no cgroup to read, so the drain had nothing to ask and
+    answered proved for every local turn: a close that raised before the reap,
+    and a reap whose wait ran out, both freed the agent's slot while the
+    worker was still running, and the next claim could start a second worker
+    of that agent beside it.
+
+    The handle the teardown holds answers it: a leader that has not been
+    reaped is a process that may still write, so the turn proves nothing and
+    the run keeps its slot until the release pass finds its lock free. A turn
+    that never launched holds no handle and proves what it always did.
+    """
+    from romper.runs import driver
+    from romper.runs.layout import RunsLayout
+
+    root = tmp_path / "local-root"
+    root.mkdir(0o700)
+    layout = RunsLayout.local(root)
+    worker = _own_session(IDLE_CHILD)
+    try:
+        undrained = driver.drain_scope(layout, None, worker)
+        assert undrained is not None, "a running worker proves nothing"
+        assert driver.drain_scope(layout, None, None) is None
+
+        worker.kill()
+        worker.wait(timeout=GONE_TIMEOUT_SECONDS)
+
+        assert driver.drain_scope(layout, None, worker) is None
+    finally:
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait(timeout=GONE_TIMEOUT_SECONDS)
+        layout.close()
