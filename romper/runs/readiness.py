@@ -15,7 +15,6 @@ the account file in its private Codex home. The shared credential lock
 keeps a probe from handing over a credential after `clear` returns.
 """
 
-import hashlib
 import hmac
 import os
 import selectors
@@ -57,7 +56,6 @@ from romper.runs.layout import RunsLayout, RunsMode
 # read as `binary_mismatch`. The bound keeps a hash from reading a file without
 # end; it is not a statement about how large an agent may be.
 MAX_BINARY_BYTES = 1024 * 1024 * 1024
-HASH_CHUNK_BYTES = 1024 * 1024
 # How long a device-code login may take, from the spawn to the account file.
 # The operator has to open a URL and type a code, so it is minutes, not
 # seconds; a login that never finishes is ended rather than left running.
@@ -594,12 +592,10 @@ def _check_file_digest(file: PinnedFile) -> None:
                 f"the pinned agent file {file.path} must be a regular file "
                 f"of at most {MAX_BINARY_BYTES} bytes",
             )
-        digest = hashlib.sha256()
-        while chunk := os.read(fd, HASH_CHUNK_BYTES):
-            digest.update(chunk)
+        digest = launcher.pinned_digest(fd, byte_limit=MAX_BINARY_BYTES)
     finally:
         os.close(fd)
-    if not hmac.compare_digest(digest.hexdigest(), file.sha256):
+    if not hmac.compare_digest(digest, file.sha256):
         raise RunError(
             "binary_mismatch",
             f"the file at {file.path} is not the one this root pins, so "
