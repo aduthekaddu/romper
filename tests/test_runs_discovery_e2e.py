@@ -28,7 +28,9 @@ per file would retire the constraint instead.
 """
 
 import ast
+import hashlib
 import json
+import os
 import socket
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import nullcontext
@@ -333,6 +335,41 @@ def test_agents_output_carries_no_path_credential_or_host_name(
         ):
             assert marker not in text, (marker, text)
         assert SYNTHETIC_KEY not in text, text
+
+
+@pytest.mark.parametrize("mode", ["app-server", "command"])
+def test_pin_hash_refuses_a_file_that_grows_past_the_size_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    binary = tmp_path / "synthetic-worker"
+    binary.write_bytes(b"1234")
+    binary.chmod(0o700)
+    monkeypatch.setattr(readiness, "MAX_BINARY_BYTES", 4)
+    monkeypatch.setattr(launcher, "MAX_COMMAND_BYTES", 4)
+
+    def check_pin(contents: bytes) -> None:
+        digest = hashlib.sha256(contents).hexdigest()
+        if mode == "app-server":
+            readiness._check_file_digest(readiness.PinnedFile(binary, digest))
+        else:
+            os.close(launcher.open_command(binary, digest, os.getuid()))
+
+    check_pin(b"1234")
+    inode = binary.stat().st_ino
+    fstat = os.fstat
+
+    def grow_after_check(fd: int) -> os.stat_result:
+        info = fstat(fd)
+        if info.st_ino == inode and info.st_size == 4:
+            with binary.open("ab") as worker:
+                worker.write(b"5")
+        return info
+
+    monkeypatch.setattr(os, "fstat", grow_after_check)
+    with pytest.raises(RunError) as refused:
+        check_pin(b"12345")
+    assert refused.value.code == "binary_mismatch"
+    assert binary.read_bytes() == b"12345"
 
 
 def test_readiness_imports_no_desktop_module() -> None:
