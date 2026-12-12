@@ -150,10 +150,12 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    uninstall_rc=0
    uv run --locked python tests/runs_smoke.py "$HOST" --uninstall-reinstall --out "$proof/uninstall" || uninstall_rc=$?
    ssh "$HOST" sudo -n bash -s < remote/host-diff.sh >"$proof/reinstalled.private"
+   ssh "$HOST" bash -s deps /var/lib/romper/packages < remote/host-diff.sh >"$proof/deps-reinstalled.private"
    serve_check reinstalled || serve_rc=$?
+   bash remote/host-diff.sh compare "$proof/before-filtered-reinstalled.private" "$proof/reinstalled-filtered-reinstalled.private" "$proof/deps-reinstalled.private" "$proof/expected.private" >"$proof/host-diff-reinstalled-filtered.private" 2>&1 || serve_rc=$?
    ```
 
-   Never pass `--cloudflare`. A plain uninstall keeps `/etc/romper`, its run token and credential directories and the webhook key, the run data, the accounts, the packages, Tailscale and the Cloudflare objects.
+   The driver's list of what must be gone holds the Serve check in the other direction: after the uninstall, the `:8445` and `:8443` entries are absent and every unrelated entry is unchanged. Never pass `--cloudflare`. A plain uninstall keeps `/etc/romper`, its run token and credential directories and the webhook key, the run data, the accounts, the packages, Tailscale and the Cloudflare objects.
 
 8. Clean up and finish. Stop every proof run and remove its run directory after its readbacks. Remove the scratch mirrors. Restore the desktop state recorded in step 1 only as far as the operator asked. Confirm each removal, and keep anything you cannot verify and say so. Then end the shell, which runs `finish` and the last comparison with the saved expected file.
 
