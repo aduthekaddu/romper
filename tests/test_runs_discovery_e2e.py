@@ -123,6 +123,43 @@ def test_agents_lists_every_registry_row_once(tmp_path: Path) -> None:
     assert [row["agent"] for row in rows] == _agent_rows(), _output(result)
 
 
+def test_create_can_use_the_default_fixture_on_each_discovered_agent(rest) -> None:
+    bearer = rest.bearer(scopes=tuple(sorted(SCOPES)))
+    listed = _rest_agents(rest, bearer)
+    assert listed.status_code == 200, listed.text
+    for row in _rows(listed.json()):
+        assert (row["worker"], row["status"]) == ("fixture", "ready"), row
+        created = rest.post(
+            "/v1/runs",
+            bearer,
+            json={"repo": "scratch", "agent": row["agent"], "prompt": "fixture run"},
+        )
+        assert created.status_code == 201, (row["agent"], created.text)
+
+
+def test_configured_agent_is_discoverable_and_uses_the_same_create_gate(
+    runs_env: LocalRunsEnv,
+) -> None:
+    with runs_env.config_path.open("a", encoding="utf-8") as config:
+        config.write(
+            '\n[runs.agents.mine]\nworker = "cli"\n'
+            'command = ["/nonexistent", "{prompt_file}"]\n'
+            f'binary_sha256 = "{"0" * 64}"\n'
+        )
+
+    listed, payload = _cli_payload(runs_env, _agents_args(runs_env))
+    assert listed.returncode == 0, _cli_output(listed)
+    row = _row(payload, "mine")
+    assert row["worker"] == "cli", row
+
+    args = _create_args(runs_env, "custom worker")
+    args[args.index("--agent") + 1] = "mine"
+    created, body = _cli_payload(runs_env, args)
+    assert created.returncode == 1, _cli_output(created)
+    assert body["error"] == "agent_not_ready", body
+    assert body["reasons"] == row["reasons"], body
+
+
 def test_ready_lists_only_the_checks_that_passed(tmp_path: Path) -> None:
     """`verified` names the checks that passed and no others, so `ready` never
     over-claims. A root with no bubblewrap copy fails the sandbox check, and
