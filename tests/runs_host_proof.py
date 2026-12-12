@@ -66,6 +66,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 
 from runs_probe_marker import EGRESS, MATRIX
@@ -2793,20 +2794,52 @@ def check_slice3e(
     adapter the environment names. Every check that needs a live worker runs on
     the bundled fixture, so the whole mode needs no vendor key."""
     before = _preserved(proof.host, "3e-before")
-    check_3e_setup(proof, accounts)
-    listed = check_3e_discovery(proof, tokens)
+    _step(proof, "2: the setup readback", lambda: check_3e_setup(proof, accounts))
+    listed = _step(
+        proof, "5: readiness discovery", lambda: check_3e_discovery(proof, tokens)
+    )
     fixtures = fixture_agents(listed)
-    check_3e_concurrency(proof, fixtures, unrelated)
-    check_3e_artifacts(proof, accounts, check_3e_gui(proof, accounts, fixtures), tokens)
-    check_3e_recovery(proof, accounts, fixtures)
+    _step(
+        proof,
+        "6: the scheduler under a burst",
+        lambda: check_3e_concurrency(proof, fixtures, unrelated),
+    )
+    gui = _step(
+        proof, "7: the private screen", lambda: check_3e_gui(proof, accounts, fixtures)
+    )
+    _step(
+        proof,
+        "8: the file a GUI turn leaves",
+        lambda: check_3e_artifacts(proof, accounts, gui, tokens),
+    )
+    _step(
+        proof,
+        "9: a restart with live runs",
+        lambda: check_3e_recovery(proof, accounts, fixtures),
+    )
     if real_adapter:
-        check_3e_real_adapter(proof, real_adapter, listed)
+        _step(
+            proof,
+            f"3 and 4: the real {real_adapter} adapter",
+            lambda: check_3e_real_adapter(proof, real_adapter, listed),
+        )
     else:
         proof.blocked(
             "3 and 4: one real adapter is measured and driven",
             f"{REAL_ADAPTER_ENV} names no adapter",
         )
     check_3e_preserved(proof, before)
+
+
+def _step[T](proof: Proof, name: str, work: Callable[[], T]) -> T | None:
+    """Run one step of this mode. A step the host could not answer at all
+    fails, and the steps after it still run: a Level 3 verdict needs every
+    step, so losing the rest to the first refusal would hide them."""
+    try:
+        return work()
+    except HostError as error:
+        proof.check(f"{name} ran to its end", False, str(error))
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:
