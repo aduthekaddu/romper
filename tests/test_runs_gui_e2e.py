@@ -481,6 +481,35 @@ def test_a_settled_run_s_display_is_released_at_the_next_start(
     assert _released(audit_log) == [("daemon", 78)]
 
 
+def test_a_display_its_settle_could_not_stop_is_released_at_the_same_start(
+    host_displays,
+) -> None:
+    """A settle that cannot stop its run's display still clears the row, so
+    the record is one no run names by then, and the release that follows the
+    settles takes it at the same start."""
+    from romper.runs import daemon
+
+    layout, runs, manager, audit_log = host_displays
+    run_id = _claimed_gui_run(layout, runs)
+    _killed_inside_acquire(layout, runs, run_id, manager, "start_reserved")
+    units = manager.runner
+    refused: list[list[str]] = []
+
+    def first_stop_fails(argv, **kwargs):
+        if argv[:2] == ["systemctl", "stop"] and not refused:
+            refused.append(list(argv))
+            return subprocess.CompletedProcess(argv, 1, "")
+        return units(argv, **kwargs)
+
+    manager.runner = first_stop_fails
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    assert refused == [["systemctl", "stop", "romper-run-display@78.service"]]
+    assert _row(runs, run_id) == (1, None, None)
+    assert manager.records(display_module.RUN_KIND) == []
+    assert _released(audit_log) == [("daemon", 78)]
+
+
 def test_a_local_root_releases_no_display_record(host_displays, tmp_path) -> None:
     """A local root never reserves a run display, so no record is ever its own:
     the records belong to the host's daemon, whose rows this store cannot
