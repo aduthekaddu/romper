@@ -286,13 +286,41 @@ def test_create_refuses_a_row_whose_adapter_names_no_credential_file(
     assert body["reasons"] == ["credential_channel_absent"], body
 
 
+def test_discovery_and_create_refuse_a_missing_transport(
+    rest: RestService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delitem(TRANSPORTS, ADAPTERS["fixture"].transport)
+    bearer = rest.bearer(scopes=tuple(sorted(SCOPES)))
+    refused = rest.post(
+        "/v1/runs",
+        bearer,
+        json={"repo": "scratch", "agent": "codex", "prompt": "fixture run"},
+    )
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"] == "agent_not_ready"
+    assert refused.json()["reasons"] == ["adapter_unavailable"]
+
+    answered = _rest_agents(rest, bearer)
+    assert answered.status_code == 200, answered.text
+    row = _row(answered.json(), "codex")
+    assert row["status"] == "not_ready", row
+    assert row["verified"] == ["worker"], row
+    assert row["reasons"] == refused.json()["reasons"], row
+
+
 def test_every_transport_says_whether_it_has_a_network_free_handshake() -> None:
     """The lever behind the line above: a transport that cannot shake hands
     with the network unshared says so, so its rows are `ready` with no
     `handshake` entry instead of claiming a check they never ran."""
     assert TRANSPORTS, "the registry implements no transport"
-    for transport, build in TRANSPORTS.items():
-        assert isinstance(build().has_handshake, bool), transport
+    assert {
+        str(transport): build().has_handshake for transport, build in TRANSPORTS.items()
+    } == {
+        str(ADAPTERS["codex"].transport): True,
+        str(ADAPTERS["acp"].transport): False,
+        str(ADAPTERS["cli"].transport): False,
+        str(ADAPTERS["claude"].transport): False,
+    }
 
 
 def test_agents_output_carries_no_path_credential_or_host_name(
