@@ -1169,13 +1169,14 @@ def web_probes(
     probes = []
     for name, path in WEB_PAGES.items():
         status, text = web_get(path)
+        listed = bool(desktop_id) and desktop_id in text
         probes.append(
             Probe(
                 "web",
                 f"control {name}",
                 f"GET {path}",
-                f"{status}, desktop recording {'listed' if desktop_id in text else 'absent'}",
-                status == 200 and desktop_id in text,
+                f"{status}, desktop recording {'listed' if listed else 'absent'}",
+                status == 200 and listed,
                 True,
                 True,
             )
@@ -1195,6 +1196,11 @@ def web_probes(
         ("video", artifact_id, False),
     ):
         path = f"/romper/recordings/{recording}.mp4"
+        if not recording:
+            probes.append(
+                Probe("web", name, "none", "no desktop recording", False, True, True)
+            )
+            continue
         status, _ = web_get(path)
         probes.append(
             Probe(
@@ -1208,6 +1214,24 @@ def web_probes(
             )
         )
     return probes
+
+
+def web_phase(
+    web_get: Callable[[str], tuple[int, str]], artifact_id: str, report: Report
+) -> Verdict:
+    """romper-web against one run's recording. The control is a
+    complete desktop recording the API lists. Without one, an absent run
+    recording proves nothing, and the phase is INCONCLUSIVE."""
+    status, text = web_get(WEB_PAGES["api listing"])
+    records = json.loads(text) if status == 200 else []
+    desktop = [
+        str(record["id"])
+        for record in records
+        if record.get("state") == "complete" and record["id"] != artifact_id
+    ]
+    return judge(
+        report, "web", web_probes(web_get, artifact_id, desktop[-1] if desktop else "")
+    )
 
 
 def drive(host: Host, out: Path, report: Report) -> None:

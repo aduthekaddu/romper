@@ -625,3 +625,6 @@ def test_web_recordings_denial_needs_a_desktop_recording_control(records, verdic
     # The run's artifact "a1" is absent in the first three; only a desktop
     # recording the pages show and serve makes that absence a PASS.
     assert runs_smoke.web_phase(web_get, "a1", report) is runs_smoke.Verdict[verdict]
+    if verdict == "INCONCLUSIVE":
+        # And no line of the published table claims a refusal it cannot show.
+        assert runs_smoke.Verdict.PASS not in {c.verdict for c in report.checks}
