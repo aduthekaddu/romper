@@ -6,7 +6,9 @@ gives and prove that each verdict can fail: a check that passes on an empty
 report, or on a unit that is not running, proves nothing on the host either.
 """
 
+import hashlib
 import json
+import os
 import sqlite3
 import tempfile
 from pathlib import Path
@@ -14,18 +16,28 @@ from pathlib import Path
 import pytest
 from runs_host_proof import (
     ADAPTER_KEYS,
+    BLOCKED,
     EGRESS_REACHED,
     EGRESS_TARGETS,
+    FAIL,
+    INTERRUPT_CLAIMS,
     LOCK_TAKEN,
     LOCK_TARGET,
     MCP_PUBLISHED_PORT,
+    PASS,
     PROBE_TARGETS,
+    RC_MARKER,
+    RECOVERY_CLAIMS,
+    RESTART_FLAG,
+    ROMPER,
     RUN_DISPLAY_TEMPLATE,
     RUN_PUBLISHED_PORT,
     RUN_RESERVED_PORT,
     RUN_ROW_SQL,
     RUN_SERVE_TARGET,
+    RUNS_DIR,
     RUNS_PACKAGES,
+    SERVICE,
     UNIT_DIR,
     USERNS_REFUSED,
     USERNS_TARGET,
@@ -45,23 +57,30 @@ from runs_host_proof import (
     artifact_file_verdict,
     artifacts_dir_verdict,
     burst_verdict,
+    check_3e_recovery,
+    check_restart_and_crash,
+    control_choice,
     display_record_verdict,
     display_released_verdict,
     distinct_workspaces_verdict,
     egress_verdict,
     endpoint_codes,
+    finish_proof_runs,
     fixture_agents,
     foreign_runs_verdict,
     is_active,
     live_runs,
+    main,
     measured_version,
     new_listeners,
     packages_verdict,
     peak_verdict,
     preserved_verdict,
     probe_verdict,
+    recordings,
     recovery_verdict,
     refusal_verdict,
+    restart_refusal,
     resume_verdict,
     runtime_tree_verdict,
     same_rows_verdict,
@@ -69,15 +88,19 @@ from runs_host_proof import (
     service_listener_verdict,
     split_cli_output,
     stop_verdict,
+    unit_digests,
     unit_recorded_verdict,
+    unit_snapshot,
     untouched_verdict,
     usage_rows_verdict,
     version_verdict,
     web_answer,
+    web_bytes,
     web_control_verdict,
     web_denial_verdict,
 )
 
+from romper.record import Recorder, Recording
 from romper.runs import AgentConfig, RunsConfig
 from romper.runs.audit import digest_text
 from romper.runs.layout import WORKTREE, RunsLayout
@@ -107,6 +130,32 @@ SERVE_RECORD = {
     "port": RUN_PUBLISHED_PORT,
     "target": RUN_SERVE_TARGET,
 }
+
+
+class LocalHost(Host):
+    """A `Host` whose scripts run here instead of over sudo, so a test can
+    read what one of the proof's host calls really does. Everything else is
+    the proof's own: the interpreter and its flags, the evidence file, and the
+    UTF-8 decode of whatever the call printed.
+
+    `prelude` is bash that runs before the script under test, which is how a
+    test puts its own `setpriv` in the way of the real one."""
+
+    def __init__(self, out: Path, *, prelude: str = "") -> None:
+        super().__init__(None, out)
+        self.prelude = prelude
+        self.scripts: list[tuple[str, str]] = []
+
+    def _argv(self, interpreter: str) -> list[str]:
+        return [*interpreter.split(), "-s"]
+
+    def sh(self, label: str, script: str) -> str:
+        self.scripts.append((label, script))
+        return self._run(label, "bash", f"set -euo pipefail\n{self.prelude}{script}")
+
+    def py(self, label: str, script: str) -> object:
+        self.scripts.append((label, script))
+        return super().py(label, script)
 
 
 def test_serve_record_verdict_passes_the_entry_romper_owns() -> None:
@@ -1021,6 +1070,180 @@ def listing_pages(body: str) -> dict[str, dict[str, str]]:
     }
 
 
+# A video's first bytes, with every byte value after them: an MP4 is bytes and
+# most of these are not UTF-8, which is what a readback that carries a video
+# through a text pipe ends on.
+MP4_BYTES = b"\x00\x00\x00\x18ftypmp42" + bytes(range(256)) * 8
+MP4_DIGEST = hashlib.sha256(MP4_BYTES).hexdigest()
+# The accounts readback, as every page of the desktop's web service is read
+# through: that service answers the desktop's own account and no other.
+ACCOUNTS = {"desktop_uid": os.getuid(), "desktop_gid": os.getgid()}
+
+
+def desktop_recordings(directory: Path) -> list[Recording]:
+    """Three recordings as romper's own recorder writes them: the metadata
+    comes from `Recorder.save` and the video is real bytes beside it, so the
+    readback under test reads the files it will read on a host."""
+    recorder = Recorder(directory=directory)
+    made = [
+        Recording("a" * 32, ":77", "complete", 1_000.0, 60, 1 << 20),
+        Recording("b" * 32, ":77", "complete", 2_000.0, 60, 1 << 20),
+        Recording("c" * 32, ":77", "running", 3_000.0, 60, 1 << 20),
+    ]
+    for record in made:
+        recorder.save(record)
+    (directory / f"{made[0].id}.mp4").write_bytes(b"older recording")
+    (directory / f"{made[1].id}.mp4").write_bytes(MP4_BYTES)
+    return made
+
+
+def recordings_on_disk(directory: Path) -> dict[str, tuple[int, int, bytes]]:
+    """Every file of a recordings directory, with what it holds and when it
+    was last written. A readback that rewrote one shows up here."""
+    return {
+        path.name: (
+            path.stat().st_mtime_ns,
+            path.stat().st_mode,
+            path.read_bytes(),
+        )
+        for path in sorted(directory.iterdir())
+    }
+
+
+def test_the_recordings_readback_writes_nothing_and_names_the_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """How this proof reads the desktop's recordings: its own script, over the
+    files, opening each one read only.
+
+    It may not ask `romper record` for them. `record start` prunes the oldest
+    recordings to free its own budget and `record list` as root rewrites the
+    metadata of a recording whose unit has gone, and a recording is a person's
+    own data that no cleanup here could put back."""
+    directory = tmp_path / "recordings"
+    made = desktop_recordings(directory)
+    before = recordings_on_disk(directory)
+    host = LocalHost(tmp_path / "out")
+    monkeypatch.setattr("runs_host_proof.RECORDINGS_DIR", str(directory))
+
+    rows = recordings(host, "recordings")
+
+    assert recordings_on_disk(directory) == before
+    assert isinstance(rows, list)
+    assert [row["id"] for row in rows] == [record.id for record in made]
+    newest = next(row for row in rows if row["id"] == made[1].id)
+    assert newest["state"] == "complete"
+    assert newest["bytes"] == len(MP4_BYTES)
+    assert newest["sha256"] == MP4_DIGEST
+    # The recording that is still running has no file yet, and the readback
+    # says so rather than guessing a digest for it.
+    running = next(row for row in rows if row["id"] == made[2].id)
+    assert (running["bytes"], running["sha256"]) == (0, "")
+    # Nothing ran but the readback, and no `romper record` command at all.
+    assert [label for label, _ in host.scripts] == ["recordings"]
+    assert all(f"{ROMPER} record" not in script for _, script in host.scripts)
+
+
+def test_the_control_is_the_newest_playable_recording_this_host_already_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control the denial is read against, chosen out of the readback: the
+    newest recording that is complete and has bytes to serve."""
+    directory = tmp_path / "recordings"
+    made = desktop_recordings(directory)
+    monkeypatch.setattr("runs_host_proof.RECORDINGS_DIR", str(directory))
+    host = LocalHost(tmp_path / "out")
+
+    chosen, verdict, reason = control_choice(recordings(host, "recordings"))
+
+    assert verdict == PASS
+    assert reason == ""
+    assert chosen is not None
+    assert chosen["id"] == made[1].id
+    assert chosen["sha256"] == MP4_DIGEST
+
+
+def recording_row(ident: str, state: str, **fields: object) -> dict[str, object]:
+    return {
+        "id": ident,
+        "state": state,
+        "started": 1_000.0,
+        "display": ":77",
+        "bytes": 1 << 20,
+        "sha256": DIGEST,
+    } | fields
+
+
+@pytest.mark.parametrize(
+    ("listing", "verdict"),
+    [
+        # No recordings directory at all, and one nothing could be read from:
+        # a host that records nothing is a prerequisite, not a regression.
+        ({"missing": 2}, BLOCKED),
+        ([], BLOCKED),
+        # Every recording is still running, so none can be served yet.
+        ([recording_row("a" * 32, "running", bytes=0, sha256="")], BLOCKED),
+        # A configured recorder that failed is the regression this control
+        # exists to catch, so it fails rather than blocking.
+        ([recording_row("a" * 32, "failed", bytes=0, sha256="")], FAIL),
+        # A complete recording whose file is gone cannot be served.
+        ([recording_row("a" * 32, "complete", bytes=0, sha256="")], FAIL),
+    ],
+)
+def test_control_choice_tells_a_host_that_records_nothing_from_a_failed_recorder(
+    listing: object, verdict: str
+) -> None:
+    chosen, answered, reason = control_choice(listing)
+    assert chosen is None
+    assert answered == verdict
+    assert reason
+
+
+def test_web_bytes_hashes_a_video_on_the_host_and_carries_none_of_it(
+    tmp_path: Path,
+) -> None:
+    """What the byte route's readback brings back: a status, a count and a
+    digest, all taken on the host. The video itself never crosses the pipe,
+    because `Host._run` decodes what a call prints as UTF-8 and an MP4 would
+    end the whole proof on its first byte that is not.
+
+    `setpriv` here is a shell function in front of the real one, so the script
+    under test is the proof's own and what answers it is a curl that writes a
+    real MP4: to the file the script named, or to its own stdout when the
+    script named none, which is what a readback that carried the bytes would
+    get. It refuses a file the account it drops to could not write, which is
+    what `mktemp -d` alone leaves: a directory only root may write in."""
+    video = tmp_path / "video.mp4"
+    video.write_bytes(MP4_BYTES)
+    prelude = (
+        "setpriv() {\n"
+        '  local out="" fmt=""\n'
+        "  while [ $# -gt 0 ]; do\n"
+        '    case "$1" in\n'
+        '      -o) out="$2"; shift 2;;\n'
+        '      -w) fmt="$2"; shift 2;;\n'
+        "      *) shift;;\n"
+        "    esac\n"
+        "  done\n"
+        '  if [ -n "$out" ] && [ ! -w "$out" ]; then\n'
+        '    echo "curl: (23) Failure writing output to $out" >&2\n'
+        "    return 23\n"
+        "  fi\n"
+        f'  if [ -n "$out" ]; then cat {video} > "$out"; else cat {video}; fi\n'
+        "  printf \"${fmt//'%{http_code}'/200}\"\n"
+        "}\n"
+    )
+    host = LocalHost(tmp_path / "out", prelude=prelude)
+
+    answer = web_bytes(host, "web-bytes", ACCOUNTS, "/romper/recordings/x.mp4")
+
+    assert answer == {
+        "status": "200",
+        "bytes": str(len(MP4_BYTES)),
+        "sha256": MP4_DIGEST,
+    }
+
+
 def test_artifact_bytes_verdict_passes_the_bytes_the_row_names() -> None:
     assert artifact_bytes_verdict("200", DIGEST, DIGEST)[0] is True
 
@@ -1062,10 +1285,21 @@ def test_web_answer_reads_the_status_and_the_body_curl_printed() -> None:
     assert web_answer(f"\n{WEB_STATUS}404\n") == {"status": "404", "body": ""}
 
 
+def served_bytes(status: str, size: str = "0", digest: str = "no-bytes") -> dict:
+    """What the byte route's readback answers with: the status, how many bytes
+    came back and their digest, each taken on the host."""
+    return {"status": status, "bytes": size, "sha256": digest}
+
+
+REFUSED_BYTES = served_bytes("404")
+CONTROL_BYTES = served_bytes("200", str(len(MP4_BYTES)), MP4_DIGEST)
+
+
 def test_web_denial_verdict_passes_live_pages_that_name_no_run_artifact() -> None:
     listings = listing_pages(f'[{{"id": "{CONTROL_ID}", "state": "complete"}}]')
-    served = {"status": "404", "body": ""}
-    assert web_denial_verdict(listings, served, ARTIFACT_ID, CONTROL_ID)[0] is True
+    assert web_denial_verdict(listings, REFUSED_BYTES, ARTIFACT_ID, CONTROL_ID)[0] is (
+        True
+    )
 
 
 @pytest.mark.parametrize(
@@ -1074,14 +1308,21 @@ def test_web_denial_verdict_passes_live_pages_that_name_no_run_artifact() -> Non
         # The run's artifact is named on a page anyone past Access can read.
         (
             listing_pages(f'["{"f" * 32}"]'),
-            {"status": "404", "body": ""},
+            REFUSED_BYTES,
             ARTIFACT_ID,
             CONTROL_ID,
         ),
         # The byte route served the run's recording.
         (
             listing_pages(f'["{CONTROL_ID}"]'),
-            {"status": "200", "body": "mp4 bytes"},
+            CONTROL_BYTES,
+            ARTIFACT_ID,
+            CONTROL_ID,
+        ),
+        # A 404 that still sent bytes is the leak this claim is about.
+        (
+            listing_pages(CONTROL_ID),
+            served_bytes("404", str(len(MP4_BYTES)), MP4_DIGEST),
             ARTIFACT_ID,
             CONTROL_ID,
         ),
@@ -1092,33 +1333,33 @@ def test_web_denial_verdict_passes_live_pages_that_name_no_run_artifact() -> Non
                 "/romper/recordings": {"status": "curl-failed", "body": ""},
                 "/romper/api/recordings": {"status": "200", "body": CONTROL_ID},
             },
-            {"status": "404", "body": ""},
+            REFUSED_BYTES,
             ARTIFACT_ID,
             CONTROL_ID,
         ),
         (
             listing_pages(CONTROL_ID)
             | {"/romper/recordings": {"status": "502", "body": "x"}},
-            {"status": "404", "body": ""},
+            REFUSED_BYTES,
             ARTIFACT_ID,
             CONTROL_ID,
         ),
         (
             listing_pages(""),
-            {"status": "404", "body": ""},
+            REFUSED_BYTES,
             ARTIFACT_ID,
             CONTROL_ID,
         ),
         # The byte route could not be asked, so the denial is unread.
         (
             listing_pages(CONTROL_ID),
-            {"status": "curl-failed", "body": ""},
+            served_bytes("curl-failed"),
             ARTIFACT_ID,
             CONTROL_ID,
         ),
         # No artifact to look for, and no control to pair it with.
-        (listing_pages(CONTROL_ID), {"status": "404", "body": ""}, "", CONTROL_ID),
-        (listing_pages(CONTROL_ID), {"status": "404", "body": ""}, ARTIFACT_ID, ""),
+        (listing_pages(CONTROL_ID), REFUSED_BYTES, "", CONTROL_ID),
+        (listing_pages(CONTROL_ID), REFUSED_BYTES, ARTIFACT_ID, ""),
     ],
 )
 def test_web_denial_verdict_fails_what_it_must_not_accept(
@@ -1130,29 +1371,42 @@ def test_web_denial_verdict_fails_what_it_must_not_accept(
     assert web_denial_verdict(listings, served, artifact, control)[0] is False
 
 
-def test_web_control_verdict_passes_a_recording_listed_and_served() -> None:
+def test_web_control_verdict_passes_the_recordings_own_bytes() -> None:
     listings = listing_pages(f'[{{"id": "{CONTROL_ID}"}}]')
-    served = {"status": "200", "body": "mp4 bytes"}
-    assert web_control_verdict(listings, served, CONTROL_ID)[0] is True
+    assert web_control_verdict(listings, CONTROL_BYTES, CONTROL_ID, MP4_DIGEST)[0] is (
+        True
+    )
 
 
 @pytest.mark.parametrize(
-    ("listings", "served", "control"),
+    ("listings", "served", "control", "digest"),
     [
         # Listed and not served, served and not listed, and neither.
-        (listing_pages(CONTROL_ID), {"status": "404", "body": ""}, CONTROL_ID),
-        (listing_pages("[]"), {"status": "200", "body": "mp4"}, CONTROL_ID),
-        (listing_pages("[]"), {"status": "curl-failed", "body": ""}, CONTROL_ID),
+        (listing_pages(CONTROL_ID), REFUSED_BYTES, CONTROL_ID, MP4_DIGEST),
+        (listing_pages("[]"), CONTROL_BYTES, CONTROL_ID, MP4_DIGEST),
+        (listing_pages("[]"), served_bytes("curl-failed"), CONTROL_ID, MP4_DIGEST),
         # Served with no bytes at all.
-        (listing_pages(CONTROL_ID), {"status": "200", "body": ""}, CONTROL_ID),
-        # No recording was made, so there is no control.
-        (listing_pages(CONTROL_ID), {"status": "200", "body": "mp4"}, ""),
+        (listing_pages(CONTROL_ID), served_bytes("200"), CONTROL_ID, MP4_DIGEST),
+        # Served bytes that are not the recording's own.
+        (
+            listing_pages(CONTROL_ID),
+            served_bytes("200", "19", DIGEST),
+            CONTROL_ID,
+            MP4_DIGEST,
+        ),
+        # The recording on disk had no digest to compare, so nothing is read.
+        (listing_pages(CONTROL_ID), CONTROL_BYTES, CONTROL_ID, ""),
+        # There is no control.
+        (listing_pages(CONTROL_ID), CONTROL_BYTES, "", MP4_DIGEST),
     ],
 )
 def test_web_control_verdict_fails_what_it_must_not_accept(
-    listings: dict[str, dict[str, str]], served: dict[str, str], control: str
+    listings: dict[str, dict[str, str]],
+    served: dict[str, str],
+    control: str,
+    digest: str,
 ) -> None:
-    assert web_control_verdict(listings, served, control)[0] is False
+    assert web_control_verdict(listings, served, control, digest)[0] is False
 
 
 # One run row, as the store's own columns answer it.
@@ -1191,6 +1445,93 @@ def test_foreign_runs_verdict_fails_an_active_run_the_proof_did_not_create(
         "c": {**RUN_ROW, "run_id": "c", "state": state},
     }
     assert foreign_runs_verdict(rows, ["a"])[0] is False
+
+
+class AnsweringHost(Host):
+    """A `Host` that answers each call out of a table of replies, and keeps
+    every label it was asked. A call it has no reply for is a call the step
+    under test should not have made, and it raises."""
+
+    def __init__(self, out: Path, replies: dict[str, str]) -> None:
+        super().__init__(None, out)
+        self.replies = replies
+        self.scripts: list[tuple[str, str]] = []
+
+    @property
+    def labels(self) -> list[str]:
+        return [label for label, _ in self.scripts]
+
+    def _run(self, label: str, interpreter: str, script: str) -> str:
+        self.scripts.append((label, script))
+        if label not in self.replies:
+            raise AssertionError(f"the step asked the host for {label!r}")
+        return self.replies[label]
+
+
+def test_the_restart_guard_refuses_a_host_this_proof_may_not_interrupt(
+    tmp_path: Path,
+) -> None:
+    """The one guard both interrupting steps go through. Without the flag it
+    reads nothing and refuses; with it, it reads every run row the store holds
+    and refuses a host where a run of somebody else's is active."""
+    mine = {"a": {**RUN_ROW, "run_id": "a"}}
+    foreign = mine | {"c": {**RUN_ROW, "run_id": "c", "state": "running"}}
+    host = AnsweringHost(
+        tmp_path / "out",
+        {"mine": json.dumps(mine), "foreign": json.dumps(foreign)},
+    )
+    proof = Proof(host)
+    proof.created("a")
+
+    # No flag: nothing is read, because nothing may be ordered.
+    refusal = restart_refusal(proof, "unused", proof.runs, False)
+    assert refusal is not None
+    assert RESTART_FLAG in refusal
+    assert host.labels == []
+    # With the flag, the store is read and a foreign active run still refuses.
+    assert restart_refusal(proof, "mine", proof.runs, True) is None
+    foreign_refusal = restart_refusal(proof, "foreign", proof.runs, True)
+    assert foreign_refusal is not None
+    assert "not_ours=['c']" in foreign_refusal
+    assert host.labels == ["mine", "foreign"]
+
+
+def test_without_the_flag_the_restart_step_asks_the_host_for_nothing(
+    tmp_path: Path,
+) -> None:
+    """What `--slice3e` does to a host whose operator did not pass the flag:
+    it creates no run, orders no restart, and reports every claim of step 9
+    BLOCKED. The host here raises on any call at all."""
+    host = AnsweringHost(tmp_path / "out", {})
+    proof = Proof(host)
+
+    check_3e_recovery(proof, ["fixture-a", "fixture-b"], restart_allowed=False)
+
+    assert host.labels == []
+    assert [verdict for _, verdict, _ in proof.results] == [BLOCKED] * len(
+        RECOVERY_CLAIMS
+    )
+    assert all(RESTART_FLAG in detail for _, _, detail in proof.results)
+    assert proof.runs == []
+
+
+def test_without_the_flag_the_3b_gate_interrupts_nothing(tmp_path: Path) -> None:
+    """The same for the older gate, which restarted the service and then
+    SIGKILLed it with no guard at all: both steps report their claims BLOCKED
+    and neither asks the host for anything."""
+    host = AnsweringHost(tmp_path / "out", {})
+    proof = Proof(host)
+
+    check_restart_and_crash(proof, "unrelated.scope", restart_allowed=False)
+
+    assert host.labels == []
+    names = [name for name, _, _ in proof.results]
+    assert names == [
+        f"{label}: {claim}"
+        for label in ("4 restart", "5 sigkill")
+        for claim in INTERRUPT_CLAIMS
+    ]
+    assert {verdict for _, verdict, _ in proof.results} == {BLOCKED}
 
 
 def test_the_run_row_readback_answers_every_field_a_3e_check_reads(
@@ -1250,6 +1591,59 @@ def test_stop_verdict_passes_only_when_every_stop_took() -> None:
     # A stop the service refused, and a run whose worker never settled.
     assert stop_verdict(["a"], ["a:'run_failed'"], [])[0] is False
     assert stop_verdict(["a"], [], ["a"])[0] is False
+
+
+def cli_answer(payload: dict[str, object], code: int = 0) -> str:
+    """One `romper run` command's output, shaped as the readback splits it:
+    the JSON, then the line the script prints the exit code on."""
+    return f"{json.dumps(payload)}\n{RC_MARKER}{code}\n"
+
+
+def test_a_run_that_would_not_stop_keeps_its_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cleanup's rule: a run whose stop did not take keeps its files. Its
+    worker can still be writing to them, and the stop that did not take is
+    already a failure, so removing the directory under a live worker would
+    only add a second one.
+
+    Here `a` settles and `b` never does. The removal names `a`'s directory and
+    nothing else, and the claim fails and names what is left."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    rows = {
+        "a": {**RUN_ROW, "run_id": "a", "state": "running"},
+        "b": {**RUN_ROW, "run_id": "b", "state": "running"},
+    }
+    host = AnsweringHost(
+        tmp_path / "out",
+        {
+            "3e-cleanup-rows": json.dumps(rows),
+            "3e-cleanup-stop-0": cli_answer({"run_id": "a", "state": "stopping"}),
+            "3e-cleanup-stop-1": cli_answer({"run_id": "b", "state": "stopping"}),
+            # `a` settles; `b`'s worker is still running, so it never does.
+            "3e-cleanup-stop-settled-0": cli_answer({"state": "interrupted"}),
+            "3e-cleanup-stop-settled-1": cli_answer({"state": "running"}),
+            "3e-cleanup-remove": "",
+            "3e-cleanup-left": json.dumps({f"{RUNS_DIR}/a": {"missing": 2}}),
+        },
+    )
+    proof = Proof(host)
+    proof.created("a")
+    proof.created("b")
+
+    finish_proof_runs(proof)
+
+    removal = next(
+        script for label, script in host.scripts if label == "3e-cleanup-remove"
+    )
+    assert f"{RUNS_DIR}/a" in removal
+    assert f"{RUNS_DIR}/b" not in removal
+    details = {name: detail for name, _, detail in proof.results}
+    removed = "12: every run directory this proof made is removed"
+    stopped = "12: every run of the mode's own, at the end is stopped and settled"
+    assert [verdict for _, verdict, _ in proof.results] == [FAIL, FAIL]
+    assert f"kept_live=['{RUNS_DIR}/b']" in details[removed]
+    assert "unsettled=['b']" in details[stopped]
 
 
 REVISION = "c" * 40
@@ -1317,6 +1711,31 @@ def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
             {"a": "active", "b": "inactive"},
             {"a": git_refs(), "b": git_refs()},
         ),
+        # A drainage nothing was read of: no scope map at all, one run's scope
+        # missing from it, a run whose turn named no scope to ask after, and
+        # an answer that is no state systemd prints. None of these has a live
+        # scope in it, so each of them passed before the readback had to be
+        # complete.
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {},
+            {"a": git_refs(), "b": git_refs()},
+        ),
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {"a": "inactive"},
+            {"a": git_refs(), "b": git_refs()},
+        ),
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {"a": "inactive", "b": ""},
+            {"a": git_refs(), "b": git_refs()},
+        ),
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {"a": "inactive", "b": "no unit"},
+            {"a": git_refs(), "b": git_refs()},
+        ),
         ({}, {}, {}),
     ],
 )
@@ -1326,6 +1745,123 @@ def test_recovery_verdict_fails_what_it_must_not_accept(
     snapshots: dict[str, dict[str, object]],
 ) -> None:
     assert recovery_verdict(states, scopes, snapshots)[0] is False
+
+
+# Where the desktop's own X server puts its socket, as the step reads it back.
+X_SOCKET_PATH = "/tmp/.X11-unix/X77"
+
+
+class RecoveryHost(Host):
+    """The host step 9 drives, answering by the label of each call. `scoped`
+    says which runs have a turn that names a scope unit, which is what the
+    drainage readback can be read of."""
+
+    def __init__(self, out: Path, *, scoped: tuple[str, ...]) -> None:
+        super().__init__(None, out)
+        self.scripts: list[tuple[str, str]] = []
+        self.scoped = scoped
+
+    def _run(self, label: str, interpreter: str, script: str) -> str:
+        self.scripts.append((label, script))
+        run = "a" if label.endswith(("0", "-a")) else "b"
+        if label.startswith("3e-recovery-gui"):
+            return cli_answer({"run_id": "a", "state": "queued"})
+        if label.startswith("3e-recovery-second"):
+            return cli_answer({"run_id": "b", "state": "queued"})
+        if label.startswith("3e-recovery-held"):
+            return "held\n"
+        if label.startswith(("3e-recovery-turns", "3e-recovery-count")):
+            scope = f"romper-run-{run}-1.scope" if run in self.scoped else ""
+            return json.dumps([{"state": "running", "scope_unit": scope}])
+        if label.startswith(("3e-recovery-rows", "3e-recovery-active")):
+            return json.dumps(
+                {
+                    "a": {**RUN_ROW, "run_id": "a", "state": "running", "display": 78},
+                    "b": {**RUN_ROW, "run_id": "b", "state": "running"},
+                }
+            )
+        if label.startswith("3e-recovery-displays"):
+            return json.dumps(["77.json", "78.json"])
+        if label == "3e-recovery-restart":
+            return ""
+        if label.startswith("3e-recovery-settled"):
+            return cli_answer({"state": "interrupted", "resumable": True})
+        if label.startswith("3e-recovery-snapshot"):
+            return f"{'d' * 40}\n{REVISION}\n{'e' * 40}\nfixture-partial.txt \nfsck-clean\n"
+        if label.startswith("3e-recovery-scope"):
+            return "inactive\n"
+        if label.startswith("3e-recovery-artifacts"):
+            return json.dumps([{"unit": "romper-record-x.service", "state": "failed"}])
+        if label.startswith("3e-recovery-recorder"):
+            return "inactive\n"
+        if label.startswith("3e-recovery-desktop"):
+            if label.endswith("-record"):
+                return json.dumps({"display": ":77", "kind": "desktop"})
+            if label.endswith("-socket"):
+                return json.dumps({X_SOCKET_PATH: {"uid": 1000, "link": False}})
+            return "active\n"
+        if label.startswith("3e-recovery-resume-end"):
+            return json.dumps([{"state": "running"}, {"state": "interrupted"}])
+        if label.startswith("3e-recovery-resumed"):
+            scope = f"romper-run-{run}-2.scope" if run in self.scoped else ""
+            return json.dumps(
+                [{"state": "running"}, {"state": "running", "scope_unit": scope}]
+            )
+        if label.startswith("3e-recovery-resume"):
+            return cli_answer({"run_id": run, "turn": 2})
+        if label.startswith("3e-recovery-stop"):
+            return cli_answer({"run_id": run, "state": "interrupted"})
+        raise AssertionError(f"the step asked the host for {label!r}")
+
+
+def test_the_restart_step_reads_a_scope_back_for_every_run_it_left_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 9 driven end to end against a host that answers every call. Both
+    runs name a scope, both scopes read `inactive`, and the drainage claim
+    passes."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    host = RecoveryHost(tmp_path / "out", scoped=("a", "b"))
+    proof = Proof(host)
+
+    check_3e_recovery(proof, ["fixture-a", "fixture-b"], restart_allowed=True)
+
+    asked = [
+        label for label, _ in host.scripts if label.startswith("3e-recovery-scope")
+    ]
+    assert sorted(asked) == ["3e-recovery-scope-a", "3e-recovery-scope-b"]
+    # With the flag and no foreign run, the restart is the one this step is
+    # for, and it was ordered.
+    restart = next(
+        script for label, script in host.scripts if label == "3e-recovery-restart"
+    )
+    assert f"systemctl restart {SERVICE}" in restart
+    verdicts = {name: verdict for name, verdict, _ in proof.results}
+    assert verdicts[RECOVERY_CLAIMS[0]] == PASS
+    details = {name: detail for name, _, detail in proof.results}
+    assert "unread_scopes=[]" in details[RECOVERY_CLAIMS[0]]
+
+
+def test_the_restart_step_fails_a_run_whose_scope_it_could_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same host, with the second run's turn naming no scope unit. There
+    is no live scope to count either way, so the claim passed before: now the
+    run with no answer is named and the claim fails."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    host = RecoveryHost(tmp_path / "out", scoped=("a",))
+    proof = Proof(host)
+
+    check_3e_recovery(proof, ["fixture-a", "fixture-b"], restart_allowed=True)
+
+    asked = [
+        label for label, _ in host.scripts if label.startswith("3e-recovery-scope")
+    ]
+    assert asked == ["3e-recovery-scope-a"]
+    verdicts = {name: verdict for name, verdict, _ in proof.results}
+    details = {name: detail for name, _, detail in proof.results}
+    assert verdicts[RECOVERY_CLAIMS[0]] == FAIL
+    assert "unread_scopes=['b']" in details[RECOVERY_CLAIMS[0]]
 
 
 def resumed_run(**fields: object) -> dict[str, object]:
@@ -1392,6 +1928,97 @@ def preserved(**fields: object) -> dict[str, object]:
 
 def test_preserved_verdict_passes_a_host_nothing_of_the_mode_changed() -> None:
     assert preserved_verdict(preserved(), preserved())[0] is True
+
+
+def unit_directory(root: Path) -> Path:
+    """A unit directory shaped like the one romper installs into: unit files,
+    a template, an alias symlink, and a `.wants` directory of enablement
+    symlinks. Every one of these is in `/etc/systemd/system` on a host romper
+    installed, and only the plain unit files name a unit systemd can load."""
+    root.mkdir()
+    (root / "romper-runs.service").write_text("[Service]\nExecStart=/bin/true\n")
+    (root / "romper-web.service").write_text("[Service]\nExecStart=/bin/false\n")
+    (root / "romper-run-display@.service").write_text("[Service]\nExecStart=Xvfb\n")
+    (root / "chronyd.service").symlink_to("/usr/lib/systemd/system/chrony.service")
+    wants = root / "multi-user.target.wants"
+    wants.mkdir()
+    (wants / "romper-runs.service").symlink_to(root / "romper-runs.service")
+    return root
+
+
+def test_the_unit_readback_reads_each_name_the_way_it_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """How the preservation comparison reads romper's unit directory: a unit
+    file by its contents, an alias and an enablement by what it points at, and
+    a `.wants` directory by its own entries, so an enablement edited to point
+    somewhere else is a change this sees.
+
+    None of it goes through systemd's loaded units. A template, an alias, a
+    `.wants` directory and a unit file nobody started are names systemd lists
+    no loaded unit for, and a state read per name made every one of them a
+    field nothing was read from."""
+    root = unit_directory(tmp_path / "system")
+    monkeypatch.setattr("runs_host_proof.UNIT_DIR", str(root))
+    host = LocalHost(tmp_path / "out")
+
+    read = unit_digests(host, "units")
+
+    assert (
+        read["romper-runs.service"]
+        == hashlib.sha256((root / "romper-runs.service").read_bytes()).hexdigest()
+    )
+    assert read["romper-run-display@.service"] != read["romper-runs.service"]
+    assert read["chronyd.service"] == "link:/usr/lib/systemd/system/chrony.service"
+    assert read["multi-user.target.wants"] == "dir"
+    assert read["multi-user.target.wants/romper-runs.service"] == (
+        f"link:{root / 'romper-runs.service'}"
+    )
+    # An enablement pointed somewhere else, with every file byte unchanged.
+    (root / "multi-user.target.wants" / "romper-runs.service").unlink()
+    (root / "multi-user.target.wants" / "romper-runs.service").symlink_to(
+        root / "romper-web.service"
+    )
+    assert (
+        preserved_verdict({"units": read}, {"units": unit_digests(host, "after")})[0]
+        is False
+    )
+
+
+@pytest.mark.skipif(
+    not Path("/usr/bin/systemctl").is_file() or not os.access(UNIT_DIR, os.R_OK),
+    reason="needs a host with systemd and a readable unit directory",
+)
+def test_the_unit_snapshot_of_a_real_host_leaves_no_field_unread() -> None:
+    """The snapshot of the unit directory of the machine this runs on, read
+    through the proof's own two readbacks. Nothing in it may be a field
+    nothing was read from: a host nothing changed must pass step 10.
+
+    This is the measurement the fix came from. The old snapshot read a loaded
+    state for every name in the directory and called a name systemd lists no
+    unit for `not-loaded`, which the comparison counts as a field nothing was
+    read from. On this serving host that was 35 of 49 names, and step 10
+    answered `unread=['unit_states']` on a host the mode had not touched.
+
+    The snapshot is compared with itself. Two reads of a live host are not
+    equal whenever a unit of its own changes state between them, a timer's
+    service among them, and that is a change the proof is right to report and
+    this test has no business racing."""
+    host = LocalHost(Path(tempfile.mkdtemp()))
+    snapshot = unit_snapshot(host, "units")
+    names = snapshot["units"]
+    states = snapshot["unit_states"]
+    assert isinstance(names, dict) and isinstance(states, dict)
+    # The directory really does hold the kinds the fix is about, so this is
+    # not a test that passes because there was nothing to trip over.
+    assert any("@." in name for name in names)
+    assert any(name.endswith(".wants") for name in names)
+    assert any("/" in name for name in names)
+    assert set(states) < set(names)
+    assert preserved_verdict(snapshot, dict(snapshot)) == (
+        True,
+        "compared=2 unread=[] changed=[]",
+    )
 
 
 @pytest.mark.parametrize(
@@ -1560,6 +2187,38 @@ def test_stdout_carries_the_verdict_and_the_name_alone(
     kept = (out / VERDICTS).read_text(encoding="utf-8")
     assert "listeners=3 /var/lib" in kept
     assert "no --token-file" in kept
+
+
+@pytest.mark.parametrize(
+    ("verdict", "code"),
+    [(True, 2), (False, 1)],
+)
+def test_the_whole_run_ends_in_one_verdict_word(
+    verdict: bool,
+    code: int,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What the mode leaves on stdout: the checks, then one word. The counts
+    and the lists of names a summary used to print are already in those lines,
+    and a name a reader wants the readback for is under --out."""
+    monkeypatch.setattr(Host, "py", lambda self, label, script: {"root_uid": 0})
+
+    def one_step(proof: Proof, accounts: dict[str, int], **rest: object) -> None:
+        proof.check("a claim this host answered", verdict, "listeners=3 /var/lib")
+        proof.blocked("a claim this host could not answer", "no --token-file")
+
+    monkeypatch.setattr("runs_host_proof.check_slice3e", one_step)
+
+    answered = main(["--local", "--out", str(tmp_path / "out"), "--slice3e"])
+
+    assert answered == code
+    assert capsys.readouterr().out == (
+        f"{PASS if verdict else FAIL}  a claim this host answered\n"
+        "BLOCKED  a claim this host could not answer\n"
+        f"verdict: {'INCONCLUSIVE' if verdict else 'FAIL'}\n"
+    )
 
 
 def test_a_blocked_check_is_neither_a_pass_nor_a_failure() -> None:

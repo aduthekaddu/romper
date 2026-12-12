@@ -78,6 +78,11 @@ PROBE_RESULT = "fixture-probe-result.json"
 HOLD_READY = "fixture-hold-ready.txt"
 PARTIAL = "fixture-partial.txt"
 ROMPER = "/opt/romper/bin/romper"
+# The flag that lets this proof interrupt the run service. A restart or a kill
+# of it settles every active run on the host, whoever created it, so the
+# operator passes this after making sure nobody else is using the service, and
+# every step that would interrupt it reports BLOCKED without it.
+RESTART_FLAG = "--allow-service-restart"
 RUNS_DIR = "/var/lib/romper/runs"
 SANDBOX_BINARY = "/opt/romper/libexec/romper-run-bwrap"
 SERVICE = "romper-runs.service"
@@ -242,6 +247,20 @@ RUNS_PACKAGES = ("bubblewrap", "slirp4netns", "libslirp0", "git", "libatomic1")
 # What the scheduler tells a queued run it waits on.
 GLOBAL_LIMIT = "global_limit"
 AGENT_LIMIT = "agent_limit"
+# What `systemctl is-active` prints for one unit. Measured on this host: a
+# running unit answers `active`, and a unit systemd has never heard of answers
+# `inactive`. Older systemd answers `unknown` for that one, which is the same
+# fact. A readback that answers anything else, or nothing at all, has not read
+# the unit, and a check that needs its state says so instead of counting it.
+SYSTEMCTL_STATES = (
+    "active",
+    "reloading",
+    "inactive",
+    "failed",
+    "activating",
+    "deactivating",
+    "unknown",
+)
 # The states a run holds a slot in, as the scheduler counts them.
 SLOT_STATES = ("starting", "running", "stopping")
 # The states a turn is not finished in, as the transition table names them.
@@ -285,9 +304,12 @@ WEB_STATUS = "romper-status="
 # one. An id in the route's place is the only part that changes.
 WEB_LISTINGS = ("/romper/recordings", "/romper/api/recordings")
 WEB_VIDEO = "/romper/recordings/{ident}.mp4"
-# How long the control recording runs. It is the desktop recording the denial
-# is read against, so it has to exist and be playable, and nothing more.
-CONTROL_SECONDS = 5
+# Where the desktop keeps its recordings. This proof reads that directory and
+# never asks `romper record` for anything: `record start` prunes the oldest
+# recordings to free its own budget and `record list` as root rewrites the
+# metadata of a recording whose unit has gone, and both of those are a
+# person's data (`romper/record.py`).
+RECORDINGS_DIR = "/var/lib/romper/recordings"
 
 
 class Host:
@@ -1116,14 +1138,61 @@ def check_worker_egress(proof: Proof) -> None:
     )
 
 
-def check_restart_and_crash(proof: Proof, unrelated: str) -> None:
+# What steps 4 and 5 of the 3B gate prove of one interrupt, named here so a
+# host this proof may not interrupt reports each of them BLOCKED.
+INTERRUPT_CLAIMS = (
+    "the held run settles interrupted and resumable",
+    "its scope is gone or empty and no worker is left",
+    "the scope romper never recorded is untouched",
+    "no job timed out in the service journal",
+)
+
+
+def restart_refusal(
+    proof: Proof, label: str, mine: list[str], allowed: bool
+) -> str | None:
+    """Why the runs service may not be restarted or killed here, or None when
+    it may. One guard for every step of this proof that interrupts it.
+
+    A restart settles every run the store holds in an active state, whoever
+    created it: `daemon.recover` settles each row of `store.active_runs`. A
+    read of the store cannot close that window, because another client can
+    create a run between the read and the restart, so the operator says by
+    passing the flag that nobody else is using this host's run service. The
+    read still happens, as late as it can: it catches the run the operator
+    did not know about, which is the common case, and the flag covers the
+    one it cannot."""
+    if not allowed:
+        return (
+            f"{RESTART_FLAG} was not passed: a restart settles every active "
+            "run on this host, whoever created it"
+        )
+    rows = run_rows(proof.host, label)
+    owned, detail = foreign_runs_verdict(rows, mine)
+    return None if owned else f"no interrupt was ordered: {detail}"
+
+
+def check_restart_and_crash(
+    proof: Proof, unrelated: str, *, restart_allowed: bool
+) -> None:
     """4, 5 and 6. A held run through a service restart and through a SIGKILL
-    of the daemon, with a scope romper never recorded left alone."""
+    of the daemon, with a scope romper never recorded left alone.
+
+    Both interrupts are the whole host's: they settle every active run on it,
+    whoever created it. So both are behind the operator's flag, and the
+    claims report BLOCKED without it."""
     host = proof.host
     for label, interrupt in (
         ("4 restart", f"systemctl restart {SERVICE}"),
         ("5 sigkill", f"systemctl kill -s SIGKILL --kill-whom=main {SERVICE}"),
     ):
+        blocked = restart_refusal(
+            proof, f"guard-{label.split()[1]}", [], restart_allowed
+        )
+        if blocked is not None:
+            for claim in INTERRUPT_CLAIMS:
+                proof.blocked(f"{label}: {claim}", blocked)
+            continue
         created = run_json(
             host,
             f"create-{label.split()[1]}",
@@ -1138,6 +1207,23 @@ def check_restart_and_crash(proof: Proof, unrelated: str) -> None:
         run_id = str(created.get("run_id", ""))
         wait_held(host, f"held-{label.split()[1]}", run_id)
         unit = f"romper-run-{run_id}-1.scope"
+        # The guard again, with this run created: the window between the read
+        # and the interrupt is as small as it can be made, and the flag is
+        # what says nobody else is using this host's run service.
+        blocked = restart_refusal(
+            proof, f"guard-{label.split()[1]}-again", [run_id], restart_allowed
+        )
+        if blocked is not None:
+            for claim in INTERRUPT_CLAIMS:
+                proof.blocked(f"{label}: {claim}", blocked)
+            stop_runs(
+                proof,
+                f"stop-{label.split()[1]}",
+                [run_id],
+                "the step the service was not interrupted for",
+                step=label.split()[0],
+            )
+            continue
         host.sh(f"interrupt-{label.split()[1]}", f"{interrupt} || true")
         host.sh(
             f"ready-{label.split()[1]}",
@@ -1162,7 +1248,7 @@ def check_restart_and_crash(proof: Proof, unrelated: str) -> None:
             "exit 0\n",
         )
         proof.check(
-            f"{label}: the held run settles interrupted and resumable",
+            f"{label}: {INTERRUPT_CLAIMS[0]}",
             settled.get("state") == "interrupted"
             and settled.get("resumable") is True
             and settled.get("snapshot_status") == "verified"
@@ -1170,13 +1256,13 @@ def check_restart_and_crash(proof: Proof, unrelated: str) -> None:
             f"state={settled.get('state')} files={refs['files']}",
         )
         proof.check(
-            f"{label}: its scope is gone or empty and no worker is left",
+            f"{label}: {INTERRUPT_CLAIMS[1]}",
             ("LoadState=not-found" in state or "populated 0" in state)
             and "no-survivors" in state,
             state.replace("\n", " | "),
         )
         proof.check(
-            f"{label}: the scope romper never recorded is untouched",
+            f"{label}: {INTERRUPT_CLAIMS[2]}",
             is_active(state.splitlines()[-1]),
             state.splitlines()[-1],
         )
@@ -1186,7 +1272,7 @@ def check_restart_and_crash(proof: Proof, unrelated: str) -> None:
             "|| true",
         )
         proof.check(
-            f"{label}: no job timed out in the service journal",
+            f"{label}: {INTERRUPT_CLAIMS[3]}",
             journal.strip() in ("0", ""),
             f"timeout lines={journal.strip()}",
         )
@@ -1734,7 +1820,9 @@ def web_denial_verdict(
         for page, answer in listings.items()
         if control and control in answer.get("body", "")
     )
-    refused = served.get("status") == "404"
+    # A 404 that still delivered bytes is the leak this claim is about, so the
+    # count has to be nothing as well as the status a refusal.
+    refused = served.get("status") == "404" and served.get("bytes") == "0"
     passed = (
         bool(artifact)
         and bool(control)
@@ -1746,29 +1834,43 @@ def web_denial_verdict(
     )
     return passed, (
         f"pages={len(listings)} answered={len(alive)} leaked={len(leaked)} "
-        f"paired={len(paired)} bytes={served.get('status')!r}"
+        f"paired={len(paired)} bytes={served.get('status')!r} "
+        f"served={served.get('bytes')!r}"
     )
 
 
 def web_control_verdict(
-    listings: dict[str, dict[str, str]], served: dict[str, str], control: str
+    listings: dict[str, dict[str, str]],
+    served: dict[str, str],
+    control: str,
+    digest: str,
 ) -> tuple[bool, str]:
-    """8. The control the plan pairs the denial with: a desktop recording made
-    in the same session is still listed by both pages and its bytes are still
-    served. Without it, a page that names no run artifact is as true of a
-    broken service as of a working denial."""
+    """8. The control the plan pairs the denial with: a recording of the
+    desktop's own is listed by both pages and its bytes are served, and they
+    are that recording's bytes. Without it, a page that names no run artifact
+    is as true of a broken service as of a working denial.
+
+    The digest is the one read off the recording's own file, and it is
+    compared to the digest of what the route served, taken on the host: an
+    MP4 is bytes and this proof never carries them."""
     listed = sorted(
         page
         for page, answer in listings.items()
         if _answered(answer) and control and control in answer.get("body", "")
     )
-    playable = served.get("status") == "200" and bool(served.get("body"))
+    matched = bool(digest) and served.get("sha256") == digest
+    playable = (
+        served.get("status") == "200"
+        and served.get("bytes", "0").isdigit()
+        and int(served.get("bytes") or 0) > 0
+        and matched
+    )
     passed = (
         bool(control) and bool(listings) and len(listed) == len(listings) and playable
     )
     return passed, (
         f"listed={len(listed)}/{len(listings)} served={served.get('status')!r} "
-        f"bytes={bool(served.get('body'))}"
+        f"bytes={served.get('bytes')!r} digest_matched={matched}"
     )
 
 
@@ -1796,7 +1898,13 @@ def recovery_verdict(
     are gone, and each run's snapshot store holds a revision that git itself
     verifies. The store is read with git rather than through the run's own
     `snapshot_status`, because that field is written by the code the restart is
-    being read for."""
+    being read for.
+
+    The scopes have to be read back completely: one answer for each run that
+    was live, and each answer one of the states `systemctl is-active` really
+    prints. A run whose scope was never named, and a readback that answered
+    nothing, each leave no live scope to count, so without this the claim
+    passes on a drainage nothing was read of."""
     settled = sorted(run for run, state in states.items() if state == "interrupted")
     verified = sorted(
         run
@@ -1804,16 +1912,20 @@ def recovery_verdict(
         if refs.get("fsck") == "fsck-clean"
         and len(str(refs.get("revision_sha") or "")) == 40
     )
+    unread = sorted(
+        run for run in states if scopes.get(run, "") not in SYSTEMCTL_STATES
+    )
     drained = sorted(run for run, state in scopes.items() if is_active(state))
     passed = (
         bool(states)
         and len(settled) == len(states)
         and len(verified) == len(states)
+        and not unread
         and not drained
     )
     return passed, (
         f"interrupted={len(settled)}/{len(states)} verified={len(verified)} "
-        f"live_scopes={len(drained)}"
+        f"unread_scopes={unread} live_scopes={len(drained)}"
     )
 
 
@@ -1855,7 +1967,7 @@ def _unread(value: object) -> bool:
             or any(_unread(item) for item in value.values())
         )
     if isinstance(value, str):
-        return value in ("", "curl-failed", "no-tailnet-door", "not-loaded")
+        return value in ("", "curl-failed", "no-tailnet-door")
     if isinstance(value, list):
         return not value
     return value is None
@@ -2019,20 +2131,91 @@ except OSError as error:
 print(json.dumps(lines))
 """
 
+# Every desktop recording this host holds, with the digest and size of each
+# one's video. Each file is opened read only and nothing is written, created
+# or removed: the recordings belong to the person whose desktop this is, and
+# romper's own recorder prunes and rewrites them, so this proof reads the
+# files instead of asking it anything.
+RECORDINGS = """
+import hashlib, json, os, stat
+root = {path!r}
+try:
+    names = sorted(os.listdir(root))
+except OSError as error:
+    print(json.dumps({{"missing": error.errno}}))
+    raise SystemExit(0)
+rows = []
+for name in names:
+    if not name.endswith(".json"):
+        continue
+    try:
+        fd = os.open(os.path.join(root, name), os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            record = json.load(handle)
+    except (OSError, ValueError):
+        continue
+    if not isinstance(record, dict):
+        continue
+    video = os.path.join(root, name[:-5] + ".mp4")
+    size = 0
+    digest = ""
+    try:
+        info = os.lstat(video)
+    except OSError:
+        info = None
+    if info is not None and stat.S_ISREG(info.st_mode):
+        size = info.st_size
+        sha = hashlib.sha256()
+        fd = os.open(video, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                sha.update(block)
+        digest = sha.hexdigest()
+    rows.append(
+        {{
+            "id": str(record.get("id") or ""),
+            "state": str(record.get("state") or ""),
+            "started": record.get("started"),
+            "display": str(record.get("display") or ""),
+            "bytes": size,
+            "sha256": digest,
+        }}
+    )
+print(json.dumps(rows))
+"""
+
+# Every name in the unit directory, each read the way it exists: a unit file
+# by the digest of its contents, an alias or an enablement symlink by what it
+# points at, and a `.wants` or `.requires` directory by its own entries, one
+# level down, so an edited enablement is a change this sees. A template file
+# is a file like any other here, and nothing in this readback asks systemd
+# what is loaded: a template, an alias and a `.wants` directory are not units
+# systemd loads under those names.
 UNIT_DIGESTS = """
 import hashlib, json, os, stat
-out = {{}}
 root = {path!r}
-for name in sorted(os.listdir(root)):
-    path = os.path.join(root, name)
+
+
+def read(path):
     info = os.lstat(path)
     if stat.S_ISLNK(info.st_mode):
-        out[name] = "link:" + os.readlink(path)
-    elif stat.S_ISREG(info.st_mode):
+        return "link:" + os.readlink(path)
+    if stat.S_ISREG(info.st_mode):
         with open(path, "rb") as handle:
-            out[name] = hashlib.sha256(handle.read()).hexdigest()
-    else:
-        out[name] = "dir" if stat.S_ISDIR(info.st_mode) else "other"
+            return hashlib.sha256(handle.read()).hexdigest()
+    if stat.S_ISDIR(info.st_mode):
+        return "dir"
+    return "other"
+
+
+out = {{}}
+for name in sorted(os.listdir(root)):
+    path = os.path.join(root, name)
+    out[name] = read(path)
+    if out[name] != "dir":
+        continue
+    for child in sorted(os.listdir(path)):
+        out[name + "/" + child] = read(os.path.join(path, child))
 print(json.dumps(out))
 """
 
@@ -2175,6 +2358,27 @@ def unit_digests(host: Host, label: str) -> dict[str, str]:
     if not isinstance(answer, dict):
         raise HostError(f"{UNIT_DIR} could not be read: {answer}")
     return {str(name): str(digest) for name, digest in answer.items()}
+
+
+def unit_snapshot(host: Host, label: str) -> dict[str, object]:
+    """Romper's unit directory, for the comparison of before and after: every
+    name in it read the way it exists, and the loaded state of each unit
+    systemd has loaded under one of those names.
+
+    The two are read apart because they answer different questions. A template
+    file, an alias symlink, a `.wants` directory and a unit file nobody
+    started are all names systemd lists no loaded unit for, and a state read
+    for each name made a field nothing was read from out of every one of them:
+    measured on this serving host, 35 of the 49 names in `/etc/systemd/system`
+    are absent from `systemctl list-units --all`, and the comparison answered
+    `unread=['unit_states']` on a host nothing had changed. A unit that stops
+    is still a change, by its state or by losing its entry."""
+    units = unit_digests(host, f"{label}-units")
+    states = unit_states(host, f"{label}-unit-states")
+    return {
+        "units": units,
+        "unit_states": {name: state for name, state in states.items() if name in units},
+    }
 
 
 def unit_states(host: Host, label: str) -> dict[str, str]:
@@ -2372,60 +2576,102 @@ def web_page(
     return web_answer(text)
 
 
-def record_json(host: Host, label: str, *arguments: str) -> object:
-    """One `romper record` command's JSON, or None when it printed none. The
-    control recording is the desktop's own, and this is the only place this
-    proof asks the desktop recorder for anything."""
+def web_bytes(
+    host: Host, label: str, accounts: dict[str, int], page: str
+) -> dict[str, str]:
+    """One file the desktop's web service serves, as the desktop account gets
+    it: the status, the digest of the bytes and how many there were. A video
+    is bytes, not text, so it is hashed and counted on the host and never
+    crosses this pipe: `Host._run` decodes what it reads as UTF-8, and an MP4
+    would end the whole proof on the first byte that is not.
+
+    The file the bytes land in is made before the privileges are dropped and
+    given to the account that fetches them: `mktemp -d` makes a directory only
+    root may write in, and curl as the desktop account could not open a file
+    inside it. Root reads the file back, and the directory goes with it."""
     text = host.sh(
         label,
-        f"set +e\n{ROMPER} record {shlex.join(arguments)} --json\nexit 0\n",
+        "set +e\n"
+        "work=$(mktemp -d)\n"
+        'printf "" > "$work/bytes"\n'
+        f"chown {accounts['desktop_uid']}:{accounts['desktop_gid']} "
+        '"$work/bytes"\n'
+        'chmod 0600 "$work/bytes"\n'
+        'chmod 0711 "$work"\n'
+        f"setpriv --reuid={accounts['desktop_uid']} "
+        f"--regid={accounts['desktop_gid']} --clear-groups /usr/bin/curl -sS "
+        f"-o \"$work/bytes\" -w '{WEB_STATUS}%{{http_code}}\\n' "
+        f"http://127.0.0.1:{WEB_PORT}{page} 2>/dev/null\n"
+        f"[ $? -eq 0 ] || printf '{WEB_STATUS}curl-failed\\n'\n"
+        'if [ -s "$work/bytes" ]; then\n'
+        '  printf "%s %s\\n" "$(stat -c %s "$work/bytes")" '
+        '"$(sha256sum "$work/bytes" | cut -d" " -f1)"\n'
+        "else\n"
+        '  printf "0 no-bytes\\n"\n'
+        "fi\n"
+        'rm -rf "$work"\n'
+        "exit 0\n",
     )
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return None
+    answer = web_answer(text)
+    size, _, digest = answer["body"].strip().partition(" ")
+    return {
+        "status": answer["status"],
+        "bytes": size.strip(),
+        "sha256": digest.strip(),
+    }
 
 
-def control_recording(host: Host, label: str) -> str | None:
-    """A short desktop recording of the desktop's own display, made in this
-    session: the control the run denial is read against. None when this host
-    cannot make one, which blocks the control rather than passing it.
+def recordings(host: Host, label: str) -> object:
+    """Every desktop recording this host holds, read out of its own files and
+    nothing else. The recordings are the desktop's data: this reads them and
+    writes nothing, so the proof can never prune, interrupt or rewrite one."""
+    return host.py(label, RECORDINGS.format(path=RECORDINGS_DIR))
 
-    Nothing here removes it. A desktop recording is the desktop's own data and
-    its own age and size budget prunes it, and no romper command deletes one,
-    so its id is in the evidence and the host keeps the file.
-    """
-    started = record_json(
-        host,
-        f"{label}-start",
-        "start",
-        "--display",
-        f":{DESKTOP_DISPLAY}",
-        "--duration",
-        str(CONTROL_SECONDS),
+
+def control_choice(listing: object) -> tuple[dict[str, object] | None, str, str]:
+    """8. Which recording the run denial is read against, and why there is
+    none when there is none. The control is a recording this host already
+    made, read whole: making one prunes the oldest recordings to free its own
+    budget (`romper/record.py` `start` calls `_prune`), which this proof may
+    not do to a person's data.
+
+    A host that records nothing has no control to offer, and the claim is
+    BLOCKED. A host whose recorder left failed recordings and no playable one
+    is a recorder that failed, which is a FAIL: that is the regression this
+    control exists to catch."""
+    if not isinstance(listing, list):
+        return None, BLOCKED, f"{RECORDINGS_DIR} could not be read: {listing}"
+    rows = [row for row in listing if isinstance(row, dict)]
+    if not rows:
+        return None, BLOCKED, "this host holds no desktop recording to read"
+    complete = sorted(
+        (row for row in rows if row.get("state") == "complete"),
+        key=lambda row: (float(row.get("started") or 0), str(row.get("id"))),
     )
-    ident = started.get("id") if isinstance(started, dict) else None
-    if not isinstance(ident, str) or not ident:
-        return None
-    deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
-    while True:
-        listed = record_json(host, f"{label}-list", "list")
-        rows = listed if isinstance(listed, list) else []
-        state = next(
-            (
-                str(row.get("state"))
-                for row in rows
-                if isinstance(row, dict) and row.get("id") == ident
-            ),
-            "",
+    playable = [row for row in complete if row.get("sha256") and row.get("bytes")]
+    if playable:
+        return playable[-1], PASS, ""
+    if complete:
+        return (
+            None,
+            FAIL,
+            f"complete={len(complete)} of {len(rows)} recordings name no bytes",
         )
-        if state == "complete":
-            return ident
-        if state not in ("running", ""):
-            return None
-        if time.monotonic() >= deadline:
-            return None
-        time.sleep(2)
+    failed = [row for row in rows if row.get("state") == "failed"]
+    if failed:
+        return (
+            None,
+            FAIL,
+            (
+                f"the desktop recorder left failed={len(failed)} of "
+                f"{len(rows)} recordings and no complete one"
+            ),
+        )
+    return (
+        None,
+        BLOCKED,
+        f"none of this host's {len(rows)} recordings is complete yet",
+    )
 
 
 def hold_run(proof: Proof, label: str, agent: str, *arguments: str) -> str:
@@ -2489,11 +2735,16 @@ def stop_verdict(
     )
 
 
-def stop_runs(proof: Proof, label: str, runs: list[str], what: str) -> None:
+def stop_runs(
+    proof: Proof, label: str, runs: list[str], what: str, *, step: str = "12"
+) -> list[str]:
     """Stop every run named here, wait for each to settle, and report the
-    outcome as a check of its own."""
+    outcome as a check of its own. The answer is every run that is still
+    live: a stop the service refused, and a run whose worker never settled.
+    Nothing may remove the files of one of those, because its worker can
+    still be writing to them."""
     if not runs:
-        return
+        return []
     host = proof.host
     refused: list[str] = []
     unsettled: list[str] = []
@@ -2507,9 +2758,10 @@ def stop_runs(proof: Proof, label: str, runs: list[str], what: str) -> None:
         except HostError:
             unsettled.append(run_id)
     proof.check(
-        f"12: every run of {what} is stopped and settled",
+        f"{step}: every run of {what} is stopped and settled",
         *stop_verdict(runs, refused, unsettled),
     )
+    return sorted({*unsettled, *(entry.partition(":")[0] for entry in refused)})
 
 
 def finish_proof_runs(proof: Proof) -> None:
@@ -2520,6 +2772,12 @@ def finish_proof_runs(proof: Proof) -> None:
     removal is read back. The store keeps the row that named the directory:
     there is no command that removes a run, and a settled row names no work.
 
+    A run that would not stop keeps its directory. Its worker can still be
+    writing to that directory, and a worker whose files are pulled out from
+    under it is a second failure on top of the stop that did not take. The
+    claim fails and names the directory, so the person reading --out knows
+    what is still on the host and which run it belongs to.
+
     This runs however the mode ends, so a step that raised leaves no worker
     on the host and no recording on its disk.
     """
@@ -2529,19 +2787,22 @@ def finish_proof_runs(proof: Proof) -> None:
     except HostError as error:
         proof.check("12: every run this proof created is stopped", False, str(error))
         return
-    stop_runs(
+    live = stop_runs(
         proof,
         "3e-cleanup-stop",
         live_runs(rows, proof.runs),
         "the mode's own, at the end",
     )
-    paths = [f"{RUNS_DIR}/{run}" for run in proof.runs if RUN_ID_RE.fullmatch(run)]
-    if not paths:
+    mine = [run for run in proof.runs if RUN_ID_RE.fullmatch(run)]
+    kept = sorted(f"{RUNS_DIR}/{run}" for run in mine if run in live)
+    paths = [f"{RUNS_DIR}/{run}" for run in mine if run not in live]
+    if not mine:
         return
-    host.sh(
-        "3e-cleanup-remove",
-        "\n".join(f"rm -rf -- {shlex.quote(path)}" for path in paths),
-    )
+    if paths:
+        host.sh(
+            "3e-cleanup-remove",
+            "\n".join(f"rm -rf -- {shlex.quote(path)}" for path in paths),
+        )
     left = sorted(
         path
         for path, info in owners(host, "3e-cleanup-left", paths).items()
@@ -2549,8 +2810,8 @@ def finish_proof_runs(proof: Proof) -> None:
     )
     proof.check(
         "12: every run directory this proof made is removed",
-        not left,
-        f"directories={len(paths)} left={left}",
+        not left and not kept,
+        f"directories={len(paths)} left={left} kept_live={kept}",
     )
 
 
@@ -2912,7 +3173,7 @@ ARTIFACT_CLAIMS = (
     "8: the bytes the byte route serves match the digest the row holds",
     "8: a token for another repository is refused 403 on both routes",
     "8: the desktop's recording pages show nothing of the run",
-    "8: a desktop recording of the same session is listed and served",
+    "8: a recording of the desktop's own is listed and its bytes are served",
 )
 # What the GUI step proves, named here so a host with no screen configured
 # reports every one of them BLOCKED rather than silently proving none.
@@ -3161,22 +3422,28 @@ def check_3e_artifacts(
             ARTIFACT_CLAIMS[6],
             "no --other-repo-token-file",
         )
-    control = control_recording(host, "3e-control")
-    if control is None:
+    chosen, verdict, reason = control_choice(recordings(host, "3e-recordings"))
+    if chosen is None:
         for name in (
             ARTIFACT_CLAIMS[7],
             ARTIFACT_CLAIMS[8],
         ):
-            proof.blocked(name, "this host made no desktop recording to pair with")
+            # A host that records nothing is a prerequisite this proof may not
+            # install; a recorder that left failures is a regression.
+            if verdict == BLOCKED:
+                proof.blocked(name, reason)
+            else:
+                proof.check(name, False, reason)
         return
+    control = str(chosen.get("id") or "")
     listings = {
         page: web_page(host, f"3e-web-{index}", accounts, page)
         for index, page in enumerate(WEB_LISTINGS)
     }
-    run_bytes = web_page(
+    run_bytes = web_bytes(
         host, "3e-web-run-bytes", accounts, WEB_VIDEO.format(ident=artifact_id)
     )
-    control_bytes = web_page(
+    control_bytes = web_bytes(
         host, "3e-web-control-bytes", accounts, WEB_VIDEO.format(ident=control)
     )
     proof.check(
@@ -3185,7 +3452,9 @@ def check_3e_artifacts(
     )
     proof.check(
         ARTIFACT_CLAIMS[8],
-        *web_control_verdict(listings, control_bytes, control),
+        *web_control_verdict(
+            listings, control_bytes, control, str(chosen.get("sha256") or "")
+        ),
     )
 
 
@@ -3230,17 +3499,30 @@ def wait_turn_end(host: Host, label: str, run_id: str) -> list[dict[str, object]
         time.sleep(2)
 
 
-def check_3e_recovery(proof: Proof, fixtures: list[str]) -> None:
+def check_3e_recovery(
+    proof: Proof, fixtures: list[str], *, restart_allowed: bool
+) -> None:
     """9. A daemon restart with two runs live, one of them with a screen. Both
     settle interrupted with a snapshot git itself verifies, both scopes are
     gone, the recorder unit is gone with its artifact row failed, the display
     the GUI run held is released, the desktop's display is untouched, and each
-    run's resume runs a turn."""
+    run's resume runs a turn.
+
+    The restart is the whole host's, so it is behind the operator's flag and
+    nothing here is created without it."""
     host = proof.host
     if len(fixtures) < 2:
         for name in RECOVERY_CLAIMS:
             proof.blocked(
                 name, f"needs two agents on the fixture, found {len(fixtures)}"
+            )
+        return
+    if not restart_allowed:
+        for name in RECOVERY_CLAIMS:
+            proof.blocked(
+                name,
+                f"{RESTART_FLAG} was not passed: a restart settles every "
+                "active run on this host, whoever created it",
             )
         return
     desktop_before = desktop_state(host, "3e-recovery-desktop-before")
@@ -3276,17 +3558,11 @@ def check_3e_recovery(proof: Proof, fixtures: list[str]) -> None:
         for index, run_id in enumerate(started):
             wait_held(host, f"3e-recovery-held-{index}", run_id)
             turns = turn_rows(host, f"3e-recovery-turns-{index}", run_id)
-            if turns:
-                scopes[run_id] = str(turns[-1].get("scope_unit"))
-        rows = run_rows(host, "3e-recovery-active")
-        owned, detail = foreign_runs_verdict(rows, proof.runs)
-        if not owned:
-            # The daemon settles every active run at its next start, so a
-            # restart here would interrupt work this proof knows nothing
-            # about. Nothing is proved and nothing is ordered.
-            for name in RECOVERY_CLAIMS:
-                proof.blocked(name, f"no restart was ordered: {detail}")
-            return
+            # Every run that was live gets an entry, so the drainage readback
+            # names each of them. A held worker whose turn named no scope is
+            # a scope this proof cannot read, not a scope that has drained.
+            scopes[run_id] = str(turns[-1].get("scope_unit") or "") if turns else ""
+        rows = run_rows(host, "3e-recovery-rows")
         display = rows.get(str(gui_run), {}).get("display")
         before_displays = dir_names(
             host, "3e-recovery-displays-before", DISPLAY_RECORDS
@@ -3296,6 +3572,17 @@ def check_3e_recovery(proof: Proof, fixtures: list[str]) -> None:
             for index, run_id in enumerate(started)
         }
 
+        # The last thing read before the restart: the daemon settles every
+        # active run at its next start, so a restart here would interrupt work
+        # this proof knows nothing about. Nothing is proved and nothing is
+        # ordered.
+        blocked = restart_refusal(
+            proof, "3e-recovery-active", proof.runs, restart_allowed
+        )
+        if blocked is not None:
+            for name in RECOVERY_CLAIMS:
+                proof.blocked(name, blocked)
+            return
         host.sh("3e-recovery-restart", f"systemctl restart {SERVICE}")
         settled = {
             run_id: wait_settled(host, f"3e-recovery-settled-{index}", run_id)
@@ -3310,8 +3597,10 @@ def check_3e_recovery(proof: Proof, fixtures: list[str]) -> None:
                 )
             except HostError as error:
                 snapshots[run_id] = {"fsck": str(error), "revision_sha": ""}
+        # A scope with no name is not asked after: `systemctl is-active ''`
+        # reads nothing, and the verdict calls a run with no answer unread.
         live = {
-            run: unit_state(host, f"3e-recovery-scope-{run}", unit)
+            run: unit_state(host, f"3e-recovery-scope-{run}", unit) if unit else ""
             for run, unit in scopes.items()
         }
         recorders = (
@@ -3337,9 +3626,13 @@ def check_3e_recovery(proof: Proof, fixtures: list[str]) -> None:
         else:
             # A GUI run that recorded nothing is a recorder regression, which
             # is the thing this claim exists to catch, so a missing row fails.
+            # The unit's state has to be one systemd printed: an artifact row
+            # that named no unit is a state nothing was read from, and `not
+            # active` is true of that as much as of a recorder that is gone.
             proof.check(
                 RECOVERY_CLAIMS[1],
                 bool(recorders)
+                and recorder in SYSTEMCTL_STATES
                 and not is_active(recorder)
                 and artifact_state == "failed",
                 f"rows={len(recorders)} recorder={recorder!r} "
@@ -3409,13 +3702,11 @@ def _preserved(host: Host, label: str) -> dict[str, object]:
     listening socket, the contents and the active state of every unit in
     romper's unit directory, the packages installed and the packages romper
     recorded as its own, the Serve configuration, the firewall's own tables,
-    what the two tailnet doors answer, and the desktop's display."""
-    units = unit_digests(host, f"{label}-units")
-    states = unit_states(host, f"{label}-unit-states")
+    what the two tailnet doors answer, and the desktop's display. The unit
+    directory is `unit_snapshot`'s two fields."""
     return {
         "listeners": listeners(host, f"{label}-listeners"),
-        "units": units,
-        "unit_states": {name: states.get(name, "not-loaded") for name in units},
+        **unit_snapshot(host, label),
         "packages": sorted(installed_packages(host, f"{label}-dpkg")),
         "recorded_packages": sorted(
             ledger_lines(host, f"{label}-packages", PACKAGE_LEDGER)
@@ -3617,6 +3908,7 @@ def check_slice3e(
     tokens: dict[str, str],
     unrelated: str | None,
     real_adapter: str | None,
+    restart_allowed: bool,
 ) -> None:
     """Steps 2 and 5 to 10 of the Level 3 plan, with steps 3 and 4 for the one
     adapter the environment names. Every check that needs a live worker runs on
@@ -3630,6 +3922,7 @@ def check_slice3e(
             tokens=tokens,
             unrelated=unrelated,
             real_adapter=real_adapter,
+            restart_allowed=restart_allowed,
         )
     finally:
         # Every create of this mode is under this one guard: a step that
@@ -3646,6 +3939,7 @@ def _slice3e_steps(
     tokens: dict[str, str],
     unrelated: str | None,
     real_adapter: str | None,
+    restart_allowed: bool,
 ) -> None:
     _step(proof, "2: the setup readback", lambda: check_3e_setup(proof, accounts))
     listed = _step(
@@ -3668,7 +3962,7 @@ def _slice3e_steps(
     _step(
         proof,
         "9: a restart with live runs",
-        lambda: check_3e_recovery(proof, fixtures),
+        lambda: check_3e_recovery(proof, fixtures, restart_allowed=restart_allowed),
     )
     if real_adapter:
         _step(
@@ -3722,6 +4016,15 @@ def main(argv: list[str] | None = None) -> int:
         help="run 3E's scheduler, discovery, display and artifact checks",
     )
     parser.add_argument(
+        RESTART_FLAG,
+        action="store_true",
+        dest="restart_allowed",
+        help="let this proof restart and kill the run service, which settles "
+        "every active run on the host, whoever created it. Pass it only after "
+        "making sure nobody else is using this host's run service; without it "
+        "every step that would interrupt the service reports BLOCKED",
+    )
+    parser.add_argument(
         "--token-file",
         help="root-only file on the host holding a run token with runs:read "
         "and the proof repositories, for the checks a bearer is needed for",
@@ -3768,26 +4071,32 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 unrelated=parsed.unrelated_scope,
                 real_adapter=os.environ.get(REAL_ADAPTER_ENV),
+                restart_allowed=parsed.restart_allowed,
             )
         else:
             check_completed_run(proof, accounts)
             check_live_worker(proof, accounts)
             check_sandbox_probe(proof)
-            check_restart_and_crash(proof, parsed.unrelated_scope)
+            check_restart_and_crash(
+                proof,
+                parsed.unrelated_scope,
+                restart_allowed=parsed.restart_allowed,
+            )
     except HostError as error:
         proof.check("the proof ran to its end", False, str(error))
+    # Stdout carries one line per check, its verdict and its name, and this
+    # one word at the end. Every count and every list of names a summary
+    # could print is already in those lines, and the whole run's evidence,
+    # details included, is under --out.
     failed = proof.failed()
     unproven = proof.unproven()
-    passed = len(proof.results) - len(failed) - len(unproven)
-    print(f"{passed} of {len(proof.results)} checks passed")
-    if unproven:
-        print("blocked: " + ", ".join(unproven))
     if failed:
-        print("failed: " + ", ".join(failed))
+        print("verdict: FAIL")
         return 1
     if unproven:
         print("verdict: INCONCLUSIVE")
         return 2
+    print("verdict: PASS")
     return 0
 
 
