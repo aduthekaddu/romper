@@ -39,7 +39,13 @@ def inspect_worker(pid, prompt_file):
 def main():
     prompt_file, session = sys.argv[1:3]
     prompt = Path(prompt_file).read_bytes()
-    emit("session", id=session or "ndjson-session-42")
+    if prompt != b"late session":
+        emit(
+            "session",
+            id="different-id"
+            if prompt == b"different session"
+            else session or "ndjson-session-42",
+        )
     if prompt == b"malformed":
         print("{not valid JSON}", flush=True)
         return
@@ -72,6 +78,8 @@ def main():
             time.sleep(0.05)
     Path("answer.txt").write_text("NDJSON snapshot\n")
     emit("message", text="NDJSON answer")
+    if prompt == b"late session":
+        emit("session", id="ndjson-session-42")
     emit("done", outcome="completed")
 
 

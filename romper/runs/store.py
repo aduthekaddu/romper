@@ -918,6 +918,23 @@ def _parsed_thread_id(value: object) -> str | None:
     return text
 
 
+def _record_thread_id(
+    conn: sqlite3.Connection, *, run_id: str, turn_id: int, thread_id: str
+) -> None:
+    if not valid_thread_id(thread_id):
+        raise RunError("worker_protocol_error", "worker thread id is invalid")
+    conn.execute(
+        """
+        UPDATE runs SET adapter_thread_id = ?
+        WHERE run_id = ? AND adapter_thread_id IS NULL AND EXISTS (
+            SELECT 1 FROM turns WHERE turn_id = ? AND run_id = runs.run_id
+                AND state IN ('running', 'interrupting')
+        )
+        """,
+        (thread_id, run_id, turn_id),
+    )
+
+
 def _unsupported(run_id: str, state: object) -> RunError:
     return RunError(
         "store_unavailable",
@@ -2618,12 +2635,10 @@ class RunStore:
     ) -> dict[str, object]:
         """The worker accepted this turn's input.
 
-        A thread id reaches the store here, not at the reply that opened the
-        thread: a stored id always names a thread that accepted a turn, so a
-        resume of it has a rollout to find.
+        A thread id reaches the store only after this point. A stored id
+        always names a thread that accepted a turn, so a resume has a rollout
+        to find.
         """
-        if thread_id is not None and not valid_thread_id(thread_id):
-            raise RunError("worker_protocol_error", "worker thread id is invalid")
         with self._write_tx() as conn:
             view = _read_view(conn, run_id)
             outcome = transitions.apply(view, transitions.TurnStarted(turn_id=turn_id))
@@ -2664,17 +2679,18 @@ class RunStore:
                 host=self._host,
             )
             if thread_id is not None:
-                # Only the first turn that a thread accepted writes the id; a
-                # later turn of the same thread leaves the stored one alone.
-                conn.execute(
-                    "UPDATE runs SET adapter_thread_id = ? "
-                    "WHERE run_id = ? AND adapter_thread_id IS NULL",
-                    (thread_id, run_id),
+                _record_thread_id(
+                    conn, run_id=run_id, turn_id=turn_id, thread_id=thread_id
                 )
             row = conn.execute(
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
             return _serialize_run(row)
+
+    def record_thread_id(self, *, run_id: str, turn_id: int, thread_id: str) -> None:
+        """Keep the first ID when the worker reports it after the turn started."""
+        with self._write_tx() as conn:
+            _record_thread_id(conn, run_id=run_id, turn_id=turn_id, thread_id=thread_id)
 
     def request_steer(
         self,
@@ -3677,14 +3693,14 @@ class RunStore:
         )
 
     def show_run(
-        self, run_id: str, *, queue_config: RunsConfig | None = None
+        self, run_id: str, *, load_queue_config: Callable[[], RunsConfig] | None = None
     ) -> dict[str, object]:
         row, turns, events, queue = self._read_run(
             run_id,
             after_seq=0,
             limit=None,
             with_turns=True,
-            queue_config=queue_config,
+            load_queue_config=load_queue_config,
         )
         result = {
             **_serialize_run(row),
@@ -3731,7 +3747,7 @@ class RunStore:
         after_seq: int,
         limit: int | None,
         with_turns: bool,
-        queue_config: RunsConfig | None = None,
+        load_queue_config: Callable[[], RunsConfig] | None = None,
     ) -> tuple[
         sqlite3.Row,
         list[dict[str, object]],
@@ -3740,7 +3756,7 @@ class RunStore:
     ]:
         """Read the run's row, its events after after_seq in seq order, at
         most limit of them, with `with_turns` its turns and their steers, and
-        with `queue_config` where a queued run waits, in one read transaction.
+        with `load_queue_config` where a queued run waits, in one read transaction.
 
         A caller that answers with events alone asks for no turn: a stream
         reads a page on every tick, so reading every turn and every steer of
@@ -3754,8 +3770,8 @@ class RunStore:
                 if row is None:
                     raise RunError("run_not_found", "run was not found")
                 queue = (
-                    _queue_status(conn, run_id, queue_config)
-                    if queue_config is not None and row["state"] == "queued"
+                    _queue_status(conn, run_id, load_queue_config())
+                    if load_queue_config is not None and row["state"] == "queued"
                     else None
                 )
                 turn_rows = (

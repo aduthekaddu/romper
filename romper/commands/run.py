@@ -1056,12 +1056,14 @@ def run(args: argparse.Namespace) -> int:
                 raise RunError("invalid_run_id", "run id is invalid")
             layout = _open_layout(args)
             if args.json:
-                config = (
-                    RunsConfig(repos={}, sandbox=None)
-                    if args.local_root is not None and args.config is None
-                    else _load_config(args, layout)
+                result = RunStore(layout).show_run(
+                    args.run_id,
+                    load_queue_config=lambda: (
+                        RunsConfig(repos={}, sandbox=None)
+                        if args.local_root is not None and args.config is None
+                        else _load_config(args, layout)
+                    ),
                 )
-                result = RunStore(layout).show_run(args.run_id, queue_config=config)
             else:
                 result = LocalRunManager(layout).show(args.run_id)
             return _emit_result(result, as_json=args.json)

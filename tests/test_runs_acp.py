@@ -1,0 +1,68 @@
+"""ACP turn timing with a scripted peer and a controlled clock."""
+
+from collections import deque
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from romper.runs import RunError
+from romper.runs.adapters import Interrupt, acp
+from romper.runs.transitions import Control, TurnOutcome
+
+
+@pytest.mark.parametrize(
+    ("reply_at", "reason", "expected"),
+    [
+        (51, "end_turn", TurnOutcome.COMPLETED),
+        (71, "cancelled", TurnOutcome.TURN_TIMEOUT),
+    ],
+)
+def test_acp_quiet_turn_obeys_the_configured_timeout(
+    monkeypatch, reply_at, reason, expected
+):
+    clock = 0.0
+    replies = deque(
+        [
+            (0, {"id": 1, "result": {"protocolVersion": 1}}),
+            (0, {"id": 2, "result": {"sessionId": "test-session"}}),
+            (reply_at, {"id": 3, "result": {"stopReason": reason}}),
+        ]
+    )
+
+    def read_frame(deadline, *, on_poll):
+        nonlocal clock
+        arrival, frame = replies[0]
+        while clock < min(arrival, deadline):
+            if on_poll():
+                return None
+            clock += 1
+        if clock >= deadline:
+            raise RunError("worker_timeout", "worker timed out")
+        replies.popleft()
+        return None if on_poll() else frame
+
+    monkeypatch.setattr(acp, "time", SimpleNamespace(monotonic=lambda: clock))
+    session = object.__new__(acp.AcpSession)
+    session.thread_id = None
+    session.writer = Mock()
+    session.reader = SimpleNamespace(read_frame=read_frame)
+
+    assert (
+        session.run_turn(
+            prompt="Synthetic slow turn",
+            on_event=Mock(),
+            on_started=Mock(),
+            on_request=Mock(),
+            on_usage=Mock(),
+            read_control=lambda: (Control.RUN, None),
+            check_egress=None,
+            should_abandon=None,
+            claim_steer=None,
+            on_steer=Mock(),
+            interrupt=Interrupt.PROTOCOL,
+            idle_timeout=None,
+            turn_timeout=60,
+        )
+        is expected
+    )
