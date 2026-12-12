@@ -599,10 +599,12 @@ def test_account_probe_refuses_a_read_without_a_field_the_login_names(
     report = _report(result)
     assert report["credential"] == "account"
     assert report["reasons"] == ["handshake_failed"], _output(result)
-    assert missing in result.stdout
     assert [frame["method"] for frame in _reports(log)[0]["frames"]][-1] == (
         "account/read"
     )
+    # The operator reads which field the reply left out; the codes alone are
+    # what `--json` carries.
+    assert missing in _run_agents(root, no_uid_switch=True).stdout
 
 
 def test_a_login_signs_in_whatever_worker_the_runs_use(
