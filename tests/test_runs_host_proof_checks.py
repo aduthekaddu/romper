@@ -7,6 +7,7 @@ report, or on a unit that is not running, proves nothing on the host either.
 """
 
 import json
+import sqlite3
 import tempfile
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from runs_host_proof import (
     RUN_DISPLAY_TEMPLATE,
     RUN_PUBLISHED_PORT,
     RUN_RESERVED_PORT,
+    RUN_ROW_SQL,
     RUN_SERVE_TARGET,
     RUNS_PACKAGES,
     UNIT_DIR,
@@ -67,6 +69,11 @@ from runs_host_proof import (
     version_verdict,
     web_denial_verdict,
 )
+
+from romper.runs import AgentConfig, RunsConfig
+from romper.runs.audit import digest_text
+from romper.runs.layout import WORKTREE, RunsLayout
+from romper.runs.store import RunStore
 
 TAILNET = ["100.64.0.1", "fd7a:115c::1"]
 PUBLISHED = [
@@ -540,11 +547,19 @@ def test_packages_verdict_passes_a_recorded_installed_set() -> None:
     assert packages_verdict(recorded, [*recorded, "curl"])[0] is True
 
 
+def test_packages_verdict_passes_a_package_installed_before_romper() -> None:
+    """`apt_install` records the packages it installed and no others, so on a
+    host that already had `git` the ledger names no `git` and the host is
+    healthy. Requiring the ledger to name every declared package would fail
+    such a host and would read romper's ownership rule backwards."""
+    preinstalled = ["git", "libatomic1"]
+    recorded = [name for name in RUNS_PACKAGES if name not in preinstalled]
+    assert packages_verdict(recorded, [*RUNS_PACKAGES, "curl"])[0] is True
+
+
 @pytest.mark.parametrize(
     ("recorded", "installed"),
     [
-        # A declared package romper never recorded as its own.
-        (["bubblewrap"], [*RUNS_PACKAGES]),
         # A declared package recorded and not installed.
         ([*RUNS_PACKAGES], [name for name in RUNS_PACKAGES if name != "bubblewrap"]),
         # A package romper recorded that this host does not have.
@@ -1022,6 +1037,45 @@ def test_foreign_runs_verdict_fails_an_active_run_the_proof_did_not_create(
     assert foreign_runs_verdict(rows, ["a"])[0] is False
 
 
+def test_the_run_row_readback_answers_every_field_a_3e_check_reads(
+    tmp_path: Path,
+) -> None:
+    """The readback against a real store, because a fabricated row cannot show
+    a column the SQL never asked for. The scheduler check reads the worktree
+    of each run that held a slot, and the screen check reads the display and
+    its generation, so every one of those fields has to come back from the
+    database romper itself built."""
+    root = tmp_path / "local"
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    layout = RunsLayout.local(root)
+    runs = RunStore(
+        layout,
+        scheduler=RunsConfig(
+            repos={}, sandbox=None, agents={"codex": AgentConfig("codex")}
+        ),
+    )
+    runs.prepare_store()
+    worktree = str(layout.run_dir("hostproofrun") / WORKTREE)
+    runs.create_run(
+        run_id="hostproofrun",
+        repo="scratch",
+        agent="codex",
+        worktree=worktree,
+        base_sha="0" * 40,
+        created_at="2026-01-01T00:00:00+00:00",
+        prompt_digest=digest_text("a prompt this test never runs"),
+    )
+    uri = f"file:{layout.database}?mode=ro"
+    with sqlite3.connect(uri, uri=True) as conn:
+        conn.row_factory = sqlite3.Row
+        row = dict(conn.execute(RUN_ROW_SQL).fetchone())
+    assert row["worktree"] == worktree
+    assert row["state"] == "queued"
+    for field in ("run_id", "repo", "agent", "snapshot_status", "gui", "display"):
+        assert field in row
+
+
 def test_live_runs_names_the_proofs_own_runs_that_are_still_active() -> None:
     rows = {
         "a": {**RUN_ROW, "run_id": "a", "state": "running"},
@@ -1172,16 +1226,37 @@ def test_version_verdict_reads_only_the_build_the_catalog_pins(
     assert version_verdict(shown, pinned)[0] is passed
 
 
-def test_usage_rows_verdict_reads_a_declared_frame_and_an_honest_gap() -> None:
-    row = {"machine": "host", "agent": "codex", "event_id": "x", "model": "gpt"}
-    assert usage_rows_verdict([row], "codex", "protocol")[0] is True
-    assert usage_rows_verdict([], "codex", "none")[0] is True
+def usage_row(event_id: str) -> dict[str, object]:
+    """One ledger row, with the columns the usage readback selects."""
+    return {
+        "machine": "host",
+        "agent": "codex",
+        "event_id": event_id,
+        "model": "gpt",
+    }
+
+
+def test_usage_rows_verdict_reads_one_row_for_each_turn_that_ran() -> None:
+    """A real adapter step drives two turns on one run, a create and a resume,
+    and reads the ledger for both. One row for each turn is the pass; one row
+    for two turns is a turn whose spend nothing recorded."""
+    turns = ["event-1", "event-2"]
+    rows = [usage_row(event) for event in turns]
+    assert usage_rows_verdict(rows, "codex", "protocol", turns)[0] is True
+    assert usage_rows_verdict([], "codex", "none", turns)[0] is True
+    # One row for two turns, which is the shape a host really answers with.
+    assert usage_rows_verdict(rows[:1], "codex", "protocol", turns)[0] is False
     # A row the ledger does not hold for an adapter that promised one.
-    assert usage_rows_verdict([], "codex", "protocol")[0] is False
-    # Two rows for one turn would double-count the spend.
-    assert usage_rows_verdict([row, row], "codex", "protocol")[0] is False
+    assert usage_rows_verdict([], "codex", "protocol", turns)[0] is False
+    # The same turn counted twice would double its spend.
+    assert (
+        usage_rows_verdict([rows[0], rows[0]], "codex", "protocol", turns[:1])[0]
+        is False
+    )
     # A row for an adapter that declared no frame is a number nothing read.
-    assert usage_rows_verdict([row], "codex", "none")[0] is False
+    assert usage_rows_verdict(rows, "codex", "none", turns)[0] is False
+    # No turn ran, so the ledger proves nothing either way.
+    assert usage_rows_verdict([], "codex", "protocol", [])[0] is False
 
 
 def test_fixture_agents_names_only_ready_rows_on_the_bundled_worker() -> None:

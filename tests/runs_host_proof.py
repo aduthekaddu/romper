@@ -1393,17 +1393,23 @@ def unit_recorded_verdict(
 def packages_verdict(
     recorded: list[str], installed: list[str], declared: tuple[str, ...] = RUNS_PACKAGES
 ) -> tuple[bool, str]:
-    """2. Every package the run work declares is recorded as romper's and is
-    installed on this host, and every package romper recorded is installed. The
-    run display declares none: its X server is the one the desktop step already
-    installs, so a screen adds no package."""
-    unrecorded = sorted(set(declared) - set(recorded))
+    """2. Every package the run work declares is installed on this host, and
+    every package romper recorded as its own is installed. The run display
+    declares none: its X server is the one the desktop step already installs,
+    so a screen adds no package.
+
+    A declared package the ledger does not name was on the host before setup
+    ran: `apt_install` installs what is missing and records that alone
+    (`remote/lib.sh`), which is what lets uninstall keep a package it did not
+    add. So requiring the ledger to name every declared package would fail a
+    healthy host; the count is in the detail instead."""
     absent = sorted(set(declared) - set(installed))
     recorded_absent = sorted(set(recorded) - set(installed))
-    passed = not unrecorded and not absent and not recorded_absent
+    preinstalled = sorted(set(declared) - set(recorded))
+    passed = not absent and not recorded_absent
     return passed, (
-        f"unrecorded={unrecorded} not-installed={absent} "
-        f"recorded-but-absent={recorded_absent}"
+        f"not-installed={absent} recorded-but-absent={recorded_absent} "
+        f"preinstalled={preinstalled}"
     )
 
 
@@ -1728,31 +1734,46 @@ def version_verdict(shown: str, pinned: str) -> tuple[bool, str]:
 
 
 def usage_rows_verdict(
-    rows: list[dict[str, object]], agent: str, declared: str
+    rows: list[dict[str, object]], agent: str, declared: str, turns: list[str]
 ) -> tuple[bool, str]:
-    """4. A real turn's usage: a row in the ledger for exactly this turn when
+    """4. A real adapter's usage: one ledger row for each turn that ran when
     the adapter declares a usage frame, and no row at all when it declares
     none. A guessed number is worse than an honest gap, so `usage=none` is a
-    pass only when the row says so."""
+    pass only when the row says so.
+
+    The step drives more than one turn on the run it reads, a create and a
+    resume, so the claim is a row for each of them and not a row in total: one
+    row for two turns is a turn whose spend nothing recorded."""
     counted = [row for row in rows if row.get("agent") == agent]
+    found = {str(row.get("event_id")) for row in counted}
     if declared == "none":
-        return (not counted), f"declared=none rows={len(counted)}"
-    return (len(counted) == 1), f"declared={declared!r} rows={len(counted)}"
+        return (not counted), f"declared=none turns={len(turns)} rows={len(counted)}"
+    matched = bool(turns) and found == set(turns) and len(counted) == len(turns)
+    return matched, (
+        f"declared={declared!r} turns={len(turns)} rows={len(counted)} "
+        f"matched={matched}"
+    )
 
 
 # The 3E readbacks. Each asks the host one question through a path romper's own
 # code did not write: the store opened read only, `stat`, `systemctl show`,
 # `dpkg-query`, `git` on the runtime tree, and `curl` on the service's socket.
 
+# Every field of a run row the 3E checks read, in one statement, so the
+# readback and the checks cannot disagree about what the store returned.
+# `tests/test_runs_host_proof_checks.py` runs this against a store romper
+# itself built, which is what says the column names are real.
+RUN_ROW_SQL = (
+    "SELECT run_id, repo, agent, state, snapshot_status, worker, gui,"
+    " display, display_generation, worktree FROM runs"
+)
+
 RUN_ROWS = """
 import json, sqlite3
 uri = "file:{db}?mode=ro"
 conn = sqlite3.connect(uri, uri=True)
 conn.row_factory = sqlite3.Row
-rows = conn.execute(
-    "SELECT run_id, repo, agent, state, snapshot_status, worker, gui, display,"
-    " display_generation FROM runs"
-).fetchall()
+rows = conn.execute({sql!r}).fetchall()
 print(json.dumps({{row["run_id"]: dict(row) for row in rows}}))
 """
 
@@ -1833,7 +1854,9 @@ print(json.dumps(sorted(installed)))
 
 def run_rows(host: Host, label: str) -> dict[str, dict[str, object]]:
     """Every run row this host holds, out of the store opened read only."""
-    answer = host.py(label, RUN_ROWS.format(db=f"{RUNS_DIR}/runs.sqlite3"))
+    answer = host.py(
+        label, RUN_ROWS.format(db=f"{RUNS_DIR}/runs.sqlite3", sql=RUN_ROW_SQL)
+    )
     assert isinstance(answer, dict)
     return {str(run): dict(row) for run, row in answer.items()}
 
@@ -2948,7 +2971,7 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
     proof.check(
         claims[4],
         *usage_rows_verdict(
-            usage_rows(host, f"3e-real-usage-{key}", ids), key, declared
+            usage_rows(host, f"3e-real-usage-{key}", ids), key, declared, ids
         ),
     )
 
