@@ -240,3 +240,65 @@ def test_host_keeps_only_a_failed_commands_stderr_privately(
     kept = list(tmp_path.iterdir())
     assert [path.read_bytes() for path in kept] == [b"refused"]
     assert kept[0].stat().st_mode & 0o777 == 0o600
+
+
+class FakeService:
+    """One transport's view of a fake run service: a run per create, whose
+    state follows the last write, and a fixed answer for every read."""
+
+    STATES = {
+        "create": "running",
+        "steer": "running",
+        "message": "running",
+        "resume": "running",
+        "interrupt": "interrupted",
+        "stop": "stopped",
+    }
+
+    def __init__(self, name, *, odd=None):
+        self.name = name
+        self.odd = odd
+        self.calls = []
+        self.state = {}
+
+    def call(self, step, fields):
+        import runs_smoke
+
+        self.calls.append(step)
+        run_id = fields.get("run_id") or f"{self.name}-{len(self.state)}"
+        if step in self.STATES:
+            self.state[run_id] = self.STATES[step]
+        body = {
+            "run_id": run_id,
+            "state": self.state.get(run_id, "completed"),
+            "created_at": f"{self.name}-moment",
+            "turn": {"seq": 1, "state": "running"},
+        }
+        if step == "create":
+            body["replayed"] = False
+        if step == self.odd:
+            body["turn"] = {"seq": 2, "state": "running"}
+        return runs_smoke.Answer(201 if step == "create" else 200, body)
+
+
+@pytest.mark.parametrize("odd", [None, "steer", "diff"])
+def test_rest_and_mcp_results_are_compared_not_just_called(odd):
+    import runs_smoke
+
+    rest, mcp = FakeService("rest"), FakeService("mcp", odd=odd)
+    report = runs_smoke.Report()
+
+    runs_smoke.dual_drive(rest, mcp, report)
+
+    paired = {step.name for step in runs_smoke.STEPS if step.tools}
+    assert set(rest.calls) == set(mcp.calls) == paired
+    verdicts = {check.name: check.verdict for check in report.checks}
+    assert set(verdicts) == {f"parity {name}" for name in paired}
+    # Every call answered; only the comparison can tell the odd answer apart.
+    assert verdicts == {
+        f"parity {name}": runs_smoke.Verdict.FAIL
+        if name == odd
+        else runs_smoke.Verdict.PASS
+        for name in paired
+    }
+    assert report.passed() is (odd is None)
