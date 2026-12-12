@@ -760,7 +760,7 @@ def _steer_of(view: RunView, seq: int) -> SteerView | None:
 
 def _request_steer(view: RunView) -> Outcome | Refusal:
     """More input for the turn that runs, held until the driver claims it."""
-    if view.capabilities is not None and view.capabilities.steer is Steer.NONE:
+    if view.capabilities is None or view.capabilities.steer is Steer.NONE:
         return Refusal("steer_unsupported", "the run's adapter does not support steer")
     if view.state in (RunState.QUEUED, RunState.STARTING):
         return Refusal("steer_unavailable", "run has no running turn to steer")
