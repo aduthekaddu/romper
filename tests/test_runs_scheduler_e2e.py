@@ -212,3 +212,25 @@ def test_stopping_run_still_holds_its_slot(
     assert json.loads(stopped.stdout)["state"] == "stopped"
     _complete(runs_env, waiting)
     _complete(runs_env, other)
+
+
+def test_show_of_completed_run_needs_no_scheduler_config(runs_env, run_daemon):
+    _start(run_daemon, runs_env)
+    run_id = _gated_run(runs_env)
+    _complete(runs_env, run_id)
+    runs_env.config_path.write_text("[runs\n")
+
+    result = runs_env.run_cli(
+        "run",
+        "show",
+        run_id,
+        "--json",
+        "--local-root",
+        str(runs_env.local_root),
+        "--config",
+        str(runs_env.config_path),
+    )
+    assert result.returncode == 0, _cli_output(result)
+    shown = json.loads(result.stdout)
+    assert shown["state"] == "completed"
+    assert "queue" not in shown

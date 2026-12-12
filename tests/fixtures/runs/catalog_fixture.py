@@ -96,6 +96,9 @@ def ndjson(row):
         assert user["message"]["content"][0]["text"] == "catalog turn"
         emit(type="system", subtype="init", session_id=SESSION)
         emit(type="assistant", message={"content": [{"type": "text", "text": answer}]})
+        if Path("fixture-gate.txt").exists():
+            steer = json.loads(sys.stdin.readline())
+            emit(type="assistant", message=steer["message"])
         emit(type="usage", total=3)
         emit(type="usage", total=5)
         emit(type="result", subtype="success")

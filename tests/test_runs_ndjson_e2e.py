@@ -103,14 +103,25 @@ def test_prompt_never_appears_in_the_worker_command_line(oneshot_env):
     assert record["prompt_locations"] == [False, False, True]
 
 
-def test_oneshot_resume_passes_the_stored_session_key(oneshot_env):
-    run_id = _create(oneshot_env, "first", "--wait")
+@pytest.mark.parametrize("prompt", ["first", "late session"])
+def test_oneshot_resume_passes_the_stored_session_key(oneshot_env, prompt):
+    run_id = _create(oneshot_env, prompt, "--wait")
     assert _run_row(oneshot_env, run_id)["adapter_thread_id"] == SESSION
     resumed = _resume(oneshot_env, run_id, "second", "--wait")
     assert resumed.returncode == 0, resumed.stdout
     first, second = _fixture_log(oneshot_env, run_id)
     assert (first["session_arg"], second["session_arg"]) == ("", SESSION)
     assert second["prompt_sha256"] == hashlib.sha256(b"second").hexdigest()
+
+
+def test_oneshot_resume_refuses_a_different_session_id(oneshot_env):
+    run_id = _create(oneshot_env, "first", "--wait")
+    resumed = _resume(oneshot_env, run_id, "different session", "--wait")
+    assert resumed.returncode == 1, resumed.stdout
+    assert (
+        _settled(oneshot_env, run_id)["turns"][-1]["reason"] == "worker_protocol_error"
+    )
+    assert _run_row(oneshot_env, run_id)["adapter_thread_id"] == SESSION
 
 
 def test_oneshot_queue_runs_a_second_turn_in_a_new_process(oneshot_env):

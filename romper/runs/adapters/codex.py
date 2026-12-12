@@ -566,6 +566,7 @@ class CodexSession:
         prompt: str,
         on_event: Callable[[str, dict[str, object]], None],
         on_started: Callable[[], None] | None = None,
+        on_thread_id: Callable[[str], None] | None = None,
         on_request: Callable[[dict[str, object]], None] | None = None,
         on_usage: Callable[[usage.Advance | usage.Fault], None] | None = None,
         read_control: Callable[[], tuple[Control, int | None]] | None = None,

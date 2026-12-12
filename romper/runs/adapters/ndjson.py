@@ -173,6 +173,7 @@ class NdjsonSession:
         prompt: str,
         on_event: Callable[[str, dict[str, object]], None],
         on_started: Callable[[], None],
+        on_thread_id: Callable[[str], None],
         on_request: Callable[[dict[str, object]], None],
         on_usage: Callable[[usage.Advance | usage.Fault], None],
         read_control: Callable[[], tuple[Control, int | None]],
@@ -267,7 +268,10 @@ class NdjsonSession:
                         raise RunError(
                             WORKER_PROTOCOL_ERROR, "worker reported an invalid session"
                         )
-                    self.thread_id = session
+                    if self.thread_id is None:
+                        self.thread_id = session
+                        if started:
+                            on_thread_id(session)
                 if not started:
                     on_started()
                     started = True

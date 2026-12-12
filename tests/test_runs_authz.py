@@ -9,6 +9,9 @@ in between needs the scope a resume needs, and gets no turn without it.
 """
 
 import ast
+import os
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -22,14 +25,17 @@ from test_runs_resume_e2e import _completed_run, _turn_rows
 
 from romper.runs import (
     LOCAL_CLI,
+    AgentConfig,
     Caller,
+    GuiConfig,
     RunError,
     Transport,
     load_local_config,
     operations,
 )
 from romper.runs.authz import ACTIONS, RunAction, authorize, refusal, turn_action
-from romper.runs.layout import RunsLayout
+from romper.runs.errors import error_status
+from romper.runs.layout import AUDIT_FILE, RunsLayout, RunsMode
 from romper.runs.manager import LocalRunManager
 from romper.runs.tokens import (
     SCOPE_CREATE,
@@ -209,6 +215,45 @@ def test_create_without_the_create_scope_records_the_refusal(
     assert record.get("reason") == "insufficient_scope"
     assert record.get("actor") == f"token:{CLIENT}"
     assert record.get("transport") == "rest"
+
+
+@pytest.mark.parametrize("worker", ["acp", "cli"])
+def test_create_with_a_headless_adapter_refuses_gui(
+    unserved_runs_env, monkeypatch, worker
+):
+    env = unserved_runs_env
+    with closing(RunsLayout.local(env.local_root)) as local:
+        config = load_local_config(local, env.local_root, env.config_path)
+        config = replace(
+            config,
+            agents={"codex": AgentConfig(agent="codex", worker=worker)},
+            gui=GuiConfig(enabled=True),
+        )
+        layout = replace(local, mode=RunsMode.HOST, run_gid=os.getegid())
+        logs = layout.root / "var" / "log" / "romper"
+        logs.mkdir(parents=True, mode=0o700)
+        # Treat the test adapter as ready and give the host no installed daemon.
+        monkeypatch.setattr(
+            operations.readiness, "check_ready_to_create", lambda *_: None
+        )
+        monkeypatch.setattr(RunsLayout, "verify_root", lambda _: None)
+        with pytest.raises(RunError) as refused:
+            operations.create(
+                layout,
+                config,
+                repo="scratch",
+                agent="codex",
+                prompt="Synthetic GUI request",
+                idempotency_key=None,
+                wait=False,
+                caller=LOCAL_CLI,
+                gui=True,
+            )
+        assert refused.value.code == "gui_unavailable"
+        assert error_status(refused.value.code) == 409
+        assert not layout.database.exists()
+        _, [record] = _read_audit_records(logs / AUDIT_FILE)
+        assert (record["outcome"], record["reason"]) == ("denied", "gui_unavailable")
 
 
 def test_requeue_of_a_settled_run_needs_create(runs_env: LocalRunsEnv) -> None:

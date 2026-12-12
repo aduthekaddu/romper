@@ -1,9 +1,12 @@
 """Steer and interrupt through the CLI, the run store and a real fixture process."""
 
 import os
+import sqlite3
+from contextlib import closing
 from uuid import uuid4
 
 import pytest
+from test_runs_adapter_rows_e2e import _setup
 from test_runs_codex_protocol_e2e import _frame_launcher
 from test_runs_core_e2e import (
     _fault_launcher,
@@ -17,6 +20,7 @@ from test_runs_core_e2e import (
     _wait_group_gone,
 )
 from test_runs_interrupt_e2e import _interrupt, _interrupted, _snapshot_files
+from test_runs_ndjson_e2e import _create
 from test_runs_queue_e2e import (
     RUNNING,
     _release_turn,
@@ -26,16 +30,17 @@ from test_runs_queue_e2e import (
     _turn_states,
     _worktree,
 )
-from test_runs_resume_e2e import _shown
+from test_runs_resume_e2e import _events, _shown
 from test_runs_steer_e2e import _steer, _steer_rows
 
+from romper.runs import FIXTURE_WORKER
 from romper.runs.adapters import ADAPTERS, SIGNAL_FIXTURE, Steer, Transport
 from romper.runs.audit import digest_text
 from romper.runs.driver import MonotonicClock
 from romper.runs.layout import RunsLayout
 from romper.runs.store import RunStore
 
-pytest_plugins = ["test_runs_core_e2e"]
+pytest_plugins = ["test_runs_adapter_rows_e2e", "test_runs_core_e2e"]
 
 PROMPT = "Synthetic E2 turn"
 STEER_PROMPT = "Synthetic E2 steer"
@@ -141,27 +146,54 @@ def test_interrupt_without_a_protocol_frame_settles_interrupted(
         _kill_leftover_group(pids)
 
 
-@pytest.mark.parametrize(
-    "worker",
-    [key for key, spec in ADAPTERS.items() if spec.transport is Transport.APP_SERVER],
-)
+def _set_worker(env, run_id, worker):
+    with closing(sqlite3.connect(env.state_dir / "runs.sqlite3")) as conn, conn:
+        conn.execute("UPDATE runs SET worker = ? WHERE run_id = ?", (worker, run_id))
+
+
+@pytest.mark.parametrize("worker", ADAPTERS)
 def test_steer_refusal_comes_from_the_capability_row(
-    unserved_runs_env, run_daemon, tmp_path, worker
+    unserved_runs_env, run_daemon, tmp_path, worker, request
 ):
+    spec = ADAPTERS[worker]
+    if spec.steer is Steer.STDIN:
+        env = request.getfixturevalue("row_env")
+        _setup(env, worker)
+        _seed_gate(env)
+        _start(run_daemon, env, launcher=env.launcher())
+        run_id = _create(env, "catalog turn", agent=worker)
+        _wait_for_run_state(env, run_id, RUNNING)
+        code, payload = _steer(env, run_id, STEER_PROMPT)
+        assert code == 0 and payload["steer"]["state"] == "delivered", payload
+        assert _settled(env, run_id)["state"] == "completed"
+        assert any(
+            event["type"] == "message.assistant"
+            and event["payload"]["text"] == STEER_PROMPT
+            for event in _events(env, run_id)
+        )
+        return
+
     env = unserved_runs_env
     _start(
         run_daemon,
         env,
         launcher=_fault_launcher("use_bundled_worker", tmp_path / "bundled.jsonl"),
     )
-    run_id = _gated_fixture(env, worker)
+    fixture = worker if spec.transport is Transport.APP_SERVER else FIXTURE_WORKER
+    run_id = _gated_fixture(env, fixture)
     try:
+        # Exercise refusal against the stored row while a fixture holds the
+        # turn open. A refusal must happen before the worker sees the steer.
+        if fixture != worker:
+            _set_worker(env, run_id, worker)
         code, payload = _steer(env, run_id, STEER_PROMPT)
-        if ADAPTERS[worker].steer is Steer.NONE:
+        if spec.steer is Steer.NONE:
             _assert_refused(env, run_id, code, payload)
         else:
             assert code == 0, payload
             assert payload["steer"]["state"] == "delivered", payload
     finally:
+        if fixture != worker:
+            _set_worker(env, run_id, fixture)
         _release_turn(env, run_id)
         assert _settled(env, run_id)["state"] == "completed"
