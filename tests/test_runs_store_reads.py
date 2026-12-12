@@ -17,7 +17,7 @@ from romper.runs import RunError, RunsConfig, daemon
 from romper.runs import store as store_module
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.store import RunStore
-from romper.runs.transitions import Action
+from romper.runs.transitions import Action, Control
 
 SECOND_PROMPT = "SYNTHETIC-STORE-SECOND-PROMPT"
 
@@ -78,6 +78,34 @@ def _payloads(runs: RunStore, run_id: str, event_type: str) -> list[dict[str, ob
         for event in runs.show_run(run_id)["events"]
         if event["type"] == event_type
     ]
+
+
+def test_one_control_read_finds_the_oldest_pending_steer(tmp_path: Path, monkeypatch):
+    layout, runs = _store(tmp_path)
+    run_id = "storepolledcontrol"
+    try:
+        _running(runs, layout, run_id)
+        for prompt in (PROMPT, SECOND_PROMPT):
+            runs.request_steer(
+                run_id=run_id,
+                prompt=prompt,
+                prompt_digest=digest_text(prompt),
+                created_at=AT,
+            )
+
+        original_connect = sqlite3.connect
+        connections = 0
+
+        def connect(*args, **kwargs):
+            nonlocal connections
+            connections += 1
+            return original_connect(*args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        assert runs.read_control(run_id) == (Control.RUN, 1)
+        assert connections == 1
+    finally:
+        layout.close()
 
 
 def test_every_queued_event_names_its_turn(tmp_path: Path) -> None:
