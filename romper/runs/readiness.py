@@ -37,7 +37,7 @@ from romper.runs import (
     egress,
     launcher,
 )
-from romper.runs.adapters import ADAPTERS, AGENT_KEYS, adapter_for, hermes
+from romper.runs.adapters import ADAPTERS, AGENT_KEYS, TRANSPORTS, hermes
 from romper.runs.adapters.base import (
     AdapterSpec,
     BoundData,
@@ -71,6 +71,7 @@ LOGIN_CHUNK_BYTES = 16 * 1024
 # with no network-free handshake has no `handshake` entry, and neither has a
 # report that stopped before it got there.
 CHECK_WORKER = "worker"
+CHECK_TRANSPORT = "transport"
 CHECK_SANDBOX = "sandbox"
 CHECK_BINARY = "binary"
 CHECK_DIGEST = "digest"
@@ -79,6 +80,7 @@ CHECK_EGRESS = "egress"
 CHECK_HANDSHAKE = "handshake"
 CHECKS = (
     CHECK_WORKER,
+    CHECK_TRANSPORT,
     CHECK_SANDBOX,
     CHECK_BINARY,
     CHECK_DIGEST,
@@ -308,19 +310,30 @@ def _agent_report(
     setting = config.agent(agent)
     spec = ADAPTERS[setting.worker]
     concurrency = Concurrency(limit=setting.max_concurrent, active=active.get(agent, 0))
-    if not spec.requires_pin:
-        # The bundled fixture is romper's own: no binary, no credential and no
-        # adapter stand between a root and a fixture run.
-        return AgentReport(
-            agent=agent,
-            worker=setting.worker,
-            version=None,
-            # Which kind it holds, if any; the fixture needs none.
-            credential=_credential(layout, agent)[0],
-            capabilities=spec,
-            concurrency=concurrency,
-            verified=(CHECK_WORKER,),
+    report = AgentReport(
+        agent=agent,
+        worker=setting.worker,
+        version=None,
+        credential="absent",
+        capabilities=spec,
+        concurrency=concurrency,
+        verified=(CHECK_WORKER,),
+    )
+    # Check 2: the row names a transport this build implements. Without one
+    # nothing can speak to the worker, so no later check is worth running and
+    # `create` has to refuse the row too.
+    transport = TRANSPORTS.get(spec.transport)
+    if transport is None:
+        reason = Reason(
+            "adapter_unavailable", "the worker has no transport implementation"
         )
+        return replace(report, reasons=(reason,))
+    adapter = transport()
+    report = replace(report, verified=(CHECK_WORKER, CHECK_TRANSPORT))
+    if not spec.requires_pin:
+        # The bundled fixture is romper's own: past the transport, no binary
+        # and no credential stand between a root and a fixture run.
+        return replace(report, credential=_credential(layout, agent)[0])
     target = credential_target(spec, setting)
     if spec.catalog_id is not None and target is None:
         # A row the catalog installs but that names no file to hand a
@@ -329,30 +342,12 @@ def _agent_report(
             "credential_channel_absent",
             "this adapter declares no file for a run credential",
         )
-        return AgentReport(
-            agent=agent,
-            worker=setting.worker,
-            version=None,
-            credential="absent",
-            capabilities=spec,
-            concurrency=concurrency,
-            verified=(CHECK_WORKER,),
-            reasons=(reason,),
-        )
+        return replace(report, reasons=(reason,))
     pinned, binary_reason = _pinned_binary(layout, setting)
     if binary_reason is not None and setting.worker in COMMAND_WORKERS:
         # A command row with no command to run: the one thing to fix, and
         # nothing else was looked at, so nothing else is reported either way.
-        return AgentReport(
-            agent=agent,
-            worker=setting.worker,
-            version=None,
-            credential="absent",
-            capabilities=spec,
-            concurrency=concurrency,
-            verified=(CHECK_WORKER,),
-            reasons=(binary_reason,),
-        )
+        return replace(report, reasons=(binary_reason,))
     launch, sandbox_reason = _sandbox(layout, config)
     credential, credential_reason = (
         ("absent", None)
@@ -376,30 +371,31 @@ def _agent_report(
             pinned = None
     checks.append((CHECK_CREDENTIAL, credential_reason))
     checks.append((CHECK_EGRESS, egress_reason))
-    verified: list[str] = [CHECK_WORKER]
+    verified = list(report.verified)
     reasons: list[Reason] = []
     for name, reason in checks:
         if reason is None:
             verified.append(name)
         else:
             reasons.append(reason)
-    if handshake and not reasons and launch is not None and pinned is not None:
-        adapter = adapter_for(spec)
-        if adapter.has_handshake:
-            result = adapter.readiness(
-                spec, ProbeContext(layout, launch, pinned, way_out, allow_account_probe)
-            )
-            if result is ProbeResult.VERIFIED:
-                verified.append(CHECK_HANDSHAKE)
-            elif isinstance(result, Reason):
-                reasons.append(result)
-    return AgentReport(
-        agent=agent,
-        worker=setting.worker,
+    if (
+        handshake
+        and adapter.has_handshake
+        and not reasons
+        and launch is not None
+        and pinned is not None
+    ):
+        result = adapter.readiness(
+            spec, ProbeContext(layout, launch, pinned, way_out, allow_account_probe)
+        )
+        if result is ProbeResult.VERIFIED:
+            verified.append(CHECK_HANDSHAKE)
+        elif isinstance(result, Reason):
+            reasons.append(result)
+    return replace(
+        report,
         version=None if pinned is None else pinned.version,
         credential=credential,
-        capabilities=spec,
-        concurrency=concurrency,
         verified=tuple(verified),
         reasons=tuple(reasons),
     )

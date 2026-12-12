@@ -189,14 +189,21 @@ def test_ready_lists_only_the_checks_that_passed(tmp_path: Path) -> None:
     row = _row(json.loads(result.stdout), "codex")
     assert row["status"] == "not_ready", row
     assert row["reasons"] == ["sandbox_unavailable"], row
-    assert row["verified"] == ["worker", "binary", "digest", "credential", "egress"]
+    assert row["verified"] == [
+        "worker",
+        "transport",
+        "binary",
+        "digest",
+        "credential",
+        "egress",
+    ]
 
     fixture, _ = _agents_root(tmp_path / "fixture", _agents_table(worker="fixture"))
     ready = _run_agents(fixture, "--json")
     assert ready.returncode == 0, _output(ready)
     one = _row(json.loads(ready.stdout), "codex")
     assert one["status"] == "ready", one
-    assert one["verified"] == ["worker"], one
+    assert one["verified"] == ["worker", "transport"], one
     assert "handshake" not in one["verified"], one
 
 
@@ -239,7 +246,7 @@ def test_every_row_reports_what_its_own_transport_needs(tmp_path: Path) -> None:
     for agent in ("agy", "cursor-agent"):
         assert rows[agent]["status"] == "not_ready", rows[agent]
         assert rows[agent]["reasons"] == ["credential_channel_absent"], rows[agent]
-        assert rows[agent]["verified"] == ["worker"], rows[agent]
+        assert rows[agent]["verified"] == ["worker", "transport"], rows[agent]
 
     # A runtime tree is resolved, not hashed, so a root without one fails the
     # binary check and reaches no digest.
@@ -253,6 +260,7 @@ def test_every_row_reports_what_its_own_transport_needs(tmp_path: Path) -> None:
         assert rows[agent]["credential"] == "absent", rows[agent]
         assert rows[agent]["verified"] == [
             "worker",
+            "transport",
             "binary",
             "digest",
             "credential",

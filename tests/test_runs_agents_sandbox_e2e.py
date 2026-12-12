@@ -191,6 +191,7 @@ def test_agents_reports_codex_handshake_through_the_sandbox(
     assert report["credential"] == "api_key"
     assert report["verified"] == [
         "worker",
+        "transport",
         "sandbox",
         "binary",
         "digest",
