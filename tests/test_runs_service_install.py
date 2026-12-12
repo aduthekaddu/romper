@@ -874,7 +874,7 @@ XAUTH_HELPER = ROOT / "remote/desktop/romper-run-xauth"
 # command line, as another account could read it from /proc, and then runs the
 # real program.
 ARGV_WRAPPER = """#!/usr/bin/env bash
-printf '%s\\n' "$*" >> "$RECORDED"
+printf '%s %s\\n' "${{0##*/}}" "$*" >> "$RECORDED"
 exec {real} "$@"
 """
 
@@ -945,5 +945,9 @@ def test_the_run_display_cookie_never_reaches_a_command_line(tmp_path):
     assert len(cookie) == 32, listed
 
     command_lines = recorded.read_text(encoding="utf-8")
-    assert "xauth" in command_lines or "add" in command_lines, command_lines
+    # Both programs really ran, and the one that took the cookie took it
+    # from its input: `source -` is xauth reading its commands from stdin.
+    assert "mcookie " in command_lines, command_lines
+    assert "xauth -q -f" in command_lines, command_lines
+    assert command_lines.rstrip().endswith("source -"), command_lines
     assert cookie not in command_lines, command_lines
