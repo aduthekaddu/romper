@@ -308,3 +308,68 @@ def test_rest_and_mcp_results_are_compared_not_just_called(odd):
         for name in paired
     }
     assert report.passed() is (odd is None)
+
+
+def test_transports_send_each_step_as_its_route_and_its_tool():
+    import json
+
+    import httpx
+    import runs_smoke
+
+    seen = []
+
+    def answer(request):
+        body = request.content.decode()
+        seen.append(
+            (
+                request.method,
+                request.url.path,
+                request.url.query.decode(),
+                request.headers.get("idempotency-key"),
+                body,
+            )
+        )
+        if request.url.path == "/mcp":
+            call = json.loads(body)["params"]
+            text = json.dumps({"code": "repo_not_allowed", "message": "no"})
+            refused = call["name"] == "run_get"
+            result = {"content": [{"type": "text", "text": text if refused else "{}"}]}
+            return httpx.Response(200, json={"result": result | {"isError": refused}})
+        if request.url.path.endswith("/artifacts/a1"):
+            return httpx.Response(200, content=b"mp4 bytes")
+        status = 200 if request.headers.get("idempotency-key") else 201
+        return httpx.Response(status, json={"run_id": "r1"})
+
+    http = httpx.Client(base_url="https://node", transport=httpx.MockTransport(answer))
+    rest = runs_smoke.Rest(http, "Bearer token")
+    mcp = runs_smoke.Mcp(http, "Bearer token")
+
+    assert rest.call(
+        "create", {"repo": "scratch", "agent": "codex", "prompt": "p"}
+    ) == (runs_smoke.Answer(201, {"run_id": "r1", "replayed": False}))
+    replay = rest.call(
+        "create", {"repo": "s", "agent": "a", "prompt": "p", "idempotency_key": "k1"}
+    )
+    assert replay.body["replayed"] is True
+    rest.call("steer", {"run_id": "r1", "prompt": "q"})
+    rest.call("interrupt", {"run_id": "r1"})
+    rest.call("events", {"run_id": "r1", "after_seq": 3, "limit": 2})
+    fetched = rest.route(
+        "GET /v1/runs/{run_id}/artifacts/{artifact_id}",
+        {"run_id": "r1", "artifact_id": "a1"},
+    )
+    assert fetched.body["bytes"] == 9 and len(fetched.body["sha256"]) == 64
+    assert mcp.call("get", {"run_id": "r1"}) == runs_smoke.Answer(
+        403, {"code": "repo_not_allowed", "message": "no"}
+    )
+
+    assert seen[0][:2] == ("POST", "/v1/runs") and seen[1][3] == "k1"
+    assert "idempotency_key" not in seen[1][4]
+    assert seen[2][1] == "/v1/runs/r1/messages"
+    assert json.loads(seen[2][4]) == {"delivery": "steer", "prompt": "q"}
+    assert seen[3][1:] == ("/v1/runs/r1/interrupt", "", None, "")
+    assert seen[4][1:3] == ("/v1/runs/r1/events", "after_seq=3&limit=2")
+    assert json.loads(seen[6][4])["params"] == {
+        "name": "run_get",
+        "arguments": {"run_id": "r1"},
+    }
