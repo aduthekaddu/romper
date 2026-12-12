@@ -112,9 +112,12 @@ def acquire_display(
         _check_display_owner(layout, socket_path, authority)
     except BaseException:
         # No worker was given this display, so it goes back here rather than
-        # waiting for a settle to notice.
-        _stop_display(manager, number=number, generation=record.generation)
-        runs.clear_display(run_id=run_id, display=number, generation=record.generation)
+        # waiting for a settle to notice. A stop that did not take leaves the
+        # row naming it, because the row is what asks for the stop again.
+        if _stop_display(manager, number=number, generation=record.generation):
+            runs.clear_display(
+                run_id=run_id, display=number, generation=record.generation
+            )
         raise
     return launcher.DisplayLease(
         display=number,
@@ -154,27 +157,46 @@ def release_display(
     """Release the display this run holds, once.
 
     The row is what says the run still holds it, so a second release finds
-    nothing to do and stops nothing. The display is stopped before the row is
-    cleared, and a stop that refuses because the display is already gone still
-    clears the row, so a row never keeps naming a number another run may hold
-    by now.
+    nothing to do and stops nothing. The row is cleared only once the display
+    this run was given is gone, so a stop that did not take leaves a row that
+    still names exactly the display to end, which is what the next start's
+    release pass reads. The answer is whether this call released it.
     """
     if not runs.holds_display(run_id=run_id, display=number, generation=generation):
         return False
-    _stop_display(display_manager(), number=number, generation=generation)
+    if not _stop_display(display_manager(), number=number, generation=generation):
+        return False
     return runs.clear_display(run_id=run_id, display=number, generation=generation)
 
 
-def _stop_display(manager, *, number: int, generation: str) -> None:
-    """Stop one run's display by its own number, generation and kind. A display
-    that is already gone, or that belongs to somebody else by now, is left
-    alone: the caller's row is cleared either way."""
+def _stop_display(manager, *, number: int, generation: str) -> bool:
+    """Stop one run's display by its own number, generation and kind, and
+    answer whether that display is gone.
+
+    The record is the decision, not the exception: the allocator removes a
+    display's record only after its `systemctl stop` returns, and it refuses
+    before it stops anything when the record is missing or names another
+    generation or kind. So a display is gone for this caller when no run
+    record names this number and this generation any more, whether this call
+    stopped it, somebody else already had, or it was superseded. A stop that
+    could not be completed, and a record this manager cannot read at all,
+    answer False: the caller keeps whatever asks for the stop again.
+    """
     try:
         manager.stop(
             f":{number}", expected_generation=generation, kind=display.RUN_KIND
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
+    try:
+        held = manager.records(display.RUN_KIND)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return not any(
+        display.display_number(record.display) == number
+        and record.generation == generation
+        for record in held
+    )
 
 
 def _wait_for_display(socket_path: Path, authority: Path) -> None:

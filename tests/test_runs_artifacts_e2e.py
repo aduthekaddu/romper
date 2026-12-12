@@ -87,10 +87,21 @@ class FakeRecorder:
     """
 
     def __init__(
-        self, *, fail_start: bool = False, wait_for_bytes: bool = False
+        self,
+        *,
+        fail_start: bool = False,
+        fail_late_start: bool = False,
+        wait_for_bytes: bool = False,
     ) -> None:
         self.calls: list[tuple[str, str]] = []
         self.fail_start = fail_start
+        # A start systemd accepted whose client failed anyway, which is what a
+        # `systemd-run` timeout leaves behind: the unit runs and the caller
+        # holds an error.
+        self.fail_late_start = fail_late_start
+        # A `systemctl stop` that refuses. The unit keeps running, as it does
+        # on a host where the stop could not be carried out.
+        self.fail_stop = False
         self.wait_for_bytes = wait_for_bytes
         self.procs: dict[str, subprocess.Popen] = {}
         self.on_start = None
@@ -110,6 +121,12 @@ class FakeRecorder:
         )
         if self.wait_for_bytes:
             self._wait_for_bytes(recording.path)
+        if self.fail_late_start:
+            raise subprocess.TimeoutExpired("systemd-run", 30)
+
+    def active(self, unit: str) -> bool:
+        proc = self.procs.get(unit)
+        return proc is not None and proc.poll() is None
 
     @staticmethod
     def _wait_for_bytes(path: Path) -> None:
@@ -129,6 +146,8 @@ class FakeRecorder:
 
     def stop(self, unit: str) -> None:
         self.calls.append(("stop", unit))
+        if self.fail_stop:
+            raise ValueError("recorder unit failed to stop")
         proc = self.procs.pop(unit, None)
         if proc is None:
             return
@@ -137,6 +156,7 @@ class FakeRecorder:
         proc.wait(timeout=CLI_TIMEOUT_SECONDS)
 
     def close(self) -> None:
+        self.fail_stop = False
         for unit in list(self.procs):
             self.stop(unit)
 
@@ -394,6 +414,110 @@ def test_recorder_unit_is_stopped_by_name_and_an_unrelated_unit_survives(
     )
     units.stop(theirs.unit)
     assert argv == [["systemctl", "stop", f"{theirs.unit}.service"]]
+
+
+def test_a_start_that_failed_late_leaves_no_recorder_behind(
+    recorder, gui_store
+) -> None:
+    """A start the client gave up on may already have been accepted, so the
+    row's own unit name is used to end it.
+
+    Nothing reads a `failed` row again: the turn keeps no handle, and recovery
+    reads only rows that still say `recording`. Before this, a `systemd-run`
+    that timed out after systemd took the job left a recorder writing a file
+    the row had already given up on.
+    """
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    fake = recorder(fail_late_start=True, wait_for_bytes=True)
+
+    recording = _record_one(layout, runs, run_id, _lease(95, Path("/nonexistent")))
+    assert recording is None
+    row = _only_row(runs, run_id)
+    assert (row["state"], row["reason"]) == (
+        artifacts.STATE_FAILED,
+        artifacts.RECORDER_UNAVAILABLE,
+    )
+    unit = str(row["unit"])
+    assert fake.calls == [("start", unit), ("stop", unit)]
+    assert not fake.active(unit)
+
+
+class StuckRecorder:
+    """A recorder whose unit systemd would not end: the stop refuses and the
+    unit is still active afterwards, which is what a stop that timed out
+    leaves. It starts no process, because what the settle has to decide is
+    what the row says about a file something may still be writing."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def start(self, recording: artifacts.Recording) -> None:
+        self.calls.append(("start", recording.unit))
+
+    def stop(self, unit: str) -> None:
+        self.calls.append(("stop", unit))
+        raise ValueError("recorder unit failed to stop")
+
+    def active(self, unit: str) -> bool:
+        return True
+
+
+def _write_playable(path: Path) -> None:
+    """A real playable video at this path, mode 0600, as the recorder's own
+    file is. It is made by ffmpeg from a generated source, so the file is a
+    video by the same reader `valid_video` asks."""
+    made = path.with_suffix(".source.mp4")
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=15",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+            "-f", "mp4", "-y", str(made),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=CLI_TIMEOUT_SECONDS,
+    )  # fmt: skip
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(made.read_bytes())
+    made.unlink()
+
+
+def test_a_stop_that_did_not_take_publishes_nothing_about_the_file(
+    capture_tools, recorder, gui_store, monkeypatch
+) -> None:
+    """A recording is published only once its recorder is known to be gone.
+
+    The capture writes a fragmented mp4, so a file can be playable while
+    ffmpeg is still writing it, and the recorder's size and digest are read
+    from the file rather than from the recorder. A stop that did not take
+    therefore used to publish `complete` with the size and digest of a file
+    that was still growing, and a client that checked the digest of the bytes
+    it fetched would have found another one.
+    """
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    stuck = StuckRecorder()
+    monkeypatch.setattr(artifacts, "recorder_units", lambda: stuck)
+
+    recording = _record_one(layout, runs, run_id, _lease(95, Path("/nonexistent")))
+    assert recording is not None
+    _write_playable(recording.path)
+    # The file a fetch would have been given is playable right now, which is
+    # what made the old settle call it complete.
+    assert record.valid_video(recording.path) is True
+    artifacts.settle(runs, run_id=run_id, recording=recording, clock=MonotonicClock())
+
+    assert stuck.calls == [("start", recording.unit), ("stop", recording.unit)]
+    row = _only_row(runs, run_id)
+    assert (row["state"], row["reason"]) == (
+        artifacts.STATE_FAILED,
+        artifacts.RECORDER_UNAVAILABLE,
+    ), row
+    assert row["bytes"] is None and row["sha256"] is None
 
 
 def test_a_recording_that_wrote_nothing_is_failed_on_its_own_row(
