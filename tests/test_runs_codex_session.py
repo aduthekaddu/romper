@@ -481,6 +481,8 @@ def test_sandboxed_patch_refuses_checkout_root(scripted_worker, path):
         pytest.param("é" * 2048 + "x", id="over-4096-utf8-bytes"),
         pytest.param("/work/" + "é" * 2045 + "x", id="over-4096-absolute-path-bytes"),
         pytest.param("/work/a\ud800b", id="not-utf8"),
+        pytest.param("/work/.git/config", id="git-dir"),
+        pytest.param("/work/sub/.GIT/x", id="git-dir-any-case"),
     ],
 )
 def test_patch_refuses_invalid_path_text(scripted_worker, path):
