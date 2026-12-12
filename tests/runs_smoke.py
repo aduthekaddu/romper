@@ -33,14 +33,15 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from textwrap import dedent
 from typing import Protocol
 
 import httpx
-from mcp_smoke import ProofError, failure_details
+from mcp_smoke import PYTHON, ProofError, failure_details
 
 from romper import cli
 from romper.provision import ssh
-from romper.runs import mcp_tools, server, sse, store
+from romper.runs import mcp_tools, scopes, server, sse, store
 from romper.runs.errors import error_status
 from romper.runs.transitions import SETTLED_RUN_STATES, STEER_DELIVERY
 
@@ -401,6 +402,10 @@ class Host:
 
     def cli(self, *args: str) -> object:
         return json.loads(self.command(["sudo", "-n", ROMPER, *args, "--json"]))
+
+    def python(self, source: str, *args: str) -> bytes:
+        """Run Python as root with the installed romper importable."""
+        return self.command(["sudo", "-n", PYTHON, "-c", dedent(source), *args])
 
 
 def step(name: str) -> Step:
@@ -805,6 +810,84 @@ def event_phase(rest: Rest, mcp: Remote, host: Host, report: Report) -> None:
         Verdict.FAIL if unknown or missing else Verdict.PASS,
         f"unknown {sorted(unknown)}, missing {sorted(missing)}",
     )
+
+
+# The two limits a burst meets, read by the host's own config reader: what
+# the operator configured is the burst's size, never a number in this file.
+LIMITS = """
+import json, sys
+from romper.runs import load_host_config
+from romper.runs.layout import RunsLayout
+config = load_host_config(RunsLayout.host())
+print(json.dumps({
+    "max_concurrent": config.max_concurrent,
+    "agent_max_concurrent": config.agent(sys.argv[1]).max_concurrent,
+}))
+"""
+
+
+def concurrency_limit(host: Host) -> tuple[int, str]:
+    """How many runs of the drive's agent may run at once, and what the next
+    one is queued behind. The agent's limit is checked first, as the queue
+    checks it."""
+    limits = json.loads(host.python(LIMITS, AGENT))
+    configured, agent = limits["max_concurrent"], limits["agent_max_concurrent"]
+    if agent <= configured:
+        return agent, "agent_limit"
+    return configured, "global_limit"
+
+
+def _until(read: Callable[[], object], done: Callable[[object], bool]) -> object:
+    deadline = time.monotonic() + SETTLE_SECONDS
+    while not done(value := read()):
+        if time.monotonic() > deadline:
+            break
+        time.sleep(1)
+    return value
+
+
+def concurrency_phase(rest: Remote, host: Host, report: Report) -> None:
+    """One run more than the host allows at once: the limit run with a scope
+    and a worktree each, and the last one queued behind the limit."""
+    limit, blocked_by = concurrency_limit(host)
+    fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT}
+    run_ids: list[str] = []
+    try:
+        for _ in range(limit + 1):
+            run_ids.append(str(_body(rest.call("create", fields))["run_id"]))
+        runs = _until(
+            lambda: [_body(rest.call("get", {"run_id": r})) for r in run_ids],
+            lambda runs: sum(run["state"] == "running" for run in runs) == limit,
+        )
+        running = [run for run in runs if run["state"] == "running"]
+        last = runs[-1]
+        report.add(
+            "concurrency burst",
+            Verdict.PASS
+            if len(running) == limit
+            and last["state"] == "queued"
+            and last.get("queue", {}).get("blocked_by") == blocked_by
+            else Verdict.FAIL,
+            f"limit {limit}: {len(running)} running, the last "
+            f"{last['state']} behind {last.get('queue', {}).get('blocked_by')}",
+        )
+        worktrees = {run["worktree"] for run in running}
+        units = [scopes.unit_name(str(run["run_id"]), 1) for run in running]
+        active = [
+            host.command(["systemctl", "is-active", unit]).strip() == b"active"
+            for unit in units
+        ]
+        report.add(
+            "concurrency isolation",
+            Verdict.PASS
+            if len(worktrees) == len(running) and None not in worktrees and all(active)
+            else Verdict.FAIL,
+            f"{len(worktrees)} distinct worktrees, {sum(active)} of "
+            f"{len(units)} scopes active",
+        )
+    finally:
+        for run_id in run_ids:
+            rest.call("stop", {"run_id": run_id})
 
 
 def drive(host: Host, out: Path, report: Report) -> None:
