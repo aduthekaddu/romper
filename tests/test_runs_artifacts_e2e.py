@@ -639,6 +639,54 @@ def test_a_recorder_no_stop_proved_gone_is_stopped_at_the_next_start(
     assert _only_row(runs, run_id) == settled
 
 
+@pytest.mark.parametrize("unreadable", [False, True], ids=["still-active", "unknown"])
+def test_a_recorder_claim_a_settled_run_holds_is_stopped_at_the_next_start(
+    recorder, gui_store, monkeypatch, unreadable: bool
+) -> None:
+    """A claim outlives the run that made it, so the retry cannot need the run.
+
+    The claim and the run's own row settle apart: a stop that could not be
+    proved leaves the claim, and the run's row then goes terminal, in its own
+    settle or in the start that settles what a crash left. A start that looked
+    for claims among its active runs alone found none of those rows again, and
+    the recorder it could not prove gone was left writing to a display the
+    next run may be given. So every held claim is asked again, whatever became
+    of the run that holds it.
+    """
+    from romper.runs import daemon
+    from romper.runs.audit import RunsAudit
+    from romper.runs.transitions import Drain, Snapshot
+
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    stuck = StuckRecorder(unreadable=unreadable)
+    monkeypatch.setattr(artifacts, "recorder_units", lambda: stuck)
+    _ready_workspace(layout, runs, env, run_id)
+    recording = _record_one(layout, runs, run_id, _lease(96, Path("/nonexistent")))
+    assert recording is not None
+    artifacts.settle(runs, run_id=run_id, recording=recording, clock=MonotonicClock())
+    runs.settle_recovered_run(
+        run_id=run_id,
+        drain=Drain.FREE,
+        snapshot=Snapshot.NOT_NEEDED,
+        finished_at=MonotonicClock().now(),
+    )
+    settled = _only_row(runs, run_id)
+    assert settled["recorder"] == "running", settled
+    assert runs.active_runs() == []
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    # The next start asked for that unit again, by the name the row holds.
+    assert stuck.calls == [
+        ("start", recording.unit),
+        ("stop", recording.unit),
+        ("stop", recording.unit),
+    ]
+    # The artifact settled once and says what it said before.
+    assert _only_row(runs, run_id) == settled
+
+
 def test_a_recorder_whose_start_failed_asks_for_no_second_stop(
     recorder, gui_store
 ) -> None:
