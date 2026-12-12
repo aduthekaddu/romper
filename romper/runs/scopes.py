@@ -208,6 +208,23 @@ def _wait_drained(record: ScopeRecord, cgroup_root: Path, seconds: float) -> boo
         time.sleep(POLL_SECONDS)
 
 
+def drained(record: ScopeRecord, *, cgroup_root: Path) -> bool:
+    """Whether this scope holds no process any more, asked once and without
+    signalling it.
+
+    It is `_wait_drained`'s question with no wait, for a caller that only
+    wants to know whether a worker it already signalled has gone: a scope this
+    root cannot read as its own is never called drained, because nothing then
+    proves what is still inside it.
+    """
+    try:
+        cgroup = _cgroup(cgroup_root, record.unit)
+        unit = _read_unit(record, cgroup_root) if cgroup == "absent" else None
+    except OSError:
+        return False
+    return _drain(cgroup, unit, expired=True) == "drained"
+
+
 def _signal(record: ScopeRecord, cgroup_root: Path, grace: float) -> StopResult:
     for name in ("SIGTERM", "SIGKILL"):
         killed = _systemctl("kill", "--kill-whom=all", f"--signal={name}", record.unit)

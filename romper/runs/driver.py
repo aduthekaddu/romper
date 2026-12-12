@@ -229,6 +229,19 @@ class LaunchFailed(Exception):
         self.code = code
 
 
+class ScopeUndrained(RunError):
+    """The turn's scope would not drain, so a process of this run may still be
+    writing and spending.
+
+    The run fails closed with this reason, and it keeps its agent's slot until
+    something proves the worker gone, so no second worker of that agent starts
+    beside a live one.
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(SCOPE_UNDRAINED, f"the run scope is not drained: {detail}")
+
+
 class MonotonicClock:
     def __init__(self, floor: str | None = None) -> None:
         self._last = datetime.fromisoformat(floor).astimezone(UTC) if floor else None
@@ -611,7 +624,7 @@ def drive_turn(
                 clock=clock,
             )
     if undrained is not None:
-        raise RunError(SCOPE_UNDRAINED, f"the run scope is not drained: {undrained}")
+        raise ScopeUndrained(undrained)
     if launch_error is not None:
         raise LaunchFailed(launch_error.code) from launch_error
 
@@ -815,6 +828,17 @@ def drive_claimed_run(
             code=failure.code,
             clock=clock,
         )
+    except ScopeUndrained as error:
+        # A worker that may still be alive keeps the run's slot, which only a
+        # later drain gives back.
+        fail_run(
+            runs,
+            claim.run_id,
+            claim.turn_id,
+            error.code,
+            clock,
+            worker_held=True,
+        )
     except RunError as error:
         fail_run(runs, claim.run_id, claim.turn_id, error.code, clock)
     except BaseException:
@@ -956,15 +980,26 @@ def abort_launch(
 
 
 def fail_run(
-    runs: store.RunStore, run_id: str, turn_id: int, reason: str, clock: MonotonicClock
+    runs: store.RunStore,
+    run_id: str,
+    turn_id: int,
+    reason: str,
+    clock: MonotonicClock,
+    *,
+    worker_held: bool = False,
 ) -> None:
-    """Settle an active run failed. A settled run keeps its committed row."""
+    """Settle an active run failed. A settled run keeps its committed row.
+
+    `worker_held` keeps the run's slot, for a failure that could not prove the
+    run's worker gone.
+    """
     try:
         runs.fail_run(
             run_id=run_id,
             turn_id=turn_id,
             reason=reason,
             finished_at=clock.now(),
+            worker_held=worker_held,
         )
     except (RunError, OSError):
         pass

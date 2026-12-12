@@ -58,6 +58,11 @@ if TYPE_CHECKING:
     import uvicorn
 
 POLL_INTERVAL_SECONDS = 0.1
+# How often the claim loop asks whether a held worker has gone. The loop polls
+# ten times a second, and proving a host scope empty can cost a `systemctl
+# show`, which has no place at that rate. A settled run's slot is not urgent:
+# the run waiting behind it is queued either way.
+WORKER_PROOF_SECONDS = 1.0
 # A CLI probe holds a shared lock for a moment. Outwait it before refusing.
 LOCK_WAIT_SECONDS = 1.0
 # How long a restart waits for a dead daemon's worker to drop its lock.
@@ -393,6 +398,43 @@ def _drain_recorded_scope(layout: RunsLayout, run: store.ActiveRun) -> str | Non
     return driver.drain_scope(layout, record, None)
 
 
+def _worker_proven_gone(layout: RunsLayout, held: store.HeldWorker) -> bool:
+    """Whether nothing of this settled run can write or spend any more.
+
+    Both proofs are read-only and bounded: the scope its launch recorded holds
+    no process, and the run's worker lock is free. Nothing is signalled here,
+    because the settle that took the slot already signalled what it could, and
+    a scope this root cannot read as its own is never called empty.
+    """
+    if held.scope_unit is not None:
+        try:
+            record = scopes.ScopeRecord(held.scope_unit, held.scope_invocation_id)
+        except ValueError:
+            return False
+        if not scopes.drained(record, cgroup_root=layout.cgroup_root):
+            return False
+    return not _worker_lock_held(layout, held.run_id)
+
+
+def _release_proven_workers(
+    layout: RunsLayout, runs: store.RunStore, held_workers: list[store.HeldWorker]
+) -> None:
+    """Give back the slot of every settled run whose worker is now proven gone.
+
+    A run that failed closed with an undrained scope or a worker lock still
+    held keeps its agent's slot, so this pass is what ends that hold once the
+    worker has left. It refuses nothing: a read or a write that fails leaves
+    the slot held, which is the safe side, and the next pass asks again (B9).
+    """
+    for held in held_workers:
+        try:
+            if not _worker_proven_gone(layout, held):
+                continue
+            runs.release_held_worker(held.run_id)
+        except (RunError, OSError):
+            continue
+
+
 def _settle_recorded_artifacts(
     runs: store.RunStore, run: store.ActiveRun | None
 ) -> None:
@@ -622,8 +664,9 @@ def recover(
     *,
     shutdown: Shutdown | None = None,
 ) -> None:
-    """Settle every run an earlier daemon left active, then release every run
-    display no active run names, before serving.
+    """Settle every run an earlier daemon left active, then give back the slot
+    of every run whose worker is proven gone and release every run display no
+    active run names, before serving.
 
     A stop that arrives during the pass ends the settles, so the stop's own
     budget starts without waiting for runs this daemon will never serve. The
@@ -635,6 +678,7 @@ def recover(
         if shutdown is not None and shutdown.requested:
             break
         _settle_run(layout, runs, audit, run, reason=CRASH_REASON, shutdown=shutdown)
+    _release_proven_workers(layout, runs, runs.held_workers())
     _release_unnamed_displays(layout, runs, audit)
 
 
@@ -1028,6 +1072,9 @@ def _claim_until_stopped(
     """Report ready, then drive queued runs until a stop arrives."""
     if not shutdown.requested:
         _notify("READY=1")
+    # The first ask is due at once, because the recovery pass that ran before
+    # this one may have left slots whose workers are already gone.
+    proof_due = time.monotonic()
     while not shutdown.requested:
         if not service.serving():
             # Nothing of the run service answers any more. A daemon that kept
@@ -1038,6 +1085,12 @@ def _claim_until_stopped(
                 SOCKET_UNAVAILABLE, "the run service stopped serving its socket"
             )
         work = runs.read_daemon_work()
+        if time.monotonic() >= proof_due:
+            # Before anything is claimed: a run that failed closed with a
+            # worker nothing could prove gone holds its agent's slot, and this
+            # is the pass that ends that hold once the worker has left.
+            proof_due = time.monotonic() + WORKER_PROOF_SECONDS
+            _release_proven_workers(layout, runs, work.held_workers)
         for run_id in work.queued_run_ids:
             if shutdown.requested:
                 break
