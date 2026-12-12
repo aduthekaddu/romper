@@ -29,7 +29,7 @@ import re
 import subprocess
 import time
 import uuid
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -40,9 +40,9 @@ from mcp_smoke import ProofError, failure_details
 
 from romper import cli
 from romper.provision import ssh
-from romper.runs import mcp_tools, server, store
+from romper.runs import mcp_tools, server, sse, store
 from romper.runs.errors import error_status
-from romper.runs.transitions import STEER_DELIVERY
+from romper.runs.transitions import SETTLED_RUN_STATES, STEER_DELIVERY
 
 ROMPER = "/opt/romper/bin/romper"
 # What stops a drive part way: the report says so and the run exits 1. Anything
@@ -625,6 +625,186 @@ def dual_drive(rest: Remote, mcp: Remote, report: Report) -> str:
         fields = {} if name == "list" else {"run_id": run_id}
         _parity(report, name, rest.call(name, fields), mcp.call(name, fields), True)
     return run_id
+
+
+def _flaw(seqs: list[int]) -> str | None:
+    """What is wrong with one source's seqs, or None. A seq that arrives
+    late is a reorder, not a gap, so each flaw has a pass of its own."""
+    for index, seq in enumerate(seqs):
+        if seq in seqs[:index]:
+            return f"repeat at seq {seq}"
+    for previous, seq in zip([0, *seqs], seqs, strict=False):
+        if seq < previous:
+            return f"reorder at seq {seq}"
+    for previous, seq in zip([0, *seqs], seqs, strict=False):
+        if seq > previous + 1:
+            return f"gap at seq {seq}"
+    return None
+
+
+def join_events(sources: Mapping[str, list[dict]]) -> list[dict]:
+    """One run's events as every source read them, joined. Each source's seqs
+    must run 1, 2, 3 with no gap, repeat or reorder, and every source must
+    hold the same events."""
+    for name, events in sources.items():
+        if (flaw := _flaw([int(event["seq"]) for event in events])) is not None:
+            raise ProofError(f"{name}: {flaw}")
+    (first, joined), *others = sources.items()
+    for name, events in others:
+        if events != joined:
+            raise ProofError(f"{first} and {name} disagree")
+    return joined
+
+
+@dataclass(frozen=True)
+class Frame:
+    id: int | None
+    event: str
+    data: object
+
+
+def frames(lines: Iterable[str]) -> Iterator[Frame]:
+    """The frames of an event stream. A comment, the keepalive included,
+    is no frame."""
+    fields: dict[str, str] = {}
+    for line in lines:
+        if not line:
+            if fields:
+                yield Frame(
+                    int(fields["id"]) if "id" in fields else None,
+                    fields.get("event", "message"),
+                    json.loads(fields.get("data", "null")),
+                )
+            fields = {}
+        elif not line.startswith(":"):
+            name, _, value = line.partition(":")
+            fields[name] = value.removeprefix(" ")
+
+
+def read_stream(
+    rest: Rest, run_id: str, *, last_event_id: int | None = None, hang_up: int = 0
+) -> tuple[list[dict], object]:
+    """The events one connection to the stream sent, and its end frame's data.
+    With `hang_up`, the client closes after that many events, before any end
+    frame: that is the disconnect."""
+    headers = {**rest.headers, "Accept": server.STREAM_TYPE}
+    if last_event_id is not None:
+        headers["Last-Event-ID"] = str(last_event_id)
+    events: list[dict] = []
+    with rest.http.stream(
+        "GET",
+        f"{server.BASE_PATH}/runs/{run_id}/events",
+        headers=headers,
+        timeout=httpx.Timeout(60, read=SETTLE_SECONDS),
+    ) as response:
+        if response.status_code != 200:
+            raise ProofError(f"Event stream answered {response.status_code}")
+        for frame in frames(response.iter_lines()):
+            if frame.event == sse.END_EVENT:
+                return events, frame.data
+            if frame.id != frame.data["seq"]:
+                raise ProofError("A frame's id is not its event's seq")
+            events.append(frame.data)
+            if len(events) == hang_up:
+                return events, None
+    raise ProofError("Event stream closed with no end frame")
+
+
+# A small page, so a run's events take more than one page.
+PAGE = 2
+# How many events the first connection reads before it hangs up.
+HANG_UP_AFTER = 2
+
+
+def page_events(read: Callable[[int, int], Mapping]) -> list[dict]:
+    """Every event of a run, one small page at a time, following the cursor
+    each page names."""
+    events: list[dict] = []
+    cursor = 0
+    while True:
+        page = read(cursor, PAGE)
+        events.extend(page["events"])
+        if not page["has_more"]:
+            return events
+        if page["next_cursor"] <= cursor:
+            raise ProofError("An events page did not move its cursor")
+        cursor = page["next_cursor"]
+
+
+def _body(answer: Answer) -> object:
+    if not answer.ok:
+        raise ProofError(f"A read answered {answer.status}")
+    return answer.body
+
+
+def event_phase(rest: Rest, mcp: Remote, host: Host, report: Report) -> None:
+    """One new run read four ways: the REST and MCP pages by cursor, the
+    stream across a disconnect and a `Last-Event-ID` reconnect, and
+    `run events` over SSH. All four must join to one seq order."""
+    run_id = str(
+        _body(rest.call("create", {"repo": REPO, "agent": AGENT, "prompt": PROMPT}))[
+            "run_id"
+        ]
+    )
+    first, end = read_stream(rest, run_id, hang_up=HANG_UP_AFTER)
+    mid_run = _body(rest.call("get", {"run_id": run_id}))["state"] not in (
+        SETTLED_RUN_STATES
+    )
+    second: list[dict] = []
+    if end is None:
+        second, end = read_stream(rest, run_id, last_event_id=first[-1]["seq"])
+
+    def paged(remote: Remote) -> Callable[[int, int], Mapping]:
+        return lambda after, limit: _body(
+            remote.call(
+                "events", {"run_id": run_id, "after_seq": after, "limit": limit}
+            )
+        )
+
+    def by_cli(after: int, limit: int) -> Mapping:
+        return host.cli(
+            *step("events").commands[0].split(),
+            run_id,
+            "--after-seq",
+            str(after),
+            "--limit",
+            str(limit),
+        )
+
+    joined = join_events(
+        {
+            "rest page": page_events(paged(rest)),
+            "mcp page": page_events(paged(mcp)),
+            "stream": first + second,
+            "cli": page_events(by_cli),
+        }
+    )
+    report.add(
+        "events join",
+        Verdict.PASS,
+        f"{len(joined)} events in one seq order across REST, MCP, SSE and the CLI",
+    )
+    final = {"reason": sse.REASON_SETTLED, "final_seq": joined[-1]["seq"]}
+    report.add(
+        "events end frame",
+        Verdict.PASS if end == final else Verdict.FAIL,
+        f"end frame {end}, expected {final}",
+    )
+    report.add(
+        "events reconnect",
+        Verdict.PASS if mid_run else Verdict.INCONCLUSIVE,
+        f"hung up after {len(first)} events "
+        + ("while the run was active" if mid_run else "after the run had settled"),
+    )
+    seen = {event["type"] for event in joined}
+    wanted = set(step("create").events) | set(step("events").events)
+    unknown = seen - store.CANONICAL_EVENT_TYPES
+    missing = wanted - seen
+    report.add(
+        "events types",
+        Verdict.FAIL if unknown or missing else Verdict.PASS,
+        f"unknown {sorted(unknown)}, missing {sorted(missing)}",
+    )
 
 
 def drive(host: Host, out: Path, report: Report) -> None:

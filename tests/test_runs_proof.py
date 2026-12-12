@@ -398,3 +398,32 @@ def test_event_join_rejects_a_gap_a_repeat_and_a_reorder(stream, flaw):
         runs_smoke.join_events(
             {"page": whole, "stream": _events(*stream), "cli": whole}
         )
+
+
+def test_event_join_holds_every_source_to_the_same_events():
+    import runs_smoke
+    from mcp_smoke import ProofError
+
+    whole = _events(1, 2, 3)
+    assert runs_smoke.join_events({"page": whole, "stream": list(whole)}) == whole
+    other = [*whole[:2], {**whole[2], "type": "run.finished"}]
+    with pytest.raises(ProofError, match="^page and stream disagree$"):
+        runs_smoke.join_events({"page": whole, "stream": other})
+
+
+def test_stream_frames_skip_comments_and_keep_the_end_frame():
+    import runs_smoke
+
+    from romper.runs import sse
+
+    event = {"seq": 7, "type": "run.started", "payload": {}}
+    raw = (
+        sse.event_frame(event)
+        + sse.keepalive_frame()
+        + sse.end_frame({"reason": "run_settled", "final_seq": 7})
+    ).decode()
+
+    assert list(runs_smoke.frames(raw.split("\n"))) == [
+        runs_smoke.Frame(7, "run.started", event),
+        runs_smoke.Frame(None, "end", {"reason": "run_settled", "final_seq": 7}),
+    ]
