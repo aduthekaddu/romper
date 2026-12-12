@@ -10,11 +10,26 @@ import pytest
 from test_install_lib import run as run_lib
 
 ROOT = Path(__file__).resolve().parent.parent
+LIB = ROOT / "remote/lib.sh"
 INSTALLER = ROOT / "remote/install.d/96-runs.sh"
 UNIT = ROOT / "remote/units/romper-runs.service"
 INSTALL = ROOT / "remote/install.sh"
 UNINSTALL = ROOT / "remote/uninstall.sh"
 VERSIONS = ROOT / "remote/versions.env"
+
+
+def shipped_helper(name: str) -> str:
+    """One helper's own text out of the real lib.sh.
+
+    The stand-ins below put a lib.sh of their own in front of the step, so a
+    helper the step calls is a stand-in unless a test asks for the shipped one
+    by name. A check that decides whether setup touches a path has to be the
+    shipped one, or the test proves nothing about the host.
+    """
+    text = LIB.read_text()
+    start = text.index(f"\n{name}() {{\n")
+    end = text.index("\n}\n", start)
+    return text[start : end + 3]
 
 # Stand-ins for the lib.sh helpers 96-runs.sh calls. The ownership ledger, the
 # modes and the paths are real, so each test reads back what the step wrote.
@@ -160,7 +175,7 @@ def run_installer(
     """
     remote = tmp_path / "remote"
     remote.mkdir(exist_ok=True)
-    (remote / "lib.sh").write_text(STUBS)
+    (remote / "lib.sh").write_text(STUBS + shipped_helper("unsafe_ancestor"))
     if ship_profile:
         # The profile romper ships, not a stand-in, so these tests read back
         # the bytes a host would load.

@@ -152,23 +152,18 @@ done
 # and a tree romper did not record stays where it is.
 #
 # Only the last component of a recorded path is the path's own: the glob below
-# walks through a link above it and `rm -rf` follows one, so a link at $OPT or
-# at either directory under it points every recorded path into a tree romper
-# never made. Then nothing under it is romper's to remove, whatever the ledger
-# says, and the record stays for a next setup to judge against the chain it
-# finds.
+# walks through whatever stands above it and `rm -rf` follows what it finds, so
+# a link at $OPT or at either directory under it points every recorded path
+# into a tree romper never made, and a directory another account may write is
+# one it can swap for its own between the glob and the removal. Then nothing
+# under it is romper's to remove, whatever the ledger says, and the record
+# stays for a next setup to judge against the chain it finds.
 opt_goes=0
 if [[ -e $OPT ]] && owned_marker; then opt_goes=1; fi
 hermes_runtimes=$OPT/apps/hermes-run
-linked=
-for path in "$OPT" "${hermes_runtimes%/*}" "$hermes_runtimes"; do
-  if [[ -L $path ]]; then
-    linked=$path
-    break
-  fi
-done
-if [[ -n $linked ]]; then
-  log "Left the Hermes runtimes coding runs drive: $linked is a link, not a directory romper made"
+unsafe=$(unsafe_ancestor "$OPT" "$hermes_runtimes") || true
+if [[ -n $unsafe ]]; then
+  log "Left the Hermes runtimes coding runs drive: $unsafe"
 else
   for path in "$hermes_runtimes"/*; do
     if [[ -d $path && ! -L $path ]] && owned "$path"; then
