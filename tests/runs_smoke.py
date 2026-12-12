@@ -41,6 +41,7 @@ from mcp_smoke import PYTHON, ProofError, create_token, failure_details
 from runs_host_proof import EGRESS_REACHED, PROBE_REACHED, PROBE_REFUSALS, RUNS_DIR
 
 from romper import cli
+from romper.mcp import tokens as desktop_tokens
 from romper.provision import ssh
 from romper.runs import authz, layout, mcp_tools, scopes, server, sse, store
 from romper.runs.authz import RunAction
@@ -1367,9 +1368,9 @@ RUN_TOKENS: dict[str, tuple[frozenset[str], str]] = {
     "publisher": (frozenset({"runs:publish"}), REPO),
     "revoked": (frozenset({"runs:read"}), REPO),
 }
-# Desktop tokens the run gate must refuse: a label for each, and the scope
-# `romper token add` takes for it (romper.mcp.tokens.SCOPES).
-DESKTOP_SCOPES = {"mcp": "mcp", "mcp:exec": "mcp,mcp:exec", "usage-sync": "usage-sync"}
+# Desktop tokens the run gate must refuse: one per scope `romper token add`
+# takes, labelled by its last scope ("mcp,mcp:exec" is the exec token).
+DESKTOP_SCOPES = {scope.rsplit(",", 1)[-1]: scope for scope in desktop_tokens.SCOPES}
 # The steps a phase calls today. The rest wait for the phases 3E and F4
 # bring, and say so.
 DRIVEN = frozenset({"tokens", *(s.name for s in STEPS if s.tools)})
