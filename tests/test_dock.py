@@ -1,3 +1,4 @@
+import fcntl
 import shutil
 import subprocess
 from pathlib import Path
@@ -217,14 +218,19 @@ class FakePanels:
     --restart has the old panel start the new one before it exits, and
     --restart with no panel running becomes the panel and does not return.
     A panel told to quit exits exit_takes seconds later, or never when None.
-    A fresh start brings up `starts` panels. The commands in `hangs`, such as
+    A fresh start brings up `starts` panels, each of which quits `lasts`
+    seconds later, or never when None. The commands in `hangs`, such as
     pgrep or --quit, never return. pgrep fails with scan_error when set, and
     also lists the pids added with other() and gone()."""
 
-    def __init__(self, proc, *, exit_takes=1.0, starts=1, hangs=()):
-        self.proc = proc
+    def __init__(self, tmp, *, exit_takes=1.0, starts=1, lasts=None, hangs=()):
+        self.proc = tmp / "proc"
+        self.runtime = tmp / "run"
+        self.proc.mkdir()
+        self.runtime.mkdir()
         self.exit_takes = exit_takes
         self.starts = starts
+        self.lasts = lasts
         self.hangs = hangs
         self.now = 0.0
         self.envs = {}
@@ -279,7 +285,9 @@ class FakePanels:
     def start(self, display, manager, count=1):
         if not self.running(display):
             for _ in range(count):
-                self.run(display, manager)
+                pid = self.run(display, manager)
+                if self.lasts is not None:
+                    self.exits[pid] = self.now + self.lasts
 
     def clock(self):
         return self.now
@@ -316,7 +324,7 @@ class FakePanels:
 
 def restart(panels):
     dock.restart_panel(
-        ENV,
+        ENV | {"XDG_RUNTIME_DIR": str(panels.runtime)},
         runner=panels.runner,
         popen=panels.popen,
         sleep=panels.sleep,
@@ -433,3 +441,30 @@ def test_a_panel_that_exits_before_its_environment_is_read_does_not_count(tmp_pa
     panels.gone()
     restart(panels)
     assert len(panels.running(":77")) == 1
+
+
+def test_a_restart_waits_for_one_already_running_and_gives_up_in_time(tmp_path):
+    panels = FakePanels(tmp_path)
+    old = panels.run()
+    with open(panels.runtime / dock.PANEL_LOCK, "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(dock.DockError, match="another panel restart on :77"):
+            restart(panels)
+    assert panels.running(":77") == [old]
+
+
+def test_two_restarts_in_a_row_each_leave_one_new_panel(tmp_path):
+    panels = FakePanels(tmp_path)
+    first = panels.run()
+    restart(panels)
+    second = panels.running(":77")
+    restart(panels)
+    third = panels.running(":77")
+    assert len(third) == 1 and third not in ([first], second)
+
+
+def test_a_new_panel_that_quits_soon_after_it_starts_is_an_error(tmp_path):
+    panels = FakePanels(tmp_path, lasts=1.0)
+    panels.run()
+    with pytest.raises(dock.DockError, match="0 panels run on :77"):
+        restart(panels)

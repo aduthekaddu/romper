@@ -212,6 +212,7 @@ def sync(
 
 PANEL_VARS = ("DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER")
 PANEL_SECONDS = 10.0
+PANEL_LOCK = "dock-panel.lock"
 
 
 def panels(
