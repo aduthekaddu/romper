@@ -570,13 +570,15 @@ def test_a_write_restores_the_ledger_reader_mode(tmp_path):
     assert ledger.path.stat().st_mode & 0o777 == 0o640
 
 
-@pytest.mark.parametrize("entry", ["fifo", "symlink", "other-owner"])
+@pytest.mark.parametrize("entry", ["fifo", "directory", "symlink", "other-owner"])
 def test_a_write_refuses_a_ledger_that_is_not_its_own_regular_file(
     tmp_path, monkeypatch, entry
 ):
     path = tmp_path / "usage.db"
     if entry == "fifo":
         os.mkfifo(path)
+    elif entry == "directory":
+        path.mkdir()
     elif entry == "symlink":
         Ledger(tmp_path / "target.db").ingest("host", batch(record()))
         path.symlink_to(tmp_path / "target.db")
