@@ -377,7 +377,8 @@ def test_a_request_record_keeps_no_text_of_the_workers_own(
 ) -> None:
     """A worker names the method of every request it sends, and romper records
     it. Only a method-shaped name is kept, so that key cannot carry a frame of
-    the worker's own text into the event store (3C-B-3)."""
+    the worker's own text into the event store (3C-B-3), and the error that
+    ends the turn keeps no more of it than the record does (FC-5)."""
     worker = scripted_worker(
         [
             _send(_started(), flush=False),
@@ -390,6 +391,7 @@ def test_a_request_record_keeps_no_text_of_the_workers_own(
         _run(worker, requests=requests)
 
     assert failure.value.code == "approval_refused"
+    assert method not in str(failure.value)
     assert [record["method"] for record in requests] == ["unknown"]
 
 
