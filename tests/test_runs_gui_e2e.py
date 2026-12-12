@@ -32,7 +32,7 @@ from test_runs_sandbox_e2e import (
 
 from romper import display as display_module
 from romper.display import DisplayManager
-from romper.runs import GuiConfig, RunError, launcher, parse_runs_table
+from romper.runs import GuiConfig, RepoConfig, RunError, launcher, parse_runs_table
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.driver import MonotonicClock
 from romper.runs.launcher import DisplayLease
@@ -280,6 +280,53 @@ def test_a_local_root_refuses_a_gui_run_before_anything_is_stored(
     assert [one["reason"] for one in denied] == ["gui_unavailable"]
     assert denied[0]["outcome"] == "denied"
     assert denied[0]["action"] == "create"
+
+
+def _reserve(manager, env: LocalRunsEnv, *, key: str, gui: bool):
+    return manager._reserve_run(
+        repo=RepoConfig(
+            slug="scratch", path=env.scratch_repo, base_ref="refs/heads/main"
+        ),
+        agent="codex",
+        worker="codex",
+        prompt=PROMPT,
+        audit_time=MonotonicClock().now(),
+        idempotency_key=key,
+        actor="local-cli",
+        gui=gui,
+    )
+
+
+def test_a_screen_is_part_of_what_an_idempotency_key_asked_for(
+    gui_store, monkeypatch
+) -> None:
+    """One key cannot name two different requests, and a screen is part of the
+    request: a GUI create that reuses a headless key is a conflict, not a
+    replay of the headless run. A retry of the headless request itself still
+    replays, because its identity did not change.
+    """
+    from romper.runs.manager import LocalRunManager
+
+    layout, _, env = gui_store
+    monkeypatch.setattr(LocalRunManager, "_require_daemon", lambda _: None)
+    manager = LocalRunManager(layout)
+    first = _reserve(manager, env, key="one-key", gui=False)
+    assert not first.replayed
+    retried = _reserve(manager, env, key="one-key", gui=False)
+    assert retried.replayed
+    assert retried.run["run_id"] == first.run["run_id"]
+
+    with pytest.raises(RunError) as conflict:
+        _reserve(manager, env, key="one-key", gui=True)
+    assert conflict.value.code == "idempotency_conflict"
+    # The other way round is a conflict too, and the GUI run is its own run.
+    with_screen = _reserve(manager, env, key="other-key", gui=True)
+    assert not with_screen.replayed
+    assert _reserve(manager, env, key="other-key", gui=True).replayed
+    with pytest.raises(RunError) as reversed_conflict:
+        _reserve(manager, env, key="other-key", gui=False)
+    assert reversed_conflict.value.code == "idempotency_conflict"
+    assert with_screen.run["run_id"] != first.run["run_id"]
 
 
 def test_display_record_written_before_the_unit_starts(displays, gui_store) -> None:
