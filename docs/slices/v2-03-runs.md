@@ -358,6 +358,17 @@ Run the opt-in single-adapter host smoke with
 For a configured generic agent, set the environment value to `acp` or `cli`
 and pass its name with `--agent`.
 
+The Sub-slice 3E host readback is
+`[host] sudo python3 tests/runs_host_proof.py --local --slice3e --out DIR`. It
+reads back what setup made, readiness on each surface, the scheduler under a
+burst of runs, one run's private screen and the file its turn left, and a
+daemon restart with live runs. It drives the bundled fixture, so it needs no
+vendor install, and it takes the real-adapter steps only for the agent
+`ROMPER_RUNS_REAL_ADAPTER` names. The host it runs on needs
+`[runs] max_concurrent = 2` and `[runs.gui] enabled = true`; a claim that host
+cannot answer prints `BLOCKED`, and a run with one blocked check and no failure
+exits 2 and calls the verdict inconclusive.
+
 > **Unverified live behavior until Tier 2A/2B execution:** Vendor CLI flags and protocol frames (`codex 0.163.0` outer-`bwrap` configuration and `app-server` steering, `claude-code 2.1.304`, `grok 1.0.62`, `agy 1.5.0`, `cursor-agent 2026.10.22-27dcf5f`, `opencode 1.19.3`, `hermes 0.22.2` standalone runtime), Ubuntu 24.04 `bubblewrap` + `romper-run-bwrap` AppArmor userns confinement, `romper-run-display@.service` bare-Xvfb recording, `nftables` `oifname "tailscale0"` + IPv6 egress blocking, and live Tailscale Serve socket publishing are unverified at planning time. Do not treat static design or Tier 1 fixtures as proof of these live boundaries.
 
 ### Sanitized PR proof and artifact rules
