@@ -575,18 +575,23 @@ def test_status_refuses_a_stored_credential_whose_kind_is_not_a_name(
     assert "Traceback" not in result.stderr
 
 
-def test_status_refuses_a_stored_credential_nested_past_the_parser(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "body",
+    [b"[" * 15_000 + b"]" * 15_000, b'{"generation":' + b"1" * 5000 + b"}"],
+    ids=["nesting past the parser", "a number past the parser"],
+)
+def test_status_refuses_a_stored_credential_the_parser_cannot_read(
+    tmp_path: Path, body: bytes
 ) -> None:
-    """The same rule for a shape the parser cannot walk at all: nesting inside
-    the stored bound is refused as unreadable, so `status` and `clear` answer
-    instead of ending in a traceback."""
+    """The same rule for a shape the parser builds no value from: nesting it
+    cannot walk, or a number of more digits than it converts, inside the
+    stored bound, is refused as unreadable, so `status` and `clear` answer
+    instead of ending in a traceback (FC-4)."""
     root = _credential_root(tmp_path)
     secrets = _secrets_dir(root)
     secrets.mkdir(mode=0o700)
     path = _credential_path(root)
-    depth = 15_000
-    path.write_bytes(b"[" * depth + b"]" * depth + b"\n")
+    path.write_bytes(body + b"\n")
     path.chmod(0o600)
 
     result = _run_credential(root, "status", "codex", "--json")

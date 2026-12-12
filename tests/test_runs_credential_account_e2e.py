@@ -265,15 +265,16 @@ def test_an_account_file_the_store_could_not_read_back_is_refused(
     }
 
 
-def test_a_login_result_nested_deeper_than_the_parser_reads_is_refused(
-    tmp_path: Path,
-) -> None:
+@pytest.mark.parametrize(
+    "raw",
+    [b"[" * 15_000 + b"]" * 15_000, b'{"n":' + b"1" * 5000 + b"}"],
+    ids=["nesting past the parser", "a number past the parser"],
+)
+def test_a_login_result_the_parser_cannot_read_is_refused(raw: bytes) -> None:
     """A login's bytes are a `romper-run` process's own, so no shape of them
-    is a traceback: nesting inside the byte bound that the JSON parser cannot
-    walk is refused the way bad JSON is, and the operator is told nothing was
-    stored."""
-    depth = 15_000
-    raw = b"[" * depth + b"]" * depth
+    is a traceback: nesting the JSON parser cannot walk, or a number of more
+    digits than it converts, inside the byte bound, is refused the way bad
+    JSON is, and the operator is told nothing was stored (FC-4)."""
     assert len(raw) <= credentials.MAX_AUTH_BYTES, "the file is inside the bound"
 
     with pytest.raises(RunError) as refusal:
