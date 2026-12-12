@@ -422,8 +422,19 @@ def drain_scope(
 ) -> str | None:
     """Drain the scope a host worker ran in, with the live launcher handle when
     this daemon still holds one. None when nothing can write to the run any
-    more; otherwise why the scope is not drained."""
+    more; otherwise why the worker is not proved gone.
+
+    A local worker runs in a process group and has no scope, so its own exit
+    is the only proof a local root has: a leader the teardown's reap has not
+    collected is a process that may still write, and answering proved for it
+    freed the run's slot beside a live worker. The release pass then frees the
+    slot by the run's worker lock, which a local worker holds as a host one
+    does. A turn that never launched holds no handle and proves what it
+    always did.
+    """
     if scope is None:
+        if handle is not None and handle.poll() is None:
+            return "the local worker's own process was not reaped"
         return None
     result = scopes.stop(
         handle, scope, grace=SCOPE_GRACE_SECONDS, cgroup_root=layout.cgroup_root
