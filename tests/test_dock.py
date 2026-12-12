@@ -201,6 +201,9 @@ ENV = {
 }
 
 
+PF_EXITING = 0x4
+
+
 def assignments(argv):
     return dict(arg.split("=", 1) for arg in argv if "=" in arg)
 
@@ -220,7 +223,9 @@ class FakePanels:
     --restart has the old panel start the new one before it exits, and
     --restart with no panel running becomes the panel and does not return.
     A panel told to quit exits exit_takes seconds later, or never when None,
-    and --quit exits with quit_status.
+    and --quit exits with quit_status. With exiting, a panel told to quit
+    spends those seconds exiting: the kernel marks it PF_EXITING, its
+    environment cannot be read, and it still holds its session bus.
     A fresh start brings up `starts` panels, each of which quits `lasts`
     seconds later, or never when None; with respawns the session starts
     each one again at once, as it does a panel that crashes. The commands
@@ -234,6 +239,7 @@ class FakePanels:
         *,
         exit_takes=1.0,
         quit_status=0,
+        exiting=False,
         starts=1,
         lasts=None,
         respawns=False,
@@ -245,6 +251,7 @@ class FakePanels:
         self.runtime.mkdir()
         self.exit_takes = exit_takes
         self.quit_status = quit_status
+        self.exiting = exiting
         self.starts = starts
         self.lasts = lasts
         self.respawns = respawns
@@ -257,17 +264,24 @@ class FakePanels:
         self.scan_error = None
         self.next_pid = 500
 
-    def entry(self, environ, state="S"):
+    def entry(self, environ, state="S", flags=0):
         """A new pid's /proc entry; environ None makes it unreadable."""
         pid = self.next_pid
         self.next_pid += 1
         (self.proc / str(pid)).mkdir()
-        if environ is None:
-            (self.proc / str(pid) / "environ").mkdir()
-        else:
-            (self.proc / str(pid) / "environ").write_bytes(environ)
-        (self.proc / str(pid) / "stat").write_text(f"{pid} (xfce4-panel) {state} 1\n")
+        self.write(pid, environ, state, flags)
         return pid
+
+    def write(self, pid, environ, state, flags):
+        path = self.proc / str(pid)
+        if environ is None:
+            (path / "environ").unlink(missing_ok=True)
+            (path / "environ").mkdir(exist_ok=True)
+        else:
+            (path / "environ").write_bytes(environ)
+        (path / "stat").write_text(
+            f"{pid} (xfce4-panel) {state} 1 {pid} {pid} 0 -1 {flags} 0 0\n"
+        )
 
     def run(self, display=":77", manager=MANAGER):
         env = {"DISPLAY": display, "DBUS_SESSION_BUS_ADDRESS": f"bus-{display}"}
@@ -277,10 +291,10 @@ class FakePanels:
         self.envs[pid] = env
         return pid
 
-    def other(self, environ=None, state="S"):
+    def other(self, environ=None, state="S", flags=0):
         """An xfce4-panel process that holds no display's bus, such as a
         zombie (state Z)."""
-        pid = self.entry(environ, state)
+        pid = self.entry(environ, state, flags)
         self.others.append(pid)
         return pid
 
@@ -323,6 +337,7 @@ class FakePanels:
 
     def sleep(self, seconds):
         self.now += seconds
+        self.running()
 
     def runner(self, argv, **kwargs):
         if (argv[0] if argv[0] == "pgrep" else argv[-1]) in self.hangs:
@@ -341,6 +356,8 @@ class FakePanels:
         assert argv[-1] in ("--quit", "--restart") and owners, argv
         if self.exit_takes is not None:
             self.exits.setdefault(owners[0], self.now + self.exit_takes)
+        if self.exiting:
+            self.write(owners[0], None, "R", PF_EXITING)
         if argv[-1] == "--restart":
             self.start(env["DISPLAY"], self.envs[owners[0]].get("SESSION_MANAGER"))
             return subprocess.CompletedProcess(argv, 0, "", "")
@@ -460,7 +477,7 @@ def test_a_panel_with_no_display_is_an_error(tmp_path):
 def test_a_panel_that_exited_and_is_not_yet_reaped_does_not_count(tmp_path):
     panels = FakePanels(tmp_path)
     panels.run()
-    panels.other(state="Z")
+    panels.other(state="Z", flags=PF_EXITING)
     restart(panels)
     assert len(panels.running(":77")) == 1
 
@@ -531,3 +548,11 @@ def test_romper_apps_dock_logs_a_nonzero_quit_exit(monkeypatch, capsys):
     monkeypatch.setattr(dock, "restart_panel", lambda env: 1)
     assert apps_command.run_dock(argparse.Namespace()) == 0
     assert capsys.readouterr().out == "Dock updated; xfce4-panel --quit exited 1\n"
+
+
+def test_a_panel_that_has_begun_to_exit_is_waited_for(tmp_path):
+    panels = FakePanels(tmp_path, exiting=True)
+    old = panels.run()
+    restart(panels)
+    new = panels.running(":77")
+    assert len(new) == 1 and new != [old]

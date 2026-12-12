@@ -422,7 +422,8 @@ class FakeSystem:
         self.checks = 0
         self.proc = tmp / "proc"
         (self.proc / "600").mkdir(parents=True)
-        (self.proc / "600" / "stat").write_text("600 (xfce4-panel) S 1\n")
+        stat = "600 (xfce4-panel) S 1 600 600 0 -1 0 0 0\n"
+        (self.proc / "600" / "stat").write_text(stat)
         if panel_display is None:
             (self.proc / "600" / "environ").mkdir()
         else:
