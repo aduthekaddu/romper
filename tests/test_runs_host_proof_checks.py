@@ -37,6 +37,13 @@ PUBLISHED = [
     f"tcp {TAILNET[0]}:{RUN_PUBLISHED_PORT}",
     f"tcp [{TAILNET[1]}]:{RUN_PUBLISHED_PORT}",
 ]
+# How `ss` writes a socket bound to one interface's address: the interface
+# follows the address. Serve binds its frontends that way, so this is the
+# shape a host answers with.
+SCOPED = [
+    f"tcp {TAILNET[0]}%tailscale0:{RUN_PUBLISHED_PORT}",
+    f"tcp [{TAILNET[1]}%tailscale0]:{RUN_PUBLISHED_PORT}",
+]
 TAILNET_HOST = "TAILNET_HOST"
 SERVE_RECORD = {
     "hostname": TAILNET_HOST,
@@ -80,11 +87,21 @@ def test_service_listener_verdict_passes_a_tailnet_only_listener() -> None:
     )
 
 
+def test_service_listener_verdict_passes_a_listener_bound_to_an_interface() -> None:
+    """The address is the claim; the interface `ss` prints beside it is not a
+    second address, and a verdict that reads it as one fails a host whose
+    Serve frontends are bound to the tailnet interface."""
+    assert service_listener_verdict(SCOPED, TAILNET)[0] is True
+
+
 @pytest.mark.parametrize(
     "listeners",
     [
         # Nothing published: the endpoint a client is given answers nowhere.
         ["tcp 127.0.0.1:8782"],
+        # An interface scope is no excuse: the address still has to be one of
+        # this host's tailnet addresses.
+        [*SCOPED, f"tcp 127.0.0.1%lo:{RUN_PUBLISHED_PORT}"],
         # The reserved port must stay unused, whoever holds it.
         [*PUBLISHED, f"tcp 127.0.0.1:{RUN_RESERVED_PORT}"],
         [*PUBLISHED, f"tcp 0.0.0.0:{RUN_RESERVED_PORT}"],
