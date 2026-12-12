@@ -329,6 +329,24 @@ def test_a_screen_is_part_of_what_an_idempotency_key_asked_for(
     assert with_screen.run["run_id"] != first.run["run_id"]
 
 
+def test_a_headless_request_keeps_the_identity_it_was_stored_with() -> None:
+    """A key a store already holds was bound to a headless digest, so that
+    digest cannot move: a screen is a field the payload carries only when the
+    request asked for one."""
+    from romper.runs.manager import _create_request_digest
+
+    repo = RepoConfig(
+        slug="scratch", path=Path("/repos/scratch"), base_ref="refs/heads/main"
+    )
+    assert (
+        _create_request_digest(repo=repo, agent="codex", prompt=PROMPT)
+        == "3578f84fb651ceea9840bd9cf804f40bc8879a0a6ff407ef4139aace3a21c5e3"
+    )
+    assert _create_request_digest(
+        repo=repo, agent="codex", prompt=PROMPT, gui=True
+    ) != _create_request_digest(repo=repo, agent="codex", prompt=PROMPT)
+
+
 def test_display_record_written_before_the_unit_starts(displays, gui_store) -> None:
     from romper.runs import driver
 
