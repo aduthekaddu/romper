@@ -37,6 +37,9 @@ SCALED_TURN_OUTPUT_BYTES = 1024 * 1024
 # A turn's stored-event cap, scaled so a test crosses it without paying for
 # thousands of store writes.
 SCALED_TURN_EVENT_CAP = 200
+# The grace an interrupt allows while a write deadline is held, long enough
+# that the grace ends no turn a test is holding and the held deadline decides.
+HELD_CANCEL_GRACE_SECONDS = 120.0
 GROUP_WRITE_HOOKS = {
     "group_write_after_resolve": "resolve_source_repo",
     "group_write_after_tree_check": "validate_base_tree",
@@ -1301,14 +1304,34 @@ def _install_kill_after_approval_record(observer_path: Path) -> None:
     RunStore.append_event = wrapped_append  # type: ignore[method-assign]
 
 
-def _install_log_worker_writes(observer_path: Path) -> None:
+def _install_log_worker_writes(observer_path: Path, release: Path) -> None:
     """Log every control read the driver makes and every frame it sends, with
     the bytes the worker has not accepted yet. A test reads them back to see
-    that a pending write never stops the control poll (C19)."""
+    that a pending write never stops the control poll (C19).
+
+    Until `release` exists, the frame at the front of the queue keeps getting
+    its write deadline back, and the grace an interrupt allows is long enough
+    that it decides nothing. So the turn ends when the test says the commands
+    it wanted read are in, not after however long the test took to commit
+    them: whether a command was read in time is what the test reads from the
+    lines above, and neither answer may depend on how loaded the host is.
+    """
     import time
 
     from romper.runs.adapters import codex as codex_mod
     from romper.runs.store import RunStore
+
+    codex_mod.CANCEL_GRACE_SECONDS = HELD_CANCEL_GRACE_SECONDS
+    original_pump = codex_mod._FrameWriter.pump
+
+    def wrapped_pump(self: object) -> bool:
+        queue = self._queue  # type: ignore[attr-defined]
+        if queue and not release.exists():
+            data, _ = queue[0]
+            queue[0] = (data, time.monotonic() + codex_mod.WRITE_DEADLINE_SECONDS)
+        return bool(original_pump(self))
+
+    codex_mod._FrameWriter.pump = wrapped_pump  # type: ignore[method-assign]
 
     original_control = RunStore.read_control
 
@@ -1749,7 +1772,9 @@ def main(argv: list[str] | None = None) -> int:
     elif parsed.fault == "kill_after_approval_record":
         _install_kill_after_approval_record(parsed.observer)
     elif parsed.fault == "log_worker_writes":
-        _install_log_worker_writes(parsed.observer)
+        if parsed.target is None:
+            raise SystemExit("--fault log_worker_writes requires --target RELEASE")
+        _install_log_worker_writes(parsed.observer, parsed.target)
     elif parsed.fault == "control_read_error_after_interrupt":
         _install_control_read_error_after_interrupt(parsed.observer)
     elif parsed.fault == "scale_output_limit":
