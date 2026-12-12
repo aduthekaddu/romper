@@ -737,15 +737,21 @@ class FakeUninstallHost:
     Every `GONE` thing is there while romper is installed and answers what
     the data wants once it is gone; every `KEPT` and `RESTORED` entry
     answers a reading of its own. `breaks` names an entry the uninstall
-    changes and `doubles` one the reinstall changes, which is what a store
-    counted twice looks like.
+    changes, `doubles` one the reinstall changes, which is what a store
+    counted twice looks like, and `again` one that only the second run of
+    `moment`'s command changes.
+
+    A readback two entries share is answered from the state the host is in,
+    as the host itself would answer it.
     """
 
-    def __init__(self, *, breaks=(), doubles=()):
+    def __init__(self, *, breaks=(), doubles=(), again=(), moment="uninstall"):
         import runs_smoke
 
         self.breaks = set(breaks)
         self.doubles = set(doubles)
+        self.again = set(again)
+        self.moment = moment
         self.installed = True
         self.uninstalls = 0
         self.setups = 0
@@ -772,6 +778,9 @@ class FakeUninstallHost:
             return f"{entry.name} changed"
         if entry.name in self.doubles and self.setups:
             return f"{entry.name} doubled"
+        twice = self.uninstalls if self.moment == "uninstall" else self.setups
+        if entry.name in self.again and twice > 1:
+            return f"{entry.name} again"
         return f"{entry.name} reading"
 
     def attempt(self, argv):
@@ -973,3 +982,38 @@ def test_the_token_and_the_run_from_before_the_uninstall_are_read_back(
         None if resume == "stopped" else runs_smoke.Verdict[resume]
     )
     assert remote.calls.count("stop") == (1 if resume == "PASS" else 0)
+
+
+def test_the_uninstall_may_move_a_reading_the_reinstall_may_not(monkeypatch):
+    """Stopping the daemon settles the run left active, which writes rows and
+    log lines of its own. The phase holds the reading it finds afterwards and
+    the reinstall must leave that one alone."""
+    import runs_smoke
+
+    monkeypatch.setenv("reuse_expected", "1")
+    moved = _same_entry(runs_smoke, runs_smoke.STILL)
+    host = FakeUninstallHost(breaks={moved})
+    report = runs_smoke.Report()
+
+    runs_smoke.uninstall_phase(host, runs_smoke.pre_uninstall(host), report)
+
+    assert report.passed(), report.text()
+    assert any(check.name.endswith(moved) for check in report.checks)
+
+
+@pytest.mark.parametrize("moment", ["uninstall", "setup"])
+def test_a_second_uninstall_or_setup_must_change_nothing(monkeypatch, moment):
+    """Running either command twice is part of section 4: the second one
+    exits 0 and moves no reading (Decision 15)."""
+    import runs_smoke
+
+    monkeypatch.setenv("reuse_expected", "1")
+    moved = _same_entry(runs_smoke, runs_smoke.SAME)
+    host = FakeUninstallHost(again={moved}, moment=moment)
+    report = runs_smoke.Report()
+
+    runs_smoke.uninstall_phase(host, runs_smoke.pre_uninstall(host), report)
+
+    verdicts = {check.name: check.verdict for check in report.checks}
+    assert verdicts[f"second {moment}"] is runs_smoke.Verdict.FAIL
+    assert (host.uninstalls, host.setups) == (2, 2)
