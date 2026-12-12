@@ -413,6 +413,52 @@ def test_a_headless_request_keeps_the_identity_it_was_stored_with() -> None:
     ) != _create_request_digest(repo=repo, agent="codex", prompt=PROMPT)
 
 
+def test_a_launch_is_held_to_the_socket_and_cookie_it_checked(
+    displays, gui_store
+) -> None:
+    """A worker is given the display's own socket and cookie, not two names.
+
+    The invocation check runs before a launch, and then bubblewrap resolves
+    the socket's path and the cookie is read from its path, so a unit that
+    was replaced between the two steps would have handed the worker whatever
+    answered to those names. The lease carries the descriptors the acquire
+    checked, which is the data shape the plan's 3.5 asks for (`xauth_fd`).
+    """
+    from romper.runs import driver
+
+    layout, runs, env = gui_store
+    run_id = _gui_run(layout, runs, env)
+    lease = driver.acquire_display(
+        layout, runs, run_id=run_id, gui=GuiConfig(enabled=True)
+    )
+    socket_path = displays.x11 / "X78"
+    first = socket_path.stat().st_ino
+    cookie = Path(lease.authority).read_bytes()
+
+    # The display's unit is replaced under both names: a new socket at the
+    # same path, and a new cookie file where the old one was.
+    socket_path.unlink()
+    listener = socket_module.socket(socket_module.AF_UNIX)
+    listener.bind(str(socket_path))
+    listener.listen(1)
+    displays.sockets.append(listener)
+    Path(lease.authority).write_bytes(b"another unit's cookie")
+    assert socket_path.stat().st_ino != first
+
+    # The cookie the worker is given is the one the acquire read, and the
+    # socket it binds is the one the acquire checked.
+    cookie_fd = launcher.display_cookie_fd(lease)
+    try:
+        assert os.pread(cookie_fd, len(cookie) + 32, 0) == cookie
+        argv = launcher.display_argv(lease, cookie_fd)
+        assert str(socket_path) not in argv
+        assert f"/proc/self/fd/{lease.socket_fd}" in argv
+        assert os.fstat(lease.socket_fd).st_ino == first
+    finally:
+        os.close(cookie_fd)
+    lease.close()
+
+
 def test_display_record_written_before_the_unit_starts(displays, gui_store) -> None:
     from romper.runs import driver
 
