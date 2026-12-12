@@ -159,3 +159,84 @@ def test_driver_expects_every_canonical_event_type(monkeypatch):
         "event run.published has no step",
         "event usage.updated is named by the driver but not served",
     }
+
+
+@pytest.mark.parametrize(
+    ("error", "reason", "details"),
+    [
+        (
+            OSError(13, "denied /home/romper/repo at 100.101.102.103"),
+            "PermissionError",
+            [{"type": "PermissionError", "errno": 13}],
+        ),
+        (
+            "proof",
+            "Run settled failed on TAILNET_HOST",
+            [{"type": "ProofError"}],
+        ),
+    ],
+)
+def test_failure_writes_private_details_and_exits_one(
+    tmp_path, monkeypatch, capsys, error, reason, details
+):
+    import json
+    import sys
+
+    import runs_smoke
+    from mcp_smoke import ProofError
+
+    if error == "proof":
+        error = ProofError("Run settled failed on node-7.tail1234.ts.net")
+
+    def drive(host, out, report):
+        report.add("service", runs_smoke.Verdict.PASS, "romper-runs.service active")
+        raise error
+
+    monkeypatch.setattr(runs_smoke, "Host", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runs_smoke, "drive", drive)
+    out = tmp_path / "runs"
+    monkeypatch.setattr(sys, "argv", ["runs_smoke.py", "HOST", "--out", str(out)])
+
+    assert runs_smoke.main() == 1
+
+    result = (out / "result.txt").read_text()
+    assert result == (
+        "PASS service: romper-runs.service active\n"
+        f"FAIL drive: stopped: {reason}; live runs proof incomplete\n"
+    )
+    assert capsys.readouterr().out == result
+    failure = out / "failure-details.json"
+    assert json.loads(failure.read_text()) == details
+    assert failure.stat().st_mode & 0o777 == 0o600
+    for private in ("/home/romper", "100.101.102.103", "tail1234"):
+        assert private not in result + failure.read_text()
+
+
+@pytest.mark.parametrize("target", [None, "HOST"])
+def test_host_keeps_only_a_failed_commands_stderr_privately(
+    tmp_path, monkeypatch, target
+):
+    import subprocess
+
+    import runs_smoke
+    from mcp_smoke import ProofError
+
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1, b"bearer on stdout", b"refused")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    host = runs_smoke.Host(target, evidence=tmp_path)
+
+    with pytest.raises(ProofError):
+        host.command(["sudo", "-n", "true"])
+
+    if target is None:
+        assert calls == [["sudo", "-n", "true"]]
+    else:
+        assert calls[0][0] == "ssh" and calls[0][-2:] == ["HOST", "sudo -n true"]
+    kept = list(tmp_path.iterdir())
+    assert [path.read_bytes() for path in kept] == [b"refused"]
+    assert kept[0].stat().st_mode & 0o777 == 0o600
