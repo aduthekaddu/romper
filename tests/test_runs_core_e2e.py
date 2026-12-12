@@ -3776,6 +3776,48 @@ def _shown_without_events(runs_env: LocalRunsEnv, run_id: str) -> dict[str, obje
     return payload
 
 
+def _open_read_snapshot(runs_env: LocalRunsEnv) -> sqlite3.Connection:
+    """One read-only snapshot of the runs database, open until it is closed.
+
+    SQLite empties the WAL when a writer closes, but never the frames a
+    reader may still need, and a read-only connection cannot empty it. So
+    while this snapshot is open, every writer that closes leaves its frames
+    in the WAL, which is where a loaded host leaves them too (#90).
+    """
+    database = runs_env.state_dir / "runs.sqlite3"
+    conn = sqlite3.connect(
+        f"{database.as_uri()}?mode=ro",
+        uri=True,
+        timeout=CLI_TIMEOUT_SECONDS,
+        isolation_level=None,
+    )
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN DEFERRED")
+        conn.execute("SELECT count(*) FROM runs").fetchone()
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _checkpoint_wal(runs_env: LocalRunsEnv) -> None:
+    """Copy the runs database's WAL into the file and empty the WAL.
+
+    Only a writer empties the WAL, and only while no reader holds an older
+    snapshot of it. So after a run the WAL holds frames or not by timing
+    alone, and a test that reads its size empties it first, through the one
+    connection that can (#90).
+    """
+    database = runs_env.state_dir / "runs.sqlite3"
+    conn = sqlite3.connect(database, timeout=CLI_TIMEOUT_SECONDS, isolation_level=None)
+    try:
+        busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    finally:
+        conn.close()
+    assert busy == 0, "a reader still holds the runs database WAL"
+
+
 def test_list_reports_runs_newest_first_with_filters_and_writes_nothing(
     unserved_runs_env: LocalRunsEnv,
     run_daemon,
@@ -3789,16 +3831,24 @@ def test_list_reports_runs_newest_first_with_filters_and_writes_nothing(
     # database and the audit log.
     daemon = run_daemon(runs_env.local_root, runs_env.config_path)
     assert daemon.notify == "READY=1", daemon.output()
-    run_ids: list[str] = []
-    for prompt in ("SYNTHETIC-LIST-FIRST", "SYNTHETIC-LIST-SECOND"):
-        created = _create_scratch_run(runs_env, prompt)
+    created = _create_scratch_run(runs_env, "SYNTHETIC-LIST-FIRST")
+    assert created.returncode == 0, _cli_output(created)
+    first_id = str(json.loads(created.stdout)["run_id"])
+    # One held snapshot keeps every writer that closes meanwhile from
+    # emptying the WAL, so the WAL holds frames below however this host is
+    # loaded, rather than on the timing that made this test flaky (#90).
+    held = _open_read_snapshot(runs_env)
+    try:
+        created = _create_scratch_run(runs_env, "SYNTHETIC-LIST-SECOND")
         assert created.returncode == 0, _cli_output(created)
-        run_ids.append(json.loads(created.stdout)["run_id"])
-    first_id, second_id = run_ids
-    # The daemon polls the database, so stop it before reading the file tree.
-    # One read after that lets SQLite drain the WAL its last write left.
-    daemon.stop()
-    assert _list_runs(runs_env, "--json").returncode == 0
+        second_id = str(json.loads(created.stdout)["run_id"])
+        # The daemon polls the database, so stop it before reading the tree.
+        daemon.stop()
+    finally:
+        held.close()
+    # Empty the WAL the runs left, so what the list calls leave in it is all
+    # the assertion below reads.
+    _checkpoint_wal(runs_env)
     before = _file_tree_state(runs_env.local_root)
 
     listed = _list_runs(runs_env, "--json")
@@ -4023,9 +4073,8 @@ def test_list_refuses_unsafe_database_files_without_printing_runs(
     assert created.returncode == 0, _cli_output(created)
     run_id = json.loads(created.stdout)["run_id"]
     # The daemon polls the database, so stop it before touching the files it
-    # reads. One read after that lets SQLite drain the WAL its last write left.
+    # reads.
     daemon.stop()
-    assert _list_runs(runs_env, "--json").returncode == 0
     path = runs_env.state_dir / name
     if not path.exists():
         path.touch(mode=0o600)
