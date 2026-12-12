@@ -69,6 +69,7 @@ from runs_host_proof import (
     foreign_runs_verdict,
     is_active,
     live_runs,
+    main,
     measured_version,
     new_listeners,
     packages_verdict,
@@ -2168,6 +2169,38 @@ def test_stdout_carries_the_verdict_and_the_name_alone(
     kept = (out / VERDICTS).read_text(encoding="utf-8")
     assert "listeners=3 /var/lib" in kept
     assert "no --token-file" in kept
+
+
+@pytest.mark.parametrize(
+    ("verdict", "code"),
+    [(True, 2), (False, 1)],
+)
+def test_the_whole_run_ends_in_one_verdict_word(
+    verdict: bool,
+    code: int,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What the mode leaves on stdout: the checks, then one word. The counts
+    and the lists of names a summary used to print are already in those lines,
+    and a name a reader wants the readback for is under --out."""
+    monkeypatch.setattr(Host, "py", lambda self, label, script: {"root_uid": 0})
+
+    def one_step(proof: Proof, accounts: dict[str, int], **rest: object) -> None:
+        proof.check("a claim this host answered", verdict, "listeners=3 /var/lib")
+        proof.blocked("a claim this host could not answer", "no --token-file")
+
+    monkeypatch.setattr("runs_host_proof.check_slice3e", one_step)
+
+    answered = main(["--local", "--out", str(tmp_path / "out"), "--slice3e"])
+
+    assert answered == code
+    assert capsys.readouterr().out == (
+        f"{PASS if verdict else FAIL}  a claim this host answered\n"
+        "BLOCKED  a claim this host could not answer\n"
+        f"verdict: {'INCONCLUSIVE' if verdict else 'FAIL'}\n"
+    )
 
 
 def test_a_blocked_check_is_neither_a_pass_nor_a_failure() -> None:

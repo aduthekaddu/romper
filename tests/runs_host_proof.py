@@ -4068,18 +4068,19 @@ def main(argv: list[str] | None = None) -> int:
             )
     except HostError as error:
         proof.check("the proof ran to its end", False, str(error))
+    # Stdout carries one line per check, its verdict and its name, and this
+    # one word at the end. Every count and every list of names a summary
+    # could print is already in those lines, and the whole run's evidence,
+    # details included, is under --out.
     failed = proof.failed()
     unproven = proof.unproven()
-    passed = len(proof.results) - len(failed) - len(unproven)
-    print(f"{passed} of {len(proof.results)} checks passed")
-    if unproven:
-        print("blocked: " + ", ".join(unproven))
     if failed:
-        print("failed: " + ", ".join(failed))
+        print("verdict: FAIL")
         return 1
     if unproven:
         print("verdict: INCONCLUSIVE")
         return 2
+    print("verdict: PASS")
     return 0
 
 
