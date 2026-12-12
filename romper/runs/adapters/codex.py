@@ -3,18 +3,16 @@
 from __future__ import annotations
 
 import json
-import os
 import posixpath
 import signal
 import string
 import subprocess
 import time
-from collections import deque
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 from romper.runs import (
     THREAD_MISSING,
@@ -35,10 +33,14 @@ from romper.runs.adapters.base import (
     signal_group,
 )
 from romper.runs.adapters.stdio import (
+    MAX_TURN_OUTPUT_BYTES,
+    WORKER_OUTPUT_LIMIT,
+    WORKER_PROTOCOL_ERROR,
     FrameReader,
     _close_stream,
     _reap_process_group,
 )
+from romper.runs.adapters.stdio import FrameWriter as _FrameWriter
 from romper.runs.adapters.stdio import (
     WorkerExited as _WorkerExited,
 )
@@ -59,15 +61,6 @@ BACKGROUND_FIXTURE_TIMEOUT_SECONDS = 50.0
 # end the turn, before it stops the worker itself.
 CANCEL_GRACE_SECONDS = 10.0
 EXIT_GRACE_SECONDS = 10.0
-# What one turn's worker may send, and what it may be sent (C19). Each bound
-# is a module attribute, so the fault driver scales it down and no test waits
-# for a real one. There is no bound on how many frames a turn may send: the
-# bytes, the items and the stored events are what cost anything.
-#
-# How much of its stdout romper reads at once, and the longest line it reads
-# at all. A line over the limit is refused whichever chunk carries its end.
-# Everything one turn may read from its worker's stdout.
-MAX_TURN_OUTPUT_BYTES = 256 * 1024 * 1024
 # How many items a worker may have started and not finished at one time.
 MAX_OPEN_ITEMS = 64
 # How much of one item's output romper keeps. The rest is counted, not kept.
@@ -76,10 +69,6 @@ MAX_ITEM_OUTPUT_BYTES = 16 * 1024
 # ledger accepts, so a name past its own limit is still read and refused where
 # the counts are recorded, not where the thread opened.
 MAX_MODEL_LENGTH = 1024
-# How long one frame may wait for the worker to accept it. Writes are
-# non-blocking and queued, so a worker that stops reading its stdin stops
-# nothing else; one that never reads fails its turn here.
-WRITE_DEADLINE_SECONDS = 5.0
 # JSON-RPC ids this client uses, one per request it sends.
 INITIALIZE_ID = 1
 THREAD_OPEN_ID = 2
@@ -132,11 +121,6 @@ MAX_REPORTED_PATH_BYTES = 4096
 # the protocol's own words, and when it asked past the limit below.
 APPROVAL_REFUSED = "approval_refused"
 APPROVAL_LIMIT = "approval_limit"
-# Why a turn ends when its worker sent more than one turn reads, sent what no
-# frame can be read from, or would not take what romper sent it (C19).
-WORKER_OUTPUT_LIMIT = "worker_output_limit"
-WORKER_PROTOCOL_ERROR = "worker_protocol_error"
-WORKER_UNRESPONSIVE = "worker_unresponsive"
 # How many server requests romper records and answers in one turn, and in one
 # launch. The last of them is refused and fails it, whatever it asked for, so
 # a worker can neither keep a run waiting nor fill its event log.
@@ -266,59 +250,6 @@ def _parse_frame(raw_line: bytes) -> dict[str, object]:
 class _FrameReader(FrameReader):
     def __init__(self, stdout_fd: int) -> None:
         super().__init__(stdout_fd, _parse_frame, MAX_TURN_OUTPUT_BYTES)
-
-
-class _FrameWriter:
-    """Every frame romper sends its worker, written as its stdin accepts it.
-
-    The worker's stdin is non-blocking and the frames wait in this queue, so a
-    worker that stops reading can never stop the driver from reading frames or
-    from reading what the operator asked for. A frame the worker has not taken
-    within `WRITE_DEADLINE_SECONDS` fails the turn: nothing romper does from
-    then on could reach that worker (C19).
-    """
-
-    def __init__(self, stdin: IO[bytes]) -> None:
-        self._stdin = stdin
-        self._fd = stdin.fileno()
-        os.set_blocking(self._fd, False)
-        # Each frame with the time by which the worker must have taken it. The
-        # frame at the front is the one being written.
-        self._queue: deque[tuple[bytes, float]] = deque()
-        self._written = 0
-
-    @property
-    def pending_bytes(self) -> int:
-        """What romper has handed this writer and the worker has not taken."""
-        return sum(len(data) for data, _ in self._queue) - self._written
-
-    def send(self, data: bytes) -> None:
-        self._queue.append((data, time.monotonic() + WRITE_DEADLINE_SECONDS))
-        self.pump()
-
-    def pump(self) -> bool:
-        """Write what the worker will take now. Always False: a frame still
-        waiting is no reason for a reader to stop waiting for its own."""
-        while self._queue:
-            data, deadline = self._queue[0]
-            try:
-                self._written += os.write(self._fd, memoryview(data)[self._written :])
-            except BlockingIOError:
-                pass
-            except OSError:
-                raise RunError(
-                    "worker_failed", "failed writing to codex fixture"
-                ) from None
-            if self._written < len(data):
-                if time.monotonic() >= deadline:
-                    raise RunError(
-                        WORKER_UNRESPONSIVE,
-                        f"codex fixture left {self.pending_bytes} bytes unread",
-                    )
-                return False
-            self._queue.popleft()
-            self._written = 0
-        return False
 
 
 def _send_frame(writer: _FrameWriter, payload: dict[str, object]) -> None:

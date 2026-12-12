@@ -69,11 +69,28 @@ class NdjsonEvent:
 
 
 @dataclass(frozen=True)
+class NdjsonInput:
+    template: str
+    text: str
+
+
+@dataclass(frozen=True)
 class NdjsonFrames:
     kind: str
-    session: tuple[str, str]
-    terminal: tuple[str, str]
+    session: tuple[str, str] | None
+    terminal: tuple[str, str] | None
     events: tuple[NdjsonEvent, ...]
+    arguments: tuple[str, ...] = ()
+    resume_arguments: tuple[str, ...] = ()
+    outcomes: tuple[tuple[str, str], ...] = (
+        ("completed", "completed"),
+        ("interrupted", "interrupted"),
+    )
+    input: NdjsonInput | None = None
+    usage_mapper: (
+        Callable[[], Callable[[dict[str, object]], usage.Advance | usage.Fault | None]]
+        | None
+    ) = None
 
 
 @dataclass(frozen=True)

@@ -4,27 +4,32 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import subprocess
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
-from romper.runs import SESSION_ARG, RunError, launcher, valid_thread_id
+from romper.runs import SESSION_ARG, RunError, credentials, launcher, valid_thread_id
 from romper.runs.adapters.base import (
     SIGNAL_INTERRUPT_GRACE_SECONDS,
     AdapterSpec,
+    BoundData,
     Interrupt,
     LaunchContext,
+    NdjsonInput,
     ProbeContext,
+    Resume,
+    Transport,
+    Usage,
     WorkerAbandoned,
-    signal_group,
 )
 from romper.runs.adapters.stdio import (
     WORKER_PROTOCOL_ERROR,
     FrameReader,
+    FrameWriter,
     WorkerExited,
+    _close_stream,
     _reap_process_group,
 )
 from romper.runs.transitions import Control, TurnOutcome
@@ -66,6 +71,20 @@ def _pointer(frame: object, path: str) -> object:
     return frame
 
 
+def _user_frame(shape: NdjsonInput, text: str) -> bytes:
+    frame = json.loads(shape.template)
+    parent, _, key = shape.text.rpartition("/")
+    container = _pointer(frame, parent)
+    key = key.replace("~1", "/").replace("~0", "~")
+    if isinstance(container, dict):
+        container[key] = text
+    elif isinstance(container, list):
+        container[int(key)] = text
+    else:
+        raise TypeError("the NDJSON input template has no parent for its text")
+    return (json.dumps(frame, separators=(",", ":")) + "\n").encode("utf-8")
+
+
 class NdjsonAdapter:
     def readiness(self, spec: AdapterSpec, probe: ProbeContext) -> Reason | None:
         return None
@@ -74,14 +93,28 @@ class NdjsonAdapter:
         return
 
     def session(self, spec: AdapterSpec, ctx: LaunchContext) -> NdjsonSession:
+        frames = spec.ndjson
+        assert frames is not None
         if ctx.pinned is None or ctx.settings is None:
             raise RunError(
                 "binary_mismatch", "the NDJSON worker needs a pinned command"
             )
         if ctx.sandbox is None:
             raise RunError("sandbox_unavailable", "the NDJSON worker needs a sandbox")
-        arguments = ctx.settings.arguments
-        resume = any(SESSION_ARG in arg for arg in arguments)
+        if spec.interrupt is not Interrupt.SIGINT:
+            raise RunError(
+                WORKER_PROTOCOL_ERROR, "the NDJSON worker needs a SIGINT channel"
+            )
+        if spec.transport is Transport.NDJSON_BIDI and frames.input is None:
+            raise RunError(
+                WORKER_PROTOCOL_ERROR, "the NDJSON worker needs an input frame"
+            )
+        arguments = ctx.settings.arguments or frames.arguments
+        resume = spec.resume is Resume.SESSION and (
+            not ctx.settings.arguments or any(SESSION_ARG in arg for arg in arguments)
+        )
+        if resume and ctx.thread_id is not None:
+            arguments += frames.resume_arguments
         with ExitStack() as opened:
             pin = ctx.pinned
             command_fd = launcher.open_command(
@@ -92,21 +125,49 @@ class NdjsonAdapter:
                 ctx.prompt.encode("utf-8"), "romper-prompt"
             )
             opened.callback(os.close, prompt_fd)
-            proc = launcher.start_worker(
-                worktree=ctx.worktree,
-                home_dir=ctx.home_dir,
-                lock_fd=ctx.lock_fd,
-                sandbox=ctx.sandbox,
-                display=ctx.display,
-                ndjson=launcher.NdjsonLaunch(
-                    command_fd, arguments, ctx.thread_id or "", prompt_fd
-                ),
-            )
-        try:
-            return NdjsonSession(proc, spec, ctx.thread_id, resume)
-        except BaseException:
-            _reap_process_group(proc)
-            raise
+            target = spec.credential
+            bound_credential = None
+            if target is not None:
+                if not isinstance(target, BoundData):
+                    raise RunError(
+                        "credential_missing",
+                        "the NDJSON worker needs a bound credential",
+                    )
+                credential = opened.enter_context(
+                    credentials.handover(ctx.layout, spec.key)
+                )
+                fd = launcher._memfd_holding(
+                    credentials.account_file(credential), "romper-auth"
+                )
+                opened.callback(os.close, fd)
+                bound_credential = (target, fd)
+
+            read_fd, write_fd = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+            opened.callback(os.close, read_fd)
+            proc = None
+            try:
+                proc = launcher.start_worker(
+                    worktree=ctx.worktree,
+                    home_dir=ctx.home_dir,
+                    lock_fd=ctx.lock_fd,
+                    sandbox=ctx.sandbox,
+                    display=ctx.display,
+                    ndjson=launcher.NdjsonLaunch(
+                        command_fd=command_fd,
+                        arguments=arguments,
+                        session=ctx.thread_id or "",
+                        prompt_fd=prompt_fd,
+                        interrupt_fd=read_fd,
+                        lock_fd=ctx.lock_fd,
+                        credential=bound_credential,
+                    ),
+                )
+                return NdjsonSession(proc, spec, ctx.thread_id, resume, write_fd)
+            except BaseException:
+                os.close(write_fd)
+                if proc is not None:
+                    _reap_process_group(proc)
+                raise
 
 
 class NdjsonSession:
@@ -116,16 +177,23 @@ class NdjsonSession:
         spec: AdapterSpec,
         thread_id: str | None,
         resume: bool,
+        interrupt_fd: int,
     ) -> None:
         assert proc.stdout is not None and proc.stdin is not None
         self.proc = proc
         self.spec = spec
         self.thread_id = thread_id
         self.resume = resume
+        self.interrupt_fd = interrupt_fd
+        self.writer = (
+            FrameWriter(proc.stdin) if spec.transport is Transport.NDJSON_BIDI else None
+        )
         self.reader = FrameReader(proc.stdout.fileno(), _parse_frame)
-        self.proc.stdin.close()
+        if self.writer is None:
+            self.proc.stdin.close()
 
     def close(self) -> None:
+        os.close(self.interrupt_fd)
         self.reader.close()
         _reap_process_group(self.proc)
 
@@ -158,6 +226,21 @@ class NdjsonSession:
         deadline = time.monotonic() + turn_timeout
         cancel_deadline: float | None = None
         cancel_outcome = TurnOutcome.INTERRUPTED
+        writer = self.writer
+        shape = frames.input
+        if writer is not None:
+            assert shape is not None
+            writer.send(_user_frame(shape, prompt))
+
+        outcome: TurnOutcome | None = None
+        exit_deadline: float | None = None
+        usage_mapper = (
+            frames.usage_mapper()
+            if self.spec.usage is Usage.PROTOCOL and frames.usage_mapper is not None
+            else None
+        )
+        terminal_outcomes = dict(frames.outcomes)
+        event_map = {event.kind: event for event in frames.events}
 
         def control_poll() -> bool:
             nonlocal cancel_deadline, cancel_outcome
@@ -165,30 +248,56 @@ class NdjsonSession:
                 raise WorkerAbandoned()
             if check_egress is not None:
                 check_egress()
-            control, _ = read_control()
+            if writer is not None and outcome is None:
+                writer.pump()
+            control, steer_seq = read_control()
             now = time.monotonic()
             if cancel_deadline is None and (
                 control is not Control.RUN or now >= deadline
             ):
                 if control is Control.RUN:
                     cancel_outcome = TurnOutcome.TURN_TIMEOUT
-                signal_group(self.proc, signal.SIGINT)
+                if interrupt is Interrupt.SIGINT:
+                    try:
+                        os.write(self.interrupt_fd, b"\0")
+                    except BrokenPipeError:
+                        pass
                 cancel_deadline = now + SIGNAL_INTERRUPT_GRACE_SECONDS
-            return cancel_deadline is not None and now >= cancel_deadline
+            if cancel_deadline is not None:
+                return now >= cancel_deadline
+            if exit_deadline is not None and now >= exit_deadline:
+                raise RunError("worker_timeout", "NDJSON worker did not exit")
+            if (
+                outcome is None
+                and steer_seq is not None
+                and claim_steer is not None
+                and writer is not None
+                and shape is not None
+            ):
+                text = claim_steer(steer_seq)
+                if text is not None:
+                    writer.send(
+                        _user_frame(shape, text), lambda: on_steer(steer_seq, None)
+                    )
+            return False
 
         # The reader calls the control poll on the same schedule even when
         # stdout stays busy or the worker emits nothing.
         started = False
-        outcome: TurnOutcome | None = None
         try:
             while True:
                 frame = self.reader.read_frame(float("inf"), on_poll=control_poll)
                 if frame is None:
                     return cancel_outcome
                 kind = _pointer(frame, frames.kind)
-                session_kind, session_pointer = frames.session
-                if kind == session_kind and self.resume:
-                    session = _pointer(frame, session_pointer)
+                if not isinstance(kind, str):
+                    raise RunError(WORKER_PROTOCOL_ERROR, "NDJSON frame has no type")
+                if (
+                    self.resume
+                    and frames.session is not None
+                    and kind == frames.session[0]
+                ):
+                    session = _pointer(frame, frames.session[1])
                     if not valid_thread_id(session) or (
                         self.thread_id is not None and self.thread_id != session
                     ):
@@ -199,25 +308,32 @@ class NdjsonSession:
                 if not started:
                     on_started()
                     started = True
-                end_kind, end_pointer = frames.terminal
-                if kind == end_kind:
-                    value = _pointer(frame, end_pointer)
-                    if value not in (TurnOutcome.COMPLETED, TurnOutcome.INTERRUPTED):
+                if frames.terminal is not None and kind == frames.terminal[0]:
+                    value = _pointer(frame, frames.terminal[1])
+                    normalized = (
+                        terminal_outcomes.get(value) if isinstance(value, str) else None
+                    )
+                    if normalized is None:
                         raise RunError(
                             WORKER_PROTOCOL_ERROR, "worker reported an invalid outcome"
                         )
-                    outcome = TurnOutcome(value)
-                for event in frames.events:
-                    if kind == event.kind:
-                        payload = {
-                            key: _pointer(frame, pointer)
-                            for key, pointer in event.fields
-                        }
-                        on_event(event.event, payload)
+                    outcome = TurnOutcome(normalized)
+                    _close_stream(self.proc.stdin)
+                    exit_deadline = time.monotonic() + SIGNAL_INTERRUPT_GRACE_SECONDS
+                event = event_map.get(kind)
+                if event is not None:
+                    payload = {
+                        key: _pointer(frame, pointer) for key, pointer in event.fields
+                    }
+                    on_event(event.event, payload)
+                if usage_mapper is not None:
+                    reported = usage_mapper(frame)
+                    if reported is not None:
+                        on_usage(reported)
         except WorkerExited:
             if cancel_deadline is not None:
                 return cancel_outcome
-            if outcome is None:
+            if outcome is None and (frames.terminal is not None or not started):
                 raise
             try:
                 rc = self.proc.wait(timeout=SIGNAL_INTERRUPT_GRACE_SECONDS)
@@ -229,4 +345,4 @@ class NdjsonSession:
                 raise RunError(
                     "worker_failed", "NDJSON worker exited with an error"
                 ) from None
-            return outcome
+            return outcome or TurnOutcome.COMPLETED

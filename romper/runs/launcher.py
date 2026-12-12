@@ -53,11 +53,14 @@ from romper.runs import (
     scopes,
 )
 from romper.runs.adapters import CODEX_CREDENTIAL
+from romper.runs.adapters.base import BoundData
 from romper.runs.egress import HELPER_FLAGS, WorkerEgress
 from romper.runs.layout import HOME_MOUNT, WORKTREE_MOUNT, RunsLayout, RunsMode
 
 COMMAND_MOUNT = "/opt/romper-worker"
 PROMPT_MOUNT = "/run/romper-prompt"
+NDJSON_WRAPPER_MOUNT = "/opt/romper-ndjson-worker.py"
+_NDJSON_WRAPPER = Path(__file__).resolve().with_name("_ndjson_worker.py")
 MAX_COMMAND_BYTES = 1024 * 1024 * 1024
 FIXTURE_MOUNT = "/opt/romper-fixture/codex_fixture.py"
 WALKER_MOUNT = "/opt/romper-walker/walker.py"
@@ -509,6 +512,14 @@ class NdjsonLaunch:
     arguments: tuple[str, ...]
     session: str
     prompt_fd: int
+    interrupt_fd: int
+    lock_fd: int
+    credential: tuple[BoundData, int] | None
+
+    @property
+    def fds(self) -> tuple[int, ...]:
+        common = (self.command_fd, self.prompt_fd, self.interrupt_fd)
+        return common if self.credential is None else (*common, self.credential[1])
 
 
 def worker_argv(
@@ -550,9 +561,21 @@ def worker_argv(
             "--ro-bind-data",
             str(ndjson.prompt_fd),
             PROMPT_MOUNT,
+            "--ro-bind",
+            str(_NDJSON_WRAPPER),
+            NDJSON_WRAPPER_MOUNT,
         ]
+        if ndjson.credential is not None:
+            target, credential_fd = ndjson.credential
+            executable += ["--ro-bind-data", str(credential_fd), str(target.path)]
         fields = {PROMPT_FILE_ARG: PROMPT_MOUNT, SESSION_ARG: ndjson.session}
         command = [
+            SANDBOX_PYTHON,
+            "-I",
+            "-B",
+            NDJSON_WRAPPER_MOUNT,
+            str(ndjson.interrupt_fd),
+            str(ndjson.lock_fd),
             COMMAND_MOUNT,
             *(
                 COMMAND_FIELD_RE.sub(lambda match: fields[match[0]], arg)
@@ -643,7 +666,7 @@ def worker_argv(
     if launch.egress is not None:
         mounted = [worktree_fd, home_fd, auth_fd, resolv_fd, cookie_fd]
         if ndjson is not None:
-            mounted += [ndjson.command_fd, ndjson.prompt_fd]
+            mounted.extend(ndjson.fds)
         inner = [
             *netns_argv(
                 launch.egress,
@@ -1109,6 +1132,7 @@ def start_worker(
                 sandbox.egress.resolv_conf, "romper-worker-resolv"
             )
             opened.append(resolv_fd)
+        inherited = () if ndjson is None else ndjson.fds
         return _popen(
             worker_argv(
                 sandbox,
@@ -1126,11 +1150,7 @@ def start_worker(
             ),
             cwd=None,
             env={} if sandbox.scope is None else dict(HOST_LAUNCH_ENV),
-            pass_fds=(
-                (lock_fd, *opened)
-                if ndjson is None
-                else (lock_fd, *opened, ndjson.command_fd, ndjson.prompt_fd)
-            ),
+            pass_fds=(lock_fd, *opened, *inherited),
         )
     finally:
         for fd in opened:

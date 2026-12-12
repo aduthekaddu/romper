@@ -5,6 +5,7 @@ import selectors
 import signal
 import subprocess
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import IO
 
@@ -19,6 +20,8 @@ MAX_FRAME_BYTES = 1024 * 1024
 MAX_TURN_OUTPUT_BYTES = 256 * 1024 * 1024
 WORKER_PROTOCOL_ERROR = "worker_protocol_error"
 WORKER_OUTPUT_LIMIT = "worker_output_limit"
+WORKER_UNRESPONSIVE = "worker_unresponsive"
+WRITE_DEADLINE_SECONDS = 5.0
 
 
 class WorkerExited(RunError):
@@ -107,6 +110,61 @@ class FrameReader:
                     WORKER_OUTPUT_LIMIT, "worker sent more than one turn reads"
                 )
             self._buf.extend(chunk)
+
+
+class FrameWriter:
+    """Every frame romper sends its worker, written as its stdin accepts it.
+
+    The worker's stdin is non-blocking and the frames wait in this queue, so a
+    worker that stops reading can never stop the driver from reading frames or
+    from reading what the operator asked for. A frame the worker has not taken
+    within `WRITE_DEADLINE_SECONDS` fails the turn: nothing romper does from
+    then on could reach that worker (C19).
+    """
+
+    def __init__(self, stdin: IO[bytes]) -> None:
+        self._stdin = stdin
+        self._fd = stdin.fileno()
+        os.set_blocking(self._fd, False)
+        # Each frame with the time by which the worker must have taken it. The
+        # frame at the front is the one being written.
+        self._queue: deque[tuple[bytes, float, Callable[[], None] | None]] = deque()
+        self._written = 0
+
+    @property
+    def pending_bytes(self) -> int:
+        """What romper has handed this writer and the worker has not taken."""
+        return sum(len(data) for data, _, _ in self._queue) - self._written
+
+    def send(self, data: bytes, on_written: Callable[[], None] | None = None) -> None:
+        self._queue.append(
+            (data, time.monotonic() + WRITE_DEADLINE_SECONDS, on_written)
+        )
+        self.pump()
+
+    def pump(self) -> bool:
+        """Write what the worker will take now. Always False: a frame still
+        waiting is no reason for a reader to stop waiting for its own."""
+        while self._queue:
+            data, deadline, on_written = self._queue[0]
+            if time.monotonic() >= deadline:
+                raise RunError(
+                    WORKER_UNRESPONSIVE,
+                    f"worker left {self.pending_bytes} bytes unread",
+                )
+            try:
+                self._written += os.write(self._fd, memoryview(data)[self._written :])
+            except BlockingIOError:
+                pass
+            except OSError:
+                raise RunError("worker_failed", "failed writing to worker") from None
+            if self._written < len(data):
+                return False
+            self._queue.popleft()
+            self._written = 0
+            if on_written is not None:
+                on_written()
+        return False
 
 
 def _close_stream(stream: IO[bytes] | None) -> None:

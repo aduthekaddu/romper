@@ -17,9 +17,11 @@ from test_runs_core_e2e import (
     _create_args,
     _git_store,
     _read_table_rows,
-    _run_id_args,
+    _wait_for_observer_line,
     _wait_for_run_state,
 )
+from test_runs_egress_e2e import _add_egress_config
+from test_runs_interrupt_e2e import _interrupt, _interrupted
 from test_runs_queue_e2e import _queue, _release_turn, _settled, _start, _worktree
 from test_runs_resume_e2e import _events, _resume, _run_row, _snapshot_ref
 from test_runs_sandbox_e2e import _add_sandbox_config
@@ -27,7 +29,7 @@ from test_runs_steer_e2e import _steer, _steer_rows
 
 from romper.runs import MAX_PROMPT_BYTES
 
-pytest_plugins = ["test_runs_core_e2e", "test_runs_sandbox_e2e"]
+pytest_plugins = ["test_runs_core_e2e", "test_runs_egress_e2e"]
 
 ONESHOT = Path(__file__).parent / "fixtures" / "runs" / "ndjson_oneshot_fixture.py"
 SESSION = "ndjson-session-42"
@@ -205,6 +207,10 @@ def test_stdin_steer_reaches_a_running_turn(bidi_env, run_daemon):
     run_id = _running_bidi(bidi_env)
     code, reply = _steer(bidi_env, run_id, "steer to fixture")
     assert (code, reply["steer"]["state"]) == (0, "delivered"), reply
+    expected = {"sha256": hashlib.sha256(b"steer to fixture").hexdigest()}
+    _wait_for_observer_line(
+        _worktree(bidi_env, run_id) / "ndjson-stdin.jsonl", expected
+    )
     _wait_for_run_state(bidi_env, run_id, frozenset({"running"}))
     _release_turn(bidi_env, run_id)
     assert _settled(bidi_env, run_id)["state"] == "completed"
@@ -255,17 +261,17 @@ def test_a_worker_that_stops_reading_stdin_fails_worker_unresponsive(
     assert 4.5 <= elapsed <= 12.0, elapsed
 
 
-def test_bidi_interrupt_uses_the_row_s_channel(bidi_env, run_daemon):
+def test_bidi_interrupt_uses_the_row_s_channel(
+    unserved_runs_env, sandbox_binary, egress_binary, run_daemon
+):
+    bidi_env = BidiEnv(**vars(unserved_runs_env))
+    _add_egress_config(bidi_env, sandbox_binary, egress_binary)
+    _configure(bidi_env, BIDI)
     _start(run_daemon, bidi_env, launcher=_bidi_command())
     run_id = _running_bidi(bidi_env)
-    result, interrupted = _cli_payload(
-        bidi_env, _run_id_args(bidi_env, "interrupt", run_id)
-    )
-    assert result.returncode == 0, interrupted
-    assert (interrupted["state"], interrupted["turns"][0]["reason"]) == (
-        "interrupted",
-        "operator",
-    )
+    code, interrupted = _interrupt(bidi_env, run_id)
+    _interrupted(code, interrupted, "operator")
+    assert _settled(bidi_env, run_id)["state"] == "interrupted"
     root = bidi_env.state_dir / "runs" / run_id / "snapshots.git"
     assert _git_store(
         bidi_env, root, "show", "refs/romper/latest:ndjson-sigint.txt"
@@ -280,22 +286,32 @@ def _bidi_cli(observer: str, argv: list[str]) -> int:
 
     from romper.cli import main
     from romper.runs.adapters import ADAPTERS, Steer, Transport, stdio
+    from romper.runs.adapters.base import NdjsonInput
 
+    spec = ADAPTERS["cli"]
     ADAPTERS["cli"] = replace(
-        ADAPTERS["cli"], transport=Transport.NDJSON_BIDI, steer=Steer.STDIN
+        spec,
+        transport=Transport.NDJSON_BIDI,
+        steer=Steer.STDIN,
+        ndjson=replace(
+            spec.ndjson,
+            input=NdjsonInput(
+                template='{"type":"user","message":{"role":"user"}}',
+                text="/message/content",
+            ),
+        ),
     )
     if observer != "-":
         path = Path(observer)
         _install_steer_claim_gate(path, "kill_after_steer_claim", None)
-        if hasattr(stdio, "FrameWriter"):
-            original = stdio.FrameWriter.send
+        original = stdio.FrameWriter.send
 
-            def note_steer(writer, data, *args, **kwargs):
-                if CRASH_STEER.encode() in data:
-                    path.with_suffix(".write").touch()
-                return original(writer, data, *args, **kwargs)
+        def note_steer(writer, data, *args, **kwargs):
+            if CRASH_STEER.encode() in data:
+                path.with_suffix(".write").touch()
+            return original(writer, data, *args, **kwargs)
 
-            stdio.FrameWriter.send = note_steer
+        stdio.FrameWriter.send = note_steer
     return main(argv)
 
 

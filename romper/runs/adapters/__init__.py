@@ -99,6 +99,7 @@ def _ndjson() -> Adapter:
 TRANSPORTS: dict[Transport, Callable[[], Adapter]] = {
     Transport.APP_SERVER: _app_server,
     Transport.NDJSON_ONESHOT: _ndjson,
+    Transport.NDJSON_BIDI: _ndjson,
 }
 
 
