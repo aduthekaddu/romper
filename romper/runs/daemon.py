@@ -487,13 +487,17 @@ def _readable_run_displays(manager) -> list[tuple[int, str]]:
     release safely, and that one number stays for the next start (B9) while
     every other orphan still goes. `DisplayManager.records` reads them as one
     list, which gives up every number on the first file it cannot read.
+
+    `read_session` is what makes the fields readable or not: it answers with a
+    session whose fields are the types a session declares, so nothing this
+    pass carries can raise where it is used instead of where it was read.
     """
     found = []
     for path in sorted(manager.directory.glob("*.json")):
         try:
-            record = display.DisplaySession(**display.read_record(path))
+            record = display.read_session(path)
             number = display.display_number(record.display)
-        except (OSError, TypeError, ValueError):
+        except (OSError, ValueError):
             continue
         if record.kind == display.RUN_KIND:
             found.append((number, record.generation))

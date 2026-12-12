@@ -22,6 +22,10 @@ sandbox=/opt/romper/libexec/romper-run-bwrap
 xauth_helper=/opt/romper/libexec/romper-run-xauth
 hermes_catalog=/opt/romper/share/catalog/hermes.toml
 hermes_runtimes=/opt/romper/apps/hermes-run
+# The folder install.sh made, two levels above the runtime directory. Every
+# directory from it down to a runtime tree has to be one romper made, so the
+# chain is read from here (see linked_parent below).
+hermes_root=${hermes_runtimes%/*/*}
 romper_python=/opt/romper/tools/romper/bin/python
 
 # A record of the path is not proof that the thing at it is still the one
@@ -35,6 +39,26 @@ plain_file() { [[ ! -L $1 && (! -e $1 || -f $1) ]]; }
 
 # plain_dir PATH succeeds when nothing is at PATH or a directory is.
 plain_dir() { [[ ! -L $1 && (! -e $1 || -d $1) ]]; }
+
+# linked_parent BASE PATH prints the first directory from BASE down to PATH's
+# own parent that is a link, and prints nothing when none of them is.
+#
+# Only the last component of a path is the path's own. `rm -rf`, `install -d`
+# and a glob all follow a link above it, and what they reach through one is a
+# tree romper never made, whatever romper recorded about the path itself. So
+# the chain is what says whether a recorded path is still romper's own.
+linked_parent() {
+  local current=$1 rest=${2#"$1"/}
+  while :; do
+    [[ ! -L $current ]] || {
+      printf '%s\n' "$current"
+      return 0
+    }
+    [[ $rest == */* ]] || return 1
+    current=$current/${rest%%/*}
+    rest=${rest#*/}
+  done
+}
 
 id -u romper-run >/dev/null 2>&1 ||
   die 'the romper-run account is missing, so coding runs have no account to run as. Run setup again to create it.'
@@ -201,6 +225,10 @@ apt_install git libatomic1
 # through sudo, which replaces PATH with its own list, but what a vendor
 # script runs as root is not left to that: this list is romper's own.
 hermes_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# How long the commit check may read the built tree. It reads local files, so
+# this is not a budget: it is what keeps a git that answers nothing from
+# holding the whole run of setup at that line.
+hermes_commit_deadline=60
 
 # hermes_pins prints the pinned recipe, NUL separated: the version, the
 # commit, the install script's address and digest, the checkout and the
@@ -261,6 +289,15 @@ fi
 if [[ -z $hermes_reason && $hermes_home != "$hermes_runtimes"/?* ]]; then
   hermes_reason="the Hermes recipe at $hermes_catalog names no version, so setup has no path to build a runtime at"
 fi
+# A link above that path is read before anything below reads the path itself:
+# the removal that starts a build, the install that follows it and the commit
+# check all go through one.
+if [[ -z $hermes_reason ]]; then
+  hermes_linked=$(linked_parent "$hermes_root" "$hermes_home") || true
+  if [[ -n $hermes_linked ]]; then
+    hermes_reason="$hermes_linked is a link, not a directory romper made, so setup read nothing under it and removed nothing there"
+  fi
+fi
 
 # hermes_built succeeds when the tree holds the checkout the catalog pins and
 # the program a run would launch. The commit is read the way romper apps
@@ -272,11 +309,17 @@ fi
 # repository, and with the repository named it cannot walk up to the first one
 # above the checkout, so a plain directory where the checkout should be reads
 # as what it is rather than as its parent's commit.
+#
+# A git that answers nothing is ended by the deadline, and the check then
+# fails the way an unreadable commit fails: setup keeps none of the tree and
+# says Hermes is unavailable.
 hermes_built() {
   [[ -d $hermes_checkout && ! -L $hermes_checkout ]] || return 1
   [[ -f $hermes_binary && ! -L $hermes_binary ]] || return 1
   local head
-  head=$(env -i PATH="$hermes_path" git -C "$hermes_checkout" --git-dir=.git \
+  head=$(env -i PATH="$hermes_path" \
+    timeout --kill-after=10 "$hermes_commit_deadline" \
+    git -C "$hermes_checkout" --git-dir=.git \
     rev-parse --verify --quiet 'HEAD^{commit}') || return 1
   [[ $head == "$hermes_commit" ]]
 }

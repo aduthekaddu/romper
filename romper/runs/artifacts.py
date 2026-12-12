@@ -364,11 +364,14 @@ def start(
     try:
         recorder_units().start(recording)
     except (OSError, ValueError, subprocess.SubprocessError):
-        # systemd may have taken the job before the start failed, and nothing
-        # reads a settled row again: the turn keeps no handle and recovery
-        # reads only rows that still say `recording`. So the unit the row
-        # already names is stopped here, before the row stops asking for it.
-        _stop_quietly(recording.unit)
+        # systemd may have taken the job before the start failed, and the turn
+        # keeps no handle: the unit the row already names is stopped here. The
+        # row keeps its claim on a stop until this host sees that unit stop,
+        # so a stop that could not be completed is asked for again at the next
+        # start, whatever this settle writes about the artifact.
+        _drop_claim_once_stopped(
+            runs, run_id=run_id, artifact_id=recording.artifact_id, unit=recording.unit
+        )
         _settle_row(
             runs,
             run_id=run_id,
@@ -401,6 +404,10 @@ def settle(
     that is not a playable video is `failed` with a reason rather than a
     partial artifact a client could fetch. Nothing raises: this runs in a
     turn's teardown.
+
+    A recorder this settle cannot see stop keeps the row's claim on another
+    stop, which the next start reads. That claim and the artifact are two
+    answers: the artifact fails here either way.
     """
     stop_failed = _stop_quietly(recording.unit)
     state = STATE_FAILED
@@ -409,7 +416,10 @@ def settle(
     )
     size: int | None = None
     digest: str | None = None
-    if _still_running(recording.unit):
+    running = _still_running(recording.unit)
+    if not running:
+        _drop_recorder_claim(runs, run_id=run_id, artifact_id=recording.artifact_id)
+    if running:
         _settle_row(
             runs,
             run_id=run_id,
@@ -445,17 +455,24 @@ def settle(
 
 
 def settle_recorded(runs: RunStore, run, *, clock) -> None:
-    """Settle every recording a run of an earlier daemon left running.
+    """Finish every recording a run of an earlier daemon left behind.
 
     Its row names the exact unit, which is stopped by that name and no other;
     the artifact is then `failed`, because nothing proved what the file holds
     and this daemon did not start the recorder. A run that recorded nothing
     has no row, so there is nothing to do.
+
+    A row is here for its artifact, for its recorder, or for both: a stop an
+    earlier pass could not complete keeps the row's claim after the artifact
+    settled, so the unit is asked again here and the settle below leaves an
+    artifact that has already settled as it is.
     """
     if run is None:
         return
-    for row in runs.recording_artifacts(run.run_id):
-        _stop_quietly(row.unit)
+    for row in runs.unfinished_recordings(run.run_id):
+        _drop_claim_once_stopped(
+            runs, run_id=run.run_id, artifact_id=row.artifact_id, unit=row.unit
+        )
         runs.settle_artifact(
             run_id=run.run_id,
             artifact_id=row.artifact_id,
@@ -472,6 +489,32 @@ def settle_recorded(runs: RunStore, run, *, clock) -> None:
                 digest=None,
             ),
         )
+
+
+def _drop_claim_once_stopped(
+    runs: RunStore, *, run_id: str, artifact_id: str, unit: str
+) -> str | None:
+    """Stop one recorder by the unit its row names, and drop the row's claim
+    on another stop once this host can see that unit is not running.
+
+    Answers what the stop said went wrong, or None. A stop that could not be
+    completed, and a unit whose state this host cannot read, leave the claim
+    where it is: the next start asks again.
+    """
+    failure = _stop_quietly(unit)
+    if not _still_running(unit):
+        _drop_recorder_claim(runs, run_id=run_id, artifact_id=artifact_id)
+    return failure
+
+
+def _drop_recorder_claim(runs: RunStore, *, run_id: str, artifact_id: str) -> None:
+    """Write that the recorder has stopped, and let a store that cannot be
+    written leave the claim: this runs in a teardown that raises nothing, and
+    a claim that stays costs one more stop of a unit that has gone."""
+    try:
+        runs.drop_recorder_claim(run_id=run_id, artifact_id=artifact_id)
+    except (RunError, sqlite3.Error):
+        pass
 
 
 def _stop_quietly(unit: str) -> str | None:

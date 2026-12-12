@@ -595,6 +595,105 @@ def test_a_stop_that_did_not_take_publishes_nothing_about_the_file(
     assert row["bytes"] is None and row["sha256"] is None
 
 
+@pytest.mark.parametrize("unreadable", [False, True], ids=["still-active", "unknown"])
+def test_a_recorder_no_stop_proved_gone_is_stopped_at_the_next_start(
+    recorder, gui_store, monkeypatch, unreadable: bool
+) -> None:
+    """A recorder nobody proved gone keeps its claim on another stop.
+
+    Whether a client may fetch the artifact and whether its recorder is still
+    running are two facts about one row. A settle that cannot stop the unit
+    answers the first by failing the artifact, and a start that then looks
+    only at rows still recording never asks the second again: the recorder
+    the settle could not stop is left writing to a display that the next run
+    may be given. So the row keeps the claim until this host has seen the
+    unit stop, whatever became of the artifact.
+    """
+    from romper.runs import daemon
+    from romper.runs.audit import RunsAudit
+
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    stuck = StuckRecorder(unreadable=unreadable)
+    monkeypatch.setattr(artifacts, "recorder_units", lambda: stuck)
+    _ready_workspace(layout, runs, env, run_id)
+    recording = _record_one(layout, runs, run_id, _lease(95, Path("/nonexistent")))
+    assert recording is not None
+    artifacts.settle(runs, run_id=run_id, recording=recording, clock=MonotonicClock())
+    settled = _only_row(runs, run_id)
+    assert (settled["state"], settled["reason"]) == (
+        artifacts.STATE_FAILED,
+        artifacts.RECORDER_UNAVAILABLE,
+    ), settled
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    # The next start asked for that unit again, by the name the row holds.
+    assert stuck.calls == [
+        ("start", recording.unit),
+        ("stop", recording.unit),
+        ("stop", recording.unit),
+    ]
+    # The artifact settled once and says what it said before: the stop that
+    # was asked for again is the recorder's, not the artifact's.
+    assert _only_row(runs, run_id) == settled
+
+
+def test_a_recorder_whose_start_failed_asks_for_no_second_stop(
+    recorder, gui_store
+) -> None:
+    """A start that failed and saw its unit gone leaves no claim behind.
+
+    systemd may take the job before the start fails, so the start stops the
+    unit its row already names. Once this host has seen that unit is not
+    running there is nothing left to stop, and the turn runs on unrecorded:
+    the next start asks for nothing, however the artifact settled.
+    """
+    from romper.runs import daemon
+    from romper.runs.audit import RunsAudit
+
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    fake = recorder(fail_start=True)
+    _ready_workspace(layout, runs, env, run_id)
+
+    assert _record_one(layout, runs, run_id, _lease(93, Path("/nonexistent"))) is None
+    assert [name for name, _ in fake.calls] == ["start", "stop"]
+    assert _only_row(runs, run_id)["reason"] == artifacts.RECORDER_UNAVAILABLE
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    assert [name for name, _ in fake.calls] == ["start", "stop"]
+
+
+def test_a_recorder_a_settle_proved_gone_is_not_stopped_again(
+    recorder, gui_store
+) -> None:
+    """A recorder this host saw stop is finished with.
+
+    The claim the row keeps is for a unit nobody proved gone, so a settle
+    that stopped its recorder and read it inactive leaves the next start
+    nothing to ask for.
+    """
+    from romper.runs import daemon
+    from romper.runs.audit import RunsAudit
+
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    fake = recorder(fail_start=False)
+    _ready_workspace(layout, runs, env, run_id)
+    # No display exists at this number, so the capture writes an empty file
+    # and exits; what this test is about is the stop that follows.
+    recording = _record_one(layout, runs, run_id, _lease(94, Path("/nonexistent")))
+    assert recording is not None
+    artifacts.settle(runs, run_id=run_id, recording=recording, clock=MonotonicClock())
+    assert not fake.active(recording.unit)
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    assert [name for name, _ in fake.calls] == ["start", "stop"]
+
+
 def test_a_recording_that_wrote_nothing_is_failed_on_its_own_row(
     recorder, gui_store
 ) -> None:
@@ -916,6 +1015,60 @@ def test_a_stop_that_meets_an_ffmpeg_already_gone_is_no_failure(
         signal.signal(signal.SIGINT, handlers[0])
         signal.signal(signal.SIGTERM, handlers[1])
     assert request.path.is_file()
+
+
+def test_a_run_recorder_whose_ffmpeg_cannot_be_reaped_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A kill its encoder does not answer must not hold the recorder open.
+
+    SIGKILL cannot be caught, and a process stuck in the kernel is still a
+    process nothing can reap. A wait with no bound there keeps this unit
+    active for as long as that lasts, and a settle waits on the unit, so the
+    recorder's own bound is what ends it. `romper/record.py` holds the same
+    bound for the desktop recorder.
+    """
+
+    class Unreapable:
+        """ffmpeg as a process that never ends: running whenever it is asked,
+        and a wait for it answers only a wait with a bound."""
+
+        pid = 424_242
+
+        def poll(self) -> None:
+            return None
+
+        def wait(self, timeout=None):
+            assert timeout is not None, "the recorder waited for ffmpeg with no bound"
+            raise subprocess.TimeoutExpired("ffmpeg", timeout)
+
+    request = run_capture.CaptureRequest(
+        path=tmp_path / "artifact.mp4",
+        display=":97",
+        authority=tmp_path / "Xauthority",
+        screen="320x240",
+        seconds=5,
+        limit_bytes=1024**2,
+    )
+    signals: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        run_capture.os, "killpg", lambda pid, number: signals.append((pid, number))
+    )
+    monkeypatch.setattr(
+        run_capture.subprocess, "Popen", lambda argv, **kwargs: Unreapable()
+    )
+    handlers = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+
+    try:
+        # The duration wait is the first one that cannot be answered, so the
+        # recorder kills the group and then waits for what it killed.
+        with pytest.raises(subprocess.TimeoutExpired):
+            run_capture.capture(request)
+    finally:
+        signal.signal(signal.SIGINT, handlers[0])
+        signal.signal(signal.SIGTERM, handlers[1])
+
+    assert signals == [(Unreapable.pid, signal.SIGKILL)]
 
 
 def test_the_capture_module_reads_its_whole_request_from_the_environment(
@@ -1251,9 +1404,13 @@ def test_the_bytes_come_from_the_file_the_fetch_verified(
     regular file, no symlink anywhere on the way, the trusted user's own, with
     nothing of it readable by any other account. Before this, the fetch closed
     that descriptor and handed back a path for the surface to open again, so
-    whatever answered to the name at the second open was served instead. The
-    route is the surface under test here, because `--out` runs in its own
-    process; both read the one file the fetch opened.
+    whatever answered to the name at the second open was served instead.
+
+    The swap lands the moment the checked handle comes back, which is the
+    earliest point anything downstream could open that name again: it holds
+    the size the fetch reports and the bytes the route sends to the one open
+    file, not only the route. The route is the surface under test, because
+    `--out` runs in its own process; both read the file the fetch opened.
     """
     from test_runs_resume_e2e import _completed_run
 
@@ -1269,18 +1426,18 @@ def test_the_bytes_come_from_the_file_the_fetch_verified(
     elsewhere = tmp_path / "elsewhere"
     elsewhere.write_bytes(b"not this run's artifact")
 
-    # The gate between the two steps: every fetch is given its file, and then
-    # the name it came from is taken over by a link out of the directory,
-    # which is what a swap between the check and the read would leave.
-    verified = operations.read_artifact_file
+    # The gate between the two steps: the fetch is given the file it checked,
+    # and the name it came from is then taken over by a link out of the
+    # directory, which is what a swap between the check and the read leaves.
+    verified = operations.open_artifact_file
 
     def swap_after_the_check(*args, **kwargs):
-        fetched = verified(*args, **kwargs)
+        handle = verified(*args, **kwargs)
         path.unlink()
         path.symlink_to(elsewhere)
-        return fetched
+        return handle
 
-    monkeypatch.setattr(operations, "read_artifact_file", swap_after_the_check)
+    monkeypatch.setattr(operations, "open_artifact_file", swap_after_the_check)
 
     reader = rest.bearer("artifact-fd", scopes=(SCOPE_READ,), repos=("scratch",))
     served = rest.get(f"/v1/runs/{run_id}/artifacts/{planted['artifact_id']}", reader)

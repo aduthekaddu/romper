@@ -190,6 +190,11 @@ def _stop_display(manager, *, number: int, generation: str) -> bool:
     fields or a number this host cannot read, answer False: the caller keeps
     whatever asks for the stop again, and no other display's lease is decided
     by this one's record (B9).
+
+    A record that is not a session raises `ValueError` wherever it is read
+    (`display.read_session`), so both handlers hold for a record of any
+    shape: this display's own, and a sibling's that the firewall rewrite at
+    the end of a stop reads.
     """
     try:
         manager.stop(
@@ -204,7 +209,7 @@ def _stop_display(manager, *, number: int, generation: str) -> bool:
             or held.kind != display.RUN_KIND
             or held.generation != generation
         )
-    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
 
