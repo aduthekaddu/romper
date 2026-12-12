@@ -7,6 +7,9 @@ fails here until the driver names a step for it.
 """
 
 import os
+import shutil
+import subprocess
+import sys
 
 import pytest
 
@@ -1044,3 +1047,163 @@ def test_a_reading_the_host_never_had_is_no_verdict_on_the_uninstall(monkeypatch
     assert verdicts[f"uninstall {wrong}"] is runs_smoke.Verdict.INCONCLUSIVE
     assert verdicts[f"reinstall {wrong}"] is runs_smoke.Verdict.INCONCLUSIVE
     assert runs_smoke.Verdict.FAIL not in verdicts.values(), report.text()
+
+
+def test_a_readback_with_nothing_to_read_answers_nothing():
+    """An empty group is nothing to compare, so the readback prints nothing
+    and the phase refuses instead of comparing no lines with no lines."""
+    import runs_smoke
+
+    source = (
+        runs_smoke._LINES
+        + """
+import sys
+lines = [] if sys.argv[1] == "none" else ["one"]
+digested("label", lines)
+shown("label", lines)
+"""
+    )
+
+    for argument, code, printed in (("none", 1, 0), ("one", 0, 2)):
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", source, argument],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert done.returncode == code, done.stderr
+        lines = done.stdout.splitlines()
+        assert len(lines) == printed
+        assert all(line.startswith("label 1 ") for line in lines)
+
+
+def _readback_fixture(tmp_path):
+    """A store, a run directory, an artifact, a usage ledger, an /etc tree
+    and the two ledgers, laid out as the readbacks expect to find them."""
+    import sqlite3
+
+    import runs_smoke
+    from test_runs_transitions import AT, _create, _store
+
+    from romper.usage.store import SCHEMA
+
+    layout, runs = _store(tmp_path)
+    run_id = "readbackcompleted"
+    _create(runs, layout, run_id)
+    digest = "c" * 64
+    with sqlite3.connect(layout.database) as conn:
+        conn.execute(
+            "UPDATE runs SET state = 'completed', revision_sha = ?, tree_sha = ?,"
+            " snapshot_status = 'verified'",
+            ("a" * 40, "b" * 40),
+        )
+        conn.execute(
+            "INSERT INTO events (run_id, seq, type, created_at, payload_json)"
+            " VALUES (?, 9, 'run.finished', ?, '{}')",
+            (run_id, AT),
+        )
+        conn.execute(
+            "INSERT INTO artifacts (artifact_id, run_id, kind, name, media_type,"
+            " state, bytes, sha256, created_at) VALUES ('a1', ?, 'recording',"
+            " 'proof.mp4', 'video/mp4', 'complete', 3, ?, ?)",
+            (run_id, digest, AT),
+        )
+    artifacts = layout.run_dir(run_id) / "artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    (artifacts / "proof.mp4").write_bytes(b"mp4")
+
+    usage = tmp_path / "usage.sqlite3"
+    with sqlite3.connect(usage) as conn:
+        conn.executescript(SCHEMA)
+
+    etc = tmp_path / "etc"
+    (etc / "secrets").mkdir(parents=True)
+    (etc / "secrets" / "runs-webhook.key").write_text("key\n")
+    ledger = tmp_path / "owned"
+    ledger.write_text(
+        "".join(f"{line}\n" for line in ("/run/romper-mcp", *runs_smoke.LEDGER_LINES))
+    )
+    packages = tmp_path / "packages"
+    packages.write_text("bash\n")
+    return {
+        "database": str(layout.database),
+        "runs": str(layout.run_dir(run_id).parent),
+        "usage": str(usage),
+        "etc": str(etc),
+        "ledger": str(ledger),
+        "packages": str(packages),
+    }
+
+
+@pytest.mark.skipif(
+    shutil.which("dpkg-query") is None, reason="dpkg-query is part of Debian"
+)
+def test_each_store_readback_answers_one_line_against_a_real_store(tmp_path):
+    """The readbacks run once, on a host in the middle of an uninstall, so
+    the SQL and the walks are driven here against a store, a run directory
+    and ledgers of the shapes they will meet.
+    """
+    import runs_smoke
+
+    paths = _readback_fixture(tmp_path)
+    cases = {
+        "store": (runs_smoke.STORE_RUNS, [paths["database"]]),
+        "store rows": (runs_smoke.STORE_ROWS, [paths["database"]]),
+        "settled runs": (runs_smoke.STORE_SETTLED, [paths["database"]]),
+        "completed runs": (
+            runs_smoke.COMPLETED_RUNS,
+            [paths["database"], paths["runs"]],
+        ),
+        "run directories": (runs_smoke.RUN_DIRECTORIES, [paths["runs"]]),
+        "artifacts": (runs_smoke.ARTIFACT_FILES, [paths["database"], paths["runs"]]),
+        "usage ledger": (runs_smoke.USAGE_TOTALS, [paths["usage"]]),
+        "ownership ledger": (runs_smoke.LEDGER, [paths["ledger"]]),
+        "packages": (runs_smoke.PACKAGES, [paths["packages"]]),
+        "etc": (runs_smoke.ETC_MODES, [paths["etc"], f"{paths['etc']}/secrets"]),
+        "accounts": (runs_smoke.ACCOUNT_GROUPS, ["root"]),
+    }
+
+    answers = {}
+    for name, (source, args) in cases.items():
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", source, *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert done.returncode == 0, (name, done.stderr)
+        lines = done.stdout.splitlines()
+        assert len(lines) == 1, (name, lines)
+        answers[name] = lines[0]
+
+    assert answers["settled runs"] == "live 0 unverified 0"
+    assert answers["store rows"] == "turns 1 events 2 artifacts 1"
+    assert answers["store"].startswith("version 4 runs 1 ")
+    assert answers["completed runs"].startswith("completed runs 1 ")
+    assert answers["usage ledger"] == "events 0 tokens None None None None"
+    assert answers["packages"] == "recorded 1 installed 1"
+    # The ledger's expected text is the entry's own, so the two cannot drift.
+    kept = {entry.name: entry.want for entry in runs_smoke.KEPT}
+    assert answers["ownership ledger"] == kept["ownership ledger"]
+
+
+def test_a_readback_that_cannot_ask_answers_nothing(tmp_path):
+    """Tailscale, nftables or the installed CLI not answering is not an
+    answer that romper's entry, table or service is gone."""
+    import runs_smoke
+
+    missing = tmp_path / "no-such-command"
+    for source, args in (
+        (runs_smoke.SERVE_PORTS, ["romper", "8445"]),
+        (runs_smoke.FIREWALL_TABLE, ["8786"]),
+        (runs_smoke.STORE_AND_DAEMON, [str(tmp_path / "none.sqlite3"), str(missing)]),
+    ):
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", source, *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={"PATH": str(tmp_path)},
+        )
+        assert done.returncode != 0, source
+        assert done.stdout == ""
