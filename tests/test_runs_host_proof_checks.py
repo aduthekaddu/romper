@@ -45,6 +45,7 @@ from runs_host_proof import (
     distinct_workspaces_verdict,
     egress_verdict,
     fixture_agents,
+    foreign_runs_verdict,
     is_active,
     measured_version,
     new_listeners,
@@ -979,6 +980,44 @@ def test_web_denial_verdict_fails_what_it_must_not_accept(
     pages: dict[str, str], artifact: str
 ) -> None:
     assert web_denial_verdict(pages, artifact)[0] is False
+
+
+# One run row, as the store's own columns answer it.
+RUN_ROW = {
+    "run_id": "a",
+    "repo": "hold",
+    "agent": "codex",
+    "state": "running",
+    "snapshot_status": "verified",
+    "worker": "fixture",
+    "gui": 0,
+    "display": None,
+    "display_generation": None,
+    "worktree": "/var/lib/romper/runs/a/worktree",
+}
+
+
+def test_foreign_runs_verdict_passes_when_every_active_run_is_the_proofs() -> None:
+    rows = {
+        "a": {**RUN_ROW, "run_id": "a"},
+        "b": {**RUN_ROW, "run_id": "b", "state": "queued"},
+        # Another user's run, settled before this proof started: a restart
+        # has nothing to interrupt in it.
+        "c": {**RUN_ROW, "run_id": "c", "state": "completed"},
+    }
+    assert foreign_runs_verdict(rows, ["a", "b"])[0] is True
+    assert foreign_runs_verdict({}, [])[0] is True
+
+
+@pytest.mark.parametrize("state", ["queued", "starting", "running", "stopping"])
+def test_foreign_runs_verdict_fails_an_active_run_the_proof_did_not_create(
+    state: str,
+) -> None:
+    rows = {
+        "a": {**RUN_ROW, "run_id": "a"},
+        "c": {**RUN_ROW, "run_id": "c", "state": state},
+    }
+    assert foreign_runs_verdict(rows, ["a"])[0] is False
 
 
 def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:

@@ -240,6 +240,10 @@ GLOBAL_LIMIT = "global_limit"
 AGENT_LIMIT = "agent_limit"
 # The states a run holds a slot in, as the scheduler counts them.
 SLOT_STATES = ("starting", "running", "stopping")
+# The states a run is active in, as the daemon's own recovery reads them. A
+# restart of the service settles every run in one of these, whoever created
+# it, so the restart step reads them back before it orders one.
+ACTIVE_STATES = ("queued", *SLOT_STATES)
 # The usage ledger a host run's turns are recorded in, and the machine name
 # every host row carries.
 USAGE_DATABASE = "/var/lib/romper/usage/usage.sqlite3"
@@ -733,6 +737,16 @@ class Proof:
     def __init__(self, host: Host) -> None:
         self.host = host
         self.results: list[tuple[str, str, str]] = []
+        # Every run this proof created, in creation order. A step tells its
+        # own runs from a run somebody else started by this list, and the
+        # cleanup ends exactly these.
+        self.runs: list[str] = []
+
+    def created(self, run_id: str) -> str:
+        """Remember a run this proof created, and answer with its id."""
+        if run_id not in self.runs:
+            self.runs.append(run_id)
+        return run_id
 
     def check(self, name: str, passed: bool, detail: str = "") -> None:
         self.record(name, PASS if passed else FAIL, detail)
@@ -1628,6 +1642,21 @@ def web_denial_verdict(answers: dict[str, str], artifact: str) -> tuple[bool, st
     return (not leaked and bool(artifact)), f"pages={len(answers)} leaked={len(leaked)}"
 
 
+def foreign_runs_verdict(
+    rows: dict[str, dict[str, object]], mine: list[str]
+) -> tuple[bool, str]:
+    """9. Whether every active run on this host is one this proof created. A
+    restart of the runs service settles every active run, whoever created it,
+    so a restart is this proof's to order only when it owns them all. A run
+    that has already settled is no one's to interrupt."""
+    foreign = sorted(
+        run
+        for run, row in rows.items()
+        if str(row.get("state")) in ACTIVE_STATES and run not in mine
+    )
+    return not foreign, f"active={len(foreign) + len(mine)} not_ours={foreign}"
+
+
 def recovery_verdict(
     states: dict[str, str],
     scopes: dict[str, str],
@@ -1925,13 +1954,25 @@ def answer_with_bearer(host: Host, label: str, token_file: str, path: str) -> ob
         return None
 
 
-def hold_run(host: Host, label: str, agent: str, *arguments: str) -> str:
+def create_run(
+    proof: Proof, label: str, *arguments: str
+) -> tuple[int, dict[str, object]]:
+    """One `romper run create`, with the run it stored remembered as this
+    proof's own. Every create of this mode goes through here, so the list of
+    the proof's runs is one list and no step has to keep its own."""
+    code, created = run_cli(proof.host, label, "create", *arguments)
+    run_id = created.get("run_id")
+    if isinstance(run_id, str):
+        proof.created(run_id)
+    return code, created
+
+
+def hold_run(proof: Proof, label: str, agent: str, *arguments: str) -> str:
     """One run of the hold repository: its worker holds until it is stopped, so
     the proof can read the host while a worker is live."""
-    code, created = run_cli(
-        host,
+    code, created = create_run(
+        proof,
         label,
-        "create",
         "--repo",
         "hold",
         "--agent",
@@ -2113,10 +2154,9 @@ def check_3e_discovery(proof: Proof, tokens: dict[str, str]) -> object:
         )
     else:
         row = waiting[0]
-        refused_code, refused = run_cli(
-            host,
+        refused_code, refused = create_run(
+            proof,
             "3e-create-not-ready",
-            "create",
             "--repo",
             "scratch",
             "--agent",
@@ -2150,7 +2190,7 @@ def check_3e_concurrency(
     started: list[str] = []
     try:
         for agent in chosen:
-            started.append(hold_run(host, f"3e-burst-{agent}", agent))
+            started.append(hold_run(proof, f"3e-burst-{agent}", agent))
         states, peak, rows = _settle_burst(host, "3e-burst", started)
         waiting = {run: _blocked_by(host, "3e-burst-show", run) for run in started}
         proof.check(
@@ -2220,7 +2260,7 @@ def check_3e_concurrency(
     second: list[str] = []
     try:
         for agent in (chosen[0], chosen[0], chosen[1]):
-            second.append(hold_run(host, f"3e-agent-limit-{len(second)}", agent))
+            second.append(hold_run(proof, f"3e-agent-limit-{len(second)}", agent))
         states, _, _ = _settle_burst(host, "3e-agent-limit", second)
         waiting = {run: _blocked_by(host, "3e-agent-limit-show", run) for run in second}
         agents = dict(zip(second, (chosen[0], chosen[0], chosen[1]), strict=True))
@@ -2316,10 +2356,9 @@ def check_3e_gui(
             proof.blocked(name, "no agent on this host runs the bundled fixture")
         return None
     desktop_before = desktop_state(host, "3e-desktop-before")
-    code, created = run_cli(
-        host,
+    code, created = create_run(
+        proof,
         "3e-gui-create",
-        "create",
         "--repo",
         "hold",
         "--agent",
@@ -2524,6 +2563,16 @@ def check_3e_artifacts(
     )
 
 
+# What step 9 proves. They are named here so a host this proof may not restart
+# reports every one of them BLOCKED rather than a restart it did not order.
+RECOVERY_CLAIMS = (
+    "9: a restart settles every live run interrupted",
+    "9: the recorder unit is gone and its artifact row is failed",
+    "9: the desktop's own display is untouched by the restart",
+    "9: every interrupted run resumes",
+)
+
+
 def check_3e_recovery(
     proof: Proof, accounts: dict[str, int], fixtures: list[str]
 ) -> None:
@@ -2542,12 +2591,22 @@ def check_3e_recovery(
     scopes: dict[str, str] = {}
     try:
         for agent in fixtures[:2]:
-            started.append(hold_run(host, f"3e-recovery-{agent}", agent))
+            started.append(hold_run(proof, f"3e-recovery-{agent}", agent))
         for index, run_id in enumerate(started):
             wait_held(host, f"3e-recovery-held-{index}", run_id)
             turns = turn_rows(host, f"3e-recovery-turns-{index}", run_id)
             if turns:
                 scopes[run_id] = str(turns[-1].get("scope_unit"))
+        owned, detail = foreign_runs_verdict(
+            run_rows(host, "3e-recovery-active"), proof.runs
+        )
+        if not owned:
+            # The daemon settles every active run at its next start, so a
+            # restart here would interrupt work this proof knows nothing
+            # about. Nothing is proved and nothing is ordered.
+            for name in RECOVERY_CLAIMS:
+                proof.blocked(name, f"no restart was ordered: {detail}")
+            return
         host.sh("3e-recovery-restart", f"systemctl restart {SERVICE}")
         rows = {
             run_id: wait_settled(host, f"3e-recovery-settled-{index}", run_id)
@@ -2707,10 +2766,9 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
         return
     proof.check(claims[0], *version_verdict(shown, pin.get("version", "")))
 
-    code, created = run_cli(
-        host,
+    code, created = create_run(
+        proof,
         f"3e-real-create-{key}",
-        "create",
         "--repo",
         "scratch",
         "--agent",
@@ -2759,10 +2817,9 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
         None,
         "none",
     )
-    code, started = run_cli(
-        host,
+    code, started = create_run(
+        proof,
         f"3e-real-turn-{key}",
-        "create",
         "--repo",
         "scratch",
         "--agent",
