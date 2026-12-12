@@ -16,6 +16,7 @@ which runs in the pid-namespace jail.
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -36,10 +37,8 @@ from test_runs_credential_e2e import (
     _payload,
     _secrets_dir,
 )
-from test_runs_host_layout import RUN_USER, TRUSTED_UID
 
 from romper.runs import RunError, credentials
-from romper.runs.layout import RunsLayout
 
 pytest_plugins = ["test_runs_core_e2e"]
 
@@ -198,10 +197,39 @@ def test_credential_login_tells_the_operator_to_use_a_separate_account(
     assert "login" in help_text
 
 
-def _host_layout(root: Path) -> RunsLayout:
-    """The host layout the CLI builds, on a temporary root, with this test
-    user standing in for root and for the run account."""
-    return RunsLayout.host(root=root, trusted_uid=TRUSTED_UID, run_user=RUN_USER)
+# Storing a credential hardens the process that does it, which lowers its hard
+# core limit for good, so the store is driven in a process of its own: a test
+# runner left with that limit would change what every later test inherits.
+STORE_BOUND_SCRIPT = """
+import json
+import os
+import pwd
+import sys
+from pathlib import Path
+
+from romper.runs import RunError, credentials
+from romper.runs.layout import RunsLayout
+
+shape = json.dumps({"tokens": {"refresh_token": ""}})
+filler = credentials.MAX_AUTH_BYTES - len(shape)
+raw = json.dumps({"tokens": {"refresh_token": "x" * filler}}).encode("utf-8")
+assert len(raw) == credentials.MAX_AUTH_BYTES, "the file is inside the bound"
+auth = credentials.parse_login_result(raw)
+layout = RunsLayout.host(
+    root=Path(sys.argv[1]),
+    trusted_uid=os.geteuid(),
+    run_user=pwd.getpwuid(os.getuid()).pw_name,
+)
+answer = {}
+try:
+    credentials.set_account(layout, "codex", auth, expect_generation=0)
+    answer["refused"] = None
+except RunError as error:
+    answer["refused"] = error.code
+answer["kind"] = credentials.read_credential(layout, "codex").status
+answer["cleared"] = credentials.clear_credential(layout, "codex").generation
+print(json.dumps(answer))
+"""
 
 
 def test_an_account_file_the_store_could_not_read_back_is_refused(
@@ -215,27 +243,26 @@ def test_an_account_file_the_store_could_not_read_back_is_refused(
     past the stored bound. The reader refuses such a record by its size, and
     `set`, `clear` and `login` all read the current record before they write,
     so storing one would leave a store no CLI command could fix. The write
-    refuses it instead, and the store stays the store.
+    refuses it instead, and the store stays the store: it still reads, and a
+    clear still gets through it.
     """
-    shape = json.dumps({"tokens": {"refresh_token": ""}})
-    filler = credentials.MAX_AUTH_BYTES - len(shape)
-    raw = json.dumps({"tokens": {"refresh_token": "x" * filler}}).encode("utf-8")
-    assert len(raw) == credentials.MAX_AUTH_BYTES, "the file is inside the bound"
-    auth = credentials.parse_login_result(raw)
-    layout = _host_layout(_credential_root(tmp_path))
-    try:
-        with pytest.raises(RunError) as refusal:
-            credentials.set_account(layout, "codex", auth, expect_generation=0)
+    root = _credential_root(tmp_path)
 
-        assert refusal.value.code == "credential_too_large"
-        # The store still answers, and a clear still gets through it.
-        assert (
-            credentials.read_credential(layout, "codex").kind
-            is credentials.CredentialKind.NONE
-        )
-        assert credentials.clear_credential(layout, "codex").generation == 1
-    finally:
-        layout.close()
+    done = subprocess.run(
+        [sys.executable, "-c", STORE_BOUND_SCRIPT, str(root)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=CLI_TIMEOUT_SECONDS,
+    )
+
+    assert done.returncode == 0, _output(done)
+    assert json.loads(done.stdout) == {
+        "refused": "credential_too_large",
+        "kind": "absent",
+        "cleared": 1,
+    }
 
 
 def test_a_login_result_nested_deeper_than_the_parser_reads_is_refused(
