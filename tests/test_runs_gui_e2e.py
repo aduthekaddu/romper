@@ -405,14 +405,26 @@ def _killed_inside_acquire(layout, runs, run_id: str, victim, name: str) -> None
     assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
 
 
-def test_a_display_record_no_run_row_names_is_released_at_the_next_start(
+def _released(audit_log: Path) -> list[tuple[str, int]]:
+    """Who released which run display, as the audit records it."""
+    records = [json.loads(line) for line in audit_log.read_text().splitlines()]
+    return [
+        (record["actor"], record["display"])
+        for record in records
+        if record["action"] == "release_display"
+    ]
+
+
+def test_a_display_record_no_active_run_names_is_released_at_the_next_start(
     host_displays,
 ) -> None:
-    """A run's display record is its lease, and it is written before the run's
-    row names it. A daemon killed between the two leaves a record no row names
-    and nothing else would release, so the next start releases it, records
-    that in the audit, and the number is free again. A record a row names is
-    that run's own: it goes with the run's settle, after its worker is gone."""
+    """A run display belongs to an active run only. A run's display record is
+    its lease, and it is written before the run's row names it. A daemon killed
+    between the two leaves a record no row names and nothing else would
+    release, so the next start releases it, records that in the audit, and the
+    number is free again. A record an active run names is that run's own: it
+    survives a start whose stop came before that run's settle, and goes with
+    the settle, after its worker is gone."""
     from romper.runs import daemon
 
     layout, runs, manager, audit_log = host_displays
@@ -423,16 +435,50 @@ def test_a_display_record_no_run_row_names_is_released_at_the_next_start(
     assert _row(runs, orphaned) == (1, None, None)
     assert _row(runs, held)[1] == 79
 
+    # The flag the stop's handler sets, without the timers it starts.
+    stop = daemon.Shutdown(60.0)
+    stop.requested = True
+    daemon.recover(layout, runs, RunsAudit(layout), shutdown=stop)
+
+    left = manager.records(display_module.RUN_KIND)
+    assert _row(runs, held)[1] == 79
+    assert [record.display for record in left] == [":79"]
+    assert _released(audit_log) == [("daemon", 78)]
+
     daemon.recover(layout, runs, RunsAudit(layout))
 
     assert _row(runs, held) == (1, None, None)
     assert manager.reserve(kind=display_module.RUN_KIND).display == ":78"
-    records = [json.loads(line) for line in audit_log.read_text().splitlines()]
-    assert [
-        (record["actor"], record["display"])
-        for record in records
-        if record["action"] == "release_display"
-    ] == [("daemon", 78)], records
+    assert _released(audit_log) == [("daemon", 78)]
+
+
+def test_a_settled_run_s_display_is_released_at_the_next_start(
+    host_displays,
+) -> None:
+    """A run display belongs to an active run only. A daemon killed after a
+    turn settled its run and before the run's own thread released the display
+    leaves a settled row that still names it, so the next start stops the
+    display, records that in the audit and clears the row, and the number is
+    free again."""
+    from romper.runs import daemon, driver
+
+    layout, runs, manager, audit_log = host_displays
+    run_id = _claimed_gui_run(layout, runs)
+    record = manager.reserve(kind=display_module.RUN_KIND)
+    runs.record_display(run_id=run_id, display=78, generation=record.generation)
+    manager.start_reserved(record)
+    turn_id = runs.read_active_run(run_id).turn_id
+    driver.fail_run(runs, run_id, turn_id, "worker_failed", MonotonicClock())
+    assert runs.read_active_run(run_id) is None
+    assert manager.runner.units[record.unit] == "active"
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    assert manager.runner.units[record.unit] == "inactive"
+    assert manager.records(display_module.RUN_KIND) == []
+    assert _row(runs, run_id) == (1, None, None)
+    assert manager.reserve(kind=display_module.RUN_KIND).display == ":78"
+    assert _released(audit_log) == [("daemon", 78)]
 
 
 def test_a_local_root_releases_no_display_record(host_displays, tmp_path) -> None:
