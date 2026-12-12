@@ -310,6 +310,42 @@ def test_sandboxed_patch_normalizes_absolute_paths(scripted_worker, path, report
     assert worker.session.paths_skipped == (1 if reported is None else 0)
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("a\x00b", id="nul"),
+        pytest.param("/work/a\nb", id="newline"),
+        pytest.param("/work/a\x1fb", id="unit-separator"),
+        pytest.param("/work/a\x7fb", id="del"),
+        pytest.param("/work/a\x00/../x", id="control-in-collapsed-component"),
+        pytest.param("/tmp/a\x7fb", id="control-outside-checkout"),
+        pytest.param("é" * 2048 + "x", id="over-4096-utf8-bytes"),
+        pytest.param("/work/" + "é" * 2045 + "x", id="over-4096-absolute-path-bytes"),
+        pytest.param("/work/a\ud800b", id="not-utf8"),
+    ],
+)
+def test_patch_refuses_invalid_path_text(scripted_worker, path):
+    worker = scripted_worker(_one_turn(_file_change(path)), sandboxed_codex=True)
+    events: list[tuple[str, dict[str, object]]] = []
+
+    with pytest.raises(RunError, match="invalid fileChange path") as failure:
+        _run(worker, events=events)
+
+    assert failure.value.code == "worker_failed"
+    assert events == []
+
+
+def test_sandboxed_patch_accepts_a_path_of_4096_utf8_bytes(scripted_worker):
+    path = "é" * 2045
+    worker = scripted_worker(
+        _one_turn(_file_change(f"/work/{path}")), sandboxed_codex=True
+    )
+    events: list[tuple[str, dict[str, object]]] = []
+
+    assert _run(worker, events=events) is TurnOutcome.COMPLETED
+    assert events == [("file.changed", {"path": path, "status": "added"})]
+
+
 def test_a_second_turn_started_fails_the_turn(scripted_worker) -> None:
     """One turn has one id. A worker that reports a second start would move
     the turn romper's interrupt names, so it ends the turn
