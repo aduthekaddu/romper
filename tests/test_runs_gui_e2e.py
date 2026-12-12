@@ -73,6 +73,8 @@ class FakeDisplays:
         self.calls: list[tuple[str, object]] = []
         self.sockets: list[socket_module.socket] = []
         self.on_start = None
+        # The invocation the display's unit is running, as systemd reports it.
+        self.invocation = "b" * 32
 
     def reserve(self, *, kind, display=None, env=None):
         assert kind == display_module.RUN_KIND
@@ -106,7 +108,7 @@ class FakeDisplays:
 
     def unit_invocation_id(self, unit):
         self.calls.append(("invocation", unit))
-        return "b" * 32
+        return self.invocation
 
     def unit_is_active(self, unit, invocation_id):
         return True
@@ -312,6 +314,25 @@ def test_display_is_released_once_and_only_by_its_run(displays, gui_store) -> No
     daemon._release_recorded_display(runs, runs.read_active_run(other))
     assert ("stop", ":79") in displays.calls
     assert _row(runs, other) == (1, None, None)
+
+
+def test_a_launch_is_refused_when_the_display_changed_under_the_run(
+    displays, gui_store
+) -> None:
+    """A turn binds its display's socket again, so the unit must still be
+    running the invocation that made it."""
+    from romper.runs import driver
+
+    layout, runs, env = gui_store
+    run_id = _gui_run(layout, runs, env)
+    lease = driver.acquire_display(
+        layout, runs, run_id=run_id, gui=GuiConfig(enabled=True)
+    )
+    driver.check_display_live(lease)
+    displays.invocation = "e" * 32
+    with pytest.raises(RunError) as refused:
+        driver.check_display_live(lease)
+    assert refused.value.code == "display_unavailable"
 
 
 def _free_display(x11: Path) -> int:

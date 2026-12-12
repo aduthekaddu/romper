@@ -115,6 +115,29 @@ def acquire_display(
     )
 
 
+def check_display_live(screen: launcher.DisplayLease) -> None:
+    """Refuse a launch whose display is no longer the one this run was given.
+
+    The unit must still be running the invocation that made the socket this
+    launch is about to bind. A display that failed and was restarted, or a
+    number another run holds by now, carries another invocation, so the turn
+    fails instead of drawing on somebody else's screen. Like the ownership
+    check, this is a check and no boundary: `/tmp/.X11-unix` is world-writable.
+    """
+    unit = display.display_unit(f":{screen.display}", display.RUN_KIND)
+    try:
+        live = display_manager().unit_invocation_id(unit)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise RunError(
+            DISPLAY_UNAVAILABLE, "the run display is not running any more"
+        ) from None
+    if live != screen.invocation_id:
+        raise RunError(
+            DISPLAY_UNAVAILABLE,
+            "the run display is not the one this run was given",
+        )
+
+
 def release_display(
     runs: store.RunStore, *, run_id: str, number: int, generation: str
 ) -> bool:
@@ -379,6 +402,8 @@ def drive_turn(
             if scope is None
             else launcher.host_launch(layout, scope, way_out)
         )
+        if screen is not None:
+            check_display_live(screen)
         session = codex.CodexFixtureSession.start(
             worktree=run_dir / WORKTREE,
             home_dir=run_dir / HOME,
