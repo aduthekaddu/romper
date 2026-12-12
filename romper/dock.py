@@ -8,6 +8,7 @@ in the running session; the panel then restarts to show them.
 """
 
 import contextlib
+import fcntl
 import json
 import subprocess
 import time
@@ -212,7 +213,11 @@ def sync(
 
 PANEL_VARS = ("DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER")
 PANEL_SECONDS = 10.0
+SETTLE_SECONDS = 2.0
+# In the session's runtime directory. A restart whose panel commands answer
+# holds it for at most its two waits of PANEL_SECONDS.
 PANEL_LOCK = "dock-panel.lock"
+LOCK_SECONDS = 60.0
 
 
 def panels(
@@ -259,47 +264,75 @@ def restart_panel(
     proc: Path = Path("/proc"),
 ) -> None:
     """Start the display's panel again so it shows the dock, and fail unless
-    exactly one panel then runs there.
+    exactly one panel then runs there and stays up for SETTLE_SECONDS.
 
     The old panel quits, and the new one starts once it has exited. With
     xfce4-panel --restart the old panel starts the new one before it exits,
     and a new panel that finds the old one still on the session bus quits,
-    which leaves the desktop with no panel (#80)."""
+    which leaves the desktop with no panel (#80). One restart runs at a time
+    per session, under PANEL_LOCK."""
     display = env["DISPLAY"]
 
-    def wait(done: Callable[[], bool]) -> bool:
-        deadline = clock() + PANEL_SECONDS
+    def wait(done: Callable[[], bool], seconds: float = PANEL_SECONDS) -> bool:
+        deadline = clock() + seconds
         while not done():
             if clock() > deadline:
                 return False
             sleep(0.2)
         return True
 
-    old = panels(display, runner, proc)
-    if old:
-        result = run(["xfce4-panel", "--quit"], runner, env)
-        if not wait(lambda: not panels(display, runner, proc)):
-            message = f"the panel on {display} did not quit"
-            if result.returncode:
-                message += f": {result.stderr.strip()}"
-            raise DockError(message)
-    # With the old panel's session manager the new panel joins the Xfce
-    # session, which starts it again if it crashes.
-    start_env = dict(env)
-    for panel in old.values():
-        if "SESSION_MANAGER" in panel:
-            start_env["SESSION_MANAGER"] = panel["SESSION_MANAGER"]
-    # It starts in the session's home, as the session started the old one,
-    # and holds none of this command's pipes, so a caller that reads them
-    # is not kept waiting.
-    popen(
-        desktop.as_desktop_user(["xfce4-panel"], start_env),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-        cwd=env["HOME"],
-    )
-    if not wait(lambda: len(panels(display, runner, proc)) == 1):
-        count = len(panels(display, runner, proc))
-        raise DockError(f"{count} panels run on {display} after the restart, not one")
+    def locked() -> bool:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+    with open(Path(env["XDG_RUNTIME_DIR"]) / PANEL_LOCK, "a") as lock:
+        if not wait(locked, LOCK_SECONDS):
+            raise DockError(
+                f"another panel restart on {display} did not finish "
+                f"within {LOCK_SECONDS:g} s"
+            )
+        old = panels(display, runner, proc)
+        if old:
+            result = run(["xfce4-panel", "--quit"], runner, env)
+            if not wait(lambda: not panels(display, runner, proc)):
+                message = f"the panel on {display} did not quit"
+                if result.returncode:
+                    message += f": {result.stderr.strip()}"
+                raise DockError(message)
+        # With the old panel's session manager the new panel joins the Xfce
+        # session, which starts it again if it crashes.
+        start_env = dict(env)
+        for panel in old.values():
+            if "SESSION_MANAGER" in panel:
+                start_env["SESSION_MANAGER"] = panel["SESSION_MANAGER"]
+        # It starts in the session's home, as the session started the old
+        # one, and holds none of this command's pipes, so a caller that
+        # reads them is not kept waiting.
+        popen(
+            desktop.as_desktop_user(["xfce4-panel"], start_env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            cwd=env["HOME"],
+        )
+        # A panel that loses the session bus to another quits soon after it
+        # starts, so one panel counts only once it has run SETTLE_SECONDS.
+        seen: tuple[list[int], float] = ([], clock())
+
+        def settled() -> bool:
+            nonlocal seen
+            pids = list(panels(display, runner, proc))
+            if pids != seen[0]:
+                seen = (pids, clock())
+            return len(pids) == 1 and clock() - seen[1] >= SETTLE_SECONDS
+
+        if not wait(settled):
+            count = len(panels(display, runner, proc))
+            raise DockError(
+                f"{count} panels run on {display} after the restart, not one "
+                f"that stays up for {SETTLE_SECONDS:g} s"
+            )
