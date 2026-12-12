@@ -430,6 +430,41 @@ def test_the_o4_work_tree_is_handed_over_with_its_targets_in_it(
     assert stat.S_IMODE(home.lstat().st_mode) == 0o700
 
 
+def test_the_o4_work_tree_hands_over_each_directory_after_what_is_in_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Root hands a directory of the checkout to the run account only once
+    every entry inside it is handed over.
+
+    From the moment a directory belongs to the run account, a process of that
+    account can swap any name inside it for a link. A later chown that follows
+    a link, or that names a path through that directory, then changes a file
+    of root's own. So no chown follows a link, and none goes through a
+    directory already handed over (FC-1).
+    """
+    import runs_real_codex_smoke as proof
+
+    handed: list[Path] = []
+    doors: list[str] = []
+
+    def chown(path, uid, gid, *, follow_symlinks=True) -> None:
+        path = Path(path)
+        if follow_symlinks:
+            doors.append(f"{path} follows a link")
+        doors.extend(f"{path} goes through {d}" for d in handed if d in path.parents)
+        handed.append(path)
+
+    monkeypatch.setattr(proof.os, "chown", chown)
+    targets = [{"name": "read-settings", "kind": "read", "path": "/absent"}]
+
+    worktree, home = proof.make_work_tree(
+        tmp_path / "work-root", (os.getuid(), os.getgid()), targets=targets
+    )
+
+    assert not doors, doors
+    assert sorted(handed) == sorted([worktree, home, *worktree.rglob("*")])
+
+
 @pytest.mark.parametrize(
     ("status", "commands", "state"),
     [
