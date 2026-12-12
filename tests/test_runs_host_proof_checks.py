@@ -7,29 +7,61 @@ report, or on a unit that is not running, proves nothing on the host either.
 """
 
 import json
+import tempfile
+from pathlib import Path
 
 import pytest
 from runs_host_proof import (
+    ADAPTER_KEYS,
     EGRESS_REACHED,
     EGRESS_TARGETS,
     LOCK_TAKEN,
     LOCK_TARGET,
     PROBE_TARGETS,
+    RUN_DISPLAY_TEMPLATE,
     RUN_PUBLISHED_PORT,
     RUN_RESERVED_PORT,
     RUN_SERVE_TARGET,
+    RUNS_PACKAGES,
+    UNIT_DIR,
     USERNS_REFUSED,
     USERNS_TARGET,
+    VERSION_MARKER,
     WRITABLE_MOUNTS,
     WRITABLE_TARGET,
+    Host,
     HostError,
+    Proof,
+    adapter_blocked_reason,
+    agent_limit_verdict,
+    agent_rows_verdict,
+    agents_privacy_verdict,
+    artifact_file_verdict,
+    artifacts_dir_verdict,
+    burst_verdict,
+    display_record_verdict,
+    display_released_verdict,
+    distinct_workspaces_verdict,
     egress_verdict,
+    fixture_agents,
     is_active,
+    measured_version,
     new_listeners,
+    packages_verdict,
+    peak_verdict,
     probe_verdict,
+    recovery_verdict,
+    refusal_verdict,
+    runtime_tree_verdict,
+    same_rows_verdict,
     serve_record_verdict,
     service_listener_verdict,
     split_cli_output,
+    unit_recorded_verdict,
+    untouched_verdict,
+    usage_rows_verdict,
+    version_verdict,
+    web_denial_verdict,
 )
 
 TAILNET = ["100.64.0.1", "fd7a:115c::1"]
@@ -356,3 +388,719 @@ def test_split_cli_output_reads_the_exit_code_and_the_json() -> None:
 def test_split_cli_output_refuses_an_answer_it_cannot_read(text: str) -> None:
     with pytest.raises(HostError):
         split_cli_output(text)
+
+
+# The 3E verdicts. Each one passes on the answer a correct host gives and
+# fails on every answer it must not accept, because a check that cannot fail
+# proves nothing on the host either.
+
+ROOT = (0, 0)
+RUN_UID = 998
+DIR_0700 = {"uid": 0, "gid": 0, "mode": "0o700", "dir": True, "link": False}
+TREE_0755 = {"uid": 0, "gid": 0, "mode": "0o755", "dir": True, "link": False}
+FILE_0644 = {"uid": 0, "gid": 0, "mode": "0o644", "dir": False, "link": False}
+FILE_0600 = {"uid": 0, "gid": 0, "mode": "0o600", "dir": False, "link": False}
+COMMIT = "d923a5eb487a17c0a68801bba9ef0f56c81040a8"
+UNIT_PATH = f"{UNIT_DIR}/{RUN_DISPLAY_TEMPLATE}"
+AGENT_ROW = {
+    "agent": "codex",
+    "worker": "fixture",
+    "version": None,
+    "credential": "absent",
+    "capabilities": {
+        "steer": "protocol",
+        "interrupt": "protocol",
+        "resume": "thread",
+        "usage": "protocol",
+        "gui": True,
+    },
+    "concurrency": {"limit": 1, "active": 0},
+    "status": "ready",
+    "verified": ["worker"],
+    "reasons": [],
+}
+
+
+def rows(*agents: str) -> dict[str, object]:
+    return {"agents": [{**AGENT_ROW, "agent": agent} for agent in agents]}
+
+
+def every_row() -> dict[str, object]:
+    return rows(*ADAPTER_KEYS)
+
+
+def test_runtime_tree_verdict_passes_a_root_only_tree_at_the_pin() -> None:
+    assert runtime_tree_verdict(TREE_0755, TREE_0755, COMMIT, COMMIT, ROOT)[0] is True
+
+
+@pytest.mark.parametrize(
+    ("tree", "checkout", "head", "pinned"),
+    [
+        # A tree another account may write is a tree it can put a program in.
+        ({**TREE_0755, "mode": "0o775"}, TREE_0755, COMMIT, COMMIT),
+        (TREE_0755, {**TREE_0755, "mode": "0o757"}, COMMIT, COMMIT),
+        # Another account's tree, a link in place of one, and a file.
+        ({**TREE_0755, "uid": 1000}, TREE_0755, COMMIT, COMMIT),
+        ({**TREE_0755, "link": True}, TREE_0755, COMMIT, COMMIT),
+        (FILE_0644, TREE_0755, COMMIT, COMMIT),
+        # Nothing at the path at all.
+        ({"missing": 2}, TREE_0755, COMMIT, COMMIT),
+        (TREE_0755, {"missing": 2}, COMMIT, COMMIT),
+        # A checkout at another commit, and a pin this checkout cannot read.
+        (TREE_0755, TREE_0755, "0" * 40, COMMIT),
+        (TREE_0755, TREE_0755, "", COMMIT),
+        (TREE_0755, TREE_0755, "", ""),
+    ],
+)
+def test_runtime_tree_verdict_fails_what_it_must_not_accept(
+    tree: object, checkout: object, head: str, pinned: str
+) -> None:
+    assert runtime_tree_verdict(tree, checkout, head, pinned, ROOT)[0] is False
+
+
+def test_unit_recorded_verdict_passes_an_installed_recorded_unit() -> None:
+    assert (
+        unit_recorded_verdict(FILE_0644, [UNIT_PATH], RUN_DISPLAY_TEMPLATE, ROOT)[0]
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("info", "ledger"),
+    [
+        # Installed but not recorded, so uninstall would leave it behind.
+        (FILE_0644, []),
+        (FILE_0644, ["/etc/systemd/system/romper-runs.service"]),
+        # Recorded but not a root-owned regular file.
+        ({"missing": 2}, [UNIT_PATH]),
+        ({**FILE_0644, "mode": "0o666"}, [UNIT_PATH]),
+        ({**FILE_0644, "uid": 1000}, [UNIT_PATH]),
+        ({**FILE_0644, "link": True}, [UNIT_PATH]),
+        (DIR_0700, [UNIT_PATH]),
+    ],
+)
+def test_unit_recorded_verdict_fails_what_it_must_not_accept(
+    info: object, ledger: list[str]
+) -> None:
+    assert unit_recorded_verdict(info, ledger, RUN_DISPLAY_TEMPLATE, ROOT)[0] is False
+
+
+def test_packages_verdict_passes_a_recorded_installed_set() -> None:
+    recorded = [*RUNS_PACKAGES, "xvfb"]
+    assert packages_verdict(recorded, [*recorded, "curl"])[0] is True
+
+
+@pytest.mark.parametrize(
+    ("recorded", "installed"),
+    [
+        # A declared package romper never recorded as its own.
+        (["bubblewrap"], [*RUNS_PACKAGES]),
+        # A declared package recorded and not installed.
+        ([*RUNS_PACKAGES], [name for name in RUNS_PACKAGES if name != "bubblewrap"]),
+        # A package romper recorded that this host does not have.
+        ([*RUNS_PACKAGES, "xvfb"], [*RUNS_PACKAGES]),
+        ([], []),
+    ],
+)
+def test_packages_verdict_fails_what_it_must_not_accept(
+    recorded: list[str], installed: list[str]
+) -> None:
+    assert packages_verdict(recorded, installed)[0] is False
+
+
+def test_artifacts_dir_verdict_passes_private_directories_and_none_at_all() -> None:
+    assert artifacts_dir_verdict({}, ROOT)[0] is True
+    assert artifacts_dir_verdict({"/a": DIR_0700, "/b": DIR_0700}, ROOT)[0] is True
+
+
+@pytest.mark.parametrize(
+    "info",
+    [
+        {**DIR_0700, "mode": "0o750"},
+        {**DIR_0700, "mode": "0o710"},
+        {**DIR_0700, "gid": 998},
+        {**DIR_0700, "link": True},
+        FILE_0600,
+        {"missing": 2},
+    ],
+)
+def test_artifacts_dir_verdict_fails_a_directory_someone_else_can_read(
+    info: object,
+) -> None:
+    assert artifacts_dir_verdict({"/a": DIR_0700, "/b": info}, ROOT)[0] is False
+
+
+def test_agent_rows_verdict_passes_one_shaped_row_per_adapter() -> None:
+    assert agent_rows_verdict(every_row())[0] is True
+
+
+def test_agent_rows_verdict_passes_a_configured_agent_beside_the_nine() -> None:
+    listed = every_row()
+    listed["agents"].append({**AGENT_ROW, "agent": "my-agent"})
+    assert agent_rows_verdict(listed)[0] is True
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [
+        None,
+        {},
+        {"agents": {}},
+        # A row short of the nine.
+        rows(*ADAPTER_KEYS[:-1]),
+        # The same row twice.
+        rows(*ADAPTER_KEYS, ADAPTER_KEYS[0]),
+        # A row with a field the allowlist does not hold, which is how a path
+        # or a credential would arrive.
+        {"agents": [{**AGENT_ROW, "path": "/etc/romper/secrets/runs/codex.json"}]},
+        # A row missing one of the fields every surface promises.
+        {
+            "agents": [
+                {key: value for key, value in AGENT_ROW.items() if key != "reasons"}
+            ]
+        },
+        # A status this proof does not know.
+        {"agents": [{**AGENT_ROW, "status": "probably"}]},
+        # Something that is not a row at all.
+        {"agents": ["codex"]},
+    ],
+)
+def test_agent_rows_verdict_fails_what_it_must_not_accept(listed: object) -> None:
+    assert agent_rows_verdict(listed)[0] is False
+
+
+def test_same_rows_verdict_passes_surfaces_that_answer_alike() -> None:
+    assert same_rows_verdict({"cli": every_row(), "rest": every_row()})[0] is True
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        # One surface dropped a reason, which is a difference a client sees.
+        {
+            "cli": {"agents": [AGENT_ROW]},
+            "rest": {"agents": [{**AGENT_ROW, "reasons": ["credential_missing"]}]},
+        },
+        # One surface dropped a row.
+        {"cli": every_row(), "rest": rows(*ADAPTER_KEYS[:-1])},
+        # One surface answered nothing of the shape.
+        {"cli": every_row(), "rest": None},
+        {"cli": every_row(), "rest": {"error": "readiness_busy"}},
+    ],
+)
+def test_same_rows_verdict_fails_surfaces_that_differ(answers: dict) -> None:
+    assert same_rows_verdict(answers)[0] is False
+
+
+def test_agents_privacy_verdict_passes_an_answer_that_names_neither() -> None:
+    assert (
+        agents_privacy_verdict(json.dumps(every_row()), (TAILNET_HOST, "HOSTNAME"))[0]
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        '{"agents": [{"binary": "/opt/codex/codex"}]}',
+        '{"agents": [{"reasons": [{"path": "/etc/romper/secrets/runs/codex.json"}]}]}',
+        '{"agents": [{"version": "0.163.0 on TAILNET_HOST"}]}',
+        '{"agents": [{"credential": "HOSTNAME"}]}',
+    ],
+)
+def test_agents_privacy_verdict_fails_a_path_or_a_name_of_this_host(
+    answer: str,
+) -> None:
+    assert agents_privacy_verdict(answer, (TAILNET_HOST, "HOSTNAME"))[0] is False
+
+
+def test_agents_privacy_verdict_prints_what_it_found_only_as_a_count() -> None:
+    """The detail reaches stdout, so it counts the names it found and repeats
+    none of them."""
+    detail = agents_privacy_verdict(
+        '{"agents": [{"version": "0.1 on TAILNET_HOST"}]}', (TAILNET_HOST,)
+    )[1]
+    assert TAILNET_HOST not in detail
+
+
+def test_refusal_verdict_passes_the_refusal_the_plan_requires() -> None:
+    answer = {"error": "agent_not_ready", "reasons": ["credential_missing"]}
+    assert refusal_verdict(1, answer, "agent_not_ready", ("credential_missing",))[0]
+
+
+@pytest.mark.parametrize(
+    ("code", "answer", "reasons"),
+    [
+        # A refusal that exited 0 refused nothing.
+        (
+            0,
+            {"error": "agent_not_ready", "reasons": ["credential_missing"]},
+            ("credential_missing",),
+        ),
+        # Another refusal, which is not the one the step reads.
+        (1, {"error": "invalid_config"}, ()),
+        (1, {}, ()),
+        (1, None, ()),
+        # The code is right and a reason the row named is missing.
+        (1, {"error": "agent_not_ready", "reasons": []}, ("credential_missing",)),
+    ],
+)
+def test_refusal_verdict_fails_what_it_must_not_accept(
+    code: int, answer: object, reasons: tuple[str, ...]
+) -> None:
+    assert refusal_verdict(code, answer, "agent_not_ready", reasons)[0] is False
+
+
+def test_burst_verdict_passes_a_full_limit_and_a_queued_run() -> None:
+    states = {"a": "running", "b": "running", "c": "queued"}
+    assert burst_verdict(states, 2, {"c": "global_limit"})[0] is True
+
+
+@pytest.mark.parametrize(
+    ("states", "blocked_by"),
+    [
+        # Three runs held a slot at once, which is the limit not holding.
+        ({"a": "running", "b": "running", "c": "running"}, {}),
+        # One run short of the limit, so nothing proved two can run.
+        (
+            {"a": "running", "b": "queued", "c": "queued"},
+            {"b": "global_limit", "c": "global_limit"},
+        ),
+        # Nothing waiting at all.
+        ({"a": "running", "b": "running"}, {}),
+        # The waiting run says it waits on something else.
+        ({"a": "running", "b": "running", "c": "queued"}, {"c": "agent_limit"}),
+        ({"a": "running", "b": "running", "c": "queued"}, {"c": None}),
+        # A run that settled while the burst was read is neither.
+        ({"a": "running", "b": "running", "c": "failed"}, {}),
+    ],
+)
+def test_burst_verdict_fails_what_it_must_not_accept(
+    states: dict[str, str], blocked_by: dict[str, object]
+) -> None:
+    assert burst_verdict(states, 2, blocked_by)[0] is False
+
+
+def test_agent_limit_verdict_passes_one_run_per_agent_and_a_waiting_second() -> None:
+    states = {"a": "running", "b": "queued", "c": "running"}
+    agents = {"a": "codex", "b": "codex", "c": "claude"}
+    assert agent_limit_verdict(states, agents, {"b": "agent_limit"})[0] is True
+
+
+@pytest.mark.parametrize(
+    ("states", "agents", "blocked_by"),
+    [
+        # Two runs of one agent held a slot together.
+        (
+            {"a": "running", "b": "running", "c": "queued"},
+            {"a": "codex", "b": "codex", "c": "claude"},
+            {"c": "global_limit"},
+        ),
+        # The second run of the agent waits on the global limit instead.
+        (
+            {"a": "running", "b": "queued", "c": "running"},
+            {"a": "codex", "b": "codex", "c": "claude"},
+            {"b": "global_limit"},
+        ),
+        # Nothing started, so the limit proved nothing.
+        (
+            {"a": "queued", "b": "queued", "c": "queued"},
+            {"a": "codex", "b": "codex", "c": "claude"},
+            {"b": "agent_limit"},
+        ),
+    ],
+)
+def test_agent_limit_verdict_fails_what_it_must_not_accept(
+    states: dict[str, str], agents: dict[str, str], blocked_by: dict[str, object]
+) -> None:
+    assert agent_limit_verdict(states, agents, blocked_by)[0] is False
+
+
+@pytest.mark.parametrize(
+    ("peak", "passed"), [(2, True), (1, False), (3, False), (0, False)]
+)
+def test_peak_verdict_reads_only_a_limit_that_was_reached_and_never_passed(
+    peak: int, passed: bool
+) -> None:
+    assert peak_verdict(peak, 2)[0] is passed
+
+
+def test_distinct_workspaces_verdict_passes_two_runs_with_their_own() -> None:
+    workspaces = {
+        "a": {
+            "scope": "romper-run-a-1.scope",
+            "worktree": "/var/lib/romper/runs/a/worktree",
+            "snapshots": True,
+        },
+        "b": {
+            "scope": "romper-run-b-1.scope",
+            "worktree": "/var/lib/romper/runs/b/worktree",
+            "snapshots": True,
+        },
+    }
+    assert distinct_workspaces_verdict(workspaces)[0] is True
+
+
+@pytest.mark.parametrize(
+    "workspaces",
+    [
+        # One run alone proves no isolation between runs.
+        {"a": {"scope": "romper-run-a-1.scope", "worktree": "/w/a", "snapshots": True}},
+        # Two runs in one scope, or one worktree.
+        {
+            "a": {"scope": "one.scope", "worktree": "/w/a", "snapshots": True},
+            "b": {"scope": "one.scope", "worktree": "/w/b", "snapshots": True},
+        },
+        {
+            "a": {"scope": "a.scope", "worktree": "/w", "snapshots": True},
+            "b": {"scope": "b.scope", "worktree": "/w", "snapshots": True},
+        },
+        # A run whose turn names no scope, and one with no store on disk.
+        {
+            "a": {"scope": None, "worktree": "/w/a", "snapshots": True},
+            "b": {"scope": "b.scope", "worktree": "/w/b", "snapshots": True},
+        },
+        {
+            "a": {"scope": "a.scope", "worktree": "/w/a", "snapshots": False},
+            "b": {"scope": "b.scope", "worktree": "/w/b", "snapshots": True},
+        },
+        {},
+    ],
+)
+def test_distinct_workspaces_verdict_fails_a_shared_or_missing_workspace(
+    workspaces: dict,
+) -> None:
+    assert distinct_workspaces_verdict(workspaces)[0] is False
+
+
+# The number one GUI run holds in these cases. The unit names are built from
+# it rather than written out, because a unit of a numbered template reads as
+# an address to the personal-values check.
+DISPLAY = 78
+RUN_DISPLAY_UNIT = f"romper-run-display@{DISPLAY}.service"
+DESKTOP_DISPLAY_UNIT = f"romper-display@{DISPLAY}.service"
+DISPLAY_ROW = {"display": DISPLAY, "display_generation": "g1", "gui": 1}
+DISPLAY_RECORD = {
+    "display": ":78",
+    "unit": RUN_DISPLAY_UNIT,
+    "runtime": "/run/romper-run-display-78",
+    "authority": "/run/romper-run-display-78/Xauthority",
+    "generation": "g1",
+    "kind": "run",
+}
+X_SOCKET = {
+    "uid": RUN_UID,
+    "gid": RUN_UID,
+    "mode": "0o755",
+    "dir": False,
+    "link": False,
+}
+
+
+def test_display_record_verdict_passes_a_run_display_of_its_own() -> None:
+    assert (
+        display_record_verdict(
+            DISPLAY_RECORD, DISPLAY_ROW, 78, "romper-run", X_SOCKET, RUN_UID
+        )[0]
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("record", "row", "user", "socket"),
+    [
+        # A desktop display's record, which a run may never hold.
+        ({**DISPLAY_RECORD, "kind": "desktop"}, DISPLAY_ROW, "romper-run", X_SOCKET),
+        # The record and the row disagree about the generation or the number.
+        ({**DISPLAY_RECORD, "generation": "g2"}, DISPLAY_ROW, "romper-run", X_SOCKET),
+        (
+            DISPLAY_RECORD,
+            {**DISPLAY_ROW, "display_generation": None},
+            "romper-run",
+            X_SOCKET,
+        ),
+        (DISPLAY_RECORD, {**DISPLAY_ROW, "display": 79}, "romper-run", X_SOCKET),
+        # Another display's unit under this number's record.
+        (
+            {**DISPLAY_RECORD, "unit": DESKTOP_DISPLAY_UNIT},
+            DISPLAY_ROW,
+            "romper-run",
+            X_SOCKET,
+        ),
+        ({**DISPLAY_RECORD, "display": ":79"}, DISPLAY_ROW, "romper-run", X_SOCKET),
+        # The server runs as the desktop account, which is what 3E forbids.
+        (DISPLAY_RECORD, DISPLAY_ROW, "romper", X_SOCKET),
+        (DISPLAY_RECORD, DISPLAY_ROW, "", X_SOCKET),
+        # The socket belongs to another account, or is a link.
+        (DISPLAY_RECORD, DISPLAY_ROW, "romper-run", {**X_SOCKET, "uid": 1000}),
+        (DISPLAY_RECORD, DISPLAY_ROW, "romper-run", {**X_SOCKET, "link": True}),
+        (DISPLAY_RECORD, DISPLAY_ROW, "romper-run", {"missing": 2}),
+        # No record this host could read.
+        ({"unreadable": "FileNotFoundError"}, DISPLAY_ROW, "romper-run", X_SOCKET),
+    ],
+)
+def test_display_record_verdict_fails_what_it_must_not_accept(
+    record: object, row: dict, user: str, socket: object
+) -> None:
+    assert display_record_verdict(record, row, 78, user, socket, RUN_UID)[0] is False
+
+
+def test_display_released_verdict_passes_a_release_of_one_number() -> None:
+    before = ["77.json", "77.env", "78.json", "78.env"]
+    after = ["77.json", "77.env"]
+    assert display_released_verdict(before, after, 78, (77,))[0] is True
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        # The run's own display is still there.
+        (["77.json", "78.json"], ["77.json", "78.json"]),
+        # The desktop's record went with it.
+        (["77.json", "78.json"], []),
+        # Another run's record went with it.
+        (["77.json", "78.json", "79.json"], ["77.json"]),
+    ],
+)
+def test_display_released_verdict_fails_a_release_that_took_another(
+    before: list[str], after: list[str]
+) -> None:
+    assert display_released_verdict(before, after, 78, (77,))[0] is False
+
+
+DIGEST = "a" * 64
+
+
+def test_artifact_file_verdict_passes_a_file_only_root_can_read() -> None:
+    assert (
+        artifact_file_verdict(FILE_0600, ROOT, "refused", "opened", DIGEST, DIGEST)[0]
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("info", "as_run", "as_root", "digest", "fetched"),
+    [
+        # A mode or an owner that lets the run account read it.
+        ({**FILE_0600, "mode": "0o640"}, "refused", "opened", DIGEST, DIGEST),
+        ({**FILE_0600, "mode": "0o604"}, "refused", "opened", DIGEST, DIGEST),
+        ({**FILE_0600, "gid": 998}, "refused", "opened", DIGEST, DIGEST),
+        ({"missing": 2}, "refused", "opened", DIGEST, DIGEST),
+        # The run account opened it, whatever the mode said.
+        (FILE_0600, "opened", "opened", DIGEST, DIGEST),
+        # Root could not, so the readback proved nothing.
+        (FILE_0600, "refused", "refused", DIGEST, DIGEST),
+        # The bytes are not the bytes the row's digest names.
+        (FILE_0600, "refused", "opened", DIGEST, "b" * 64),
+        (FILE_0600, "refused", "opened", "", ""),
+    ],
+)
+def test_artifact_file_verdict_fails_what_it_must_not_accept(
+    info: object, as_run: str, as_root: str, digest: str, fetched: str
+) -> None:
+    assert (
+        artifact_file_verdict(info, ROOT, as_run, as_root, digest, fetched)[0] is False
+    )
+
+
+def test_web_denial_verdict_passes_pages_that_name_no_run_artifact() -> None:
+    pages = {
+        "/romper/api/recordings": '{"recordings": []}',
+        "/romper/recordings": "<html>",
+    }
+    assert web_denial_verdict(pages, "f" * 32)[0] is True
+
+
+@pytest.mark.parametrize(
+    ("pages", "artifact"),
+    [
+        # The run's artifact is named on a page anyone past Access can read.
+        (
+            {
+                "/romper/api/recordings": '{"recordings": ["ffffffffffffffffffffffffffffffff"]}'
+            },
+            "f" * 32,
+        ),
+        # No artifact to look for, so the pages proved nothing.
+        ({"/romper/api/recordings": "{}"}, ""),
+    ],
+)
+def test_web_denial_verdict_fails_what_it_must_not_accept(
+    pages: dict[str, str], artifact: str
+) -> None:
+    assert web_denial_verdict(pages, artifact)[0] is False
+
+
+def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
+    states = {"a": "interrupted", "b": "interrupted"}
+    assert (
+        recovery_verdict(
+            states,
+            {"a": "inactive", "b": "failed"},
+            "inactive",
+            "failed",
+            {"a": "verified", "b": "verified"},
+        )[0]
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("states", "scopes", "recorder", "artifact", "snapshots"),
+    [
+        # A run the restart left running, or settled some other way.
+        (
+            {"a": "interrupted", "b": "running"},
+            {"a": "inactive", "b": "inactive"},
+            "inactive",
+            "failed",
+            {"a": "verified", "b": "verified"},
+        ),
+        (
+            {"a": "interrupted", "b": "completed"},
+            {"a": "inactive", "b": "inactive"},
+            "inactive",
+            "failed",
+            {"a": "verified", "b": "verified"},
+        ),
+        # A snapshot the restart could not verify.
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {"a": "inactive", "b": "inactive"},
+            "inactive",
+            "failed",
+            {"a": "verified", "b": "failed"},
+        ),
+        # A scope still alive, which is a worker the restart did not drain.
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {"a": "active", "b": "inactive"},
+            "inactive",
+            "failed",
+            {"a": "verified", "b": "verified"},
+        ),
+        # The recorder still running, or its row left claiming a good file.
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {"a": "inactive", "b": "inactive"},
+            "active",
+            "failed",
+            {"a": "verified", "b": "verified"},
+        ),
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {"a": "inactive", "b": "inactive"},
+            "inactive",
+            "complete",
+            {"a": "verified", "b": "verified"},
+        ),
+    ],
+)
+def test_recovery_verdict_fails_what_it_must_not_accept(
+    states: dict[str, str],
+    scopes: dict[str, str],
+    recorder: str,
+    artifact: str,
+    snapshots: dict[str, str],
+) -> None:
+    assert recovery_verdict(states, scopes, recorder, artifact, snapshots)[0] is False
+
+
+def test_untouched_verdict_reads_every_field_it_was_given() -> None:
+    before = {"listeners": ["tcp 127.0.0.1:8782"], "desktop": {"unit": "active"}}
+    assert untouched_verdict(before, dict(before))[0] is True
+    assert (
+        untouched_verdict(before, {**before, "desktop": {"unit": "inactive"}})[0]
+        is False
+    )
+    assert untouched_verdict(before, {"listeners": before["listeners"]})[0] is False
+
+
+@pytest.mark.parametrize(
+    ("row", "reason"),
+    [
+        ({**AGENT_ROW, "agent": "codex", "worker": "codex"}, None),
+        (None, "adapter_absent"),
+        ("codex", "adapter_absent"),
+        # The host runs the fixture for this agent, so no real CLI is measured.
+        ({**AGENT_ROW, "agent": "codex"}, "adapter_not_configured"),
+        # Configured and not ready, which is a missing install, sign-in or key.
+        (
+            {
+                **AGENT_ROW,
+                "worker": "codex",
+                "status": "not_ready",
+                "reasons": ["credential_missing"],
+            },
+            "not_ready:credential_missing",
+        ),
+        (
+            {**AGENT_ROW, "worker": "codex", "status": "not_ready", "reasons": []},
+            "not_ready",
+        ),
+    ],
+)
+def test_adapter_blocked_reason_names_why_a_real_adapter_cannot_be_measured(
+    row: object, reason: str | None
+) -> None:
+    assert adapter_blocked_reason(row, "codex") == reason
+
+
+@pytest.mark.parametrize(
+    ("shown", "pinned", "passed"),
+    [
+        ("codex-cli 0.163.0", "0.163.0", True),
+        ("codex-cli 0.164.0", "0.163.0", False),
+        ("", "0.163.0", False),
+        ("codex-cli 0.163.0", "", False),
+    ],
+)
+def test_version_verdict_reads_only_the_build_the_catalog_pins(
+    shown: str, pinned: str, passed: bool
+) -> None:
+    assert version_verdict(shown, pinned)[0] is passed
+
+
+def test_usage_rows_verdict_reads_a_declared_frame_and_an_honest_gap() -> None:
+    row = {"machine": "host", "agent": "codex", "event_id": "x", "model": "gpt"}
+    assert usage_rows_verdict([row], "codex", "protocol")[0] is True
+    assert usage_rows_verdict([], "codex", "none")[0] is True
+    # A row the ledger does not hold for an adapter that promised one.
+    assert usage_rows_verdict([], "codex", "protocol")[0] is False
+    # Two rows for one turn would double-count the spend.
+    assert usage_rows_verdict([row, row], "codex", "protocol")[0] is False
+    # A row for an adapter that declared no frame is a number nothing read.
+    assert usage_rows_verdict([row], "codex", "none")[0] is False
+
+
+def test_fixture_agents_names_only_ready_rows_on_the_bundled_worker() -> None:
+    listed = {
+        "agents": [
+            {**AGENT_ROW, "agent": "codex"},
+            {**AGENT_ROW, "agent": "claude", "worker": "claude"},
+            {**AGENT_ROW, "agent": "grok", "status": "not_ready"},
+            {**AGENT_ROW, "agent": "hermes"},
+        ]
+    }
+    assert fixture_agents(listed) == ["codex", "hermes"]
+    assert fixture_agents({"agents": []}) == []
+    assert fixture_agents(None) == []
+
+
+def test_measured_version_reads_the_line_the_measurement_ended_with() -> None:
+    assert measured_version(f"help text\n{VERSION_MARKER}codex-cli 0.163.0\n") == (
+        "codex-cli 0.163.0"
+    )
+    assert measured_version("help text with no marker\n") == ""
+
+
+def test_a_blocked_check_is_neither_a_pass_nor_a_failure() -> None:
+    """The verdict a missing install reaches: the run says what it could not
+    prove, and `failed` stays empty so a caller cannot read it as a pass."""
+    proof = Proof(Host(None, Path(tempfile.mkdtemp())))
+    proof.check("a claim this host answered", True)
+    proof.blocked("a claim this host could not answer", "no credential")
+    assert proof.failed() == []
+    assert proof.unproven() == ["a claim this host could not answer"]
+    proof.check("a claim this host answered wrongly", False)
+    assert proof.failed() == ["a claim this host answered wrongly"]

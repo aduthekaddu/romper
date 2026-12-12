@@ -19,6 +19,27 @@ is stopped) and `probe` (a run whose worker probes what it can reach). Every
 command's output is kept under --out, which may hold host names and addresses,
 so only the check names and verdicts are printed.
 
+With --slice3e it runs 3E's checks instead: steps 2 and 5 to 10 of that
+sub-slice's Level 3 plan, which are the store's own version and what setup
+made for it, readiness over the surfaces a client has, the scheduler under a
+burst of runs, one run's private screen, the file one GUI turn leaves, a
+daemon restart with live runs, and what the whole mode must leave unchanged.
+Every one of them drives the bundled fixture worker, so none needs a vendor
+install, a sign-in or a credential. The host it runs on needs
+`[runs] max_concurrent = 2` and, for the screen and the file it leaves,
+`[runs.gui] enabled = true`; a host configured otherwise reports those checks
+BLOCKED rather than failing them. Steps 3 and 4, which measure one real CLI
+and spend real turns against a provider, run only for the adapter
+`ROMPER_RUNS_REAL_ADAPTER` names, and a missing install, sign-in or credential
+is BLOCKED there and never PASS. The checks that need a bearer take one from a
+root-only file on the host, through --token-file and its two narrower
+companions, because `run token add` prints a bearer to a terminal alone; the
+bearer is read on the host and reaches neither this output nor --out.
+
+A check is PASS, FAIL or BLOCKED. The exit code is 0 when every check passed,
+1 when one failed, and 2 when none failed and one was blocked, which is the
+inconclusive verdict the plan requires instead of a silent pass.
+
 With --egress it runs C13's check instead: one probe run whose marker names
 the public name and the handshake a worker must reach, and every address and
 socket of this host it must not. That marker is the `probe` slug's too, so the
@@ -36,11 +57,15 @@ without those targets fails the count this file holds.
 """
 
 import argparse
+import hashlib
 import json
+import os
+import re
 import shlex
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 from runs_probe_marker import EGRESS, MATRIX
@@ -122,11 +147,117 @@ RUN_RESERVED_PORT = 8786
 # The Serve entry's HTTPS port. Tailscale listens on it, on the tailnet
 # addresses alone.
 RUN_PUBLISHED_PORT = 8445
-# What the store's schema version is at 3D.
-RUN_STORE_VERSION = 3
+# What the store's schema version is at 3E. The plan's section 7 step 2 says
+# 4, which was the version 3E's own chunks landed; the review round that
+# followed them added v5, the column that keeps a run's slot until its worker
+# is proven gone. The code is what a host runs, so this reads 5 and the plan's
+# number is the stale one.
+RUN_STORE_VERSION = 5
 # What the service answers a request with no bearer, which is the only
 # readiness a remote client's door has.
 RUN_UNAUTHORIZED = "401"
+
+
+# The three verdicts a check can reach. BLOCKED is not a pass: a claim this
+# host cannot answer leaves it unproven, and the run says so and exits 2.
+PASS = "PASS"
+FAIL = "FAIL"
+BLOCKED = "BLOCKED"
+
+# ---- 3E: the scheduler, discovery, a run's own screen and its artifacts ----
+# Steps 2 and 5 to 10 of section 7 drive the bundled fixture worker, so they
+# need no vendor install, no sign-in and no credential. Steps 3 and 4 measure
+# one real CLI and spend real turns against a provider, so they run for the one
+# adapter `ROMPER_RUNS_REAL_ADAPTER` names and for nothing else, and a missing
+# install, sign-in or credential is BLOCKED there and never PASS.
+REAL_ADAPTER_ENV = "ROMPER_RUNS_REAL_ADAPTER"
+# The nine adapter rows discovery answers with, and the catalog file behind
+# each row that has one. Written out here as the paths above are: this file
+# reads the host back without importing romper, so a row romper added, dropped
+# or renamed shows up as a failure rather than following the change.
+ADAPTER_KEYS = (
+    "acp",
+    "cli",
+    "codex",
+    "claude",
+    "grok",
+    "agy",
+    "cursor-agent",
+    "opencode",
+    "hermes",
+)
+CATALOG_IDS = {
+    "codex": "codex",
+    "claude": "claude-code",
+    "grok": "grok",
+    "agy": "agy",
+    "cursor-agent": "cursor-agent",
+    "opencode": "opencode",
+    "hermes": "hermes",
+}
+# The subcommands step 3 asks each CLI about, in the plan's order. A CLI that
+# has none of them still answers `--help`, which the measurement keeps either
+# way: what the step reads back is the flag names, and a row is corrected by
+# editing it, never by changing what this asks.
+CLI_SUBCOMMANDS = (
+    "exec",
+    "app-server",
+    "acp",
+    "agent",
+    "serve",
+    "run",
+    "chat",
+    "status",
+)
+# The bundled worker every check that needs no vendor key runs on.
+FIXTURE_WORKER = "fixture"
+# Where setup builds the Hermes runtime a run executes, and where the pin it
+# is checked against is kept in this checkout.
+HERMES_RUNTIME_PARENT = "/opt/romper/apps/hermes-run"
+CATALOG_DIR = "catalog"
+# The one allocator's records, and where an X server puts its socket. Both are
+# read here and neither is written.
+DISPLAY_RECORDS = "/run/romper-displays"
+X11_SOCKETS = "/tmp/.X11-unix"
+# The desktop's own display. No run may take it, stop it or reach it.
+DESKTOP_DISPLAY = 77
+# The ownership ledger setup writes, the package list beside it, and the unit
+# directory romper installs its units into.
+OWNED_LEDGER = "/var/lib/romper/owned"
+PACKAGE_LEDGER = "/var/lib/romper/packages"
+UNIT_DIR = "/etc/systemd/system"
+RUN_DISPLAY_TEMPLATE = "romper-run-display@.service"
+# What `96-runs.sh` declares, which is every package the run work adds. Xvfb is
+# not here on purpose: a run's screen uses the server the desktop step already
+# installs, so the screen adds no package of its own.
+RUNS_PACKAGES = ("bubblewrap", "slirp4netns", "libslirp0", "git", "libatomic1")
+# What the scheduler tells a queued run it waits on.
+GLOBAL_LIMIT = "global_limit"
+AGENT_LIMIT = "agent_limit"
+# The states a run holds a slot in, as the scheduler counts them.
+SLOT_STATES = ("starting", "running", "stopping")
+# The usage ledger a host run's turns are recorded in, and the machine name
+# every host row carries.
+USAGE_DATABASE = "/var/lib/romper/usage/usage.sqlite3"
+USAGE_MACHINE = "host"
+# How a turn's ledger identity is built, written out rather than imported: a
+# changed rule has to fail this check instead of moving it.
+USAGE_IDENTITY_PARTS = ("run",)
+# How many runs the concurrency step starts at once, which is one more than the
+# global limit it requires.
+BURST_RUNS = 3
+# What the GUI step needs of this host before it can prove anything.
+GUI_DISABLED = "gui_unavailable"
+# One run's own artifacts directory, inside its run directory.
+ARTIFACTS_DIR = "artifacts"
+# The global limit section 7 step 6 requires of the host it runs on, which is
+# also the shipped default. A host configured otherwise blocks that step rather
+# than failing it, because this proof edits no config.
+GLOBAL_CONCURRENCY = 2
+# The loopback port the desktop's own pages answer on, written out here like
+# the run service's ports: a number romper changed has to fail this proof
+# rather than be followed by it.
+WEB_PORT = 8783
 
 
 class Host:
@@ -209,6 +340,8 @@ print(json.dumps({
     "run_gid": grp.getgrnam("romper-run").gr_gid,
     "root_uid": pwd.getpwnam("root").pw_uid,
     "root_gid": grp.getgrnam("root").gr_gid,
+    "desktop_uid": pwd.getpwnam("romper").pw_uid,
+    "desktop_gid": grp.getgrnam("romper").gr_gid,
 }))
 """
 
@@ -577,16 +710,27 @@ class Proof:
 
     def __init__(self, host: Host) -> None:
         self.host = host
-        self.results: list[tuple[str, bool, str]] = []
+        self.results: list[tuple[str, str, str]] = []
 
     def check(self, name: str, passed: bool, detail: str = "") -> None:
-        self.results.append((name, bool(passed), detail))
-        print(
-            f"{'PASS' if passed else 'FAIL'}  {name}{f': {detail}' if detail else ''}"
-        )
+        self.record(name, PASS if passed else FAIL, detail)
+
+    def blocked(self, name: str, reason: str) -> None:
+        """A claim this host cannot answer: a missing install, sign-in,
+        credential or configured screen. It is never a pass and never a
+        failure of the code, and one of them makes the whole run
+        inconclusive."""
+        self.record(name, BLOCKED, reason)
+
+    def record(self, name: str, verdict: str, detail: str = "") -> None:
+        self.results.append((name, verdict, detail))
+        print(f"{verdict}  {name}{f': {detail}' if detail else ''}")
 
     def failed(self) -> list[str]:
-        return [name for name, passed, _ in self.results if not passed]
+        return [name for name, verdict, _ in self.results if verdict == FAIL]
+
+    def unproven(self) -> list[str]:
+        return [name for name, verdict, _ in self.results if verdict == BLOCKED]
 
 
 def check_completed_run(proof: Proof, accounts: dict[str, int]) -> str:
@@ -1108,6 +1252,1560 @@ def check_run_service(proof: Proof, accounts: dict[str, int]) -> None:
     )
 
 
+# The 3E verdicts. Each one is a judgment on an answer the host gave, kept
+# apart from the call that fetched it so Tier 1 can prove it can fail.
+
+# What every discovery row carries, and nothing else reaches a client.
+AGENT_ROW_FIELDS = frozenset(
+    {
+        "agent",
+        "worker",
+        "version",
+        "credential",
+        "capabilities",
+        "concurrency",
+        "status",
+        "verified",
+        "reasons",
+    }
+)
+# A path as a JSON string holds one. The answer carries none of them.
+JSON_PATH = re.compile(r'"(/[A-Za-z0-9._/-]*)"')
+
+
+def _mode_bits(info: object) -> int | None:
+    """The mode of one `owners` entry, or None when it named no file."""
+    if not isinstance(info, dict) or not isinstance(info.get("mode"), str):
+        return None
+    try:
+        return int(str(info["mode"]), 8)
+    except ValueError:
+        return None
+
+
+def _owned_by(info: object, owner: tuple[int, int]) -> bool:
+    return isinstance(info, dict) and (info.get("uid"), info.get("gid")) == owner
+
+
+def _no_other_write(info: object) -> bool:
+    bits = _mode_bits(info)
+    return bits is not None and bits & 0o022 == 0
+
+
+def _is_dir(info: object) -> bool:
+    return (
+        isinstance(info, dict) and info.get("dir") is True and info.get("link") is False
+    )
+
+
+def _is_file(info: object) -> bool:
+    return (
+        isinstance(info, dict)
+        and info.get("dir") is False
+        and info.get("link") is False
+    )
+
+
+def runtime_tree_verdict(
+    tree: object,
+    checkout: object,
+    head: str,
+    pinned: str,
+    root: tuple[int, int],
+) -> tuple[bool, str]:
+    """2. The Hermes runtime a run executes is a tree only root may change,
+    and the checkout inside it is at the commit the app catalog pins. A tree
+    another account may write is a tree it can put another program in, and the
+    commit would then cover a file no run runs."""
+    parts = (tree, checkout)
+    shaped = all(_is_dir(info) for info in parts)
+    held = shaped and all(_owned_by(info, root) for info in parts)
+    tight = shaped and all(_no_other_write(info) for info in parts)
+    at_pin = bool(pinned) and head == pinned
+    return (held and tight and at_pin), (
+        f"tree={_is_dir(tree)} checkout={_is_dir(checkout)} root={held} "
+        f"no-other-write={tight} at_pin={at_pin}"
+    )
+
+
+def unit_recorded_verdict(
+    info: object, ledger: list[str], unit: str, root: tuple[int, int]
+) -> tuple[bool, str]:
+    """2. The run display unit is installed as a regular file only root may
+    write, and romper's ownership ledger names it, which is what lets uninstall
+    remove that unit and no other of the same name."""
+    installed = _is_file(info) and _owned_by(info, root) and _no_other_write(info)
+    recorded = f"{UNIT_DIR}/{unit}" in ledger
+    return (installed and recorded), f"installed={installed} recorded={recorded}"
+
+
+def packages_verdict(
+    recorded: list[str], installed: list[str], declared: tuple[str, ...] = RUNS_PACKAGES
+) -> tuple[bool, str]:
+    """2. Every package the run work declares is recorded as romper's and is
+    installed on this host, and every package romper recorded is installed. The
+    run display declares none: its X server is the one the desktop step already
+    installs, so a screen adds no package."""
+    unrecorded = sorted(set(declared) - set(recorded))
+    absent = sorted(set(declared) - set(installed))
+    recorded_absent = sorted(set(recorded) - set(installed))
+    passed = not unrecorded and not absent and not recorded_absent
+    return passed, (
+        f"unrecorded={unrecorded} not-installed={absent} "
+        f"recorded-but-absent={recorded_absent}"
+    )
+
+
+def artifacts_dir_verdict(
+    entries: dict[str, dict[str, object]], root: tuple[int, int]
+) -> tuple[bool, str]:
+    """2 and 8. Every `artifacts` directory this host holds is root's own with
+    mode 0700, and a run that recorded nothing has none at all. The directory
+    appears with the first recording, so an empty answer is a pass."""
+    wrong = sorted(
+        path
+        for path, info in entries.items()
+        if not (_is_dir(info) and _owned_by(info, root) and _mode_bits(info) == 0o700)
+    )
+    return not wrong, f"directories={len(entries)} wrong={len(wrong)}"
+
+
+def agent_rows_verdict(
+    listed: object, keys: tuple[str, ...] = ADAPTER_KEYS
+) -> tuple[bool, str]:
+    """5. One surface's answer: one row per adapter, every row carrying the
+    same fields and a status this proof knows, the nine rows of this release
+    among them, and no row twice."""
+    if not isinstance(listed, dict) or not isinstance(listed.get("agents"), list):
+        return False, f"answer is {type(listed).__name__}"
+    rows = [row for row in listed["agents"] if isinstance(row, dict)]
+    names = [row.get("agent") for row in rows]
+    shaped = [
+        row
+        for row in rows
+        if set(row) == AGENT_ROW_FIELDS and row.get("status") in ("ready", "not_ready")
+    ]
+    missing = sorted(set(keys) - {name for name in names if isinstance(name, str)})
+    passed = (
+        len(rows) == len(listed["agents"])
+        and len(shaped) == len(rows)
+        and not missing
+        and len(names) == len(set(names))
+    )
+    return passed, (
+        f"rows={len(listed['agents'])} shaped={len(shaped)} missing={missing} "
+        f"repeated={len(names) - len(set(names))}"
+    )
+
+
+def same_rows_verdict(answers: dict[str, object]) -> tuple[bool, str]:
+    """5. The three surfaces answer with the same rows. Each row is compared
+    whole, so a surface that drops a field or a reason fails here."""
+    shaped = {
+        surface: answer["agents"]
+        for surface, answer in answers.items()
+        if isinstance(answer, dict) and isinstance(answer.get("agents"), list)
+    }
+    if len(shaped) != len(answers):
+        return False, f"surfaces={sorted(answers)} shaped={sorted(shaped)}"
+    ordered = {
+        surface: sorted(json.dumps(row, sort_keys=True) for row in rows)
+        for surface, rows in shaped.items()
+    }
+    first = next(iter(ordered.values()))
+    differ = sorted(surface for surface, rows in ordered.items() if rows != first)
+    # The rows hold no secret, but they are long: the detail says which
+    # surfaces differ and how many rows each gave, never the rows.
+    return (len(ordered) > 1 and not differ), (
+        "counts="
+        + " ".join(
+            f"{surface}={len(rows)}" for surface, rows in sorted(ordered.items())
+        )
+        + f" differ={differ}"
+    )
+
+
+def agents_privacy_verdict(text: str, forbidden: tuple[str, ...]) -> tuple[bool, str]:
+    """5. The answer a client gets names no path of this host, and no name of
+    it either. The serialized answer is what is read, because that is what
+    leaves the host, so a path nested inside a row is found as well. The detail
+    counts what it found and prints none of it."""
+    named = [word for word in forbidden if word and word in text]
+    paths = sorted(set(JSON_PATH.findall(text)))
+    return (not named and not paths), f"names={len(named)} paths={len(paths)}"
+
+
+def refusal_verdict(
+    code: int, answer: object, expected: str, reasons: tuple[str, ...] = ()
+) -> tuple[bool, str]:
+    """5, 7 and 8. A refusal this proof requires: a nonzero exit, the reason
+    code the plan names, and every reason code the refusal has to carry."""
+    body = answer if isinstance(answer, dict) else {}
+    held = body.get("error") == expected
+    carried = [reason for reason in reasons if reason in (body.get("reasons") or [])]
+    return (code != 0 and held and len(carried) == len(reasons)), (
+        f"rc={code} error={body.get('error')!r} reasons={len(carried)}/{len(reasons)}"
+    )
+
+
+def burst_verdict(
+    states: dict[str, str], limit: int, blocked_by: dict[str, object]
+) -> tuple[bool, str]:
+    """6. A burst of runs fills the global limit and no more: exactly `limit`
+    of them hold a slot, every other one is still queued, and each queued run
+    says the global limit is what it waits on."""
+    active = sorted(run for run, state in states.items() if state in SLOT_STATES)
+    queued = sorted(run for run, state in states.items() if state == "queued")
+    reasons = sorted(str(blocked_by.get(run)) for run in queued)
+    passed = (
+        len(active) == limit
+        and len(active) + len(queued) == len(states)
+        and bool(queued)
+        and set(reasons) == {GLOBAL_LIMIT}
+    )
+    return passed, (
+        f"active={len(active)} queued={len(queued)} of {len(states)} "
+        f"limit={limit} waiting_on={sorted(set(reasons))}"
+    )
+
+
+def agent_limit_verdict(
+    states: dict[str, str], agents: dict[str, str], blocked_by: dict[str, object]
+) -> tuple[bool, str]:
+    """6. With a per-agent limit of 1, a second run of one agent waits while a
+    run of another agent starts, and the waiting run says which limit holds
+    it."""
+    by_agent: dict[str, list[str]] = {}
+    for run, agent in agents.items():
+        by_agent.setdefault(agent, []).append(run)
+    active = {run for run, state in states.items() if state in SLOT_STATES}
+    one_each = all(len(active.intersection(runs)) <= 1 for runs in by_agent.values())
+    waiting = sorted(
+        run
+        for run in states
+        if run not in active and blocked_by.get(run) == AGENT_LIMIT
+    )
+    started = sorted(active)
+    return (one_each and bool(waiting) and bool(started)), (
+        f"active={len(started)} one-per-agent={one_each} "
+        f"waiting_on_agent_limit={len(waiting)}"
+    )
+
+
+def peak_verdict(peak: int, limit: int) -> tuple[bool, str]:
+    """6. The highest number of runs that held a slot at once, read back from
+    the store: it reached the limit, which is what proves two ran together, and
+    it never passed it."""
+    return (peak == limit), f"peak={peak} limit={limit}"
+
+
+def distinct_workspaces_verdict(
+    workspaces: dict[str, dict[str, object]],
+) -> tuple[bool, str]:
+    """6. Each run that held a slot had a scope and a worktree of its own and
+    a snapshot store of its own on disk. The scope name comes from the turns
+    table and the store from `stat`, so neither of those follows from the run
+    id, and one run alone proves no isolation between runs."""
+    scopes = [str(run.get("scope") or "") for run in workspaces.values()]
+    trees = [str(run.get("worktree") or "") for run in workspaces.values()]
+    named = all(scopes) and all(trees)
+    apart = len(set(scopes)) == len(scopes) and len(set(trees)) == len(trees)
+    stored = all(run.get("snapshots") is True for run in workspaces.values())
+    return (len(workspaces) > 1 and named and apart and stored), (
+        f"runs={len(workspaces)} named={named} distinct={apart} stores={stored}"
+    )
+
+
+def display_record_verdict(
+    record: object,
+    row: dict[str, object],
+    number: int,
+    unit_user: str,
+    socket: object,
+    run_uid: int,
+) -> tuple[bool, str]:
+    """7. One GUI run's display: the record the allocator wrote names this
+    run's own number, kind and generation, the unit runs as the run account,
+    and the socket on the host belongs to that account. A record that names
+    another generation means the row and the host disagree about which display
+    this run holds, which is the state entry 43 refuses to clear."""
+    held = record if isinstance(record, dict) else {}
+    named = (
+        held.get("display") == f":{number}"
+        and held.get("kind") == "run"
+        and held.get("unit") == f"romper-run-display@{number}.service"
+    )
+    generation = bool(held.get("generation")) and held.get("generation") == row.get(
+        "display_generation"
+    )
+    numbered = row.get("display") == number
+    ran_as = unit_user == "romper-run"
+    owned = (
+        isinstance(socket, dict)
+        and socket.get("link") is False
+        and socket.get("uid") == run_uid
+    )
+    return (named and generation and numbered and ran_as and owned), (
+        f"record={named} generation={generation} row={numbered} "
+        f"user={unit_user!r} socket_owner={owned}"
+    )
+
+
+def display_released_verdict(
+    before: list[str], after: list[str], number: int, keep: tuple[int, ...]
+) -> tuple[bool, str]:
+    """7. Stopping the run released exactly its own display: that number's
+    record is gone, and every other record the host had, the desktop's
+    included, is still there."""
+    gone = f"{number}.json" not in after
+    kept = sorted(f"{other}.json" for other in keep if f"{other}.json" in before)
+    survived = all(name in after for name in kept)
+    lost = sorted(set(before) - set(after) - {f"{number}.json", f"{number}.env"})
+    return (gone and survived and not lost), (
+        f"released={gone} kept={len(kept)} others_lost={len(lost)}"
+    )
+
+
+def artifact_file_verdict(
+    info: object,
+    root: tuple[int, int],
+    as_run: str,
+    as_root: str,
+    digest: str,
+    fetched: str,
+) -> tuple[bool, str]:
+    """8. The file one GUI turn left is root's alone: mode 0600, root's own, a
+    plain file, unopenable by the run account and readable by root. The bytes a
+    repo-scoped read token fetched hash to the digest the row holds."""
+    private = _is_file(info) and _owned_by(info, root) and _mode_bits(info) == 0o600
+    refused = as_run.strip() == "refused"
+    opened = as_root.strip() == "opened"
+    matched = bool(digest) and digest == fetched
+    return (private and refused and opened and matched), (
+        f"mode={info.get('mode') if isinstance(info, dict) else None} "
+        f"root_owned={_owned_by(info, root)} run_refused={refused} "
+        f"root_opened={opened} digest_matched={matched}"
+    )
+
+
+def web_denial_verdict(answers: dict[str, str], artifact: str) -> tuple[bool, str]:
+    """8. The desktop's recording pages show and serve nothing of a run: the
+    list pages do not name the run's artifact, and the byte route answers it
+    with no file. A desktop recording made in the same session is still listed,
+    which is what says the denial is the run's and not an outage."""
+    leaked = sorted(page for page, body in answers.items() if artifact in body)
+    return (not leaked and bool(artifact)), f"pages={len(answers)} leaked={len(leaked)}"
+
+
+def recovery_verdict(
+    states: dict[str, str],
+    scopes: dict[str, str],
+    recorder: str,
+    artifact_state: str,
+    snapshots: dict[str, str],
+) -> tuple[bool, str]:
+    """9. A restart with two runs live, one of them GUI: both settle
+    `interrupted` with a verified snapshot, both scopes are gone, and the
+    recorder unit is gone with its artifact row `failed`."""
+    settled = sorted(run for run, state in states.items() if state == "interrupted")
+    verified = sorted(run for run, status in snapshots.items() if status == "verified")
+    drained = sorted(run for run, state in scopes.items() if is_active(state))
+    passed = (
+        len(settled) == len(states)
+        and len(verified) == len(states)
+        and not drained
+        and not is_active(recorder)
+        and artifact_state == "failed"
+    )
+    return passed, (
+        f"interrupted={len(settled)}/{len(states)} verified={len(verified)} "
+        f"live_scopes={len(drained)} recorder={recorder.strip()!r} "
+        f"artifact={artifact_state!r}"
+    )
+
+
+def untouched_verdict(
+    before: dict[str, object], after: dict[str, object]
+) -> tuple[bool, str]:
+    """7, 9 and 10. What a run must not change: the desktop's own display and
+    its socket, the listeners of this host, and the units and tables beside
+    romper's runs. Each pair is compared whole."""
+    changed = sorted(key for key in before if before[key] != after.get(key))
+    return not changed, f"compared={len(before)} changed={changed}"
+
+
+def adapter_blocked_reason(row: object, key: str) -> str | None:
+    """3 and 4. Why a real adapter cannot be measured on this host, or None
+    when it can. A missing install, a missing sign-in and a missing credential
+    each answer here, so the verdict for that adapter is BLOCKED and never
+    PASS."""
+    if not isinstance(row, dict):
+        return "adapter_absent"
+    if row.get("worker") != key:
+        return "adapter_not_configured"
+    if row.get("status") != "ready":
+        reasons = row.get("reasons")
+        codes = (
+            ",".join(str(code) for code in reasons) if isinstance(reasons, list) else ""
+        )
+        return f"not_ready:{codes}" if codes else "not_ready"
+    return None
+
+
+def version_verdict(shown: str, pinned: str) -> tuple[bool, str]:
+    """3. The CLI on this host is the build the app catalog pins. The version
+    is read out of the program's own `--version`, so a host running another
+    build fails here rather than measuring flags of a release romper never
+    installed."""
+    found = bool(pinned) and pinned in shown
+    return found, f"pinned={pinned!r} named={found}"
+
+
+def usage_rows_verdict(
+    rows: list[dict[str, object]], agent: str, declared: str
+) -> tuple[bool, str]:
+    """4. A real turn's usage: a row in the ledger for exactly this turn when
+    the adapter declares a usage frame, and no row at all when it declares
+    none. A guessed number is worse than an honest gap, so `usage=none` is a
+    pass only when the row says so."""
+    counted = [row for row in rows if row.get("agent") == agent]
+    if declared == "none":
+        return (not counted), f"declared=none rows={len(counted)}"
+    return (len(counted) == 1), f"declared={declared!r} rows={len(counted)}"
+
+
+# The 3E readbacks. Each asks the host one question through a path romper's own
+# code did not write: the store opened read only, `stat`, `systemctl show`,
+# `dpkg-query`, `git` on the runtime tree, and `curl` on the service's socket.
+
+RUN_ROWS = """
+import json, sqlite3
+uri = "file:{db}?mode=ro"
+conn = sqlite3.connect(uri, uri=True)
+conn.row_factory = sqlite3.Row
+rows = conn.execute(
+    "SELECT run_id, repo, agent, state, snapshot_status, worker, gui, display,"
+    " display_generation FROM runs"
+).fetchall()
+print(json.dumps({{row["run_id"]: dict(row) for row in rows}}))
+"""
+
+ARTIFACT_ROWS = """
+import json, sqlite3
+uri = "file:{db}?mode=ro"
+conn = sqlite3.connect(uri, uri=True)
+conn.row_factory = sqlite3.Row
+rows = conn.execute(
+    "SELECT artifact_id, run_id, kind, name, media_type, state, bytes, sha256,"
+    " display, unit, reason FROM artifacts WHERE run_id = ? ORDER BY created_at",
+    ({run_id!r},),
+).fetchall()
+print(json.dumps([dict(row) for row in rows]))
+"""
+
+SLOT_COUNT = """
+import json, sqlite3
+uri = "file:{db}?mode=ro"
+conn = sqlite3.connect(uri, uri=True)
+print(json.dumps(conn.execute(
+    "SELECT COUNT(*) FROM runs WHERE state IN ('starting', 'running', 'stopping')"
+).fetchone()[0]))
+"""
+
+USAGE_ROWS = """
+import json, sqlite3
+uri = "file:{db}?mode=ro"
+conn = sqlite3.connect(uri, uri=True)
+conn.row_factory = sqlite3.Row
+wanted = json.loads({ids!r})
+rows = [
+    dict(row)
+    for row in conn.execute(
+        "SELECT machine, agent, event_id, model FROM events WHERE machine = ?",
+        ({machine!r},),
+    ).fetchall()
+    if row["event_id"] in wanted
+]
+print(json.dumps(rows))
+"""
+
+DIR_NAMES = """
+import json, os
+try:
+    names = sorted(os.listdir({path!r}))
+except OSError as error:
+    names = {{"missing": error.errno}}
+print(json.dumps(names))
+"""
+
+LEDGER_LINES = """
+import json
+try:
+    with open({path!r}, encoding="utf-8") as handle:
+        lines = [line.strip() for line in handle if line.strip()]
+except OSError as error:
+    lines = {{"missing": error.errno}}
+print(json.dumps(lines))
+"""
+
+INSTALLED_PACKAGES = """
+import json, subprocess
+shown = subprocess.run(
+    ["/usr/bin/dpkg-query", "-W", "-f", "${Package} ${Status}\\n"],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+installed = []
+for line in shown.stdout.splitlines():
+    fields = line.split()
+    if len(fields) == 4 and fields[3] == "installed":
+        installed.append(fields[0])
+print(json.dumps(sorted(installed)))
+"""
+
+
+def run_rows(host: Host, label: str) -> dict[str, dict[str, object]]:
+    """Every run row this host holds, out of the store opened read only."""
+    answer = host.py(label, RUN_ROWS.format(db=f"{RUNS_DIR}/runs.sqlite3"))
+    assert isinstance(answer, dict)
+    return {str(run): dict(row) for run, row in answer.items()}
+
+
+def artifact_rows(host: Host, label: str, run_id: str) -> list[dict[str, object]]:
+    answer = host.py(
+        label, ARTIFACT_ROWS.format(db=f"{RUNS_DIR}/runs.sqlite3", run_id=run_id)
+    )
+    assert isinstance(answer, list)
+    return [dict(row) for row in answer]
+
+
+def slot_count(host: Host, label: str) -> int:
+    answer = host.py(label, SLOT_COUNT.format(db=f"{RUNS_DIR}/runs.sqlite3"))
+    return int(str(answer))
+
+
+def usage_event_id(run_id: str, turn_seq: int) -> str:
+    """One turn's identity in the usage ledger, built the way romper builds it.
+    The rule is written out rather than imported, so a changed rule fails this
+    check instead of moving it."""
+    parts = [*USAGE_IDENTITY_PARTS, run_id, turn_seq]
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def usage_rows(host: Host, label: str, ids: list[str]) -> list[dict[str, object]]:
+    answer = host.py(
+        label,
+        USAGE_ROWS.format(
+            db=USAGE_DATABASE, ids=json.dumps(ids), machine=USAGE_MACHINE
+        ),
+    )
+    assert isinstance(answer, list)
+    return [dict(row) for row in answer]
+
+
+def dir_names(host: Host, label: str, path: str) -> list[str]:
+    answer = host.py(label, DIR_NAMES.format(path=path))
+    return [str(name) for name in answer] if isinstance(answer, list) else []
+
+
+def ledger_lines(host: Host, label: str, path: str) -> list[str]:
+    answer = host.py(label, LEDGER_LINES.format(path=path))
+    return [str(line) for line in answer] if isinstance(answer, list) else []
+
+
+def installed_packages(host: Host, label: str) -> list[str]:
+    answer = host.py(label, INSTALLED_PACKAGES)
+    assert isinstance(answer, list)
+    return [str(name) for name in answer]
+
+
+def unit_property(host: Host, label: str, unit: str, name: str) -> str:
+    """One property of one unit, as systemd reports it."""
+    return host.sh(
+        label, f"systemctl show -P {shlex.quote(name)} {shlex.quote(unit)} || true"
+    ).strip()
+
+
+def unit_state(host: Host, label: str, unit: str) -> str:
+    return host.sh(label, f"systemctl is-active {shlex.quote(unit)} || true").strip()
+
+
+def catalog_pin(key: str) -> dict[str, str]:
+    """The version, command and pinned commit of one catalog row, read from
+    this checkout. The pin is the claim a measured host is held to, so it comes
+    from the tree being proved and never from the host."""
+    name = CATALOG_IDS.get(key)
+    if name is None:
+        return {}
+    path = Path(__file__).resolve().parent.parent / CATALOG_DIR / f"{name}.toml"
+    try:
+        with path.open("rb") as handle:
+            pinned = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    source = pinned.get("source") or {}
+    return {
+        "version": str(pinned.get("version") or ""),
+        "command": str(pinned.get("command") or ""),
+        "commit": str(source.get("commit") or ""),
+        "checkout": str(source.get("checkout") or "").removeprefix("~/"),
+    }
+
+
+def status_with_bearer(host: Host, label: str, token_file: str, path: str) -> str:
+    """The status code the run service answers one request with, signed with
+    the bearer in a root-only file on the host. The bearer is read on the host
+    and never printed, so neither this proof's output nor its evidence holds
+    one: the script carries the path and the answer carries the code."""
+    return host.sh(
+        label,
+        "code=$(curl -sS -o /dev/null -w '%{http_code}' "
+        f"--unix-socket {RUN_SERVICE_SOCKET} "
+        f'-H "Authorization: Bearer $(cat {shlex.quote(token_file)})" '
+        f"http://localhost/v1{path}) || code=curl-failed\n"
+        'printf "%s\\n" "$code"\n',
+    ).strip()
+
+
+def status_without_bearer(host: Host, label: str, path: str) -> str:
+    return host.sh(
+        label,
+        "code=$(curl -sS -o /dev/null -w '%{http_code}' "
+        f"--unix-socket {RUN_SERVICE_SOCKET} "
+        f"http://localhost/v1{path}) || code=curl-failed\n"
+        'printf "%s\\n" "$code"\n',
+    ).strip()
+
+
+def answer_with_bearer(host: Host, label: str, token_file: str, path: str) -> object:
+    """What the run service answers one signed request with. The body is kept
+    under --out like every other answer; only the verdict reaches stdout."""
+    text = host.sh(
+        label,
+        "curl -sS "
+        f"--unix-socket {RUN_SERVICE_SOCKET} "
+        f'-H "Authorization: Bearer $(cat {shlex.quote(token_file)})" '
+        f"http://localhost/v1{path}\n",
+    )
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def hold_run(host: Host, label: str, agent: str, *arguments: str) -> str:
+    """One run of the hold repository: its worker holds until it is stopped, so
+    the proof can read the host while a worker is live."""
+    code, created = run_cli(
+        host,
+        label,
+        "create",
+        "--repo",
+        "hold",
+        "--agent",
+        agent,
+        "--prompt",
+        "hold",
+        *arguments,
+    )
+    run_id = created.get("run_id")
+    if code != 0 or not isinstance(run_id, str):
+        raise HostError(f"{label} created no run: rc={code} {created.get('error')!r}")
+    return run_id
+
+
+def stop_runs(host: Host, label: str, runs: list[str]) -> None:
+    """Stop every run this proof started, whatever its state. A run already
+    settled answers a refusal, which is not a failure of the stop."""
+    for index, run_id in enumerate(runs):
+        run_cli(host, f"{label}-{index}", "stop", run_id)
+    for index, run_id in enumerate(runs):
+        try:
+            wait_settled(host, f"{label}-settled-{index}", run_id)
+        except HostError:
+            continue
+
+
+def fixture_agents(listed: object) -> list[str]:
+    """Which adapter rows this host would run on the bundled fixture, which is
+    every row with no configured worker of its own. Every check below that
+    needs a live worker runs on these, so none of them needs a vendor install,
+    a sign-in or a credential."""
+    rows = listed.get("agents") if isinstance(listed, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [
+        str(row["agent"])
+        for row in rows
+        if isinstance(row, dict)
+        and row.get("worker") == FIXTURE_WORKER
+        and row.get("status") == "ready"
+        and isinstance(row.get("agent"), str)
+    ]
+
+
+def check_3e_setup(proof: Proof, accounts: dict[str, int]) -> None:
+    """2. What setup made for this sub-slice: the store at its own version, the
+    Hermes runtime a run executes, the run display unit, the packages the run
+    work declares, and the mode of every artifacts directory this host holds."""
+    host = proof.host
+    root = (accounts["root_uid"], accounts["root_gid"])
+    version = store_version(host, "3e-store-version")
+    proof.check(
+        f"2: the runs store is at schema v{RUN_STORE_VERSION}",
+        version == RUN_STORE_VERSION,
+        f"user_version={version!r}",
+    )
+
+    pin = catalog_pin("hermes")
+    tree = f"{HERMES_RUNTIME_PARENT}/{pin.get('version', '')}"
+    checkout = f"{tree}/{pin.get('checkout', '')}"
+    trees = owners(host, "3e-hermes-owners", [tree, checkout])
+    if "missing" in trees.get(tree, {}):
+        proof.blocked(
+            "2: the Hermes runtime is root's own and at the pinned commit",
+            "runtime_absent: setup built no runtime tree on this host",
+        )
+    else:
+        head = host.sh(
+            "3e-hermes-head",
+            f"env -i /usr/bin/git -C {shlex.quote(checkout)} --git-dir=.git "
+            "rev-parse --verify --quiet 'HEAD^{commit}' || true",
+        ).strip()
+        proof.check(
+            "2: the Hermes runtime is root's own and at the pinned commit",
+            *runtime_tree_verdict(
+                trees.get(tree), trees.get(checkout), head, pin.get("commit", ""), root
+            ),
+        )
+
+    unit_path = f"{UNIT_DIR}/{RUN_DISPLAY_TEMPLATE}"
+    proof.check(
+        "2: the run display unit is installed and recorded as romper's",
+        *unit_recorded_verdict(
+            owners(host, "3e-display-unit", [unit_path]).get(unit_path),
+            ledger_lines(host, "3e-owned", OWNED_LEDGER),
+            RUN_DISPLAY_TEMPLATE,
+            root,
+        ),
+    )
+    proof.check(
+        "2: every package the run work declares is recorded and installed",
+        *packages_verdict(
+            ledger_lines(host, "3e-packages", PACKAGE_LEDGER),
+            installed_packages(host, "3e-dpkg"),
+        ),
+    )
+
+    rows = run_rows(host, "3e-rows")
+    directories = [f"{RUNS_DIR}/{run}/{ARTIFACTS_DIR}" for run in rows]
+    found = {
+        path: info
+        for path, info in owners(host, "3e-artifact-dirs", directories).items()
+        if "missing" not in info
+    }
+    proof.check(
+        "2: every artifacts directory is root's own at mode 0700",
+        *artifacts_dir_verdict(found, root),
+    )
+
+
+def check_3e_discovery(proof: Proof, tokens: dict[str, str]) -> object:
+    """5. Readiness over the surfaces a client has. The answer's rows, what the
+    answer may not carry, the refusals its door gives, and the refusal a run of
+    a not-ready agent gets. The surfaces that need a bearer run only when the
+    caller passed one, because a bearer is printed to a terminal alone."""
+    host = proof.host
+    code, listed = run_cli(host, "3e-agents-cli", "agents")
+    passed, detail = agent_rows_verdict(listed)
+    proof.check(
+        "5: the local CLI names the nine adapter rows",
+        code == 0 and passed,
+        f"rc={code} {detail}",
+    )
+    names = (
+        tailnet_name(host, "3e-tailnet-name"),
+        host.sh("3e-hostname", "hostname -f || hostname").strip(),
+    )
+    proof.check(
+        "5: the answer carries no path and no name of this host",
+        *agents_privacy_verdict(json.dumps(listed, sort_keys=True), names),
+    )
+    proof.check(
+        "5: GET /v1/agents with no bearer is 401",
+        status_without_bearer(host, "3e-agents-401", "/agents") == RUN_UNAUTHORIZED,
+    )
+    if "read" in tokens:
+        answer = answer_with_bearer(host, "3e-agents-rest", tokens["read"], "/agents")
+        passed, detail = agent_rows_verdict(answer)
+        proof.check("5: GET /v1/agents names the nine adapter rows", passed, detail)
+        proof.check(
+            "5: the CLI and the route answer the same rows",
+            *same_rows_verdict({"cli": listed, "rest": answer}),
+        )
+    else:
+        for name in (
+            "5: GET /v1/agents names the nine adapter rows",
+            "5: the CLI and the route answer the same rows",
+        ):
+            proof.blocked(name, "no --token-file: a bearer is printed to a terminal")
+    if "scope-poor" in tokens:
+        answered = status_with_bearer(
+            host, "3e-agents-403", tokens["scope-poor"], "/agents"
+        )
+        proof.check(
+            "5: a token without runs:read is refused 403",
+            answered == "403",
+            f"code={answered!r}",
+        )
+    else:
+        proof.blocked(
+            "5: a token without runs:read is refused 403",
+            "no --scope-poor-token-file",
+        )
+    proof.blocked(
+        "5: the MCP agents_list tool answers the same rows",
+        "an MCP session is not driven from a readback",
+    )
+
+    rows = listed.get("agents") if isinstance(listed, dict) else []
+    waiting = [
+        row
+        for row in rows
+        if isinstance(row, dict) and row.get("status") == "not_ready"
+    ]
+    if not waiting:
+        proof.blocked(
+            "5: create refuses a not-ready agent and names its reasons",
+            "every agent on this host is ready",
+        )
+    else:
+        row = waiting[0]
+        refused_code, refused = run_cli(
+            host,
+            "3e-create-not-ready",
+            "create",
+            "--repo",
+            "scratch",
+            "--agent",
+            str(row["agent"]),
+            "--prompt",
+            "this run is never created",
+        )
+        reasons = tuple(str(reason) for reason in (row.get("reasons") or []) if reason)
+        proof.check(
+            "5: create refuses a not-ready agent and names its reasons",
+            *refusal_verdict(refused_code, refused, "agent_not_ready", reasons),
+        )
+    return listed
+
+
+def check_3e_concurrency(
+    proof: Proof, fixtures: list[str], unrelated: str | None
+) -> None:
+    """6. The scheduler, against three runs started at once. The global limit
+    holds, the per-agent limit holds while another agent starts, no more runs
+    ever held a slot than the limit allows, and each run that held one had its
+    own scope, worktree and snapshot store."""
+    host = proof.host
+    if len(fixtures) < 3:
+        proof.blocked(
+            "6: three runs at once leave the global limit full and one queued",
+            f"needs three agents on the fixture, found {len(fixtures)}",
+        )
+        return
+    chosen = fixtures[:BURST_RUNS]
+    started: list[str] = []
+    try:
+        for agent in chosen:
+            started.append(hold_run(host, f"3e-burst-{agent}", agent))
+        states, peak, rows = _settle_burst(host, "3e-burst", started)
+        waiting = {run: _blocked_by(host, "3e-burst-show", run) for run in started}
+        proof.check(
+            "6: three runs at once leave the global limit full and one queued",
+            *burst_verdict(states, GLOBAL_CONCURRENCY, waiting),
+        )
+        if peak > GLOBAL_CONCURRENCY:
+            proof.check(
+                "6: no more runs held a slot than the limit allows",
+                False,
+                f"peak={peak} limit={GLOBAL_CONCURRENCY}",
+            )
+        elif peak < GLOBAL_CONCURRENCY:
+            proof.blocked(
+                "6: no more runs held a slot than the limit allows",
+                f"peak={peak}: this host's [runs] max_concurrent is not "
+                f"{GLOBAL_CONCURRENCY}, or no worker started",
+            )
+        else:
+            proof.check(
+                "6: no more runs held a slot than the limit allows",
+                *peak_verdict(peak, GLOBAL_CONCURRENCY),
+            )
+        workspaces = {}
+        for run in [run for run, state in states.items() if state in SLOT_STATES]:
+            turns = turn_rows(host, f"3e-burst-turns-{run}", run)
+            store = owners(
+                host, f"3e-burst-store-{run}", [f"{RUNS_DIR}/{run}/snapshots.git"]
+            )
+            workspaces[run] = {
+                "scope": turns[-1].get("scope_unit") if turns else None,
+                "worktree": rows.get(run, {}).get("worktree"),
+                "snapshots": "missing"
+                not in store.get(f"{RUNS_DIR}/{run}/snapshots.git", {}),
+            }
+        proof.check(
+            "6: each run that held a slot had its own scope, worktree and store",
+            *distinct_workspaces_verdict(workspaces),
+        )
+        scopes = {
+            run: str(workspace["scope"])
+            for run, workspace in workspaces.items()
+            if workspace["scope"]
+        }
+    finally:
+        stop_runs(host, "3e-burst-stop", started)
+    drained = {
+        run: unit_state(host, f"3e-burst-drain-{run}", unit)
+        for run, unit in scopes.items()
+    }
+    proof.check(
+        "6: every scope of a stopped run is gone",
+        bool(drained) and not any(is_active(state) for state in drained.values()),
+        f"scopes={len(drained)} live={sum(is_active(s) for s in drained.values())}",
+    )
+    if unrelated is None:
+        proof.blocked(
+            "6: a scope romper never recorded survives the stops",
+            "no --unrelated-scope",
+        )
+    else:
+        proof.check(
+            "6: a scope romper never recorded survives the stops",
+            is_active(unit_state(host, "3e-unrelated", unrelated)),
+        )
+
+    second: list[str] = []
+    try:
+        for agent in (chosen[0], chosen[0], chosen[1]):
+            second.append(hold_run(host, f"3e-agent-limit-{len(second)}", agent))
+        states, _, _ = _settle_burst(host, "3e-agent-limit", second)
+        waiting = {run: _blocked_by(host, "3e-agent-limit-show", run) for run in second}
+        agents = dict(zip(second, (chosen[0], chosen[0], chosen[1]), strict=True))
+        proof.check(
+            "6: a second run of one agent waits while another agent starts",
+            *agent_limit_verdict(states, agents, waiting),
+        )
+    finally:
+        stop_runs(host, "3e-agent-limit-stop", second)
+
+
+def _settle_burst(
+    host: Host, label: str, started: list[str]
+) -> tuple[dict[str, str], int, dict[str, dict[str, object]]]:
+    """Wait until a burst has filled the limit and left a run queued, reading
+    the highest number of runs that held a slot at once out of the store as it
+    goes. The states and the rows are the last ones read."""
+    deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
+    peak = 0
+    states: dict[str, str] = {}
+    rows: dict[str, dict[str, object]] = {}
+    while True:
+        rows = run_rows(host, f"{label}-rows")
+        states = {run: str(rows.get(run, {}).get("state")) for run in started}
+        peak = max(peak, slot_count(host, f"{label}-slots"))
+        active = [state for state in states.values() if state in SLOT_STATES]
+        if len(active) >= GLOBAL_CONCURRENCY and any(
+            state == "queued" for state in states.values()
+        ):
+            return states, peak, rows
+        if time.monotonic() >= deadline:
+            return states, peak, rows
+        time.sleep(2)
+
+
+def _blocked_by(host: Host, label: str, run_id: str) -> object:
+    """What one run's own view says it waits on, which is computed and stored
+    nowhere."""
+    shown = run_json(host, label, "show", run_id)
+    queue = shown.get("queue")
+    return queue.get("blocked_by") if isinstance(queue, dict) else None
+
+
+READ_JSON = """
+import json
+try:
+    with open({path!r}, encoding="utf-8") as handle:
+        value = json.load(handle)
+except (OSError, ValueError) as error:
+    value = {{"unreadable": type(error).__name__}}
+print(json.dumps(value))
+"""
+
+# What the GUI step proves, named here so a host with no screen configured
+# reports every one of them BLOCKED rather than silently proving none.
+GUI_CLAIMS = (
+    "7: the run's display is its own and runs as the run account",
+    "7: the worker reaches its own display and no display beside it",
+    "7: stopping the run releases exactly its own display",
+    "8: the file one GUI turn left is root's alone",
+    "8: the bytes the CLI copies out match the digest the row holds",
+    "8: the desktop's recording pages show nothing of the run",
+)
+
+
+def read_json(host: Host, label: str, path: str) -> object:
+    return host.py(label, READ_JSON.format(path=path))
+
+
+def desktop_state(host: Host, label: str) -> dict[str, object]:
+    """What the desktop's own display looks like now: its record, its socket
+    and its unit. A run may change none of the three."""
+    socket = f"{X11_SOCKETS}/X{DESKTOP_DISPLAY}"
+    return {
+        "record": read_json(
+            host, f"{label}-record", f"{DISPLAY_RECORDS}/{DESKTOP_DISPLAY}.json"
+        ),
+        "socket": owners(host, f"{label}-socket", [socket]).get(socket),
+        "unit": unit_state(host, f"{label}-unit", "romper-desktop.service"),
+    }
+
+
+def check_3e_gui(
+    proof: Proof, accounts: dict[str, int], fixtures: list[str]
+) -> tuple[str, int] | None:
+    """7. One run with a screen of its own: the display the allocator gave it,
+    the account its server runs as, the socket on the host, and the desktop's
+    own display left exactly as it was. The run is left running, because step 8
+    reads what its turn recorded."""
+    host = proof.host
+    if not fixtures:
+        for name in GUI_CLAIMS:
+            proof.blocked(name, "no agent on this host runs the bundled fixture")
+        return None
+    desktop_before = desktop_state(host, "3e-desktop-before")
+    code, created = run_cli(
+        host,
+        "3e-gui-create",
+        "create",
+        "--repo",
+        "hold",
+        "--agent",
+        fixtures[0],
+        "--prompt",
+        "hold",
+        "--gui",
+    )
+    run_id = created.get("run_id")
+    if code != 0 or not isinstance(run_id, str):
+        refused, detail = refusal_verdict(code, created, GUI_DISABLED)
+        proof.check(
+            "7: a host with no screen configured refuses --gui with its own reason",
+            refused,
+            detail,
+        )
+        for name in GUI_CLAIMS:
+            proof.blocked(name, f"create --gui answered {created.get('error')!r}")
+        return None
+    wait_held(host, "3e-gui-held", run_id)
+    row = run_rows(host, "3e-gui-rows").get(run_id, {})
+    number = row.get("display")
+    if not isinstance(number, int):
+        proof.check(
+            "7: the run's display is its own and runs as the run account",
+            False,
+            f"the row names no display: display={number!r}",
+        )
+        return run_id, 0
+    unit = f"romper-run-display@{number}.service"
+    proof.check(
+        "7: the run's display is its own and runs as the run account",
+        *display_record_verdict(
+            read_json(host, "3e-gui-record", f"{DISPLAY_RECORDS}/{number}.json"),
+            row,
+            number,
+            unit_property(host, "3e-gui-user", unit, "User"),
+            owners(host, "3e-gui-socket", [f"{X11_SOCKETS}/X{number}"]).get(
+                f"{X11_SOCKETS}/X{number}"
+            ),
+            accounts["run_uid"],
+        ),
+    )
+    proof.check(
+        "7: the display's own unit is running",
+        is_active(unit_state(host, "3e-gui-unit", unit)),
+    )
+    proof.blocked(
+        "7: the worker reaches its own display and no display beside it",
+        "the fixture's probe marker has no display target: a sandbox's reach "
+        "to the desktop display is read by the exit gate's x11-display target",
+    )
+    proof.check(
+        "7: the desktop's own display is untouched while a run holds one",
+        *untouched_verdict(desktop_before, desktop_state(host, "3e-desktop-during")),
+    )
+    return run_id, number
+
+
+def check_3e_artifacts(
+    proof: Proof,
+    accounts: dict[str, int],
+    gui: tuple[str, int] | None,
+    tokens: dict[str, str],
+) -> None:
+    """8. What a GUI turn left behind, and who may read it. The run is stopped
+    first, because the artifact's row and its digest are written at the turn's
+    settle, and the display it held is released by the same settle (step 7's
+    last claim)."""
+    host = proof.host
+    if gui is None:
+        return
+    run_id, number = gui
+    before = dir_names(host, "3e-displays-before-stop", DISPLAY_RECORDS)
+    desktop_before = desktop_state(host, "3e-desktop-before-stop")
+    stop_runs(host, "3e-gui-stop", [run_id])
+    after = dir_names(host, "3e-displays-after-stop", DISPLAY_RECORDS)
+    proof.check(
+        "7: stopping the run releases exactly its own display",
+        *display_released_verdict(before, after, number, (DESKTOP_DISPLAY,)),
+    )
+    proof.check(
+        "7: the desktop's own display is untouched by the run's stop",
+        *untouched_verdict(
+            desktop_before, desktop_state(host, "3e-desktop-after-stop")
+        ),
+    )
+
+    rows = artifact_rows(host, "3e-artifact-rows", run_id)
+    finished = [row for row in rows if row.get("state") == "complete"]
+    if not finished:
+        reasons = sorted({str(row.get("state")) for row in rows})
+        proof.blocked(
+            "8: the file one GUI turn left is root's alone",
+            f"the run left no finished artifact: rows={len(rows)} states={reasons}",
+        )
+        proof.blocked(
+            "8: the bytes the CLI copies out match the digest the row holds",
+            "no finished artifact",
+        )
+        proof.blocked(
+            "8: the desktop's recording pages show nothing of the run",
+            "no finished artifact",
+        )
+        return
+    artifact = finished[-1]
+    name = str(artifact.get("name"))
+    path = f"{RUNS_DIR}/{run_id}/{ARTIFACTS_DIR}/{name}"
+    root = (accounts["root_uid"], accounts["root_gid"])
+    as_run = host.sh(
+        "3e-artifact-as-run",
+        f"if setpriv --reuid={accounts['run_uid']} --regid={accounts['run_gid']} "
+        f"--clear-groups /usr/bin/cat {shlex.quote(path)} >/dev/null 2>&1; "
+        "then echo opened; else echo refused; fi\n",
+    )
+    as_root = host.sh(
+        "3e-artifact-as-root",
+        f"if /usr/bin/cat {shlex.quote(path)} >/dev/null 2>&1; "
+        "then echo opened; else echo refused; fi\n",
+    )
+    copied = host.sh(
+        "3e-artifact-copy",
+        f"work=$(mktemp -d) && {ROMPER} run artifacts {shlex.quote(run_id)} "
+        f'--out "$work" >/dev/null && sha256sum "$work"/{shlex.quote(name)} '
+        '| cut -d" " -f1 && rm -rf "$work"\n',
+    ).strip()
+    proof.check(
+        "8: the file one GUI turn left is root's alone",
+        *artifact_file_verdict(
+            owners(host, "3e-artifact-owner", [path]).get(path),
+            root,
+            as_run,
+            as_root,
+            str(artifact.get("sha256") or ""),
+            copied,
+        ),
+    )
+    proof.check(
+        "8: the bytes the CLI copies out match the digest the row holds",
+        bool(copied) and copied == str(artifact.get("sha256") or ""),
+        f"digests_match={bool(copied) and copied == artifact.get('sha256')}",
+    )
+    artifact_id = str(artifact.get("artifact_id"))
+    proof.check(
+        "8: the artifact routes with no bearer are 401",
+        status_without_bearer(host, "3e-artifact-401", f"/runs/{run_id}/artifacts")
+        == RUN_UNAUTHORIZED,
+    )
+    if "read" in tokens:
+        listed = answer_with_bearer(
+            host, "3e-artifact-rest", tokens["read"], f"/runs/{run_id}/artifacts"
+        )
+        named = json.dumps(listed) if listed is not None else ""
+        proof.check(
+            "8: a repo-scoped read token lists the run's artifact",
+            artifact_id in named,
+            f"listed={isinstance(listed, dict)}",
+        )
+    else:
+        proof.blocked(
+            "8: a repo-scoped read token lists the run's artifact",
+            "no --token-file: a bearer is printed to a terminal",
+        )
+    if "other-repo" in tokens:
+        answered = status_with_bearer(
+            host,
+            "3e-artifact-403",
+            tokens["other-repo"],
+            f"/runs/{run_id}/artifacts",
+        )
+        proof.check(
+            "8: a token for another repository is refused 403",
+            answered == "403",
+            f"code={answered!r}",
+        )
+    else:
+        proof.blocked(
+            "8: a token for another repository is refused 403",
+            "no --other-repo-token-file",
+        )
+    pages = {
+        page: host.sh(
+            f"3e-web-{index}",
+            f"setpriv --reuid={accounts['desktop_uid']} "
+            f"--regid={accounts['desktop_gid']} --clear-groups /usr/bin/curl -sS "
+            f"http://127.0.0.1:{WEB_PORT}{page} 2>&1 || true\n",
+        )
+        for index, page in enumerate(
+            (
+                "/romper/recordings",
+                "/romper/api/recordings",
+                f"/romper/recordings/{artifact_id}.mp4",
+            )
+        )
+    }
+    proof.check(
+        "8: the desktop's recording pages show nothing of the run",
+        *web_denial_verdict(pages, artifact_id),
+    )
+
+
+def check_3e_recovery(
+    proof: Proof, accounts: dict[str, int], fixtures: list[str]
+) -> None:
+    """9. A daemon restart with two runs live. Both settle interrupted with a
+    verified snapshot, both scopes are gone, the display one of them held is
+    released, the desktop's display is untouched, and both runs resume."""
+    host = proof.host
+    if len(fixtures) < 2:
+        proof.blocked(
+            "9: a restart settles every live run interrupted",
+            f"needs two agents on the fixture, found {len(fixtures)}",
+        )
+        return
+    desktop_before = desktop_state(host, "3e-recovery-desktop-before")
+    started: list[str] = []
+    scopes: dict[str, str] = {}
+    try:
+        for agent in fixtures[:2]:
+            started.append(hold_run(host, f"3e-recovery-{agent}", agent))
+        for index, run_id in enumerate(started):
+            wait_held(host, f"3e-recovery-held-{index}", run_id)
+            turns = turn_rows(host, f"3e-recovery-turns-{index}", run_id)
+            if turns:
+                scopes[run_id] = str(turns[-1].get("scope_unit"))
+        host.sh("3e-recovery-restart", f"systemctl restart {SERVICE}")
+        rows = {
+            run_id: wait_settled(host, f"3e-recovery-settled-{index}", run_id)
+            for index, run_id in enumerate(started)
+        }
+        states = {run: str(row.get("state")) for run, row in rows.items()}
+        snapshots = {run: str(row.get("snapshot_status")) for run, row in rows.items()}
+        live = {
+            run: unit_state(host, f"3e-recovery-scope-{run}", unit)
+            for run, unit in scopes.items()
+        }
+        recorders = [
+            row
+            for run_id in started
+            for row in artifact_rows(host, f"3e-recovery-artifacts-{run_id}", run_id)
+        ]
+        recorder = "inactive"
+        artifact_state = "failed"
+        if recorders:
+            unit = str(recorders[-1].get("unit") or "")
+            recorder = (
+                unit_state(host, "3e-recovery-recorder", unit) if unit else "inactive"
+            )
+            artifact_state = str(recorders[-1].get("state"))
+        else:
+            proof.blocked(
+                "9: the recorder unit is gone and its artifact row is failed",
+                "neither run recorded: this host configures no screen",
+            )
+        passed, detail = recovery_verdict(
+            states, live, recorder, artifact_state, snapshots
+        )
+        proof.check("9: a restart settles every live run interrupted", passed, detail)
+        if recorders:
+            proof.check(
+                "9: the recorder unit is gone and its artifact row is failed",
+                not is_active(recorder) and artifact_state == "failed",
+                f"recorder={recorder!r} artifact={artifact_state!r}",
+            )
+        proof.check(
+            "9: the desktop's own display is untouched by the restart",
+            *untouched_verdict(
+                desktop_before, desktop_state(host, "3e-recovery-desktop-after")
+            ),
+        )
+        resumed = {}
+        for index, run_id in enumerate(started):
+            code, answer = run_cli(
+                host,
+                f"3e-recovery-resume-{index}",
+                "resume",
+                run_id,
+                "--prompt",
+                "one more turn",
+            )
+            resumed[run_id] = code == 0 and answer.get("error") is None
+        proof.check(
+            "9: every interrupted run resumes",
+            all(resumed.values()) and bool(resumed),
+            f"resumed={sum(resumed.values())}/{len(resumed)}",
+        )
+    finally:
+        stop_runs(host, "3e-recovery-stop", started)
+
+
+def check_3e_preserved(proof: Proof, before: dict[str, object]) -> None:
+    """10. What the whole mode must leave exactly as it found it: the host's
+    listeners, the units romper installed, the packages it recorded, and the
+    desktop's own display."""
+    proof.check(
+        "10: the host's listeners, units, packages and desktop are unchanged",
+        *untouched_verdict(before, _preserved(proof.host, "3e-after")),
+    )
+
+
+def _preserved(host: Host, label: str) -> dict[str, object]:
+    return {
+        "listeners": listeners(host, f"{label}-listeners"),
+        "units": sorted(dir_names(host, f"{label}-units", UNIT_DIR)),
+        "packages": sorted(ledger_lines(host, f"{label}-packages", PACKAGE_LEDGER)),
+        "desktop": desktop_state(host, f"{label}-desktop"),
+    }
+
+
+# What step 3 asks each CLI, with `/opt/romper/apps/bin` on PATH as the plan
+# says. Every answer is kept under --out: this is a measurement, and the row it
+# confirms or corrects is read by a person from that file.
+MEASURE = """
+export PATH=/opt/romper/apps/bin:$PATH
+command -v -a {command} 2>&1 || true
+{command} --version 2>&1 | head -5 || true
+{command} --help 2>&1 | head -120 || true
+for sub in {subcommands}; do
+  printf '\\n--- %s %s --help\\n' {command} "$sub"
+  {command} "$sub" --help 2>&1 | head -60 || true
+done
+printf '\\n{marker}%s\\n' "$({command} --version 2>&1 | head -1)"
+"""
+# The line the measurement ends with, which is the one claim this proof reads
+# out of it rather than keeping for a person.
+VERSION_MARKER = "romper-measured-version="
+# The prompt a real turn gets. It asks for one small file, so the diff the
+# snapshot store answers with is one a reader can check at a glance.
+REAL_PROMPT = (
+    "Create a file named ROMPER_PROOF.txt whose only line is READY. "
+    "Change nothing else."
+)
+REAL_FILE = "ROMPER_PROOF.txt"
+
+
+def measured_version(text: str) -> str:
+    """The version line the measurement ended with."""
+    for line in reversed(text.splitlines()):
+        if line.startswith(VERSION_MARKER):
+            return line[len(VERSION_MARKER) :].strip()
+    return ""
+
+
+def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
+    """3 and 4. One real CLI: measured against its pin, then driven for the
+    three turns O9 budgets for it, a create, a resume and either a steer or an
+    interrupt. A missing install, a missing sign-in or a missing credential is
+    BLOCKED here and never PASS, and the sub-slice's verdict is then
+    inconclusive rather than passing."""
+    host = proof.host
+    claims = (
+        f"3: {key} on this host is the build the catalog pins",
+        f"4: {key} completes a real turn whose change is in the snapshot store",
+        f"4: {key} resumes in a new process",
+        f"4: {key} answers a steer or an interrupt",
+        f"4: {key} records the usage its row declares",
+    )
+    rows = listed.get("agents") if isinstance(listed, dict) else []
+    row = next(
+        (one for one in rows if isinstance(one, dict) and one.get("agent") == key),
+        None,
+    )
+    reason = adapter_blocked_reason(row, key)
+    if reason is not None or not isinstance(row, dict):
+        for name in claims:
+            proof.blocked(name, reason or "adapter_absent")
+        return
+    pin = catalog_pin(key)
+    command = pin.get("command") or key
+    measured = host.sh(
+        f"3e-measure-{key}",
+        MEASURE.format(
+            command=shlex.quote(command),
+            subcommands=" ".join(shlex.quote(name) for name in CLI_SUBCOMMANDS),
+            marker=VERSION_MARKER,
+        ),
+    )
+    shown = measured_version(measured)
+    if not shown:
+        for name in claims:
+            proof.blocked(name, "the CLI printed no version: it is not installed")
+        return
+    proof.check(claims[0], *version_verdict(shown, pin.get("version", "")))
+
+    code, created = run_cli(
+        host,
+        f"3e-real-create-{key}",
+        "create",
+        "--repo",
+        "scratch",
+        "--agent",
+        key,
+        "--prompt",
+        REAL_PROMPT,
+        "--wait",
+    )
+    run_id = created.get("run_id")
+    if not isinstance(run_id, str):
+        for name in claims[1:]:
+            proof.blocked(name, f"no run was stored: {created.get('error')!r}")
+        return
+    refs = snapshot_refs(host, f"3e-real-snapshot-{key}", run_id)
+    proof.check(
+        claims[1],
+        code == 0
+        and created.get("state") == "completed"
+        and created.get("snapshot_status") == "verified"
+        and REAL_FILE in refs["files"],
+        f"rc={code} state={created.get('state')!r} "
+        f"snapshot={created.get('snapshot_status')!r} "
+        f"file={REAL_FILE in refs['files']}",
+    )
+    resume_code, resumed = run_cli(
+        host,
+        f"3e-real-resume-{key}",
+        "resume",
+        run_id,
+        "--prompt",
+        "Reply with the single word READY and change nothing.",
+        "--wait",
+    )
+    after = snapshot_refs(host, f"3e-real-resumed-{key}", run_id)
+    proof.check(
+        claims[2],
+        resume_code == 0
+        and resumed.get("state") == "completed"
+        and after["revision_sha"] != refs["revision_sha"],
+        f"rc={resume_code} state={resumed.get('state')!r} "
+        f"new_revision={after['revision_sha'] != refs['revision_sha']}",
+    )
+
+    capabilities = row.get("capabilities")
+    steers = isinstance(capabilities, dict) and capabilities.get("steer") not in (
+        None,
+        "none",
+    )
+    code, started = run_cli(
+        host,
+        f"3e-real-turn-{key}",
+        "create",
+        "--repo",
+        "scratch",
+        "--agent",
+        key,
+        "--prompt",
+        "Count slowly from 1 to 50, one line each, and change no file.",
+    )
+    third = started.get("run_id")
+    if not isinstance(third, str):
+        proof.blocked(claims[3], f"no run was stored: {started.get('error')!r}")
+    elif steers:
+        steer_code, _ = run_cli(
+            host,
+            f"3e-real-steer-{key}",
+            "steer",
+            third,
+            "--prompt",
+            "Stop counting and reply with the single word STEERED.",
+        )
+        settled = wait_settled(host, f"3e-real-steered-{key}", third)
+        proof.check(
+            claims[3],
+            steer_code == 0 and settled.get("state") in ("completed", "interrupted"),
+            f"steer_rc={steer_code} state={settled.get('state')!r}",
+        )
+    else:
+        interrupt_code, _ = run_cli(
+            host, f"3e-real-interrupt-{key}", "interrupt", third
+        )
+        settled = wait_settled(host, f"3e-real-interrupted-{key}", third)
+        proof.check(
+            claims[3],
+            interrupt_code == 0 and settled.get("state") == "interrupted",
+            f"interrupt_rc={interrupt_code} state={settled.get('state')!r}",
+        )
+
+    declared = (
+        str(capabilities.get("usage")) if isinstance(capabilities, dict) else "none"
+    )
+    turns = turn_rows(host, f"3e-real-turns-{key}", run_id)
+    ids = [usage_event_id(run_id, int(str(turn.get("seq")))) for turn in turns]
+    proof.check(
+        claims[4],
+        *usage_rows_verdict(
+            usage_rows(host, f"3e-real-usage-{key}", ids), key, declared
+        ),
+    )
+
+
+def check_slice3e(
+    proof: Proof,
+    accounts: dict[str, int],
+    *,
+    tokens: dict[str, str],
+    unrelated: str | None,
+    real_adapter: str | None,
+) -> None:
+    """Steps 2 and 5 to 10 of the Level 3 plan, with steps 3 and 4 for the one
+    adapter the environment names. Every check that needs a live worker runs on
+    the bundled fixture, so the whole mode needs no vendor key."""
+    before = _preserved(proof.host, "3e-before")
+    check_3e_setup(proof, accounts)
+    listed = check_3e_discovery(proof, tokens)
+    fixtures = fixture_agents(listed)
+    check_3e_concurrency(proof, fixtures, unrelated)
+    check_3e_artifacts(proof, accounts, check_3e_gui(proof, accounts, fixtures), tokens)
+    check_3e_recovery(proof, accounts, fixtures)
+    if real_adapter:
+        check_3e_real_adapter(proof, real_adapter, listed)
+    else:
+        proof.blocked(
+            "3 and 4: one real adapter is measured and driven",
+            f"{REAL_ADAPTER_ENV} names no adapter",
+        )
+    check_3e_preserved(proof, before)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", nargs="?", help="the installed host to drive over SSH")
@@ -1129,12 +2827,32 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="run 3D's run-service readback instead of the 3B exit gate",
     )
+    parser.add_argument(
+        "--slice3e",
+        action="store_true",
+        help="run 3E's scheduler, discovery, display and artifact checks",
+    )
+    parser.add_argument(
+        "--token-file",
+        help="root-only file on the host holding a run token with runs:read "
+        "and the proof repositories, for the checks a bearer is needed for",
+    )
+    parser.add_argument(
+        "--scope-poor-token-file",
+        help="root-only file on the host holding a run token without runs:read",
+    )
+    parser.add_argument(
+        "--other-repo-token-file",
+        help="root-only file on the host holding a run token for another "
+        "repository than the proof's",
+    )
     parsed = parser.parse_args(argv)
     if parsed.local == bool(parsed.host):
         parser.error("name a host or pass --local, not both")
-    if parsed.egress and parsed.service:
+    chosen = [parsed.egress, parsed.service, parsed.slice3e]
+    if sum(1 for one in chosen if one) > 1:
         parser.error("run one check at a time")
-    if not parsed.egress and not parsed.service and not parsed.unrelated_scope:
+    if not any(chosen) and not parsed.unrelated_scope:
         parser.error("the exit gate needs --unrelated-scope")
 
     host = Host(None if parsed.local else parsed.host, parsed.out)
@@ -1146,6 +2864,22 @@ def main(argv: list[str] | None = None) -> int:
             check_worker_egress(proof)
         elif parsed.service:
             check_run_service(proof, accounts)
+        elif parsed.slice3e:
+            check_slice3e(
+                proof,
+                accounts,
+                tokens={
+                    name: path
+                    for name, path in (
+                        ("read", parsed.token_file),
+                        ("scope-poor", parsed.scope_poor_token_file),
+                        ("other-repo", parsed.other_repo_token_file),
+                    )
+                    if path
+                },
+                unrelated=parsed.unrelated_scope,
+                real_adapter=os.environ.get(REAL_ADAPTER_ENV),
+            )
         else:
             check_completed_run(proof, accounts)
             check_live_worker(proof, accounts)
@@ -1154,10 +2888,18 @@ def main(argv: list[str] | None = None) -> int:
     except HostError as error:
         proof.check("the proof ran to its end", False, str(error))
     failed = proof.failed()
-    print(f"{len(proof.results) - len(failed)} of {len(proof.results)} checks passed")
+    unproven = proof.unproven()
+    passed = len(proof.results) - len(failed) - len(unproven)
+    print(f"{passed} of {len(proof.results)} checks passed")
+    if unproven:
+        print("blocked: " + ", ".join(unproven))
     if failed:
         print("failed: " + ", ".join(failed))
-    return 1 if failed else 0
+        return 1
+    if unproven:
+        print("verdict: INCONCLUSIVE")
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
