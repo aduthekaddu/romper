@@ -13,10 +13,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from romper.runs import RunError
+from romper.runs import RunError, codex
 from romper.runs.codex import (
     TURN_START_ID,
     CodexSession,
@@ -222,6 +223,31 @@ def _run(
         idle_timeout=idle_timeout,
         turn_timeout=turn_timeout,
     )
+
+
+def test_a_held_worker_polls_every_100_ms(monkeypatch) -> None:
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(codex, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    read_fd, write_fd = os.pipe()
+    reader = _FrameReader(read_fd)
+    polls: list[float] = []
+
+    def wait(timeout: float) -> list:
+        clock.now += timeout
+        return []
+
+    def poll() -> bool:
+        polls.append(clock.now)
+        return len(polls) == 3
+
+    try:
+        monkeypatch.setattr(reader._selector, "select", wait)
+        assert reader.read_frame(1.0, on_poll=poll) is None
+    finally:
+        reader.close()
+        os.close(read_fd)
+        os.close(write_fd)
+    assert polls == pytest.approx([0.1, 0.2, 0.3])
 
 
 def test_a_reporting_worker_runs_past_the_idle_bound(scripted_worker) -> None:

@@ -13,13 +13,44 @@ from pathlib import Path
 import pytest
 from test_runs_transitions import AT, PROMPT, _create, _store
 
-from romper.runs import RunError
+from romper.runs import RunError, RunsConfig, daemon
 from romper.runs import store as store_module
-from romper.runs.audit import digest_text
+from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.store import RunStore
 from romper.runs.transitions import Action
 
 SECOND_PROMPT = "SYNTHETIC-STORE-SECOND-PROMPT"
+
+
+def test_an_idle_daemon_opens_one_connection_per_poll(tmp_path: Path, monkeypatch):
+    layout, runs = _store(tmp_path)
+    shutdown = daemon.Shutdown(60.0)
+    original_connect = sqlite3.connect
+    connections = 0
+    poll_totals: list[int] = []
+
+    def connect(*args, **kwargs):
+        nonlocal connections
+        connections += 1
+        return original_connect(*args, **kwargs)
+
+    def sleep(_seconds: float) -> None:
+        poll_totals.append(connections)
+        if len(poll_totals) == 2:
+            shutdown.requested = True
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    monkeypatch.setattr(daemon.time, "sleep", sleep)
+    monkeypatch.setattr(daemon, "_notify", lambda _: None)
+    try:
+        daemon._serve_until_stopped(
+            layout, runs, RunsAudit(layout), RunsConfig({}, None), {}, shutdown
+        )
+    finally:
+        layout.close()
+
+    before, after = poll_totals
+    assert after - before == 1
 
 
 def _running(runs: RunStore, layout, run_id: str) -> int:
