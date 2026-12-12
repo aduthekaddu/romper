@@ -44,6 +44,7 @@ from romper.runs import (
     Transport,
     artifacts,
     driver,
+    operations,
 )
 from romper.runs import _run_capture as run_capture
 from romper.runs.adapters import codex
@@ -87,10 +88,21 @@ class FakeRecorder:
     """
 
     def __init__(
-        self, *, fail_start: bool = False, wait_for_bytes: bool = False
+        self,
+        *,
+        fail_start: bool = False,
+        fail_late_start: bool = False,
+        wait_for_bytes: bool = False,
     ) -> None:
         self.calls: list[tuple[str, str]] = []
         self.fail_start = fail_start
+        # A start systemd accepted whose client failed anyway, which is what a
+        # `systemd-run` timeout leaves behind: the unit runs and the caller
+        # holds an error.
+        self.fail_late_start = fail_late_start
+        # A `systemctl stop` that refuses. The unit keeps running, as it does
+        # on a host where the stop could not be carried out.
+        self.fail_stop = False
         self.wait_for_bytes = wait_for_bytes
         self.procs: dict[str, subprocess.Popen] = {}
         self.on_start = None
@@ -110,6 +122,12 @@ class FakeRecorder:
         )
         if self.wait_for_bytes:
             self._wait_for_bytes(recording.path)
+        if self.fail_late_start:
+            raise subprocess.TimeoutExpired("systemd-run", 30)
+
+    def active(self, unit: str) -> bool:
+        proc = self.procs.get(unit)
+        return proc is not None and proc.poll() is None
 
     @staticmethod
     def _wait_for_bytes(path: Path) -> None:
@@ -129,6 +147,8 @@ class FakeRecorder:
 
     def stop(self, unit: str) -> None:
         self.calls.append(("stop", unit))
+        if self.fail_stop:
+            raise ValueError("recorder unit failed to stop")
         proc = self.procs.pop(unit, None)
         if proc is None:
             return
@@ -137,6 +157,7 @@ class FakeRecorder:
         proc.wait(timeout=CLI_TIMEOUT_SECONDS)
 
     def close(self) -> None:
+        self.fail_stop = False
         for unit in list(self.procs):
             self.stop(unit)
 
@@ -167,6 +188,9 @@ def capture_tools() -> None:
 
 
 def _lease(number: int, authority: Path) -> DisplayLease:
+    """A lease for the recorder alone, which reads its display by name. It
+    carries no descriptors, so a launch handed this one is refused: a turn that
+    starts a real worker takes its lease from `screen_lease`."""
     return DisplayLease(
         display=number,
         generation=secrets.token_hex(16),
@@ -174,6 +198,32 @@ def _lease(number: int, authority: Path) -> DisplayLease:
         authority=authority,
         invocation_id="d" * 32,
     )
+
+
+@pytest.fixture
+def screen_lease():
+    """The lease a daemon hands a launch of a real display, carrying the two
+    descriptors its acquire checked. Each one is closed when the test ends."""
+    leased: list[DisplayLease] = []
+
+    def build(screen) -> DisplayLease:
+        lease = DisplayLease(
+            display=screen.number,
+            generation=secrets.token_hex(16),
+            socket=screen.socket,
+            authority=screen.authority,
+            invocation_id="d" * 32,
+            socket_fd=os.open(screen.socket, os.O_PATH | os.O_NOFOLLOW),
+            authority_fd=os.open(screen.authority, os.O_RDONLY | os.O_NOFOLLOW),
+        )
+        leased.append(lease)
+        return lease
+
+    try:
+        yield build
+    finally:
+        for lease in leased:
+            lease.close()
 
 
 def _artifact_rows(runs: RunStore, run_id: str) -> list[dict[str, object]]:
@@ -396,6 +446,155 @@ def test_recorder_unit_is_stopped_by_name_and_an_unrelated_unit_survives(
     assert argv == [["systemctl", "stop", f"{theirs.unit}.service"]]
 
 
+def test_the_recorder_units_state_is_read_by_name() -> None:
+    """The real unit manager asks systemd about one unit it names in full, and
+    reads the answer as the file's own question: is anything still writing
+    it. A state this code does not know is not an answer."""
+    argv: list[list[str]] = []
+    answer = ["active"]
+
+    def runner(command, **kwargs):
+        argv.append(list(command))
+        return subprocess.CompletedProcess(command, 0, f"{answer[0]}\n", "")
+
+    units = artifacts.RecorderUnits(runner=runner)
+    unit = artifacts.recorder_unit(artifacts.new_artifact_id())
+    assert units.active(unit) is True
+    assert argv == [
+        [
+            "systemctl",
+            "show",
+            "--property=ActiveState",
+            "--value",
+            f"{unit}.service",
+        ]
+    ]
+    for state, running in (
+        ("activating", True),
+        ("deactivating", True),
+        # A transient unit systemd never heard of, or that it collected after
+        # the capture finished its own file, reads inactive.
+        ("inactive", False),
+        ("failed", False),
+    ):
+        answer[0] = state
+        assert units.active(unit) is running, state
+    answer[0] = "something-else"
+    with pytest.raises(ValueError):
+        units.active(unit)
+
+
+def test_a_start_that_failed_late_leaves_no_recorder_behind(
+    recorder, gui_store
+) -> None:
+    """A start the client gave up on may already have been accepted, so the
+    row's own unit name is used to end it.
+
+    Nothing reads a `failed` row again: the turn keeps no handle, and recovery
+    reads only rows that still say `recording`. Before this, a `systemd-run`
+    that timed out after systemd took the job left a recorder writing a file
+    the row had already given up on.
+    """
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    fake = recorder(fail_late_start=True, wait_for_bytes=True)
+
+    recording = _record_one(layout, runs, run_id, _lease(95, Path("/nonexistent")))
+    assert recording is None
+    row = _only_row(runs, run_id)
+    assert (row["state"], row["reason"]) == (
+        artifacts.STATE_FAILED,
+        artifacts.RECORDER_UNAVAILABLE,
+    )
+    unit = str(row["unit"])
+    assert fake.calls == [("start", unit), ("stop", unit)]
+    assert not fake.active(unit)
+
+
+class StuckRecorder:
+    """A recorder the settle cannot prove is gone, in the two shapes that
+    happen: a stop that refused and left the unit active, and a systemd that
+    could not be asked at all. It starts no process, because what the settle
+    has to decide is what the row says about a file something may still be
+    writing."""
+
+    def __init__(self, *, unreadable: bool = False) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.unreadable = unreadable
+
+    def start(self, recording: artifacts.Recording) -> None:
+        self.calls.append(("start", recording.unit))
+
+    def stop(self, unit: str) -> None:
+        self.calls.append(("stop", unit))
+        if not self.unreadable:
+            raise ValueError("recorder unit failed to stop")
+
+    def active(self, unit: str) -> bool:
+        if self.unreadable:
+            raise OSError("systemd could not be asked")
+        return True
+
+
+def _write_playable(path: Path) -> None:
+    """A real playable video at this path, mode 0600, as the recorder's own
+    file is. It is made by ffmpeg from a generated source, so the file is a
+    video by the same reader `valid_video` asks."""
+    made = path.with_suffix(".source.mp4")
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=15",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+            "-f", "mp4", "-y", str(made),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=CLI_TIMEOUT_SECONDS,
+    )  # fmt: skip
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(made.read_bytes())
+    made.unlink()
+
+
+@pytest.mark.parametrize("unreadable", [False, True], ids=["still-active", "unknown"])
+def test_a_stop_that_did_not_take_publishes_nothing_about_the_file(
+    capture_tools, recorder, gui_store, monkeypatch, unreadable: bool
+) -> None:
+    """A recording is published only once its recorder is known to be gone.
+
+    The capture writes a fragmented mp4, so a file can be playable while
+    ffmpeg is still writing it, and the recorder's size and digest are read
+    from the file rather than from the recorder. A stop that did not take
+    therefore used to publish `complete` with the size and digest of a file
+    that was still growing, and a client that checked the digest of the bytes
+    it fetched would have found another one. A state systemd could not answer
+    is the same answer: nothing is proved finished, so nothing is published.
+    """
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    stuck = StuckRecorder(unreadable=unreadable)
+    monkeypatch.setattr(artifacts, "recorder_units", lambda: stuck)
+
+    recording = _record_one(layout, runs, run_id, _lease(95, Path("/nonexistent")))
+    assert recording is not None
+    _write_playable(recording.path)
+    # The file a fetch would have been given is playable right now, which is
+    # what made the old settle call it complete.
+    assert record.valid_video(recording.path) is True
+    artifacts.settle(runs, run_id=run_id, recording=recording, clock=MonotonicClock())
+
+    assert stuck.calls == [("start", recording.unit), ("stop", recording.unit)]
+    row = _only_row(runs, run_id)
+    assert (row["state"], row["reason"]) == (
+        artifacts.STATE_FAILED,
+        artifacts.RECORDER_UNAVAILABLE,
+    ), row
+    assert row["bytes"] is None and row["sha256"] is None
+
+
 def test_a_recording_that_wrote_nothing_is_failed_on_its_own_row(
     recorder, gui_store
 ) -> None:
@@ -446,14 +645,14 @@ def test_daemon_restart_mid_recording_settles_the_artifact_failed_and_the_run_in
 
 
 def test_a_failed_recording_does_not_fail_the_run(
-    capture_tools, bwrap, screen, recorder, displays, gui_store
+    capture_tools, bwrap, screen, screen_lease, recorder, displays, gui_store
 ) -> None:
     """A turn whose recorder never started still runs, settles completed and
     keeps its snapshot. The artifact is failed on its own row."""
     layout, runs, env = gui_store
     run_id = _gui_run_row(layout, runs, env)
     mine = screen()
-    lease = _lease(mine.number, mine.authority)
+    lease = screen_lease(mine)
     displays.invocation = lease.invocation_id
     recorder(fail_start=True)
 
@@ -469,14 +668,14 @@ def test_a_failed_recording_does_not_fail_the_run(
 
 
 def test_a_gui_turn_records_one_artifact_and_stops_it_at_the_settle(
-    capture_tools, bwrap, screen, recorder, displays, gui_store
+    capture_tools, bwrap, screen, screen_lease, recorder, displays, gui_store
 ) -> None:
     """One recording per turn (O6): the driver starts one before the worker and
     stops that one at the settle, whatever the turn did."""
     layout, runs, env = gui_store
     run_id = _gui_run_row(layout, runs, env)
     mine = screen()
-    lease = _lease(mine.number, mine.authority)
+    lease = screen_lease(mine)
     displays.invocation = lease.invocation_id
     fake = recorder(fail_start=False, wait_for_bytes=True)
 
@@ -615,6 +814,31 @@ def test_run_recordings_are_absent_from_the_web_recordings_surfaces(
     assert recording.path.read_bytes() == b"synthetic run recording"
 
 
+def test_a_run_token_reaches_no_desktop_recording(rest) -> None:
+    """The other half of the denial: a run token is a key to run rows and to
+    nothing of the desktop's.
+
+    The two surfaces are two applications. The web pages are behind
+    Cloudflare Access and read no run token at all, and the runs application
+    serves one closed list of routes, which holds no recordings path for a
+    token to reach.
+    """
+    from romper.runs.server import ROUTES
+    from romper.runs.tokens import SCOPE_READ
+
+    reader = rest.bearer("recordings-denied", scopes=(SCOPE_READ,), repos=("scratch",))
+    for path in (
+        "/romper/recordings",
+        "/romper/api/recordings",
+        f"/romper/recordings/{'a' * 32}.mp4",
+        "/v1/recordings",
+        f"/v1/recordings/{'a' * 32}.mp4",
+    ):
+        answered = rest.get(path, reader)
+        assert answered.status_code == 404, (path, answered.text)
+    assert not any("recording" in route.path for route in ROUTES)
+
+
 def test_the_capture_module_opens_its_file_once_and_never_names_it_to_ffmpeg(
     tmp_path: Path,
 ) -> None:
@@ -642,6 +866,55 @@ def test_the_capture_module_opens_its_file_once_and_never_names_it_to_ffmpeg(
     with pytest.raises(FileExistsError):
         run_capture.capture(request)
     assert path.read_bytes() == b"already here"
+
+
+def test_a_stop_that_meets_an_ffmpeg_already_gone_is_no_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recorder that passes a stop on to an ffmpeg that has gone has done
+    its work, not failed.
+
+    ffmpeg can finish between the moment this module reads whether it is
+    running and the moment it passes the stop on, and the group of a process
+    the kernel has reaped no longer exists. The stop was for ffmpeg, which
+    stopped itself, so there is nothing left to signal: before this, the
+    kernel's refusal came out of `capture` and left the unit failed, which
+    the settle reads as a failed artifact.
+    """
+    request = run_capture.CaptureRequest(
+        path=tmp_path / "artifact.mp4",
+        display=":97",
+        authority=tmp_path / "Xauthority",
+        screen="320x240",
+        seconds=5,
+        limit_bytes=1024**2,
+    )
+    started = subprocess.Popen
+
+    def ffmpeg_that_has_already_finished(argv, **kwargs):
+        # A process of this recorder's own, in its own session as ffmpeg is,
+        # that has exited and been reaped by the time the stop is passed on.
+        proc = started(
+            [sys.executable, "-c", "pass"],
+            stdin=kwargs.get("stdin"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        proc.wait(timeout=CLI_TIMEOUT_SECONDS)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return proc
+
+    handlers = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+    monkeypatch.setattr(
+        run_capture.subprocess, "Popen", ffmpeg_that_has_already_finished
+    )
+    try:
+        run_capture.capture(request)
+    finally:
+        signal.signal(signal.SIGINT, handlers[0])
+        signal.signal(signal.SIGTERM, handlers[1])
+    assert request.path.is_file()
 
 
 def test_the_capture_module_reads_its_whole_request_from_the_environment(
@@ -968,6 +1241,56 @@ def test_recording_artifact_fetch_is_409_until_it_completes(rest) -> None:
     assert bad.status_code == 400, bad.text
 
 
+def test_the_bytes_come_from_the_file_the_fetch_verified(
+    rest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fetch reads the file it checked, not a name it checked once.
+
+    The checks are what hold a client to the run's own artifacts directory: a
+    regular file, no symlink anywhere on the way, the trusted user's own, with
+    nothing of it readable by any other account. Before this, the fetch closed
+    that descriptor and handed back a path for the surface to open again, so
+    whatever answered to the name at the second open was served instead. The
+    route is the surface under test here, because `--out` runs in its own
+    process; both read the one file the fetch opened.
+    """
+    from test_runs_resume_e2e import _completed_run
+
+    from romper.runs.tokens import SCOPE_READ
+
+    run_id = str(_completed_run(rest.env, "SYNTHETIC-ARTIFACT-FD")["run_id"])
+    planted = _plant_artifact(rest.env, run_id, state=artifacts.STATE_COMPLETE)
+    layout = RunsLayout.local(rest.env.local_root)
+    try:
+        path = artifacts.artifacts_dir(layout, run_id) / str(planted["name"])
+    finally:
+        layout.close()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.write_bytes(b"not this run's artifact")
+
+    # The gate between the two steps: every fetch is given its file, and then
+    # the name it came from is taken over by a link out of the directory,
+    # which is what a swap between the check and the read would leave.
+    verified = operations.read_artifact_file
+
+    def swap_after_the_check(*args, **kwargs):
+        fetched = verified(*args, **kwargs)
+        path.unlink()
+        path.symlink_to(elsewhere)
+        return fetched
+
+    monkeypatch.setattr(operations, "read_artifact_file", swap_after_the_check)
+
+    reader = rest.bearer("artifact-fd", scopes=(SCOPE_READ,), repos=("scratch",))
+    served = rest.get(f"/v1/runs/{run_id}/artifacts/{planted['artifact_id']}", reader)
+    assert served.status_code == 200, served.text
+    assert served.content == planted["body"]
+    assert hashlib.sha256(served.content).hexdigest() == planted["sha256"]
+    assert served.headers["content-length"] == str(len(planted["body"]))
+    # The name is still the planted link, so nothing reopened it.
+    assert path.is_symlink()
+
+
 def test_the_cli_lists_a_run_s_artifacts_and_writes_the_bytes_out(
     rest, tmp_path: Path
 ) -> None:
@@ -1109,9 +1432,13 @@ def test_a_fetch_opens_one_file_name_of_one_kind(gui_store) -> None:
         path.write_bytes(b"planted")
         path.chmod(0o600)
 
-    assert artifacts.open_artifact_file(layout, run_id=run_id, name=f"{ident}.mp4") == (
-        directory / f"{ident}.mp4"
-    )
+    with artifacts.open_artifact_file(
+        layout, run_id=run_id, name=f"{ident}.mp4"
+    ) as opened:
+        assert opened.read() == b"planted"
+        assert os.path.samestat(
+            os.fstat(opened.fileno()), (directory / f"{ident}.mp4").stat()
+        )
     for name in (
         f"{ident}.json",
         "short.mp4",

@@ -867,3 +867,87 @@ def test_runs_service_waits_for_the_daemon_and_outlives_its_workers():
     assert service["EnvironmentFile"] == "/etc/romper/romper.env"
     assert unit["Unit"]["Requires"] == "romper-firewall.service"
     assert "romper-firewall.service" in unit["Unit"]["After"]
+
+
+XAUTH_HELPER = ROOT / "remote/desktop/romper-run-xauth"
+# The stub every program the helper runs is wrapped in: it records its own
+# command line, as another account could read it from /proc, and then runs the
+# real program.
+ARGV_WRAPPER = """#!/usr/bin/env bash
+printf '%s %s\\n' "${{0##*/}}" "$*" >> "$RECORDED"
+exec {real} "$@"
+"""
+
+
+def _wrapped_path(tmp_path: Path, *programs: str) -> Path:
+    """A PATH holding a recording wrapper for each of these programs."""
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    for program in programs:
+        real = shutil.which(program)
+        assert real is not None, program
+        wrapper = stubs / program
+        wrapper.write_text(ARGV_WRAPPER.format(real=real), encoding="utf-8")
+        wrapper.chmod(0o755)
+    return stubs
+
+
+def test_the_run_display_cookie_never_reaches_a_command_line(tmp_path):
+    """The cookie is the only thing between another local account and a GUI
+    run's screen, and `/proc` on an Ubuntu host hides no process's arguments
+    from any account, so no program the helper runs may hold it in its own.
+
+    The helper is run for real, with its runtime directory rewritten the way
+    this file rewrites the installer's paths, and with each program it calls
+    wrapped in a recorder that then runs the real one.
+    """
+    for program in ("xauth", "mcookie"):
+        if shutil.which(program) is None:
+            pytest.skip(f"this machine has no {program}")
+    runtime = tmp_path / "romper-run-display-78"
+    runtime.mkdir()
+    helper = tmp_path / "romper-run-xauth"
+    text = XAUTH_HELPER.read_text(encoding="utf-8")
+    assert "/run/romper-run-display-" in text
+    helper.write_text(
+        text.replace("/run/romper-run-display-", f"{tmp_path}/romper-run-display-"),
+        encoding="utf-8",
+    )
+    helper.chmod(0o755)
+    recorded = tmp_path / "argv"
+
+    result = subprocess.run(
+        [str(helper), "78"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={
+            "PATH": f"{_wrapped_path(tmp_path, 'xauth', 'mcookie')}:/usr/bin:/bin",
+            "RECORDED": str(recorded),
+            "HOME": str(tmp_path),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+
+    # The cookie the helper really wrote, read back through xauth itself.
+    authority = runtime / "Xauthority"
+    assert oct(authority.stat().st_mode & 0o777) == "0o600"
+    listed = subprocess.run(
+        ["xauth", "-f", str(authority), "list"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    ).stdout.split()
+    assert listed[1] == "MIT-MAGIC-COOKIE-1", listed
+    cookie = listed[2]
+    assert len(cookie) == 32, listed
+
+    command_lines = recorded.read_text(encoding="utf-8")
+    # Both programs really ran, and the one that took the cookie took it
+    # from its input: `source -` is xauth reading its commands from stdin.
+    assert "mcookie " in command_lines, command_lines
+    assert "xauth -q -f" in command_lines, command_lines
+    assert command_lines.rstrip().endswith("source -"), command_lines
+    assert cookie not in command_lines, command_lines

@@ -18,10 +18,11 @@ make runs in a worker thread, so one slow read cannot stall the loop.
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import BinaryIO
 
 import anyio
 from mcp import types
@@ -31,7 +32,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from romper.runs import (
@@ -76,6 +77,9 @@ THREAD_LIMIT = 64
 DIFF_LIMIT = 4
 PROBE_LIMIT = 2
 NO_STORE = {"Cache-Control": "no-store"}
+# How much of an artifact one read takes. The file is a recording, so it is
+# read in pieces rather than held in memory.
+ARTIFACT_CHUNK_BYTES = 1024 * 1024
 AUTHENTICATE = {"WWW-Authenticate": "Bearer"}
 _SCHEME = re.compile(r"[Bb][Ee][Aa][Rr][Ee][Rr]")
 # The two filters a listing takes, as a client writes them.
@@ -225,6 +229,20 @@ async def _in_thread[T](work: Callable[[], T]) -> T:
     """Every store, git and token call goes through here, so no handler blocks
     the loop that serves the other requests."""
     return await anyio.to_thread.run_sync(work)
+
+
+def _artifact_chunks(handle: BinaryIO) -> Iterator[bytes]:
+    """The bytes of one artifact, from the file the fetch opened and checked.
+
+    Starlette reads a synchronous iterator in its own thread, so a large file
+    does not block the loop, and the file is closed whether the client read
+    it to the end or went away.
+    """
+    try:
+        while chunk := handle.read(ARTIFACT_CHUNK_BYTES):
+            yield chunk
+    finally:
+        handle.close()
 
 
 def _wants_stream(request: Request) -> bool:
@@ -475,10 +493,12 @@ def create_app(
     async def run_artifacts(request: Request) -> Response:
         """A run's artifacts, or the bytes of one of them.
 
-        The bytes stream from the root-only path the store names, with the
-        content type the row carries, which came from the fixed media-type
-        table and never from the file or the request. A recording or a failed
-        artifact answers 409 with its state instead of a partial file.
+        The bytes stream from the one file the fetch opened and checked, with
+        the content type the row carries, which came from the fixed
+        media-type table and never from the file or the request. The file is
+        never reopened by name, so what this answers is what was checked. A
+        recording or a failed artifact answers 409 with its state instead of
+        a partial file.
         """
         caller = _caller()
         run_id = _run_id(request)
@@ -497,10 +517,14 @@ def create_app(
                 layout, run_id=run_id, artifact_id=str(artifact_id), caller=caller
             )
         )
-        return FileResponse(
-            fetched.path,
+        return StreamingResponse(
+            _artifact_chunks(fetched.handle),
             media_type=fetched.media_type,
-            headers={**NO_STORE, "X-Content-Type-Options": "nosniff"},
+            headers={
+                **NO_STORE,
+                "X-Content-Type-Options": "nosniff",
+                "Content-Length": str(fetched.size),
+            },
         )
 
     async def create_run(request: Request) -> Response:

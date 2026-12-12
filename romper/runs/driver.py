@@ -92,6 +92,11 @@ def acquire_display(
     cookie are there and belong to the run account, so no launch binds a path
     somebody else created. `/tmp/.X11-unix` is world-writable on every host
     romper runs on, which makes that an ownership check and no boundary.
+
+    The lease keeps the two descriptors that check opened, and every launch of
+    this run binds and reads those, so a unit replaced after the check cannot
+    put another socket or another cookie in a worker's reach. The run closes
+    the lease once its display is released.
     """
     if not gui.enabled:
         raise RunError(
@@ -109,12 +114,15 @@ def acquire_display(
         socket_path = manager.x11 / f"X{number}"
         authority = Path(record.authority)
         _wait_for_display(socket_path, authority)
-        _check_display_owner(layout, socket_path, authority)
+        socket_fd, authority_fd = _check_display_owner(layout, socket_path, authority)
     except BaseException:
         # No worker was given this display, so it goes back here rather than
-        # waiting for a settle to notice.
-        _stop_display(manager, number=number, generation=record.generation)
-        runs.clear_display(run_id=run_id, display=number, generation=record.generation)
+        # waiting for a settle to notice. A stop that did not take leaves the
+        # row naming it, because the row is what asks for the stop again.
+        if _stop_display(manager, number=number, generation=record.generation):
+            runs.clear_display(
+                run_id=run_id, display=number, generation=record.generation
+            )
         raise
     return launcher.DisplayLease(
         display=number,
@@ -122,6 +130,8 @@ def acquire_display(
         socket=socket_path,
         authority=authority,
         invocation_id=invocation_id,
+        socket_fd=socket_fd,
+        authority_fd=authority_fd,
     )
 
 
@@ -154,27 +164,48 @@ def release_display(
     """Release the display this run holds, once.
 
     The row is what says the run still holds it, so a second release finds
-    nothing to do and stops nothing. The display is stopped before the row is
-    cleared, and a stop that refuses because the display is already gone still
-    clears the row, so a row never keeps naming a number another run may hold
-    by now.
+    nothing to do and stops nothing. The row is cleared only once the display
+    this run was given is gone, so a stop that did not take leaves a row that
+    still names exactly the display to end, which is what the next start's
+    release pass reads. The answer is whether this call released it.
     """
     if not runs.holds_display(run_id=run_id, display=number, generation=generation):
         return False
-    _stop_display(display_manager(), number=number, generation=generation)
+    if not _stop_display(display_manager(), number=number, generation=generation):
+        return False
     return runs.clear_display(run_id=run_id, display=number, generation=generation)
 
 
-def _stop_display(manager, *, number: int, generation: str) -> None:
-    """Stop one run's display by its own number, generation and kind. A display
-    that is already gone, or that belongs to somebody else by now, is left
-    alone: the caller's row is cleared either way."""
+def _stop_display(manager, *, number: int, generation: str) -> bool:
+    """Stop one run's display by its own number, generation and kind, and
+    answer whether that display is gone.
+
+    The record is the decision, not the exception: the allocator removes a
+    display's record only after its `systemctl stop` returns, and it refuses
+    before it stops anything when the record is missing or names another
+    generation or kind. So a display is gone for this caller when this
+    number's own record no longer names this run's display, whether this call
+    stopped it, somebody else already had, or it was superseded. A stop that
+    could not be completed, and this number's own record read as bytes,
+    fields or a number this host cannot read, answer False: the caller keeps
+    whatever asks for the stop again, and no other display's lease is decided
+    by this one's record (B9).
+    """
     try:
         manager.stop(
             f":{number}", expected_generation=generation, kind=display.RUN_KIND
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
+    try:
+        held = manager.record(f":{number}")
+        return (
+            held is None
+            or held.kind != display.RUN_KIND
+            or held.generation != generation
+        )
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def _wait_for_display(socket_path: Path, authority: Path) -> None:
@@ -192,29 +223,43 @@ def _wait_for_display(socket_path: Path, authority: Path) -> None:
 
 def _check_display_owner(
     layout: RunsLayout, socket_path: Path, authority: Path
-) -> None:
-    """Refuse a socket or a cookie that is not the run account's own."""
-    for path, kind in ((socket_path, "socket"), (authority, "cookie")):
-        try:
-            fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
-        except OSError:
-            raise RunError(
-                DISPLAY_UNAVAILABLE, f"the run display's {kind} could not be opened"
-            ) from None
-        try:
+) -> tuple[int, int]:
+    """Refuse a socket or a cookie that is not the run account's own, and keep
+    the two descriptors that were checked.
+
+    The caller holds them for the run's life, so every launch binds and reads
+    exactly what was checked here. A socket cannot be opened for reading, so
+    its descriptor is `O_PATH`, which is all a bind mount needs; the cookie is
+    opened for reading, because its bytes are what a launch copies.
+    """
+    opened: list[int] = []
+    try:
+        for path, kind in ((socket_path, "socket"), (authority, "cookie")):
+            flags = os.O_PATH if kind == "socket" else os.O_RDONLY
+            try:
+                fd = os.open(path, flags | os.O_NOFOLLOW)
+            except OSError:
+                raise RunError(
+                    DISPLAY_UNAVAILABLE, f"the run display's {kind} could not be opened"
+                ) from None
+            opened.append(fd)
             info = os.fstat(fd)
-        finally:
-            os.close(fd)
-        wrong = (
-            not stat.S_ISSOCK(info.st_mode)
-            if kind == "socket"
-            else not stat.S_ISREG(info.st_mode) or bool(info.st_mode & 0o022)
-        )
-        if wrong or info.st_uid != layout.worker_uid:
-            raise RunError(
-                DISPLAY_UNAVAILABLE,
-                f"the run display's {kind} is not one its own unit made",
+            wrong = (
+                not stat.S_ISSOCK(info.st_mode)
+                if kind == "socket"
+                else not stat.S_ISREG(info.st_mode) or bool(info.st_mode & 0o022)
             )
+            if wrong or info.st_uid != layout.worker_uid:
+                raise RunError(
+                    DISPLAY_UNAVAILABLE,
+                    f"the run display's {kind} is not one its own unit made",
+                )
+    except BaseException:
+        for fd in opened:
+            os.close(fd)
+        raise
+    socket_fd, authority_fd = opened
+    return socket_fd, authority_fd
 
 
 class LaunchFailed(Exception):
@@ -821,13 +866,17 @@ def drive_claimed_run(
         if screen is not None:
             # No worker of this run can start again under this claim, so the
             # display goes back now. A release the row says has happened
-            # already stops nothing.
-            release_display(
-                runs,
-                run_id=claim.run_id,
-                number=screen.display,
-                generation=screen.generation,
-            )
+            # already stops nothing. The lease's own descriptors go with it:
+            # no launch of this run can use them again.
+            try:
+                release_display(
+                    runs,
+                    run_id=claim.run_id,
+                    number=screen.display,
+                    generation=screen.generation,
+                )
+            finally:
+                screen.close()
         if lock_fd is not None:
             os.close(lock_fd)
         if run_dir_fd is not None:

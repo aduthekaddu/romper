@@ -173,6 +173,19 @@ class DisplayManager:
         given and has not released."""
         return [record for record in self._records() if record.kind == kind]
 
+    def record(self, display: str) -> DisplaySession | None:
+        """This one display's record, or None when it has none.
+
+        One record is one lease, so a caller asking about one number reads
+        that number's own file and no other: a record it cannot read raises
+        here rather than taking every other display's lease down with it, as
+        reading them as one list does.
+        """
+        path = self._path(display)
+        if not path.exists():
+            return None
+        return DisplaySession(**read_record(path))
+
     def _occupied(self, number: int) -> bool:
         """Whether something already holds this number: the X socket, or the
         lock file an X server writes beside the socket directory. Both are read

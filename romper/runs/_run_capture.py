@@ -191,6 +191,29 @@ def capture_argv(request: CaptureRequest) -> list[str]:
     )
 
 
+def interrupt_group(pid: int, number: int) -> None:
+    """Pass a signal to ffmpeg's own process group, and read a group that has
+    gone as ffmpeg having stopped itself.
+
+    ffmpeg can finish between the moment this module reads whether it is
+    running and the moment it passes the signal on, and the group of a process
+    the kernel has reaped no longer exists: the kernel answers that there is
+    no such process. The signal was for ffmpeg, which has stopped, so nothing
+    is left to signal and nothing has failed. Letting the refusal out instead
+    ends this program non-zero, which systemd records as a failed unit and the
+    settle reads as a failed artifact.
+
+    `romper/record.py` holds the same four lines for the desktop recorder.
+    They stay apart because this module imports nothing of romper's: it is the
+    program a root-owned unit runs, and the desktop recorder's module reaches
+    the desktop, the display manager and the host (4.7, Q11).
+    """
+    try:
+        os.killpg(pid, number)
+    except ProcessLookupError:
+        pass
+
+
 def capture(request: CaptureRequest) -> None:
     """Record one turn's screen into the artifact file.
 
@@ -213,7 +236,7 @@ def capture(request: CaptureRequest) -> None:
         nonlocal stopping
         stopping = True
         if process is not None and process.poll() is None:
-            os.killpg(process.pid, signal.SIGINT)
+            interrupt_group(process.pid, signal.SIGINT)
 
     signal.signal(signal.SIGINT, interrupt)
     signal.signal(signal.SIGTERM, interrupt)
@@ -237,11 +260,11 @@ def capture(request: CaptureRequest) -> None:
         if stopping:
             # The stop arrived while ffmpeg was being started, so the handler
             # had no process to pass it to.
-            os.killpg(process.pid, signal.SIGINT)
+            interrupt_group(process.pid, signal.SIGINT)
         process.wait(timeout=request.seconds + EXIT_GRACE_SECONDS)
     except BaseException:
         if process is not None and process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
+            interrupt_group(process.pid, signal.SIGKILL)
             process.wait()
         raise
     finally:

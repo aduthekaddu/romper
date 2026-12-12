@@ -32,7 +32,7 @@ from test_runs_sandbox_e2e import (
 
 from romper import display as display_module
 from romper.display import DisplayManager
-from romper.runs import GuiConfig, RunError, launcher, parse_runs_table
+from romper.runs import GuiConfig, RepoConfig, RunError, launcher, parse_runs_table
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.driver import MonotonicClock
 from romper.runs.launcher import DisplayLease
@@ -74,16 +74,19 @@ class FakeDisplays:
         self.runtime = root / "runtime"
         self.runtime.mkdir()
         self.uid = os.geteuid() if uid is None else uid
-        self.records: dict[str, display_module.DisplaySession] = {}
+        self.sessions: dict[str, display_module.DisplaySession] = {}
         self.calls: list[tuple[str, object]] = []
         self.sockets: list[socket_module.socket] = []
         self.on_start = None
+        # Whether `systemctl stop` refuses. The real manager raises before it
+        # removes the record, so a refused stop leaves the display held.
+        self.fail_stop = False
         # The invocation the display's unit is running, as systemd reports it.
         self.invocation = "b" * 32
 
     def reserve(self, *, kind, display=None, env=None):
         assert kind == display_module.RUN_KIND
-        number = 78 + len(self.records)
+        number = 78 + len(self.sessions)
         name = display or f":{number}"
         record = display_module.DisplaySession(
             name,
@@ -94,9 +97,15 @@ class FakeDisplays:
             secrets.token_hex(16),
             kind,
         )
-        self.records[name] = record
+        self.sessions[name] = record
         self.calls.append(("reserve", (name, env)))
         return record
+
+    def records(self, kind):
+        return [one for one in self.sessions.values() if one.kind == kind]
+
+    def record(self, display):
+        return self.sessions.get(display)
 
     def start_reserved(self, record):
         self.calls.append(("start", record.display))
@@ -119,7 +128,7 @@ class FakeDisplays:
         return True
 
     def stop(self, display, *, expected_generation=None, kind=None):
-        record = self.records.get(display)
+        record = self.sessions.get(display)
         if record is None:
             raise ValueError("display is not managed by romper")
         if kind is not None and record.kind != kind:
@@ -127,7 +136,9 @@ class FakeDisplays:
         if expected_generation is not None and record.generation != expected_generation:
             raise ValueError(f"{display} is not the display the caller was given")
         self.calls.append(("stop", display))
-        del self.records[display]
+        if self.fail_stop:
+            raise ValueError("display lifecycle command failed")
+        del self.sessions[display]
 
     def close(self) -> None:
         for listener in self.sockets:
@@ -203,7 +214,7 @@ def _enable_gui(env: LocalRunsEnv, size: str = "1280x800") -> None:
         handle.write(f'\n[runs.gui]\nenabled = true\nsize = "{size}"\n')
 
 
-def _create_gui(env: LocalRunsEnv) -> dict[str, object]:
+def _create_gui(env: LocalRunsEnv, *, gui: bool = True) -> dict[str, object]:
     _, payload = _cli_payload(
         env,
         [
@@ -215,7 +226,7 @@ def _create_gui(env: LocalRunsEnv) -> dict[str, object]:
             "codex",
             "--prompt",
             PROMPT,
-            "--gui",
+            *(["--gui"] if gui else []),
             "--json",
             "--config",
             str(env.config_path),
@@ -250,9 +261,208 @@ def test_gui_run_without_the_config_gate_refuses_gui_unavailable(
     assert "gui_unavailable" in audit
     assert '"outcome":"denied"' in audit
     _enable_gui(gui_runs_env)
-    # With the gate open the same request passes it and refuses for the only
-    # other reason this root has: no daemon owns its runs.
-    assert _create_gui(gui_runs_env)["error"] == "daemon_unavailable"
+    # With the gate open the request still refuses, because this root is a
+    # local one and has no display unit either way. A headless request on the
+    # same root passes every screen check and refuses for the only other
+    # reason this root has: no daemon owns its runs.
+    assert _create_gui(gui_runs_env)["error"] == "gui_unavailable"
+    assert _create_gui(gui_runs_env, gui=False)["error"] == "daemon_unavailable"
+
+
+def test_a_local_root_refuses_a_gui_run_before_anything_is_stored(
+    gui_runs_env: LocalRunsEnv,
+) -> None:
+    """A display is a systemd unit running as the run account, which a local
+    root has neither of, so the request is refused where it was asked for.
+
+    Before this, a local root with the gate open stored the run, let the daemon
+    claim it and build its worktree, and refused `gui_unavailable` at the
+    acquire, which no audit record of the create said anything about.
+    """
+    _enable_gui(gui_runs_env)
+    refused = _create_gui(gui_runs_env)
+    assert refused["error"] == "gui_unavailable", refused
+    assert "local root" in str(refused["message"]), refused
+    denied = [
+        json.loads(line)
+        for line in gui_runs_env.audit_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [one["reason"] for one in denied] == ["gui_unavailable"]
+    assert denied[0]["outcome"] == "denied"
+    assert denied[0]["action"] == "create"
+
+
+def _reserve(manager, env: LocalRunsEnv, *, key: str, gui: bool):
+    return manager._reserve_run(
+        repo=RepoConfig(
+            slug="scratch", path=env.scratch_repo, base_ref="refs/heads/main"
+        ),
+        agent="codex",
+        worker="codex",
+        prompt=PROMPT,
+        audit_time=MonotonicClock().now(),
+        idempotency_key=key,
+        actor="local-cli",
+        gui=gui,
+    )
+
+
+def test_a_release_whose_stop_failed_keeps_the_display_on_the_row(
+    displays, gui_store
+) -> None:
+    """A display the stop could not end stays this run's, so something asks
+    again.
+
+    The row is the only record that asks for the stop: the manager removes the
+    display's own record only after `systemctl stop` returns, so clearing the
+    row after a refused stop leaves a server running and a number taken that
+    nothing names. Before this, the row was cleared whatever the stop did.
+    """
+    from romper.runs import driver
+
+    layout, runs, env = gui_store
+    run_id = _gui_run(layout, runs, env)
+    lease = driver.acquire_display(
+        layout, runs, run_id=run_id, gui=GuiConfig(enabled=True)
+    )
+    displays.fail_stop = True
+    assert not driver.release_display(
+        runs, run_id=run_id, number=lease.display, generation=lease.generation
+    )
+    assert _row(runs, run_id) == (1, lease.display, lease.generation)
+    assert displays.records(display_module.RUN_KIND) == [
+        displays.sessions[f":{lease.display}"]
+    ]
+
+    # The next release ends it, and only then does the row stop naming it.
+    displays.fail_stop = False
+    assert driver.release_display(
+        runs, run_id=run_id, number=lease.display, generation=lease.generation
+    )
+    assert _row(runs, run_id) == (1, None, None)
+    assert displays.records(display_module.RUN_KIND) == []
+
+
+def test_an_acquire_that_could_not_undo_its_start_leaves_the_row_to_say_so(
+    displays, gui_store
+) -> None:
+    """A display this run was given and could not give back is still named by
+    its row, so the run's settle and the next start both find it."""
+    from romper.runs import driver
+
+    layout, runs, env = gui_store
+    run_id = _gui_run(layout, runs, env)
+
+    def fail(record):
+        displays.fail_stop = True
+        raise OSError("the display unit did not start")
+
+    displays.on_start = fail
+    with pytest.raises(OSError):
+        driver.acquire_display(layout, runs, run_id=run_id, gui=GuiConfig(enabled=True))
+    record = displays.sessions[":78"]
+    assert _row(runs, run_id) == (1, 78, record.generation)
+    assert displays.records(display_module.RUN_KIND) == [record]
+
+
+def test_a_screen_is_part_of_what_an_idempotency_key_asked_for(
+    gui_store, monkeypatch
+) -> None:
+    """One key cannot name two different requests, and a screen is part of the
+    request: a GUI create that reuses a headless key is a conflict, not a
+    replay of the headless run. A retry of the headless request itself still
+    replays, because its identity did not change.
+    """
+    from romper.runs.manager import LocalRunManager
+
+    layout, _, env = gui_store
+    monkeypatch.setattr(LocalRunManager, "_require_daemon", lambda _: None)
+    manager = LocalRunManager(layout)
+    first = _reserve(manager, env, key="one-key", gui=False)
+    assert not first.replayed
+    retried = _reserve(manager, env, key="one-key", gui=False)
+    assert retried.replayed
+    assert retried.run["run_id"] == first.run["run_id"]
+
+    with pytest.raises(RunError) as conflict:
+        _reserve(manager, env, key="one-key", gui=True)
+    assert conflict.value.code == "idempotency_conflict"
+    # The other way round is a conflict too, and the GUI run is its own run.
+    with_screen = _reserve(manager, env, key="other-key", gui=True)
+    assert not with_screen.replayed
+    assert _reserve(manager, env, key="other-key", gui=True).replayed
+    with pytest.raises(RunError) as reversed_conflict:
+        _reserve(manager, env, key="other-key", gui=False)
+    assert reversed_conflict.value.code == "idempotency_conflict"
+    assert with_screen.run["run_id"] != first.run["run_id"]
+
+
+def test_a_headless_request_keeps_the_identity_it_was_stored_with() -> None:
+    """A key a store already holds was bound to a headless digest, so that
+    digest cannot move: a screen is a field the payload carries only when the
+    request asked for one."""
+    from romper.runs.manager import _create_request_digest
+
+    repo = RepoConfig(
+        slug="scratch", path=Path("/repos/scratch"), base_ref="refs/heads/main"
+    )
+    assert (
+        _create_request_digest(repo=repo, agent="codex", prompt=PROMPT)
+        == "3578f84fb651ceea9840bd9cf804f40bc8879a0a6ff407ef4139aace3a21c5e3"
+    )
+    assert _create_request_digest(
+        repo=repo, agent="codex", prompt=PROMPT, gui=True
+    ) != _create_request_digest(repo=repo, agent="codex", prompt=PROMPT)
+
+
+def test_a_launch_is_held_to_the_socket_and_cookie_it_checked(
+    displays, gui_store
+) -> None:
+    """A worker is given the display's own socket and cookie, not two names.
+
+    The invocation check runs before a launch, and then bubblewrap resolves
+    the socket's path and the cookie is read from its path, so a unit that
+    was replaced between the two steps would have handed the worker whatever
+    answered to those names. The lease carries the descriptors the acquire
+    checked, which is the data shape the plan's 3.5 asks for (`xauth_fd`).
+    """
+    from romper.runs import driver
+
+    layout, runs, env = gui_store
+    run_id = _gui_run(layout, runs, env)
+    lease = driver.acquire_display(
+        layout, runs, run_id=run_id, gui=GuiConfig(enabled=True)
+    )
+    socket_path = displays.x11 / "X78"
+    first = socket_path.stat().st_ino
+    cookie = Path(lease.authority).read_bytes()
+
+    # The display's unit is replaced under both names: a new socket at the
+    # same path, and a new cookie file where the old one was.
+    socket_path.unlink()
+    listener = socket_module.socket(socket_module.AF_UNIX)
+    listener.bind(str(socket_path))
+    listener.listen(1)
+    displays.sockets.append(listener)
+    # The helper removes the old cookie before it writes a new one, so a
+    # restarted unit leaves another file under the same name.
+    Path(lease.authority).unlink()
+    Path(lease.authority).write_bytes(b"another unit's cookie")
+    assert socket_path.stat().st_ino != first
+
+    # The cookie the worker is given is the one the acquire read, and the
+    # socket it binds is the one the acquire checked.
+    cookie_fd = launcher.display_cookie_fd(lease)
+    try:
+        assert os.pread(cookie_fd, len(cookie) + 32, 0) == cookie
+        argv = launcher.display_argv(lease, cookie_fd)
+        assert str(socket_path) not in argv
+        assert f"/proc/self/fd/{lease.socket_fd}" in argv
+        assert os.fstat(lease.socket_fd).st_ino == first
+    finally:
+        os.close(cookie_fd)
+    lease.close()
 
 
 def test_display_record_written_before_the_unit_starts(displays, gui_store) -> None:
@@ -547,6 +757,48 @@ def test_one_record_the_start_cannot_read_keeps_no_other_orphan(
     assert path.is_file()
 
 
+def test_a_release_reads_its_own_displays_record_and_no_other(host_displays) -> None:
+    """A release is decided by the record of the display it holds.
+
+    The row is cleared only once that one record no longer names this run's
+    display, so a record of another number that nothing can read decides
+    nothing here, and this run's own unreadable record keeps its row for the
+    next start (B9).
+    """
+    from romper.runs import driver
+
+    layout, runs, manager, _ = host_displays
+    run_id = _claimed_gui_run(layout, runs)
+    # The state an acquire leaves: the record is the lease, and the row names
+    # it. The unit start is the fixture's stand-in systemd, as the release is.
+    mine = manager.reserve(kind=display_module.RUN_KIND)
+    number = display_module.display_number(mine.display)
+    runs.record_display(run_id=run_id, display=number, generation=mine.generation)
+    manager.start_reserved(mine)
+    stranger = manager.reserve(kind=display_module.RUN_KIND)
+    assert (mine.display, stranger.display) == (":78", ":79")
+    (manager.directory / "79.json").write_text("{not json")
+
+    # This run's own record is damaged too: the stop runs, but nothing proves
+    # the display is gone, so the row still names exactly what to stop.
+    own = manager.directory / "78.json"
+    kept = own.read_text()
+    own.write_text("{not json")
+    assert not driver.release_display(
+        runs, run_id=run_id, number=number, generation=mine.generation
+    )
+    assert _row(runs, run_id) == (1, 78, mine.generation)
+
+    # With its own record readable again, the stranger's damaged record still
+    # decides nothing: the release reads one file.
+    own.write_text(kept)
+    assert driver.release_display(
+        runs, run_id=run_id, number=number, generation=mine.generation
+    )
+    assert _row(runs, run_id) == (1, None, None)
+    assert sorted(path.name for path in manager.directory.glob("*.json")) == ["79.json"]
+
+
 def test_a_local_root_releases_no_display_record(host_displays, tmp_path) -> None:
     """A local root never reserves a run display, so no record is ever its own:
     the records belong to the host's daemon, whose rows this store cannot
@@ -662,19 +914,23 @@ def _in_sandbox(bwrap: Path, lease: DisplayLease, argv: list[str]):
             text=True,
             timeout=CLI_TIMEOUT_SECONDS,
             check=False,
-            pass_fds=(cookie_fd,),
+            pass_fds=(cookie_fd, *launcher._leased_fds(lease)),
         )
     finally:
         os.close(cookie_fd)
 
 
 def _lease(screen: Screen) -> DisplayLease:
+    """The lease a daemon would hand a launch of this display, with the two
+    descriptors its acquire checks. The test closes it."""
     return DisplayLease(
         display=screen.number,
         generation="c" * 32,
         socket=screen.socket,
         authority=screen.authority,
         invocation_id="d" * 32,
+        socket_fd=os.open(screen.socket, os.O_PATH | os.O_NOFOLLOW),
+        authority_fd=os.open(screen.authority, os.O_RDONLY | os.O_NOFOLLOW),
     )
 
 
@@ -692,16 +948,21 @@ def bwrap() -> Path:
 
 def test_gui_worker_connects_to_its_own_display(bwrap, screen) -> None:
     mine = screen()
-    result = _in_sandbox(bwrap, _lease(mine), ["/usr/bin/xdpyinfo"])
+    lease = _lease(mine)
+    try:
+        result = _in_sandbox(bwrap, lease, ["/usr/bin/xdpyinfo"])
+    finally:
+        lease.close()
     assert result.returncode == 0, result.stderr
     assert "dimensions:" in result.stdout
     assert f":{mine.number}" in result.stdout
 
 
-def test_gui_worker_cannot_reach_a_sibling_display(bwrap, screen) -> None:
+def test_gui_worker_cannot_reach_a_sibling_display(bwrap, screen, request) -> None:
     mine = screen()
     sibling = screen()
     lease = _lease(mine)
+    request.addfinalizer(lease.close)
     control = _in_sandbox(bwrap, lease, ["/usr/bin/xdpyinfo"])
     assert control.returncode == 0, control.stderr
 

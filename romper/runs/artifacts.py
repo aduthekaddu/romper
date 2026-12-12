@@ -30,6 +30,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from romper import display as display_module
 from romper import record
@@ -59,6 +60,12 @@ SUFFIXES = {RECORDING: ".mp4"}
 # The unit one recording runs in. The id is the whole variable part, so a unit
 # name can hold nothing a client ever sent.
 UNIT_PREFIX = "romper-run-record-"
+# What systemd may say about a recorder unit. A state outside this set is a
+# systemd this code does not know, which is never read as "the file is
+# finished": the display tables do the same (`romper/display.py`).
+ACTIVE_STATES = frozenset(
+    {"active", "activating", "deactivating", "reloading", "inactive", "failed"}
+)
 ARTIFACT_ID_RE = re.compile(r"[0-9a-f]{32}")
 # Why an artifact is `failed`. Each is the artifact's own reason and never a
 # run's: no code here reaches a client as a refusal.
@@ -190,6 +197,34 @@ class RecorderUnits:
         if result.returncode:
             raise ValueError("recorder unit failed to stop")
 
+    def active(self, unit: str) -> bool:
+        """Whether systemd still has this recorder's own unit running.
+
+        The stop cannot answer this: `systemctl stop` refuses a transient unit
+        that already finished its file and was collected, and it can return
+        for a unit it did not manage to end. `ActiveState` answers both, and a
+        name systemd never heard of reads `inactive`.
+        """
+        checked = recorder_unit(unit_id(unit))
+        result = self.runner(
+            [
+                "systemctl",
+                "show",
+                "--property=ActiveState",
+                "--value",
+                f"{checked}.service",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if result.returncode:
+            raise ValueError("recorder unit state could not be read")
+        state = str(result.stdout).strip()
+        if state not in ACTIVE_STATES:
+            raise ValueError("recorder unit state is unknown")
+        return state not in {"inactive", "failed"}
+
 
 def unit_id(unit: object) -> str:
     """The artifact id a recorder unit's name holds, or a refusal."""
@@ -218,14 +253,16 @@ def open_artifacts_dir(layout: RunsLayout, run_dir_fd: int) -> int:
         return layout.open_run_subdir(run_dir_fd, ARTIFACTS, create=True)
 
 
-def open_artifact_file(layout: RunsLayout, *, run_id: str, name: str) -> Path:
-    """The verified path of one artifact's file, or a refusal.
+def open_artifact_file(layout: RunsLayout, *, run_id: str, name: str) -> BinaryIO:
+    """One artifact's file, open for reading, or a refusal.
 
     The file is reached through the run's own directory and the private
     artifacts directory inside it, so every rule those two are held to is
     checked again on the way: no symlink anywhere, the trusted user's own
     directory, and a plain file with nothing of it readable by any other
-    account. A client is given the bytes, never this path.
+    account. The caller is given that file and never its path, because a path
+    is checked once and opened again: whatever answered to the name at the
+    second open would be what a client was served. The caller closes it.
 
     The name comes from a row this daemon wrote, and it is built again from
     the id inside it before it is used, so it is one file name of one kind and
@@ -265,9 +302,10 @@ def open_artifact_file(layout: RunsLayout, *, run_id: str, name: str) -> Path:
                 "store_unavailable",
                 f"{path} is not a private file of uid {layout.trusted_uid}",
             )
-    finally:
+    except BaseException:
         os.close(fd)
-    return path
+        raise
+    return os.fdopen(fd, "rb")
 
 
 def start(
@@ -326,6 +364,11 @@ def start(
     try:
         recorder_units().start(recording)
     except (OSError, ValueError, subprocess.SubprocessError):
+        # systemd may have taken the job before the start failed, and nothing
+        # reads a settled row again: the turn keeps no handle and recovery
+        # reads only rows that still say `recording`. So the unit the row
+        # already names is stopped here, before the row stops asking for it.
+        _stop_quietly(recording.unit)
         _settle_row(
             runs,
             run_id=run_id,
@@ -349,10 +392,15 @@ def settle(
 ) -> None:
     """Stop this recording's own unit, read what it left, and write the row.
 
-    The unit is stopped by the exact name the row holds and waited for, so the
-    file is finished before it is read. A file that is not a playable video is
-    `failed` with a reason rather than a partial artifact a client could
-    fetch. Nothing raises: this runs in a turn's teardown.
+    The unit is stopped by the exact name the row holds, and the file is read
+    only once systemd says that unit is not running any more. The capture
+    writes a fragmented mp4, so a file something is still writing can be a
+    playable video: reading its size and digest then would publish a `sha256`
+    of bytes that are not the bytes a fetch returns. A recorder still running
+    is the artifact's failure, with nothing published about its file. A file
+    that is not a playable video is `failed` with a reason rather than a
+    partial artifact a client could fetch. Nothing raises: this runs in a
+    turn's teardown.
     """
     stop_failed = _stop_quietly(recording.unit)
     state = STATE_FAILED
@@ -361,6 +409,17 @@ def settle(
     )
     size: int | None = None
     digest: str | None = None
+    if _still_running(recording.unit):
+        _settle_row(
+            runs,
+            run_id=run_id,
+            recording=recording,
+            turn_seq=turn_seq,
+            state=STATE_FAILED,
+            reason=RECORDER_UNAVAILABLE,
+            clock=clock,
+        )
+        return
     try:
         info = recording.path.lstat()
         if (
@@ -427,6 +486,19 @@ def _stop_quietly(unit: str) -> str | None:
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return str(error)
     return None
+
+
+def _still_running(unit: str) -> bool:
+    """Whether this recorder's unit is still running, as systemd reports it.
+
+    A state that cannot be read is taken as running. Nothing about the file is
+    published then, which is the answer that keeps a partial recording and a
+    digest of bytes that are still changing out of a client's reach.
+    """
+    try:
+        return recorder_units().active(unit)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return True
 
 
 def _file_digest(path: Path) -> tuple[int, str]:

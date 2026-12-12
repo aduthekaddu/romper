@@ -33,6 +33,7 @@ bubblewrap copy. The whole chain is one process until bubblewrap execs the
 worker, so the daemon holds one handle for it and the scope owns the tree.
 """
 
+import contextlib
 import hashlib
 import os
 import shutil
@@ -414,14 +415,22 @@ def sandbox_argv(bwrap: Path) -> list[str]:
 @dataclass(frozen=True)
 class DisplayLease:
     """One run's display, while it holds it: the number, the generation its
-    record was written with, the verified path of its single X socket and the
-    verified path of its single cookie file, plus the invocation the display's
-    unit started with.
+    record was written with, the two descriptors the acquire checked, the
+    paths they were opened from, and the invocation the display's unit started
+    with.
+
+    The descriptors are what a launch uses, because a path is checked once and
+    opened again: a unit replaced between the check and the launch would
+    otherwise hand the worker whatever answered to those two names. The paths
+    stay for what a message or a recorder names. `socket_fd` is `O_PATH` (a
+    socket cannot be opened for reading) and `authority_fd` is open for
+    reading; a lease that binds nothing, as a recorder's is, carries neither.
 
     It lives in the daemon's memory and is passed to a launch. No adapter and
     no worker learns anything about the display but `DISPLAY` and the two
     mounts; the generation and the invocation are what let a teardown stop the
-    display this run was given and no other.
+    display this run was given and no other. The run that took the lease
+    closes it.
     """
 
     display: int
@@ -429,6 +438,25 @@ class DisplayLease:
     socket: Path
     authority: Path
     invocation_id: str
+    socket_fd: int | None = None
+    authority_fd: int | None = None
+
+    def close(self) -> None:
+        """Give up the two descriptors. A lease is closed once, by the run
+        that took it, after its display is released."""
+        for fd in (self.socket_fd, self.authority_fd):
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    def _bound(self) -> tuple[int, int]:
+        if self.socket_fd is None or self.authority_fd is None:
+            raise RunError(
+                DISPLAY_UNAVAILABLE,
+                "a worker's display is bound from the descriptors its own "
+                "unit was checked by",
+            )
+        return self.socket_fd, self.authority_fd
 
 
 def display_argv(lease: DisplayLease, cookie_fd: int) -> list[str]:
@@ -443,14 +471,19 @@ def display_argv(lease: DisplayLease, cookie_fd: int) -> list[str]:
     reaches holds nothing (3B measured this; Decision 18). That is why
     `DISPLAY=:<N>` is enough: the X client libraries try the abstract address
     first and fall back to this path.
+
+    The socket is bound from the descriptor the acquire checked, through this
+    process's own `/proc`, so bubblewrap mounts that one socket however its
+    path answers by now.
     """
+    socket_fd, _ = lease._bound()
     number = lease.display
     socket_mount = f"{X11_DIR}/X{number}"
     return [
         "--dir",
         X11_DIR,
         "--bind",
-        str(lease.socket),
+        f"/proc/self/fd/{socket_fd}",
         socket_mount,
         "--ro-bind-data",
         str(cookie_fd),
@@ -467,17 +500,15 @@ def display_argv(lease: DisplayLease, cookie_fd: int) -> list[str]:
 def display_cookie_fd(lease: DisplayLease) -> int:
     """A descriptor holding this display's cookie, for the read-only mount.
 
-    The bytes are read from the authority file the display's own unit wrote
-    and reach no disk of romper's: bubblewrap copies them into the sandbox's
-    tmpfs and closes the descriptor before it execs, so the worker holds the
-    file and nothing else.
+    The bytes are read from the descriptor the acquire opened on the
+    authority file the display's own unit wrote, never from its path again,
+    and they reach no disk of romper's: bubblewrap copies them into the
+    sandbox's tmpfs and closes the descriptor before it execs, so the worker
+    holds the file and nothing else.
     """
+    _, authority_fd = lease._bound()
     try:
-        fd = os.open(lease.authority, os.O_RDONLY | os.O_NOFOLLOW)
-        try:
-            cookie = os.read(fd, MAX_COOKIE_BYTES + 1)
-        finally:
-            os.close(fd)
+        cookie = os.pread(authority_fd, MAX_COOKIE_BYTES + 1, 0)
     except OSError:
         raise RunError(
             DISPLAY_UNAVAILABLE, "a display cookie could not be read"
@@ -485,6 +516,16 @@ def display_cookie_fd(lease: DisplayLease) -> int:
     if not cookie or len(cookie) > MAX_COOKIE_BYTES:
         raise RunError(DISPLAY_UNAVAILABLE, "a display cookie is not one romper wrote")
     return _memfd_holding(cookie, "romper-run-xauth")
+
+
+def _leased_fds(display: "DisplayLease | None") -> tuple[int, ...]:
+    """The descriptors a launch with a screen inherits from its lease. Only
+    the socket is mounted from one: the cookie travels as a memfd of its own
+    bytes, as every credential does."""
+    if display is None:
+        return ()
+    socket_fd, _ = display._bound()
+    return (socket_fd,)
 
 
 def netns_argv(egress: WorkerEgress, keep_fds: Sequence[int]) -> list[str]:
@@ -681,6 +722,10 @@ def worker_argv(
     ]
     if launch.egress is not None:
         mounted = [worktree_fd, home_fd, auth_fd, resolv_fd, cookie_fd]
+        if display is not None:
+            # The socket is bound from this descriptor, so the helper that
+            # spawns bubblewrap has to keep it too.
+            mounted.append(display.socket_fd)
         if launch_command is not None:
             mounted.extend(launch_command.fds)
         inner = [
@@ -1166,7 +1211,10 @@ def start_worker(
             ),
             cwd=None,
             env={} if sandbox.scope is None else dict(HOST_LAUNCH_ENV),
-            pass_fds=(lock_fd, *opened, *inherited),
+            # The lease's own descriptor travels with the launch and is not
+            # one of `opened`: it belongs to the run, which closes it when its
+            # display is released.
+            pass_fds=(lock_fd, *opened, *inherited, *_leased_fds(display)),
         )
     finally:
         for fd in opened:
