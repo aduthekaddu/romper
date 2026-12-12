@@ -755,6 +755,16 @@ def test_agent_limit_verdict_passes_one_run_per_agent_and_a_waiting_second() -> 
     states = {"a": "running", "b": "queued", "c": "running"}
     agents = {"a": "codex", "b": "codex", "c": "claude"}
     assert agent_limit_verdict(states, agents, {"b": "agent_limit"})[0] is True
+    # The other agent's run finished while the second run of the first agent
+    # was still waiting, which is the same claim a moment later.
+    assert (
+        agent_limit_verdict(
+            {"a": "running", "b": "queued", "c": "completed"},
+            agents,
+            {"b": "agent_limit"},
+        )[0]
+        is True
+    )
 
 
 @pytest.mark.parametrize(
@@ -778,6 +788,26 @@ def test_agent_limit_verdict_passes_one_run_per_agent_and_a_waiting_second() -> 
             {"a": "codex", "b": "codex", "c": "claude"},
             {"b": "agent_limit"},
         ),
+        # The run of the other agent failed instead of starting, which is the
+        # shape this check used to pass: the limit held because one run never
+        # ran at all.
+        (
+            {"a": "running", "b": "queued", "c": "failed"},
+            {"a": "codex", "b": "codex", "c": "claude"},
+            {"b": "agent_limit"},
+        ),
+        (
+            {"a": "running", "b": "queued", "c": "interrupted"},
+            {"a": "codex", "b": "codex", "c": "claude"},
+            {"b": "agent_limit"},
+        ),
+        # One agent's runs only, so nothing says another agent could start.
+        (
+            {"a": "running", "b": "queued"},
+            {"a": "codex", "b": "codex"},
+            {"b": "agent_limit"},
+        ),
+        ({}, {}, {}),
     ],
 )
 def test_agent_limit_verdict_fails_what_it_must_not_accept(

@@ -1545,21 +1545,41 @@ def agent_limit_verdict(
 ) -> tuple[bool, str]:
     """6. With a per-agent limit of 1, a second run of one agent waits while a
     run of another agent starts, and the waiting run says which limit holds
-    it."""
+    it.
+
+    Every agent in the pair must have a run that reached a slot or finished
+    from one. A run that failed is not a run the limit let start, and a limit
+    that holds because the other agent's run never ran is no limit: that is
+    the shape this verdict is written to refuse."""
     by_agent: dict[str, list[str]] = {}
     for run, agent in agents.items():
         by_agent.setdefault(agent, []).append(run)
     active = {run for run, state in states.items() if state in SLOT_STATES}
+    ran = active | {run for run, state in states.items() if state == "completed"}
+    known = all(
+        state in SLOT_STATES or state in ("queued", "completed")
+        for state in states.values()
+    )
     one_each = all(len(active.intersection(runs)) <= 1 for runs in by_agent.values())
+    every_agent = all(bool(ran.intersection(runs)) for runs in by_agent.values())
     waiting = sorted(
         run
         for run in states
         if run not in active and blocked_by.get(run) == AGENT_LIMIT
     )
-    started = sorted(active)
-    return (one_each and bool(waiting) and bool(started)), (
-        f"active={len(started)} one-per-agent={one_each} "
-        f"waiting_on_agent_limit={len(waiting)}"
+    passed = (
+        bool(states)
+        and len(by_agent) > 1
+        and known
+        and one_each
+        and every_agent
+        and bool(waiting)
+    )
+    return passed, (
+        f"active={len(active)} ran={len(ran)} agents={len(by_agent)} "
+        f"one-per-agent={one_each} every_agent_ran={every_agent} "
+        f"waiting_on_agent_limit={len(waiting)} "
+        f"states={sorted(set(states.values()))}"
     )
 
 
@@ -2242,6 +2262,27 @@ def hold_run(proof: Proof, label: str, agent: str, *arguments: str) -> str:
     return run_id
 
 
+def scratch_run(proof: Proof, label: str, agent: str) -> str:
+    """One run of the scratch repository: its worker makes one small change
+    and ends, so the run completes with nothing stopping it. That is what the
+    queued run of the burst has to be, because a run the proof stops proves
+    only that it was stopped."""
+    code, created = create_run(
+        proof,
+        label,
+        "--repo",
+        "scratch",
+        "--agent",
+        agent,
+        "--prompt",
+        "complete one host run",
+    )
+    run_id = created.get("run_id")
+    if code != 0 or not isinstance(run_id, str):
+        raise HostError(f"{label} created no run: rc={code} {created.get('error')!r}")
+    return run_id
+
+
 def live_runs(rows: dict[str, dict[str, object]], mine: list[str]) -> list[str]:
     """12. Which of this proof's own runs are still active, out of the store's
     rows. A run of somebody else's is not this proof's to stop, and a run that
@@ -2516,9 +2557,22 @@ def check_3e_concurrency(
         return
     chosen = fixtures[:BURST_RUNS]
     started: list[str] = []
+    held: list[str] = []
     try:
-        for agent in chosen:
-            started.append(hold_run(proof, f"3e-burst-{agent}", agent))
+        # The runs that fill the limit hold until they are stopped. The one
+        # that has to wait for a slot is a run of the scratch repository, so
+        # once a slot frees it is claimed and completes with nothing of this
+        # proof touching it, which is the claim the plan makes of it.
+        for agent in chosen[:GLOBAL_CONCURRENCY]:
+            held.append(hold_run(proof, f"3e-burst-{agent}", agent))
+        started = [
+            *held,
+            scratch_run(
+                proof,
+                f"3e-burst-{chosen[GLOBAL_CONCURRENCY]}",
+                chosen[GLOBAL_CONCURRENCY],
+            ),
+        ]
         states, peak, rows = _settle_burst(host, "3e-burst", started)
         waiting = {run: _blocked_by(host, "3e-burst-show", run) for run in started}
         proof.check(
@@ -2564,7 +2618,24 @@ def check_3e_concurrency(
             if workspace["scope"]
         }
     finally:
-        stop_runs(proof, "3e-burst-stop", started, "the burst")
+        stop_runs(proof, "3e-burst-stop", held, "the burst's two live runs")
+    queued = [run for run in started if run not in held]
+    for index, run_id in enumerate(queued):
+        # Nothing stops this one: the stops above freed a slot, so the
+        # scheduler claims it and its worker ends on its own.
+        name = "6: the run that waited on the global limit then runs and completes"
+        try:
+            settled = wait_settled(host, f"3e-burst-queued-{index}", run_id)
+        except HostError as error:
+            proof.check(name, False, str(error))
+            continue
+        proof.check(
+            name,
+            str(settled.get("state")) == "completed"
+            and str(settled.get("snapshot_status")) == "verified",
+            f"state={settled.get('state')!r} "
+            f"snapshot={settled.get('snapshot_status')!r}",
+        )
     drained = {
         run: unit_state(host, f"3e-burst-drain-{run}", unit)
         for run, unit in scopes.items()
