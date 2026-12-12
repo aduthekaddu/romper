@@ -8,12 +8,13 @@ and the statements one read runs.
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 from test_runs_transitions import AT, PROMPT, _create, _store
 
-from romper.runs import RunError, RunsConfig, daemon
+from romper.runs import RunError, RunsConfig, daemon, usage
 from romper.runs import store as store_module
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.store import RunStore
@@ -78,6 +79,49 @@ def _payloads(runs: RunStore, run_id: str, event_type: str) -> list[dict[str, ob
         for event in runs.show_run(run_id)["events"]
         if event["type"] == event_type
     ]
+
+
+def test_daemon_only_sees_pending_usage_when_due(tmp_path: Path, monkeypatch) -> None:
+    now = datetime.fromisoformat(AT)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(store_module, "datetime", Clock)
+    layout, runs = _store(tmp_path)
+    run_id = "storeusageretry"
+    try:
+        turn_id = _running(runs, layout, run_id)
+        runs.record_turn_usage(
+            run_id=run_id,
+            turn_id=turn_id,
+            state="counting",
+            model="fixture",
+            counts=(1, 2, 3, 4),
+            created_at=AT,
+            event=None,
+        )
+        runs.settle_background_run(
+            run_id=run_id,
+            turn_id=turn_id,
+            revision_sha="1" * 40,
+            tree_sha="2" * 40,
+            finished_at=AT,
+        )
+        assert runs.read_daemon_work().usage_pending
+
+        event_id = usage.event_id(run_id, 1)
+        runs.start_usage_attempt(event_id=event_id, at=AT)
+        assert not runs.read_daemon_work().usage_pending
+
+        now = datetime.fromisoformat(usage.next_attempt(AT, 1))
+        assert runs.read_daemon_work().usage_pending
+        runs.mark_usage_delivered(event_id=event_id, at=usage.at(now))
+        assert not runs.read_daemon_work().usage_pending
+    finally:
+        layout.close()
 
 
 def test_one_control_read_finds_the_oldest_pending_steer(tmp_path: Path, monkeypatch):

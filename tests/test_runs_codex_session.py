@@ -9,6 +9,7 @@ reaping this session does reaches that worker's group alone.
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -16,6 +17,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_runs_store_reads import _running
+from test_runs_transitions import _store
 
 from romper.runs import RunError, codex
 from romper.runs.codex import (
@@ -248,6 +251,45 @@ def test_a_held_worker_polls_every_100_ms(monkeypatch) -> None:
         os.close(read_fd)
         os.close(write_fd)
     assert polls == pytest.approx([0.1, 0.2, 0.3])
+
+
+def test_a_held_turn_opens_one_store_connection_per_poll(
+    scripted_worker, tmp_path: Path, monkeypatch
+) -> None:
+    worker = scripted_worker(
+        [_send(_started()), _sleep(0.6), *(_send(frame) for frame in _completed())]
+    )
+    layout, runs = _store(tmp_path)
+    run_id = "heldworkerpoll"
+    original_connect = sqlite3.connect
+    connections = 0
+    polls = 0
+
+    def connect(*args, **kwargs):
+        nonlocal connections
+        connections += 1
+        return original_connect(*args, **kwargs)
+
+    def read_control():
+        nonlocal polls
+        polls += 1
+        return runs.read_control(run_id)
+
+    try:
+        _running(runs, layout, run_id)
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        outcome = worker.session.run_turn(
+            prompt="scripted prompt",
+            on_event=lambda *_: None,
+            read_control=read_control,
+            claim_steer=lambda seq: runs.claim_steer(run_id=run_id, seq=seq),
+        )
+    finally:
+        layout.close()
+
+    assert outcome is TurnOutcome.COMPLETED
+    assert polls >= 2
+    assert connections == polls
 
 
 def test_a_reporting_worker_runs_past_the_idle_bound(scripted_worker) -> None:
