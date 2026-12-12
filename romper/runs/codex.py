@@ -760,6 +760,8 @@ class CodexSession:
         that does not end the turn within the grace is left for the caller to
         stop, with `escalated` set. Returns how the turn ended: the timeout
         when the driver decided it, else the worker's own report.
+        During cancellation, a `store_unavailable` control read waits for the
+        next poll. The settle reads the stored control state again.
 
         `idle_timeout` is how long the worker may say nothing before its turn
         fails `worker_timeout`. It bounds one read, not the whole turn:
@@ -819,7 +821,11 @@ class CodexSession:
             egress_poll()
             steer_seq = None
             if read_control is not None and operator_control is not Control.STOP:
-                operator_control, steer_seq = read_control()
+                try:
+                    operator_control, steer_seq = read_control()
+                except RunError as error:
+                    if not cancel_wanted or error.code != "store_unavailable":
+                        raise
             if cancel_wanted:
                 return False
             timed_out = turn_timed_out(started, turn_timeout)

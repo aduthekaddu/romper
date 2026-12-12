@@ -69,6 +69,7 @@ SETTLED_TURN_STATES = frozenset(TurnState) - frozenset(
 SCHEMA_VERSION = 2
 # The turn columns that hold what this turn has cost, in the ledger's order.
 USAGE_COUNT_COLUMNS = tuple(f"usage_{field}" for field in COUNT_FIELDS)
+USAGE_DUE_SQL = "state = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 EVENTS_DEFAULT_LIMIT = 100
 EVENTS_MAX_LIMIT = 1000
@@ -1833,7 +1834,12 @@ class RunStore:
             pass
 
     def read_daemon_work(self) -> DaemonWork:
-        """Read the work the daemon may have to do in one short snapshot."""
+        """Read the work the daemon may have to do in one short snapshot.
+
+        Reading the scrub flag takes no write lock. A write lock on every
+        daemon poll could wait on a create that holds the lock while it probes
+        the daemon. If the wait times out, the daemon exits with a store error.
+        """
         try:
             with self._read_conn() as conn:
                 queued = conn.execute(
@@ -1841,8 +1847,8 @@ class RunStore:
                 ).fetchall()
                 maintenance = conn.execute(
                     "SELECT COALESCE((SELECT pending FROM store_scrub WHERE id = 1), 0), "
-                    "EXISTS(SELECT 1 FROM usage_outbox WHERE state = ?)",
-                    (usage.PENDING,),
+                    f"EXISTS(SELECT 1 FROM usage_outbox WHERE {USAGE_DUE_SQL})",
+                    (usage.PENDING, usage.at(datetime.now(UTC))),
                 ).fetchone()
         except sqlite3.Error:
             raise RunError(
@@ -2426,15 +2432,13 @@ class RunStore:
 
     def read_due_usage(self, *, at: str, limit: int) -> list[usage.OutboxRow]:
         """The outbox rows the ledger is owed and may be sent now, oldest
-        first. The flag is read, not written, so a pass that has nothing to do
-        takes no write lock, as the scrub step does not."""
+        first. A pass with nothing to send takes no write lock."""
         try:
             with self._read_conn() as conn:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM usage_outbox
-                    WHERE state = ?
-                      AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                    WHERE {USAGE_DUE_SQL}
                     ORDER BY rowid LIMIT ?
                     """,
                     (usage.PENDING, at, limit),

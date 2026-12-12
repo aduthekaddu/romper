@@ -262,34 +262,40 @@ def test_a_held_turn_opens_one_store_connection_per_poll(
     layout, runs = _store(tmp_path)
     run_id = "heldworkerpoll"
     original_connect = sqlite3.connect
+    original_read_frame = worker.session.reader.read_frame
     connections = 0
-    polls = 0
+    connections_per_poll: list[int] = []
 
     def connect(*args, **kwargs):
         nonlocal connections
         connections += 1
         return original_connect(*args, **kwargs)
 
-    def read_control():
-        nonlocal polls
-        polls += 1
-        return runs.read_control(run_id)
+    def read_frame(deadline, *, on_poll):
+        def count_poll():
+            before = connections
+            result = on_poll()
+            connections_per_poll.append(connections - before)
+            return result
+
+        return original_read_frame(deadline, on_poll=count_poll)
 
     try:
         _running(runs, layout, run_id)
         monkeypatch.setattr(sqlite3, "connect", connect)
+        monkeypatch.setattr(worker.session.reader, "read_frame", read_frame)
         outcome = worker.session.run_turn(
             prompt="scripted prompt",
             on_event=lambda *_: None,
-            read_control=read_control,
+            read_control=lambda: runs.read_control(run_id),
             claim_steer=lambda seq: runs.claim_steer(run_id=run_id, seq=seq),
         )
     finally:
         layout.close()
 
     assert outcome is TurnOutcome.COMPLETED
-    assert polls >= 2
-    assert connections == polls
+    assert len(connections_per_poll) >= 2
+    assert set(connections_per_poll) == {1}, connections_per_poll
 
 
 def test_a_reporting_worker_runs_past_the_idle_bound(scripted_worker) -> None:
