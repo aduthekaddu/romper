@@ -65,6 +65,13 @@ TRANSCRIPT_SECONDS = 10.0
 # A tick a test moves out of the way, to prove a frame came from the wakeup
 # and not from the next poll.
 SLOW_TICK_SECONDS = 30.0
+# How late a test makes the service's loop give a ticket back, to show that a
+# reader on another thread waits for it. Long enough that no scheduling can
+# hide it, short enough to cost the suite nothing.
+LATE_RELEASE_SECONDS = 0.2
+# How long a test waits for the registry to empty. It is well past the delay
+# above, so only a ticket that is never given back runs it out.
+TICKET_SECONDS = 5.0
 # One synthetic event's payload, and how many of them fill every buffer
 # between the server and a client that reads nothing.
 BIG_PAYLOAD_BYTES = 64 * 1024
@@ -310,6 +317,21 @@ def _rewrite_record(path: Path, **changes: object) -> None:
     with a scope or a repository taken away."""
     record = json.loads(path.read_text(encoding="utf-8"))
     path.write_text(json.dumps({**record, **changes}) + "\n", encoding="utf-8")
+
+
+def _no_open_streams(timeout: float = TICKET_SECONDS) -> None:
+    """Every stream gave its ticket back, read from the test's own thread.
+
+    The release is the last thing a stream does, in its `finally`, on the
+    service's loop thread; the client's read returns on this one. Reading the
+    registry straight after a read is therefore reading across threads with
+    nothing between them, so this waits. A ticket that is never given back
+    still fails, which is the leak the count is there to catch.
+    """
+    deadline = time.monotonic() + timeout
+    while (open_now := wakeup.open_streams()) > 0:
+        assert time.monotonic() < deadline, f"{open_now} stream kept its ticket"
+        time.sleep(0.01)
 
 
 def test_sse_delivers_every_event_once_in_seq_order(rest: RestService) -> None:
@@ -759,7 +781,41 @@ def test_a_stream_opened_while_the_service_stops_ends_at_once(
     assert [(frame.event, frame.data) for frame in frames] == [
         (END_EVENT, {"reason": REASON_SHUTTING_DOWN})
     ]
-    assert wakeup.open_streams() == 0
+    _no_open_streams()
+
+
+def test_a_stream_gives_its_ticket_back_when_its_loop_releases_it_late(
+    rest: RestService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ticket is given back by the service's own loop, after the client has
+    its last byte.
+
+    The release runs in the stream's `finally`, on the loop's thread, while the
+    client's read returns on another. Measured on an idle host the release wins
+    by one to three milliseconds, which is no order at all: a loaded host can
+    hand the reader the count first. A test that reads the registry straight
+    after a read is therefore reading a number the loop has not finished with.
+    Here the loop is late on purpose, so the read that follows has to wait for
+    it, and a ticket that never comes back still fails.
+    """
+    run_id = str(_completed_run(rest.env, "SYNTHETIC-SSE-LATE-RELEASE")["run_id"])
+    bearer = rest.bearer()
+    released = wakeup.release
+
+    def late(ticket: wakeup.Ticket) -> None:
+        time.sleep(LATE_RELEASE_SECONDS)
+        released(ticket)
+
+    monkeypatch.setattr("romper.runs.sse.release", late)
+
+    close_open_streams()
+
+    frames = _frames(_transcript(rest, run_id, bearer).text)
+
+    assert [(frame.event, frame.data) for frame in frames] == [
+        (END_EVENT, {"reason": REASON_SHUTTING_DOWN})
+    ]
+    _no_open_streams()
 
 
 def test_a_stream_needs_the_read_scope_and_the_run_repo(rest: RestService) -> None:

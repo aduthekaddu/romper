@@ -1,4 +1,7 @@
+import os
 import sqlite3
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -557,3 +560,145 @@ def test_database_recreation_preserves_directory_group_and_reader_mode(tmp_path)
 def test_machine_names_cannot_escape_the_ledger(tmp_path, machine):
     with pytest.raises(ValueError):
         Ledger(tmp_path / "usage.db").ingest(machine, batch())
+
+
+def test_a_write_restores_the_ledger_reader_mode(tmp_path):
+    ledger = Ledger(tmp_path / "usage.db")
+    ledger.ingest("host", batch(record()))
+    ledger.path.chmod(0o600)
+    ledger.set_plan("claude", Decimal(20))
+    assert ledger.path.stat().st_mode & 0o777 == 0o640
+
+
+@pytest.mark.parametrize("entry", ["fifo", "directory", "symlink", "other-owner"])
+def test_a_write_refuses_a_ledger_that_is_not_its_own_regular_file(
+    tmp_path, monkeypatch, entry
+):
+    path = tmp_path / "usage.db"
+    if entry == "fifo":
+        os.mkfifo(path)
+    elif entry == "directory":
+        path.mkdir()
+    elif entry == "symlink":
+        Ledger(tmp_path / "target.db").ingest("host", batch(record()))
+        path.symlink_to(tmp_path / "target.db")
+    else:
+        Ledger(path).ingest("host", batch(record()))
+        owner = os.geteuid()
+        monkeypatch.setattr(os, "geteuid", lambda: owner + 1)
+    with pytest.raises(ValueError):
+        Ledger(path).set_plan("claude", Decimal(20))
+
+
+# Another process's write, such as the host timer's refresh: it takes the write
+# lock, then commits, waiting up to 60 s for live reads to end.
+_WRITE = (
+    "import sqlite3, sys\n"
+    "conn = sqlite3.connect(sys.argv[1], timeout=60, isolation_level=None)\n"
+    "conn.execute('BEGIN IMMEDIATE')\n"
+    "conn.execute(\"INSERT INTO plans VALUES ('codex', '20')\")\n"
+    "print('locked', flush=True)\n"
+    "conn.execute('COMMIT')\n"
+)
+
+
+def test_a_ledger_write_keeps_the_lock_a_live_read_holds(tmp_path):
+    """The web server runs a report and a sync's ingest in one process. Closing
+    a descriptor on the ledger drops every lock this process holds on it,
+    including the live report's, so another process's pending write could
+    commit under that report, and the report's later reads would see it (#79)."""
+    ledger = Ledger(tmp_path / "usage.db")
+    ledger.ingest("host", batch(record()))
+    with ledger._connection() as held:
+        held.execute("SELECT count(*) FROM coverage").fetchone()
+        writer = subprocess.Popen(
+            [sys.executable, "-c", _WRITE, str(ledger.path)],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert writer.stdout.readline() == "locked\n"
+            # The ingest waits for the live read and gives up after 10 s.
+            with pytest.raises(sqlite3.OperationalError):
+                ledger.ingest("host", batch(record("second")))
+            assert held.execute("SELECT count(*) FROM plans").fetchone()[0] == 0
+        except BaseException:
+            writer.kill()
+            writer.wait()
+            raise
+    assert writer.wait(timeout=60) == 0
+    assert ledger.report(now=NOW, agent="codex")["value"][0]["monthly_usd"] == "20"
+
+
+def _own_locks(path: Path) -> list[str]:
+    """This process's POSIX record locks on the file at path, from /proc/locks."""
+    inode = f":{os.stat(path).st_ino}"
+    pid = str(os.getpid())
+    lines = Path("/proc/locks").read_text().splitlines()
+    return [
+        line
+        for line in lines
+        if pid in line.split() and any(f.endswith(inode) for f in line.split())
+    ]
+
+
+def test_the_first_ledger_write_keeps_a_lock_taken_as_the_file_appears(
+    tmp_path, monkeypatch
+):
+    """Closing a descriptor on the ledger drops the locks of every live
+    connection in this process, and the first write creates the file. A live
+    read can take its lock the moment the file appears, so the new file must
+    reach its path with no descriptor of this process open on it (#79)."""
+    ledger = Ledger(tmp_path / "usage.db")
+    live = []
+    survived = []
+    real_open, real_link, real_connect = os.open, os.link, sqlite3.connect
+
+    def read_the_ledger():
+        read = real_connect(ledger.path, timeout=0)
+        read.execute("BEGIN")
+        read.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        live.append(read)
+        assert _own_locks(ledger.path), "the live read took no lock"
+
+    def is_the_ledger(value):
+        return isinstance(value, str | Path) and Path(value) == ledger.path
+
+    def watched_open(path, *arguments, **keywords):
+        descriptor = real_open(path, *arguments, **keywords)
+        if is_the_ledger(path) and not live:
+            read_the_ledger()
+        return descriptor
+
+    def watched_link(source, target, *arguments, **keywords):
+        real_link(source, target, *arguments, **keywords)
+        if is_the_ledger(target) and not live:
+            read_the_ledger()
+
+    def watched_connect(*arguments, **keywords):
+        # The write opens the ledger: its file check is over. The live read
+        # must still hold its lock here, and then ends so the write can commit.
+        if live and not survived:
+            survived.append(_own_locks(ledger.path))
+            live.pop().close()
+        return real_connect(*arguments, **keywords)
+
+    monkeypatch.setattr(os, "open", watched_open)
+    monkeypatch.setattr(os, "link", watched_link)
+    monkeypatch.setattr(sqlite3, "connect", watched_connect)
+    try:
+        assert ledger.ingest("host", batch(record()))["inserted"] == 1
+    finally:
+        for read in live:
+            read.close()
+    assert survived and survived[0], "the write dropped the live read's lock"
+
+
+def test_a_write_leaves_no_staged_file_beside_the_ledger(tmp_path):
+    """A new ledger is staged under a temporary name in its own directory. The
+    name is gone whether the write published it or an existing ledger won."""
+    ledger = Ledger(tmp_path / "usage.db")
+    ledger.ingest("host", batch(record()))
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["usage.db"]
+    ledger.set_plan("claude", Decimal(20))
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["usage.db"]

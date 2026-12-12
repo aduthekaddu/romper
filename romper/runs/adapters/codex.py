@@ -80,6 +80,15 @@ PROBE_EXIT_GRACE_SECONDS = 2.0
 PROBE_LOGIN_ID = 2
 ACCOUNT_READ_ID = 3
 MAX_ERROR_CODE = 2**31
+# What `account/read` names when the agent has read a stored account login:
+# which account it is, and where that account's turns are routed. Both came
+# back from the pinned 0.163.0 on HOST (C18 Tier 2A, 2026-12-12), and
+# `chatgptAccountId` is the field the pin's own token refresh marks required.
+# An account the agent cannot name, or cannot route to, is a login this root
+# cannot run a turn with, so readiness says so instead of reading as ready.
+# The plan type is left out on purpose: the pin marks its own plan field
+# nullable.
+ACCOUNT_READ_REQUIRED = (("account", "type"), ("workspaceRouting", "chatgptAccountId"))
 CLIENT_INFO = {"name": "romper", "version": "0.1.0"}
 # A steer's request id is this plus its seq, so its reply names the steer.
 STEER_ID_BASE = 1000
@@ -1239,17 +1248,35 @@ def _run_handshake(
             named = account.get("account")
             # An account naming nothing is an agent that read no account: the
             # reply has the shape and says nothing, which is not an answer.
-            # The fields inside it are the pin's to name, and the pinned
-            # protocol file carries no `account/*` method yet (C16).
             if not isinstance(named, dict) or not named:
                 raise RunError(
                     "worker_protocol_error", "the agent named no account it reads"
                 )
+            if account_kind:
+                _check_account_read(account)
         finally:
             if reader is not None:
                 reader.close()
             _end_probe(proc)
     return ProbeResult.VERIFIED
+
+
+def _check_account_read(account: dict[str, object]) -> None:
+    """Refuse an `account/read` that leaves out a field a stored account login
+    comes back with.
+
+    Only the names are read; what they hold is the account's own and reaches
+    no reason, no log and no caller. A missing field is named, because the
+    name is the protocol's, not the account's.
+    """
+    for table, field in ACCOUNT_READ_REQUIRED:
+        held = account.get(table)
+        value = held.get(field) if isinstance(held, dict) else None
+        if not isinstance(value, str) or not value:
+            raise RunError(
+                "worker_protocol_error",
+                f"the account the agent read names no {table}.{field}",
+            )
 
 
 def _probe_launch(

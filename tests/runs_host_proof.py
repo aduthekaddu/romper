@@ -326,12 +326,21 @@ def service_listener_verdict(
     tailnet too."""
     reserved = [line for line in listeners if line.endswith(f":{RUN_RESERVED_PORT}")]
     published = [line for line in listeners if line.endswith(f":{RUN_PUBLISHED_PORT}")]
-    off_tailnet = [
-        line
-        for line in published
-        # "tcp ADDRESS:PORT", with an IPv6 address written in brackets.
-        if line.split(" ", 1)[1].rpartition(":")[0].strip("[]") not in tailnet
-    ]
+
+    def address(line: str) -> str:
+        """The address of one `ss` line: "tcp ADDRESS:PORT", with an IPv6
+        address written in brackets and, for a socket bound to one interface,
+        that interface after the address. The address is the claim; the
+        interface beside it is not a second address.
+
+        The interface comes off first, because `ss` writes it after the
+        closing bracket, and the brackets after that, so either spelling
+        leaves the address alone. This is the order the Serve socket filter in
+        `tests/mcp_smoke.py` already reads.
+        """
+        return line.split(" ", 1)[1].rpartition(":")[0].split("%", 1)[0].strip("[]")
+
+    off_tailnet = [line for line in published if address(line) not in tailnet]
     passed = not reserved and bool(published) and not off_tailnet
     return passed, (
         f"reserved={len(reserved)} published={len(published)} "
