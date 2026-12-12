@@ -44,6 +44,7 @@ from romper.runs import (
     Transport,
     artifacts,
     driver,
+    operations,
 )
 from romper.runs import _run_capture as run_capture
 from romper.runs.adapters import codex
@@ -1135,6 +1136,59 @@ def test_recording_artifact_fetch_is_409_until_it_completes(rest) -> None:
     assert unknown.json()["error"] == "artifact_not_found", unknown.text
     bad = rest.get(f"/v1/runs/{run_id}/artifacts/not-an-id", reader)
     assert bad.status_code == 400, bad.text
+
+
+def test_the_bytes_come_from_the_file_the_fetch_verified(
+    rest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fetch reads the file it checked, not a name it checked once.
+
+    The checks are what hold a client to the run's own artifacts directory: a
+    regular file, no symlink anywhere on the way, the trusted user's own, with
+    nothing of it readable by another account. Before this, the fetch closed
+    that descriptor and handed back a path for the surface to open again, so
+    whatever answered to the name at the second open was served instead.
+    """
+    from test_runs_resume_e2e import _completed_run
+
+    from romper.runs.tokens import SCOPE_READ
+
+    run_id = str(_completed_run(rest.env, "SYNTHETIC-ARTIFACT-FD")["run_id"])
+    planted = _plant_artifact(rest.env, run_id, state=artifacts.STATE_COMPLETE)
+    layout = RunsLayout.local(rest.env.local_root)
+    try:
+        path = artifacts.artifacts_dir(layout, run_id) / str(planted["name"])
+    finally:
+        layout.close()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.write_bytes(b"not this run's artifact")
+
+    # The gate between the two steps: every fetch is given its file, and then
+    # the name it came from is taken over by a link out of the directory,
+    # which is what a swap between the check and the read would leave.
+    verified = operations.read_artifact_file
+
+    def swap_after_the_check(*args, **kwargs):
+        fetched = verified(*args, **kwargs)
+        path.unlink()
+        path.symlink_to(elsewhere)
+        return fetched
+
+    monkeypatch.setattr(operations, "read_artifact_file", swap_after_the_check)
+
+    reader = rest.bearer("artifact-fd", scopes=(SCOPE_READ,), repos=("scratch",))
+    served = rest.get(f"/v1/runs/{run_id}/artifacts/{planted['artifact_id']}", reader)
+    assert served.status_code == 200, served.text
+    assert served.content == planted["body"]
+    assert hashlib.sha256(served.content).hexdigest() == planted["sha256"]
+
+    # The CLI copies the same bytes out, through the same one read.
+    path.unlink()
+    path.symlink_to(elsewhere)
+    out = tmp_path / "out"
+    out.mkdir()
+    rest.cli_json("artifacts", run_id, "--out", str(out))
+    assert [one.read_bytes() for one in sorted(out.iterdir())] == [planted["body"]]
 
 
 def test_the_cli_lists_a_run_s_artifacts_and_writes_the_bytes_out(
