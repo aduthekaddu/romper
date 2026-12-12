@@ -209,8 +209,9 @@ def agent_reports(
     """Every agent's readiness, probed once.
 
     Each call probes: there is no cache, so the answer is about the root as it
-    stands. The command line can render the reports as text. Remote callers
-    use `read_agents` for their JSON form.
+    stands. The command line renders the reports as text and a remote caller
+    gets `read_agents`, which is their JSON form; both carry a missing
+    prerequisite as its code alone.
     """
     authorize(caller, RunAction.AGENTS, None)
     return readiness.report(

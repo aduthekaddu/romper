@@ -173,7 +173,14 @@ class AgentReport:
         return {key: value for key, value in row.items() if key in AGENT_FIELDS}
 
     def lines(self) -> list[str]:
-        """The same fields and reason codes for an operator's terminal."""
+        """The same answer for an operator's terminal: the headline, what the
+        worker can do, its share of the limits, the checks that passed, and the
+        code of each prerequisite that is missing.
+
+        The code is all a reason publishes. A reason's sentence is internal
+        text: it is built from whatever error the check hit, so it can name a
+        file, a uid or this host, and a worker's own refusal can reach it. The
+        code names the check to fix; the settings name the file."""
         words = capability_words(self.capabilities)
         slots = self.concurrency
         return [
@@ -578,14 +585,14 @@ def _check_file_digest(file: PinnedFile) -> None:
     except OSError as error:
         raise RunError(
             "binary_mismatch",
-            f"the pinned agent file {file.path} cannot be read ({error.strerror})",
+            f"the pinned agent file cannot be read ({error.strerror})",
         ) from None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BINARY_BYTES:
             raise RunError(
                 "binary_mismatch",
-                f"the pinned agent file {file.path} must be a regular file "
+                "the pinned agent file must be a regular file "
                 f"of at most {MAX_BINARY_BYTES} bytes",
             )
         digest = launcher.pinned_digest(fd, byte_limit=MAX_BINARY_BYTES)
@@ -594,7 +601,7 @@ def _check_file_digest(file: PinnedFile) -> None:
     if not hmac.compare_digest(digest, file.sha256):
         raise RunError(
             "binary_mismatch",
-            f"the file at {file.path} is not the one this root pins, so "
+            "the pinned agent file is not the one this root pins, so "
             "romper will not run it",
         )
 
