@@ -1376,9 +1376,13 @@ def test_the_bytes_come_from_the_file_the_fetch_verified(
     regular file, no symlink anywhere on the way, the trusted user's own, with
     nothing of it readable by any other account. Before this, the fetch closed
     that descriptor and handed back a path for the surface to open again, so
-    whatever answered to the name at the second open was served instead. The
-    route is the surface under test here, because `--out` runs in its own
-    process; both read the one file the fetch opened.
+    whatever answered to the name at the second open was served instead.
+
+    The swap lands the moment the checked handle comes back, which is the
+    earliest point anything downstream could open that name again: it holds
+    the size the fetch reports and the bytes the route sends to the one open
+    file, not only the route. The route is the surface under test, because
+    `--out` runs in its own process; both read the file the fetch opened.
     """
     from test_runs_resume_e2e import _completed_run
 
@@ -1394,18 +1398,18 @@ def test_the_bytes_come_from_the_file_the_fetch_verified(
     elsewhere = tmp_path / "elsewhere"
     elsewhere.write_bytes(b"not this run's artifact")
 
-    # The gate between the two steps: every fetch is given its file, and then
-    # the name it came from is taken over by a link out of the directory,
-    # which is what a swap between the check and the read would leave.
-    verified = operations.read_artifact_file
+    # The gate between the two steps: the fetch is given the file it checked,
+    # and the name it came from is then taken over by a link out of the
+    # directory, which is what a swap between the check and the read leaves.
+    verified = operations.open_artifact_file
 
     def swap_after_the_check(*args, **kwargs):
-        fetched = verified(*args, **kwargs)
+        handle = verified(*args, **kwargs)
         path.unlink()
         path.symlink_to(elsewhere)
-        return fetched
+        return handle
 
-    monkeypatch.setattr(operations, "read_artifact_file", swap_after_the_check)
+    monkeypatch.setattr(operations, "open_artifact_file", swap_after_the_check)
 
     reader = rest.bearer("artifact-fd", scopes=(SCOPE_READ,), repos=("scratch",))
     served = rest.get(f"/v1/runs/{run_id}/artifacts/{planted['artifact_id']}", reader)
