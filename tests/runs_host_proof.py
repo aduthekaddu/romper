@@ -247,6 +247,20 @@ RUNS_PACKAGES = ("bubblewrap", "slirp4netns", "libslirp0", "git", "libatomic1")
 # What the scheduler tells a queued run it waits on.
 GLOBAL_LIMIT = "global_limit"
 AGENT_LIMIT = "agent_limit"
+# What `systemctl is-active` prints for one unit. Measured on this host: a
+# running unit answers `active`, and a unit systemd has never heard of answers
+# `inactive`. Older systemd answers `unknown` for that one, which is the same
+# fact. A readback that answers anything else, or nothing at all, has not read
+# the unit, and a check that needs its state says so instead of counting it.
+SYSTEMCTL_STATES = (
+    "active",
+    "reloading",
+    "inactive",
+    "failed",
+    "activating",
+    "deactivating",
+    "unknown",
+)
 # The states a run holds a slot in, as the scheduler counts them.
 SLOT_STATES = ("starting", "running", "stopping")
 # The states a turn is not finished in, as the transition table names them.
@@ -1878,7 +1892,13 @@ def recovery_verdict(
     are gone, and each run's snapshot store holds a revision that git itself
     verifies. The store is read with git rather than through the run's own
     `snapshot_status`, because that field is written by the code the restart is
-    being read for."""
+    being read for.
+
+    The scopes have to be read back completely: one answer for each run that
+    was live, and each answer one of the states `systemctl is-active` really
+    prints. A run whose scope was never named, and a readback that answered
+    nothing, each leave no live scope to count, so without this the claim
+    passes on a drainage nothing was read of."""
     settled = sorted(run for run, state in states.items() if state == "interrupted")
     verified = sorted(
         run
@@ -1886,16 +1906,20 @@ def recovery_verdict(
         if refs.get("fsck") == "fsck-clean"
         and len(str(refs.get("revision_sha") or "")) == 40
     )
+    unread = sorted(
+        run for run in states if scopes.get(run, "") not in SYSTEMCTL_STATES
+    )
     drained = sorted(run for run, state in scopes.items() if is_active(state))
     passed = (
         bool(states)
         and len(settled) == len(states)
         and len(verified) == len(states)
+        and not unread
         and not drained
     )
     return passed, (
         f"interrupted={len(settled)}/{len(states)} verified={len(verified)} "
-        f"live_scopes={len(drained)}"
+        f"unread_scopes={unread} live_scopes={len(drained)}"
     )
 
 
@@ -1937,7 +1961,7 @@ def _unread(value: object) -> bool:
             or any(_unread(item) for item in value.values())
         )
     if isinstance(value, str):
-        return value in ("", "curl-failed", "no-tailnet-door", "not-loaded")
+        return value in ("", "curl-failed", "no-tailnet-door")
     if isinstance(value, list):
         return not value
     return value is None
@@ -2154,20 +2178,38 @@ for name in names:
 print(json.dumps(rows))
 """
 
+# Every name in the unit directory, each read the way it exists: a unit file
+# by the digest of its contents, an alias or an enablement symlink by what it
+# points at, and a `.wants` or `.requires` directory by its own entries, one
+# level down, so an edited enablement is a change this sees. A template file
+# is a file like any other here, and nothing in this readback asks systemd
+# what is loaded: a template, an alias and a `.wants` directory are not units
+# systemd loads under those names.
 UNIT_DIGESTS = """
 import hashlib, json, os, stat
-out = {{}}
 root = {path!r}
-for name in sorted(os.listdir(root)):
-    path = os.path.join(root, name)
+
+
+def read(path):
     info = os.lstat(path)
     if stat.S_ISLNK(info.st_mode):
-        out[name] = "link:" + os.readlink(path)
-    elif stat.S_ISREG(info.st_mode):
+        return "link:" + os.readlink(path)
+    if stat.S_ISREG(info.st_mode):
         with open(path, "rb") as handle:
-            out[name] = hashlib.sha256(handle.read()).hexdigest()
-    else:
-        out[name] = "dir" if stat.S_ISDIR(info.st_mode) else "other"
+            return hashlib.sha256(handle.read()).hexdigest()
+    if stat.S_ISDIR(info.st_mode):
+        return "dir"
+    return "other"
+
+
+out = {{}}
+for name in sorted(os.listdir(root)):
+    path = os.path.join(root, name)
+    out[name] = read(path)
+    if out[name] != "dir":
+        continue
+    for child in sorted(os.listdir(path)):
+        out[name + "/" + child] = read(os.path.join(path, child))
 print(json.dumps(out))
 """
 
@@ -2310,6 +2352,27 @@ def unit_digests(host: Host, label: str) -> dict[str, str]:
     if not isinstance(answer, dict):
         raise HostError(f"{UNIT_DIR} could not be read: {answer}")
     return {str(name): str(digest) for name, digest in answer.items()}
+
+
+def unit_snapshot(host: Host, label: str) -> dict[str, object]:
+    """Romper's unit directory, for the comparison of before and after: every
+    name in it read the way it exists, and the loaded state of each unit
+    systemd has loaded under one of those names.
+
+    The two are read apart because they answer different questions. A template
+    file, an alias symlink, a `.wants` directory and a unit file nobody
+    started are all names systemd lists no loaded unit for, and a state read
+    for each name made a field nothing was read from out of every one of them:
+    measured on this serving host, 35 of the 49 names in `/etc/systemd/system`
+    are absent from `systemctl list-units --all`, and the comparison answered
+    `unread=['unit_states']` on a host nothing had changed. A unit that stops
+    is still a change, by its state or by losing its entry."""
+    units = unit_digests(host, f"{label}-units")
+    states = unit_states(host, f"{label}-unit-states")
+    return {
+        "units": units,
+        "unit_states": {name: state for name, state in states.items() if name in units},
+    }
 
 
 def unit_states(host: Host, label: str) -> dict[str, str]:
@@ -3479,8 +3542,10 @@ def check_3e_recovery(
         for index, run_id in enumerate(started):
             wait_held(host, f"3e-recovery-held-{index}", run_id)
             turns = turn_rows(host, f"3e-recovery-turns-{index}", run_id)
-            if turns:
-                scopes[run_id] = str(turns[-1].get("scope_unit"))
+            # Every run that was live gets an entry, so the drainage readback
+            # names each of them. A held worker whose turn named no scope is
+            # a scope this proof cannot read, not a scope that has drained.
+            scopes[run_id] = str(turns[-1].get("scope_unit") or "") if turns else ""
         rows = run_rows(host, "3e-recovery-rows")
         display = rows.get(str(gui_run), {}).get("display")
         before_displays = dir_names(
@@ -3516,8 +3581,10 @@ def check_3e_recovery(
                 )
             except HostError as error:
                 snapshots[run_id] = {"fsck": str(error), "revision_sha": ""}
+        # A scope with no name is not asked after: `systemctl is-active ''`
+        # reads nothing, and the verdict calls a run with no answer unread.
         live = {
-            run: unit_state(host, f"3e-recovery-scope-{run}", unit)
+            run: unit_state(host, f"3e-recovery-scope-{run}", unit) if unit else ""
             for run, unit in scopes.items()
         }
         recorders = (
@@ -3543,9 +3610,13 @@ def check_3e_recovery(
         else:
             # A GUI run that recorded nothing is a recorder regression, which
             # is the thing this claim exists to catch, so a missing row fails.
+            # The unit's state has to be one systemd printed: an artifact row
+            # that named no unit is a state nothing was read from, and `not
+            # active` is true of that as much as of a recorder that is gone.
             proof.check(
                 RECOVERY_CLAIMS[1],
                 bool(recorders)
+                and recorder in SYSTEMCTL_STATES
                 and not is_active(recorder)
                 and artifact_state == "failed",
                 f"rows={len(recorders)} recorder={recorder!r} "
@@ -3615,13 +3686,11 @@ def _preserved(host: Host, label: str) -> dict[str, object]:
     listening socket, the contents and the active state of every unit in
     romper's unit directory, the packages installed and the packages romper
     recorded as its own, the Serve configuration, the firewall's own tables,
-    what the two tailnet doors answer, and the desktop's display."""
-    units = unit_digests(host, f"{label}-units")
-    states = unit_states(host, f"{label}-unit-states")
+    what the two tailnet doors answer, and the desktop's display. The unit
+    directory is `unit_snapshot`'s two fields."""
     return {
         "listeners": listeners(host, f"{label}-listeners"),
-        "units": units,
-        "unit_states": {name: states.get(name, "not-loaded") for name in units},
+        **unit_snapshot(host, label),
         "packages": sorted(installed_packages(host, f"{label}-dpkg")),
         "recorded_packages": sorted(
             ledger_lines(host, f"{label}-packages", PACKAGE_LEDGER)

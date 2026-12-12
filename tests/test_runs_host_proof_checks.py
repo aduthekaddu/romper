@@ -86,7 +86,9 @@ from runs_host_proof import (
     service_listener_verdict,
     split_cli_output,
     stop_verdict,
+    unit_digests,
     unit_recorded_verdict,
+    unit_snapshot,
     untouched_verdict,
     usage_rows_verdict,
     version_verdict,
@@ -1702,6 +1704,31 @@ def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
             {"a": "active", "b": "inactive"},
             {"a": git_refs(), "b": git_refs()},
         ),
+        # A drainage nothing was read of: no scope map at all, one run's scope
+        # missing from it, a run whose turn named no scope to ask after, and
+        # an answer that is no state systemd prints. None of these has a live
+        # scope in it, so each of them passed before the readback had to be
+        # complete.
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {},
+            {"a": git_refs(), "b": git_refs()},
+        ),
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {"a": "inactive"},
+            {"a": git_refs(), "b": git_refs()},
+        ),
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {"a": "inactive", "b": ""},
+            {"a": git_refs(), "b": git_refs()},
+        ),
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {"a": "inactive", "b": "no unit"},
+            {"a": git_refs(), "b": git_refs()},
+        ),
         ({}, {}, {}),
     ],
 )
@@ -1711,6 +1738,116 @@ def test_recovery_verdict_fails_what_it_must_not_accept(
     snapshots: dict[str, dict[str, object]],
 ) -> None:
     assert recovery_verdict(states, scopes, snapshots)[0] is False
+
+
+class RecoveryHost(Host):
+    """The host step 9 drives, answering by the label of each call. `scoped`
+    says which runs have a turn that names a scope unit, which is what the
+    drainage readback can be read of."""
+
+    def __init__(self, out: Path, *, scoped: tuple[str, ...]) -> None:
+        super().__init__(None, out)
+        self.scripts: list[tuple[str, str]] = []
+        self.scoped = scoped
+
+    def _run(self, label: str, interpreter: str, script: str) -> str:
+        self.scripts.append((label, script))
+        run = "a" if label.endswith(("0", "-a")) else "b"
+        if label.startswith("3e-recovery-gui"):
+            return cli_answer({"run_id": "a", "state": "queued"})
+        if label.startswith("3e-recovery-second"):
+            return cli_answer({"run_id": "b", "state": "queued"})
+        if label.startswith("3e-recovery-held"):
+            return "held\n"
+        if label.startswith(("3e-recovery-turns", "3e-recovery-count")):
+            scope = f"romper-run-{run}-1.scope" if run in self.scoped else ""
+            return json.dumps([{"state": "running", "scope_unit": scope}])
+        if label.startswith(("3e-recovery-rows", "3e-recovery-active")):
+            return json.dumps(
+                {
+                    "a": {**RUN_ROW, "run_id": "a", "state": "running", "display": 78},
+                    "b": {**RUN_ROW, "run_id": "b", "state": "running"},
+                }
+            )
+        if label.startswith("3e-recovery-displays"):
+            return json.dumps(["77.json", "78.json"])
+        if label == "3e-recovery-restart":
+            return ""
+        if label.startswith("3e-recovery-settled"):
+            return cli_answer({"state": "interrupted", "resumable": True})
+        if label.startswith("3e-recovery-snapshot"):
+            return f"{'d' * 40}\n{REVISION}\n{'e' * 40}\nfixture-partial.txt \nfsck-clean\n"
+        if label.startswith("3e-recovery-scope"):
+            return "inactive\n"
+        if label.startswith("3e-recovery-artifacts"):
+            return json.dumps([{"unit": "romper-record-x.service", "state": "failed"}])
+        if label.startswith("3e-recovery-recorder"):
+            return "inactive\n"
+        if label.startswith("3e-recovery-desktop"):
+            if label.endswith("-record"):
+                return json.dumps({"display": ":77", "kind": "desktop"})
+            if label.endswith("-socket"):
+                return json.dumps({X_SOCKET_PATH: {"uid": 1000, "link": False}})
+            return "active\n"
+        if label.startswith("3e-recovery-resume-end"):
+            return json.dumps([{"state": "running"}, {"state": "interrupted"}])
+        if label.startswith("3e-recovery-resumed"):
+            scope = f"romper-run-{run}-2.scope" if run in self.scoped else ""
+            return json.dumps(
+                [{"state": "running"}, {"state": "running", "scope_unit": scope}]
+            )
+        if label.startswith("3e-recovery-resume"):
+            return cli_answer({"run_id": run, "turn": 2})
+        if label.startswith("3e-recovery-stop"):
+            return cli_answer({"run_id": run, "state": "interrupted"})
+        raise AssertionError(f"the step asked the host for {label!r}")
+
+
+X_SOCKET_PATH = "/tmp/.X11-unix/X77"
+
+
+def test_the_restart_step_reads_a_scope_back_for_every_run_it_left_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 9 driven end to end against a host that answers every call. Both
+    runs name a scope, both scopes read `inactive`, and the drainage claim
+    passes."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    host = RecoveryHost(tmp_path / "out", scoped=("a", "b"))
+    proof = Proof(host)
+
+    check_3e_recovery(proof, ["fixture-a", "fixture-b"], restart_allowed=True)
+
+    asked = [
+        label for label, _ in host.scripts if label.startswith("3e-recovery-scope")
+    ]
+    assert sorted(asked) == ["3e-recovery-scope-a", "3e-recovery-scope-b"]
+    verdicts = {name: verdict for name, verdict, _ in proof.results}
+    assert verdicts[RECOVERY_CLAIMS[0]] == PASS
+    details = {name: detail for name, _, detail in proof.results}
+    assert "unread_scopes=[]" in details[RECOVERY_CLAIMS[0]]
+
+
+def test_the_restart_step_fails_a_run_whose_scope_it_could_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same host, with the second run's turn naming no scope unit. There
+    is no live scope to count either way, so the claim passed before: now the
+    run with no answer is named and the claim fails."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    host = RecoveryHost(tmp_path / "out", scoped=("a",))
+    proof = Proof(host)
+
+    check_3e_recovery(proof, ["fixture-a", "fixture-b"], restart_allowed=True)
+
+    asked = [
+        label for label, _ in host.scripts if label.startswith("3e-recovery-scope")
+    ]
+    assert asked == ["3e-recovery-scope-a"]
+    verdicts = {name: verdict for name, verdict, _ in proof.results}
+    details = {name: detail for name, _, detail in proof.results}
+    assert verdicts[RECOVERY_CLAIMS[0]] == FAIL
+    assert "unread_scopes=['b']" in details[RECOVERY_CLAIMS[0]]
 
 
 def resumed_run(**fields: object) -> dict[str, object]:
@@ -1777,6 +1914,92 @@ def preserved(**fields: object) -> dict[str, object]:
 
 def test_preserved_verdict_passes_a_host_nothing_of_the_mode_changed() -> None:
     assert preserved_verdict(preserved(), preserved())[0] is True
+
+
+def unit_directory(root: Path) -> Path:
+    """A unit directory shaped like the one romper installs into: unit files,
+    a template, an alias symlink, and a `.wants` directory of enablement
+    symlinks. Every one of these is in `/etc/systemd/system` on a host romper
+    installed, and only the plain unit files name a unit systemd can load."""
+    root.mkdir()
+    (root / "romper-runs.service").write_text("[Service]\nExecStart=/bin/true\n")
+    (root / "romper-web.service").write_text("[Service]\nExecStart=/bin/false\n")
+    (root / "romper-run-display@.service").write_text("[Service]\nExecStart=Xvfb\n")
+    (root / "chronyd.service").symlink_to("/usr/lib/systemd/system/chrony.service")
+    wants = root / "multi-user.target.wants"
+    wants.mkdir()
+    (wants / "romper-runs.service").symlink_to(root / "romper-runs.service")
+    return root
+
+
+def test_the_unit_readback_reads_each_name_the_way_it_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """How the preservation comparison reads romper's unit directory: a unit
+    file by its contents, an alias and an enablement by what it points at, and
+    a `.wants` directory by its own entries, so an enablement edited to point
+    somewhere else is a change this sees.
+
+    None of it goes through systemd's loaded units. A template, an alias, a
+    `.wants` directory and a unit file nobody started are names systemd lists
+    no loaded unit for, and a state read per name made every one of them a
+    field nothing was read from."""
+    root = unit_directory(tmp_path / "system")
+    monkeypatch.setattr("runs_host_proof.UNIT_DIR", str(root))
+    host = LocalHost(tmp_path / "out")
+
+    read = unit_digests(host, "units")
+
+    assert (
+        read["romper-runs.service"]
+        == hashlib.sha256((root / "romper-runs.service").read_bytes()).hexdigest()
+    )
+    assert read["romper-run-display@.service"] != read["romper-runs.service"]
+    assert read["chronyd.service"] == "link:/usr/lib/systemd/system/chrony.service"
+    assert read["multi-user.target.wants"] == "dir"
+    assert read["multi-user.target.wants/romper-runs.service"] == (
+        f"link:{root / 'romper-runs.service'}"
+    )
+    # An enablement pointed somewhere else, with every file byte unchanged.
+    (root / "multi-user.target.wants" / "romper-runs.service").unlink()
+    (root / "multi-user.target.wants" / "romper-runs.service").symlink_to(
+        root / "romper-web.service"
+    )
+    assert (
+        preserved_verdict({"units": read}, {"units": unit_digests(host, "after")})[0]
+        is False
+    )
+
+
+@pytest.mark.skipif(
+    not Path("/usr/bin/systemctl").is_file() or not os.access(UNIT_DIR, os.R_OK),
+    reason="needs a host with systemd and a readable unit directory",
+)
+def test_the_unit_snapshot_of_a_real_host_leaves_no_field_unread() -> None:
+    """The comparison against the unit directory of the machine this runs on,
+    read twice through the proof's own two readbacks. It has to compare equal
+    and leave nothing unread: a host nothing changed must pass step 10.
+
+    This is the measurement the fix came from. The old snapshot read a loaded
+    state for every name in the directory and called a name systemd lists no
+    unit for `not-loaded`, which the comparison counts as a field nothing was
+    read from. On this serving host that was 35 of 49 names, and step 10
+    answered `unread=['unit_states']` on a host the mode had not touched."""
+    host = LocalHost(Path(tempfile.mkdtemp()))
+    snapshot = unit_snapshot(host, "units")
+    names = snapshot["units"]
+    states = snapshot["unit_states"]
+    assert isinstance(names, dict) and isinstance(states, dict)
+    # The directory really does hold the kinds the fix is about, so this is
+    # not a test that passes because there was nothing to trip over.
+    assert any("@." in name for name in names)
+    assert any(name.endswith(".wants") for name in names)
+    assert any("/" in name for name in names)
+    assert set(states) < set(names)
+    assert preserved_verdict(snapshot, unit_snapshot(host, "again")) == (
+        True,
+        "compared=2 unread=[] changed=[]",
+    )
 
 
 @pytest.mark.parametrize(
