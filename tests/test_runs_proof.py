@@ -628,3 +628,74 @@ def test_web_recordings_denial_needs_a_desktop_recording_control(records, verdic
     if verdict == "INCONCLUSIVE":
         # And no line of the published table claims a refusal it cannot show.
         assert runs_smoke.Verdict.PASS not in {c.verdict for c in report.checks}
+
+
+class FakeRestartHost:
+    """A host whose service restart kills the unrelated scope unless it
+    survives, and whose run scopes are gone after the restart."""
+
+    def __init__(self, *, started, survives):
+        self.started = started
+        self.survives = survives
+        self.unrelated = False
+        self.restarted = False
+        self.attempts = []
+
+    def attempt(self, argv):
+        self.attempts.append(argv)
+        if "systemd-run" in argv:
+            self.unrelated = self.started
+        elif "restart" in argv:
+            self.restarted = True
+            self.unrelated = self.unrelated and self.survives
+        elif argv[-2:-1] == ["is-active"] and "unrelated" in argv[-1]:
+            return (0 if self.unrelated else 3), b""
+        elif argv[-2:-1] == ["is-active"] and argv[-1].startswith("romper-run-"):
+            return (3 if self.restarted else 0), b""
+        elif "stop" in argv:
+            self.unrelated = False
+        return 0, b""
+
+
+class FakeRestartService:
+    def __init__(self, host):
+        self.host = host
+        self.runs = []
+        self.calls = []
+
+    def call(self, step, fields):
+        import runs_smoke
+
+        self.calls.append(step)
+        if step == "create":
+            self.runs.append(f"r{len(self.runs)}")
+            return runs_smoke.Answer(201, {"run_id": self.runs[-1], "state": "queued"})
+        run = {"run_id": fields["run_id"], "state": "running"}
+        if step == "get" and self.host.restarted:
+            run |= {
+                "state": "interrupted",
+                "resumable": True,
+                "snapshot_status": "verified",
+            }
+        return runs_smoke.Answer(200, run)
+
+
+@pytest.mark.parametrize(
+    ("started", "survives", "verdict"),
+    [(True, True, "PASS"), (True, False, "FAIL"), (False, False, "INCONCLUSIVE")],
+)
+def test_restart_phase_requires_an_unrelated_scope_to_survive(
+    started, survives, verdict
+):
+    import runs_smoke
+
+    host = FakeRestartHost(started=started, survives=survives)
+    service = FakeRestartService(host)
+    report = runs_smoke.Report()
+
+    runs_smoke.restart_phase(service, host, report)
+
+    verdicts = {check.name: check.verdict for check in report.checks}
+    assert verdicts["restart unrelated scope"] is runs_smoke.Verdict[verdict]
+    assert report.passed() is (verdict == "PASS"), report.text()
+    assert service.calls.count("resume") == 2 and not host.unrelated
