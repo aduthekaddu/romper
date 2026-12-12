@@ -1223,7 +1223,7 @@ class CodexSession:
         an item with no id could be neither counted nor closed."""
         item = params.get("item")
         if not isinstance(item, dict):
-            raise RunError("worker_failed", "codex fixture item was invalid")
+            raise RunError("worker_failed", "codex worker item was invalid")
         item_id = item.get("id")
         if not isinstance(item_id, str) or not item_id:
             raise RunError("worker_failed", "codex fixture item had no id")
@@ -1254,9 +1254,9 @@ class CodexSession:
                 or status not in ALLOWED_PATCH_STATUSES
             ):
                 raise RunError(
-                    "worker_failed", "codex fixture emitted invalid fileChange"
+                    "worker_failed", "codex worker emitted invalid fileChange"
                 )
-            invalid_path = "codex fixture emitted invalid fileChange path"
+            invalid_path = "codex worker emitted invalid fileChange path"
             reported = []
             for change in changes:
                 kind = change.get("kind") if isinstance(change, dict) else None
@@ -1269,7 +1269,7 @@ class CodexSession:
                     or not isinstance(change.get("diff"), str)
                 ):
                     raise RunError(
-                        "worker_failed", "codex fixture emitted invalid fileChange"
+                        "worker_failed", "codex worker emitted invalid fileChange"
                     )
                 if not _valid_reported_path(changed_path):
                     raise RunError("worker_failed", invalid_path)
