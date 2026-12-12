@@ -43,6 +43,7 @@ from romper.runs.adapters.base import (
     AdapterSpec,
     BoundData,
     ProbeContext,
+    ProbeResult,
     Transport,
     capability_words,
     credential_target,
@@ -262,6 +263,7 @@ def report(
     *,
     active: Mapping[str, int],
     handshake: bool = True,
+    allow_account_probe: bool = False,
 ) -> list[AgentReport]:
     """Every agent's readiness, in the order the registry holds the rows.
 
@@ -270,7 +272,14 @@ def report(
     runs are the store's to count.
     """
     return [
-        _agent_report(layout, config, agent, handshake=handshake, active=active)
+        _agent_report(
+            layout,
+            config,
+            agent,
+            handshake=handshake,
+            active=active,
+            allow_account_probe=allow_account_probe,
+        )
         for agent in agent_keys(config)
     ]
 
@@ -298,6 +307,7 @@ def _agent_report(
     *,
     handshake: bool,
     active: Mapping[str, int],
+    allow_account_probe: bool = False,
 ) -> AgentReport:
     setting = config.agent(agent)
     spec = ADAPTERS[setting.worker]
@@ -379,16 +389,14 @@ def _agent_report(
             reasons.append(reason)
     if handshake and not reasons and launch is not None and pinned is not None:
         adapter = adapter_for(spec)
-        # A transport with no network-free handshake is judged by the checks
-        # above alone, and its report says so by listing no `handshake`.
         if adapter.has_handshake:
-            handshake_reason = adapter.readiness(
-                spec, ProbeContext(layout, launch, pinned, way_out)
+            result = adapter.readiness(
+                spec, ProbeContext(layout, launch, pinned, way_out, allow_account_probe)
             )
-            if handshake_reason is None:
+            if result is ProbeResult.VERIFIED:
                 verified.append(CHECK_HANDSHAKE)
-            else:
-                reasons.append(handshake_reason)
+            elif isinstance(result, Reason):
+                reasons.append(result)
     return AgentReport(
         agent=agent,
         worker=setting.worker,

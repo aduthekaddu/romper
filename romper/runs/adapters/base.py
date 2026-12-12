@@ -163,6 +163,12 @@ class ProbeContext:
     sandbox: launcher.WorkerLaunch
     pinned: WorkerPin
     egress: WorkerEgress | None
+    allow_account_probe: bool
+
+
+class ProbeResult(Enum):
+    VERIFIED = auto()
+    SKIPPED = auto()
 
 
 class WorkerAbandoned(Exception):
@@ -215,13 +221,12 @@ class WorkerSession(Protocol):
 
 
 class Adapter(Protocol):
-    # Whether this transport can shake hands with an agent while readiness
-    # holds the network unshared. A transport whose only handshake would start
-    # a turn has none, so a row of its own is judged by the other checks and
-    # its report lists no `handshake` among the checks it verified, rather
-    # than claiming one it never ran.
+    # Whether this transport has a readiness handshake that starts no turn.
+    # A probe can still skip a handshake its caller cannot run.
     has_handshake: bool
 
-    def readiness(self, spec: AdapterSpec, probe: ProbeContext) -> Reason | None: ...
+    def readiness(
+        self, spec: AdapterSpec, probe: ProbeContext
+    ) -> Reason | ProbeResult: ...
     def session(self, spec: AdapterSpec, ctx: LaunchContext) -> WorkerSession: ...
     def check_available(self, spec: AdapterSpec) -> None: ...

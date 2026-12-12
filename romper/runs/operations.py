@@ -27,6 +27,7 @@ from romper.runs import (
     Caller,
     RunError,
     RunsConfig,
+    Transport,
     check_idempotency_key,
     readiness,
     valid_idempotency_key,
@@ -213,7 +214,12 @@ def agent_reports(
     `read_agents`, which is these reports serialized.
     """
     authorize(caller, RunAction.AGENTS, None)
-    return readiness.report(layout, config, active=RunStore(layout).active_counts())
+    return readiness.report(
+        layout,
+        config,
+        active=RunStore(layout).active_counts(),
+        allow_account_probe=caller.transport is Transport.CLI,
+    )
 
 
 def read_agents(

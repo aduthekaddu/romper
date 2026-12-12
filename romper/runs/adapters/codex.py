@@ -29,6 +29,7 @@ from romper.runs.adapters.base import (
     Interrupt,
     LaunchContext,
     ProbeContext,
+    ProbeResult,
     WorkerAbandoned,
     signal_group,
 )
@@ -342,21 +343,21 @@ def _open_thread(
 
 
 class CodexAdapter:
-    # The app-server protocol opens a thread and reads the agent's own answer
-    # about the credential with the network unshared, so this transport can
-    # shake hands without starting a turn or reaching a provider.
+    # The app-server can read a credential without starting a turn. An
+    # account login requires egress and is probed only by the local CLI.
     has_handshake = True
 
-    def readiness(self, spec: AdapterSpec, probe: ProbeContext) -> Reason | None:
+    def readiness(self, spec: AdapterSpec, probe: ProbeContext) -> Reason | ProbeResult:
         from romper.runs.readiness import Reason
 
         try:
-            _run_handshake(
+            return _run_handshake(
                 probe.layout,
                 probe.sandbox,
                 probe.pinned,
                 spec.key,
                 way_out=probe.egress,
+                allow_account_probe=probe.allow_account_probe,
             )
         except RunError as error:
             return Reason(
@@ -364,7 +365,6 @@ class CodexAdapter:
                 f"the pinned {spec.key} binary did not take the stored credential: "
                 f"{error.message}",
             )
-        return None
 
     def session(self, spec: AdapterSpec, ctx: LaunchContext) -> CodexSession:
         return CodexSession.start(
@@ -1184,10 +1184,13 @@ def _run_handshake(
     agent: str,
     *,
     way_out: egress.WorkerEgress | None,
-) -> None:
+    allow_account_probe: bool,
+) -> ProbeResult:
     deadline = time.monotonic() + HANDSHAKE_DEADLINE_SECONDS
     with credentials.handover(layout, agent) as credential:
         account_kind = credential.kind is credentials.CredentialKind.ACCOUNT
+        if account_kind and not allow_account_probe:
+            return ProbeResult.SKIPPED
         if credential.kind is credentials.CredentialKind.NONE:
             raise RunError(
                 "credential_missing",
@@ -1246,6 +1249,7 @@ def _run_handshake(
             if reader is not None:
                 reader.close()
             _end_probe(proc)
+    return ProbeResult.VERIFIED
 
 
 def _probe_launch(
