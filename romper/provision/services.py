@@ -54,11 +54,13 @@ class Services:
         runner: Runner = subprocess.run,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        proc: Path = Path("/proc"),
     ):
         self.env = env
         self.runner = runner
         self.sleep = sleep
         self.clock = clock
+        self.proc = proc
 
     def ok(self, *argv: str) -> bool:
         return self.runner(list(argv), capture_output=True).returncode == 0

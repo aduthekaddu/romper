@@ -412,17 +412,36 @@ def test_tailscale_install_writes_and_records_apt_files(tailscale_files, existin
 
 
 class FakeSystem:
-    def __init__(self, ready_after=0):
+    """systemctl, runuser checks that pass after ready_after tries, and one
+    xfce4-panel, pid 600, whose environment in proc names panel_display, or
+    cannot be read when panel_display is None."""
+
+    def __init__(self, tmp, ready_after=0, panel_display=":77"):
         self.calls = []
         self.ready_after = ready_after
         self.checks = 0
+        self.proc = tmp / "proc"
+        (self.proc / "600").mkdir(parents=True)
+        (self.proc / "600" / "stat").write_text("600 (xfce4-panel) S 1\n")
+        if panel_display is None:
+            (self.proc / "600" / "environ").mkdir()
+        else:
+            environ = f"DISPLAY={panel_display}\0DBUS_SESSION_BUS_ADDRESS=bus\0"
+            (self.proc / "600" / "environ").write_text(environ)
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv)
         if argv[0] == "runuser":
             self.checks += 1
             return done(0 if self.checks > self.ready_after else 1)
+        if argv[0] == "pgrep":
+            return done(0, "600\n", "")
         return done()
+
+    def services(self, **kwargs):
+        return services.Services(
+            ENV, runner=self, sleep=lambda s: None, proc=self.proc, **kwargs
+        )
 
 
 ENV = {"ROMPER_STREAM_PORT": "8780", "ROMPER_TUNNEL_METRICS_PORT": "8781"}
@@ -439,8 +458,8 @@ def systemctl_calls(fake):
 def test_start_brings_up_the_firewall_before_the_stream_and_tunnel(tmp_path):
     token = tmp_path / "tunnel-token"
     token.write_text("t")
-    fake = FakeSystem()
-    started = services.Services(ENV, runner=fake, sleep=lambda s: None).start(token)
+    fake = FakeSystem(tmp_path)
+    started = fake.services().start(token)
     assert started[-1] == services.TUNNEL
     assert systemctl_calls(fake) == [
         ["enable", "--now", services.FIREWALL, services.DESKTOP],
@@ -452,18 +471,31 @@ def test_start_brings_up_the_firewall_before_the_stream_and_tunnel(tmp_path):
 
 
 def test_start_without_a_tunnel_token_leaves_the_tunnel_off(tmp_path):
-    fake = FakeSystem()
-    services.Services(ENV, runner=fake, sleep=lambda s: None).start(tmp_path / "none")
+    fake = FakeSystem(tmp_path)
+    fake.services().start(tmp_path / "none")
     assert ["enable", "--now", services.TUNNEL] not in systemctl_calls(fake)
 
 
 def test_start_times_out_with_the_journal_to_read(tmp_path):
     clock = iter(range(0, 1000, 10))
-    fake = FakeSystem(ready_after=10_000)
-    group = services.Services(
-        ENV, runner=fake, sleep=lambda s: None, clock=lambda: next(clock)
-    )
+    fake = FakeSystem(tmp_path, ready_after=10_000)
+    group = fake.services(clock=lambda: next(clock))
     with pytest.raises(services.ServiceError, match="journalctl -u romper-desktop"):
+        group.start(tmp_path / "none")
+
+
+def test_a_panel_on_another_display_does_not_make_the_desktop_ready(tmp_path):
+    clock = iter(range(0, 1000, 10))
+    group = FakeSystem(tmp_path, panel_display=":78").services(
+        clock=lambda: next(clock)
+    )
+    with pytest.raises(services.ServiceError, match="waiting for the Xfce desktop"):
+        group.start(tmp_path / "none")
+
+
+def test_a_panel_whose_display_cannot_be_read_is_a_setup_error(tmp_path):
+    group = FakeSystem(tmp_path, panel_display=None).services()
+    with pytest.raises(services.ServiceError, match="whether :77 has a panel"):
         group.start(tmp_path / "none")
 
 
