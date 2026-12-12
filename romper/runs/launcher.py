@@ -590,8 +590,17 @@ def worker_argv(
         executable = ["--ro-bind", str(binary), CODEX_BINARY_MOUNT]
         args = CODEX_HANDSHAKE_ARGS if auth_fd is None else CODEX_ACCOUNT_HANDSHAKE_ARGS
         command = [CODEX_BINARY_MOUNT, *args]
-    inner = [
-        *sandbox_argv(launch.bwrap),
+    inner = sandbox_argv(launch.bwrap)
+    if ndjson is None:
+        inner += [
+            "--setenv",
+            "CODEX_HOME",
+            CODEX_HOME_MOUNT,
+            "--setenv",
+            "CODEX_SQLITE_HOME",
+            CODEX_SQLITE_HOME,
+        ]
+    inner += [
         "--bind-fd",
         str(worktree_fd),
         WORKTREE_MOUNT,
@@ -602,12 +611,6 @@ def worker_argv(
     ]
     if ndjson is None:
         inner += [
-            "--setenv",
-            "CODEX_HOME",
-            CODEX_HOME_MOUNT,
-            "--setenv",
-            "CODEX_SQLITE_HOME",
-            CODEX_SQLITE_HOME,
             "--perms",
             "0700",
             "--tmpfs",
