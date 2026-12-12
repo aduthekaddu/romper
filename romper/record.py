@@ -305,11 +305,24 @@ def valid_video(path: Path, *, runner=subprocess.run) -> bool:
 
 
 def capture(ident: str):
+    process = None
+    stopping = False
+
+    def stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+        if process is not None and process.poll() is None:
+            os.killpg(process.pid, signal.SIGINT)
+
+    # The stop is taken first, so one that lands as ffmpeg starts reaches
+    # ffmpeg, which has a session of its own, instead of killing this process
+    # on the default action and leaving ffmpeg writing and the record running.
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
     recorder = Recorder.configured()
     record = recorder.get(ident)
     path = recorder.directory / f"{record.id}.mp4"
     fd = None
-    process = None
     try:
         env = desktop.current_env(display=record.display)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
@@ -369,13 +382,9 @@ def capture(ident: str):
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-
-        def stop(signum, frame):
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGINT)
-
-        signal.signal(signal.SIGINT, stop)
-        signal.signal(signal.SIGTERM, stop)
+        if stopping:
+            # The stop arrived before there was a process to pass it to.
+            os.killpg(process.pid, signal.SIGINT)
         result = process.wait(timeout=record.duration + 30)
         state = "complete" if result in (0, 255) and valid_video(path) else "failed"
         recorder.save(replace(record, state=state))

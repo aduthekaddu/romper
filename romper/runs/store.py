@@ -2349,6 +2349,37 @@ class RunStore:
             ).fetchone()
         return row is not None
 
+    def named_displays(self) -> set[tuple[int, str]]:
+        """Every display a run row names, as its number and generation,
+        whatever state the run is in."""
+        try:
+            with self._read_conn() as conn:
+                rows = conn.execute(
+                    "SELECT display, display_generation FROM runs "
+                    "WHERE display IS NOT NULL"
+                ).fetchall()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        return {(int(row["display"]), row["display_generation"]) for row in rows}
+
+    def clear_settled_displays(self) -> None:
+        """Forget the display every settled run's row still names.
+
+        A run display belongs to an active run only. A run's own thread
+        releases its display after the turn settled the run, so a daemon
+        killed between the two leaves a settled row that still names one.
+        """
+        active = ",".join("?" * len(transitions.ACTIVE_RUN_STATES))
+        states = tuple(str(state) for state in sorted(transitions.ACTIVE_RUN_STATES))
+        with self._write_tx() as conn:
+            conn.execute(
+                "UPDATE runs SET display = NULL, display_generation = NULL "
+                f"WHERE display IS NOT NULL AND state NOT IN ({active})",
+                states,
+            )
+
     def clear_display(self, *, run_id: str, display: int, generation: str) -> bool:
         """Forget the display this run held, if its row still names that one.
 
