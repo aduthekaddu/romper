@@ -950,7 +950,7 @@ def _serve_until_stopped(
     # A crash between a prompt's clearing commit and its checkpoint leaves the
     # flag set, so the scrub is retried here before anything else can read
     # this store, and then on every poll.
-    runs.scrub_cleared_prompts()
+    runs.scrub_cleared_prompts(runs.read_daemon_work().scrub_pending)
     # What an earlier daemon settled but never sent goes out before this one
     # serves, so a restart does not wait for its first poll.
     _deliver_usage(layout, runs)
@@ -994,7 +994,8 @@ def _claim_until_stopped(
             raise RunError(
                 SOCKET_UNAVAILABLE, "the run service stopped serving its socket"
             )
-        for run_id in runs.queued_run_ids():
+        work = runs.read_daemon_work()
+        for run_id in work.queued_run_ids:
             if shutdown.requested:
                 break
             claim = runs.claim_run(run_id)
@@ -1041,8 +1042,9 @@ def _claim_until_stopped(
             # A stop settles what the threads left, so this pass runs only
             # while the daemon serves.
             _settle_dropped(layout, runs, audit, dropped, shutdown)
-        runs.scrub_cleared_prompts()
-        _deliver_usage(layout, runs)
+        runs.scrub_cleared_prompts(work.scrub_pending)
+        if work.usage_pending:
+            _deliver_usage(layout, runs)
         time.sleep(POLL_INTERVAL_SECONDS)
 
 

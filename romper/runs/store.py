@@ -76,6 +76,7 @@ SETTLED_TURN_STATES = frozenset(TurnState) - frozenset(
 SCHEMA_VERSION = 4
 # The turn columns that hold what this turn has cost, in the ledger's order.
 USAGE_COUNT_COLUMNS = tuple(f"usage_{field}" for field in COUNT_FIELDS)
+USAGE_DUE_SQL = "state = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 # A display record's own generation, as `DisplayManager.reserve` writes it.
 DISPLAY_GENERATION_RE = re.compile(r"[0-9a-f]{32}")
@@ -370,6 +371,13 @@ class CreateRunResult:
     replayed_run: dict[str, object] | None = None
     # The new run as this transaction committed it.
     created_run: dict[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class DaemonWork:
+    queued_run_ids: list[str]
+    scrub_pending: int
+    usage_pending: bool
 
 
 @dataclass(frozen=True)
@@ -2129,59 +2137,52 @@ class RunStore:
         with self._write_tx(prepare=True):
             pass
 
-    def scrub_cleared_prompts(self) -> bool:
+    def read_daemon_work(self) -> DaemonWork:
+        """Read the work the daemon may have to do in one short snapshot.
+
+        Reading the scrub flag takes no write lock. A write lock on every
+        daemon poll could wait on a create that holds the lock while it probes
+        the daemon. If the wait times out, the daemon exits with a store error.
+        """
+        try:
+            with self._read_conn() as conn:
+                queued = conn.execute(
+                    "SELECT run_id FROM runs WHERE state = 'queued' ORDER BY rowid"
+                ).fetchall()
+                maintenance = conn.execute(
+                    "SELECT COALESCE((SELECT pending FROM store_scrub WHERE id = 1), 0), "
+                    f"EXISTS(SELECT 1 FROM usage_outbox WHERE {USAGE_DUE_SQL})",
+                    (usage.PENDING, usage.at(datetime.now(UTC))),
+                ).fetchone()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        return DaemonWork(
+            [str(row["run_id"]) for row in queued],
+            int(maintenance[0]),
+            bool(maintenance[1]),
+        )
+
+    def scrub_cleared_prompts(self, pending: int) -> None:
         """Truncate the WAL while a cleared prompt's bytes may still sit in
         it, and clear the flag only once they cannot.
 
         SQLite keeps the old copy of a page in the WAL until a checkpoint
         passes it, so clearing the column is not enough on its own. Only a
         checkpoint that was not blocked and passed every frame lets the flag
-        go. Returns whether anything is still pending, so the caller can come
-        back on its next poll.
-
-        The flag is read, not written, so the read takes no write lock: the
-        daemon runs this step on every poll, and a write lock here would wait
-        on any other writer, such as the create that holds one while it probes
-        the daemon lock before its commit. That wait would end in a refusal of
-        the store, which ends the daemon.
+        go. The next daemon poll retries a scrub that remains pending.
         """
-        try:
-            with self._read_conn() as conn:
-                row = conn.execute(
-                    "SELECT pending FROM store_scrub WHERE id = 1"
-                ).fetchone()
-        except sqlite3.Error:
-            raise RunError(
-                "store_unavailable", "runs database could not be read"
-            ) from None
-        pending = 0 if row is None else int(row["pending"])
-        if not pending:
-            return False
-        if not _truncate_wal(self.layout.database):
-            # Busy, or frames were left behind: the bytes may still be there.
-            return True
+        if not pending or not _truncate_wal(self.layout.database):
+            return
         with self._write_tx() as conn:
             # Guarded on the value this step checkpointed for: a clear that
             # committed since then raised it, and its own bytes are not
             # covered by that checkpoint.
-            cursor = conn.execute(
+            conn.execute(
                 "UPDATE store_scrub SET pending = 0 WHERE id = 1 AND pending = ?",
                 (pending,),
             )
-            return cursor.rowcount != 1
-
-    def queued_run_ids(self) -> list[str]:
-        """Daemon runs waiting to start, oldest first."""
-        try:
-            with self._read_conn() as conn:
-                rows = conn.execute(
-                    "SELECT run_id FROM runs WHERE state = 'queued' ORDER BY rowid"
-                ).fetchall()
-        except sqlite3.Error:
-            raise RunError(
-                "store_unavailable", "runs database could not be read"
-            ) from None
-        return [str(row["run_id"]) for row in rows]
 
     def active_runs(self) -> list[ActiveRun]:
         """Every run still active, oldest first, for crash recovery."""
@@ -2666,18 +2667,6 @@ class RunStore:
         with self._read_conn() as conn:
             return _serialize_steer(_steer_row(conn, run_id, seq))
 
-    def next_pending_steer(self, run_id: str) -> int | None:
-        """D5's read: the oldest pending steer of the run's running turn."""
-        with self._read_conn() as conn:
-            row = conn.execute(
-                "SELECT steers.seq FROM steers JOIN turns "
-                "ON turns.turn_id = steers.turn_id "
-                "WHERE steers.run_id = ? AND steers.state = 'pending' "
-                "AND turns.state = 'running' ORDER BY steers.seq LIMIT 1",
-                (run_id,),
-            ).fetchone()
-            return None if row is None else int(row["seq"])
-
     def claim_steer(self, *, run_id: str, seq: int) -> str | None:
         """Return a pending steer's text and clear it in the claim transaction."""
         with self._write_tx() as conn:
@@ -2770,15 +2759,22 @@ class RunStore:
                 "reason": row["reason"],
             }
 
-    def read_control(self, run_id: str) -> Control:
-        """D6: the driver's one read per poll. A stop outranks an interrupt."""
+    def read_control(self, run_id: str) -> tuple[Control, int | None]:
+        """Read the operator's action and the oldest pending steer (D5 and D6)."""
         try:
             with self._read_conn() as conn:
                 row = conn.execute(
-                    "SELECT runs.state AS run_state, turns.state AS turn_state "
-                    "FROM runs LEFT JOIN turns ON turns.run_id = runs.run_id "
-                    "AND turns.state IN ('running', 'interrupting') "
-                    "WHERE runs.run_id = ?",
+                    """
+                    SELECT runs.state AS run_state, turns.state AS turn_state,
+                           (SELECT MIN(steers.seq) FROM steers
+                            WHERE steers.run_id = runs.run_id
+                              AND steers.turn_id = turns.turn_id
+                              AND steers.state = 'pending'
+                              AND turns.state = 'running') AS steer_seq
+                    FROM runs LEFT JOIN turns ON turns.run_id = runs.run_id
+                    AND turns.state IN ('running', 'interrupting')
+                    WHERE runs.run_id = ?
+                    """,
                     (run_id,),
                 ).fetchone()
         except sqlite3.Error:
@@ -2786,10 +2782,11 @@ class RunStore:
                 "store_unavailable", "runs database could not be read"
             ) from None
         if row is None or row["run_state"] == RunState.STOPPING:
-            return Control.STOP
+            return Control.STOP, None
         if row["turn_state"] == TurnState.INTERRUPTING:
-            return Control.INTERRUPT
-        return Control.RUN
+            return Control.INTERRUPT, None
+        seq = row["steer_seq"]
+        return Control.RUN, None if seq is None else int(seq)
 
     def is_stop_requested(self, run_id: str) -> bool:
         try:
@@ -2961,15 +2958,13 @@ class RunStore:
 
     def read_due_usage(self, *, at: str, limit: int) -> list[usage.OutboxRow]:
         """The outbox rows the ledger is owed and may be sent now, oldest
-        first. The flag is read, not written, so a pass that has nothing to do
-        takes no write lock, as the scrub step does not."""
+        first. A pass with nothing to send takes no write lock."""
         try:
             with self._read_conn() as conn:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM usage_outbox
-                    WHERE state = ?
-                      AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                    WHERE {USAGE_DUE_SQL}
                     ORDER BY rowid LIMIT ?
                     """,
                     (usage.PENDING, at, limit),

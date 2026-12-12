@@ -21,6 +21,7 @@ from test_runs_core_e2e import (
     LocalRunsEnv,
     _cli_output,
     _end_cli_if_running,
+    _fault_launcher,
     _finish_cli,
     _kill_leftover_group,
     _read_audit_records,
@@ -197,13 +198,23 @@ def test_interrupt_settles_turn_with_verified_snapshot(
     ] == ["requested"], records
 
 
+@pytest.mark.parametrize(
+    "control_read_error",
+    [False, True],
+    ids=["healthy_store", "store_unavailable_after_interrupt"],
+)
 def test_interrupt_escalates_when_the_worker_ignores_it(
-    runs_env: LocalRunsEnv, run_daemon
+    runs_env: LocalRunsEnv, run_daemon, tmp_path: Path, control_read_error: bool
 ) -> None:
     """A worker that never answers the interrupt is stopped after the grace:
     the turn still settles `interrupted(operator)` with a verified snapshot,
     and the worker and its child are gone."""
-    _start(run_daemon, runs_env)
+    observer = tmp_path / "control-read.jsonl"
+    fault = "control_read_error_after_interrupt"
+    if control_read_error:
+        _start(run_daemon, runs_env, launcher=_fault_launcher(fault, observer))
+    else:
+        _start(run_daemon, runs_env)
     _seed_hold_scratch_repo(runs_env, STUBBORN_HOLD)
     pids: dict[str, int] | None = None
     try:
@@ -215,6 +226,9 @@ def test_interrupt_escalates_when_the_worker_ignores_it(
         code, payload = _interrupt(runs_env, run_id)
         elapsed = time.monotonic() - began
         _interrupted(code, payload, "operator")
+        if control_read_error:
+            _wait_for_observer_line(observer, {"fault": fault, "failed": True})
+            _wait_for_observer_line(observer, {"fault": fault, "retried": True})
         assert elapsed <= INTERRUPT_GRACE_SECONDS + MARGIN_SECONDS, elapsed
         assert _wait_group_gone(pids) == [], pids
         shown = _settled(runs_env, run_id)

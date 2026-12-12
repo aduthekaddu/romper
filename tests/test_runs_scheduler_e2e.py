@@ -173,7 +173,7 @@ def test_limit_is_never_exceeded_under_a_burst(runs_env, run_daemon, tmp_path) -
         try:
             with ThreadPoolExecutor(max_workers=20) as pool:
                 agents = dict(pool.map(create, range(20)))
-            queued = runs.queued_run_ids()
+            queued = runs.read_daemon_work().queued_run_ids
             assert len(queued) == 20
         finally:
             release.touch()

@@ -8,18 +8,60 @@ and the statements one read runs.
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 from test_runs_transitions import AT, PROMPT, _create, _store
 
-from romper.runs import RunError
+from romper.runs import RunError, RunsConfig, daemon, usage
 from romper.runs import store as store_module
-from romper.runs.audit import digest_text
+from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.store import RunStore
-from romper.runs.transitions import Action
+from romper.runs.transitions import Action, Control
 
 SECOND_PROMPT = "SYNTHETIC-STORE-SECOND-PROMPT"
+
+
+def test_an_idle_daemon_opens_one_connection_per_poll(tmp_path: Path, monkeypatch):
+    layout, runs = _store(tmp_path)
+    shutdown = daemon.Shutdown(60.0)
+    original_connect = sqlite3.connect
+    connections = 0
+    poll_totals: list[int] = []
+
+    def connect(*args, **kwargs):
+        nonlocal connections
+        connections += 1
+        return original_connect(*args, **kwargs)
+
+    def sleep(_seconds: float) -> None:
+        poll_totals.append(connections)
+        if len(poll_totals) == 2:
+            shutdown.requested = True
+
+    class Serving:
+        def serving(self) -> bool:
+            return True
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    monkeypatch.setattr(daemon.time, "sleep", sleep)
+    monkeypatch.setattr(daemon, "_notify", lambda _: None)
+    try:
+        daemon._claim_until_stopped(
+            layout,
+            runs,
+            RunsAudit(layout),
+            RunsConfig({}, None),
+            {},
+            shutdown,
+            Serving(),
+        )
+    finally:
+        layout.close()
+
+    before, after = poll_totals
+    assert after - before == 1
 
 
 def _running(runs: RunStore, layout, run_id: str) -> int:
@@ -47,6 +89,77 @@ def _payloads(runs: RunStore, run_id: str, event_type: str) -> list[dict[str, ob
         for event in runs.show_run(run_id)["events"]
         if event["type"] == event_type
     ]
+
+
+def test_daemon_only_sees_pending_usage_when_due(tmp_path: Path, monkeypatch) -> None:
+    now = datetime.fromisoformat(AT)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(store_module, "datetime", Clock)
+    layout, runs = _store(tmp_path)
+    run_id = "storeusageretry"
+    try:
+        turn_id = _running(runs, layout, run_id)
+        runs.record_turn_usage(
+            run_id=run_id,
+            turn_id=turn_id,
+            state="counting",
+            model="fixture",
+            counts=(1, 2, 3, 4),
+            created_at=AT,
+            event=None,
+        )
+        runs.settle_background_run(
+            run_id=run_id,
+            turn_id=turn_id,
+            revision_sha="1" * 40,
+            tree_sha="2" * 40,
+            finished_at=AT,
+        )
+        assert runs.read_daemon_work().usage_pending
+
+        event_id = usage.event_id(run_id, 1)
+        runs.start_usage_attempt(event_id=event_id, at=AT)
+        assert not runs.read_daemon_work().usage_pending
+
+        now = datetime.fromisoformat(usage.next_attempt(AT, 1))
+        assert runs.read_daemon_work().usage_pending
+        runs.mark_usage_delivered(event_id=event_id, at=usage.at(now))
+        assert not runs.read_daemon_work().usage_pending
+    finally:
+        layout.close()
+
+
+def test_one_control_read_finds_the_oldest_pending_steer(tmp_path: Path, monkeypatch):
+    layout, runs = _store(tmp_path)
+    run_id = "storepolledcontrol"
+    try:
+        _running(runs, layout, run_id)
+        for prompt in (PROMPT, SECOND_PROMPT):
+            runs.request_steer(
+                run_id=run_id,
+                prompt=prompt,
+                prompt_digest=digest_text(prompt),
+                created_at=AT,
+            )
+
+        original_connect = sqlite3.connect
+        connections = 0
+
+        def connect(*args, **kwargs):
+            nonlocal connections
+            connections += 1
+            return original_connect(*args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        assert runs.read_control(run_id) == (Control.RUN, 1)
+        assert connections == 1
+    finally:
+        layout.close()
 
 
 def test_every_queued_event_names_its_turn(tmp_path: Path) -> None:
@@ -170,7 +283,7 @@ _BUMP = (
 @pytest.mark.parametrize(
     "check",
     [
-        pytest.param(lambda layout, runs: runs.queued_run_ids(), id="read"),
+        pytest.param(lambda layout, runs: runs.read_daemon_work(), id="read"),
         pytest.param(
             lambda layout, runs: _create(runs, layout, "storecheckwrite"), id="write"
         ),
