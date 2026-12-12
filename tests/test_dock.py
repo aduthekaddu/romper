@@ -556,3 +556,11 @@ def test_a_panel_that_has_begun_to_exit_is_waited_for(tmp_path):
     restart(panels)
     new = panels.running(":77")
     assert len(new) == 1 and new != [old]
+
+
+def test_a_panel_that_never_finishes_exiting_is_an_error(tmp_path):
+    panels = FakePanels(tmp_path)
+    panels.other(state="R", flags=PF_EXITING)
+    with pytest.raises(dock.DockError, match="cannot tell the display of panel"):
+        restart(panels)
+    assert panels.now >= dock.COMMAND_SECONDS
