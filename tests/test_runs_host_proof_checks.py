@@ -40,6 +40,7 @@ from runs_host_proof import (
     agent_limit_verdict,
     agent_rows_verdict,
     agents_privacy_verdict,
+    artifact_bytes_verdict,
     artifact_file_verdict,
     artifacts_dir_verdict,
     burst_verdict,
@@ -984,6 +985,30 @@ def listing_pages(body: str) -> dict[str, dict[str, str]]:
         "/romper/recordings": {"status": "200", "body": body},
         "/romper/api/recordings": {"status": "200", "body": body},
     }
+
+
+def test_artifact_bytes_verdict_passes_the_bytes_the_row_names() -> None:
+    assert artifact_bytes_verdict("200", DIGEST, DIGEST)[0] is True
+
+
+@pytest.mark.parametrize(
+    ("status", "digest", "expected"),
+    [
+        # The route answered, and the bytes are not the bytes the row names.
+        ("200", "b" * 64, DIGEST),
+        # The route refused, or could not be asked at all.
+        ("403", DIGEST, DIGEST),
+        ("409", DIGEST, DIGEST),
+        ("curl-failed", DIGEST, DIGEST),
+        # Nothing came back, and the row holds no digest to compare.
+        ("200", "no-bytes", DIGEST),
+        ("200", DIGEST, ""),
+    ],
+)
+def test_artifact_bytes_verdict_fails_what_it_must_not_accept(
+    status: str, digest: str, expected: str
+) -> None:
+    assert artifact_bytes_verdict(status, digest, expected)[0] is False
 
 
 def test_web_answer_reads_the_status_and_the_body_curl_printed() -> None:

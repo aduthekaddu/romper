@@ -1656,6 +1656,17 @@ def artifact_file_verdict(
     )
 
 
+def artifact_bytes_verdict(status: str, digest: str, expected: str) -> tuple[bool, str]:
+    """8. What the REST byte route gives a repo-scoped read token: 200, and
+    bytes whose sha256 is the one the artifact's row holds. The file on disk is
+    read by its own check; this is what a tailnet client is handed, and the
+    plan requires the digest of that to match."""
+    matched = bool(expected) and digest == expected
+    return (status == "200" and matched), (
+        f"status={status!r} digest_matched={matched}"
+    )
+
+
 def web_answer(text: str) -> dict[str, str]:
     """One page of the desktop's web service: the body it answered with and
     the status curl wrote after it. A curl that could not ask at all leaves
@@ -2047,6 +2058,32 @@ def status_without_bearer(host: Host, label: str, path: str) -> str:
         f"http://localhost/v1{path}) || code=curl-failed\n"
         'printf "%s\\n" "$code"\n',
     ).strip()
+
+
+def digest_with_bearer(
+    host: Host, label: str, token_file: str, path: str
+) -> tuple[str, str]:
+    """The status of one signed request and the sha256 of the bytes it
+    returned. The bytes land in a root-only directory on the host, are hashed
+    there and removed with it, so neither they nor the bearer reach this
+    output or --out: what comes back is a status and a digest."""
+    text = host.sh(
+        label,
+        "work=$(mktemp -d)\n"
+        "code=$(curl -sS -o \"$work/bytes\" -w '%{http_code}' "
+        f"--unix-socket {RUN_SERVICE_SOCKET} "
+        f'-H "Authorization: Bearer $(cat {shlex.quote(token_file)})" '
+        f"http://localhost/v1{path}) || code=curl-failed\n"
+        'printf "%s\\n" "$code"\n'
+        'if [ -s "$work/bytes" ]; then\n'
+        '  sha256sum "$work/bytes" | cut -d" " -f1\n'
+        "else\n"
+        "  echo no-bytes\n"
+        "fi\n"
+        'rm -rf "$work"\n',
+    )
+    status, _, digest = text.strip().partition("\n")
+    return status.strip(), digest.strip()
 
 
 def answer_with_bearer(host: Host, label: str, token_file: str, path: str) -> object:
@@ -2770,41 +2807,58 @@ def check_3e_artifacts(
         f"digests_match={bool(copied) and copied == artifact.get('sha256')}",
     )
     artifact_id = str(artifact.get("artifact_id"))
+    # The two routes a client reads an artifact through: the listing, and the
+    # bytes. Both are the same action and the same grant, so both are read
+    # here with each kind of bearer the plan names.
+    routes = (
+        f"/runs/{run_id}/artifacts",
+        f"/runs/{run_id}/artifacts/{artifact_id}",
+    )
+    unsigned = [
+        status_without_bearer(host, f"3e-artifact-401-{index}", path)
+        for index, path in enumerate(routes)
+    ]
     proof.check(
         "8: the artifact routes with no bearer are 401",
-        status_without_bearer(host, "3e-artifact-401", f"/runs/{run_id}/artifacts")
-        == RUN_UNAUTHORIZED,
+        all(code == RUN_UNAUTHORIZED for code in unsigned),
+        f"codes={unsigned}",
     )
     if "read" in tokens:
-        listed = answer_with_bearer(
-            host, "3e-artifact-rest", tokens["read"], f"/runs/{run_id}/artifacts"
-        )
+        listed = answer_with_bearer(host, "3e-artifact-rest", tokens["read"], routes[0])
         named = json.dumps(listed) if listed is not None else ""
         proof.check(
             "8: a repo-scoped read token lists the run's artifact",
             artifact_id in named,
             f"listed={isinstance(listed, dict)}",
         )
-    else:
-        proof.blocked(
-            "8: a repo-scoped read token lists the run's artifact",
-            "no --token-file: a bearer is printed to a terminal",
-        )
-    if "other-repo" in tokens:
-        answered = status_with_bearer(
-            host,
-            "3e-artifact-403",
-            tokens["other-repo"],
-            f"/runs/{run_id}/artifacts",
+        status, digest = digest_with_bearer(
+            host, "3e-artifact-bytes", tokens["read"], routes[1]
         )
         proof.check(
-            "8: a token for another repository is refused 403",
-            answered == "403",
-            f"code={answered!r}",
+            "8: the bytes the byte route serves match the digest the row holds",
+            *artifact_bytes_verdict(status, digest, str(artifact.get("sha256") or "")),
+        )
+    else:
+        for name in (
+            "8: a repo-scoped read token lists the run's artifact",
+            "8: the bytes the byte route serves match the digest the row holds",
+        ):
+            proof.blocked(name, "no --token-file: a bearer is printed to a terminal")
+    if "other-repo" in tokens:
+        answered = [
+            status_with_bearer(
+                host, f"3e-artifact-403-{index}", tokens["other-repo"], path
+            )
+            for index, path in enumerate(routes)
+        ]
+        proof.check(
+            "8: a token for another repository is refused 403 on both routes",
+            all(code == "403" for code in answered),
+            f"codes={answered}",
         )
     else:
         proof.blocked(
-            "8: a token for another repository is refused 403",
+            "8: a token for another repository is refused 403 on both routes",
             "no --other-repo-token-file",
         )
     control = control_recording(host, "3e-control")
