@@ -839,6 +839,55 @@ def test_the_capture_module_opens_its_file_once_and_never_names_it_to_ffmpeg(
     assert path.read_bytes() == b"already here"
 
 
+def test_a_stop_that_meets_an_ffmpeg_already_gone_is_no_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recorder that passes a stop on to an ffmpeg that has gone has done
+    its work, not failed.
+
+    ffmpeg can finish between the moment this module reads whether it is
+    running and the moment it passes the stop on, and the group of a process
+    the kernel has reaped no longer exists. The stop was for ffmpeg, which
+    stopped itself, so there is nothing left to signal: before this, the
+    kernel's refusal came out of `capture` and left the unit failed, which
+    the settle reads as a failed artifact.
+    """
+    request = run_capture.CaptureRequest(
+        path=tmp_path / "artifact.mp4",
+        display=":97",
+        authority=tmp_path / "Xauthority",
+        screen="320x240",
+        seconds=5,
+        limit_bytes=1024**2,
+    )
+    started = subprocess.Popen
+
+    def ffmpeg_that_has_already_finished(argv, **kwargs):
+        # A process of this recorder's own, in its own session as ffmpeg is,
+        # that has exited and been reaped by the time the stop is passed on.
+        proc = started(
+            [sys.executable, "-c", "pass"],
+            stdin=kwargs.get("stdin"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        proc.wait(timeout=CLI_TIMEOUT_SECONDS)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return proc
+
+    handlers = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+    monkeypatch.setattr(
+        run_capture.subprocess, "Popen", ffmpeg_that_has_already_finished
+    )
+    try:
+        run_capture.capture(request)
+    finally:
+        signal.signal(signal.SIGINT, handlers[0])
+        signal.signal(signal.SIGTERM, handlers[1])
+    assert request.path.is_file()
+
+
 def test_the_capture_module_reads_its_whole_request_from_the_environment(
     tmp_path: Path,
 ) -> None:
