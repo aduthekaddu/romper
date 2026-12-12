@@ -14,6 +14,7 @@ near it and leaves no `Recording` record, so the web surfaces list and serve
 nothing of a run.
 """
 
+import ast
 import hashlib
 import json
 import os
@@ -670,6 +671,39 @@ def test_the_capture_module_reads_its_whole_request_from_the_environment(
     ):
         with pytest.raises(ValueError):
             run_capture.CaptureRequest.from_environ({**environment, key: bad})
+
+
+def _fixture_names(module: str) -> set[str]:
+    """The fixtures one test module defines, read from its source."""
+    tree = ast.parse(Path("tests", f"{module}.py").read_text(encoding="utf-8"))
+    names = set()
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for decorator in node.decorator_list:
+            marker = decorator.func if isinstance(decorator, ast.Call) else decorator
+            if isinstance(marker, ast.Attribute) and marker.attr == "fixture":
+                names.add(node.name)
+    return names
+
+
+def test_the_plugins_this_file_registers_shadow_no_fixture() -> None:
+    """`pytest_plugins` is session-wide: a module named there gives its
+    fixtures to every test of the run, not only to this file.
+
+    So two registered modules that define one name hand every later test
+    whichever was registered last. That is how registering the GUI module
+    here once gave every other run test a `runs_env` with no daemon, and 28
+    tests that needed one failed in the full suite while each passed alone.
+    """
+    registered = {name: _fixture_names(name) for name in [*pytest_plugins, "conftest"]}
+    shadowed = sorted(
+        (one, other, sorted(registered[one] & registered[other]))
+        for one in registered
+        for other in registered
+        if one < other and registered[one] & registered[other]
+    )
+    assert shadowed == []
 
 
 def _artifact_writers(path: Path) -> list[int]:
