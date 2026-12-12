@@ -204,7 +204,7 @@ def _read_stored(layout: RunsLayout, dir_fd: int, agent: str) -> Credential:
 def _parse_credential(raw: bytes) -> Credential:
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         raise RunError(
             "credential_unreadable", "the stored run credential is not valid JSON"
         ) from None
