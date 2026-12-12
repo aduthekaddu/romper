@@ -784,15 +784,18 @@ def _run_artifacts(args: argparse.Namespace, layout: RunsLayout) -> int:
             artifact_id=str(one["artifact_id"]),
             caller=LOCAL_CLI,
         )
-        target = args.out / fetched.path.name
-        try:
-            fd = os.open(
-                target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
-            )
-        except FileExistsError:
-            raise RunError("invalid_request", f"{target} is already there") from None
-        with os.fdopen(fd, "wb") as handle, fetched.path.open("rb") as source:
-            shutil.copyfileobj(source, handle)
+        target = args.out / fetched.name
+        with fetched.handle as source:
+            try:
+                fd = os.open(
+                    target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+                )
+            except FileExistsError:
+                raise RunError(
+                    "invalid_request", f"{target} is already there"
+                ) from None
+            with os.fdopen(fd, "wb") as handle:
+                shutil.copyfileobj(source, handle)
         written.append(str(target))
     result = {**listed, "written": written}
     if args.json:

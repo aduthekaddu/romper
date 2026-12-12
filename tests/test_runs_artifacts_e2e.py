@@ -1145,9 +1145,11 @@ def test_the_bytes_come_from_the_file_the_fetch_verified(
 
     The checks are what hold a client to the run's own artifacts directory: a
     regular file, no symlink anywhere on the way, the trusted user's own, with
-    nothing of it readable by another account. Before this, the fetch closed
+    nothing of it readable by any other account. Before this, the fetch closed
     that descriptor and handed back a path for the surface to open again, so
-    whatever answered to the name at the second open was served instead.
+    whatever answered to the name at the second open was served instead. The
+    route is the surface under test here, because `--out` runs in its own
+    process; both read the one file the fetch opened.
     """
     from test_runs_resume_e2e import _completed_run
 
@@ -1181,14 +1183,9 @@ def test_the_bytes_come_from_the_file_the_fetch_verified(
     assert served.status_code == 200, served.text
     assert served.content == planted["body"]
     assert hashlib.sha256(served.content).hexdigest() == planted["sha256"]
-
-    # The CLI copies the same bytes out, through the same one read.
-    path.unlink()
-    path.symlink_to(elsewhere)
-    out = tmp_path / "out"
-    out.mkdir()
-    rest.cli_json("artifacts", run_id, "--out", str(out))
-    assert [one.read_bytes() for one in sorted(out.iterdir())] == [planted["body"]]
+    assert served.headers["content-length"] == str(len(planted["body"]))
+    # The name is still the planted link, so nothing reopened it.
+    assert path.is_symlink()
 
 
 def test_the_cli_lists_a_run_s_artifacts_and_writes_the_bytes_out(
@@ -1332,9 +1329,13 @@ def test_a_fetch_opens_one_file_name_of_one_kind(gui_store) -> None:
         path.write_bytes(b"planted")
         path.chmod(0o600)
 
-    assert artifacts.open_artifact_file(layout, run_id=run_id, name=f"{ident}.mp4") == (
-        directory / f"{ident}.mp4"
-    )
+    with artifacts.open_artifact_file(
+        layout, run_id=run_id, name=f"{ident}.mp4"
+    ) as opened:
+        assert opened.read() == b"planted"
+        assert os.path.samestat(
+            os.fstat(opened.fileno()), (directory / f"{ident}.mp4").stat()
+        )
     for name in (
         f"{ident}.json",
         "short.mp4",

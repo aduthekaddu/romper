@@ -30,6 +30,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from romper import display as display_module
 from romper import record
@@ -252,14 +253,16 @@ def open_artifacts_dir(layout: RunsLayout, run_dir_fd: int) -> int:
         return layout.open_run_subdir(run_dir_fd, ARTIFACTS, create=True)
 
 
-def open_artifact_file(layout: RunsLayout, *, run_id: str, name: str) -> Path:
-    """The verified path of one artifact's file, or a refusal.
+def open_artifact_file(layout: RunsLayout, *, run_id: str, name: str) -> BinaryIO:
+    """One artifact's file, open for reading, or a refusal.
 
     The file is reached through the run's own directory and the private
     artifacts directory inside it, so every rule those two are held to is
     checked again on the way: no symlink anywhere, the trusted user's own
     directory, and a plain file with nothing of it readable by any other
-    account. A client is given the bytes, never this path.
+    account. The caller is given that file and never its path, because a path
+    is checked once and opened again: whatever answered to the name at the
+    second open would be what a client was served. The caller closes it.
 
     The name comes from a row this daemon wrote, and it is built again from
     the id inside it before it is used, so it is one file name of one kind and
@@ -299,9 +302,10 @@ def open_artifact_file(layout: RunsLayout, *, run_id: str, name: str) -> Path:
                 "store_unavailable",
                 f"{path} is not a private file of uid {layout.trusted_uid}",
             )
-    finally:
+    except BaseException:
         os.close(fd)
-    return path
+        raise
+    return os.fdopen(fd, "rb")
 
 
 def start(

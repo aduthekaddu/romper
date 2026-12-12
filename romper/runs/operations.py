@@ -16,10 +16,11 @@ which door. Nothing here opens a layout, loads a config or writes to a
 terminal: that is each surface's own work.
 """
 
+import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from typing import BinaryIO
 
 from romper.runs import (
     GUI_UNAVAILABLE,
@@ -160,13 +161,20 @@ def read_artifacts(
 
 @dataclass(frozen=True)
 class ArtifactFile:
-    """One artifact a caller may have: what it is, and where this host holds
-    it. The path is for the surface that streams or copies the bytes, and it
-    reaches no client."""
+    """One artifact a caller may have: what it is, and the file itself.
+
+    The file is open and verified, and the surface that streams or copies the
+    bytes reads it as it is: no path of this host reaches a client, and no
+    second open can be given another file. The surface closes `handle`.
+    `name` is the file name for a copy a caller asked to keep, and `size` is
+    what that one read holds.
+    """
 
     artifact: dict[str, object]
     media_type: str
-    path: Path
+    name: str
+    size: int
+    handle: BinaryIO
 
 
 def read_artifact_file(
@@ -195,10 +203,18 @@ def read_artifact_file(
             "artifact is not a finished file",
             state=str(record["state"]),
         )
+    handle = open_artifact_file(layout, run_id=str(run["run_id"]), name=name)
+    try:
+        size = os.fstat(handle.fileno()).st_size
+    except BaseException:
+        handle.close()
+        raise
     return ArtifactFile(
         artifact=record,
         media_type=str(record["media_type"]),
-        path=open_artifact_file(layout, run_id=str(run["run_id"]), name=name),
+        name=name,
+        size=size,
+        handle=handle,
     )
 
 
