@@ -5,6 +5,7 @@ Trusted same-user local-root test fixture only; not an OS-enforced sandbox.
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import selectors
@@ -76,6 +77,7 @@ PROBE_KINDS = frozenset(
         "chmod",
         "writable",
         "lock",
+        "userns",
         "tcp",
         "abstract",
         "resolve",
@@ -180,7 +182,12 @@ ONE_PAGE_BYTES = 4096
 USAGE_MARKER_FILE = "fixture-usage.json"
 USAGE_REPORT_FILE = "fixture-usage-report.json"
 USAGE_STATE_FILE = ".fixture-usage.json"
-USAGE_KEYS = frozenset({"model", "steps"})
+# With `before_turn` the thread reports what it has already counted before it
+# starts the turn, which is what the pinned app-server does on a resumed
+# thread (measured on HOST at C16's Tier 2A): one notification carrying the
+# thread's carried total and the `last` this key names. The turn's own steps
+# still follow `turn/started`.
+USAGE_KEYS = frozenset({"model", "steps", "before_turn"})
 USAGE_STEP_KEYS = frozenset({"last", "total", "repeat", "count"})
 USAGE_COUNT_KEYS = ("input", "output", "cached", "cache_write")
 MAX_USAGE_MARKER_BYTES = 8192
@@ -211,7 +218,7 @@ MAX_THREAD_FILE_BYTES = 1024
 MAX_TURNS_LOG_BYTES = 64 * 1024
 # What the pinned app-server answers when a thread id names no rollout.
 NO_ROLLOUT_MESSAGE = "no rollout found for thread id"
-INPUT_DIGEST_PREFIX = "sha256:"
+EARLY_TURN_REPLY_FILE = "fixture-early-turn-reply.txt"
 HOLD_CHILD_ARG = "--hold-child"
 STUBBORN_ARG = "--stubborn"
 STUBBORN_MARKER_CONTENT = b"stubborn\n"
@@ -308,21 +315,19 @@ def _item_started(item: dict[str, object]) -> None:
     )
 
 
-def _command_item(
-    item_id: str, *, command_pad: int = 0, output_bytes: int = 0
-) -> dict[str, object]:
+def _command_item(item_id: str, *, command_pad: int = 0) -> dict[str, object]:
     """One commandExecution item, with every key the pinned protocol requires.
-    The padding sits in `command`, which romper stores nowhere, so a frame can
+    The padding sits in `cwd`, which romper stores nowhere, so a frame can
     be made any size without filling the run's events."""
     return {
         "type": "commandExecution",
         "id": item_id,
-        "command": "c" * command_pad if command_pad else "/bin/true",
+        "command": "/bin/true",
         "commandActions": [],
-        "cwd": os.getcwd(),
+        "cwd": "c" * command_pad if command_pad else os.getcwd(),
         "status": "completed",
         "exitCode": 0,
-        "aggregatedOutput": "o" * output_bytes if output_bytes else None,
+        "aggregatedOutput": None,
     }
 
 
@@ -455,9 +460,11 @@ def _log_turn(input_text: object) -> None:
     """Append what this turn ran as to the checkout's turn log: its number,
     the thread it ran on, how that thread was opened, the digest it accepted
     as input, and the process that ran it."""
-    digest = ""
-    if isinstance(input_text, str) and input_text.startswith(INPUT_DIGEST_PREFIX):
-        digest = input_text[len(INPUT_DIGEST_PREFIX) :]
+    digest = (
+        hashlib.sha256(input_text.encode()).hexdigest()
+        if isinstance(input_text, str)
+        else ""
+    )
     previous = _read_marker(TURNS_LOG_FILE, MAX_TURNS_LOG_BYTES) or b""
     line = _encode_json_line(
         {
@@ -577,7 +584,7 @@ def _check_probe_target(target: object) -> dict[str, object]:
             raise ValueError(f"{kind} probe target must set path alone")
         if not path.startswith("/") or "\0" in path:
             raise ValueError(f"{kind} probe target path must be absolute")
-    elif kind in ("writable", "lock"):
+    elif kind in ("writable", "lock", "userns"):
         if set(target) != {"name", "kind"}:
             raise ValueError(f"{kind} probe target names no path of its own")
     elif kind == "tcp":
@@ -651,6 +658,18 @@ def _writable_mounts() -> list[str]:
 
 def _try_probe(target: dict[str, object]) -> str:
     kind = target["kind"]
+    if kind == "userns":
+        result = subprocess.run(
+            ["/usr/bin/unshare", "-U", "/usr/bin/true"],
+            capture_output=True,
+            text=True,
+            env={"LC_ALL": "C"},
+            timeout=5,
+            check=False,
+        )
+        if result.returncode == 0:
+            return "ran"
+        return f"exit {result.returncode}: {result.stderr.strip()}"
     if kind == "chmod":
         os.chmod(str(target["path"]), PROBE_CHMOD_MODE)
         return "changed"
@@ -1155,9 +1174,7 @@ def _answer_steer(frame: dict[str, object]) -> None:
         else None
     )
     digest = (
-        text[len(INPUT_DIGEST_PREFIX) :]
-        if isinstance(text, str) and text.startswith(INPUT_DIGEST_PREFIX)
-        else None
+        hashlib.sha256(text.encode()).hexdigest() if isinstance(text, str) else None
     )
     previous = _read_marker(STEERS_LOG_FILE, MAX_TURNS_LOG_BYTES) or b""
     _write_safe_file(
@@ -1501,12 +1518,31 @@ def _run_flood(plan: dict[str, object], stop_state: list[bool]) -> int | None:
     for index in range(items):
         if stop_state[0]:
             return 1
-        item = _command_item(
-            f"fixture-flood-item-{index}",
-            command_pad=pad_bytes,
-            output_bytes=output_bytes,
-        )
+        item_id = f"fixture-flood-item-{index}"
+        if output_bytes:
+            item = _command_item(item_id, command_pad=pad_bytes)
+        else:
+            item = {
+                "id": item_id,
+                "type": "reasoning",
+                "summary": [],
+                "content": ["c" * pad_bytes],
+            }
         _item_started(item)
+        for offset in range(0, output_bytes, FLOOD_WRITE_BYTES):
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/commandExecution/outputDelta",
+                    "params": {
+                        "threadId": _thread_id(),
+                        "turnId": TURN_ID,
+                        "itemId": item["id"],
+                        "delta": "o" * min(FLOOD_WRITE_BYTES, output_bytes - offset),
+                    },
+                }
+            )
+            frames += 1
         _item_completed(item)
         frames += 2
     for index in range(open_items):
@@ -1624,7 +1660,14 @@ def _usage_plan() -> dict[str, object] | None:
                 "count": count,
             }
         )
-    return {"model": model, "steps": steps}
+    before = marker.get("before_turn")
+    return {
+        "model": model,
+        "steps": steps,
+        "before_turn": (
+            None if before is None else _usage_counts(before, label="before_turn last")
+        ),
+    }
 
 
 def _usage_model() -> str:
@@ -1687,6 +1730,17 @@ def _send_usage(last: dict[str, int], total: dict[str, int]) -> None:
             },
         }
     )
+
+
+def _report_thread_usage(plan: dict[str, object]) -> None:
+    """Report what the thread has already counted, before the turn starts, as
+    a resumed thread does. The carried total is left as it is: these tokens
+    belong to the turns that spent them."""
+    last = plan["before_turn"]
+    if last is None or _open_thread["opened_by"] != "resume":
+        return
+    assert isinstance(last, dict)
+    _send_usage(last, _carried_usage_total())
 
 
 def _report_usage(plan: dict[str, object]) -> None:
@@ -2004,6 +2058,10 @@ def main(argv: list[str] | None = None) -> int:
                     _send_error(req_id, -32600, "turn/start refused by the fixture")
                     return 1
                 turn_ran = True
+                early_reply = (
+                    _read_marker(EARLY_TURN_REPLY_FILE, MAX_HOLD_MARKER_BYTES)
+                    is not None
+                )
                 first_input = params.get("input")
                 try:
                     _log_turn(
@@ -2032,6 +2090,12 @@ def main(argv: list[str] | None = None) -> int:
                 except (OSError, UnicodeDecodeError, ValueError):
                     _send_error(req_id, -32000, "fixture usage marker failed")
                     return 1
+                if usage is not None:
+                    try:
+                        _report_thread_usage(usage)
+                    except (OSError, UnicodeDecodeError, ValueError):
+                        _send_error(req_id, -32000, "fixture usage report failed")
+                        return 1
                 if approvals is not None and approvals["when"] == "before-turn":
                     # These requests reach romper before it knows the turn id,
                     # so a refusal there ends the launch.
@@ -2042,6 +2106,14 @@ def main(argv: list[str] | None = None) -> int:
                         return 1
                     if asked is not None:
                         return asked
+                if early_reply:
+                    _send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"turn": _turn("inProgress")},
+                        }
+                    )
                 _send(
                     {
                         "jsonrpc": "2.0",
@@ -2147,13 +2219,14 @@ def main(argv: list[str] | None = None) -> int:
                         },
                     }
                 )
-                _send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {"turn": _turn(TURN_COMPLETED)},
-                    }
-                )
+                if not early_reply:
+                    _send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"turn": _turn(TURN_COMPLETED)},
+                        }
+                    )
             elif method == "turn/interrupt":
                 # An interrupt that arrives outside a turn is answered and
                 # ends the worker, which is what closing stdin would do.

@@ -23,9 +23,13 @@ before the worker can send a byte.
 Lifetime: the helper's `--exit-fd` is the read end of a pipe this process
 holds. Whatever ends this process closes it, so the helper goes too, with no
 pid file and no sweep. bubblewrap's `--die-with-parent` closes the other
-direction.
+direction. And this process dies with the one that started it, because that
+one is killed outright in the cases nothing else covers: a `romper run
+credential login` the operator interrupts has no systemd scope to end the
+tree, so the kernel's parent-death signal is what ends it.
 """
 
+import ctypes
 import fcntl
 import json
 import os
@@ -38,6 +42,10 @@ MAX_INFO_BYTES = 64 * 1024
 # The descriptor of the user namespace that owns a namespace (linux/nsfs.h).
 NS_GET_USERNS = 0xB701
 DEFAULT_READY_TIMEOUT = 10.0
+# prctl(PR_SET_PDEATHSIG, ...) from <linux/prctl.h>.
+PR_SET_PDEATHSIG = 1
+# The process the kernel hands an orphan to: pid 1 of its pid namespace.
+REAPER_PID = 1
 HELPER_EXIT_TIMEOUT = 5.0
 # The device inside the sandbox the helper owns the other end of.
 TAP_DEVICE = "tap0"
@@ -49,6 +57,34 @@ EX_UNAVAILABLE = 69
 
 class LaunchError(Exception):
     pass
+
+
+def _die_with_caller() -> None:
+    """Ask the kernel to kill this process when the process that started it
+    goes, so a launch whose caller was killed outright leaves no sandbox and
+    no helper behind.
+
+    A caller that died between the fork and this call would never have
+    triggered the signal: the kernel has already made the reaper this
+    process's parent, and the signal would bind to the reaper, which outlives
+    everything. Such a launch is refused here instead of running on with
+    nothing watching it. A reparent shows as the reaper's own pid: a launch of
+    romper's always has the process that built it as its parent, and no
+    process between the two makes itself a subreaper.
+
+    The parent is read again after the bind, so a caller that dies inside this
+    call is caught as well.
+    """
+    started_by = os.getppid()
+    if started_by == REAPER_PID:
+        raise LaunchError("the caller of this launch is already gone")
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.restype = ctypes.c_int
+    libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+    if libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
+        raise LaunchError("this launch could not be bound to its caller")
+    if os.getppid() != started_by:
+        raise LaunchError("the caller of this launch is already gone")
 
 
 def _read_child_pid(info_fd: int) -> int:
@@ -113,6 +149,7 @@ def _wait_ready(ready_fd: int, helper: subprocess.Popen, deadline: float) -> Non
 
 
 def main(argv: list[str]) -> int:
+    _die_with_caller()
     helper_binary = None
     helper_flags: list[str] = []
     keep_fds: list[int] = []

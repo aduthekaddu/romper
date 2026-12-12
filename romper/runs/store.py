@@ -16,8 +16,10 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 from romper.runs import (
+    FIXTURE_WORKER,
     LOCAL_CLI,
     THREAD_MISSING,
+    WORKERS,
     RunError,
     RunsConfig,
     check_idempotency_key,
@@ -74,8 +76,6 @@ SETTLED_TURN_STATES = frozenset(TurnState) - frozenset(
 SCHEMA_VERSION = 4
 # The turn columns that hold what this turn has cost, in the ledger's order.
 USAGE_COUNT_COLUMNS = tuple(f"usage_{field}" for field in COUNT_FIELDS)
-# The only worker 3B runs. runs.worker has no CHECK, so 3C can add one.
-FIXTURE_WORKER = "fixture"
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 # A display record's own generation, as `DisplayManager.reserve` writes it.
 DISPLAY_GENERATION_RE = re.compile(r"[0-9a-f]{32}")
@@ -445,8 +445,13 @@ def _whole_number_in(value: object, low: int, high: int) -> bool:
     return type(value) is int and low <= value <= high
 
 
-def _check_private_db_file(fd: int, state_fd: int, name: str) -> None:
-    info = os.fstat(fd)
+def _check_private_db_file(state_fd: int, name: str) -> None:
+    """Refuse a database this user does not hold as a private single-link
+    regular file. It reads the entry and never opens the file: closing any
+    descriptor on it drops every lock this process holds on it, including the
+    one SQLite holds for each live connection, and another process's last
+    close would then delete the log under them (#77)."""
+    info = os.lstat(name, dir_fd=state_fd)
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_uid != os.geteuid()
@@ -454,12 +459,22 @@ def _check_private_db_file(fd: int, state_fd: int, name: str) -> None:
         or info.st_nlink != 1
     ):
         raise OSError("runs database must be a private single-link regular file")
-    entry = os.lstat(name, dir_fd=state_fd)
-    if not stat.S_ISREG(entry.st_mode) or (entry.st_dev, entry.st_ino) != (
-        info.st_dev,
-        info.st_ino,
-    ):
-        raise OSError("runs database path changed while opening")
+
+
+def _create_db_file(state_fd: int, name: str) -> None:
+    """Create the database file when there is none. A file this call created
+    is a new one, so closing its descriptor drops no lock a connection
+    holds."""
+    try:
+        fd = os.open(
+            name,
+            os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=state_fd,
+        )
+    except FileExistsError:
+        return
+    os.close(fd)
 
 
 def _check_sidecar(state_fd: int, name: str) -> None:
@@ -727,7 +742,7 @@ def _optional_text(value: object) -> str | None:
 
 def check_worker(worker: object) -> None:
     """Refuse a stored worker this romper does not run."""
-    if worker != FIXTURE_WORKER:
+    if worker not in WORKERS:
         raise RunError(
             "store_unavailable", "run names a worker this romper does not run"
         )
@@ -1090,8 +1105,9 @@ def _insert_turn(
     new_turn: NewTurn,
     created_at: str,
     prompt: QueuedPrompt,
-) -> int:
-    """Append one turn to this run. The only place a turn row is created."""
+) -> tuple[int, int]:
+    """Append one turn to this run, and answer its id and its seq. The only
+    place a turn row is created."""
     cursor = conn.execute(
         """
         INSERT INTO turns (
@@ -1112,7 +1128,13 @@ def _insert_turn(
             run_id,
         ),
     )
-    return int(cursor.lastrowid or 0)
+    turn_id = int(cursor.lastrowid or 0)
+    seq = int(
+        conn.execute("SELECT seq FROM turns WHERE turn_id = ?", (turn_id,)).fetchone()[
+            "seq"
+        ]
+    )
+    return turn_id, seq
 
 
 def _insert_steer(
@@ -1175,8 +1197,7 @@ def _queued_turn(
 
 def _steer_row(conn: sqlite3.Connection, run_id: str, seq: int) -> sqlite3.Row:
     row = conn.execute(
-        "SELECT seq, state, reason, prompt_length, prompt_sha256 FROM steers "
-        "WHERE run_id = ? AND seq = ?",
+        "SELECT seq, state, reason, prompt, prompt_length, prompt_sha256 FROM steers WHERE run_id = ? AND seq = ?",
         (run_id, seq),
     ).fetchone()
     if row is None:
@@ -1278,7 +1299,8 @@ def _write_outcome(
     Every update is guarded on the state the view read, so a writer that lost
     its race writes nothing. The events the outcome names are written in the
     same transaction, so no settled run is left without its `run.finished`.
-    Returns the id of the turn it appended, or the seq of the steer, if any.
+    Returns the id of the turn it appended, or the seq of the steer it
+    appended, if any: one outcome never appends both.
 
     W1 belongs here too: a turn that leaves `queued`, and a steer that leaves
     `pending`, lose their raw prompt text, and the same transaction tells the
@@ -1418,11 +1440,16 @@ def _write_outcome(
                 "store_unavailable",
                 "steer state changed before its outcome was written",
             )
+    new_steer_seq: int | None = None
     new_turn_id: int | None = None
+    new_turn_seq: int | None = None
     if outcome.new_steer:
         if prompt is None or at is None or view.active_turn is None:
             raise ValueError("a new steer needs its turn, prompt and time")
-        new_turn_id = _insert_steer(
+        # A steer's seq counts per run and a turn's id counts across the
+        # store, so each kind keeps its own name: an event names a turn id,
+        # and a seq that reached that name would be read as another turn.
+        new_steer_seq = _insert_steer(
             conn,
             run_id=run_id,
             turn_id=view.active_turn.turn_id,
@@ -1432,7 +1459,7 @@ def _write_outcome(
     if outcome.new_turn is not None:
         if prompt is None or at is None:
             raise ValueError("a new turn needs its prompt and the time it arrived")
-        new_turn_id = _insert_turn(
+        new_turn_id, new_turn_seq = _insert_turn(
             conn,
             run_id=run_id,
             new_turn=outcome.new_turn,
@@ -1450,14 +1477,18 @@ def _write_outcome(
     elif outcome.turns:
         event_turn, event_seq = outcome.turns[0].turn_id, outcome.turns[0].seq
     elif new_turn_id is not None:
-        event_turn = new_turn_id
+        event_turn, event_seq = new_turn_id, new_turn_seq
     for event_type, created_at, payload in events:
+        if event_seq is not None:
+            # Every payload names the turn it belongs to, so a client can map
+            # an event to a turn it has read: the row's own turn id is in no
+            # reply (3C-A2-3). A caller that named the seq itself keeps it.
+            payload = {"turn_seq": event_seq, **payload}
         if event_type == "run.finished":
-            # Every settle says which turn the run ended on and which turns
-            # behind it never ran, whichever path settled it.
+            # Every settle says which turns behind the one the run ended on
+            # never ran, whichever path settled it.
             payload = {
                 **payload,
-                **({} if event_seq is None else {"turn_seq": event_seq}),
                 "cancelled_turns": list(outcome.cancelled_turns),
             }
         _insert_event(
@@ -1468,7 +1499,7 @@ def _write_outcome(
             created_at=created_at,
             payload=payload,
         )
-    return new_turn_id
+    return new_turn_id if new_turn_id is not None else new_steer_seq
 
 
 def _refuse(refusal: Refusal) -> RunError:
@@ -1747,22 +1778,12 @@ class RunStore:
         try:
             for sidecar in DB_SIDECARS:
                 _check_sidecar(state_fd, sidecar)
+            if prepare:
+                _create_db_file(state_fd, DATABASE)
             try:
-                db_fd = os.open(
-                    DATABASE,
-                    (os.O_CREAT if prepare else 0)
-                    | os.O_RDWR
-                    | os.O_NOFOLLOW
-                    | os.O_NONBLOCK,
-                    0o600,
-                    dir_fd=state_fd,
-                )
+                _check_private_db_file(state_fd, DATABASE)
             except FileNotFoundError:
                 raise _no_store() from None
-            try:
-                _check_private_db_file(db_fd, state_fd, DATABASE)
-            finally:
-                os.close(db_fd)
         finally:
             os.close(state_fd)
 
@@ -1837,17 +1858,9 @@ class RunStore:
             for sidecar in DB_SIDECARS:
                 _check_sidecar(state_fd, sidecar)
             try:
-                db_fd = os.open(
-                    DATABASE,
-                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                    dir_fd=state_fd,
-                )
+                _check_private_db_file(state_fd, DATABASE)
             except FileNotFoundError:
                 raise _no_store() from None
-            try:
-                _check_private_db_file(db_fd, state_fd, DATABASE)
-            finally:
-                os.close(db_fd)
         finally:
             os.close(state_fd)
 
@@ -1920,6 +1933,8 @@ class RunStore:
         base_sha: str,
         created_at: str,
         prompt_digest: dict[str, int | str],
+        prompt: str | None = None,
+        worker: str = FIXTURE_WORKER,
         idempotency_key: str | None = None,
         request_sha256: str | None = None,
         actor: str = LOCAL_CLI_ACTOR,
@@ -1977,19 +1992,16 @@ class RunStore:
                     worktree,
                     base_sha,
                     created_at,
-                    FIXTURE_WORKER,
+                    worker,
                     int(gui),
                 ),
             )
-            # The first turn's raw text never reaches the store: the daemon
-            # claims the run while the command that holds the text is still
-            # waiting, and only a turn queued behind a settle needs it stored.
-            turn_id = _insert_turn(
+            turn_id, turn_seq = _insert_turn(
                 conn,
                 run_id=run_id,
                 new_turn=created.new_turn,
                 created_at=created_at,
-                prompt=QueuedPrompt(text=None, digest=prompt_digest),
+                prompt=QueuedPrompt(text=prompt, digest=prompt_digest),
             )
             _insert_event(
                 conn,
@@ -1997,7 +2009,12 @@ class RunStore:
                 turn_id=turn_id,
                 event_type="run.queued",
                 created_at=created_at,
-                payload={"repo": repo, "agent": agent, "base_sha": base_sha},
+                payload={
+                    "turn_seq": turn_seq,
+                    "repo": repo,
+                    "agent": agent,
+                    "base_sha": base_sha,
+                },
             )
             if idempotency_key is not None and validated_digest is not None:
                 conn.execute(
@@ -2661,23 +2678,20 @@ class RunStore:
             ).fetchone()
             return None if row is None else int(row["seq"])
 
-    def claim_steer(self, *, run_id: str, seq: int) -> dict[str, int | str] | None:
-        """Mark a pending steer sent, which clears its text, and return the
-        digest the worker gets. None when a stop or an interrupt settled it
-        first: then nothing may be sent."""
+    def claim_steer(self, *, run_id: str, seq: int) -> str | None:
+        """Return a pending steer's text and clear it in the claim transaction."""
         with self._write_tx() as conn:
             view = _read_view(conn, run_id)
             outcome = transitions.apply(view, transitions.SteerClaimed(seq=seq))
             if isinstance(outcome, Refusal):
                 return None
+            text = _steer_row(conn, run_id, seq)["prompt"]
+            if not isinstance(text, str):
+                raise RunError("store_unavailable", "pending steer has no prompt")
             _write_outcome(
                 conn, run_id=run_id, view=view, outcome=outcome, host=self._host
             )
-            row = _steer_row(conn, run_id, seq)
-            return {
-                "length": int(row["prompt_length"]),
-                "sha256": str(row["prompt_sha256"]),
-            }
+            return text
 
     def settle_steer(
         self, *, run_id: str, seq: int, code: str | None, settled_at: str
@@ -2909,11 +2923,17 @@ class RunStore:
         written: the row is what the settle and recovery read, and no cap can
         truncate it.
         """
+        # Only a turn that is still its worker's own takes counts: the settle
+        # queues what the row holds for the outbox, so a write after it would
+        # never be sent (3C-A2-2).
+        active = ", ".join("?" for _ in transitions.ACTIVE_TURN_STATES)
+        states = tuple(sorted(transitions.ACTIVE_TURN_STATES))
         with self._write_tx() as conn:
             if counts is None:
                 cursor = conn.execute(
-                    "UPDATE turns SET usage_state = ? WHERE turn_id = ? AND run_id = ?",
-                    (state, turn_id, run_id),
+                    "UPDATE turns SET usage_state = ? WHERE turn_id = ? "
+                    f"AND run_id = ? AND state IN ({active})",
+                    (state, turn_id, run_id, *states),
                 )
             else:
                 assignments = ", ".join(
@@ -2921,8 +2941,9 @@ class RunStore:
                 )
                 cursor = conn.execute(
                     "UPDATE turns SET usage_state = ?, usage_model = ?, "
-                    f"{assignments} WHERE turn_id = ? AND run_id = ?",
-                    (state, model, *counts, turn_id, run_id),
+                    f"{assignments} WHERE turn_id = ? AND run_id = ? "
+                    f"AND state IN ({active})",
+                    (state, model, *counts, turn_id, run_id, *states),
                 )
             if cursor.rowcount != 1:
                 raise RunError(
@@ -3240,6 +3261,7 @@ class RunStore:
         turn_outcome: TurnOutcome = TurnOutcome.COMPLETED,
         failure: str | None = None,
         events_dropped: int = 0,
+        worker_counts: dict[str, int] | None = None,
         before_commit: Callable[[], None] | None = None,
     ) -> dict[str, object]:
         """Settle the turn the driver drove, with the snapshot it captured.
@@ -3290,6 +3312,11 @@ class RunStore:
                             "revision_sha": revision_sha,
                             "tree_sha": tree_sha,
                             "events_dropped": events_dropped,
+                            **(
+                                {"worker_counts": worker_counts}
+                                if worker_counts is not None
+                                else {}
+                            ),
                         },
                     )
                     for event_type in outcome.events
@@ -3589,7 +3616,11 @@ class RunStore:
         self, run_id: str, *, queue_config: RunsConfig | None = None
     ) -> dict[str, object]:
         row, turns, events, queue = self._read_run(
-            run_id, after_seq=0, limit=None, queue_config=queue_config
+            run_id,
+            after_seq=0,
+            limit=None,
+            with_turns=True,
+            queue_config=queue_config,
         )
         result = {
             **_serialize_run(row),
@@ -3618,7 +3649,9 @@ class RunStore:
                 "invalid_limit",
                 f"limit must be a whole number from 1 to {EVENTS_MAX_LIMIT}",
             )
-        _, _, events, _ = self._read_run(run_id, after_seq=after_seq, limit=limit + 1)
+        _, _, events, _ = self._read_run(
+            run_id, after_seq=after_seq, limit=limit + 1, with_turns=False
+        )
         page = events[:limit]
         return {
             "run_id": run_id,
@@ -3633,6 +3666,7 @@ class RunStore:
         *,
         after_seq: int,
         limit: int | None,
+        with_turns: bool,
         queue_config: RunsConfig | None = None,
     ) -> tuple[
         sqlite3.Row,
@@ -3640,9 +3674,14 @@ class RunStore:
         list[dict[str, object]],
         QueueStatus | None,
     ]:
-        """Read the run's row, its turns with their steers, and its events
-        after after_seq in seq order, at most limit of them, in one read
-        transaction."""
+        """Read the run's row, its events after after_seq in seq order, at
+        most limit of them, with `with_turns` its turns and their steers, and
+        with `queue_config` where a queued run waits, in one read transaction.
+
+        A caller that answers with events alone asks for no turn: a stream
+        reads a page on every tick, so reading every turn and every steer of
+        the run for it is a cost that repeats per tick per stream (3C-A2-4).
+        """
         try:
             with self._read_conn() as conn:
                 row = conn.execute(
@@ -3655,16 +3694,24 @@ class RunStore:
                     if queue_config is not None and row["state"] == "queued"
                     else None
                 )
-                turn_rows = conn.execute(
-                    "SELECT * FROM turns WHERE run_id = ? ORDER BY seq", (run_id,)
-                ).fetchall()
-                steer_rows = conn.execute(
-                    """
-                    SELECT turn_id, seq, state, reason
-                    FROM steers WHERE run_id = ? ORDER BY seq
-                    """,
-                    (run_id,),
-                ).fetchall()
+                turn_rows = (
+                    conn.execute(
+                        "SELECT * FROM turns WHERE run_id = ? ORDER BY seq", (run_id,)
+                    ).fetchall()
+                    if with_turns
+                    else []
+                )
+                steer_rows = (
+                    conn.execute(
+                        """
+                        SELECT turn_id, seq, state, reason
+                        FROM steers WHERE run_id = ? ORDER BY seq
+                        """,
+                        (run_id,),
+                    ).fetchall()
+                    if with_turns
+                    else []
+                )
                 event_rows = conn.execute(
                     """
                     SELECT seq, turn_id, type, created_at, payload_json

@@ -20,6 +20,7 @@ import json
 import resource
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -36,7 +37,8 @@ from test_runs_credential_e2e import (
     _run_credential,
 )
 
-from romper.runs.launcher import CODEX_HANDSHAKE_ARGS
+from romper import apps, catalog
+from romper.runs.launcher import CODEX_CODE_MODE_HOST, CODEX_HANDSHAKE_ARGS
 
 pytest_plugins = ["test_runs_core_e2e"]
 
@@ -162,9 +164,107 @@ def _prepared(parent: Path) -> tuple[Path, HostEgress]:
     return root, egress
 
 
-# What a root with every prerequisite but these two reports: this version has
-# no Codex adapter, and a root with no sandbox copy can start no handshake.
-CONTROL_REASONS = ["adapter_unavailable", "sandbox_unavailable"]
+# What a root that pins Codex through the app catalog carries, instead of a
+# build its own settings name: the catalog file `romper apps` reads and the two
+# files it installed. The stand-in binary stands in for Codex, and these bytes
+# for the code-mode host beside it: what is under test is the digest romper
+# checks and the file it mounts, not what either program does.
+CODEX_VERSION = "0.163.0"
+CODE_MODE_HOST_BYTES = b"#!/bin/sh\nexit 0\n"
+OTHER_HOST_BYTES = b"#!/bin/sh\nexit 1\n"
+
+
+def _catalog_text(*, binary_sha256: str, host_sha256: str | None) -> str:
+    """One catalog recipe for Codex, shaped like the one romper ships, pinning
+    the stand-in files this root installed. `host_sha256` of None is a catalog
+    that pins no code-mode host at all."""
+    extra = (
+        ""
+        if host_sha256 is None
+        else (
+            "\n[[extra]]\n"
+            f'path = "{CODEX_CODE_MODE_HOST}"\n'
+            f'member = "{CODEX_CODE_MODE_HOST}-x86_64-unknown-linux-musl"\n'
+            'mode = "0755"\n'
+            'group = "root"\n'
+            "\n[extra.x86_64]\n"
+            'url = "https://example.com/code-mode-host.tar.gz"\n'
+            f'sha256 = "{"1" * 64}"\n'
+            f'binary_sha256 = "{host_sha256}"\n'
+        )
+    )
+    return (
+        'name = "Codex"\n'
+        'kind = "cli"\n'
+        f'version = "{CODEX_VERSION}"\n'
+        'command = "codex"\n'
+        'window = "Codex"\n'
+        'icon = "romper-codex"\n'
+        "\n[source]\n"
+        'format = "tar"\n'
+        'member = "codex-x86_64-unknown-linux-musl"\n'
+        "\n[source.x86_64]\n"
+        'url = "https://example.com/codex.tar.gz"\n'
+        f'sha256 = "{"0" * 64}"\n'
+        f'binary_sha256 = "{binary_sha256}"\n'
+        f"{extra}"
+    )
+
+
+def _install_catalog(
+    root: Path,
+    *,
+    host: bytes | None = CODE_MODE_HOST_BYTES,
+    pinned: bytes | None = CODE_MODE_HOST_BYTES,
+) -> Path:
+    """Pin Codex through the app catalog on this root, the way a host does:
+    the recipe under romper's own catalog directory, and the files
+    `romper apps install codex` places beside each other.
+
+    `host` is what the installed code-mode host holds, and None is a root
+    where it was never installed at all. `pinned` is what the catalog pins it
+    by, so a caller can ask for a root whose installed file is not the one its
+    own catalog names; None is a catalog that pins no code-mode host.
+
+    Returns the directory the two files are in.
+    """
+    binary_sha256 = _fake_codex_sha256()
+    host_sha256 = None if pinned is None else hashlib.sha256(pinned).hexdigest()
+    text = _catalog_text(binary_sha256=binary_sha256, host_sha256=host_sha256)
+    recipe = catalog.parse("codex", tomllib.loads(text))
+    binary = root.joinpath(*apps.binary_path(recipe).parts[1:])
+    binary.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    binary.write_bytes(FAKE_CODEX.read_bytes())
+    binary.chmod(0o755)
+    if host is not None:
+        beside = binary.parent / CODEX_CODE_MODE_HOST
+        beside.write_bytes(host)
+        beside.chmod(0o755)
+    pinned = root.joinpath(*catalog.HOST_CATALOG.parts[1:]) / "codex.toml"
+    pinned.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    pinned.write_text(text, encoding="utf-8")
+    pinned.chmod(0o644)
+    return binary.parent
+
+
+def _catalog_prepared(parent: Path, **installed: bytes | None) -> tuple[Path, Path]:
+    """A root whose Codex is the one the app catalog pins, with every other
+    prerequisite but the sandbox copy and the adapter in place. `installed` is
+    what `_install_catalog` places."""
+    root, _ = _agents_root(parent, _agents_table(binary=None))
+    stored = _run_credential(root, "set", "codex", stdin=f"{SYNTHETIC_KEY}\n")
+    assert stored.returncode == 0, _output(stored)
+    return root, _install_catalog(root, **installed)
+
+
+# How large the pinned Codex binary is, measured on HOST at Tier 2A
+# (`/opt/romper/apps/codex/0.163.0/codex`, 296,865,480 bytes). A sparse file of
+# that size costs nothing to make and is hashed in well under a second.
+PINNED_CODEX_BYTES = 296_865_480
+
+
+# A root with no sandbox copy cannot start a handshake.
+CONTROL_REASONS = ["sandbox_unavailable"]
 
 
 def _clear_credential(root: Path, egress: HostEgress) -> None:
@@ -252,11 +352,71 @@ def test_agents_names_each_missing_prerequisite(
     ]
 
 
-def test_agents_refuses_an_account_login_no_adapter_can_hand_over(
+def test_agents_accepts_a_binary_as_large_as_the_pinned_codex(tmp_path: Path) -> None:
+    """The real pinned Codex is 283 MiB, measured on HOST at C15's Tier 2A,
+    where the bound this check held refused it as `binary_mismatch`. A bound
+    below the binary every host installs refuses every host."""
+    root, _ = _prepared(tmp_path / "root")
+    binary = tmp_path / "large-codex"
+    with binary.open("wb") as handle:
+        handle.truncate(PINNED_CODEX_BYTES)
+    digest = hashlib.sha256()
+    left = PINNED_CODEX_BYTES
+    while left:
+        chunk = min(left, 1024 * 1024)
+        digest.update(bytes(chunk))
+        left -= chunk
+    _write_host_settings(
+        root, _agents_table(binary=binary, binary_sha256=digest.hexdigest())
+    )
+
+    result = _run_agents(root, "--json")
+
+    assert result.returncode == 0, _output(result)
+    report = _report(result)
+    assert "binary_mismatch" not in report["reasons"], _output(result)
+    assert sorted(report["reasons"]) == sorted(CONTROL_REASONS), _output(result)
+
+
+MISMATCH = [*CONTROL_REASONS, "binary_mismatch"]
+
+
+@pytest.mark.parametrize(
+    ("installed", "reasons"),
+    [
+        pytest.param({}, CONTROL_REASONS, id="control"),
+        pytest.param({"host": OTHER_HOST_BYTES}, MISMATCH, id="host_digest"),
+        pytest.param({"host": None}, MISMATCH, id="host_absent"),
+        pytest.param({"pinned": None}, MISMATCH, id="catalog_pins_none"),
+    ],
+)
+def test_agents_checks_the_code_mode_host_the_catalog_pins(
+    tmp_path: Path, installed: dict[str, bytes | None], reasons: list[str]
+) -> None:
+    """A root that pins Codex through the catalog pins two executables: the
+    binary and the code-mode host it spawns to run an agent's commands. Both
+    are checked against the pin before either is mounted, because the second
+    one is what runs the commands.
+
+    The version the catalog names is reported either way: the binary is the
+    pin's own, and only the file beside it differs.
+    """
+    root, _ = _catalog_prepared(tmp_path / "root", **installed)
+
+    result = _run_agents(root, "--json")
+
+    assert result.returncode == 0, _output(result)
+    report = _report(result)
+    assert sorted(report["reasons"]) == sorted(reasons), _output(result)
+    assert report["version"] == (CODEX_VERSION if reasons == CONTROL_REASONS else None)
+
+
+def test_agents_reports_a_stored_account_login_as_a_credential_it_can_use(
     tmp_path: Path,
 ) -> None:
-    """A stored account login is named as the kind it is, and as a reason: no
-    adapter in this version hands one to a worker."""
+    """A stored account login is named as the kind it is, and stands in the way
+    of nothing: a worker and a probe both receive it as a file in their own
+    Codex home."""
     root, _ = _prepared(tmp_path / "root")
     stored = root / "etc" / "romper" / "secrets" / "runs" / "codex.json"
     stored.write_text(
@@ -270,9 +430,7 @@ def test_agents_refuses_an_account_login_no_adapter_can_hand_over(
     assert result.returncode == 0, _output(result)
     report = _report(result)
     assert report["credential"] == "account"
-    assert sorted(report["reasons"]) == sorted(
-        [*CONTROL_REASONS, "credential_unsupported"]
-    ), _output(result)
+    assert sorted(report["reasons"]) == sorted(CONTROL_REASONS), _output(result)
 
 
 def test_agents_reports_the_fixture_worker_as_ready(tmp_path: Path) -> None:

@@ -159,6 +159,7 @@ class LocalRunManager:
         *,
         repo: RepoConfig,
         agent: str,
+        worker: str,
         prompt: str,
         audit_time: str,
         idempotency_key: str | None,
@@ -168,7 +169,7 @@ class LocalRunManager:
         """Return the run this create owns: a new queued row, or the run an
         identical request this actor already claimed."""
         if agent != "codex":
-            raise RunError("unsupported_agent", "only the codex fixture is supported")
+            raise RunError("unsupported_agent", "only the codex adapter is supported")
         if idempotency_key is not None:
             check_idempotency_key(idempotency_key)
 
@@ -200,6 +201,8 @@ class LocalRunManager:
             created_at=clock.now(),
             prompt_digest=prompt_digest,
             gui=gui,
+            prompt=prompt,
+            worker=worker,
             idempotency_key=idempotency_key,
             request_sha256=request_sha256,
             actor=actor,
@@ -221,6 +224,7 @@ class LocalRunManager:
         *,
         repo: RepoConfig,
         agent: str,
+        worker: str,
         prompt: str,
         audit_time: str,
         idempotency_key: str | None,
@@ -234,6 +238,7 @@ class LocalRunManager:
         created = self._reserve_run(
             repo=repo,
             agent=agent,
+            worker=worker,
             prompt=prompt,
             audit_time=audit_time,
             idempotency_key=idempotency_key,

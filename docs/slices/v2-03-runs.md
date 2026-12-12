@@ -302,6 +302,13 @@ Each sub-slice is a milestone with independently reviewable PRs. Prerequisites s
 
 ## Verification strategy and strict Red/Green E2E workflow
 
+`[runs.agents.codex] worker = "codex"` selects the pinned Codex app-server.
+The bundled fixture remains the default. `[host] sudo romper run agents --json`
+reports readiness for the configured worker. Each Codex turn runs in a fresh
+sandbox process. The process resumes the stored thread when the run has one.
+The daemon records command start, bounded command output and command finish
+events. A settled Codex turn's event includes frame, byte, item and event counts.
+
 ### Mandatory Red/Green E2E loop for every sub-slice
 
 Every sub-slice and behavioral increment MUST follow this strict Red/Green sequence with **E2E tests at the real public entry point as the sole test mechanism** (no post-hoc unit tests written after implementation):

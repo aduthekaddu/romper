@@ -48,7 +48,7 @@ def _install_fixture_observer(observer_path: Path) -> None:
     sandbox PID namespace."""
     from romper.runs import codex as codex_mod
 
-    original_start = codex_mod.CodexFixtureSession.start
+    original_start = codex_mod.CodexSession.start
 
     def wrapped_start(*args: object, **kwargs: object) -> object:
         session = original_start(*args, **kwargs)
@@ -64,7 +64,7 @@ def _install_fixture_observer(observer_path: Path) -> None:
         )
         return session
 
-    codex_mod.CodexFixtureSession.start = wrapped_start
+    codex_mod.CodexSession.start = wrapped_start
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -12,6 +12,9 @@ from romper.runs.layout import AUDIT_FILE, RunsLayout
 
 MAX_BYTES = 10 * 1024 * 1024
 PREVIOUS_FILE = f"{AUDIT_FILE}.1"
+# Every request that asks to change a run that already exists. A refusal of
+# one of these is recorded as a denial of that action.
+MUTATING_ACTIONS = frozenset({"stop", "interrupt", "message", "resume", "steer"})
 
 
 def digest_text(value: str) -> dict[str, int | str]:
@@ -224,10 +227,12 @@ class RunsAudit:
 
     def record_credential(self, *, operation: str, agent: str, kind: str) -> str:
         """Record a credential change before it happens. The record names the
-        action, the agent and the kind that is being stored. The value never
+        action, the agent and the kind that is being stored. A login is
+        recorded once the agent has signed in and before the account file is
+        stored, so a login that never got that far records nothing. The value never
         appears, here or anywhere else, not even as a digest."""
-        if operation not in ("set", "clear"):
-            raise ValueError("a credential record names only set or clear")
+        if operation not in ("set", "login", "clear"):
+            raise ValueError("a credential record names only set, login or clear")
         timestamp = datetime.now(UTC).isoformat()
         self.append(
             {
@@ -273,3 +278,27 @@ class RunsAudit:
             record["repo"] = repo
         self.append(record)
         return timestamp
+
+    def record_denied(
+        self, *, action: str, run_id: str, repo: str, reason: str, caller: Caller
+    ) -> None:
+        """Record that a request on an existing run was refused, with the code
+        it was refused for.
+
+        Every refusal leaves a denial, whoever refused it. A request the
+        manager refused has the request's own record before this one, and
+        names the repository of the run that record named.
+        """
+        if action not in MUTATING_ACTIONS:
+            raise ValueError(f"a denial record names one of {sorted(MUTATING_ACTIONS)}")
+        record: dict[str, object] = {
+            "time": datetime.now(UTC).isoformat(),
+            "actor": caller.actor,
+            "transport": caller.transport.value,
+            "action": action,
+            "outcome": "denied",
+            "reason": reason,
+            "run_id": run_id,
+            "repo": repo,
+        }
+        self.append(record)

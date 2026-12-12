@@ -95,6 +95,11 @@ nft -c -f "$rules" || die 'the romper nftables rules did not validate'
 
 changed=0
 own "$TABLE"
+# The unit and its enabling come before the rules file is replaced: under
+# set -e a failure here would otherwise exit with the new file in place and
+# the rollback below unreached (3C-C-5).
+[[ -n $(unit romper-firewall.service) ]] && changed=1
+systemctl enable --quiet romper-firewall.service
 # Keep the bytes this host loads now, so a load that fails can go back to them.
 previous=
 if [[ -f $loaded ]]; then
@@ -102,8 +107,6 @@ if [[ -f $loaded ]]; then
   cp "$loaded" "$previous"
 fi
 put "$rules" "$loaded" 0600 && changed=1
-[[ -n $(unit romper-firewall.service) ]] && changed=1
-systemctl enable --quiet romper-firewall.service
 load_rules() {
   if ! systemctl is-active --quiet romper-firewall.service; then
     systemctl start romper-firewall.service

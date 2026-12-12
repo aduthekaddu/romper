@@ -22,6 +22,7 @@ from test_runs_core_e2e import (
     _create_scratch_run,
     _git_store,
     _read_table_rows,
+    _run_git,
     _run_id_args,
     _seed_hold_scratch_repo,
     _settle_for_cleanup,
@@ -189,6 +190,7 @@ def test_resume_runs_a_second_turn_on_the_same_thread(
     assert [turn["turn"] for turn in turns] == [1, 2], turns
     assert [turn["opened_by"] for turn in turns] == ["start", "resume"], turns
     assert turns[0]["thread_id"] == turns[1]["thread_id"], turns
+    assert turns[0]["input_sha256"] == digest_text(P1)["sha256"], turns
     assert turns[1]["input_sha256"] == digest_text(P2)["sha256"], turns
     assert turns[0]["pid"] != turns[1]["pid"], turns
     assert _run_row(runs_env, run_id)["adapter_thread_id"] == turns[0]["thread_id"]
@@ -337,3 +339,23 @@ def test_resume_fails_closed_when_the_settled_worktree_changed(
     )
     assert _missing_ref(runs_env, run_id, "refs/romper/snapshots/2")
     assert [turn["turn"] for turn in _fixture_turns(runs_env, run_id)] == [1]
+
+
+def test_turn_start_can_reply_in_progress(runs_env: LocalRunsEnv) -> None:
+    marker = "fixture-early-turn-reply.txt"
+    (runs_env.scratch_repo / marker).touch()
+    _run_git(runs_env.scratch_repo, "add", marker, ceiling=runs_env.local_root)
+    _run_git(
+        runs_env.scratch_repo,
+        "commit",
+        "-qm",
+        "Seed an early reply",
+        ceiling=runs_env.local_root,
+    )
+
+    completed = _completed_run(runs_env, P1)
+
+    assert completed["state"] == "completed"
+    assert [
+        event["type"] for event in _events(runs_env, str(completed["run_id"]))
+    ].count("message.assistant") == 1

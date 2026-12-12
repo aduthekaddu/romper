@@ -540,6 +540,7 @@ def _drive_one_turn(
             turn_seq=claim.turn_seq,
             delivery=claim.delivery,
             base_sha=claim.base_sha,
+            prompt=claim.prompt,
             prompt_digest=claim.prompt_digest,
             clock=MonotonicClock(claim.created_at),
             lock_fd=lock_fd,

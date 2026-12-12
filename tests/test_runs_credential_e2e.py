@@ -86,6 +86,7 @@ def _host_command(
     swap_to: Path | None = None,
     observer: Path | None = None,
     no_uid_switch: bool = False,
+    fail_the_sync: bool = False,
 ) -> list[str]:
     """One host run command on a temporary root, through the bootstrap that
     stands in for root. `args` is what follows `romper run`."""
@@ -101,6 +102,7 @@ def _host_command(
         *(["--swap-to", str(swap_to)] if swap_to is not None else []),
         *(["--observer", str(observer)] if observer is not None else []),
         *(["--no-uid-switch"] if no_uid_switch else []),
+        *(["--fail-the-sync"] if fail_the_sync else []),
         "--",
         "run",
         *args,
@@ -112,8 +114,16 @@ def _credential_command(
     *args: str,
     swap_to: Path | None = None,
     observer: Path | None = None,
+    fail_the_sync: bool = False,
 ) -> list[str]:
-    return _host_command(root, "credential", *args, swap_to=swap_to, observer=observer)
+    return _host_command(
+        root,
+        "credential",
+        *args,
+        swap_to=swap_to,
+        observer=observer,
+        fail_the_sync=fail_the_sync,
+    )
 
 
 def _run_credential(
@@ -122,9 +132,16 @@ def _run_credential(
     stdin: str = "",
     swap_to: Path | None = None,
     observer: Path | None = None,
+    fail_the_sync: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        _credential_command(root, *args, swap_to=swap_to, observer=observer),
+        _credential_command(
+            root,
+            *args,
+            swap_to=swap_to,
+            observer=observer,
+            fail_the_sync=fail_the_sync,
+        ),
         input=stdin,
         capture_output=True,
         text=True,
@@ -495,3 +512,90 @@ def test_uninstall_removes_the_run_credential(
     else:
         assert not (etc / "secrets").exists()
         assert not etc.exists()
+
+
+def test_a_failed_write_leaves_no_copy_of_the_credential(tmp_path: Path) -> None:
+    """A write that fails once the value is on disk leaves nothing of it: the
+    temporary file it was writing is removed on the way out, so no copy of a
+    credential survives under a name nothing publishes."""
+    root = _credential_root(tmp_path)
+
+    result = _run_credential(
+        root, "set", "codex", stdin=f"{SYNTHETIC_KEY}\n", fail_the_sync=True
+    )
+
+    assert result.returncode == 1, _output(result)
+    assert SYNTHETIC_KEY not in result.stdout + result.stderr
+    assert _entries(_secrets_dir(root)) == []
+    for path in _secrets_dir(root).rglob("*"):
+        assert SYNTHETIC_KEY.encode("utf-8") not in path.read_bytes(), path
+
+
+def test_clear_removes_a_temporary_credential_an_earlier_write_left(
+    tmp_path: Path,
+) -> None:
+    """A temporary file an earlier write left holds a credential nothing can
+    reach but still holds it. Every write takes the directory's own lock, so no
+    other write can be in flight: a `set` or a `clear` sweeps what is there."""
+    root = _credential_root(tmp_path)
+    secrets = _secrets_dir(root)
+    secrets.mkdir(mode=0o700)
+    stale = secrets / ".0123456789abcdef.tmp"
+    stale.write_text(
+        json.dumps({"kind": "api_key", "key": SYNTHETIC_KEY, "generation": 1}),
+        encoding="utf-8",
+    )
+    stale.chmod(0o600)
+
+    cleared = _run_credential(root, "clear", "codex", "--json")
+
+    assert cleared.returncode == 0, _output(cleared)
+    assert _entries(secrets) == [CREDENTIAL_FILE]
+    assert _stored(root) == {"kind": "none", "generation": 1}
+
+
+def test_status_refuses_a_stored_credential_whose_kind_is_not_a_name(
+    tmp_path: Path,
+) -> None:
+    """A stored file root wrote is still parsed where it is read: a kind that
+    is not a name at all is refused as unreadable, not as a traceback."""
+    root = _credential_root(tmp_path)
+    secrets = _secrets_dir(root)
+    secrets.mkdir(mode=0o700)
+    path = _credential_path(root)
+    path.write_text(
+        json.dumps({"kind": [], "auth": {}, "generation": 1}) + "\n", encoding="utf-8"
+    )
+    path.chmod(0o600)
+
+    result = _run_credential(root, "status", "codex", "--json")
+
+    assert result.returncode == 1, _output(result)
+    assert _payload(result)["error"] == "credential_unreadable", _output(result)
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"[" * 15_000 + b"]" * 15_000, b'{"generation":' + b"1" * 5000 + b"}"],
+    ids=["nesting past the parser", "a number past the parser"],
+)
+def test_status_refuses_a_stored_credential_the_parser_cannot_read(
+    tmp_path: Path, body: bytes
+) -> None:
+    """The same rule for a shape the parser builds no value from: nesting it
+    cannot walk, or a number of more digits than it converts, inside the
+    stored bound, is refused as unreadable, so `status` and `clear` answer
+    instead of ending in a traceback (FC-4)."""
+    root = _credential_root(tmp_path)
+    secrets = _secrets_dir(root)
+    secrets.mkdir(mode=0o700)
+    path = _credential_path(root)
+    path.write_bytes(body + b"\n")
+    path.chmod(0o600)
+
+    result = _run_credential(root, "status", "codex", "--json")
+
+    assert result.returncode == 1, _output(result)
+    assert _payload(result)["error"] == "credential_unreadable", _output(result)
+    assert "Traceback" not in result.stderr

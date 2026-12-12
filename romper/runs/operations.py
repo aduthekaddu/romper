@@ -16,7 +16,8 @@ which door. Nothing here opens a layout, loads a config or writes to a
 terminal: that is each surface's own work.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -318,6 +319,7 @@ def create(
     return LocalRunManager(layout).create(
         repo=configured,
         agent=agent,
+        worker=config.agent(agent).worker,
         prompt=prompt,
         gui=gui,
         audit_time=audit_time,
@@ -325,6 +327,40 @@ def create(
         wait=wait,
         actor=caller.actor,
     )
+
+
+@contextmanager
+def _recording_denial(
+    layout: RunsLayout, *, action: str, run_id: str, repo: str, caller: Caller
+) -> Iterator[None]:
+    """Record the code the manager refused a request for, then let it raise.
+
+    Every refusal of a mutating request leaves a denied record beside the
+    request's own one. A refusal decided here is the request's own record; one
+    the manager raises comes after that record, so only the attempt knows the
+    code (3C-A1-7).
+
+    An error that carries the run's own state is how the run or the turn
+    ended, not a refusal of this request: a wait reports that after the
+    request was accepted and stored.
+    """
+    try:
+        yield
+    except RunError as error:
+        if error.run is None:
+            try:
+                RunsAudit(layout).record_denied(
+                    action=action,
+                    run_id=run_id,
+                    repo=repo,
+                    reason=error.code,
+                    caller=caller,
+                )
+            except (OSError, ValueError):
+                raise RunError(
+                    "audit_unavailable", "audit log could not be written safely"
+                ) from None
+        raise
 
 
 def _control_record(
@@ -359,8 +395,9 @@ def _record_control(
     action: RunAction,
     run_id: str,
     caller: Caller,
-) -> str:
-    """The record a stop or an interrupt writes before it asks for anything.
+) -> tuple[str, str]:
+    """The record a stop or an interrupt writes before it asks for anything,
+    and the repository of the run it names.
 
     The run is read first, because the record names the repository the run
     belongs to and the caller is judged against it. A run of a repository the
@@ -392,7 +429,7 @@ def _record_control(
     )
     if unauthorized is not None:
         raise unauthorized
-    return audit_time
+    return audit_time, repo
 
 
 def stop(
@@ -400,10 +437,13 @@ def stop(
 ) -> dict[str, object]:
     """Ask the run to stop. With `wait` the answer is the settled run."""
     manager = LocalRunManager(layout)
-    _record_control(
+    _, repo = _record_control(
         layout, manager, action=RunAction.STOP, run_id=run_id, caller=caller
     )
-    return manager.stop(run_id, wait=wait)
+    with _recording_denial(
+        layout, action=RunAction.STOP.value, run_id=run_id, repo=repo, caller=caller
+    ):
+        return manager.stop(run_id, wait=wait)
 
 
 def interrupt(
@@ -412,10 +452,17 @@ def interrupt(
     """Ask the active turn to end. With `wait` the answer is the settled
     turn."""
     manager = LocalRunManager(layout)
-    audit_time = _record_control(
+    audit_time, repo = _record_control(
         layout, manager, action=RunAction.INTERRUPT, run_id=run_id, caller=caller
     )
-    return manager.interrupt(run_id, audit_time=audit_time, wait=wait)
+    with _recording_denial(
+        layout,
+        action=RunAction.INTERRUPT.value,
+        run_id=run_id,
+        repo=repo,
+        caller=caller,
+    ):
+        return manager.interrupt(run_id, audit_time=audit_time, wait=wait)
 
 
 def _turn_record(
@@ -570,16 +617,19 @@ def queue_turn(
     def check_state(state: RunState) -> None:
         authorize(caller, turn_action(action, settled=settled_state(state)), repo)
 
-    return manager.queue_turn(
-        action=action,
-        run_id=run_id,
-        prompt=prompt,
-        audit_time=audit_time,
-        wait=wait,
-        actor=caller.actor,
-        idempotency_key=idempotency_key,
-        check_state=check_state,
-    )
+    with _recording_denial(
+        layout, action=action.value, run_id=run_id, repo=repo, caller=caller
+    ):
+        return manager.queue_turn(
+            action=action,
+            run_id=run_id,
+            prompt=prompt,
+            audit_time=audit_time,
+            wait=wait,
+            actor=caller.actor,
+            idempotency_key=idempotency_key,
+            check_state=check_state,
+        )
 
 
 def steer(
@@ -594,28 +644,36 @@ def steer(
     """Steer the turn that runs now. With `wait` the answer is the worker's,
     and without it the steer this request committed."""
     manager = LocalRunManager(layout)
-    audit_time = _record_turn(
+    run = _turn_run(
         layout,
+        manager,
         action=RunAction.STEER.value,
-        authorized=RunAction.STEER,
-        run=_turn_run(
-            layout,
-            manager,
-            action=RunAction.STEER.value,
-            run_id=run_id,
-            prompt=prompt,
-            idempotency_key=idempotency_key,
-            caller=caller,
-        ),
+        run_id=run_id,
         prompt=prompt,
         idempotency_key=idempotency_key,
         caller=caller,
     )
-    return manager.steer(
-        run_id=run_id,
+    audit_time = _record_turn(
+        layout,
+        action=RunAction.STEER.value,
+        authorized=RunAction.STEER,
+        run=run,
         prompt=prompt,
-        audit_time=audit_time,
-        wait=wait,
-        actor=caller.actor,
         idempotency_key=idempotency_key,
+        caller=caller,
     )
+    with _recording_denial(
+        layout,
+        action=RunAction.STEER.value,
+        run_id=run_id,
+        repo=str(run["repo"]),
+        caller=caller,
+    ):
+        return manager.steer(
+            run_id=run_id,
+            prompt=prompt,
+            audit_time=audit_time,
+            wait=wait,
+            actor=caller.actor,
+            idempotency_key=idempotency_key,
+        )

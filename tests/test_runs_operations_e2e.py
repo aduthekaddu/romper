@@ -44,6 +44,7 @@ HOST_PATH_MARKER = "/usr/bin/synthetic-host-program"
 MUTATION_RECORDS = (
     "record_create",
     "record_denied_create",
+    "record_denied",
     "record_turn",
     "record_control",
 )

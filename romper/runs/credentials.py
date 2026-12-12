@@ -36,20 +36,31 @@ __all__ = [
     "AGENTS",
     "Credential",
     "CredentialKind",
+    "account_file",
     "check_agent",
     "check_store",
     "clear_credential",
     "credential_file",
+    "filter_login_output",
     "handover",
     "harden_credential_process",
     "parse_credential_line",
+    "parse_login_result",
     "read_credential",
     "read_secret_line",
+    "set_account",
     "set_api_key",
 ]
-# A stored credential is small: an API key, or the object Codex wrote.
+# A stored credential is small: an API key, or the object Codex wrote. The
+# record holds the kind and the generation beside it, so a write that would
+# pass this bound is refused rather than stored where no reader takes it.
 MAX_CREDENTIAL_BYTES = 64 * 1024
 MAX_KEY_LENGTH = 4096
+# The largest account file a login may hand back, and the most of a login's
+# own output the operator is shown. Both are the same bound the wrapper
+# inside the sandbox holds itself to.
+MAX_AUTH_BYTES = 64 * 1024
+MAX_LOGIN_OUTPUT_BYTES = 64 * 1024
 # prctl(PR_SET_DUMPABLE, 0) from <linux/prctl.h>.
 PR_SET_DUMPABLE = 4
 
@@ -119,9 +130,10 @@ def read_secret_line(prompt: str) -> str:
     previous = termios.tcgetattr(fd)
     quiet = list(previous)
     quiet[3] &= ~termios.ECHO
+    # Echo is off first, so nothing typed ahead of the prompt is shown.
+    termios.tcsetattr(fd, termios.TCSADRAIN, quiet)
     sys.stderr.write(prompt)
     sys.stderr.flush()
-    termios.tcsetattr(fd, termios.TCSADRAIN, quiet)
     try:
         return sys.stdin.readline()
     finally:
@@ -192,7 +204,9 @@ def _read_stored(layout: RunsLayout, dir_fd: int, agent: str) -> Credential:
 def _parse_credential(raw: bytes) -> Credential:
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (ValueError, RecursionError):
+        # A bad encoding, bad JSON and a number of more digits than Python
+        # converts are each a ValueError (FC-4).
         raise RunError(
             "credential_unreadable", "the stored run credential is not valid JSON"
         ) from None
@@ -211,7 +225,10 @@ def _parse_credential(raw: bytes) -> Credential:
             "the stored run credential has no whole-number generation",
         )
     kinds = {kind.value: kind for kind in CredentialKind}
-    kind = kinds.get(data.get("kind"))  # type: ignore[arg-type]
+    named = data.get("kind")
+    # Looked up only once it is a name: a stored kind of another type would
+    # raise where it is read rather than being refused.
+    kind = kinds.get(named) if isinstance(named, str) else None
     if kind is CredentialKind.API_KEY and set(data) == {"kind", "key", "generation"}:
         key = data["key"]
         if (
@@ -260,27 +277,90 @@ def _write_temp_credential(dir_fd: int, payload: bytes) -> str:
         0o600,
         dir_fd=dir_fd,
     )
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(payload)
-        handle.flush()
-        os.fsync(handle.fileno())
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        # A write or a sync that failed leaves the value on disk under a name
+        # nothing publishes, so it goes here rather than waiting for a sweep.
+        _unlink_quietly(dir_fd, name)
+        raise
     return name
 
 
+def _unlink_quietly(dir_fd: int, name: str) -> None:
+    """Remove one name in this directory, ignoring a name that is already
+    gone: this runs on the way out of a failure and must not replace it."""
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except OSError:
+        pass
+
+
+def _sweep_temporaries(dir_fd: int) -> None:
+    """Remove every temporary credential an earlier write left in this
+    directory.
+
+    Every write holds the exclusive lock this caller holds, so no temporary
+    file here belongs to a write in flight. One left behind holds a credential
+    nothing can reach through romper, and a `clear` that left it there would
+    not have cleared much.
+    """
+    with os.scandir(dir_fd) as entries:
+        names = [
+            entry.name
+            for entry in entries
+            if entry.name.startswith(".")
+            and entry.name.endswith(".tmp")
+            and not entry.is_dir(follow_symlinks=False)
+        ]
+    for name in names:
+        _unlink_quietly(dir_fd, name)
+
+
 def _store(
-    layout: RunsLayout, agent: str, kind: CredentialKind, key: str | None
+    layout: RunsLayout,
+    agent: str,
+    kind: CredentialKind,
+    key: str | None = None,
+    auth: dict[str, object] | None = None,
+    expect_generation: int | None = None,
 ) -> Credential:
-    """Write the next generation of one agent's credential, under the lock."""
+    """Write the next generation of one agent's credential, under the lock.
+
+    `expect_generation` makes the write conditional: a writer that read the
+    credential before it started, a login, commits only while that is still
+    what the host holds.
+    """
     harden_credential_process()
     dir_fd = layout.open_secrets_dir(create=True)
     assert dir_fd is not None, "a created secrets directory is always opened"
     try:
         fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        _sweep_temporaries(dir_fd)
         current = _read_stored(layout, dir_fd, agent)
+        if expect_generation is not None and current.generation != expect_generation:
+            raise RunError(
+                "credential_changed",
+                f"the stored {agent} credential changed while this one was "
+                "being made, so nothing was stored",
+            )
         written = Credential(
-            kind=kind, generation=current.generation + 1, key=key, auth=None
+            kind=kind, generation=current.generation + 1, key=key, auth=auth
         )
-        name = _write_temp_credential(dir_fd, _serialize(written))
+        payload = _serialize(written)
+        if len(payload) > MAX_CREDENTIAL_BYTES:
+            # The reader refuses a file past this bound, and every write reads
+            # the current record first, so a record stored past it would leave
+            # a store no command could set, clear or sign in to again.
+            raise RunError(
+                "credential_too_large",
+                f"a stored {agent} credential is at most {MAX_CREDENTIAL_BYTES} "
+                f"bytes and this one is {len(payload)}, so nothing was stored",
+            )
+        name = _write_temp_credential(dir_fd, payload)
         try:
             # The descriptor is the only way in, and this proves it is still
             # the directory the path names before the name is published.
@@ -292,7 +372,7 @@ def _store(
                 dst_dir_fd=dir_fd,
             )
         except BaseException:
-            os.unlink(name, dir_fd=dir_fd)
+            _unlink_quietly(dir_fd, name)
             raise
         os.fsync(dir_fd)
         return written
@@ -335,6 +415,82 @@ def set_api_key(layout: RunsLayout, agent: str, key: str) -> Credential:
     """Store an API key as this agent's credential."""
     check_agent(agent)
     return _store(layout, agent, CredentialKind.API_KEY, key)
+
+
+def set_account(
+    layout: RunsLayout,
+    agent: str,
+    auth: dict[str, object],
+    *,
+    expect_generation: int,
+) -> Credential:
+    """Store an account login as this agent's credential, but only while the
+    stored credential is still the generation the login started from.
+
+    A `set` or a `clear` during the login wins: the login that was asked for
+    the credential it replaced stores nothing and says so, so the last thing
+    the operator asked for is what the host holds.
+    """
+    check_agent(agent)
+    return _store(
+        layout,
+        agent,
+        CredentialKind.ACCOUNT,
+        auth=auth,
+        expect_generation=expect_generation,
+    )
+
+
+def account_file(credential: Credential) -> bytes:
+    """The bytes one agent's private Codex home starts with, for a stored
+    account login. bubblewrap copies them in from a descriptor, so they reach
+    the turn's tmpfs and no disk."""
+    if credential.kind is not CredentialKind.ACCOUNT or credential.auth is None:
+        raise RunError(
+            "credential_missing", "no account login is stored for this agent"
+        )
+    return (json.dumps(credential.auth) + "\n").encode("utf-8")
+
+
+def parse_login_result(raw: bytes) -> dict[str, object]:
+    """The account file a login handed back, parsed where it enters.
+
+    It is what a `romper-run` process wrote, so nothing about it is trusted
+    before this: the bound, the encoding, the JSON and the shape are all
+    checked here, and a refusal never repeats what arrived.
+    """
+    if not raw:
+        raise RunError("invalid_login", "the login handed back no account file at all")
+    if len(raw) > MAX_AUTH_BYTES:
+        raise RunError(
+            "invalid_login",
+            f"the login handed back more than {MAX_AUTH_BYTES} bytes, which no "
+            "account file is",
+        )
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        # Nesting inside the byte bound exhausts the parser's own stack, and a
+        # number of more digits than Python converts raises a plain ValueError.
+        # Both are bad JSON for this purpose: a refusal, never a traceback.
+        raise RunError("invalid_login", "the login handed back no valid JSON") from None
+    if not isinstance(data, dict) or not data:
+        raise RunError(
+            "invalid_login",
+            "the login handed back no JSON object with anything in it",
+        )
+    return data
+
+
+def filter_login_output(raw: bytes) -> bytes:
+    """What the operator is shown of a login's own output.
+
+    A login prints the URL and the code the operator needs, from inside the
+    sandbox, so its bytes reach a terminal. Every byte but printable ASCII,
+    tab and newline is dropped, which leaves nothing that could move the
+    cursor, clear the screen or hide what is being asked for.
+    """
+    return bytes(byte for byte in raw if byte in (9, 10) or 32 <= byte <= 126)
 
 
 def clear_credential(layout: RunsLayout, agent: str) -> Credential:
