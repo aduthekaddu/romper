@@ -537,6 +537,11 @@ def test_hermes_row_is_not_ready_without_the_runtime(host):
     report = readiness._agent_report(host, config, "hermes", handshake=False, active={})
     assert "runtime_absent" not in {reason.code for reason in report.reasons}
     assert report.version == recipe.version
+    # Decision 44: `verified` names only the checks that ran and passed. The
+    # resolver that proved this tree reports under `binary`, and nothing
+    # hashed the tree, so the report claims no digest of it.
+    assert readiness.CHECK_BINARY in report.verified
+    assert readiness.CHECK_DIGEST not in report.verified, report.verified
 
 
 @pytest.mark.parametrize(
