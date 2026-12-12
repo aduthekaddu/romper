@@ -1,4 +1,4 @@
-"""Schema v3: one path builds a store or brings an older one forward, and it
+"""Schema v4: one path builds a store or brings an older one forward, and it
 is frozen.
 
 A v1 and a v2 store are built here from the frozen DDL each had on disk, not
@@ -27,7 +27,7 @@ from test_runs_daemon_e2e import _held_daemon_lock
 
 pytest_plugins = ["test_runs_core_e2e"]
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DATABASE = "runs.sqlite3"
 
 # B8's frozen v1 DDL, the shape a store on disk has before this upgrade.
@@ -275,6 +275,31 @@ SCHEMA_V3_SQL = {
         )
     """,
 }
+
+# v4 adds three columns to `runs` and no object at all, so the object list is
+# v3's and only that one table's DDL changes. SQLite writes each ALTER column
+# after the last column of the table.
+SCHEMA_V4_OBJECTS = SCHEMA_V3_OBJECTS
+SCHEMA_V4_SQL = {
+    **SCHEMA_V3_SQL,
+    "runs": SCHEMA_V3_SQL["runs"].replace(
+        ", adapter_thread_id TEXT)",
+        ", adapter_thread_id TEXT, gui INTEGER NOT NULL DEFAULT 0"
+        ", display INTEGER, display_generation TEXT)",
+    ),
+}
+
+# What v4 puts on every run row, and what each column reads as before a run
+# asks for a display.
+V4_RUN_COLUMNS = {"gui": 0, "display": None, "display_generation": None}
+# The same three as SQLite reports them on `runs`: name, type, nullability,
+# default and primary-key position. The column ids are the end of the table, so
+# the test that reads them puts them after v2's last column.
+V4_RUNS_TABLE_INFO = (
+    ("gui", "INTEGER", 1, "0", 0),
+    ("display", "INTEGER", 0, None, 0),
+    ("display_generation", "TEXT", 0, None, 0),
+)
 
 # The order a v2 store is built in: each table before the index over it.
 # `sqlite_sequence` is left out, because SQLite creates it for the AUTOINCREMENT
@@ -788,7 +813,7 @@ def test_daemon_upgrades_a_v1_store_that_predates_the_scope_columns(
     assert [turn["seq"] for turn in _shown(runs_env, run_id)["turns"]] == [1]
 
 
-def test_daemon_builds_a_fresh_store_at_v3(
+def test_daemon_builds_a_fresh_store_at_v4(
     unserved_runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:
     """One path builds a store and upgrades a v1 one, so the two are the same
@@ -811,7 +836,7 @@ def test_daemon_builds_a_fresh_store_at_v3(
     assert _read_table_info(fresh_db) == _read_table_info(upgraded_db)
 
 
-def test_schema_v3_is_frozen(runs_env: LocalRunsEnv) -> None:
+def test_schema_v4_is_frozen(runs_env: LocalRunsEnv) -> None:
     """Changing the DDL must change the version too."""
     run_id = _start_background_run(runs_env, "SYNTHETIC-SCHEMA-FREEZE")
     completed = _wait_for_run_state(runs_env, run_id, TERMINAL_RUN_STATES)
@@ -819,9 +844,9 @@ def test_schema_v3_is_frozen(runs_env: LocalRunsEnv) -> None:
 
     version, objects = _read_schema(runs_env.state_dir / DATABASE)
     assert version == SCHEMA_VERSION
-    assert [(kind, name) for kind, name, _ in objects] == list(SCHEMA_V3_OBJECTS)
+    assert [(kind, name) for kind, name, _ in objects] == list(SCHEMA_V4_OBJECTS)
     assert {name: sql for _, name, sql in objects} == {
-        name: _words(SCHEMA_V3_SQL.get(name)) for _, name in SCHEMA_V3_OBJECTS
+        name: _words(SCHEMA_V4_SQL.get(name)) for _, name in SCHEMA_V4_OBJECTS
     }
 
 
@@ -947,12 +972,13 @@ def test_every_command_refuses_a_v1_store(
     assert _read_schema(db_path)[0] == SCHEMA_VERSION
 
 
-def test_daemon_migrates_a_v2_store_to_v3_once(
+def test_daemon_migrates_a_v2_store_to_v4_once(
     unserved_runs_env: LocalRunsEnv, run_daemon
 ) -> None:
-    """A v2 store becomes v3 in place: the two webhook tables arrive empty and
-    every row the store already held stays exactly as it was. A second start
-    migrates nothing again, so a row written between the two survives."""
+    """A v2 store becomes v4 in place: v3's two webhook tables arrive empty,
+    v4's three display columns arrive empty on every run, and every value the
+    store already held stays exactly as it was. A second start migrates nothing
+    again, so a row written between the two survives."""
     runs_env = unserved_runs_env
     db_path = _write_v2_store(runs_env)
     before = _all_rows(db_path)
@@ -962,16 +988,36 @@ def test_daemon_migrates_a_v2_store_to_v3_once(
     assert first.notify == "READY=1", first.output()
 
     assert _read_schema(db_path)[0] == SCHEMA_VERSION
-    assert _all_rows(db_path) == before
+    after = _all_rows(db_path)
+    assert {
+        table: [
+            {key: value for key, value in row.items() if key not in V4_RUN_COLUMNS}
+            for row in rows
+        ]
+        for table, rows in after.items()
+    } == before
+    assert all(
+        {key: row[key] for key in V4_RUN_COLUMNS} == V4_RUN_COLUMNS
+        for row in after["runs"]
+    )
     assert _query(db_path, "PRAGMA foreign_key_check") == []
     assert _query(db_path, "SELECT * FROM webhook_outbox") == []
     assert _query(db_path, "SELECT * FROM webhook_cursor") == []
-    # No column of a v2 table changed, so the migration is two tables and a
-    # version.
+    # The migration adds v3's two tables, v4's three columns on `runs`, and
+    # changes no other column of any v2 table.
     after_tables = _read_table_info(db_path)
     assert {
-        name: columns for name, columns in after_tables.items() if name in tables_before
-    } == tables_before
+        name: columns
+        for name, columns in after_tables.items()
+        if name in tables_before and name != "runs"
+    } == {name: columns for name, columns in tables_before.items() if name != "runs"}
+    assert after_tables["runs"][: len(tables_before["runs"])] == tables_before["runs"]
+    assert (
+        tuple(
+            column[1:] for column in after_tables["runs"][len(tables_before["runs"]) :]
+        )
+        == V4_RUNS_TABLE_INFO
+    )
     assert set(after_tables) - set(tables_before) == {
         "webhook_cursor",
         "webhook_outbox",
@@ -1069,7 +1115,7 @@ def test_cli_refuses_a_v2_store_without_changing_bytes(
     assert _read_schema(db_path)[0] == SCHEMA_VERSION
 
 
-def test_fresh_store_is_built_at_v3_in_one_transaction(
+def test_fresh_store_is_built_at_v4_in_one_transaction(
     unserved_runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:
     """A fresh store is built and brought to v3 inside one transaction: a
@@ -1097,4 +1143,4 @@ def test_fresh_store_is_built_at_v3_in_one_transaction(
     assert retried.notify == "READY=1", retried.output()
     version, objects = _read_schema(db_path)
     assert version == SCHEMA_VERSION
-    assert [(kind, name) for kind, name, _ in objects] == list(SCHEMA_V3_OBJECTS)
+    assert [(kind, name) for kind, name, _ in objects] == list(SCHEMA_V4_OBJECTS)
