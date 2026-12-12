@@ -2313,6 +2313,31 @@ def test_the_restart_step_fails_a_run_whose_scope_it_could_not_read(
     assert "unread=['b']" in details[RECOVERY_CLAIMS[0]]
 
 
+def test_the_restart_claims_say_what_the_operators_flag_covers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What both lines of step 9 say about the flag. A restart settles every
+    active run on the host, and a read of the store cannot close the window
+    between the read and the restart, so the flag is the operator's word that
+    no other client creates runs while this proof runs. Excluding one needs a
+    maintenance state the run service does not have, which is issue #105, so
+    the BLOCKED line without the flag and the proved line with it both carry
+    that, where the person reading --out sees it."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    refused = Proof(AnsweringHost(tmp_path / "refused", {}))
+    check_3e_recovery(refused, ["fixture-a", "fixture-b"], restart_allowed=False)
+
+    allowed = Proof(RecoveryHost(tmp_path / "allowed", scoped=("a", "b")))
+    check_3e_recovery(allowed, ["fixture-a", "fixture-b"], restart_allowed=True)
+
+    blocked = {name: detail for name, _, detail in refused.results}
+    proved = {name: detail for name, _, detail in allowed.results}
+    for detail in (blocked[RECOVERY_CLAIMS[0]], proved[RECOVERY_CLAIMS[0]]):
+        assert "no other client creates runs" in detail
+        assert "#105" in detail
+    assert RESTART_FLAG in blocked[RECOVERY_CLAIMS[0]]
+
+
 def resumed_run(**fields: object) -> dict[str, object]:
     """One resumed run, as the restart step reads it back."""
     return {

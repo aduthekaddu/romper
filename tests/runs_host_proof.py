@@ -80,10 +80,21 @@ HOLD_READY = "fixture-hold-ready.txt"
 PARTIAL = "fixture-partial.txt"
 ROMPER = "/opt/romper/bin/romper"
 # The flag that lets this proof interrupt the run service. A restart or a kill
-# of it settles every active run on the host, whoever created it, so the
-# operator passes this after making sure nobody else is using the service, and
-# every step that would interrupt it reports BLOCKED without it.
+# of it settles every active run on the host, whoever created it, and every
+# step that would interrupt it reports BLOCKED without the flag.
 RESTART_FLAG = "--allow-service-restart"
+# What passing the flag says, and what it does not. The operator makes sure no
+# other client creates runs on this host while the proof runs: the flag is the
+# operator's consent, not exclusion, and the run service has no maintenance
+# state that could refuse a create for the length of a proof. Issue #105 holds
+# that state. Both the BLOCKED line of a step that was not allowed to
+# interrupt the service and the line of a claim it proved carry this, so a
+# reader of --out sees what the verdict rests on.
+RESTART_CONSENT = (
+    f"{RESTART_FLAG} is the operator's word that no other client creates runs "
+    "on this host while this proof runs: a restart settles every active run, "
+    "whoever created it, and this proof cannot exclude a client (#105)"
+)
 RUNS_DIR = "/var/lib/romper/runs"
 SANDBOX_BINARY = "/opt/romper/libexec/romper-run-bwrap"
 SERVICE = "romper-runs.service"
@@ -1197,16 +1208,17 @@ def restart_refusal(
     A restart settles every run the store holds in an active state, whoever
     created it: `daemon.recover` settles each row of `store.active_runs`. A
     read of the store cannot close that window, because another client can
-    create a run between the read and the restart, so the operator says by
-    passing the flag that nobody else is using this host's run service. The
-    read still happens, as late as it can: it catches the run the operator
-    did not know about, which is the common case, and the flag covers the
-    one it cannot."""
+    create a run between the read and the restart. The operator closes it
+    instead, by making sure no other client creates runs while this proof
+    runs; the flag is that word. Excluding a client would need a maintenance
+    state in the run service that refuses a create for the length of a proof,
+    which it does not have: issue #105 holds that work.
+
+    The read still happens, as late as it can: it catches the run the operator
+    did not know about, which is the common case, and the flag covers the one
+    it cannot."""
     if not allowed:
-        return (
-            f"{RESTART_FLAG} was not passed: a restart settles every active "
-            "run on this host, whoever created it"
-        )
+        return f"{RESTART_FLAG} was not passed. {RESTART_CONSENT}"
     rows = run_rows(proof.host, label)
     owned, detail = foreign_runs_verdict(rows, mine)
     return None if owned else f"no interrupt was ordered: {detail}"
@@ -1290,7 +1302,7 @@ def check_restart_and_crash(
             and settled.get("resumable") is True
             and settled.get("snapshot_status") == "verified"
             and PARTIAL in refs["files"],
-            f"state={settled.get('state')} files={refs['files']}",
+            f"state={settled.get('state')} files={refs['files']} {RESTART_CONSENT}",
         )
         survivors = state.replace("\n", " | ")
         proof.check(
@@ -3804,11 +3816,7 @@ def check_3e_recovery(
         return
     if not restart_allowed:
         for name in RECOVERY_CLAIMS:
-            proof.blocked(
-                name,
-                f"{RESTART_FLAG} was not passed: a restart settles every "
-                "active run on this host, whoever created it",
-            )
+            proof.blocked(name, f"{RESTART_FLAG} was not passed. {RESTART_CONSENT}")
         return
     desktop_before = desktop_state(host, "3e-recovery-desktop-before")
     started: list[str] = []
@@ -3899,10 +3907,8 @@ def check_3e_recovery(
                 host, "3e-recovery-recorder", str(recorders[-1].get("unit") or "")
             )
             artifact_state = str(recorders[-1].get("state"))
-        proof.check(
-            RECOVERY_CLAIMS[0],
-            *recovery_verdict(states, live, snapshots),
-        )
+        settled_ok, recovered = recovery_verdict(states, live, snapshots)
+        proof.check(RECOVERY_CLAIMS[0], settled_ok, f"{recovered} {RESTART_CONSENT}")
         if screenless is not None:
             proof.blocked(RECOVERY_CLAIMS[1], screenless)
             proof.blocked(RECOVERY_CLAIMS[2], screenless)
@@ -4336,8 +4342,10 @@ def main(argv: list[str] | None = None) -> int:
         dest="restart_allowed",
         help="let this proof restart and kill the run service, which settles "
         "every active run on the host, whoever created it. Pass it only after "
-        "making sure nobody else is using this host's run service; without it "
-        "every step that would interrupt the service reports BLOCKED",
+        "making sure that no other client creates runs on this host while "
+        "this proof runs: the flag is your word for that, and this proof "
+        "cannot exclude a client (#105). Without it every step that would "
+        "interrupt the service reports BLOCKED",
     )
     parser.add_argument(
         "--token-file",
