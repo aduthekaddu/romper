@@ -3837,7 +3837,10 @@ def check_3e_recovery(
 
 
 def check_3e_preserved(proof: Proof, before: dict[str, object]) -> None:
-    """10. What the whole mode must leave exactly as it found it."""
+    """10. What the whole mode must leave exactly as it found it, read after
+    step 12 has stopped the mode's runs and removed their directories: the
+    cleanup is part of what this mode does to the host, so a unit, a package
+    or a listener it leaves behind is a change this has to see."""
     proof.check(
         "10: every unit, package, Serve entry, table and endpoint is unchanged",
         *preserved_verdict(before, _preserved(proof.host, "3e-after")),
@@ -4065,7 +4068,6 @@ def check_slice3e(
         _slice3e_steps(
             proof,
             accounts,
-            before=before,
             tokens=tokens,
             unrelated=unrelated,
             real_adapter=real_adapter,
@@ -4076,13 +4078,21 @@ def check_slice3e(
         # raised still leaves no worker of the proof's running and no run
         # directory of its own on the host.
         finish_proof_runs(proof)
+        # Step 10 reads the host after that cleanup, because the cleanup is
+        # part of what the mode does to the host: run before it, the
+        # comparison cannot see a unit, a package or a listener the cleanup
+        # left behind.
+        _step(
+            proof,
+            "10: the host outside romper's runs",
+            lambda: check_3e_preserved(proof, before),
+        )
 
 
 def _slice3e_steps(
     proof: Proof,
     accounts: dict[str, int],
     *,
-    before: dict[str, object],
     tokens: dict[str, str],
     unrelated: str | None,
     real_adapter: str | None,
@@ -4122,7 +4132,6 @@ def _slice3e_steps(
             "3 and 4: one real adapter is measured and driven",
             f"{REAL_ADAPTER_ENV} names no adapter",
         )
-    check_3e_preserved(proof, before)
 
 
 def real_adapter_choice(value: str | None) -> tuple[str | None, str | None]:

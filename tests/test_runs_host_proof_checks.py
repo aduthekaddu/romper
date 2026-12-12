@@ -66,6 +66,7 @@ from runs_host_proof import (
     check_3e_concurrency,
     check_3e_recovery,
     check_restart_and_crash,
+    check_slice3e,
     control_choice,
     display_record_verdict,
     display_released_verdict,
@@ -2568,6 +2569,58 @@ def test_the_real_adapter_variable_is_a_catalog_key_or_a_usage_error(
     monkeypatch.setenv("ROMPER_RUNS_REAL_ADAPTER", "codex")
     main(argv)
     assert driven == [None, "codex"]
+
+
+def test_the_preservation_comparison_reads_the_host_after_the_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When step 10 reads the host the second time: after step 12 has stopped
+    the mode's runs and removed their directories.
+
+    Step 12 is part of what this mode does to the host, so a comparison made
+    before it ran could not see what the cleanup left behind. The two reads
+    here record which host calls had already been made, and the steps between
+    them are stubbed out: what this proves is the order."""
+    host = AnsweringHost(
+        tmp_path / "out",
+        {
+            "3e-cleanup-rows": json.dumps({}),
+            "3e-cleanup-held": json.dumps({}),
+            "3e-cleanup-remove": "",
+            "3e-cleanup-left": json.dumps({}),
+        },
+    )
+    proof = Proof(host)
+    seen: list[list[str]] = []
+
+    def read_host(given: Host, label: str) -> dict[str, object]:
+        seen.append(list(host.labels))
+        return {"listeners": ["tcp 127.0.0.1:8786"]}
+
+    def one_step(proof: Proof, accounts: dict[str, int], **rest: object) -> None:
+        proof.created("a")
+
+    monkeypatch.setattr("runs_host_proof._preserved", read_host)
+    monkeypatch.setattr("runs_host_proof._slice3e_steps", one_step)
+
+    check_slice3e(
+        proof,
+        {"root_uid": 0},
+        tokens={},
+        unrelated=None,
+        real_adapter=None,
+        restart_allowed=False,
+    )
+
+    names = [name for name, _, _ in proof.results]
+    assert names == [
+        "12: every run directory this proof made is removed",
+        "10: every unit, package, Serve entry, table and endpoint is unchanged",
+    ]
+    # The first read saw a host nothing had been asked of; the second saw the
+    # cleanup's own calls behind it.
+    assert seen[0] == []
+    assert "3e-cleanup-remove" in seen[1]
 
 
 def test_a_blocked_check_is_neither_a_pass_nor_a_failure() -> None:
