@@ -13,7 +13,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from romper import apps, catalog, desktop
-from romper.display import DisplayManager
+from romper.display import DESKTOP_KIND, DisplayManager
 
 Runner = Callable[..., subprocess.CompletedProcess]
 KEYS = r"[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*"
@@ -609,7 +609,9 @@ class DesktopTools:
         return [asdict(record) for record in DisplayManager().list()]
 
     def display_stop(self, display=":77"):
-        DisplayManager().stop(display)
+        # A display the agent did not ask for is not the agent's to stop:
+        # a run's display is its run's.
+        DisplayManager().stop(display, kind=DESKTOP_KIND)
 
     def record_start(self, display=":77", duration=None):
         from romper.record import Recorder

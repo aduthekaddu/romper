@@ -72,7 +72,9 @@ def manager(tmp_path) -> DisplayManager:
     test's own, so no display of the host decides a reservation."""
     x11 = tmp_path / "tmp" / ".X11-unix"
     x11.mkdir(parents=True)
-    return DisplayManager(directory=tmp_path / "state", runner=Units(), x11=x11)
+    return DisplayManager(
+        directory=tmp_path / "state", runner=Units(), x11=x11, locks=x11.parent
+    )
 
 
 def _record(manager: DisplayManager, number: int) -> dict:
