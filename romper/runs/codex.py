@@ -971,7 +971,9 @@ class CodexSession:
                     },
                 },
             )
-            raise RunError(code, f"codex fixture request {method} was refused")
+            raise RunError(
+                code, f"codex worker request {recorded_method(method)} was refused"
+            )
 
         while not (turn_completed and turn_responded):
             # A worker that floods frames never leaves the reader idle, so
