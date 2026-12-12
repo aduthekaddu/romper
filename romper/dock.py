@@ -217,18 +217,36 @@ PANEL_SECONDS = 10.0
 def panels(
     display: str, runner: Runner = subprocess.run, proc: Path = Path("/proc")
 ) -> dict[int, dict[str, str]]:
-    """The desktop user's xfce4-panel processes on display, by PID, each
-    with its PANEL_VARS."""
-    result = run(["pgrep", "-u", desktop.USER, "-x", "xfce4-panel"], runner)
+    """The desktop user's running xfce4-panel processes on display, by PID,
+    each with its PANEL_VARS. A failed scan, or a running panel whose
+    environment cannot be read, is an error, not an empty display."""
+    command = ["pgrep", "-u", desktop.USER, "-x", "xfce4-panel"]
+    result = run(command, runner)
+    if result.returncode not in (0, 1):
+        raise DockError(f"{' '.join(command)} failed: {result.stderr.strip()}")
     found = {}
-    for value in result.stdout.split():
+    for pid in map(int, result.stdout.split()):
         try:
-            env = desktop.session_env(int(value), proc, PANEL_VARS)
-        except (ValueError, desktop.DesktopError):
-            continue
+            env = desktop.session_env(pid, proc, PANEL_VARS)
+        except desktop.DesktopError as error:
+            if exited(pid, proc):
+                continue
+            raise DockError(
+                f"cannot tell the display of panel {pid}: {error}"
+            ) from None
         if env["DISPLAY"] == display:
-            found[int(value)] = env
+            found[pid] = env
     return found
+
+
+def exited(pid: int, proc: Path) -> bool:
+    """Whether pid has exited: gone from proc, or a zombie that its parent
+    has not reaped yet, whose environment cannot be read."""
+    try:
+        stat = (proc / str(pid) / "stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return stat.rpartition(")")[2].split()[0] in ("Z", "X")
 
 
 def restart_panel(
