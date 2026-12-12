@@ -100,12 +100,18 @@ def _agents_table(
     return "\n".join(lines) + "\n" + extra
 
 
-def _write_host_settings(root: Path, agents: str) -> None:
+def _write_host_settings(root: Path, agents: str, *, hostname: str = "") -> None:
     """The host settings file a readiness report is read against: one approved
     repository under this root, the resolver the egress stubs answer with, and
-    one agent table."""
+    one agent table.
+
+    `hostname` writes the `[access]` table a real host carries in this same
+    file, for a test that reads a report for the host's own name.
+    """
     path = root / "etc" / "romper" / "romper.toml"
+    access = "" if not hostname else f'[access]\nhostname = "{hostname}"\n\n'
     path.write_text(
+        f"{access}"
         "[runs.repos.scratch]\n"
         f"path = {json.dumps(str(root / 'srv' / 'repos' / 'scratch.git'))}\n"
         'base_ref = "refs/heads/main"\n'
