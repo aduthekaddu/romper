@@ -33,6 +33,7 @@ from romper.runs import (
     valid_repo_slug,
     valid_run_id,
 )
+from romper.runs.adapters import ADAPTERS
 from romper.runs.artifacts import (
     ARTIFACT_ID_RE,
     ARTIFACT_NOT_FOUND,
@@ -259,6 +260,8 @@ def create(
         and gui_allowed
     ):
         try:
+            if gui and not ADAPTERS[config.agent(agent).worker].gui:
+                raise RunError(GUI_UNAVAILABLE, "the run's adapter has no GUI support")
             readiness.check_ready_to_create(layout, config, agent)
         except RunError as error:
             not_ready = error
