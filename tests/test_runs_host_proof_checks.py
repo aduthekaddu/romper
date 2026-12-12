@@ -16,11 +16,15 @@ from pathlib import Path
 import pytest
 from runs_host_proof import (
     ADAPTER_KEYS,
+    AGENT_LIMIT,
     BLOCKED,
+    DRAINED,
     EGRESS_REACHED,
     EGRESS_TARGETS,
     FAIL,
+    GLOBAL_LIMIT,
     INTERRUPT_CLAIMS,
+    LIVE,
     LOCK_TAKEN,
     LOCK_TARGET,
     MCP_PUBLISHED_PORT,
@@ -38,7 +42,9 @@ from runs_host_proof import (
     RUNS_DIR,
     RUNS_PACKAGES,
     SERVICE,
+    SYSTEM_CGROUP,
     UNIT_DIR,
+    UNREAD,
     USERNS_REFUSED,
     USERNS_TARGET,
     VERDICTS,
@@ -57,12 +63,14 @@ from runs_host_proof import (
     artifact_file_verdict,
     artifacts_dir_verdict,
     burst_verdict,
+    check_3e_concurrency,
     check_3e_recovery,
     check_restart_and_crash,
     control_choice,
     display_record_verdict,
     display_released_verdict,
     distinct_workspaces_verdict,
+    drain_state,
     egress_verdict,
     endpoint_codes,
     finish_proof_runs,
@@ -89,6 +97,7 @@ from runs_host_proof import (
     split_cli_output,
     stop_verdict,
     unit_digests,
+    unit_drain,
     unit_recorded_verdict,
     unit_snapshot,
     untouched_verdict,
@@ -1734,12 +1743,69 @@ def git_refs(fsck: str = "fsck-clean", revision: str = REVISION) -> dict[str, ob
     }
 
 
+def drain(
+    load: str = "not-found",
+    active: str = "inactive",
+    cgroup: str = "cgroup-gone",
+) -> dict[str, str]:
+    """One unit's drainage readback, as `unit_drain` parses it. The default is
+    what a transient scope leaves when its worker is gone: systemd holds no
+    unit under the name and the cgroup went with it."""
+    return {"load": load, "active": active, "cgroup": cgroup}
+
+
+# A unit still loaded whose cgroup holds nothing, which is also a drain, and
+# the same unit with a process still in it.
+EMPTY_UNIT = drain(load="loaded", cgroup="populated 0 frozen 0 ")
+BUSY_UNIT = drain(load="loaded", active="active", cgroup="populated 1 frozen 0 ")
+
+
+@pytest.mark.parametrize(
+    ("answer", "state"),
+    [
+        (drain(), DRAINED),
+        (EMPTY_UNIT, DRAINED),
+        (BUSY_UNIT, LIVE),
+        # A unit that is still being signalled holds its processes until it
+        # has finished, and `systemctl is-active` calls neither of these
+        # `active`, which is how both read as drained before.
+        (
+            drain(load="loaded", active="deactivating", cgroup="populated 1 frozen 0 "),
+            LIVE,
+        ),
+        (
+            drain(load="loaded", active="reloading", cgroup="populated 0 frozen 0 "),
+            LIVE,
+        ),
+        (drain(load="loaded", active="failed", cgroup="populated 0 frozen 0 "), LIVE),
+        (
+            drain(load="loaded", active="activating", cgroup="populated 0 frozen 0 "),
+            LIVE,
+        ),
+        # A name systemd holds no unit for whose cgroup still has a process in
+        # it: the unit is gone and the worker is not.
+        (drain(cgroup="populated 1 frozen 0 "), LIVE),
+        # Answers nothing was read from: no answer at all, a state systemd
+        # does not print, and a cgroup line that is neither count.
+        ({}, UNREAD),
+        (drain(load="unreadable"), UNREAD),
+        (drain(load="loaded", active="no unit"), UNREAD),
+        (drain(load="loaded", active="inactive", cgroup=""), UNREAD),
+        (drain(load="loaded", active="inactive", cgroup="cat: no such file"), UNREAD),
+    ],
+)
+def test_drain_state_reads_a_drain_as_a_unit_with_no_process_left(
+    answer: dict[str, str], state: str
+) -> None:
+    assert drain_state(answer) == state
+
+
 def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
     states = {"a": "interrupted", "b": "interrupted"}
     assert (
         recovery_verdict(
             states,
-            {"a": "inactive", "b": "failed"},
+            {"a": drain(), "b": EMPTY_UNIT},
             {"a": git_refs(), "b": git_refs()},
         )[0]
         is True
@@ -1752,12 +1818,12 @@ def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
         # A run the restart left running, or settled some other way.
         (
             {"a": "interrupted", "b": "running"},
-            {"a": "inactive", "b": "inactive"},
+            {"a": drain(), "b": drain()},
             {"a": git_refs(), "b": git_refs()},
         ),
         (
             {"a": "interrupted", "b": "completed"},
-            {"a": "inactive", "b": "inactive"},
+            {"a": drain(), "b": drain()},
             {"a": git_refs(), "b": git_refs()},
         ),
         # A store git itself could not verify, and one whose latest ref is no
@@ -1765,24 +1831,33 @@ def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
         # here: the store is.
         (
             {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive", "b": "inactive"},
+            {"a": drain(), "b": drain()},
             {"a": git_refs(), "b": git_refs(fsck="3e-recovery-snapshot-1 exited 128")},
         ),
         (
             {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive", "b": "inactive"},
+            {"a": drain(), "b": drain()},
             {"a": git_refs(), "b": git_refs(revision="")},
         ),
         # A store that was never read for one of the runs.
         (
             {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive", "b": "inactive"},
+            {"a": drain(), "b": drain()},
             {"a": git_refs()},
         ),
-        # A scope still alive, which is a worker the restart did not drain.
+        # A scope that still holds a process, and one that is still being
+        # signalled: neither is a worker the restart drained.
         (
             {"a": "interrupted", "b": "interrupted"},
-            {"a": "active", "b": "inactive"},
+            {"a": BUSY_UNIT, "b": drain()},
+            {"a": git_refs(), "b": git_refs()},
+        ),
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {
+                "a": drain(load="loaded", active="deactivating", cgroup="populated 1 "),
+                "b": drain(),
+            },
             {"a": git_refs(), "b": git_refs()},
         ),
         # A drainage nothing was read of: no scope map at all, one run's scope
@@ -1797,17 +1872,17 @@ def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
         ),
         (
             {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive"},
+            {"a": drain()},
             {"a": git_refs(), "b": git_refs()},
         ),
         (
             {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive", "b": ""},
+            {"a": drain(), "b": {}},
             {"a": git_refs(), "b": git_refs()},
         ),
         (
             {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive", "b": "no unit"},
+            {"a": drain(), "b": drain(load="loaded", active="no unit")},
             {"a": git_refs(), "b": git_refs()},
         ),
         ({}, {}, {}),
@@ -1815,10 +1890,167 @@ def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
 )
 def test_recovery_verdict_fails_what_it_must_not_accept(
     states: dict[str, str],
-    scopes: dict[str, str],
+    scopes: dict[str, dict[str, str]],
     snapshots: dict[str, dict[str, object]],
 ) -> None:
     assert recovery_verdict(states, scopes, snapshots)[0] is False
+
+
+BURST_RUNS_IDS = ("run-a", "run-b", "run-c")
+PAIR_RUNS = ("pair-0", "pair-1", "pair-2")
+# The drainage readback's answer for a scope whose worker is gone, and for one
+# that is still being signalled and still holds a process.
+DRAINED_SCOPE = "LoadState=not-found ActiveState=inactive \ncgroup-gone\n"
+LEAVING_SCOPE = "LoadState=loaded ActiveState=deactivating \npopulated 1 frozen 0 \n"
+
+
+class BurstHost(Host):
+    """The host step 6 drives, answering by the label of each call and by the
+    run id the script names. Two runs of the burst hold a slot and the third
+    waits on the global limit; `scoped` says which runs have a turn that names
+    a scope unit, and `drains` is the drainage answer for each of them."""
+
+    def __init__(
+        self,
+        out: Path,
+        *,
+        scoped: tuple[str, ...] = BURST_RUNS_IDS,
+        drains: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(None, out)
+        self.scripts: list[tuple[str, str]] = []
+        self.scoped = scoped
+        self.drains = drains or {}
+
+    @property
+    def labels(self) -> list[str]:
+        return [label for label, _ in self.scripts]
+
+    def _named(self, script: str) -> str:
+        return next((run for run in (*BURST_RUNS_IDS, *PAIR_RUNS) if run in script), "")
+
+    def _turns(self, run: str) -> str:
+        scope = f"romper-run-{run}-1.scope" if run in self.scoped else None
+        return json.dumps([{"state": "running", "scope_unit": scope}])
+
+    def _run(self, label: str, interpreter: str, script: str) -> str:
+        self.scripts.append((label, script))
+        named = self._named(script)
+        if label in [f"3e-burst-fixture-{one}" for one in "abc"]:
+            return cli_answer({"run_id": f"run-{label[-1]}", "state": "queued"})
+        if label in [f"3e-agent-limit-{index}" for index in range(3)]:
+            return cli_answer({"run_id": f"pair-{label[-1]}", "state": "queued"})
+        if label == "3e-burst-rows":
+            return json.dumps(
+                {
+                    run: {**RUN_ROW, "run_id": run, "state": state}
+                    for run, state in zip(
+                        BURST_RUNS_IDS, ("running", "running", "queued"), strict=True
+                    )
+                }
+            )
+        if label == "3e-agent-limit-rows":
+            return json.dumps(
+                {
+                    run: {**RUN_ROW, "run_id": run, "state": state}
+                    for run, state in zip(
+                        PAIR_RUNS, ("running", "queued", "running"), strict=True
+                    )
+                }
+            )
+        if label.endswith("-slots"):
+            return "2"
+        if label in ("3e-burst-show", "3e-agent-limit-show"):
+            waiting = named in ("run-c", "pair-1")
+            limit = GLOBAL_LIMIT if named == "run-c" else AGENT_LIMIT
+            return cli_answer({"queue": {"blocked_by": limit if waiting else None}})
+        if label.startswith("3e-burst-store-"):
+            run = label.removeprefix("3e-burst-store-")
+            return json.dumps({f"{RUNS_DIR}/{run}/snapshots.git": {"uid": 0}})
+        if label.startswith(("3e-burst-turns-", "3e-burst-scope-")):
+            return self._turns(label.split("-", 3)[3])
+        if label.startswith("3e-burst-drain-"):
+            return self.drains.get(label.removeprefix("3e-burst-drain-"), DRAINED_SCOPE)
+        if "-stop-settled-" in label or label.startswith("3e-burst-queued-"):
+            return cli_answer({"state": "completed", "snapshot_status": "verified"})
+        if "-stop-" in label:
+            return cli_answer({"run_id": named, "state": "stopping"})
+        if label == "3e-unrelated":
+            return "active\n"
+        raise AssertionError(f"the step asked the host for {label!r}")
+
+
+def test_the_burst_step_drains_the_scope_of_every_run_it_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 6 driven end to end. The claim that every scope of a stopped run is
+    gone is read for all three runs the burst started, the run that waited for
+    a slot included, and each answer has to say the unit holds no process."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    host = BurstHost(tmp_path / "out")
+    proof = Proof(host)
+
+    check_3e_concurrency(proof, [f"fixture-{one}" for one in "abc"], "other.scope")
+
+    drained = "6: every scope of a stopped run is gone"
+    asked = [label for label in host.labels if label.startswith("3e-burst-drain-")]
+    assert sorted(asked) == [f"3e-burst-drain-{run}" for run in BURST_RUNS_IDS]
+    results = {name: (verdict, detail) for name, verdict, detail in proof.results}
+    assert results[drained] == (PASS, "units=3 unread=[] live=[]")
+
+
+@pytest.mark.parametrize(
+    ("scoped", "drains", "unproven"),
+    [
+        # The run that waited for a slot ran a turn like the other two, and its
+        # scope was read for neither a name nor a drain: before this the step
+        # asked only about the runs that held a slot when it read the store, so
+        # this run's worker was never read of at all.
+        (("run-a", "run-b"), {}, "unread=['run-c']"),
+        # A scope still being signalled, which `systemctl is-active` calls
+        # neither `active` nor gone.
+        (BURST_RUNS_IDS, {"run-c": LEAVING_SCOPE}, "live=['run-c']"),
+    ],
+)
+def test_the_burst_step_fails_a_scope_it_could_not_prove_drained(
+    scoped: tuple[str, ...],
+    drains: dict[str, str],
+    unproven: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    host = BurstHost(tmp_path / "out", scoped=scoped, drains=drains)
+    proof = Proof(host)
+
+    check_3e_concurrency(proof, [f"fixture-{one}" for one in "abc"], "other.scope")
+
+    drained = "6: every scope of a stopped run is gone"
+    results = {name: (verdict, detail) for name, verdict, detail in proof.results}
+    assert results[drained][0] == FAIL
+    assert unproven in results[drained][1]
+
+
+def test_the_drainage_readback_asks_systemd_and_the_cgroup(tmp_path: Path) -> None:
+    """What one drainage answer is read from: the unit's own two states and the
+    cgroup of that name. `systemctl is-active` alone cannot say a scope is
+    empty, so a readback that asks it alone is one this claim may not use."""
+    host = BurstHost(tmp_path / "out")
+    unit = "romper-run-run-a-1.scope"
+
+    answer = unit_drain(host, "3e-burst-drain-run-a", unit)
+
+    script = host.scripts[-1][1]
+    assert f"systemctl show -p LoadState,ActiveState {unit}" in script
+    assert f"{SYSTEM_CGROUP}/{unit}/cgroup.events" in script
+    assert answer == {
+        "load": "not-found",
+        "active": "inactive",
+        "cgroup": "cgroup-gone",
+    }
+    # A scope no turn named is not asked after at all.
+    assert unit_drain(host, "3e-burst-drain-none", "") == {}
+    assert len(host.scripts) == 1
 
 
 # Where the desktop's own X server puts its socket, as the step reads it back.
@@ -1829,6 +2061,10 @@ class RecoveryHost(Host):
     """The host step 9 drives, answering by the label of each call. `scoped`
     says which runs have a turn that names a scope unit, which is what the
     drainage readback can be read of."""
+
+    # What the drainage readback prints for a scope whose worker is gone:
+    # systemd holds no unit under the name, and the cgroup went with it.
+    drained = "LoadState=not-found ActiveState=inactive \ncgroup-gone\n"
 
     def __init__(self, out: Path, *, scoped: tuple[str, ...]) -> None:
         super().__init__(None, out)
@@ -1863,11 +2099,11 @@ class RecoveryHost(Host):
         if label.startswith("3e-recovery-snapshot"):
             return f"{'d' * 40}\n{REVISION}\n{'e' * 40}\nfixture-partial.txt \nfsck-clean\n"
         if label.startswith("3e-recovery-scope"):
-            return "inactive\n"
+            return self.drained
         if label.startswith("3e-recovery-artifacts"):
             return json.dumps([{"unit": "romper-record-x.service", "state": "failed"}])
         if label.startswith("3e-recovery-recorder"):
-            return "inactive\n"
+            return self.drained
         if label.startswith("3e-recovery-desktop"):
             if label.endswith("-record"):
                 return json.dumps({"display": ":77", "kind": "desktop"})
@@ -1913,7 +2149,7 @@ def test_the_restart_step_reads_a_scope_back_for_every_run_it_left_live(
     verdicts = {name: verdict for name, verdict, _ in proof.results}
     assert verdicts[RECOVERY_CLAIMS[0]] == PASS
     details = {name: detail for name, _, detail in proof.results}
-    assert "unread_scopes=[]" in details[RECOVERY_CLAIMS[0]]
+    assert "unread=[] live=[]" in details[RECOVERY_CLAIMS[0]]
 
 
 def test_the_restart_step_fails_a_run_whose_scope_it_could_not_read(
@@ -1935,7 +2171,7 @@ def test_the_restart_step_fails_a_run_whose_scope_it_could_not_read(
     verdicts = {name: verdict for name, verdict, _ in proof.results}
     details = {name: detail for name, _, detail in proof.results}
     assert verdicts[RECOVERY_CLAIMS[0]] == FAIL
-    assert "unread_scopes=['b']" in details[RECOVERY_CLAIMS[0]]
+    assert "unread=['b']" in details[RECOVERY_CLAIMS[0]]
 
 
 def resumed_run(**fields: object) -> dict[str, object]:

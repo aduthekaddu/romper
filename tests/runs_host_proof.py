@@ -264,6 +264,28 @@ SYSTEMCTL_STATES = (
     "deactivating",
     "unknown",
 )
+# What `systemctl show -p LoadState` prints for one name. `not-found` is a name
+# systemd holds no unit for, which is what a transient scope leaves when it has
+# gone. An answer this does not hold is one nothing was read from.
+LOAD_STATES = (
+    "loaded",
+    "not-found",
+    "bad-setting",
+    "error",
+    "masked",
+    "merged",
+    "stub",
+)
+# Where systemd puts the cgroup of a unit in the system slice, which is where a
+# run's transient scope and a GUI turn's recorder both live. That cgroup is
+# what says whether a process is left under the name: `cgroup.events` answers
+# `populated 0` or `populated 1`.
+SYSTEM_CGROUP = "/sys/fs/cgroup/system.slice"
+# What one unit's drainage readback says: no process is left under its name,
+# one still is, or nothing could be read, which proves neither.
+DRAINED = "drained"
+LIVE = "live"
+UNREAD = "unread"
 # The states a run holds a slot in, as the scheduler counts them.
 SLOT_STATES = ("starting", "running", "stopping")
 # The states a turn is not finished in, as the transition table names them.
@@ -557,6 +579,15 @@ def turn_rows(host: Host, label: str, run_id: str) -> list[dict[str, object]]:
     )
     assert isinstance(answer, list)
     return answer
+
+
+def last_scope(host: Host, label: str, run_id: str) -> str:
+    """The scope unit one run's last turn recorded, which is the worker systemd
+    started for it. A run with no turn, and a turn that named no scope, each
+    answer nothing: that is a scope this proof cannot read and never a scope
+    that has drained."""
+    turns = turn_rows(host, label, run_id)
+    return str(turns[-1].get("scope_unit") or "") if turns else ""
 
 
 # How the proof judges what the host said. Each one is a plain function of an
@@ -1239,13 +1270,10 @@ def check_restart_and_crash(
         )
         settled = wait_settled(host, f"show-{label.split()[1]}", run_id)
         refs = snapshot_refs(host, f"snapshot-{label.split()[1]}", run_id)
+        drain = unit_drain(host, f"drain-{label.split()[1]}", unit)
         state = host.sh(
             f"state-{label.split()[1]}",
             "set +e\n"
-            f"systemctl show -p LoadState,ActiveState {unit} | tr '\\n' ' '; echo\n"
-            f"if [ -d /sys/fs/cgroup/system.slice/{unit} ]; then "
-            f"cat /sys/fs/cgroup/system.slice/{unit}/cgroup.events | tr '\\n' ' '; echo; "
-            "else echo 'cgroup-gone'; fi\n"
             "pgrep -u romper-run -a || echo no-survivors\n"
             f"systemctl is-active {unrelated}\n"
             "exit 0\n",
@@ -1258,11 +1286,11 @@ def check_restart_and_crash(
             and PARTIAL in refs["files"],
             f"state={settled.get('state')} files={refs['files']}",
         )
+        survivors = state.replace("\n", " | ")
         proof.check(
             f"{label}: {INTERRUPT_CLAIMS[1]}",
-            ("LoadState=not-found" in state or "populated 0" in state)
-            and "no-survivors" in state,
-            state.replace("\n", " | "),
+            drain_state(drain) == DRAINED and "no-survivors" in state,
+            f"scope={drain_state(drain)} {drain} {survivors}",
         )
         proof.check(
             f"{label}: {INTERRUPT_CLAIMS[2]}",
@@ -1894,20 +1922,20 @@ def foreign_runs_verdict(
 
 def recovery_verdict(
     states: dict[str, str],
-    scopes: dict[str, str],
+    scopes: dict[str, dict[str, str]],
     snapshots: dict[str, dict[str, object]],
 ) -> tuple[bool, str]:
     """9. A restart with two runs live: both settle `interrupted`, both scopes
-    are gone, and each run's snapshot store holds a revision that git itself
-    verifies. The store is read with git rather than through the run's own
-    `snapshot_status`, because that field is written by the code the restart is
-    being read for.
+    have drained, and each run's snapshot store holds a revision that git
+    itself verifies. The store is read with git rather than through the run's
+    own `snapshot_status`, because that field is written by the code the
+    restart is being read for.
 
-    The scopes have to be read back completely: one answer for each run that
-    was live, and each answer one of the states `systemctl is-active` really
-    prints. A run whose scope was never named, and a readback that answered
-    nothing, each leave no live scope to count, so without this the claim
-    passes on a drainage nothing was read of."""
+    The scopes have to be read back completely: one drainage answer for each
+    run that was live. A run whose scope was never named and a readback that
+    answered nothing each prove no drain, and a unit that is still
+    `deactivating` is a worker still being signalled, so without this the
+    claim passes on a drainage nothing was read of."""
     settled = sorted(run for run, state in states.items() if state == "interrupted")
     verified = sorted(
         run
@@ -1915,20 +1943,16 @@ def recovery_verdict(
         if refs.get("fsck") == "fsck-clean"
         and len(str(refs.get("revision_sha") or "")) == 40
     )
-    unread = sorted(
-        run for run in states if scopes.get(run, "") not in SYSTEMCTL_STATES
-    )
-    drained = sorted(run for run, state in scopes.items() if is_active(state))
+    drained, drainage = drainage_verdict({run: scopes.get(run, {}) for run in states})
     passed = (
         bool(states)
         and len(settled) == len(states)
         and len(verified) == len(states)
-        and not unread
-        and not drained
+        and drained
     )
     return passed, (
         f"interrupted={len(settled)}/{len(states)} verified={len(verified)} "
-        f"unread_scopes={unread} live_scopes={len(drained)}"
+        f"scopes: {drainage}"
     )
 
 
@@ -2455,6 +2479,94 @@ def unit_property(host: Host, label: str, unit: str, name: str) -> str:
 
 def unit_state(host: Host, label: str, unit: str) -> str:
     return host.sh(label, f"systemctl is-active {shlex.quote(unit)} || true").strip()
+
+
+# What is left of one transient unit: what systemd holds under the name, and
+# whether the cgroup of that name still has a process in it. Both are needed.
+# `systemctl is-active` alone says `deactivating` and `reloading` for units
+# whose processes are still running, and says `inactive` both for a unit that
+# has drained and for a name systemd never heard of, which a cgroup with a
+# process in it would contradict.
+UNIT_DRAIN = (
+    "set +e\n"
+    "systemctl show -p LoadState,ActiveState {unit} | tr '\\n' ' '\n"
+    "echo\n"
+    "if [ -d {cgroup} ]; then\n"
+    "  cat {cgroup}/cgroup.events | tr '\\n' ' '\n"
+    "  echo\n"
+    "else\n"
+    "  echo cgroup-gone\n"
+    "fi\n"
+    "exit 0\n"
+)
+
+
+def unit_drain(host: Host, label: str, unit: str) -> dict[str, str]:
+    """Whether one transient unit still holds a process, read as two facts:
+    the state systemd holds for the name, and what the cgroup of that name
+    says. A unit with no name to ask about is not asked after and answers
+    nothing, which `drain_state` reads as unread rather than as a drain."""
+    if not unit:
+        return {}
+    text = host.sh(
+        label,
+        UNIT_DRAIN.format(
+            unit=shlex.quote(unit),
+            cgroup=shlex.quote(f"{SYSTEM_CGROUP}/{unit}"),
+        ),
+    )
+    lines = text.splitlines()
+    shown = dict(
+        field.split("=", 1)
+        for field in (lines[0].split() if lines else [])
+        if "=" in field
+    )
+    return {
+        "load": shown.get("LoadState", ""),
+        "active": shown.get("ActiveState", ""),
+        "cgroup": lines[1].strip() if len(lines) > 1 else "",
+    }
+
+
+def drain_state(answer: dict[str, str]) -> str:
+    """Whether one unit has drained, out of `unit_drain`'s answer.
+
+    A drain is two facts together: systemd holds no running unit under the
+    name, which is a name it does not load at all or a unit that is
+    `inactive`, and the cgroup of that name is gone or says `populated 0`.
+    Every other state is a unit whose processes are still there or are still
+    being signalled: `deactivating` and `reloading` each still hold one, and
+    `activating` and `failed` are not a drain either. A field systemd does not
+    print, and a cgroup answer that is neither `populated 0`, `populated 1`
+    nor a cgroup that is gone, are answers nothing was read from, and they
+    prove neither."""
+    load = answer.get("load", "")
+    active = answer.get("active", "")
+    cgroup = answer.get("cgroup", "")
+    if load not in LOAD_STATES or active not in SYSTEMCTL_STATES:
+        return UNREAD
+    if "cgroup-gone" in cgroup or "populated 0" in cgroup:
+        empty = True
+    elif "populated 1" in cgroup:
+        empty = False
+    else:
+        return UNREAD
+    stopped = load == "not-found" or active == "inactive"
+    return DRAINED if stopped and empty else LIVE
+
+
+def drainage_verdict(answers: dict[str, dict[str, str]]) -> tuple[bool, str]:
+    """Every unit of a set has drained, with one answer for each name the
+    caller asked about. A unit nothing was read of, and a run whose turns
+    named no unit at all, each answer unread and fail the claim: without that
+    a drain nothing was read of counts as a drain, which is how a claim about
+    every run's scope passes on the scopes it happened to have read."""
+    states = {name: drain_state(answer) for name, answer in answers.items()}
+    unread = sorted(name for name, state in states.items() if state == UNREAD)
+    live = sorted(name for name, state in states.items() if state == LIVE)
+    return (bool(states) and not unread and not live), (
+        f"units={len(states)} unread={unread} live={live}"
+    )
 
 
 def catalog_pin(key: str) -> dict[str, str]:
@@ -3083,12 +3195,11 @@ def check_3e_concurrency(
             )
         workspaces = {}
         for run in [run for run, state in states.items() if state in SLOT_STATES]:
-            turns = turn_rows(host, f"3e-burst-turns-{run}", run)
             store = owners(
                 host, f"3e-burst-store-{run}", [f"{RUNS_DIR}/{run}/snapshots.git"]
             )
             workspaces[run] = {
-                "scope": turns[-1].get("scope_unit") if turns else None,
+                "scope": last_scope(host, f"3e-burst-turns-{run}", run),
                 "worktree": rows.get(run, {}).get("worktree"),
                 "snapshots": "missing"
                 not in store.get(f"{RUNS_DIR}/{run}/snapshots.git", {}),
@@ -3097,11 +3208,6 @@ def check_3e_concurrency(
             "6: each run that held a slot had its own scope, worktree and store",
             *distinct_workspaces_verdict(workspaces),
         )
-        scopes = {
-            run: str(workspace["scope"])
-            for run, workspace in workspaces.items()
-            if workspace["scope"]
-        }
     finally:
         stop_runs(proof, "3e-burst-stop", held, "the burst's two live runs")
     queued = [run for run in started if run not in held]
@@ -3121,14 +3227,20 @@ def check_3e_concurrency(
             f"state={settled.get('state')!r} "
             f"snapshot={settled.get('snapshot_status')!r}",
         )
+    # Every run of the burst, not only the ones a readback happened to name a
+    # scope for: a run left out of this map is a worker nothing was read of,
+    # and the claim is about every run the step started.
     drained = {
-        run: unit_state(host, f"3e-burst-drain-{run}", unit)
-        for run, unit in scopes.items()
+        run: unit_drain(
+            host,
+            f"3e-burst-drain-{run}",
+            last_scope(host, f"3e-burst-scope-{run}", run),
+        )
+        for run in started
     }
     proof.check(
         "6: every scope of a stopped run is gone",
-        bool(drained) and not any(is_active(state) for state in drained.values()),
-        f"scopes={len(drained)} live={sum(is_active(s) for s in drained.values())}",
+        *drainage_verdict(drained),
     )
     if unrelated is None:
         proof.blocked(
@@ -3595,11 +3707,10 @@ def check_3e_recovery(
         started.append(hold_run(proof, "3e-recovery-second", fixtures[1]))
         for index, run_id in enumerate(started):
             wait_held(host, f"3e-recovery-held-{index}", run_id)
-            turns = turn_rows(host, f"3e-recovery-turns-{index}", run_id)
             # Every run that was live gets an entry, so the drainage readback
             # names each of them. A held worker whose turn named no scope is
             # a scope this proof cannot read, not a scope that has drained.
-            scopes[run_id] = str(turns[-1].get("scope_unit") or "") if turns else ""
+            scopes[run_id] = last_scope(host, f"3e-recovery-turns-{index}", run_id)
         rows = run_rows(host, "3e-recovery-rows")
         display = rows.get(str(gui_run), {}).get("display")
         before_displays = dir_names(
@@ -3635,10 +3746,10 @@ def check_3e_recovery(
                 )
             except HostError as error:
                 snapshots[run_id] = {"fsck": str(error), "revision_sha": ""}
-        # A scope with no name is not asked after: `systemctl is-active ''`
-        # reads nothing, and the verdict calls a run with no answer unread.
+        # A scope with no name is not asked after, and the verdict calls a run
+        # with no answer unread rather than drained.
         live = {
-            run: unit_state(host, f"3e-recovery-scope-{run}", unit) if unit else ""
+            run: unit_drain(host, f"3e-recovery-scope-{run}", unit)
             for run, unit in scopes.items()
         }
         recorders = (
@@ -3646,12 +3757,11 @@ def check_3e_recovery(
             if isinstance(gui_run, str)
             else []
         )
-        recorder = "no artifact row"
+        recorder: dict[str, str] = {}
         artifact_state = "none"
         if recorders:
-            unit = str(recorders[-1].get("unit") or "")
-            recorder = (
-                unit_state(host, "3e-recovery-recorder", unit) if unit else "no unit"
+            recorder = unit_drain(
+                host, "3e-recovery-recorder", str(recorders[-1].get("unit") or "")
             )
             artifact_state = str(recorders[-1].get("state"))
         proof.check(
@@ -3664,17 +3774,16 @@ def check_3e_recovery(
         else:
             # A GUI run that recorded nothing is a recorder regression, which
             # is the thing this claim exists to catch, so a missing row fails.
-            # The unit's state has to be one systemd printed: an artifact row
-            # that named no unit is a state nothing was read from, and `not
-            # active` is true of that as much as of a recorder that is gone.
+            # The recorder is read for a drain like a run's scope: an artifact
+            # row that named no unit, and a unit that is still being
+            # signalled, are each a recorder nothing proved gone.
             proof.check(
                 RECOVERY_CLAIMS[1],
                 bool(recorders)
-                and recorder in SYSTEMCTL_STATES
-                and not is_active(recorder)
+                and drain_state(recorder) == DRAINED
                 and artifact_state == "failed",
-                f"rows={len(recorders)} recorder={recorder!r} "
-                f"artifact={artifact_state!r}",
+                f"rows={len(recorders)} recorder={drain_state(recorder)} "
+                f"{recorder} artifact={artifact_state!r}",
             )
             if isinstance(display, int):
                 proof.check(
