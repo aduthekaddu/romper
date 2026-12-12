@@ -37,6 +37,7 @@ from runs_host_proof import (
     RUN_SERVE_TARGET,
     RUNS_DIR,
     RUNS_PACKAGES,
+    SERVICE,
     UNIT_DIR,
     USERNS_REFUSED,
     USERNS_TARGET,
@@ -1746,6 +1747,10 @@ def test_recovery_verdict_fails_what_it_must_not_accept(
     assert recovery_verdict(states, scopes, snapshots)[0] is False
 
 
+# Where the desktop's own X server puts its socket, as the step reads it back.
+X_SOCKET_PATH = "/tmp/.X11-unix/X77"
+
+
 class RecoveryHost(Host):
     """The host step 9 drives, answering by the label of each call. `scoped`
     says which runs have a turn that names a scope unit, which is what the
@@ -1809,9 +1814,6 @@ class RecoveryHost(Host):
         raise AssertionError(f"the step asked the host for {label!r}")
 
 
-X_SOCKET_PATH = "/tmp/.X11-unix/X77"
-
-
 def test_the_restart_step_reads_a_scope_back_for_every_run_it_left_live(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1828,6 +1830,12 @@ def test_the_restart_step_reads_a_scope_back_for_every_run_it_left_live(
         label for label, _ in host.scripts if label.startswith("3e-recovery-scope")
     ]
     assert sorted(asked) == ["3e-recovery-scope-a", "3e-recovery-scope-b"]
+    # With the flag and no foreign run, the restart is the one this step is
+    # for, and it was ordered.
+    restart = next(
+        script for label, script in host.scripts if label == "3e-recovery-restart"
+    )
+    assert f"systemctl restart {SERVICE}" in restart
     verdicts = {name: verdict for name, verdict, _ in proof.results}
     assert verdicts[RECOVERY_CLAIMS[0]] == PASS
     details = {name: detail for name, _, detail in proof.results}
@@ -1982,15 +1990,20 @@ def test_the_unit_readback_reads_each_name_the_way_it_exists(
     reason="needs a host with systemd and a readable unit directory",
 )
 def test_the_unit_snapshot_of_a_real_host_leaves_no_field_unread() -> None:
-    """The comparison against the unit directory of the machine this runs on,
-    read twice through the proof's own two readbacks. It has to compare equal
-    and leave nothing unread: a host nothing changed must pass step 10.
+    """The snapshot of the unit directory of the machine this runs on, read
+    through the proof's own two readbacks. Nothing in it may be a field
+    nothing was read from: a host nothing changed must pass step 10.
 
     This is the measurement the fix came from. The old snapshot read a loaded
     state for every name in the directory and called a name systemd lists no
     unit for `not-loaded`, which the comparison counts as a field nothing was
     read from. On this serving host that was 35 of 49 names, and step 10
-    answered `unread=['unit_states']` on a host the mode had not touched."""
+    answered `unread=['unit_states']` on a host the mode had not touched.
+
+    The snapshot is compared with itself. Two reads of a live host are not
+    equal whenever a unit of its own changes state between them, a timer's
+    service among them, and that is a change the proof is right to report and
+    this test has no business racing."""
     host = LocalHost(Path(tempfile.mkdtemp()))
     snapshot = unit_snapshot(host, "units")
     names = snapshot["units"]
@@ -2002,7 +2015,7 @@ def test_the_unit_snapshot_of_a_real_host_leaves_no_field_unread() -> None:
     assert any(name.endswith(".wants") for name in names)
     assert any("/" in name for name in names)
     assert set(states) < set(names)
-    assert preserved_verdict(snapshot, unit_snapshot(host, "again")) == (
+    assert preserved_verdict(snapshot, dict(snapshot)) == (
         True,
         "compared=2 unread=[] changed=[]",
     )
