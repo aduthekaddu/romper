@@ -36,7 +36,6 @@ from romper.runs import (
 from romper.runs.layout import HOME, WORKTREE, RunsLayout, RunsMode
 from romper.runs.transitions import RunState, Snapshot, TurnOutcome
 
-
 # The scope's own TimeoutStopSec, so a stop here never outlasts systemd's.
 SCOPE_GRACE_SECONDS = 5.0
 # How long the daemon waits for the scope systemd-run created to be loaded and

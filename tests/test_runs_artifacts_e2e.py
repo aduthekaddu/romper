@@ -30,14 +30,6 @@ import pytest
 from conftest import CLI_TIMEOUT_SECONDS
 from starlette.testclient import TestClient
 from test_runs_core_e2e import LocalRunsEnv
-from test_runs_gui_e2e import (  # noqa: F401  (screen and bwrap are fixtures)
-    PROMPT,
-    bwrap,
-    displays,
-    gui_store,
-    runs_env,
-    screen,
-)
 from test_runs_gui_e2e import _gui_run as _gui_run_row
 
 from romper import record
@@ -206,9 +198,7 @@ def _record_one(
             turn_id=_one_turn(runs, run_id),
             turn_seq=1,
             screen=lease,
-            gui=GuiConfig(
-                enabled=True, size="320x240", max_recording_seconds=seconds
-            ),
+            gui=GuiConfig(enabled=True, size="320x240", max_recording_seconds=seconds),
             clock=MonotonicClock(),
         )
     finally:
@@ -315,6 +305,7 @@ def test_artifact_file_is_root_only(capture_tools, screen, recorder, gui_store) 
         capture_output=True,
         text=True,
         timeout=CLI_TIMEOUT_SECONDS,
+        check=False,
     )
     assert probe.returncode == 0, probe.stderr
     assert probe.stdout.strip() == "13", probe.stdout
@@ -367,16 +358,16 @@ def test_recorder_unit_is_stopped_by_name_and_an_unrelated_unit_survives(
 
     assert ("stop", mine.unit) in fake.calls
     assert ("stop", theirs.unit) not in fake.calls
-    assert not any(
-        "*" in unit or "?" in unit for _, unit in fake.calls
-    ), fake.calls
+    assert not any("*" in unit or "?" in unit for _, unit in fake.calls), fake.calls
     assert _only_row(runs, other_id)["state"] == artifacts.STATE_RECORDING
 
     # The real unit manager names the same unit and nothing else.
     argv: list[list[str]] = []
     units = artifacts.RecorderUnits(
-        runner=lambda command, **kwargs: argv.append(list(command))
-        or subprocess.CompletedProcess(command, 0, b"", b"")
+        runner=lambda command, **kwargs: (
+            argv.append(list(command))
+            or subprocess.CompletedProcess(command, 0, b"", b"")
+        )
     )
     units.stop(theirs.unit)
     assert argv == [["systemctl", "stop", f"{theirs.unit}.service"]]
@@ -570,6 +561,11 @@ def test_run_recordings_are_absent_from_the_web_recordings_surfaces(
     assert not recording.path.is_relative_to(desktop_dir)
     assert sorted(path.name for path in desktop_dir.glob("*.json")) == [
         f"{desktop.id}.json"
+    ]
+    # The run recorder writes one file and no desktop `Recording` record, so
+    # there is nothing for the web's reader to find wherever it looked.
+    assert sorted(path.name for path in recording.path.parent.iterdir()) == [
+        recording.name
     ]
 
     with TestClient(
@@ -791,7 +787,9 @@ def test_artifact_fetch_needs_read_scope_and_the_run_s_repo(rest) -> None:
         assert refused.status_code == 403, (path, refused.text)
         assert refused.json()["error"] == "insufficient_scope", refused.text
 
-    elsewhere = rest.bearer("artifact-other-repo", scopes=(SCOPE_READ,), repos=("other",))
+    elsewhere = rest.bearer(
+        "artifact-other-repo", scopes=(SCOPE_READ,), repos=("other",)
+    )
     for path in (listing, fetch):
         refused = rest.get(path, elsewhere)
         assert refused.status_code == 403, (path, refused.text)
@@ -808,9 +806,7 @@ def test_artifact_fetch_needs_read_scope_and_the_run_s_repo(rest) -> None:
     assert hashlib.sha256(served.content).hexdigest() == planted["sha256"]
     assert served.headers["content-type"] == "video/mp4"
     # The answer carries no path of this host and no name of the file.
-    assert str(rest.env.local_root) not in served.headers.get(
-        "content-disposition", ""
-    )
+    assert str(rest.env.local_root) not in served.headers.get("content-disposition", "")
     for value in listed.text, served.headers.get("content-disposition", ""):
         assert str(planted["name"]) not in value
 
@@ -818,11 +814,7 @@ def test_artifact_fetch_needs_read_scope_and_the_run_s_repo(rest) -> None:
 def planted_object(planted: dict[str, object]) -> dict[str, object]:
     """The artifact as a surface answers it: the planted row without the two
     fields only this host keeps."""
-    return {
-        key: value
-        for key, value in planted.items()
-        if key not in ("name", "body")
-    }
+    return {key: value for key, value in planted.items() if key not in ("name", "body")}
 
 
 def test_recording_artifact_fetch_is_409_until_it_completes(rest) -> None:

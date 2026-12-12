@@ -86,7 +86,9 @@ class CaptureRequest:
             seconds = environ[SECONDS_KEY]
             limit_bytes = environ[BYTES_KEY]
         except KeyError as missing:
-            raise ValueError(f"the capture environment has no {missing.args[0]}") from None
+            raise ValueError(
+                f"the capture environment has no {missing.args[0]}"
+            ) from None
         if not path.is_absolute() or path.suffix != ".mp4" or ".." in path.parts:
             raise ValueError("a capture writes one absolute .mp4 path")
         if not authority.is_absolute() or ".." in authority.parts:

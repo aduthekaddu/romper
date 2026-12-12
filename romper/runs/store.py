@@ -2425,7 +2425,9 @@ class RunStore:
         it.
         """
         if state not in ("complete", "failed"):
-            raise RunError("store_unavailable", "an artifact settles complete or failed")
+            raise RunError(
+                "store_unavailable", "an artifact settles complete or failed"
+            )
         with self._write_tx() as conn:
             cursor = conn.execute(
                 "UPDATE artifacts SET state = ?, bytes = ?, sha256 = ?, "

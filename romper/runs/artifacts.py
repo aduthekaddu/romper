@@ -24,6 +24,7 @@ import hashlib
 import os
 import re
 import secrets
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -308,13 +309,13 @@ def start(
             display_generation=recording.generation,
             created_at=clock.now(),
         )
-    except BaseException:
+    except (OSError, ValueError, RunError, sqlite3.Error):
         # Nothing was recorded and nothing was started, so there is no row to
         # settle and no unit to stop.
         return None
     try:
         recorder_units().start(recording)
-    except BaseException:
+    except (OSError, ValueError, subprocess.SubprocessError):
         _settle_row(
             runs,
             run_id=run_id,
@@ -343,12 +344,11 @@ def settle(
     `failed` with a reason rather than a partial artifact a client could
     fetch. Nothing raises: this runs in a turn's teardown.
     """
-    try:
-        recorder_units().stop(recording.unit)
-    except BaseException:
-        pass
+    stop_failed = _stop_quietly(recording.unit)
     state = STATE_FAILED
-    reason: str | None = RECORDING_UNPLAYABLE
+    reason: str | None = (
+        RECORDING_UNPLAYABLE if stop_failed is None else RECORDER_UNAVAILABLE
+    )
     size: int | None = None
     digest: str | None = None
     try:
@@ -386,10 +386,7 @@ def settle_recorded(runs: RunStore, run, *, clock) -> None:
     if run is None:
         return
     for row in runs.recording_artifacts(run.run_id):
-        try:
-            recorder_units().stop(row.unit)
-        except BaseException:
-            pass
+        _stop_quietly(row.unit)
         runs.settle_artifact(
             run_id=run.run_id,
             artifact_id=row.artifact_id,
@@ -406,6 +403,20 @@ def settle_recorded(runs: RunStore, run, *, clock) -> None:
                 digest=None,
             ),
         )
+
+
+def _stop_quietly(unit: str) -> str | None:
+    """Stop one recorder unit by its own name, and answer what went wrong.
+
+    A stop that fails is not the turn's failure: the file the recorder left is
+    what decides the artifact, and an artifact that cannot be proved finished
+    is `failed` on its own row.
+    """
+    try:
+        recorder_units().stop(unit)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return str(error)
+    return None
 
 
 def _file_digest(path: Path) -> tuple[int, str]:
@@ -476,8 +487,11 @@ def _settle_row(
                 digest=digest,
             ),
         )
-    except BaseException:
-        pass
+    except (OSError, ValueError, RunError, sqlite3.Error):
+        # A store that refused this write leaves the row `recording`, which is
+        # what the next daemon's recovery settles. The turn's own settle must
+        # not fail for it.
+        return
 
 
 __all__ = [
@@ -497,8 +511,8 @@ __all__ = [
     "STATE_FAILED",
     "STATE_RECORDING",
     "ArtifactRecord",
-    "Recording",
     "RecorderUnits",
+    "Recording",
     "artifact_id",
     "artifact_name",
     "artifacts_dir",

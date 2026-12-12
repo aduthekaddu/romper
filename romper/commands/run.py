@@ -739,9 +739,7 @@ def _run_artifacts(args: argparse.Namespace, layout: RunsLayout) -> int:
     written, because an artifact is evidence and a second copy of a run's
     recording would quietly replace the first.
     """
-    listed = operations.read_artifacts(
-        layout, run_id=args.run_id, caller=LOCAL_CLI
-    )
+    listed = operations.read_artifacts(layout, run_id=args.run_id, caller=LOCAL_CLI)
     entries = listed["artifacts"]
     assert isinstance(entries, list)
     if args.out is None:
@@ -774,12 +772,9 @@ def _run_artifacts(args: argparse.Namespace, layout: RunsLayout) -> int:
                 target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
             )
         except FileExistsError:
-            raise RunError(
-                "invalid_request", f"{target} is already there"
-            ) from None
-        with os.fdopen(fd, "wb") as handle:
-            with fetched.path.open("rb") as source:
-                shutil.copyfileobj(source, handle)
+            raise RunError("invalid_request", f"{target} is already there") from None
+        with os.fdopen(fd, "wb") as handle, fetched.path.open("rb") as source:
+            shutil.copyfileobj(source, handle)
         written.append(str(target))
     result = {**listed, "written": written}
     if args.json:

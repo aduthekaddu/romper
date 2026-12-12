@@ -133,9 +133,7 @@ ROUTES: tuple[RestRoute, ...] = (
     # read of the same run and both need the same grant, so the handler reads
     # the path to tell which of the two it was asked for.
     RestRoute("/runs/{run_id}/artifacts", "GET", RunAction.ARTIFACTS),
-    RestRoute(
-        "/runs/{run_id}/artifacts/{artifact_id}", "GET", RunAction.ARTIFACTS
-    ),
+    RestRoute("/runs/{run_id}/artifacts/{artifact_id}", "GET", RunAction.ARTIFACTS),
     # `messages` reaches the steer row through its `delivery`, and the resume
     # row when the run it names has settled: the matrix judges what the
     # request turns out to be, not what the path is called.
