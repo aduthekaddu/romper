@@ -31,6 +31,7 @@ import ast
 import json
 import socket
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from pathlib import Path
 from queue import Queue
 from threading import Event
@@ -52,8 +53,20 @@ from test_runs_core_e2e import LocalRunsEnv, _cli_output, _cli_payload, _create_
 from test_runs_mcp_e2e import _call, _tool
 from test_runs_rest_read_e2e import RestService
 
-from romper.runs import FIXTURE_WORKER, readiness
+from romper.runs import (
+    FIXTURE_WORKER,
+    LOCAL_CLI,
+    AgentConfig,
+    RunError,
+    RunsConfig,
+    credentials,
+    egress,
+    launcher,
+    operations,
+    readiness,
+)
 from romper.runs.adapters import ADAPTERS, SIGNAL_FIXTURE, TRANSPORTS, adapter_for
+from romper.runs.layout import RunsLayout
 from romper.runs.tokens import SCOPE_READ, SCOPES
 
 pytest_plugins = ["test_runs_core_e2e", "test_runs_rest_read_e2e"]
@@ -495,6 +508,71 @@ def test_rest_and_mcp_discovery_refuse_promptly_when_probes_are_full(
         assert call_rest.result().status_code == 200
         assert call_mcp.result() == (False, {"agents": []})
     assert _rest_agents(rest, bearer).status_code == 200
+
+
+@pytest.mark.parametrize("appeared_after_check", [False, True])
+def test_remote_discovery_does_not_start_an_account_probe(
+    rest: RestService, monkeypatch: pytest.MonkeyPatch, appeared_after_check: bool
+) -> None:
+    account = credentials.Credential(
+        kind=credentials.CredentialKind.ACCOUNT, generation=2, auth={"tokens": {}}
+    )
+    checked = (
+        credentials.Credential(
+            kind=credentials.CredentialKind.API_KEY, generation=1, key=SYNTHETIC_KEY
+        )
+        if appeared_after_check
+        else account
+    )
+    absent = credentials.Credential(kind=credentials.CredentialKind.NONE, generation=0)
+    setting = AgentConfig(
+        "codex", worker="codex", binary=FAKE_CODEX, binary_sha256=_fake_codex_sha256()
+    )
+    agent_setting = RunsConfig.agent
+    monkeypatch.setattr(
+        RunsConfig,
+        "agent",
+        lambda config, name: (
+            setting if name == "codex" else agent_setting(config, name)
+        ),
+    )
+    monkeypatch.setattr(
+        credentials,
+        "read_credential",
+        lambda layout, agent: checked if agent == "codex" else absent,
+    )
+    monkeypatch.setattr(credentials, "handover", lambda *args: nullcontext(account))
+    sandbox = launcher.WorkerLaunch(bwrap=FAKE_CODEX)
+    way_out = egress.WorkerEgress(helper=FAKE_CODEX, resolv_conf=b"")
+    monkeypatch.setattr(readiness, "_sandbox", lambda *args: (sandbox, None))
+    monkeypatch.setattr(readiness, "_egress", lambda *args: (way_out, None))
+    probes = []
+
+    def start_probe(launch, *, auth_file, **kwargs):
+        probes.append((launch.egress, auth_file is not None))
+        raise RunError("worker_failed", "synthetic probe stopped before spawning")
+
+    monkeypatch.setattr(launcher, "start_probe", start_probe)
+    bearer = rest.bearer()
+    answered = _rest_agents(rest, bearer)
+    assert answered.status_code == 200, answered.text
+    refused, called = _tool(rest, bearer, AGENTS_TOOL, {})
+    assert refused is False, called
+    assert probes == []
+    for payload in (answered.json(), called):
+        row = _row(payload, "codex")
+        assert row["credential"] == checked.status
+        assert row["status"] == "ready", row
+        assert "handshake" not in row["verified"], row
+
+    layout = RunsLayout.local(rest.env.local_root)
+    try:
+        operations.agent_reports(
+            layout, RunsConfig(repos={}, sandbox=None), caller=LOCAL_CLI
+        )
+    finally:
+        layout.close()
+    assert probes == [(way_out, True)]
 
 
 def test_agents_counts_the_runs_of_a_root_with_no_store(tmp_path: Path) -> None:
