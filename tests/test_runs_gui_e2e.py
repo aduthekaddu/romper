@@ -9,6 +9,7 @@ neither a sibling's socket nor its abstract address.
 """
 
 import errno
+import json
 import os
 import secrets
 import signal
@@ -20,7 +21,9 @@ from pathlib import Path
 
 import pytest
 from conftest import CLI_TIMEOUT_SECONDS
+from test_display_reserve import Units
 from test_runs_core_e2e import LocalRunsEnv, _cli_payload, _run_git
+from test_runs_host_layout import _host_layout, _host_logs_dir, _host_root
 from test_runs_sandbox_e2e import (
     REQUIRE_SANDBOX_ENV,
     SANDBOX_BINARY_ENV,
@@ -28,8 +31,9 @@ from test_runs_sandbox_e2e import (
 )
 
 from romper import display as display_module
+from romper.display import DisplayManager
 from romper.runs import GuiConfig, RunError, launcher, parse_runs_table
-from romper.runs.audit import digest_text
+from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.driver import MonotonicClock
 from romper.runs.launcher import DisplayLease
 from romper.runs.layout import RunsLayout
@@ -341,6 +345,94 @@ def test_a_launch_is_refused_when_the_display_changed_under_the_run(
     with pytest.raises(RunError) as refused:
         driver.check_display_live(lease)
     assert refused.value.code == "display_unavailable"
+
+
+@pytest.fixture
+def host_displays(tmp_path, monkeypatch):
+    """A host root with no daemon, and the one allocator with a state
+    directory, an X11 directory and a systemd of this test's own."""
+    from romper.runs import driver
+
+    x11 = tmp_path / "x11" / ".X11-unix"
+    x11.mkdir(parents=True)
+    manager = DisplayManager(
+        directory=tmp_path / "displays", runner=Units(), x11=x11, locks=x11.parent
+    )
+    monkeypatch.setattr(driver, "display_manager", lambda: manager)
+    root = _host_root(tmp_path)
+    logs = _host_logs_dir(root, log_mode=0o755)
+    layout = _host_layout(root)
+    try:
+        runs = RunStore(layout)
+        runs.prepare_store()
+        yield layout, runs, manager, logs / "runs-audit.jsonl"
+    finally:
+        layout.close()
+
+
+def _claimed_gui_run(layout: RunsLayout, runs: RunStore) -> str:
+    run_id = secrets.token_hex(8)
+    runs.create_run(
+        run_id=run_id,
+        repo="scratch",
+        agent="codex",
+        worktree=str(layout.run_dir(run_id) / "worktree"),
+        base_sha="a" * 40,
+        created_at=MonotonicClock().now(),
+        prompt_digest=digest_text(PROMPT),
+        gui=True,
+    )
+    assert runs.claim_run(run_id) is not None
+    return run_id
+
+
+def _killed_inside_acquire(layout, runs, run_id: str, victim, name: str) -> None:
+    """Give this run a display in a child process, and kill the child with
+    SIGKILL the moment it calls `victim.<name>`: the state a daemon killed at
+    that point leaves, with no handler of its own left to run."""
+    from romper.runs import driver
+
+    child = os.fork()
+    if child == 0:
+        try:
+            setattr(victim, name, lambda *_, **__: os.kill(os.getpid(), signal.SIGKILL))
+            driver.acquire_display(
+                layout, runs, run_id=run_id, gui=GuiConfig(enabled=True)
+            )
+        finally:
+            os._exit(1)
+    _, status = os.waitpid(child, 0)
+    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
+
+
+def test_a_display_record_no_run_row_names_is_released_at_the_next_start(
+    host_displays,
+) -> None:
+    """A run's display record is its lease, and it is written before the run's
+    row names it. A daemon killed between the two leaves a record no row names
+    and nothing else would release, so the next start releases it, records
+    that in the audit, and the number is free again. A record a row names is
+    that run's own: it goes with the run's settle, after its worker is gone."""
+    from romper.runs import daemon
+
+    layout, runs, manager, audit_log = host_displays
+    orphaned = _claimed_gui_run(layout, runs)
+    held = _claimed_gui_run(layout, runs)
+    _killed_inside_acquire(layout, runs, orphaned, runs, "record_display")
+    _killed_inside_acquire(layout, runs, held, manager, "start_reserved")
+    assert _row(runs, orphaned) == (1, None, None)
+    assert _row(runs, held)[1] == 79
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    assert _row(runs, held) == (1, None, None)
+    assert manager.reserve(kind=display_module.RUN_KIND).display == ":78"
+    records = [json.loads(line) for line in audit_log.read_text().splitlines()]
+    assert [
+        (record["actor"], record["display"])
+        for record in records
+        if record["action"] == "release_display"
+    ] == [("daemon", 78)], records
 
 
 def _free_display(x11: Path) -> int:
