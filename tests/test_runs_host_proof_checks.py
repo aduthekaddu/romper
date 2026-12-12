@@ -18,6 +18,7 @@ from runs_host_proof import (
     EGRESS_TARGETS,
     LOCK_TAKEN,
     LOCK_TARGET,
+    MCP_PUBLISHED_PORT,
     PROBE_TARGETS,
     RUN_DISPLAY_TEMPLATE,
     RUN_PUBLISHED_PORT,
@@ -48,6 +49,7 @@ from runs_host_proof import (
     display_released_verdict,
     distinct_workspaces_verdict,
     egress_verdict,
+    endpoint_codes,
     fixture_agents,
     foreign_runs_verdict,
     is_active,
@@ -1570,3 +1572,49 @@ def test_a_blocked_check_is_neither_a_pass_nor_a_failure() -> None:
     assert proof.unproven() == ["a claim this host could not answer"]
     proof.check("a claim this host answered wrongly", False)
     assert proof.failed() == ["a claim this host answered wrongly"]
+
+
+def test_endpoint_codes_asks_the_doors_under_this_host_tailnet_name(
+    tmp_path: Path,
+) -> None:
+    """How the preservation comparison reads the two tailnet doors. Tailscale
+    serves them under this host's own tailnet name and chooses the handler by
+    the name the request carries, so a request to a bare tailnet address is
+    refused before any handler sees it: measured on a serving host, where
+    `curl https://ADDRESS:443/v1/agents` ends in `tlsv1 alert internal error`
+    and the same request under the name answers a status. A refusal would read
+    as a field nothing was read from, which fails the comparison on a host the
+    mode changed nothing on, so the request carries the name and pins it to the
+    address."""
+
+    class Recorder(Host):
+        def __init__(self) -> None:
+            super().__init__(None, tmp_path / "out")
+            self.scripts: list[str] = []
+
+        def sh(self, label: str, script: str) -> str:
+            self.scripts.append(script)
+            return "401\n"
+
+    host = Recorder()
+    codes = endpoint_codes(host, "endpoints", TAILNET_HOST, TAILNET)
+    assert codes == {"mcp": "401", "runs": "401"}
+    assert len(host.scripts) == 2
+    doors = (
+        (MCP_PUBLISHED_PORT, host.scripts[0]),
+        (RUN_PUBLISHED_PORT, host.scripts[1]),
+    )
+    for port, script in doors:
+        assert f"--resolve {TAILNET_HOST}:{port}:{TAILNET[0]}" in script
+        assert f"https://{TAILNET_HOST}:{port}" in script
+        assert f"https://{TAILNET[0]}:" not in script
+    # No name or no address is a door this host does not have, and the
+    # comparison says so rather than reading a refusal as an answer.
+    assert endpoint_codes(host, "endpoints", "", TAILNET) == {
+        "mcp": "no-tailnet-door",
+        "runs": "no-tailnet-door",
+    }
+    assert endpoint_codes(host, "endpoints", TAILNET_HOST, []) == {
+        "mcp": "no-tailnet-door",
+        "runs": "no-tailnet-door",
+    }

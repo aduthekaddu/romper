@@ -1855,7 +1855,7 @@ def _unread(value: object) -> bool:
             or any(_unread(item) for item in value.values())
         )
     if isinstance(value, str):
-        return value in ("", "curl-failed", "no-tailnet-address", "not-loaded")
+        return value in ("", "curl-failed", "no-tailnet-door", "not-loaded")
     if isinstance(value, list):
         return not value
     return value is None
@@ -2201,14 +2201,20 @@ def firewall_tables(host: Host, label: str) -> object:
     return host.py(label, FIREWALL_TABLES)
 
 
-def endpoint_codes(host: Host, label: str, addresses: list[str]) -> dict[str, str]:
+def endpoint_codes(
+    host: Host, label: str, hostname: str, addresses: list[str]
+) -> dict[str, str]:
     """What the two tailnet doors answer a request that carries no bearer.
-    Both are HTTPS entries Tailscale serves on this host's tailnet addresses
-    alone, so the request goes to one of those addresses; the certificate is
-    not the claim here and the status line is."""
+    Both are HTTPS entries Tailscale serves under this host's own tailnet
+    name, and it picks the entry by the name the request carries, so a
+    request to a tailnet address alone is refused in the handshake and
+    reaches no door at all (measured on a serving host: `tlsv1 alert
+    internal error`). The request therefore carries the name and pins it to
+    one of this host's tailnet addresses. The certificate is not the claim
+    here, so a host that has not provisioned one still answers a status."""
     address = next((one for one in addresses if ":" not in one), "")
-    if not address:
-        return {"mcp": "no-tailnet-address", "runs": "no-tailnet-address"}
+    if not address or not hostname:
+        return {"mcp": "no-tailnet-door", "runs": "no-tailnet-door"}
     codes: dict[str, str] = {}
     for name, port, path in (
         ("mcp", MCP_PUBLISHED_PORT, "/"),
@@ -2218,7 +2224,8 @@ def endpoint_codes(host: Host, label: str, addresses: list[str]) -> dict[str, st
             f"{label}-{name}",
             "set +e\n"
             "code=$(curl -sS -k --max-time 10 -o /dev/null "
-            f"-w '%{{http_code}}' https://{address}:{port}{path}) "
+            f"-w '%{{http_code}}' --resolve {shlex.quote(f'{hostname}:{port}:{address}')} "
+            f"https://{hostname}:{port}{path}) "
             "|| code=curl-failed\n"
             'printf "%s\\n" "$code"\n'
             "exit 0\n",
@@ -3418,6 +3425,7 @@ def _preserved(host: Host, label: str) -> dict[str, object]:
         "endpoints": endpoint_codes(
             host,
             f"{label}-endpoints",
+            tailnet_name(host, f"{label}-tailnet-name"),
             tailnet_addresses(host, f"{label}-tailnet"),
         ),
         "desktop": desktop_state(host, f"{label}-desktop"),
