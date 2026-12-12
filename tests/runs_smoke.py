@@ -5,19 +5,40 @@ Slice 3F's one driver: the twelve MCP tools and every REST and SSE route of
 3E, against one deployed revision.
 
     [mac]  uv run --locked python tests/runs_smoke.py HOST --out DIR
+    [host] uv run --locked python tests/runs_smoke.py --local --out DIR
+
+With HOST every host command runs through `ssh HOST`; with --local it runs on
+this machine, for a host that verifies itself and has no SSH to itself.
 
 The steps are a table. Each one names the tools, routes, commands and event
 types it drives, and those names are checked against what the code serves, so
 a surface added later fails `tests/test_runs_proof.py` until a step drives it
 or, for a command, `COMMAND_SKIPS` says why the drive leaves it alone.
+
+Raw readbacks stay in --out, mode 0700. `result.txt` and the printed report
+carry one verdict line per check, with every tailnet name, address, bearer,
+email and home path replaced by a placeholder, so they can be published.
 """
 
 import argparse
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import uuid
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+
+from mcp_smoke import ProofError
 
 from romper import cli
+from romper.provision.ssh import Remote
 from romper.runs import mcp_tools, server, store
+
+ROMPER = "/opt/romper/bin/romper"
 
 
 @dataclass(frozen=True)
@@ -228,3 +249,169 @@ def command_gaps() -> list[str]:
         (c for s in STEPS for c in s.commands),
         COMMAND_SKIPS,
     )
+
+
+class Verdict(StrEnum):
+    PASS = "PASS"
+    FAIL = "FAIL"
+    # A missing host, sign-in or credential: never replaced by a fixture.
+    BLOCKED = "BLOCKED"
+    # Partial proof, or a check whose control did not hold.
+    INCONCLUSIVE = "INCONCLUSIVE"
+
+
+@dataclass(frozen=True)
+class Check:
+    name: str
+    verdict: Verdict
+    # May hold anything a readback held. Only `Report.text` prints it.
+    detail: str
+
+
+REDACTED = "[redacted]"
+_BEARER = re.compile(r"(?i)(bearer\s+)[^\s,;\"']+")
+# A run token's bearer is `secrets.token_urlsafe(32)`: 43 characters. Run and
+# artifact ids and digests are hex of other lengths, so none matches.
+_TOKEN = re.compile(r"(?<![\w-])[\w-]{43}(?![\w-])")
+_HOME = re.compile(r"/(?:home|Users)/[^\s,;\"')\]]+")
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_TAILNET_NAME = re.compile(r"(?i)(?<![\w.-])[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net\b")
+_IPV6 = re.compile(r"(?<![\w:.])([0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7})(/\d+)?")
+_IPV4 = re.compile(r"(?<![\w.])(\d{1,3}(?:\.\d{1,3}){3})(/\d+)?(?!\w|\.\d)")
+_TAILNET = (
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fd7a:115c:a1e0::/48"),
+)
+# EC2's documented metadata address, which the isolation probes name.
+_PUBLIC_FACTS = {ipaddress.ip_address("fd00:ec2::254")}
+
+
+def _address(match: re.Match[str]) -> str:
+    """A placeholder for one host's address. A range (`100.64.0.0/10`) and
+    an address every host shares (loopback, link-local) stay as written."""
+    if match.group(2):
+        return match.group(0)
+    try:
+        address = ipaddress.ip_address(match.group(1))
+    except ValueError:
+        return match.group(0)
+    if (
+        address in _PUBLIC_FACTS
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_unspecified
+        or address.is_multicast
+    ):
+        return match.group(0)
+    return "TAILNET_HOST" if any(address in n for n in _TAILNET) else "HOST"
+
+
+def sanitize(text: str, withheld: Iterable[str] = ()) -> str:
+    """Replace every private value in one whole line.
+
+    The line is masked as it will be printed: nothing cuts, joins or
+    collapses it afterwards, so no secret can be split past a match.
+    """
+    for value in sorted(withheld, key=len, reverse=True):
+        text = text.replace(value, REDACTED)
+    text = _BEARER.sub(lambda m: m.group(1) + REDACTED, text)
+    text = _TOKEN.sub(REDACTED, text)
+    text = _HOME.sub("PRIVATE_PATH", text)
+    text = _EMAIL.sub("you@example.com", text)
+    text = _TAILNET_NAME.sub("TAILNET_HOST", text)
+    text = _IPV6.sub(_address, text)
+    text = _IPV4.sub(_address, text)
+    return text.replace("\n", " ")
+
+
+@dataclass
+class Report:
+    """The verdict of each check, in the order the drive made them."""
+
+    checks: list[Check] = field(default_factory=list)
+    withheld: set[str] = field(default_factory=set)
+
+    def withhold(self, value: str) -> None:
+        """Keep a secret the drive holds, such as a bearer it minted, out of
+        every line."""
+        self.withheld.add(value)
+
+    def add(self, name: str, verdict: Verdict, detail: str) -> None:
+        self.checks.append(Check(name, verdict, detail))
+
+    def text(self) -> str:
+        return "".join(
+            sanitize(f"{c.verdict} {c.name}: {c.detail}", self.withheld) + "\n"
+            for c in self.checks
+        )
+
+    def passed(self) -> bool:
+        return bool(self.checks) and all(c.verdict is Verdict.PASS for c in self.checks)
+
+    def write(self, out: Path) -> int:
+        """Write `result.txt`, print it, and answer the exit code: 0 only when
+        every check passed."""
+        text = self.text()
+        result = out / "result.txt"
+        result.write_text(text)
+        result.chmod(0o600)
+        print(text, end="")
+        return 0 if self.passed() else 1
+
+
+class Host:
+    """The installed host, over SSH or, with no target, this machine."""
+
+    def __init__(self, target: str | None, *, evidence: Path):
+        self.remote = None if target is None else Remote(target)
+        self.evidence = evidence
+
+    def command(self, argv: list[str]) -> bytes:
+        """Run one command and answer its stdout. Stdout can carry a bearer, so
+        only a failed command's stderr is kept, privately."""
+        result = subprocess.run(
+            argv if self.remote is None else self.remote.argv(argv),
+            capture_output=True,
+            timeout=180,
+            check=False,
+        )
+        if result.returncode:
+            path = self.evidence / f"host-failure-{uuid.uuid4().hex}.private"
+            path.write_bytes(result.stderr)
+            path.chmod(0o600)
+            raise ProofError("Host command failed")
+        return result.stdout
+
+    def cli(self, *args: str) -> object:
+        return json.loads(self.command(["sudo", "-n", ROMPER, *args, "--json"]))
+
+
+def drive(host: Host, out: Path, report: Report) -> None:
+    """Run each step against the host. A step that makes no call yet is
+    INCONCLUSIVE, never PASS."""
+    for step in STEPS:
+        report.add(step.name, Verdict.INCONCLUSIVE, "no calls yet")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host", nargs="?", metavar="HOST", help="SSH destination")
+    parser.add_argument(
+        "--local", action="store_true", help="drive this machine without SSH"
+    )
+    parser.add_argument(
+        "--out", type=Path, required=True, help="private evidence directory"
+    )
+    args = parser.parse_args()
+    if args.local == (args.host is not None):
+        parser.error("name a host or pass --local, not both")
+    os.umask(0o077)
+    args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    args.out.chmod(0o700)
+    report = Report()
+    drive(Host(None if args.local else args.host, evidence=args.out), args.out, report)
+    return report.write(args.out)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

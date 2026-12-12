@@ -6,6 +6,19 @@ what the code serves, so a tool, route, command or event type added later
 fails here until the driver names a step for it.
 """
 
+import os
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def keep_umask():
+    # The driver's main sets a private umask for its whole process.
+    umask = os.umask(0o022)
+    os.umask(umask)
+    yield
+    os.umask(umask)
+
 
 def test_driver_covers_every_mcp_tool_and_rest_route(monkeypatch):
     import runs_smoke
@@ -69,8 +82,13 @@ def test_report_carries_no_address_token_or_private_path(tmp_path, monkeypatch, 
 
     import runs_smoke
 
-    minted = "Mq3" + "x" * 37 + "-_9"
-    leaked = "Lk7" + "y" * 37 + "_-8"
+    # One secret the drive told the report about, one bearer in a header, and
+    # one bare bearer it never saw: each needs its own rule to be caught. The
+    # header one is malformed, as the refusal matrix sends.
+    withheld = "whk-0f3a9c71e2"
+    header = "malformed-Lk7" + "y" * 9
+    stray = "Mq3" + "x" * 37 + "-_9"
+    email = "jane.doe@example.org"
     name = "node-7.tail1234.ts.net"
     tailnet_v4 = "100.101.102.103"
     tailnet_v6 = "fd7a:115c:a1e0::1234"
@@ -78,12 +96,12 @@ def test_report_carries_no_address_token_or_private_path(tmp_path, monkeypatch, 
     home = "/home/romper/.codex/auth.json"
 
     def drive(host, out, report):
-        report.withhold(minted)
+        report.withhold(withheld)
         report.add(
             "rest create",
             runs_smoke.Verdict.PASS,
             f"POST https://{name}:8445/v1/runs with Authorization: Bearer "
-            f"{leaked} from {tailnet_v4}; bearer {minted} kept in memory",
+            f"{header} from {tailnet_v4}; key {withheld}, token {stray}",
         )
         report.add(
             "serve",
@@ -96,6 +114,7 @@ def test_report_carries_no_address_token_or_private_path(tmp_path, monkeypatch, 
             f"worker refused {home}, 169.254.169.254, fd00:ec2::254, "
             "100.64.0.0/10 and fd7a:115c:a1e0::/48",
         )
+        report.add("diff", runs_smoke.Verdict.PASS, f"base commit by {email}")
 
     monkeypatch.setattr(runs_smoke, "Host", lambda *args, **kwargs: None)
     monkeypatch.setattr(runs_smoke, "drive", drive)
@@ -107,16 +126,18 @@ def test_report_carries_no_address_token_or_private_path(tmp_path, monkeypatch, 
     result = (out / "result.txt").read_text()
     assert result == (
         "PASS rest create: POST https://TAILNET_HOST:8445/v1/runs with "
-        "Authorization: Bearer [redacted] from TAILNET_HOST; bearer [redacted] "
-        "kept in memory\n"
+        "Authorization: Bearer [redacted] from TAILNET_HOST; key [redacted], "
+        "token [redacted]\n"
         "PASS serve: listeners [TAILNET_HOST]:8445 and HOST:22, none on "
         "127.0.0.1:8786\n"
         "PASS isolation: worker refused PRIVATE_PATH, 169.254.169.254, "
         "fd00:ec2::254, 100.64.0.0/10 and fd7a:115c:a1e0::/48\n"
+        "PASS diff: base commit by you@example.com\n"
     )
     assert capsys.readouterr().out == result
-    for private in (minted, leaked, name, tailnet_v4, tailnet_v6, lan, "/home/"):
+    for private in (withheld, header, stray, email, name, tailnet_v4, tailnet_v6):
         assert private not in result
+    assert lan not in result and "/home/" not in result
     assert out.stat().st_mode & 0o777 == 0o700
     assert (out / "result.txt").stat().st_mode & 0o777 == 0o600
 
