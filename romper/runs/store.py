@@ -19,6 +19,7 @@ from romper.runs import (
     FIXTURE_WORKER,
     LOCAL_CLI,
     THREAD_MISSING,
+    UNPROVED_WORKER_REASONS,
     RunError,
     RunsConfig,
     check_idempotency_key,
@@ -343,11 +344,17 @@ V4_TABLE_STATEMENTS = (
 # nothing proved its worker gone. It is written by the settle that could not
 # prove the drain, and cleared only by a pass that proves the worker gone, so
 # the scheduler counts a possibly live worker and starts no second one beside
-# it. A store upgraded while a worker ran starts at 0, which is what the
-# version it came from recorded; the daemon that runs the step settles every
-# run it still finds active before it claims anything, and that settle writes
-# the column.
+# it. A run the upgrade finds active starts at 0, because the daemon that runs
+# the step settles every run it still finds active before it claims anything,
+# and that settle writes the column.
 V5_COLUMNS = {"runs": (("worker_held", "INTEGER NOT NULL DEFAULT 0"),)}
+
+# Every run an earlier version settled. The version before v5 had no column
+# for a worker it could not prove gone, so the reason it wrote is all it left:
+# the upgrade reads each of these runs' reason and marks the ones that say a
+# process of the run may still be alive. An active run has no `run.finished`
+# event, so this reaches none of them.
+SETTLED_RUNS_QUERY = "SELECT DISTINCT run_id FROM events WHERE type = 'run.finished'"
 
 
 @dataclass(frozen=True)
@@ -1713,9 +1720,21 @@ def _migrate_to_v4(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_to_v5(conn: sqlite3.Connection) -> None:
-    """Bring a v4 store to v5: the held-worker column on `runs`, and no row
-    rewritten."""
+    """Bring a v4 store to v5: the held-worker column on `runs`, and the slot
+    of every run an earlier version settled without proving its worker gone.
+
+    Those runs are terminal, and nothing revisits a terminal run, so a worker
+    of one that outlived the upgrade would be counted by nothing and a second
+    worker of its agent could start beside it. Marking the rows held puts them
+    in front of the release pass, which frees each slot as soon as it has
+    proved that worker gone, so a worker that did not survive costs one
+    read-only pass and one that did keeps its slot.
+    """
     _add_columns(conn, V5_COLUMNS)
+    for row in conn.execute(SETTLED_RUNS_QUERY).fetchall():
+        run_id = str(row["run_id"])
+        if _failure_reason(conn, run_id) in UNPROVED_WORKER_REASONS:
+            _hold_worker(conn, run_id)
 
 
 # Each step and the version it lands on, in order. A store at a version below

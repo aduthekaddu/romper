@@ -22,6 +22,7 @@ from romper.runs import (
     DISPLAY_UNAVAILABLE,
     FIXTURE_WORKER,
     GUI_UNAVAILABLE,
+    SCOPE_UNDRAINED,
     AgentConfig,
     GuiConfig,
     RepoConfig,
@@ -53,8 +54,6 @@ SCOPE_GRACE_SECONDS = 5.0
 # How long the daemon waits for the scope systemd-run created to be loaded and
 # to carry an invocation id. The worker has already answered a frame by then.
 INVOCATION_WAIT_SECONDS = 5.0
-# Why a run whose scope would not drain is failed closed.
-SCOPE_UNDRAINED = "scope_undrained"
 # Why a resumed run whose checkout no longer holds its snapshot is refused.
 WORKTREE_CHANGED = "worktree_changed"
 # How long one minute of `[runs] turn_timeout` is. The fault driver scales it

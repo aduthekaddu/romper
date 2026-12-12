@@ -43,6 +43,19 @@ GUI_UNAVAILABLE = "gui_unavailable"
 # Why a run that may have a screen gets none: the display did not come up as
 # romper's own, or it is no longer the one the run was given.
 DISPLAY_UNAVAILABLE = "display_unavailable"
+# Why a run whose scope would not drain is failed closed: a process of it may
+# still be writing and spending.
+SCOPE_UNDRAINED = "scope_undrained"
+# Why a recovery fails a run closed: its worker lock was still held when the
+# bounded wait for it ran out.
+WORKER_HELD_REASON = "worker_unavailable"
+# The reasons a run settles closed with a process of it possibly still alive.
+# Either settle keeps the run's agent slot until something proves the worker
+# gone, and they are also the two reasons a store written before that column
+# existed recorded for exactly that state, which is what the upgrade to it
+# reads. The three readers are the driver, the daemon's recovery and that
+# upgrade, so the codes live here rather than in one of them.
+UNPROVED_WORKER_REASONS = (SCOPE_UNDRAINED, WORKER_HELD_REASON)
 REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 # A cursor or a limit as a caller wrote it: ASCII digits, no sign, no spaces.

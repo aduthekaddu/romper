@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING
 
 from romper import display
 from romper.runs import (
+    WORKER_HELD_REASON,
     RunError,
     RunsConfig,
     artifacts,
@@ -89,7 +90,6 @@ CRASH_REASON = "daemon_crashed"
 SHUTDOWN_REASON = "daemon_stopping"
 # Why a run whose own thread ended without settling it was settled instead.
 THREAD_GONE_REASON = "run_thread_gone"
-WORKER_HELD_REASON = "worker_unavailable"
 SNAPSHOT_UNSAFE_REASON = "snapshot_unsafe"
 # Why a run failed with refs of a snapshot no row names still on disk: the
 # settle could not delete them, so it does not report that it cleaned up.
