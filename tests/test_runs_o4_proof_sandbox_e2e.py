@@ -26,6 +26,7 @@ Real bubblewrap only, so this file runs in the pid-namespace jail, never bare.
 import json
 import os
 import pwd
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -379,3 +380,39 @@ _PASSING_OUTCOMES = {
     "resolve-public": "resolved",
     "tls-public": "handshake",
 }
+
+
+def test_the_o4_work_tree_is_handed_over_with_its_targets_in_it(
+    tmp_path: Path,
+) -> None:
+    """Root writes every file of a proof turn's checkout before it hands the
+    checkout over.
+
+    Once the checkout belongs to the run account, that account owns every name
+    inside it and can put a link where a file is about to be written, so a root
+    process that opened one would follow it. The targets the probe reads go in
+    with the probe program, before the handover, and nothing root writes is
+    left to be written afterwards.
+    """
+    import runs_real_codex_smoke as proof
+
+    targets = [{"name": "read-settings", "kind": "read", "path": "/absent"}]
+    ids = (os.getuid(), os.getgid())
+
+    worktree, home = proof.make_work_tree(tmp_path / "work-root", ids, targets=targets)
+
+    marker = worktree / proof.TARGETS_NAME
+    info = marker.lstat()
+    assert stat.S_ISREG(info.st_mode), "the targets are a file of root's own"
+    assert (info.st_uid, info.st_gid) == ids
+    assert json.loads(marker.read_text("utf-8")) == {"targets": targets}
+    assert {proof.PROBE_NAME, proof.TARGETS_NAME} <= {
+        path.name for path in worktree.iterdir()
+    }
+    assert {path.name for path in worktree.iterdir()} <= {
+        ".git",
+        proof.PROBE_NAME,
+        proof.TARGETS_NAME,
+    }
+    assert stat.S_IMODE(worktree.lstat().st_mode) == 0o700
+    assert stat.S_IMODE(home.lstat().st_mode) == 0o700
