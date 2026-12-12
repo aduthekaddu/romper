@@ -479,6 +479,7 @@ def test_launch_failure_with_an_undrained_scope_never_captures_the_checkout(
             "failed",
             False,
         )
+        assert runs.active_counts() == {"codex": 1}
     finally:
         layout.close()
 
@@ -725,6 +726,10 @@ def test_host_recovery_stops_the_recorded_scope_and_fails_closed_when_it_will_no
                 ["--signal=SIGKILL", unit],
             ]
             assert _finished_reasons(runs, run_id) == [driver.SCOPE_UNDRAINED]
+            assert runs.active_counts() == {"codex": 1}
+            systemd.scope(unit, populated=0, reply=_show(unit))
+            daemon.recover(layout, runs, RunsAudit(layout))
+            assert runs.active_counts() == {}
         else:
             assert kills == [], "a foreign scope is never signalled"
             assert _finished_reasons(runs, run_id) == [driver.SCOPE_UNDRAINED]
