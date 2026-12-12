@@ -963,3 +963,42 @@ def test_the_artifact_object_carries_no_path_and_no_unit(rest) -> None:
     assert "unit" not in text and "display" not in text
     assert str(planted["name"]) not in text
     assert artifacts.UNIT_PREFIX not in text
+
+
+def test_a_fetch_opens_one_file_name_of_one_kind(gui_store) -> None:
+    """The name a fetch opens is built again from the id inside it, so a name
+    that holds a path or another suffix opens nothing, even when a readable
+    file of the trusted user is really there under it."""
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    run_dir_fd = _run_dir_fd(layout, run_id)
+    try:
+        dir_fd = artifacts.open_artifacts_dir(layout, run_dir_fd)
+        os.close(dir_fd)
+    finally:
+        os.close(run_dir_fd)
+    ident = artifacts.new_artifact_id()
+    directory = artifacts.artifacts_dir(layout, run_id)
+    # Each of these is a real private file of this process, so only the name
+    # rule can refuse it.
+    for path in (
+        directory / f"{ident}.mp4",
+        directory / f"{ident}.json",
+        directory / "short.mp4",
+        directory.parent / f"{ident}.mp4",
+    ):
+        path.write_bytes(b"planted")
+        path.chmod(0o600)
+
+    assert artifacts.open_artifact_file(layout, run_id=run_id, name=f"{ident}.mp4") == (
+        directory / f"{ident}.mp4"
+    )
+    for name in (
+        f"{ident}.json",
+        "short.mp4",
+        f"../{ident}.mp4",
+        "../../../etc/passwd",
+    ):
+        with pytest.raises(RunError) as refused:
+            artifacts.open_artifact_file(layout, run_id=run_id, name=name)
+        assert refused.value.code == artifacts.ARTIFACT_NOT_FOUND, name

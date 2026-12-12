@@ -226,7 +226,17 @@ def open_artifact_file(layout: RunsLayout, *, run_id: str, name: str) -> Path:
     checked again on the way: no symlink anywhere, the trusted user's own
     directory, and a plain file with nothing of it readable by any other
     account. A client is given the bytes, never this path.
+
+    The name comes from a row this daemon wrote, and it is built again from
+    the id inside it before it is used, so it is one file name of one kind and
+    never a path.
     """
+    try:
+        rebuilt = artifact_name(Path(name).stem)
+    except ValueError:
+        rebuilt = None
+    if rebuilt != name:
+        raise RunError(ARTIFACT_NOT_FOUND, "artifact was not found")
     path = artifacts_dir(layout, run_id) / name
     try:
         run_dir_fd = layout.open_run_dir(run_id, create=False)
