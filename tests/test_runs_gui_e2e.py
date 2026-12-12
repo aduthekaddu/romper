@@ -772,6 +772,53 @@ def test_one_record_the_start_cannot_read_keeps_no_other_orphan(
     assert path.is_file()
 
 
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "a field no record has",
+        "a field every record has",
+        "a generation of another type",
+    ],
+)
+def test_a_record_of_another_shape_releases_every_other_number(
+    host_displays, damage
+) -> None:
+    """A record whose shape this host cannot read releases every other number.
+
+    The damaged record is read twice over: once as its own number's lease, and
+    again by the stop of each healthy display, which rewrites the stream port
+    set from every record in the directory. A shape error that escapes either
+    read ends the release pass where it is, and every orphan after the damaged
+    one keeps its number for good (B9). So one unreadable record keeps its own
+    number and nothing else.
+    """
+    from romper.runs import daemon
+
+    layout, runs, manager, audit_log = host_displays
+    damaged = manager.reserve(kind=display_module.RUN_KIND)
+    first = manager.reserve(kind=display_module.RUN_KIND)
+    second = manager.reserve(kind=display_module.RUN_KIND)
+    assert [damaged.display, first.display, second.display] == [":78", ":79", ":80"]
+    path = manager.directory / "78.json"
+    record = json.loads(path.read_text())
+    if damage == "a field no record has":
+        path.write_text(json.dumps(record | {"stream": 8781}))
+    elif damage == "a field every record has":
+        path.write_text(json.dumps({k: v for k, v in record.items() if k != "unit"}))
+    else:
+        path.write_text(json.dumps(record | {"generation": []}))
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    assert _released(audit_log) == [("daemon", 79), ("daemon", 80)]
+    assert manager.runner.units[first.unit] == "inactive"
+    assert manager.runner.units[second.unit] == "inactive"
+    # The number nobody could read is still held, and its record is still
+    # there to be read by a start that can. Every other record has gone.
+    assert sorted(p.name for p in manager.directory.glob("*.json")) == ["78.json"]
+    assert path.is_file()
+
+
 def test_a_release_reads_its_own_displays_record_and_no_other(host_displays) -> None:
     """A release is decided by the record of the display it holds.
 

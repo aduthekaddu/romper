@@ -144,7 +144,20 @@ def run_installer(
     profiles_readable: bool = True,
     http_code: str = "401",
     socket: bool = True,
+    commit_deadline: int = 60,
+    deadline: float | None = None,
+    git_dir: Path | None = None,
 ) -> subprocess.CompletedProcess:
+    """Run the step against stand-ins for the helpers a test user cannot call.
+
+    `commit_deadline` is the step's own bound on the commit check, in seconds,
+    so a test can give a git that never answers a bound it can wait for.
+    `git_dir` goes in front of the trusted lookup path the step builds, which
+    is the only way to stand in for the one program it looks up by name rather
+    than naming by path. `deadline` bounds the run itself, for a test whose
+    subject is one of the step's bounds: without one a step that lost its
+    bound would hang the test instead of failing it.
+    """
     remote = tmp_path / "remote"
     remote.mkdir(exist_ok=True)
     (remote / "lib.sh").write_text(STUBS)
@@ -256,6 +269,15 @@ def run_installer(
             "romper_python=/opt/romper/tools/romper/bin/python",
             f"romper_python={sys.executable}",
         )
+        # The one program the step looks up rather than naming by path is the
+        # git its commit check reads the checkout with.
+        .replace(
+            "hermes_path=/usr",
+            f"hermes_path={git_dir}:/usr" if git_dir else "hermes_path=/usr",
+        )
+        .replace(
+            "hermes_commit_deadline=60", f"hermes_commit_deadline={commit_deadline}"
+        )
         .replace(
             "profiles=/sys/kernel/security/apparmor/profiles",
             f"profiles={profiles}",
@@ -292,6 +314,7 @@ def run_installer(
         capture_output=True,
         text=True,
         check=False,
+        timeout=deadline,
     )
 
 

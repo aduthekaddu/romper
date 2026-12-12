@@ -1,7 +1,8 @@
 """Schema v5: one path builds a store or brings an older one forward, and it
 is frozen.
 
-A v1 and a v2 store are built here from the frozen DDL each had on disk, not
+A v1, a v2, a v3 and a v4 store are built here from the frozen DDL each had on
+disk, not
 from the code under test, so a migration is read against what is really there.
 Every opener is checked against the one version gate: only the current version
 opens, the daemon alone builds or migrates, and a CLI command never creates the
@@ -319,8 +320,9 @@ SCHEMA_V4_SQL = {
     """,
 }
 
-# v5 adds one column to `runs` and no table, so the object list is v4's and
-# only the `runs` DDL changes.
+# v5 adds one column to `runs` and one to `artifacts` and no object of its
+# own, and SQLite writes an added column after the table's last column and
+# before its table constraints.
 SCHEMA_V5_OBJECTS = SCHEMA_V4_OBJECTS
 SCHEMA_V5_SQL = {
     **SCHEMA_V4_SQL,
@@ -328,7 +330,17 @@ SCHEMA_V5_SQL = {
         ", display_generation TEXT)",
         ", display_generation TEXT, worker_held INTEGER NOT NULL DEFAULT 0)",
     ),
+    "artifacts": SCHEMA_V4_SQL["artifacts"].replace(
+        "finished_at TEXT,",
+        "finished_at TEXT, recorder TEXT NOT NULL DEFAULT 'stopped',",
+    ),
 }
+# What v5 puts on an artifact row: the claim on a recorder's stop, held by a
+# row that was still recording and dropped by a row that had settled, which is
+# where v4's own recovery looked. The column as SQLite reports it, after the
+# table's v4 columns.
+V5_ARTIFACT_CLAIMS = {"recording": "running", "failed": "stopped"}
+V5_ARTIFACTS_TABLE_INFO = (("recorder", "TEXT", 1, "'stopped'", 0),)
 
 # What v4 puts on every run row, and what each column reads as before a run
 # asks for a display.
@@ -347,6 +359,8 @@ V4_RUNS_TABLE_INFO = (
 # before it claims anything.
 V5_RUN_COLUMNS = {"worker_held": 0}
 V5_RUNS_TABLE_INFO = (("worker_held", "INTEGER", 1, "0", 0),)
+# Every key v5 adds to a row, on any table.
+V5_ADDED_KEYS = {*V5_RUN_COLUMNS, "recorder"}
 
 # Every column the steps above v2 add to `runs`, in the order SQLite reports
 # them: each ALTER lands after the table's last column.
@@ -799,10 +813,11 @@ def _write_v3_store(runs_env: LocalRunsEnv) -> Path:
 
 
 def _write_v4_store(runs_env: LocalRunsEnv) -> Path:
-    """Build a v4 store: the v3 one, plus v4's own column set and table from
-    the frozen v4 DDL and a row in that table, so the step to v5 is read
-    against a store that holds a row in every table its version keeps rows
-    in."""
+    """Build a v4 store: the v3 one, plus v4's own column set and its
+    `artifacts` table from the frozen v4 DDL, with one artifact row that was
+    still recording and one that had settled. The step to v5 is then read
+    against a store that holds a row in every table its version keeps rows in,
+    and against the pair of artifact rows it has to tell apart."""
     db_path = _write_v3_store(runs_env)
     run_id = str(V1_RUNS["done"]["run_id"])
     conn = sqlite3.connect(db_path)
@@ -815,15 +830,16 @@ def _write_v4_store(runs_env: LocalRunsEnv) -> Path:
         ):
             conn.execute(f"ALTER TABLE runs ADD COLUMN {column} {definition}")
         conn.execute(SCHEMA_V4_SQL["artifacts"])
-        conn.execute(
-            """
-            INSERT INTO artifacts (
-                artifact_id, run_id, kind, name, media_type, state, created_at
-            ) VALUES ('v4artifact', ?, 'recording', 'v4.mp4', 'video/mp4',
-                      'failed', ?)
-            """,
-            (run_id, AT),
-        )
+        for state, name in (("recording", "running.mp4"), ("failed", "settled.mp4")):
+            conn.execute(
+                """
+                INSERT INTO artifacts (
+                    artifact_id, run_id, kind, name, media_type, state, unit,
+                    created_at
+                ) VALUES (?, ?, 'recording', ?, 'video/mp4', ?, ?, ?)
+                """,
+                (state[:4] * 8, run_id, name, state, f"romper-run-record-{state}", AT),
+            )
         conn.execute("PRAGMA user_version = 4")
         conn.commit()
     finally:
@@ -1323,10 +1339,12 @@ def test_daemon_migrates_a_v3_store_to_v5_once(
 def test_daemon_migrates_a_v4_store_to_v5_once(
     unserved_runs_env: LocalRunsEnv, run_daemon
 ) -> None:
-    """A v4 store becomes v5 in place: `worker_held` arrives at 0 on every run,
-    so no settled run holds a slot the moment the column exists, no table is
-    added or changed, and every value the store already held stays exactly as
-    it was. A second start migrates nothing again."""
+    """A v4 store becomes v5 in place. `worker_held` arrives at 0 on every
+    run, so no settled run holds a slot the moment the column exists. Every
+    artifact row gains the claim on its recorder's stop, held by the row that
+    was still recording and dropped by the row that had settled, which is where
+    v4's own recovery looked. Every value the store already held stays exactly
+    as it was, and a second start migrates nothing again."""
     runs_env = unserved_runs_env
     db_path = _write_v4_store(runs_env)
     assert _read_schema(db_path)[0] == 4
@@ -1340,7 +1358,7 @@ def test_daemon_migrates_a_v4_store_to_v5_once(
     after = _rows_of(db_path, V4_ROW_TABLES)
     assert {
         table: [
-            {key: value for key, value in row.items() if key not in V5_RUN_COLUMNS}
+            {key: value for key, value in row.items() if key not in V5_ADDED_KEYS}
             for row in rows
         ]
         for table, rows in after.items()
@@ -1349,21 +1367,25 @@ def test_daemon_migrates_a_v4_store_to_v5_once(
         {key: row[key] for key in V5_RUN_COLUMNS} == V5_RUN_COLUMNS
         for row in after["runs"]
     )
+    assert {str(row["state"]): row["recorder"] for row in after["artifacts"]} == (
+        V5_ARTIFACT_CLAIMS
+    )
     assert _query(db_path, "PRAGMA foreign_key_check") == []
 
-    # The step adds one column to `runs` and touches nothing else.
+    # The step adds one column to `runs` and one to `artifacts`, and touches
+    # nothing else.
+    added = {"runs": V5_RUNS_TABLE_INFO, "artifacts": V5_ARTIFACTS_TABLE_INFO}
     after_tables = _read_table_info(db_path)
     assert set(after_tables) == set(tables_before)
     assert {
-        name: columns for name, columns in after_tables.items() if name != "runs"
-    } == {name: columns for name, columns in tables_before.items() if name != "runs"}
-    assert after_tables["runs"][: len(tables_before["runs"])] == tables_before["runs"]
-    assert (
-        tuple(
-            column[1:] for column in after_tables["runs"][len(tables_before["runs"]) :]
+        name: columns for name, columns in after_tables.items() if name not in added
+    } == {name: columns for name, columns in tables_before.items() if name not in added}
+    for name, columns in added.items():
+        kept = tables_before[name]
+        assert after_tables[name][: len(kept)] == kept
+        assert tuple(column[1:] for column in after_tables[name][len(kept) :]) == (
+            columns
         )
-        == V5_RUNS_TABLE_INFO
-    )
 
     assert first.stop() == 0, first.output()
     second = run_daemon(runs_env.local_root, runs_env.config_path)

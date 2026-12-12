@@ -25,9 +25,13 @@ if TYPE_CHECKING:
     from romper.runs.layout import RunsLayout
     from romper.runs.readiness import Reason
 
+# The folder install.sh makes and setup refuses to share with anyone. Every
+# check below starts here: a path says nothing about the tree at it while a
+# directory above it may be a link to somewhere else.
+RUNTIME_ROOT = Path("/opt/romper")
 # One tree per catalog version, beside the apps `romper apps` installs and
 # outside every account's home.
-RUNTIME_PARENT = Path("/opt/romper/apps/hermes-run")
+RUNTIME_PARENT = RUNTIME_ROOT / "apps" / "hermes-run"
 # The one reason code this module reports: a run cannot tell a missing tree
 # from a tree it may not trust, and neither is a missing sign-in.
 RUNTIME_ABSENT = "runtime_absent"
@@ -35,9 +39,10 @@ RUNTIME_ABSENT = "runtime_absent"
 
 @dataclass(frozen=True)
 class Runtime:
-    """One version of the runtime: the tree setup builds, and the program a
-    run launches inside it."""
+    """One version of the runtime: romper's own folder, the tree setup builds
+    inside it, and the program a run launches inside that."""
 
+    root: Path
     tree: Path
     binary: Path
 
@@ -51,15 +56,19 @@ class Runtime:
 
     @property
     def chain(self) -> tuple[Path, ...]:
-        """The program and every directory from the tree down to it.
+        """The program and every directory from romper's own folder down to it.
 
-        Each has to be the trusted user's own and writable by nobody else: a
-        directory anyone else may write is a directory they can put another
-        program in, and the pin would then cover a file a run does not run.
+        Each has to be the trusted user's own, a directory and no link, and
+        writable by nobody else. A directory anyone else may write is a
+        directory they can put another program in, and the pin would then
+        cover a file a run does not run. A link anywhere on the chain is a
+        whole other tree at the recorded path, whose own contents say nothing
+        about who may change what the link points at, so the chain starts at
+        the folder install.sh made rather than at the version directory.
         """
-        parts = self.binary.relative_to(self.tree).parts
+        parts = self.binary.relative_to(self.root).parts
         return tuple(
-            self.tree.joinpath(*parts[:depth]) for depth in range(len(parts) + 1)
+            self.root.joinpath(*parts[:depth]) for depth in range(len(parts) + 1)
         )
 
 
@@ -75,7 +84,11 @@ def runtime(layout: RunsLayout, recipe: catalog.Recipe) -> Runtime:
     source = recipe.source
     if source.binary is None or not source.binary.startswith("~/"):
         raise ValueError(f"{recipe.id} names no program inside its install home")
-    return Runtime(tree=tree, binary=tree / source.binary.removeprefix("~/"))
+    return Runtime(
+        root=layout.host_path(RUNTIME_ROOT),
+        tree=tree,
+        binary=tree / source.binary.removeprefix("~/"),
+    )
 
 
 def runtime_reason(layout: RunsLayout, recipe: catalog.Recipe) -> Reason | None:

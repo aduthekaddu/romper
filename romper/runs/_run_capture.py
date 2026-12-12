@@ -37,6 +37,13 @@ FRAME_RATE = "15"
 # How long the capture waits for ffmpeg past its own duration cap before it
 # kills the process group.
 EXIT_GRACE_SECONDS = 30
+# How long it then waits for the group it killed to go. SIGKILL cannot be
+# caught, so this is the moment a process already on its way out needs, not a
+# chance to finish: a process stuck in the kernel is one nothing can reap, and
+# a wait with no bound there would hold this unit active for as long as that
+# lasts, with the turn's settle waiting on the unit. `romper/record.py` holds
+# the same bound for the desktop recorder.
+KILL_REAP_SECONDS = 30
 # What the environment entries are called. Each one is read once, here.
 PATH_KEY = "ROMPER_RUN_ARTIFACT"
 DISPLAY_KEY = "ROMPER_RUN_DISPLAY"
@@ -265,7 +272,15 @@ def capture(request: CaptureRequest) -> None:
     except BaseException:
         if process is not None and process.poll() is None:
             interrupt_group(process.pid, signal.SIGKILL)
-            process.wait()
+            try:
+                process.wait(timeout=KILL_REAP_SECONDS)
+            except subprocess.TimeoutExpired:
+                print(
+                    f"romper: ffmpeg {process.pid} did not end within "
+                    f"{KILL_REAP_SECONDS}s of the kill, so this recorder is "
+                    "ending and leaving it to the host",
+                    file=sys.stderr,
+                )
         raise
     finally:
         os.close(fd)

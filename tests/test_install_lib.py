@@ -1,4 +1,5 @@
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 
@@ -80,7 +81,12 @@ else:
 """
 
 
-def run(tmp_path: Path, script: str) -> subprocess.CompletedProcess:
+def run(
+    tmp_path: Path, script: str, *, deadline: float | None = None
+) -> subprocess.CompletedProcess:
+    """Run SCRIPT against the real lib.sh. `deadline` bounds the run itself,
+    for a test whose subject is a helper's own bound: without one a helper
+    that lost its bound would hang this test instead of failing it."""
     program = (
         f"set -euo pipefail\nsource {LIB}\nT={tmp_path}\n"
         f"ACCOUNTS={tmp_path}/accounts\nOPT={tmp_path}/opt\nLINK={tmp_path}/link\n"
@@ -92,7 +98,11 @@ def run(tmp_path: Path, script: str) -> subprocess.CompletedProcess:
         f"{STUBS}\n{script}"
     )
     return subprocess.run(
-        ["bash", "-c", program], capture_output=True, text=True, check=False
+        ["bash", "-c", program],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=deadline,
     )
 
 
@@ -682,3 +692,32 @@ def test_preflight_refuses_unowned_mcp_unit(tmp_path):
     result = run(tmp_path, "preflight")
     assert result.returncode == 1
     assert "romper-mcp.service" in result.stderr
+
+
+def test_a_download_that_answers_nothing_ends_with_a_deadline(tmp_path):
+    """A download that connects and then answers nothing must end by itself.
+
+    Setup is one program, run over ssh, with nothing above it to end a curl
+    that waits: a fetch with no deadline leaves the whole run of setup stopped
+    at this line, with no log line and no failure. A listener that accepts the
+    connection and writes nothing is what that looks like with no network.
+    """
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    try:
+        result = run(
+            tmp_path,
+            f"FETCH_DEADLINE=2\nfetch http://127.0.0.1:{port}/script {'0' * 64} "
+            '"$T/script"',
+            deadline=30,
+        )
+    finally:
+        listener.close()
+
+    assert result.returncode == 1
+    assert "longer than 2s" in result.stderr
+    # Nothing was left at the destination, as with any download that failed.
+    assert not (tmp_path / "script").exists()
+    assert not list(tmp_path.glob("script.*"))

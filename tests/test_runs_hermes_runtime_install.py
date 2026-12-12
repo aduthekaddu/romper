@@ -411,6 +411,41 @@ def test_installer_leaves_a_runtime_tree_romper_did_not_record_and_goes_on(tmp_p
     assert "unit romper-runs.service" in calls(tmp_path)
 
 
+@pytest.mark.parametrize("link", ["apps", "apps/hermes-run"])
+def test_installer_leaves_a_runtime_under_a_linked_parent_and_goes_on(tmp_path, link):
+    """A link above the version directory makes that path somebody else's.
+
+    The record says romper created the path, and only the last component of it
+    is read: a link at a directory above it points the whole path into a tree
+    romper never made, and both the removal that starts a build and the
+    `install -d` that follows it go through that link. So setup reads every
+    directory from its own folder down, refuses the chain, and leaves the tree
+    alone.
+    """
+    fixture = _fixture(tmp_path)
+    linked = tmp_path / link
+    inside = _runtime(tmp_path).relative_to(linked)
+    foreign = tmp_path / "elsewhere"
+    (foreign / inside).mkdir(parents=True)
+    (foreign / inside / "theirs").write_text("not romper's\n")
+    linked.parent.mkdir(parents=True, exist_ok=True)
+    linked.symlink_to(foreign)
+    # The record an earlier setup left, from before the link was put there.
+    (tmp_path / "owned").write_text(f"{_runtime(tmp_path)}\n")
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert (foreign / inside / "theirs").read_text() == "not romper's\n"
+    assert f"{linked} is a link" in _said(tmp_path)
+    assert "Hermes runs are unavailable" in _said(tmp_path)
+    # Nothing was downloaded and no script ran, so nothing was built there.
+    assert not fixture.log.exists()
+    assert not any(line.startswith("fetch ") for line in calls(tmp_path))
+    # The run daemon is installed and started, as every other setup does it.
+    assert "unit romper-runs.service" in calls(tmp_path)
+
+
 def test_installer_goes_on_when_it_cannot_read_the_hermes_recipe(tmp_path):
     """The recipe is the only thing that says what to build and from where.
 
@@ -427,6 +462,36 @@ def test_installer_goes_on_when_it_cannot_read_the_hermes_recipe(tmp_path):
     assert "Hermes runs are unavailable" in _said(tmp_path)
     assert not (tmp_path / "apps").exists()
     assert not any(line.startswith("fetch ") for line in calls(tmp_path))
+    assert "unit romper-runs.service" in calls(tmp_path)
+
+
+def test_installer_bounds_the_commit_check_and_goes_on(tmp_path):
+    """A git that never answers must not hold setup at the commit check.
+
+    The check runs a program whose state setup does not control, over a tree
+    a vendor script just wrote. With no bound, a git that hangs leaves the
+    whole run of setup waiting at this line, with no log line and no failure,
+    and nothing above it to end one. With a bound, the check fails the way an
+    unreadable commit fails: Hermes is unavailable, nothing of the half-built
+    tree is kept, and the rest of setup goes on.
+    """
+    _fixture(tmp_path)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    # A git that answers nothing for longer than this test will wait, with no
+    # child left holding the pipe the check reads once the bound ends it.
+    (tools / "git").write_text("#!/bin/sh\nexec sleep 120\n")
+    (tools / "git").chmod(0o755)
+
+    # The deadline is the assertion: the step's own bound is what ends the
+    # check, so the run finishes long before this one.
+    result = run_installer(tmp_path, commit_deadline=1, deadline=30, git_dir=tools)
+
+    assert result.returncode == 0, result.stderr
+    assert "Hermes runs are unavailable" in _said(tmp_path)
+    assert not _runtime(tmp_path).exists()
+    assert str(_runtime(tmp_path)) not in _ledger(tmp_path)
+    # The run daemon is installed and started, as every other setup does it.
     assert "unit romper-runs.service" in calls(tmp_path)
 
 
@@ -488,16 +553,50 @@ def test_uninstall_names_the_runtime_trees_it_removes_with_romper_s_folder(tmp_p
     assert _bytes(tmp_path / "homes" / "romper" / ".hermes") == desktop
 
 
+@pytest.mark.parametrize("link", ["opt", "opt/apps", "opt/apps/hermes-run"])
+def test_uninstall_leaves_the_runtimes_under_a_linked_parent(tmp_path, link):
+    """A link above a runtime tree points the recorded path at another tree.
+
+    The glob walks through a linked parent and `rm -rf` follows one, so a
+    removal that reads the record and the last component alone would take a
+    tree romper never made. Uninstall reads every directory from romper's own
+    folder down, removes nothing under a link, and says which one it refused.
+    """
+    linked = tmp_path / link
+    runtime = tmp_path / "opt" / "apps" / "hermes-run" / VERSION
+    inside = runtime.relative_to(linked)
+    foreign = tmp_path / "elsewhere"
+    (foreign / inside).mkdir(parents=True)
+    (foreign / inside / "theirs").write_text("not romper's\n")
+    linked.parent.mkdir(parents=True, exist_ok=True)
+    linked.symlink_to(foreign)
+
+    result = run_uninstall(tmp_path, ledger=(str(runtime),))
+
+    assert result.returncode == 0, result.stderr
+    assert (foreign / inside / "theirs").read_text() == "not romper's\n"
+    assert f"{linked} is a link" in result.stdout
+    # The link and the record both stay: neither is romper's to act on.
+    assert linked.is_symlink()
+    assert str(runtime) in _ledger(tmp_path)
+
+
+def _runtime_parents(tree: Path) -> Path:
+    """The directories above a runtime tree, as install.sh and setup leave
+    them: real directories, owned by this user and writable by nobody else."""
+    for path in reversed(tree.parents):
+        if not path.exists():
+            path.mkdir(0o755)
+    return tree
+
+
 def _build_runtime(tree: Path) -> Path:
     """The runtime tree the way setup leaves it: the program inside the pinned
     checkout, owned by this user, writable by nobody else."""
     binary = tree / BINARY
-    binary.parent.mkdir(parents=True)
+    _runtime_parents(binary)
     binary.write_text("#!/usr/bin/env bash\nexit 0\n")
     binary.chmod(0o755)
-    for path in (tree, *binary.parents):
-        if path == tree or tree in path.parents:
-            path.chmod(0o755)
     return tree
 
 
@@ -525,11 +624,14 @@ def test_hermes_row_is_not_ready_without_the_runtime(host):
     assert "runtime_absent" in {reason.code for reason in report.reasons}
 
     recipe = catalog.load_file(RECIPE)
+    tree = host.root.joinpath(*hermes.RUNTIME_PARENT.parts[1:], VERSION)
+    # An installed host with no runtime built yet: romper's own folder and the
+    # directories under it, and nothing at the version directory.
+    _runtime_parents(tree)
     absent = hermes.runtime_reason(host, recipe)
     assert absent is not None and absent.code == "runtime_absent"
 
-    tree = _build_runtime(host.root.joinpath(*hermes.RUNTIME_PARENT.parts[1:], VERSION))
-    assert tree == hermes.runtime(host, recipe).tree
+    assert _build_runtime(tree) == hermes.runtime(host, recipe).tree
     assert str(tree) in absent.message
     assert hermes.runtime(host, recipe).binary == tree / BINARY
     assert hermes.runtime_reason(host, recipe) is None
@@ -568,3 +670,32 @@ def test_the_runtime_check_refuses_a_tree_another_account_could_change(host, kin
     reason = hermes.runtime_reason(host, recipe)
 
     assert reason is not None and reason.code == "runtime_absent"
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_the_runtime_check_refuses_a_linked_parent(host, depth):
+    """A link above the version directory is a whole tree romper never built.
+
+    The path is the one setup recorded, and every directory under the link is
+    that other tree's own: reading from the version directory down reads the
+    other tree and finds nothing wrong with it. So the check reads each
+    directory from romper's own folder down and refuses a link on the chain,
+    whichever one it is.
+    """
+    from romper.runs.adapters import hermes
+
+    recipe = catalog.load_file(RECIPE)
+    tree = host.root.joinpath(*hermes.RUNTIME_PARENT.parts[1:], VERSION)
+    linked = tree.parents[depth - 1]
+    # Somebody else's tree, laid out exactly as setup leaves its own.
+    foreign = host.root / "elsewhere"
+    _build_runtime(foreign / tree.relative_to(linked))
+    _runtime_parents(linked)
+    linked.symlink_to(foreign)
+    # The program the pin covers is there to read, through the link.
+    assert hermes.runtime(host, recipe).binary.is_file()
+
+    reason = hermes.runtime_reason(host, recipe)
+
+    assert reason is not None and reason.code == "runtime_absent"
+    assert str(linked) in reason.message

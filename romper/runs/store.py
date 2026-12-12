@@ -74,6 +74,12 @@ SETTLED_TURN_STATES = frozenset(TurnState) - frozenset(
     {TurnState.QUEUED, *transitions.ACTIVE_TURN_STATES}
 )
 SCHEMA_VERSION = 5
+# Whether an artifact's row still claims a stop for the recorder unit it
+# names. It is a fact about the unit, not about the artifact: a recording can
+# be `failed` with its recorder proved gone, and `failed` with a recorder
+# nobody could stop. Only this host seeing the unit stop drops the claim.
+RECORDER_RUNNING = "running"
+RECORDER_STOPPED = "stopped"
 # The turn columns that hold what this turn has cost, in the ledger's order.
 USAGE_COUNT_COLUMNS = tuple(f"usage_{field}" for field in COUNT_FIELDS)
 USAGE_DUE_SQL = "state = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
@@ -339,15 +345,29 @@ V4_TABLE_STATEMENTS = (
     """,
 )
 
-# v5's column on `runs`: whether this run still holds its agent's slot because
-# nothing proved its worker gone. It is written by the settle that could not
-# prove the drain, and cleared only by a pass that proves the worker gone, so
-# the scheduler counts a possibly live worker and starts no second one beside
-# it. A store upgraded while a worker ran starts at 0, which is what the
+# v5's two columns. On `runs`, whether this run still holds its agent's slot
+# because nothing proved its worker gone. It is written by the settle that
+# could not prove the drain, and cleared only by a pass that proves the worker
+# gone, so the scheduler counts a possibly live worker and starts no second one
+# beside it. A store upgraded while a worker ran starts at 0, which is what the
 # version it came from recorded; the daemon that runs the step settles every
 # run it still finds active before it claims anything, and that settle writes
 # the column.
-V5_COLUMNS = {"runs": (("worker_held", "INTEGER NOT NULL DEFAULT 0"),)}
+#
+# On `artifacts`, whether this row still claims a stop for the recorder it
+# names. What a client may fetch and whether a recorder is still running are
+# two facts, and v4 held one state for both: an artifact that failed because
+# its stop could not be completed read as finished, and the next start, which
+# reads the rows a recording left behind, asked for no second stop. So the
+# claim is its own column, dropped only once this host has seen the unit stop.
+# A v4 row keeps the claim exactly where v4's own recovery would have looked.
+V5_COLUMNS = {
+    "runs": (("worker_held", "INTEGER NOT NULL DEFAULT 0"),),
+    "artifacts": (("recorder", f"TEXT NOT NULL DEFAULT '{RECORDER_STOPPED}'"),),
+}
+V5_BACKFILL = (
+    f"UPDATE artifacts SET recorder = '{RECORDER_RUNNING}' WHERE state = 'recording'"
+)
 
 
 @dataclass(frozen=True)
@@ -1713,9 +1733,12 @@ def _migrate_to_v4(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_to_v5(conn: sqlite3.Connection) -> None:
-    """Bring a v4 store to v5: the held-worker column on `runs`, and no row
-    rewritten."""
+    """Bring a v4 store to v5: the held-worker column on `runs`, and the
+    recorder claim on `artifacts`, held by every row that was still recording
+    and dropped by every row that had settled, which is what v4's own recovery
+    read."""
     _add_columns(conn, V5_COLUMNS)
+    conn.execute(V5_BACKFILL)
 
 
 # Each step and the version it lands on, in order. A store at a version below
@@ -2574,7 +2597,9 @@ class RunStore:
         A run that asked for no screen gets no artifact, because a recording
         reads a display the run would not have. The row goes in `recording`
         and only the settle moves it, so a daemon that died in between leaves
-        a row that names one unit to stop (invariant 3).
+        a row that names one unit to stop (invariant 3). It claims a stop for
+        that unit from here until this host has seen the unit stop, whatever
+        becomes of the artifact.
         """
         if not 78 <= display <= 199 or not DISPLAY_GENERATION_RE.fullmatch(
             display_generation
@@ -2598,8 +2623,9 @@ class RunStore:
                 """
                 INSERT INTO artifacts (
                     artifact_id, run_id, turn_id, kind, name, media_type,
-                    state, display, display_generation, unit, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'recording', ?, ?, ?, ?)
+                    state, recorder, display, display_generation, unit,
+                    created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'recording', 'running', ?, ?, ?, ?)
                 """,
                 (
                     artifact_id,
@@ -2662,16 +2688,23 @@ class RunStore:
                 )
             return True
 
-    def recording_artifacts(self, run_id: str) -> list[ArtifactRecord]:
-        """Every artifact of this run that is still `recording`, with the unit
-        each one names. Recovery reads this and stops those units alone."""
+    def unfinished_recordings(self, run_id: str) -> list[ArtifactRecord]:
+        """Every artifact of this run a start still has work for, with the
+        unit each one names.
+
+        Two separate facts put a row here: an artifact that has not settled,
+        and a recorder this host has not seen stop. A recorder whose stop
+        could not be completed leaves work after its artifact settled
+        `failed`, and a daemon that stopped the recorder and died before it
+        wrote the row leaves an artifact to settle with nothing left to stop.
+        """
         with self._read_conn() as conn:
             rows = conn.execute(
                 "SELECT a.artifact_id, a.run_id, a.unit, t.seq AS turn_seq "
                 "FROM artifacts AS a LEFT JOIN turns AS t ON t.turn_id = a.turn_id "
-                "WHERE a.run_id = ? AND a.state = 'recording' "
+                "WHERE a.run_id = ? AND (a.state = 'recording' OR a.recorder = ?) "
                 "ORDER BY a.created_at, a.artifact_id",
-                (run_id,),
+                (run_id, RECORDER_RUNNING),
             ).fetchall()
         return [
             ArtifactRecord(
@@ -2682,6 +2715,20 @@ class RunStore:
             )
             for row in rows
         ]
+
+    def drop_recorder_claim(self, *, run_id: str, artifact_id: str) -> None:
+        """Record that this host has seen this artifact's recorder stop.
+
+        It is the one way the claim goes, and it says nothing about the
+        artifact: the row's own state answers what a client may fetch. A row
+        that no longer exists, or a claim already dropped, is nothing to do.
+        """
+        with self._write_tx() as conn:
+            conn.execute(
+                "UPDATE artifacts SET recorder = ? "
+                "WHERE artifact_id = ? AND run_id = ?",
+                (RECORDER_STOPPED, artifact_id, run_id),
+            )
 
     def list_artifacts(self, run_id: str) -> list[dict[str, object]]:
         """Every artifact of this run, oldest first, as the three surfaces

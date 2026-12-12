@@ -18,6 +18,12 @@ from romper.provision import host
 
 DIRECTORY = Path("/var/lib/romper/recordings")
 IDENTIFIER = re.compile(r"[a-f0-9]{32}")
+# How long the recorder waits for the group it killed to go. SIGKILL cannot be
+# caught, so this is the moment a process already on its way out needs, not a
+# chance to finish: a process stuck in the kernel is one nothing can reap, and
+# a wait with no bound there would hold this recorder and its record open for
+# as long as that lasts.
+KILL_REAP_SECONDS = 30
 
 
 @dataclass(frozen=True)
@@ -407,7 +413,15 @@ def capture(ident: str):
     except BaseException:
         if process is not None and process.poll() is None:
             interrupt_group(process.pid, signal.SIGKILL)
-            process.wait()
+            try:
+                process.wait(timeout=KILL_REAP_SECONDS)
+            except subprocess.TimeoutExpired:
+                print(
+                    f"romper: ffmpeg {process.pid} did not end within "
+                    f"{KILL_REAP_SECONDS}s of the kill, so this recorder is "
+                    "settling the recording and leaving it to the host",
+                    file=sys.stderr,
+                )
         recorder.save(replace(record, state="failed"))
         raise
     finally:
