@@ -188,8 +188,8 @@ class RunsAudit:
         return timestamp
 
     def record_display_release(self, *, display: int) -> None:
-        """Record that the daemon releases a run display no run row names. It
-        is written before the display is stopped, so none goes unrecorded."""
+        """Record that the daemon releases a run display no active run names.
+        It is written before the display is stopped, so none goes unrecorded."""
         self.append(
             {
                 "time": datetime.now(UTC).isoformat(),

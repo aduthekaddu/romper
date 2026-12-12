@@ -422,19 +422,23 @@ def _release_recorded_display(
 def _release_unnamed_displays(
     layout: RunsLayout, runs: store.RunStore, audit: RunsAudit
 ) -> None:
-    """Release every run display record no run row names.
+    """Release every run display record no active run names.
 
-    A run's record is its lease, and it is written before the run's row names
+    A run display belongs to an active run only, so a settled row's display
+    is forgotten first, and every record no row names after that goes. A
+    run's record is its lease, and it is written before the run's row names
     it (invariant 3), so a daemon killed between the two leaves a number that
     nothing else would ever release. Only a host daemon reserves run displays,
-    and it runs this before it claims a run, so no reservation of its own is
-    in flight. A record a row names is left to that run's settle, which
-    drains the worker first. Each record goes by its own number, generation
-    and kind, and one that cannot be read or stopped stays for the next start,
-    because a refusal here would refuse every start (B9).
+    and it runs this after its settle pass and before it claims a run, so no
+    reservation of its own is in flight. A record an active run names is left
+    to that run's settle, which drains the worker first: a stop that ended
+    the settle pass leaves such runs. Each record goes by its own number,
+    generation and kind, and one that cannot be read or stopped stays for the
+    next start, because a refusal here would refuse every start (B9).
     """
     if layout.mode is not RunsMode.HOST:
         return
+    runs.clear_settled_displays()
     named = runs.named_displays()
     manager = driver.display_manager()
     try:
@@ -618,19 +622,20 @@ def recover(
     *,
     shutdown: Shutdown | None = None,
 ) -> None:
-    """Release every run display no run row names, then settle every run an
-    earlier daemon left active, before serving.
+    """Settle every run an earlier daemon left active, then release every run
+    display no active run names, before serving.
 
-    A stop that arrives during the pass ends it, so the stop's own budget
-    starts without waiting for runs this daemon will never serve. The
+    A stop that arrives during the pass ends the settles, so the stop's own
+    budget starts without waiting for runs this daemon will never serve. The
     shutdown applies the same table to what is left, and a run neither of
-    them reaches stays active for the next start (invariant 5).
+    them reaches stays active for the next start (invariant 5), with its
+    display.
     """
-    _release_unnamed_displays(layout, runs, audit)
     for run in runs.active_runs():
         if shutdown is not None and shutdown.requested:
-            return
+            break
         _settle_run(layout, runs, audit, run, reason=CRASH_REASON, shutdown=shutdown)
+    _release_unnamed_displays(layout, runs, audit)
 
 
 def _settle_dropped(

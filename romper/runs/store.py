@@ -2361,6 +2361,22 @@ class RunStore:
             ) from None
         return {(int(row["display"]), row["display_generation"]) for row in rows}
 
+    def clear_settled_displays(self) -> None:
+        """Forget the display every settled run's row still names.
+
+        A run display belongs to an active run only. A run's own thread
+        releases its display after the turn settled the run, so a daemon
+        killed between the two leaves a settled row that still names one.
+        """
+        active = ",".join("?" * len(transitions.ACTIVE_RUN_STATES))
+        states = tuple(str(state) for state in sorted(transitions.ACTIVE_RUN_STATES))
+        with self._write_tx() as conn:
+            conn.execute(
+                "UPDATE runs SET display = NULL, display_generation = NULL "
+                f"WHERE display IS NOT NULL AND state NOT IN ({active})",
+                states,
+            )
+
     def clear_display(self, *, run_id: str, display: int, generation: str) -> bool:
         """Forget the display this run held, if its row still names that one.
 
