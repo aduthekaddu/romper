@@ -125,6 +125,10 @@ def test_runs_recipe_reuses_expected_across_the_uninstall():
     assert 0 <= expected < reuse < script.find(RUNS_UNINSTALL)
     assert "apps expected" not in script[reuse:]
     assert '"${reuse_expected:-0}" -eq 1' in session
+    # The driver's uninstall phase reads it from its own environment and
+    # refuses without it, so the session exports it instead of keeping it to
+    # the shell `finish` runs in.
+    assert "export reuse_expected=1" in script
 
 
 def test_runs_recipe_names_the_runs_serve_target():

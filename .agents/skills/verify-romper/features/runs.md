@@ -37,7 +37,7 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    git rev-parse HEAD >"$proof/head.private"
    ./setup "$HOST"
    ssh "$HOST" sudo -n romper apps expected >"$proof/expected.private"
-   reuse_expected=1
+   export reuse_expected=1
    ssh "$HOST" sudo -n romper run serve enable --json >"$proof/serve-enable.private"
    ssh "$HOST" sudo -n romper run serve status --json >"$proof/serve-status.private"
    (cd romper && find runs -name '*.py' -print0 | sort -z | xargs -0 sha256sum) >"$proof/hashes-checkout.private"
@@ -48,7 +48,7 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    diff "$proof/hashes-checkout.private" "$proof/hashes-host.private"
    ```
 
-   `reuse_expected=1` makes `finish` reuse `expected.private`, because the uninstall leaves no CLI to ask.
+   `reuse_expected=1` makes `finish` reuse `expected.private`, because the uninstall leaves no CLI to ask. It is exported because the driver's uninstall phase refuses to run without it.
 
 3. Read back what setup made, as root.
 
