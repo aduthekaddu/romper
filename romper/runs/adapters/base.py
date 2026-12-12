@@ -75,6 +75,22 @@ class AdapterSpec:
     ledger_agent: str | None
 
 
+def capability_words(spec: AdapterSpec) -> dict[str, object]:
+    """One row's capabilities as a client reads them: the lower-case name of
+    each enum member, and whether the row may be launched with a screen.
+
+    The words live beside the enums, so discovery and a run's own view name a
+    capability the same way and a renamed member changes one place.
+    """
+    return {
+        "steer": spec.steer.name.lower(),
+        "interrupt": spec.interrupt.name.lower(),
+        "resume": spec.resume.name.lower(),
+        "usage": spec.usage.name.lower(),
+        "gui": spec.gui,
+    }
+
+
 @dataclass(frozen=True)
 class LaunchContext:
     layout: RunsLayout
@@ -144,6 +160,13 @@ class WorkerSession(Protocol):
 
 
 class Adapter(Protocol):
+    # Whether this transport can shake hands with an agent while readiness
+    # holds the network unshared. A transport whose only handshake would start
+    # a turn has none, so a row of its own is judged by the other checks and
+    # its report lists no `handshake` among the checks it verified, rather
+    # than claiming one it never ran.
+    has_handshake: bool
+
     def readiness(self, spec: AdapterSpec, probe: ProbeContext) -> Reason | None: ...
     def session(self, spec: AdapterSpec, ctx: LaunchContext) -> WorkerSession: ...
     def check_available(self, spec: AdapterSpec) -> None: ...

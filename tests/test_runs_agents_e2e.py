@@ -452,12 +452,27 @@ def test_agents_reports_the_fixture_worker_as_ready(tmp_path: Path) -> None:
         "worker": "fixture",
         "version": None,
         "credential": "absent",
+        "capabilities": {
+            "steer": "protocol",
+            "interrupt": "protocol",
+            "resume": "thread",
+            "usage": "protocol",
+            "gui": True,
+        },
+        "concurrency": {"limit": 1, "active": 0},
         "status": "ready",
+        "verified": ["worker"],
         "reasons": [],
     }
     plain = _run_agents(root)
     assert plain.returncode == 0, _output(plain)
-    assert plain.stdout == "codex worker=fixture credential=absent status=ready\n"
+    assert plain.stdout == (
+        "codex worker=fixture credential=absent status=ready\n"
+        "  capabilities: steer=protocol interrupt=protocol resume=thread "
+        "usage=protocol gui=true\n"
+        "  concurrency: limit=1 active=0\n"
+        "  verified: worker\n"
+    )
 
 
 def test_agents_reports_the_fixture_worker_when_no_table_names_one(

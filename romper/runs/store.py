@@ -1010,6 +1010,12 @@ ACTIVE_RUN_QUERY = f"""
 """
 
 
+# The states in which a run holds one of the scheduler's slots. The claim
+# transaction counts these, and so does every surface that reports how many
+# slots are held, so the count a client reads is the count that gates it.
+SLOT_HELD_SQL = "'starting', 'running', 'stopping'"
+
+
 class QueueStatus(TypedDict):
     position: int
     blocked_by: Literal["agent_limit", "global_limit"] | None
@@ -1019,9 +1025,9 @@ def _queue_status(
     conn: sqlite3.Connection, run_id: str, config: RunsConfig
 ) -> QueueStatus | None:
     row = conn.execute(
-        """
+        f"""
         WITH active AS (
-            SELECT agent FROM runs WHERE state IN ('starting', 'running', 'stopping')
+            SELECT agent FROM runs WHERE state IN ({SLOT_HELD_SQL})
         )
         SELECT waiting.agent,
                (SELECT COUNT(*) FROM active) AS global_active,
@@ -2185,6 +2191,31 @@ class RunStore:
                 "UPDATE store_scrub SET pending = 0 WHERE id = 1 AND pending = ?",
                 (pending,),
             )
+
+    def active_counts(self) -> dict[str, int]:
+        """How many runs of each agent hold a concurrency slot now.
+
+        The states are the scheduler's own, so discovery counts what the claim
+        transaction counts. A root whose daemon has never built a store holds
+        no runs at all, so every count is zero: readiness is a question about
+        the root and must not need a store to answer.
+        """
+        if not self.layout.database.is_file():
+            return {}
+        try:
+            with self._read_conn() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT agent, COUNT(*) AS held FROM runs
+                    WHERE state IN ({SLOT_HELD_SQL})
+                    GROUP BY agent
+                    """
+                ).fetchall()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        return {str(row["agent"]): int(row["held"]) for row in rows}
 
     def active_runs(self) -> list[ActiveRun]:
         """Every run still active, oldest first, for crash recovery."""

@@ -160,7 +160,9 @@ def test_agents_output_carries_no_path_credential_or_host_name(
     # The operator's own terminal keeps the sentence each missing prerequisite
     # carries, which names the file they have to fix; every other line it
     # prints is held to the same rule the serialized answer is.
-    reasons = {code for row in _rows(json.loads(result.stdout)) for code in row["reasons"]}
+    reasons = {
+        code for row in _rows(json.loads(result.stdout)) for code in row["reasons"]
+    }
     said = [
         line
         for line in plain.stdout.splitlines()
@@ -287,7 +289,9 @@ def test_agents_needs_read_scope_and_refuses_an_mcp_token(
     assert refused is True, body
     assert body["error"] == "insufficient_scope", body
 
-    with_read = rest.bearer("with-read", scopes=(SCOPE_READ,), repos=())
+    # The read is not repository-specific: a token that names a repository
+    # this host does not have still learns which agents the host could run.
+    with_read = rest.bearer("with-read", scopes=(SCOPE_READ,), repos=("unconfigured",))
     allowed = _rest_agents(rest, with_read)
     assert allowed.status_code == 200, allowed.text
     assert _rows(allowed.json()), allowed.text

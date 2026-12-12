@@ -553,6 +553,11 @@ def _open_thread(
 
 
 class CodexAdapter:
+    # The app-server protocol opens a thread and reads the agent's own answer
+    # about the credential with the network unshared, so this transport can
+    # shake hands without starting a turn or reaching a provider.
+    has_handshake = True
+
     def readiness(self, spec: AdapterSpec, probe: ProbeContext) -> Reason | None:
         from romper.runs.readiness import Reason
 

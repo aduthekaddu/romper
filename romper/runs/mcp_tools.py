@@ -95,6 +95,12 @@ def _create(call: ToolCall, arguments: CreateArguments) -> dict[str, object]:
     return {**created.run, "replayed": created.replayed}
 
 
+def _agents(call: ToolCall, arguments: ToolArguments) -> dict[str, object]:
+    """Which agents this host could run, with what each one can do. It takes
+    no arguments: the answer is the host's own and names no run."""
+    return operations.read_agents(call.layout, call.config, caller=call.caller)
+
+
 def _list(call: ToolCall, arguments: ListArguments) -> dict[str, object]:
     return operations.read_runs(
         call.layout, repo=arguments.repo, state=arguments.state, caller=call.caller
@@ -202,6 +208,12 @@ TOOLS: Mapping[str, RunTool] = {
         RunAction.CREATE,
         _create,
         "Queue a run of one configured repository and answer at once.",
+    ),
+    "agents_list": RunTool(
+        ToolArguments,
+        RunAction.AGENTS,
+        _agents,
+        "List every coding agent this host can run, and whether each is ready.",
     ),
     "run_list": RunTool(
         ListArguments,

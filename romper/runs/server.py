@@ -124,6 +124,9 @@ class RestRoute:
 
 
 ROUTES: tuple[RestRoute, ...] = (
+    # Which agents this host could run. It names no run and no repository, so
+    # it is the one read whose grant is judged on its scope alone.
+    RestRoute("/agents", "GET", RunAction.AGENTS),
     RestRoute("/runs", "GET", RunAction.LIST),
     RestRoute("/runs", "POST", RunAction.CREATE, body=True),
     RestRoute("/runs/{run_id}", "GET", RunAction.GET),
@@ -342,6 +345,18 @@ def create_app(
                 return _refused(RunError("run_failed", "run operation failed"))
 
         return endpoint
+
+    async def list_agents(request: Request) -> Response:
+        """Which agents this host could run. It takes no filter: the answer is
+        every adapter row, and a client reads the row it cares about."""
+        caller = _caller()
+        _only_query(request, frozenset())
+        return JSONResponse(
+            await _in_thread(
+                lambda: operations.read_agents(layout, config, caller=caller)
+            ),
+            headers=NO_STORE,
+        )
 
     async def list_runs(request: Request) -> Response:
         caller = _caller()
@@ -688,6 +703,7 @@ def create_app(
 
     handlers: dict[RunAction, Callable[[Request], Awaitable[Reply]]] = {
         RunAction.LIST: list_runs,
+        RunAction.AGENTS: list_agents,
         RunAction.GET: get_run,
         RunAction.EVENTS: run_events,
         RunAction.DIFF: run_diff,
