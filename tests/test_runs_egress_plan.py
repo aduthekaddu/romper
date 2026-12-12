@@ -502,3 +502,23 @@ def test_a_host_resolver_on_an_address_this_host_holds_is_dropped(
 
     assert refusal.value.code == "invalid_config"
     assert "[runs.egress] dns" in refusal.value.message
+
+def test_a_listed_resolver_on_an_address_this_host_holds_is_refused(
+    tmp_path: Path,
+) -> None:
+    """The same rule for a resolver the operator listed. Listing one is the
+    operator's choice of where a worker resolves names, but Slice 3B's guards
+    sit above the plan's own accept rules, so a query to one of this host's own
+    addresses is refused before that accept is read. Such a worker would get a
+    resolver file no query can leave for, which is the state 3C-C-1 ended, so
+    setup refuses and names the key to change (3C-C-4)."""
+    with pytest.raises(RunError) as refusal:
+        _host_plan(
+            tmp_path,
+            body=f'{REPO_SECTION}\n[runs.egress]\ndns = ["{PUBLIC_RESOLVER}"]\n',
+            servers=[OTHER_PUBLIC_RESOLVER],
+            held=[PUBLIC_RESOLVER],
+        )
+
+    assert refusal.value.code == "invalid_config"
+    assert "[runs.egress] dns" in refusal.value.message
