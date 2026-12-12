@@ -87,6 +87,17 @@ def _item(item: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _file_change(path: str) -> dict[str, object]:
+    return _item(
+        {
+            "type": "fileChange",
+            "id": "scripted-patch",
+            "status": "completed",
+            "changes": [{"path": path, "kind": {"type": "add"}, "diff": "+a\n"}],
+        }
+    )
+
+
 def _completed(
     status: str = "completed", turn_id: str = TURN_ID
 ) -> list[dict[str, object]]:
@@ -125,7 +136,9 @@ class _ScriptedWorker:
     """A worker process whose whole turn the test wrote, wrapped in the
     session that reads it."""
 
-    def __init__(self, tmp_path: Path, steps: list[dict[str, object]]) -> None:
+    def __init__(
+        self, tmp_path: Path, steps: list[dict[str, object]], *, sandboxed_codex: bool
+    ) -> None:
         assert len(steps) <= MAX_SCRIPT_FRAMES
         script = tmp_path / "scripted_worker.py"
         script.write_text(WORKER_SCRIPT, encoding="utf-8")
@@ -148,6 +161,7 @@ class _ScriptedWorker:
             reader=_FrameReader(self.proc.stdout.fileno()),
             writer=_FrameWriter(self.proc.stdin),
             thread_id=THREAD_ID,
+            sandboxed_codex=sandboxed_codex,
         )
 
     def close(self) -> None:
@@ -159,10 +173,12 @@ class _ScriptedWorker:
 def scripted_worker(tmp_path: Path):
     workers: list[_ScriptedWorker] = []
 
-    def start(steps: list[dict[str, object]]) -> _ScriptedWorker:
+    def start(
+        steps: list[dict[str, object]], *, sandboxed_codex: bool = False
+    ) -> _ScriptedWorker:
         directory = tmp_path / f"worker-{len(workers)}"
         directory.mkdir()
-        worker = _ScriptedWorker(directory, steps)
+        worker = _ScriptedWorker(directory, steps, sandboxed_codex=sandboxed_codex)
         workers.append(worker)
         return worker
 
@@ -273,6 +289,25 @@ def test_an_items_status_that_is_no_string_fails_the_turn(
         _run(worker)
 
     assert failure.value.code == code
+
+
+@pytest.mark.parametrize(
+    ("path", "reported"),
+    [("/work/./x", "x"), ("/work/sub/../x", "x"), ("/work/../tmp/x", None)],
+)
+def test_sandboxed_patch_normalizes_absolute_paths(scripted_worker, path, reported):
+    worker = scripted_worker(_one_turn(_file_change(path)), sandboxed_codex=True)
+    events: list[tuple[str, dict[str, object]]] = []
+
+    assert _run(worker, events=events) is TurnOutcome.COMPLETED
+
+    expected = (
+        []
+        if reported is None
+        else [("file.changed", {"path": reported, "status": "added"})]
+    )
+    assert events == expected
+    assert worker.session.paths_skipped == (1 if reported is None else 0)
 
 
 def test_a_second_turn_started_fails_the_turn(scripted_worker) -> None:
