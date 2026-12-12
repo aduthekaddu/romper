@@ -199,15 +199,34 @@ def capture(request: CaptureRequest) -> None:
     recorder can never append to or follow something another account left
     behind. A stop signal is passed to ffmpeg's own process group as an
     interrupt, which is what lets it finish the file it was writing.
+
+    The stop is taken before the file is opened, because a turn can settle in
+    the moment after its recording began. A capture that installed its
+    handlers later would be killed by that signal instead of ending itself,
+    which leaves the unit failed and can leave the ffmpeg it had just forked
+    writing a file nothing is watching any more.
     """
+    process: subprocess.Popen[bytes] | None = None
+    stopping = False
+
+    def interrupt(signum, frame) -> None:
+        nonlocal stopping
+        stopping = True
+        if process is not None and process.poll() is None:
+            os.killpg(process.pid, signal.SIGINT)
+
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
     fd = os.open(
         request.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
     )
-    process: subprocess.Popen[bytes] | None = None
     try:
         if os.geteuid() == 0:
             os.fchown(fd, 0, 0)
         os.fchmod(fd, 0o600)
+        if stopping:
+            # Nothing was recorded, and nothing has to be stopped.
+            return
         process = subprocess.Popen(
             capture_argv(request),
             stdin=subprocess.DEVNULL,
@@ -215,13 +234,10 @@ def capture(request: CaptureRequest) -> None:
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-
-        def interrupt(signum, frame) -> None:
-            if process is not None and process.poll() is None:
-                os.killpg(process.pid, signal.SIGINT)
-
-        signal.signal(signal.SIGINT, interrupt)
-        signal.signal(signal.SIGTERM, interrupt)
+        if stopping:
+            # The stop arrived while ffmpeg was being started, so the handler
+            # had no process to pass it to.
+            os.killpg(process.pid, signal.SIGINT)
         process.wait(timeout=request.seconds + EXIT_GRACE_SECONDS)
     except BaseException:
         if process is not None and process.poll() is None:

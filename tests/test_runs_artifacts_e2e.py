@@ -698,13 +698,14 @@ def _artifact_writers(path: Path) -> list[int]:
 def test_a_stop_in_the_moment_after_the_start_ends_the_recorder_cleanly(
     capture_tools, screen, tmp_path: Path
 ) -> None:
-    """A stop can land in the same moment as the start, and the recorder still
-    ends on its own terms.
+    """A stop can land in the moment the recorder opened its file, and the
+    recorder still ends on its own terms.
 
     `systemctl stop` sends this process a SIGINT, and a turn can finish in the
-    moment after its recording started. A capture killed by that signal,
-    rather than one that ends itself, leaves its unit failed and can leave the
-    ffmpeg it had just started writing an artifact the daemon has read.
+    moment after its recording started. The artifact file appearing is what
+    says this program is running: from then on a capture killed by that
+    signal, rather than one that ends itself, leaves its unit failed and can
+    leave the ffmpeg it had just forked writing a file the daemon has read.
     """
     mine = screen()
     artifact = tmp_path / "early-stop.mp4"
@@ -723,10 +724,13 @@ def test_a_stop_in_the_moment_after_the_start_ends_the_recorder_cleanly(
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+    deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
+    while time.monotonic() < deadline and not artifact.exists():
+        time.sleep(0.005)
+    assert artifact.is_file(), "the capture never opened its file"
     recorder_process.send_signal(signal.SIGINT)
 
     assert recorder_process.wait(timeout=CLI_TIMEOUT_SECONDS) == 0
-    assert artifact.is_file()
     assert _artifact_writers(artifact) == []
 
 
