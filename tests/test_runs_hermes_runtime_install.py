@@ -310,16 +310,16 @@ def test_installer_gives_the_install_script_a_fixed_path(tmp_path, monkeypatch):
     assert _script_log(fixture)["path"] == TRUSTED_PATH
 
 
-def test_installer_refuses_a_checkout_the_environment_names_elsewhere(
+def test_the_commit_check_reads_neither_a_caller_s_git_nor_its_repository(
     tmp_path, monkeypatch
 ):
     """The commit check must read the checkout setup built and nothing else.
 
-    `GIT_DIR` names the repository git reads, whatever directory it is run in,
-    so an environment that reaches this step could answer the check from
-    another repository and have setup accept and record a tree whose checkout
-    is at the wrong commit. Nothing of the caller's environment belongs in
-    that read.
+    Two things in a caller's environment would otherwise answer it: `PATH`
+    chooses which `git` runs, and `GIT_DIR` names the repository that git
+    reads, whatever directory it is run in. Either one could have setup accept
+    and record a tree whose checkout is at the wrong commit, so the check runs
+    a git of romper's own PATH with an environment of nothing at all.
     """
     decoy = tmp_path / "decoy"
     decoy.mkdir()
@@ -329,6 +329,15 @@ def test_installer_refuses_a_checkout_the_environment_names_elsewhere(
     _git(decoy, "commit", "--quiet", "-m", "The commit the recipe pins")
     fixture = _fixture(tmp_path, pinned=_head(decoy))
     assert fixture.commit != fixture.pinned
+    # A git of the caller's own, which answers with the commit the recipe
+    # pins whatever it is asked about.
+    theirs = tmp_path / "theirs"
+    theirs.mkdir()
+    (theirs / "git").write_text(
+        f"#!/usr/bin/env bash\nprintf '%s\\n' {fixture.pinned}\n"
+    )
+    (theirs / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{theirs}:{os.environ['PATH']}")
     monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
     monkeypatch.setenv("GIT_WORK_TREE", str(decoy))
 

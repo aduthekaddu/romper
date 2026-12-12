@@ -196,6 +196,12 @@ apt_install slirp4netns libslirp0
 # libatomic1 is what the script's own build needs.
 apt_install git libatomic1
 
+# The directories the one program setup runs as root outside its own control,
+# and the git it reads the checkout with, are looked up in. Setup is reached
+# through sudo, which replaces PATH with its own list, but what a vendor
+# script runs as root is not left to that: this list is romper's own.
+hermes_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
 # hermes_pins prints the pinned recipe, NUL separated: the version, the
 # commit, the install script's address and digest, the checkout and the
 # program relative to the home the script is given, then the script's own
@@ -260,10 +266,19 @@ fi
 # the program a run would launch. The commit is read the way romper apps
 # reads it, after the tree is root's own, so what the check reads is what
 # nobody else could have changed.
+#
+# git reads one repository here and names it itself: the checkout's own
+# `.git`. With an empty environment no GIT_DIR can send it to another
+# repository, and with the repository named it cannot walk up to the first one
+# above the checkout, so a plain directory where the checkout should be reads
+# as what it is rather than as its parent's commit.
 hermes_built() {
   [[ -d $hermes_checkout && ! -L $hermes_checkout ]] || return 1
   [[ -f $hermes_binary && ! -L $hermes_binary ]] || return 1
-  [[ $(git -C "$hermes_checkout" rev-parse --verify --quiet 'HEAD^{commit}') == "$hermes_commit" ]]
+  local head
+  head=$(env -i PATH="$hermes_path" git -C "$hermes_checkout" --git-dir=.git \
+    rev-parse --verify --quiet 'HEAD^{commit}') || return 1
+  [[ $head == "$hermes_commit" ]]
 }
 
 # hermes_hold makes the whole tree root's own, readable and runnable by
@@ -287,7 +302,7 @@ hermes_build() {
     install -d -o root -g root -m 0755 "$hermes_home"
     (
       cd "$hermes_home" &&
-        env -i HOME="$hermes_home" USER=root LOGNAME=root PATH="$PATH" \
+        env -i HOME="$hermes_home" USER=root LOGNAME=root PATH="$hermes_path" \
           LANG=C.UTF-8 TERM=dumb \
           timeout --kill-after=60 1h bash "$script" "${hermes_args[@]}" \
           </dev/null
