@@ -35,19 +35,22 @@ FAKE_SANDBOX = """\
 """
 # The launch whose caller dies before it starts. It forks, the caller exits at
 # once, and the child waits to be reparented before it becomes the launcher, so
-# the launcher reads a parent that never started it.
+# the launcher reads a parent that never started it. The caller's own pid is
+# read before the fork: a child that asked for it afterwards would read the
+# reaper whenever the caller had already exited, and then wait for a reparent
+# that had happened before it ever looked.
 ORPHAN_DRIVER = """\
 import os
 import sys
 import time
 
 netns, sandbox, answer = sys.argv[1:4]
+caller = os.getpid()
 if os.fork() != 0:
     os._exit(0)
 time.sleep({settle})
-parent = os.getppid()
 deadline = time.monotonic() + {wait}
-while os.getppid() == parent and time.monotonic() < deadline:
+while os.getppid() == caller and time.monotonic() < deadline:
     time.sleep({poll})
 with open(answer + ".ppid", "w", encoding="utf-8") as handle:
     handle.write(f"{{os.getppid()}}\\n")
