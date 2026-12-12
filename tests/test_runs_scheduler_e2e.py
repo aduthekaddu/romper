@@ -30,7 +30,7 @@ from test_runs_queue_e2e import (
     _start,
     _worktree,
 )
-from test_runs_resume_e2e import P1, _shown
+from test_runs_resume_e2e import P1, _resume, _shown
 
 from romper.runs.audit import digest_text
 from romper.runs.driver import MonotonicClock
@@ -156,6 +156,23 @@ def test_fifo_order_within_one_agent(runs_env, run_daemon, tmp_path) -> None:
     finished = [_complete(runs_env, run_id) for run_id in run_ids]
     for earlier, later in pairwise(finished):
         assert _event_time(earlier, "run.finished") <= _event_time(later, "run.started")
+
+
+def test_resumed_run_joins_the_tail_of_its_agent_queue(runs_env, run_daemon) -> None:
+    _start(run_daemon, runs_env)
+    old = _gated_run(runs_env)
+    _complete(runs_env, old)
+    blocker = _gated_run(runs_env)
+    waiting = _start_background_run(runs_env, P1)
+
+    resumed = _resume(runs_env, old, P1)
+    assert resumed.returncode == 0, _cli_output(resumed)
+    _assert_queued(runs_env, waiting, 0, "agent_limit")
+    _assert_queued(runs_env, old, 1, "agent_limit")
+
+    _complete(runs_env, blocker)
+    _complete(runs_env, waiting)
+    _complete(runs_env, old)
 
 
 def test_limit_is_never_exceeded_under_a_burst(runs_env, run_daemon, tmp_path) -> None:
