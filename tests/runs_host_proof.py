@@ -285,9 +285,12 @@ WEB_STATUS = "romper-status="
 # one. An id in the route's place is the only part that changes.
 WEB_LISTINGS = ("/romper/recordings", "/romper/api/recordings")
 WEB_VIDEO = "/romper/recordings/{ident}.mp4"
-# How long the control recording runs. It is the desktop recording the denial
-# is read against, so it has to exist and be playable, and nothing more.
-CONTROL_SECONDS = 5
+# Where the desktop keeps its recordings. This proof reads that directory and
+# never asks `romper record` for anything: `record start` prunes the oldest
+# recordings to free its own budget and `record list` as root rewrites the
+# metadata of a recording whose unit has gone, and both of those are a
+# person's data (`romper/record.py`).
+RECORDINGS_DIR = "/var/lib/romper/recordings"
 
 
 class Host:
@@ -1734,7 +1737,9 @@ def web_denial_verdict(
         for page, answer in listings.items()
         if control and control in answer.get("body", "")
     )
-    refused = served.get("status") == "404"
+    # A 404 that still delivered bytes is the leak this claim is about, so the
+    # count has to be nothing as well as the status a refusal.
+    refused = served.get("status") == "404" and served.get("bytes") == "0"
     passed = (
         bool(artifact)
         and bool(control)
@@ -1746,29 +1751,43 @@ def web_denial_verdict(
     )
     return passed, (
         f"pages={len(listings)} answered={len(alive)} leaked={len(leaked)} "
-        f"paired={len(paired)} bytes={served.get('status')!r}"
+        f"paired={len(paired)} bytes={served.get('status')!r} "
+        f"served={served.get('bytes')!r}"
     )
 
 
 def web_control_verdict(
-    listings: dict[str, dict[str, str]], served: dict[str, str], control: str
+    listings: dict[str, dict[str, str]],
+    served: dict[str, str],
+    control: str,
+    digest: str,
 ) -> tuple[bool, str]:
-    """8. The control the plan pairs the denial with: a desktop recording made
-    in the same session is still listed by both pages and its bytes are still
-    served. Without it, a page that names no run artifact is as true of a
-    broken service as of a working denial."""
+    """8. The control the plan pairs the denial with: a recording of the
+    desktop's own is listed by both pages and its bytes are served, and they
+    are that recording's bytes. Without it, a page that names no run artifact
+    is as true of a broken service as of a working denial.
+
+    The digest is the one read off the recording's own file, and it is
+    compared to the digest of what the route served, taken on the host: an
+    MP4 is bytes and this proof never carries them."""
     listed = sorted(
         page
         for page, answer in listings.items()
         if _answered(answer) and control and control in answer.get("body", "")
     )
-    playable = served.get("status") == "200" and bool(served.get("body"))
+    matched = bool(digest) and served.get("sha256") == digest
+    playable = (
+        served.get("status") == "200"
+        and served.get("bytes", "0").isdigit()
+        and int(served.get("bytes") or 0) > 0
+        and matched
+    )
     passed = (
         bool(control) and bool(listings) and len(listed) == len(listings) and playable
     )
     return passed, (
         f"listed={len(listed)}/{len(listings)} served={served.get('status')!r} "
-        f"bytes={bool(served.get('body'))}"
+        f"bytes={served.get('bytes')!r} digest_matched={matched}"
     )
 
 
@@ -2017,6 +2036,59 @@ try:
 except OSError as error:
     lines = {{"missing": error.errno}}
 print(json.dumps(lines))
+"""
+
+# Every desktop recording this host holds, with the digest and size of each
+# one's video. Each file is opened read only and nothing is written, created
+# or removed: the recordings belong to the person whose desktop this is, and
+# romper's own recorder prunes and rewrites them, so this proof reads the
+# files instead of asking it anything.
+RECORDINGS = """
+import hashlib, json, os, stat
+root = {path!r}
+try:
+    names = sorted(os.listdir(root))
+except OSError as error:
+    print(json.dumps({{"missing": error.errno}}))
+    raise SystemExit(0)
+rows = []
+for name in names:
+    if not name.endswith(".json"):
+        continue
+    try:
+        fd = os.open(os.path.join(root, name), os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            record = json.load(handle)
+    except (OSError, ValueError):
+        continue
+    if not isinstance(record, dict):
+        continue
+    video = os.path.join(root, name[:-5] + ".mp4")
+    size = 0
+    digest = ""
+    try:
+        info = os.lstat(video)
+    except OSError:
+        info = None
+    if info is not None and stat.S_ISREG(info.st_mode):
+        size = info.st_size
+        sha = hashlib.sha256()
+        fd = os.open(video, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                sha.update(block)
+        digest = sha.hexdigest()
+    rows.append(
+        {{
+            "id": str(record.get("id") or ""),
+            "state": str(record.get("state") or ""),
+            "started": record.get("started"),
+            "display": str(record.get("display") or ""),
+            "bytes": size,
+            "sha256": digest,
+        }}
+    )
+print(json.dumps(rows))
 """
 
 UNIT_DIGESTS = """
@@ -2372,60 +2444,92 @@ def web_page(
     return web_answer(text)
 
 
-def record_json(host: Host, label: str, *arguments: str) -> object:
-    """One `romper record` command's JSON, or None when it printed none. The
-    control recording is the desktop's own, and this is the only place this
-    proof asks the desktop recorder for anything."""
+def web_bytes(
+    host: Host, label: str, accounts: dict[str, int], page: str
+) -> dict[str, str]:
+    """One file the desktop's web service serves, as the desktop account gets
+    it: the status, the digest of the bytes and how many there were. A video
+    is bytes, not text, so it is hashed and counted on the host and never
+    crosses this pipe: `Host._run` decodes what it reads as UTF-8, and an MP4
+    would end the whole proof on the first byte that is not."""
     text = host.sh(
         label,
-        f"set +e\n{ROMPER} record {shlex.join(arguments)} --json\nexit 0\n",
+        "set +e\n"
+        "work=$(mktemp -d)\n"
+        f"setpriv --reuid={accounts['desktop_uid']} "
+        f"--regid={accounts['desktop_gid']} --clear-groups /usr/bin/curl -sS "
+        f"-o \"$work/bytes\" -w '{WEB_STATUS}%{{http_code}}\\n' "
+        f"http://127.0.0.1:{WEB_PORT}{page} 2>/dev/null\n"
+        f"[ $? -eq 0 ] || printf '{WEB_STATUS}curl-failed\\n'\n"
+        'if [ -s "$work/bytes" ]; then\n'
+        '  printf "%s %s\\n" "$(stat -c %s "$work/bytes")" '
+        '"$(sha256sum "$work/bytes" | cut -d" " -f1)"\n'
+        "else\n"
+        '  printf "0 no-bytes\\n"\n'
+        "fi\n"
+        'rm -rf "$work"\n'
+        "exit 0\n",
     )
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return None
+    answer = web_answer(text)
+    size, _, digest = answer["body"].strip().partition(" ")
+    return {
+        "status": answer["status"],
+        "bytes": size.strip(),
+        "sha256": digest.strip(),
+    }
 
 
-def control_recording(host: Host, label: str) -> str | None:
-    """A short desktop recording of the desktop's own display, made in this
-    session: the control the run denial is read against. None when this host
-    cannot make one, which blocks the control rather than passing it.
+def recordings(host: Host, label: str) -> object:
+    """Every desktop recording this host holds, read out of its own files and
+    nothing else. The recordings are the desktop's data: this reads them and
+    writes nothing, so the proof can never prune, interrupt or rewrite one."""
+    return host.py(label, RECORDINGS.format(path=RECORDINGS_DIR))
 
-    Nothing here removes it. A desktop recording is the desktop's own data and
-    its own age and size budget prunes it, and no romper command deletes one,
-    so its id is in the evidence and the host keeps the file.
-    """
-    started = record_json(
-        host,
-        f"{label}-start",
-        "start",
-        "--display",
-        f":{DESKTOP_DISPLAY}",
-        "--duration",
-        str(CONTROL_SECONDS),
+
+def control_choice(listing: object) -> tuple[dict[str, object] | None, str, str]:
+    """8. Which recording the run denial is read against, and why there is
+    none when there is none. The control is a recording this host already
+    made, read whole: making one prunes the oldest recordings to free its own
+    budget (`romper/record.py` `start` calls `_prune`), which this proof may
+    not do to a person's data.
+
+    A host that records nothing has no control to offer, and the claim is
+    BLOCKED. A host whose recorder left failed recordings and no playable one
+    is a recorder that failed, which is a FAIL: that is the regression this
+    control exists to catch."""
+    if not isinstance(listing, list):
+        return None, BLOCKED, f"{RECORDINGS_DIR} could not be read: {listing}"
+    rows = [row for row in listing if isinstance(row, dict)]
+    if not rows:
+        return None, BLOCKED, "this host holds no desktop recording to read"
+    complete = sorted(
+        (row for row in rows if row.get("state") == "complete"),
+        key=lambda row: (float(row.get("started") or 0), str(row.get("id"))),
     )
-    ident = started.get("id") if isinstance(started, dict) else None
-    if not isinstance(ident, str) or not ident:
-        return None
-    deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
-    while True:
-        listed = record_json(host, f"{label}-list", "list")
-        rows = listed if isinstance(listed, list) else []
-        state = next(
-            (
-                str(row.get("state"))
-                for row in rows
-                if isinstance(row, dict) and row.get("id") == ident
-            ),
-            "",
+    playable = [row for row in complete if row.get("sha256") and row.get("bytes")]
+    if playable:
+        return playable[-1], PASS, ""
+    if complete:
+        return (
+            None,
+            FAIL,
+            f"complete={len(complete)} of {len(rows)} recordings name no bytes",
         )
-        if state == "complete":
-            return ident
-        if state not in ("running", ""):
-            return None
-        if time.monotonic() >= deadline:
-            return None
-        time.sleep(2)
+    failed = [row for row in rows if row.get("state") == "failed"]
+    if failed:
+        return (
+            None,
+            FAIL,
+            (
+                f"the desktop recorder left failed={len(failed)} of "
+                f"{len(rows)} recordings and no complete one"
+            ),
+        )
+    return (
+        None,
+        BLOCKED,
+        f"none of this host's {len(rows)} recordings is complete yet",
+    )
 
 
 def hold_run(proof: Proof, label: str, agent: str, *arguments: str) -> str:
@@ -2912,7 +3016,7 @@ ARTIFACT_CLAIMS = (
     "8: the bytes the byte route serves match the digest the row holds",
     "8: a token for another repository is refused 403 on both routes",
     "8: the desktop's recording pages show nothing of the run",
-    "8: a desktop recording of the same session is listed and served",
+    "8: a recording of the desktop's own is listed and its bytes are served",
 )
 # What the GUI step proves, named here so a host with no screen configured
 # reports every one of them BLOCKED rather than silently proving none.
@@ -3161,22 +3265,28 @@ def check_3e_artifacts(
             ARTIFACT_CLAIMS[6],
             "no --other-repo-token-file",
         )
-    control = control_recording(host, "3e-control")
-    if control is None:
+    chosen, verdict, reason = control_choice(recordings(host, "3e-recordings"))
+    if chosen is None:
         for name in (
             ARTIFACT_CLAIMS[7],
             ARTIFACT_CLAIMS[8],
         ):
-            proof.blocked(name, "this host made no desktop recording to pair with")
+            # A host that records nothing is a prerequisite this proof may not
+            # install; a recorder that left failures is a regression.
+            if verdict == BLOCKED:
+                proof.blocked(name, reason)
+            else:
+                proof.check(name, False, reason)
         return
+    control = str(chosen.get("id") or "")
     listings = {
         page: web_page(host, f"3e-web-{index}", accounts, page)
         for index, page in enumerate(WEB_LISTINGS)
     }
-    run_bytes = web_page(
+    run_bytes = web_bytes(
         host, "3e-web-run-bytes", accounts, WEB_VIDEO.format(ident=artifact_id)
     )
-    control_bytes = web_page(
+    control_bytes = web_bytes(
         host, "3e-web-control-bytes", accounts, WEB_VIDEO.format(ident=control)
     )
     proof.check(
@@ -3185,7 +3295,9 @@ def check_3e_artifacts(
     )
     proof.check(
         ARTIFACT_CLAIMS[8],
-        *web_control_verdict(listings, control_bytes, control),
+        *web_control_verdict(
+            listings, control_bytes, control, str(chosen.get("sha256") or "")
+        ),
     )
 
 

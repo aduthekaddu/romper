@@ -6,7 +6,9 @@ gives and prove that each verdict can fail: a check that passes on an empty
 report, or on a unit that is not running, proves nothing on the host either.
 """
 
+import hashlib
 import json
+import os
 import sqlite3
 import tempfile
 from pathlib import Path
@@ -14,12 +16,16 @@ from pathlib import Path
 import pytest
 from runs_host_proof import (
     ADAPTER_KEYS,
+    BLOCKED,
     EGRESS_REACHED,
     EGRESS_TARGETS,
+    FAIL,
     LOCK_TAKEN,
     LOCK_TARGET,
     MCP_PUBLISHED_PORT,
+    PASS,
     PROBE_TARGETS,
+    ROMPER,
     RUN_DISPLAY_TEMPLATE,
     RUN_PUBLISHED_PORT,
     RUN_RESERVED_PORT,
@@ -45,6 +51,7 @@ from runs_host_proof import (
     artifact_file_verdict,
     artifacts_dir_verdict,
     burst_verdict,
+    control_choice,
     display_record_verdict,
     display_released_verdict,
     distinct_workspaces_verdict,
@@ -60,6 +67,7 @@ from runs_host_proof import (
     peak_verdict,
     preserved_verdict,
     probe_verdict,
+    recordings,
     recovery_verdict,
     refusal_verdict,
     resume_verdict,
@@ -74,10 +82,12 @@ from runs_host_proof import (
     usage_rows_verdict,
     version_verdict,
     web_answer,
+    web_bytes,
     web_control_verdict,
     web_denial_verdict,
 )
 
+from romper.record import Recorder, Recording
 from romper.runs import AgentConfig, RunsConfig
 from romper.runs.audit import digest_text
 from romper.runs.layout import WORKTREE, RunsLayout
@@ -107,6 +117,32 @@ SERVE_RECORD = {
     "port": RUN_PUBLISHED_PORT,
     "target": RUN_SERVE_TARGET,
 }
+
+
+class LocalHost(Host):
+    """A `Host` whose scripts run here instead of over sudo, so a test can
+    read what one of the proof's host calls really does. Everything else is
+    the proof's own: the interpreter and its flags, the evidence file, and the
+    UTF-8 decode of whatever the call printed.
+
+    `prelude` is bash that runs before the script under test, which is how a
+    test puts its own `setpriv` in the way of the real one."""
+
+    def __init__(self, out: Path, *, prelude: str = "") -> None:
+        super().__init__(None, out)
+        self.prelude = prelude
+        self.scripts: list[tuple[str, str]] = []
+
+    def _argv(self, interpreter: str) -> list[str]:
+        return [*interpreter.split(), "-s"]
+
+    def sh(self, label: str, script: str) -> str:
+        self.scripts.append((label, script))
+        return self._run(label, "bash", f"set -euo pipefail\n{self.prelude}{script}")
+
+    def py(self, label: str, script: str) -> object:
+        self.scripts.append((label, script))
+        return super().py(label, script)
 
 
 def test_serve_record_verdict_passes_the_entry_romper_owns() -> None:
@@ -1021,6 +1057,175 @@ def listing_pages(body: str) -> dict[str, dict[str, str]]:
     }
 
 
+# A video's first bytes, with every byte value after them: an MP4 is bytes and
+# most of these are not UTF-8, which is what a readback that carries a video
+# through a text pipe ends on.
+MP4_BYTES = b"\x00\x00\x00\x18ftypmp42" + bytes(range(256)) * 8
+MP4_DIGEST = hashlib.sha256(MP4_BYTES).hexdigest()
+# The accounts readback, as every page of the desktop's web service is read
+# through: that service answers the desktop's own account and no other.
+ACCOUNTS = {"desktop_uid": os.getuid(), "desktop_gid": os.getgid()}
+
+
+def desktop_recordings(directory: Path) -> list[Recording]:
+    """Three recordings as romper's own recorder writes them: the metadata
+    comes from `Recorder.save` and the video is real bytes beside it, so the
+    readback under test reads the files it will read on a host."""
+    recorder = Recorder(directory=directory)
+    made = [
+        Recording("a" * 32, ":77", "complete", 1_000.0, 60, 1 << 20),
+        Recording("b" * 32, ":77", "complete", 2_000.0, 60, 1 << 20),
+        Recording("c" * 32, ":77", "running", 3_000.0, 60, 1 << 20),
+    ]
+    for record in made:
+        recorder.save(record)
+    (directory / f"{made[0].id}.mp4").write_bytes(b"older recording")
+    (directory / f"{made[1].id}.mp4").write_bytes(MP4_BYTES)
+    return made
+
+
+def recordings_on_disk(directory: Path) -> dict[str, tuple[int, int, bytes]]:
+    """Every file of a recordings directory, with what it holds and when it
+    was last written. A readback that rewrote one shows up here."""
+    return {
+        path.name: (
+            path.stat().st_mtime_ns,
+            path.stat().st_mode,
+            path.read_bytes(),
+        )
+        for path in sorted(directory.iterdir())
+    }
+
+
+def test_the_recordings_readback_writes_nothing_and_names_the_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """How this proof reads the desktop's recordings: its own script, over the
+    files, opening each one read only.
+
+    It may not ask `romper record` for them. `record start` prunes the oldest
+    recordings to free its own budget and `record list` as root rewrites the
+    metadata of a recording whose unit has gone, and a recording is a person's
+    own data that no cleanup here could put back."""
+    directory = tmp_path / "recordings"
+    made = desktop_recordings(directory)
+    before = recordings_on_disk(directory)
+    host = LocalHost(tmp_path / "out")
+    monkeypatch.setattr("runs_host_proof.RECORDINGS_DIR", str(directory))
+
+    rows = recordings(host, "recordings")
+
+    assert recordings_on_disk(directory) == before
+    assert isinstance(rows, list)
+    assert [row["id"] for row in rows] == [record.id for record in made]
+    newest = next(row for row in rows if row["id"] == made[1].id)
+    assert newest["state"] == "complete"
+    assert newest["bytes"] == len(MP4_BYTES)
+    assert newest["sha256"] == MP4_DIGEST
+    # The recording that is still running has no file yet, and the readback
+    # says so rather than guessing a digest for it.
+    running = next(row for row in rows if row["id"] == made[2].id)
+    assert (running["bytes"], running["sha256"]) == (0, "")
+    # Nothing ran but the readback, and no `romper record` command at all.
+    assert [label for label, _ in host.scripts] == ["recordings"]
+    assert all(f"{ROMPER} record" not in script for _, script in host.scripts)
+
+
+def test_the_control_is_the_newest_playable_recording_this_host_already_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control the denial is read against, chosen out of the readback: the
+    newest recording that is complete and has bytes to serve."""
+    directory = tmp_path / "recordings"
+    made = desktop_recordings(directory)
+    monkeypatch.setattr("runs_host_proof.RECORDINGS_DIR", str(directory))
+    host = LocalHost(tmp_path / "out")
+
+    chosen, verdict, reason = control_choice(recordings(host, "recordings"))
+
+    assert verdict == PASS
+    assert reason == ""
+    assert chosen is not None
+    assert chosen["id"] == made[1].id
+    assert chosen["sha256"] == MP4_DIGEST
+
+
+def recording_row(ident: str, state: str, **fields: object) -> dict[str, object]:
+    return {
+        "id": ident,
+        "state": state,
+        "started": 1_000.0,
+        "display": ":77",
+        "bytes": 1 << 20,
+        "sha256": DIGEST,
+    } | fields
+
+
+@pytest.mark.parametrize(
+    ("listing", "verdict"),
+    [
+        # No recordings directory at all, and one nothing could be read from:
+        # a host that records nothing is a prerequisite, not a regression.
+        ({"missing": 2}, BLOCKED),
+        ([], BLOCKED),
+        # Every recording is still running, so none can be served yet.
+        ([recording_row("a" * 32, "running", bytes=0, sha256="")], BLOCKED),
+        # A configured recorder that failed is the regression this control
+        # exists to catch, so it fails rather than blocking.
+        ([recording_row("a" * 32, "failed", bytes=0, sha256="")], FAIL),
+        # A complete recording whose file is gone cannot be served.
+        ([recording_row("a" * 32, "complete", bytes=0, sha256="")], FAIL),
+    ],
+)
+def test_control_choice_tells_a_host_that_records_nothing_from_a_failed_recorder(
+    listing: object, verdict: str
+) -> None:
+    chosen, answered, reason = control_choice(listing)
+    assert chosen is None
+    assert answered == verdict
+    assert reason
+
+
+def test_web_bytes_hashes_a_video_on_the_host_and_carries_none_of_it(
+    tmp_path: Path,
+) -> None:
+    """What the byte route's readback brings back: a status, a count and a
+    digest, all taken on the host. The video itself never crosses the pipe,
+    because `Host._run` decodes what a call prints as UTF-8 and an MP4 would
+    end the whole proof on its first byte that is not.
+
+    `setpriv` here is a shell function in front of the real one, so the script
+    under test is the proof's own and what answers it is a curl that writes a
+    real MP4: to the file the script named, or to its own stdout when the
+    script named none, which is what a readback that carried the bytes would
+    get."""
+    video = tmp_path / "video.mp4"
+    video.write_bytes(MP4_BYTES)
+    prelude = (
+        "setpriv() {\n"
+        '  local out="" fmt=""\n'
+        "  while [ $# -gt 0 ]; do\n"
+        '    case "$1" in\n'
+        '      -o) out="$2"; shift 2;;\n'
+        '      -w) fmt="$2"; shift 2;;\n'
+        "      *) shift;;\n"
+        "    esac\n"
+        "  done\n"
+        f'  if [ -n "$out" ]; then cat {video} > "$out"; else cat {video}; fi\n'
+        "  printf \"${fmt//'%{http_code}'/200}\"\n"
+        "}\n"
+    )
+    host = LocalHost(tmp_path / "out", prelude=prelude)
+
+    answer = web_bytes(host, "web-bytes", ACCOUNTS, "/romper/recordings/x.mp4")
+
+    assert answer == {
+        "status": "200",
+        "bytes": str(len(MP4_BYTES)),
+        "sha256": MP4_DIGEST,
+    }
+
+
 def test_artifact_bytes_verdict_passes_the_bytes_the_row_names() -> None:
     assert artifact_bytes_verdict("200", DIGEST, DIGEST)[0] is True
 
@@ -1062,10 +1267,21 @@ def test_web_answer_reads_the_status_and_the_body_curl_printed() -> None:
     assert web_answer(f"\n{WEB_STATUS}404\n") == {"status": "404", "body": ""}
 
 
+def served_bytes(status: str, size: str = "0", digest: str = "no-bytes") -> dict:
+    """What the byte route's readback answers with: the status, how many bytes
+    came back and their digest, each taken on the host."""
+    return {"status": status, "bytes": size, "sha256": digest}
+
+
+REFUSED_BYTES = served_bytes("404")
+CONTROL_BYTES = served_bytes("200", str(len(MP4_BYTES)), MP4_DIGEST)
+
+
 def test_web_denial_verdict_passes_live_pages_that_name_no_run_artifact() -> None:
     listings = listing_pages(f'[{{"id": "{CONTROL_ID}", "state": "complete"}}]')
-    served = {"status": "404", "body": ""}
-    assert web_denial_verdict(listings, served, ARTIFACT_ID, CONTROL_ID)[0] is True
+    assert web_denial_verdict(listings, REFUSED_BYTES, ARTIFACT_ID, CONTROL_ID)[0] is (
+        True
+    )
 
 
 @pytest.mark.parametrize(
@@ -1074,14 +1290,21 @@ def test_web_denial_verdict_passes_live_pages_that_name_no_run_artifact() -> Non
         # The run's artifact is named on a page anyone past Access can read.
         (
             listing_pages(f'["{"f" * 32}"]'),
-            {"status": "404", "body": ""},
+            REFUSED_BYTES,
             ARTIFACT_ID,
             CONTROL_ID,
         ),
         # The byte route served the run's recording.
         (
             listing_pages(f'["{CONTROL_ID}"]'),
-            {"status": "200", "body": "mp4 bytes"},
+            CONTROL_BYTES,
+            ARTIFACT_ID,
+            CONTROL_ID,
+        ),
+        # A 404 that still sent bytes is the leak this claim is about.
+        (
+            listing_pages(CONTROL_ID),
+            served_bytes("404", str(len(MP4_BYTES)), MP4_DIGEST),
             ARTIFACT_ID,
             CONTROL_ID,
         ),
@@ -1092,33 +1315,33 @@ def test_web_denial_verdict_passes_live_pages_that_name_no_run_artifact() -> Non
                 "/romper/recordings": {"status": "curl-failed", "body": ""},
                 "/romper/api/recordings": {"status": "200", "body": CONTROL_ID},
             },
-            {"status": "404", "body": ""},
+            REFUSED_BYTES,
             ARTIFACT_ID,
             CONTROL_ID,
         ),
         (
             listing_pages(CONTROL_ID)
             | {"/romper/recordings": {"status": "502", "body": "x"}},
-            {"status": "404", "body": ""},
+            REFUSED_BYTES,
             ARTIFACT_ID,
             CONTROL_ID,
         ),
         (
             listing_pages(""),
-            {"status": "404", "body": ""},
+            REFUSED_BYTES,
             ARTIFACT_ID,
             CONTROL_ID,
         ),
         # The byte route could not be asked, so the denial is unread.
         (
             listing_pages(CONTROL_ID),
-            {"status": "curl-failed", "body": ""},
+            served_bytes("curl-failed"),
             ARTIFACT_ID,
             CONTROL_ID,
         ),
         # No artifact to look for, and no control to pair it with.
-        (listing_pages(CONTROL_ID), {"status": "404", "body": ""}, "", CONTROL_ID),
-        (listing_pages(CONTROL_ID), {"status": "404", "body": ""}, ARTIFACT_ID, ""),
+        (listing_pages(CONTROL_ID), REFUSED_BYTES, "", CONTROL_ID),
+        (listing_pages(CONTROL_ID), REFUSED_BYTES, ARTIFACT_ID, ""),
     ],
 )
 def test_web_denial_verdict_fails_what_it_must_not_accept(
@@ -1130,29 +1353,42 @@ def test_web_denial_verdict_fails_what_it_must_not_accept(
     assert web_denial_verdict(listings, served, artifact, control)[0] is False
 
 
-def test_web_control_verdict_passes_a_recording_listed_and_served() -> None:
+def test_web_control_verdict_passes_the_recordings_own_bytes() -> None:
     listings = listing_pages(f'[{{"id": "{CONTROL_ID}"}}]')
-    served = {"status": "200", "body": "mp4 bytes"}
-    assert web_control_verdict(listings, served, CONTROL_ID)[0] is True
+    assert web_control_verdict(listings, CONTROL_BYTES, CONTROL_ID, MP4_DIGEST)[0] is (
+        True
+    )
 
 
 @pytest.mark.parametrize(
-    ("listings", "served", "control"),
+    ("listings", "served", "control", "digest"),
     [
         # Listed and not served, served and not listed, and neither.
-        (listing_pages(CONTROL_ID), {"status": "404", "body": ""}, CONTROL_ID),
-        (listing_pages("[]"), {"status": "200", "body": "mp4"}, CONTROL_ID),
-        (listing_pages("[]"), {"status": "curl-failed", "body": ""}, CONTROL_ID),
+        (listing_pages(CONTROL_ID), REFUSED_BYTES, CONTROL_ID, MP4_DIGEST),
+        (listing_pages("[]"), CONTROL_BYTES, CONTROL_ID, MP4_DIGEST),
+        (listing_pages("[]"), served_bytes("curl-failed"), CONTROL_ID, MP4_DIGEST),
         # Served with no bytes at all.
-        (listing_pages(CONTROL_ID), {"status": "200", "body": ""}, CONTROL_ID),
-        # No recording was made, so there is no control.
-        (listing_pages(CONTROL_ID), {"status": "200", "body": "mp4"}, ""),
+        (listing_pages(CONTROL_ID), served_bytes("200"), CONTROL_ID, MP4_DIGEST),
+        # Served bytes that are not the recording's own.
+        (
+            listing_pages(CONTROL_ID),
+            served_bytes("200", "19", DIGEST),
+            CONTROL_ID,
+            MP4_DIGEST,
+        ),
+        # The recording on disk had no digest to compare, so nothing is read.
+        (listing_pages(CONTROL_ID), CONTROL_BYTES, CONTROL_ID, ""),
+        # There is no control.
+        (listing_pages(CONTROL_ID), CONTROL_BYTES, "", MP4_DIGEST),
     ],
 )
 def test_web_control_verdict_fails_what_it_must_not_accept(
-    listings: dict[str, dict[str, str]], served: dict[str, str], control: str
+    listings: dict[str, dict[str, str]],
+    served: dict[str, str],
+    control: str,
+    digest: str,
 ) -> None:
-    assert web_control_verdict(listings, served, control)[0] is False
+    assert web_control_verdict(listings, served, control, digest)[0] is False
 
 
 # One run row, as the store's own columns answer it.
