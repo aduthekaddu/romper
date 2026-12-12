@@ -2693,6 +2693,12 @@ def finish_proof_runs(proof: Proof) -> None:
     removal is read back. The store keeps the row that named the directory:
     there is no command that removes a run, and a settled row names no work.
 
+    A run that would not stop keeps its directory. Its worker can still be
+    writing to that directory, and a worker whose files are pulled out from
+    under it is a second failure on top of the stop that did not take. The
+    claim fails and names the directory, so the person reading --out knows
+    what is still on the host and which run it belongs to.
+
     This runs however the mode ends, so a step that raised leaves no worker
     on the host and no recording on its disk.
     """
@@ -2702,19 +2708,22 @@ def finish_proof_runs(proof: Proof) -> None:
     except HostError as error:
         proof.check("12: every run this proof created is stopped", False, str(error))
         return
-    stop_runs(
+    live = stop_runs(
         proof,
         "3e-cleanup-stop",
         live_runs(rows, proof.runs),
         "the mode's own, at the end",
     )
-    paths = [f"{RUNS_DIR}/{run}" for run in proof.runs if RUN_ID_RE.fullmatch(run)]
-    if not paths:
+    mine = [run for run in proof.runs if RUN_ID_RE.fullmatch(run)]
+    kept = sorted(f"{RUNS_DIR}/{run}" for run in mine if run in live)
+    paths = [f"{RUNS_DIR}/{run}" for run in mine if run not in live]
+    if not mine:
         return
-    host.sh(
-        "3e-cleanup-remove",
-        "\n".join(f"rm -rf -- {shlex.quote(path)}" for path in paths),
-    )
+    if paths:
+        host.sh(
+            "3e-cleanup-remove",
+            "\n".join(f"rm -rf -- {shlex.quote(path)}" for path in paths),
+        )
     left = sorted(
         path
         for path, info in owners(host, "3e-cleanup-left", paths).items()
@@ -2722,8 +2731,8 @@ def finish_proof_runs(proof: Proof) -> None:
     )
     proof.check(
         "12: every run directory this proof made is removed",
-        not left,
-        f"directories={len(paths)} left={left}",
+        not left and not kept,
+        f"directories={len(paths)} left={left} kept_live={kept}",
     )
 
 

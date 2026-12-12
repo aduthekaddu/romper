@@ -26,6 +26,7 @@ from runs_host_proof import (
     MCP_PUBLISHED_PORT,
     PASS,
     PROBE_TARGETS,
+    RC_MARKER,
     RECOVERY_CLAIMS,
     RESTART_FLAG,
     ROMPER,
@@ -34,6 +35,7 @@ from runs_host_proof import (
     RUN_RESERVED_PORT,
     RUN_ROW_SQL,
     RUN_SERVE_TARGET,
+    RUNS_DIR,
     RUNS_PACKAGES,
     UNIT_DIR,
     USERNS_REFUSED,
@@ -62,6 +64,7 @@ from runs_host_proof import (
     distinct_workspaces_verdict,
     egress_verdict,
     endpoint_codes,
+    finish_proof_runs,
     fixture_agents,
     foreign_runs_verdict,
     is_active,
@@ -1443,10 +1446,14 @@ class AnsweringHost(Host):
     def __init__(self, out: Path, replies: dict[str, str]) -> None:
         super().__init__(None, out)
         self.replies = replies
-        self.labels: list[str] = []
+        self.scripts: list[tuple[str, str]] = []
+
+    @property
+    def labels(self) -> list[str]:
+        return [label for label, _ in self.scripts]
 
     def _run(self, label: str, interpreter: str, script: str) -> str:
-        self.labels.append(label)
+        self.scripts.append((label, script))
         if label not in self.replies:
             raise AssertionError(f"the step asked the host for {label!r}")
         return self.replies[label]
@@ -1575,6 +1582,59 @@ def test_stop_verdict_passes_only_when_every_stop_took() -> None:
     # A stop the service refused, and a run whose worker never settled.
     assert stop_verdict(["a"], ["a:'run_failed'"], [])[0] is False
     assert stop_verdict(["a"], [], ["a"])[0] is False
+
+
+def cli_answer(payload: dict[str, object], code: int = 0) -> str:
+    """One `romper run` command's output, shaped as the readback splits it:
+    the JSON, then the line the script prints the exit code on."""
+    return f"{json.dumps(payload)}\n{RC_MARKER}{code}\n"
+
+
+def test_a_run_that_would_not_stop_keeps_its_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cleanup's rule: a run whose stop did not take keeps its files. Its
+    worker can still be writing to them, and the stop that did not take is
+    already a failure, so removing the directory under a live worker would
+    only add a second one.
+
+    Here `a` settles and `b` never does. The removal names `a`'s directory and
+    nothing else, and the claim fails and names what is left."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    rows = {
+        "a": {**RUN_ROW, "run_id": "a", "state": "running"},
+        "b": {**RUN_ROW, "run_id": "b", "state": "running"},
+    }
+    host = AnsweringHost(
+        tmp_path / "out",
+        {
+            "3e-cleanup-rows": json.dumps(rows),
+            "3e-cleanup-stop-0": cli_answer({"run_id": "a", "state": "stopping"}),
+            "3e-cleanup-stop-1": cli_answer({"run_id": "b", "state": "stopping"}),
+            # `a` settles; `b`'s worker is still running, so it never does.
+            "3e-cleanup-stop-settled-0": cli_answer({"state": "interrupted"}),
+            "3e-cleanup-stop-settled-1": cli_answer({"state": "running"}),
+            "3e-cleanup-remove": "",
+            "3e-cleanup-left": json.dumps({f"{RUNS_DIR}/a": {"missing": 2}}),
+        },
+    )
+    proof = Proof(host)
+    proof.created("a")
+    proof.created("b")
+
+    finish_proof_runs(proof)
+
+    removal = next(
+        script for label, script in host.scripts if label == "3e-cleanup-remove"
+    )
+    assert f"{RUNS_DIR}/a" in removal
+    assert f"{RUNS_DIR}/b" not in removal
+    details = {name: detail for name, _, detail in proof.results}
+    removed = "12: every run directory this proof made is removed"
+    stopped = "12: every run of the mode's own, at the end is stopped and settled"
+    assert [verdict for _, verdict, _ in proof.results] == [FAIL, FAIL]
+    assert f"kept_live=['{RUNS_DIR}/b']" in details[removed]
+    assert "unsettled=['b']" in details[stopped]
 
 
 REVISION = "c" * 40
