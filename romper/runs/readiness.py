@@ -29,6 +29,7 @@ from typing import BinaryIO
 from romper import apps, catalog
 from romper.runs import (
     AGENTS,
+    COMMAND_WORKERS,
     AgentConfig,
     RunError,
     RunsConfig,
@@ -181,7 +182,7 @@ def _agent_report(
         )
     reasons: list[Reason] = []
     pinned, binary_reason = _pinned_binary(layout, setting)
-    if binary_reason is not None and setting.arguments:
+    if binary_reason is not None and setting.worker in COMMAND_WORKERS:
         return AgentReport(agent, setting.worker, None, "absent", (binary_reason,))
     launch, sandbox_reason = _sandbox(layout, config)
     credential, credential_reason = (
@@ -259,7 +260,7 @@ def _pinned_binary(
 
 def require_pinned_binary(layout: RunsLayout, setting: AgentConfig) -> PinnedBinary:
     pinned = _pin(layout, setting)
-    if setting.arguments:
+    if setting.worker in COMMAND_WORKERS:
         fd = launcher.open_command(pinned.path, pinned.sha256, layout.trusted_uid)
         os.close(fd)
     else:

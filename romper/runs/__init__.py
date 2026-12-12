@@ -60,7 +60,9 @@ AGENTS = ("codex",)
 FIXTURE_WORKER = "fixture"
 CODEX_WORKER = "codex"
 CLI_WORKER = "cli"
-WORKERS = (FIXTURE_WORKER, CODEX_WORKER, CLI_WORKER)
+ACP_WORKER = "acp"
+COMMAND_WORKERS = (CLI_WORKER, ACP_WORKER)
+WORKERS = (FIXTURE_WORKER, CODEX_WORKER, *COMMAND_WORKERS)
 
 
 class RunError(RuntimeError):
@@ -357,7 +359,9 @@ SESSION_ARG = "{session}"
 COMMAND_FIELD_RE = re.compile(r"\{prompt_file\}|\{session\}")
 
 
-def _parse_cli_command(command: object, key: str) -> tuple[str, tuple[str, ...]]:
+def _parse_command(
+    command: object, key: str, worker: str
+) -> tuple[str, tuple[str, ...]]:
     if (
         not isinstance(command, list)
         or not command
@@ -371,6 +375,10 @@ def _parse_cli_command(command: object, key: str) -> tuple[str, tuple[str, ...]]
             f"{key}.command cannot use a placeholder as its executable",
         )
     fields = [field for arg in arguments for field in COMMAND_FIELD_RE.findall(arg)]
+    if worker == ACP_WORKER:
+        if any("{" in arg or "}" in arg for arg in arguments):
+            raise RunError("invalid_config", f"{key}.command uses no ACP placeholders")
+        return binary, tuple(arguments)
     if (
         fields.count(PROMPT_FILE_ARG) != 1
         or fields.count(SESSION_ARG) > 1
@@ -418,7 +426,9 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
             )
         default_worker = CLI_WORKER if "command" in section else FIXTURE_WORKER
         worker = section.get("worker", default_worker)
-        if name not in AGENTS and (worker != CLI_WORKER or not valid_repo_slug(name)):
+        if name not in AGENTS and (
+            worker not in COMMAND_WORKERS or not valid_repo_slug(name)
+        ):
             raise RunError("invalid_config", f"[runs.agents] names no agent {name!r}")
         if worker not in WORKERS:
             raise RunError(
@@ -427,14 +437,16 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
             )
         binary = section.get("binary")
         arguments: tuple[str, ...] = ()
-        if worker == CLI_WORKER:
+        if worker in COMMAND_WORKERS:
             if binary is not None:
                 raise RunError(
-                    "invalid_config", f"[{key}] use command with the cli worker"
+                    "invalid_config", f"[{key}] use command with the {worker} worker"
                 )
-            binary, arguments = _parse_cli_command(section.get("command"), key)
+            binary, arguments = _parse_command(section.get("command"), key, worker)
         elif "command" in section:
-            raise RunError("invalid_config", f"{key}.command requires the cli worker")
+            raise RunError(
+                "invalid_config", f"{key}.command requires the cli or acp worker"
+            )
         digest = section.get("binary_sha256")
         if (binary is None) != (digest is None):
             raise RunError(

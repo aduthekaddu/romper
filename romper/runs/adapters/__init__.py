@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from romper.runs import CLI_WORKER, CODEX_WORKER, FIXTURE_WORKER
+from romper.runs import ACP_WORKER, CLI_WORKER, CODEX_WORKER, FIXTURE_WORKER
 from romper.runs.adapters.base import (
     Adapter,
     AdapterSpec,
@@ -32,6 +32,18 @@ SIGNAL_FIXTURE = "fixture-sigint"
 CODEX_CREDENTIAL = TmpfsFile(Path("/run/codex/auth.json"), 0o600)
 
 ADAPTERS = {
+    ACP_WORKER: AdapterSpec(
+        key=ACP_WORKER,
+        catalog_id=None,
+        transport=Transport.ACP,
+        steer=Steer.NONE,
+        interrupt=Interrupt.PROTOCOL,
+        resume=Resume.SESSION,
+        usage=Usage.NONE,
+        credential=None,
+        gui=False,
+        ledger_agent=None,
+    ),
     CLI_WORKER: AdapterSpec(
         key=CLI_WORKER,
         catalog_id=None,
@@ -96,8 +108,15 @@ def _ndjson() -> Adapter:
     return NdjsonAdapter()
 
 
+def _acp() -> Adapter:
+    from romper.runs.adapters.acp import AcpAdapter
+
+    return AcpAdapter()
+
+
 TRANSPORTS: dict[Transport, Callable[[], Adapter]] = {
     Transport.APP_SERVER: _app_server,
+    Transport.ACP: _acp,
     Transport.NDJSON_ONESHOT: _ndjson,
     Transport.NDJSON_BIDI: _ndjson,
 }

@@ -7,14 +7,12 @@ import os
 import subprocess
 import time
 from collections.abc import Callable
-from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
-from romper.runs import SESSION_ARG, RunError, credentials, launcher, valid_thread_id
+from romper.runs import SESSION_ARG, RunError, valid_thread_id
 from romper.runs.adapters.base import (
     SIGNAL_INTERRUPT_GRACE_SECONDS,
     AdapterSpec,
-    BoundData,
     Interrupt,
     LaunchContext,
     NdjsonInput,
@@ -24,6 +22,7 @@ from romper.runs.adapters.base import (
     Usage,
     WorkerAbandoned,
 )
+from romper.runs.adapters.command import start_command
 from romper.runs.adapters.stdio import (
     WORKER_PROTOCOL_ERROR,
     FrameReader,
@@ -95,12 +94,6 @@ class NdjsonAdapter:
     def session(self, spec: AdapterSpec, ctx: LaunchContext) -> NdjsonSession:
         frames = spec.ndjson
         assert frames is not None
-        if ctx.pinned is None or ctx.settings is None:
-            raise RunError(
-                "binary_mismatch", "the NDJSON worker needs a pinned command"
-            )
-        if ctx.sandbox is None:
-            raise RunError("sandbox_unavailable", "the NDJSON worker needs a sandbox")
         if spec.interrupt is not Interrupt.SIGINT:
             raise RunError(
                 WORKER_PROTOCOL_ERROR, "the NDJSON worker needs a SIGINT channel"
@@ -109,65 +102,27 @@ class NdjsonAdapter:
             raise RunError(
                 WORKER_PROTOCOL_ERROR, "the NDJSON worker needs an input frame"
             )
+        assert ctx.settings is not None
         arguments = ctx.settings.arguments or frames.arguments
         resume = spec.resume is Resume.SESSION and (
             not ctx.settings.arguments or any(SESSION_ARG in arg for arg in arguments)
         )
         if resume and ctx.thread_id is not None:
             arguments += frames.resume_arguments
-        with ExitStack() as opened:
-            pin = ctx.pinned
-            command_fd = launcher.open_command(
-                pin.path, pin.sha256, ctx.layout.trusted_uid
+        read_fd, write_fd = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+        proc = None
+        try:
+            proc = start_command(
+                spec, ctx, arguments, prompt=ctx.prompt, interrupt_fd=read_fd
             )
-            opened.callback(os.close, command_fd)
-            prompt_fd = launcher._memfd_holding(
-                ctx.prompt.encode("utf-8"), "romper-prompt"
-            )
-            opened.callback(os.close, prompt_fd)
-            target = spec.credential
-            bound_credential = None
-            if target is not None:
-                if not isinstance(target, BoundData):
-                    raise RunError(
-                        "credential_missing",
-                        "the NDJSON worker needs a bound credential",
-                    )
-                credential = opened.enter_context(
-                    credentials.handover(ctx.layout, spec.key)
-                )
-                fd = launcher._memfd_holding(
-                    credentials.account_file(credential), "romper-auth"
-                )
-                opened.callback(os.close, fd)
-                bound_credential = (target, fd)
-
-            read_fd, write_fd = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
-            opened.callback(os.close, read_fd)
-            proc = None
-            try:
-                proc = launcher.start_worker(
-                    worktree=ctx.worktree,
-                    home_dir=ctx.home_dir,
-                    lock_fd=ctx.lock_fd,
-                    sandbox=ctx.sandbox,
-                    display=ctx.display,
-                    ndjson=launcher.NdjsonLaunch(
-                        command_fd=command_fd,
-                        arguments=arguments,
-                        session=ctx.thread_id or "",
-                        prompt_fd=prompt_fd,
-                        interrupt_fd=read_fd,
-                        lock_fd=ctx.lock_fd,
-                        credential=bound_credential,
-                    ),
-                )
-                return NdjsonSession(proc, spec, ctx.thread_id, resume, write_fd)
-            except BaseException:
-                os.close(write_fd)
-                if proc is not None:
-                    _reap_process_group(proc)
-                raise
+            return NdjsonSession(proc, spec, ctx.thread_id, resume, write_fd)
+        except BaseException:
+            os.close(write_fd)
+            if proc is not None:
+                _reap_process_group(proc)
+            raise
+        finally:
+            os.close(read_fd)
 
 
 class NdjsonSession:

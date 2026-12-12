@@ -507,18 +507,21 @@ def netns_argv(egress: WorkerEgress, keep_fds: Sequence[int]) -> list[str]:
 
 
 @dataclass(frozen=True)
-class NdjsonLaunch:
+class CommandLaunch:
     command_fd: int
     arguments: tuple[str, ...]
     session: str
-    prompt_fd: int
-    interrupt_fd: int
-    lock_fd: int
+    prompt_fd: int | None
+    interrupt_fd: int | None
     credential: tuple[BoundData, int] | None
 
     @property
     def fds(self) -> tuple[int, ...]:
-        common = (self.command_fd, self.prompt_fd, self.interrupt_fd)
+        common = tuple(
+            fd
+            for fd in (self.command_fd, self.prompt_fd, self.interrupt_fd)
+            if fd is not None
+        )
         return common if self.credential is None else (*common, self.credential[1])
 
 
@@ -535,7 +538,7 @@ def worker_argv(
     display: DisplayLease | None = None,
     cookie_fd: int | None = None,
     keep_fds: Sequence[int] = (),
-    ndjson: NdjsonLaunch | None = None,
+    launch_command: CommandLaunch | None = None,
 ) -> list[str]:
     """How one sandboxed worker runs. Its checkout and its home are mounted
     from descriptors the caller already holds, and the bundled fixture is
@@ -553,35 +556,40 @@ def worker_argv(
     With `code_mode_host` the second executable the agent spawns to run a
     command is mounted read only beside the agent's own binary, where the
     agent looks for it."""
-    if ndjson is not None:
+    if launch_command is not None:
         executable = [
             "--ro-bind",
-            f"/proc/self/fd/{ndjson.command_fd}",
+            f"/proc/self/fd/{launch_command.command_fd}",
             COMMAND_MOUNT,
-            "--ro-bind-data",
-            str(ndjson.prompt_fd),
-            PROMPT_MOUNT,
-            "--ro-bind",
-            str(_NDJSON_WRAPPER),
-            NDJSON_WRAPPER_MOUNT,
         ]
-        if ndjson.credential is not None:
-            target, credential_fd = ndjson.credential
+        if launch_command.prompt_fd is not None:
+            executable += [
+                "--ro-bind-data",
+                str(launch_command.prompt_fd),
+                PROMPT_MOUNT,
+            ]
+        if launch_command.credential is not None:
+            target, credential_fd = launch_command.credential
             executable += ["--ro-bind-data", str(credential_fd), str(target.path)]
-        fields = {PROMPT_FILE_ARG: PROMPT_MOUNT, SESSION_ARG: ndjson.session}
+        fields = {PROMPT_FILE_ARG: PROMPT_MOUNT, SESSION_ARG: launch_command.session}
         command = [
-            SANDBOX_PYTHON,
-            "-I",
-            "-B",
-            NDJSON_WRAPPER_MOUNT,
-            str(ndjson.interrupt_fd),
-            str(ndjson.lock_fd),
             COMMAND_MOUNT,
             *(
                 COMMAND_FIELD_RE.sub(lambda match: fields[match[0]], arg)
-                for arg in ndjson.arguments
+                for arg in launch_command.arguments
             ),
         ]
+        if launch_command.interrupt_fd is not None:
+            executable += ["--ro-bind", str(_NDJSON_WRAPPER), NDJSON_WRAPPER_MOUNT]
+            command = [
+                SANDBOX_PYTHON,
+                "-I",
+                "-B",
+                NDJSON_WRAPPER_MOUNT,
+                str(launch_command.interrupt_fd),
+                str(keep_fds[0]),
+                *command,
+            ]
     elif binary is None:
         assert script is not None
         executable = ["--ro-bind", str(script), FIXTURE_MOUNT]
@@ -591,7 +599,7 @@ def worker_argv(
         args = CODEX_HANDSHAKE_ARGS if auth_fd is None else CODEX_ACCOUNT_HANDSHAKE_ARGS
         command = [CODEX_BINARY_MOUNT, *args]
     inner = sandbox_argv(launch.bwrap)
-    if ndjson is None:
+    if launch_command is None:
         inner += [
             "--setenv",
             "CODEX_HOME",
@@ -609,7 +617,7 @@ def worker_argv(
         HOME_MOUNT,
         *executable,
     ]
-    if ndjson is None:
+    if launch_command is None:
         inner += [
             "--perms",
             "0700",
@@ -668,8 +676,8 @@ def worker_argv(
     ]
     if launch.egress is not None:
         mounted = [worktree_fd, home_fd, auth_fd, resolv_fd, cookie_fd]
-        if ndjson is not None:
-            mounted.extend(ndjson.fds)
+        if launch_command is not None:
+            mounted.extend(launch_command.fds)
         inner = [
             *netns_argv(
                 launch.egress,
@@ -1075,7 +1083,7 @@ def start_worker(
     binary: Path | None = None,
     code_mode_host: Path | None = None,
     display: DisplayLease | None = None,
-    ndjson: NdjsonLaunch | None = None,
+    launch_command: CommandLaunch | None = None,
 ) -> subprocess.Popen[bytes]:
     """Start the worker in its own process group, holding the run's
     worker lock through an inherited descriptor, so the lock stays taken while
@@ -1093,7 +1101,7 @@ def start_worker(
     Without a sandbox there is no such home, so a credential is refused.
     """
     if sandbox is None:
-        if auth_file is not None or binary is not None or ndjson is not None:
+        if auth_file is not None or binary is not None or launch_command is not None:
             raise RunError(
                 "sandbox_unavailable",
                 "a pinned worker or credential requires the run sandbox",
@@ -1135,7 +1143,7 @@ def start_worker(
                 sandbox.egress.resolv_conf, "romper-worker-resolv"
             )
             opened.append(resolv_fd)
-        inherited = () if ndjson is None else ndjson.fds
+        inherited = () if launch_command is None else launch_command.fds
         return _popen(
             worker_argv(
                 sandbox,
@@ -1149,7 +1157,7 @@ def start_worker(
                 display=display,
                 cookie_fd=cookie_fd,
                 keep_fds=(lock_fd,),
-                ndjson=ndjson,
+                launch_command=launch_command,
             ),
             cwd=None,
             env={} if sandbox.scope is None else dict(HOST_LAUNCH_ENV),

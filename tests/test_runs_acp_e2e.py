@@ -17,7 +17,7 @@ from test_runs_egress_e2e import _add_egress_config
 from test_runs_interrupt_e2e import _interrupt, _interrupted
 from test_runs_ndjson_e2e import _create, _fixture_log
 from test_runs_queue_e2e import _settled, _start
-from test_runs_resume_e2e import _events, _resume, _run_row, _snapshot_ref
+from test_runs_resume_e2e import _events, _resume, _run_row, _shown, _snapshot_ref
 from test_runs_steer_e2e import _steer, _steer_rows
 
 pytest_plugins = ["test_runs_core_e2e", "test_runs_egress_e2e"]
@@ -118,12 +118,22 @@ def test_acp_missing_session_fails_start_and_clears_the_stored_id(acp_env, run_d
     _start(run_daemon, acp_env)
     run_id = _create_acp(acp_env, "first", "--wait")
     (acp_env.state_dir / "runs" / run_id / "home" / ".fixture-acp-session").unlink()
-    _resume(acp_env, run_id, "second", "--wait")
+    refused = _resume(acp_env, run_id, "second", "--wait")
+    assert (
+        refused.returncode == 1
+        and json.loads(refused.stdout)["error"] == "thread_missing"
+    )
     assert _settled(acp_env, run_id)["state"] == "failed"
     assert _run_row(acp_env, run_id)["adapter_thread_id"] is None
-    assert any(
-        event["type"] == "start_failed" and "thread_missing" in json.dumps(event)
-        for event in _events(acp_env, run_id)
+    assert (
+        len(
+            [
+                event
+                for event in _events(acp_env, run_id)
+                if event["type"] == "message.user"
+            ]
+        )
+        == 1
     )
     result = _resume(acp_env, run_id, "third", "--wait")
     assert result.returncode == 0, result.stdout
@@ -182,9 +192,10 @@ def test_acp_request_with_no_refusal_reply_fails_the_turn(acp_env, run_daemon):
     _start(run_daemon, acp_env, launcher=_observe_replies(acp_env))
     run_id = _create_acp(acp_env, "unknown-request")
     assert _settled(acp_env, run_id)["state"] == "failed"
+    [turn] = _shown(acp_env, run_id)["turns"]
+    assert turn["reason"] == "approval_refused"
     [approval] = _approvals(acp_env, run_id)
     assert approval["payload"]["reason"] == "no_refusal_reply"
-    assert _run_row(acp_env, run_id)["reason"] == "approval_refused"
     assert (acp_env.local_root / "denial-count").read_text() == "1"
 
 

@@ -106,10 +106,11 @@ class AdapterSpec:
     gui: bool
     ledger_agent: str | None
     ndjson: NdjsonFrames | None = None
+    acp_arguments: tuple[str, ...] = ()
 
     @property
     def requires_pin(self) -> bool:
-        return self.catalog_id is not None or self.ndjson is not None
+        return self.catalog_id is not None or self.transport is not Transport.APP_SERVER
 
 
 @dataclass(frozen=True)
