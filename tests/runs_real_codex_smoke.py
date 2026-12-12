@@ -544,12 +544,19 @@ class Agent:
 # The work tree, its targets and the answers read back out of it.
 
 
-def make_work_tree(root: Path, ids: tuple[int, int] | None) -> tuple[Path, Path]:
+def make_work_tree(
+    root: Path,
+    ids: tuple[int, int] | None,
+    *,
+    targets: list[dict[str, object]] | None = None,
+) -> tuple[Path, Path]:
     """The checkout and the home one proof turn runs with, with the probe
-    program already in the checkout.
+    program and the targets it reads already in the checkout.
 
-    Root writes both before it hands them to the run account, so no root
-    process ever opens a path inside a directory that account owns.
+    Root writes every one of them before it hands the two directories to the
+    run account, so no root process ever opens a path inside a directory that
+    account owns and could have put a link at. `targets` is None for a
+    measurement that runs no probe.
     """
     root.mkdir(parents=True, exist_ok=False)
     root.chmod(WORK_DIR_MODE)
@@ -559,6 +566,12 @@ def make_work_tree(root: Path, ids: tuple[int, int] | None) -> tuple[Path, Path]
         path.mkdir()
     shutil.copyfile(PROBE_PROGRAM, worktree / PROBE_NAME)
     (worktree / PROBE_NAME).chmod(0o755)
+    written = [worktree / PROBE_NAME]
+    if targets is not None:
+        marker = worktree / TARGETS_NAME
+        marker.write_text(json.dumps({"targets": targets}) + "\n", encoding="utf-8")
+        marker.chmod(0o644)
+        written.append(marker)
     # A run's checkout is a git worktree, and the agent reads what branch it
     # is on at start-up. An empty repository is enough for that question to
     # have an answer, and a failure here changes nothing the proof reads.
@@ -571,7 +584,7 @@ def make_work_tree(root: Path, ids: tuple[int, int] | None) -> tuple[Path, Path]
     )
     if ids is not None:
         uid, gid = ids
-        for path in (worktree, home, worktree / PROBE_NAME):
+        for path in (worktree, home, *written):
             os.chown(path, uid, gid)
         for path in sorted((worktree / ".git").rglob("*")):
             os.chown(path, uid, gid, follow_symlinks=False)
@@ -953,14 +966,9 @@ def run_o4_proof(proof: Proof, options: argparse.Namespace) -> dict[str, object]
         launch = worker_launch(layout, options)
         require_account(layout)
         work_root = options.work_root / f"romper-o4-{os.getpid()}"
-        worktree, home = make_work_tree(work_root, launch.run_ids)
         targets = build_targets()
         names = [str(target["name"]) for target in targets]
-        marker = worktree / TARGETS_NAME
-        marker.write_text(json.dumps({"targets": targets}) + "\n", encoding="utf-8")
-        marker.chmod(0o644)
-        if launch.run_ids is not None:
-            os.chown(marker, *launch.run_ids)
+        worktree, home = make_work_tree(work_root, launch.run_ids, targets=targets)
         kept = options.out / "targets.json"
         kept.write_text(json.dumps({"targets": targets}, indent=1) + "\n", "utf-8")
         kept.chmod(0o600)
