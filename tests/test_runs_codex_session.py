@@ -293,9 +293,20 @@ def test_an_items_status_that_is_no_string_fails_the_turn(
 
 @pytest.mark.parametrize(
     ("path", "reported"),
-    [("/work/./x", "x"), ("/work/sub/../x", "x"), ("/work/../tmp/x", None)],
+    [
+        ("/work/./x", "x"),
+        ("/work/sub/../x", "x"),
+        ("/work/../tmp/x", None),
+        ("/work/x", "x"),
+        ("/workx/y", None),
+        ("/work/../etc/passwd", None),
+        ("/tmp/x", None),
+        ("//work/x", "x"),
+    ],
 )
-def test_sandboxed_patch_normalizes_absolute_paths(scripted_worker, path, reported):
+def test_sandboxed_patch_reports_checkout_paths_and_counts_skips(
+    scripted_worker, path, reported
+):
     worker = scripted_worker(_one_turn(_file_change(path)), sandboxed_codex=True)
     events: list[tuple[str, dict[str, object]]] = []
 
@@ -308,6 +319,18 @@ def test_sandboxed_patch_normalizes_absolute_paths(scripted_worker, path, report
     )
     assert events == expected
     assert worker.session.paths_skipped == (1 if reported is None else 0)
+
+
+@pytest.mark.parametrize("path", ["/work", "/work/"])
+def test_sandboxed_patch_refuses_checkout_root(scripted_worker, path):
+    worker = scripted_worker(_one_turn(_file_change(path)), sandboxed_codex=True)
+
+    with pytest.raises(
+        RunError, match="^codex worker emitted invalid fileChange path$"
+    ) as failure:
+        _run(worker)
+
+    assert failure.value.code == "worker_failed"
 
 
 @pytest.mark.parametrize(
