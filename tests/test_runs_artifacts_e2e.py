@@ -595,6 +595,78 @@ def test_a_stop_that_did_not_take_publishes_nothing_about_the_file(
     assert row["bytes"] is None and row["sha256"] is None
 
 
+@pytest.mark.parametrize("unreadable", [False, True], ids=["still-active", "unknown"])
+def test_a_recorder_no_stop_proved_gone_is_stopped_at_the_next_start(
+    recorder, gui_store, monkeypatch, unreadable: bool
+) -> None:
+    """A recorder nobody proved gone keeps its claim on another stop.
+
+    Whether a client may fetch the artifact and whether its recorder is still
+    running are two facts about one row. A settle that cannot stop the unit
+    answers the first by failing the artifact, and a start that then looks
+    only at rows still recording never asks the second again: the recorder
+    the settle could not stop is left writing to a display that the next run
+    may be given. So the row keeps the claim until this host has seen the
+    unit stop, whatever became of the artifact.
+    """
+    from romper.runs import daemon
+    from romper.runs.audit import RunsAudit
+
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    stuck = StuckRecorder(unreadable=unreadable)
+    monkeypatch.setattr(artifacts, "recorder_units", lambda: stuck)
+    _ready_workspace(layout, runs, env, run_id)
+    recording = _record_one(layout, runs, run_id, _lease(95, Path("/nonexistent")))
+    assert recording is not None
+    artifacts.settle(runs, run_id=run_id, recording=recording, clock=MonotonicClock())
+    settled = _only_row(runs, run_id)
+    assert (settled["state"], settled["reason"]) == (
+        artifacts.STATE_FAILED,
+        artifacts.RECORDER_UNAVAILABLE,
+    ), settled
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    # The next start asked for that unit again, by the name the row holds.
+    assert stuck.calls == [
+        ("start", recording.unit),
+        ("stop", recording.unit),
+        ("stop", recording.unit),
+    ]
+    # The artifact settled once and says what it said before: the stop that
+    # was asked for again is the recorder's, not the artifact's.
+    assert _only_row(runs, run_id) == settled
+
+
+def test_a_recorder_a_settle_proved_gone_is_not_stopped_again(
+    recorder, gui_store
+) -> None:
+    """A recorder this host saw stop is finished with.
+
+    The claim the row keeps is for a unit nobody proved gone, so a settle
+    that stopped its recorder and read it inactive leaves the next start
+    nothing to ask for.
+    """
+    from romper.runs import daemon
+    from romper.runs.audit import RunsAudit
+
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    fake = recorder(fail_start=False)
+    _ready_workspace(layout, runs, env, run_id)
+    # No display exists at this number, so the capture writes an empty file
+    # and exits; what this test is about is the stop that follows.
+    recording = _record_one(layout, runs, run_id, _lease(94, Path("/nonexistent")))
+    assert recording is not None
+    artifacts.settle(runs, run_id=run_id, recording=recording, clock=MonotonicClock())
+    assert not fake.active(recording.unit)
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    assert [name for name, _ in fake.calls] == ["start", "stop"]
+
+
 def test_a_recording_that_wrote_nothing_is_failed_on_its_own_row(
     recorder, gui_store
 ) -> None:
