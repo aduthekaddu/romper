@@ -24,6 +24,8 @@ sub-slice's Level 3 plan, which are the store's own version and what setup
 made for it, readiness over the surfaces a client has, the scheduler under a
 burst of runs, one run's private screen, the file one GUI turn leaves, a
 daemon restart with live runs, and what the whole mode must leave unchanged.
+Step 12 ends it: every run this mode created is stopped, settled and removed
+with its directory, however the steps before it went.
 Every one of them drives the bundled fixture worker, so none needs a vendor
 install, a sign-in or a credential. The host it runs on needs
 `[runs] max_concurrent = 2` and, for the screen and the file it leaves,
@@ -258,6 +260,10 @@ BURST_RUNS = 3
 GUI_DISABLED = "gui_unavailable"
 # One run's own artifacts directory, inside its run directory.
 ARTIFACTS_DIR = "artifacts"
+# The shape of a run id, written out rather than imported. The cleanup builds
+# a path out of an id and removes it, so an id of another shape is one this
+# proof made no directory for and touches nothing.
+RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 # The global limit section 7 step 6 requires of the host it runs on, which is
 # also the shipped default. A host configured otherwise blocks that step rather
 # than failing it, because this proof edits no config.
@@ -1987,16 +1993,89 @@ def hold_run(proof: Proof, label: str, agent: str, *arguments: str) -> str:
     return run_id
 
 
-def stop_runs(host: Host, label: str, runs: list[str]) -> None:
-    """Stop every run this proof started, whatever its state. A run already
-    settled answers a refusal, which is not a failure of the stop."""
+def live_runs(rows: dict[str, dict[str, object]], mine: list[str]) -> list[str]:
+    """12. Which of this proof's own runs are still active, out of the store's
+    rows. A run of somebody else's is not this proof's to stop, and a run that
+    has settled is nothing to stop."""
+    return [run for run in mine if str(rows.get(run, {}).get("state")) in ACTIVE_STATES]
+
+
+def stop_verdict(
+    runs: list[str], refused: list[str], unsettled: list[str]
+) -> tuple[bool, str]:
+    """12. Whether the stops took. A run that has already settled answers its
+    settled row with exit 0, so a nonzero exit is a stop that did not happen,
+    and a run that never reaches a settled state is a worker still running on
+    this host. Either leaves the host holding work the proof started, so
+    either is a failure and not a tidy-up detail."""
+    return (not refused and not unsettled), (
+        f"runs={len(runs)} refused={refused} unsettled={unsettled}"
+    )
+
+
+def stop_runs(proof: Proof, label: str, runs: list[str], what: str) -> None:
+    """Stop every run named here, wait for each to settle, and report the
+    outcome as a check of its own."""
+    if not runs:
+        return
+    host = proof.host
+    refused: list[str] = []
+    unsettled: list[str] = []
     for index, run_id in enumerate(runs):
-        run_cli(host, f"{label}-{index}", "stop", run_id)
+        code, answer = run_cli(host, f"{label}-{index}", "stop", run_id)
+        if code != 0:
+            refused.append(f"{run_id}:{answer.get('error')!r}")
     for index, run_id in enumerate(runs):
         try:
             wait_settled(host, f"{label}-settled-{index}", run_id)
         except HostError:
-            continue
+            unsettled.append(run_id)
+    proof.check(
+        f"12: every run of {what} is stopped and settled",
+        *stop_verdict(runs, refused, unsettled),
+    )
+
+
+def finish_proof_runs(proof: Proof) -> None:
+    """12. What this mode leaves behind: nothing of its own. Every run it
+    created and did not settle is stopped first, because a worker of a run
+    whose directory is gone has nowhere to write; then each run directory
+    goes, with its worktree, its snapshot store and its artifacts, and the
+    removal is read back. The store keeps the row that named the directory:
+    there is no command that removes a run, and a settled row names no work.
+
+    This runs however the mode ends, so a step that raised leaves no worker
+    on the host and no recording on its disk.
+    """
+    host = proof.host
+    try:
+        rows = run_rows(host, "3e-cleanup-rows")
+    except HostError as error:
+        proof.check("12: every run this proof created is stopped", False, str(error))
+        return
+    stop_runs(
+        proof,
+        "3e-cleanup-stop",
+        live_runs(rows, proof.runs),
+        "the mode's own, at the end",
+    )
+    paths = [f"{RUNS_DIR}/{run}" for run in proof.runs if RUN_ID_RE.fullmatch(run)]
+    if not paths:
+        return
+    host.sh(
+        "3e-cleanup-remove",
+        "\n".join(f"rm -rf -- {shlex.quote(path)}" for path in paths),
+    )
+    left = sorted(
+        path
+        for path, info in owners(host, "3e-cleanup-left", paths).items()
+        if "missing" not in info
+    )
+    proof.check(
+        "12: every run directory this proof made is removed",
+        not left,
+        f"directories={len(paths)} left={left}",
+    )
 
 
 def fixture_agents(listed: object) -> list[str]:
@@ -2236,7 +2315,7 @@ def check_3e_concurrency(
             if workspace["scope"]
         }
     finally:
-        stop_runs(host, "3e-burst-stop", started)
+        stop_runs(proof, "3e-burst-stop", started, "the burst")
     drained = {
         run: unit_state(host, f"3e-burst-drain-{run}", unit)
         for run, unit in scopes.items()
@@ -2269,7 +2348,7 @@ def check_3e_concurrency(
             *agent_limit_verdict(states, agents, waiting),
         )
     finally:
-        stop_runs(host, "3e-agent-limit-stop", second)
+        stop_runs(proof, "3e-agent-limit-stop", second, "the per-agent pair")
 
 
 def _settle_burst(
@@ -2389,7 +2468,12 @@ def check_3e_gui(
         )
         for name in GUI_CLAIMS[1:]:
             proof.blocked(name, "the run's row names no display to read")
-        stop_runs(host, "3e-gui-stop-unnumbered", [run_id])
+        stop_runs(
+            proof,
+            "3e-gui-stop-unnumbered",
+            [run_id],
+            "the screen that was not numbered",
+        )
         return None
     unit = f"romper-run-display@{number}.service"
     proof.check(
@@ -2437,7 +2521,7 @@ def check_3e_artifacts(
     run_id, number = gui
     before = dir_names(host, "3e-displays-before-stop", DISPLAY_RECORDS)
     desktop_before = desktop_state(host, "3e-desktop-before-stop")
-    stop_runs(host, "3e-gui-stop", [run_id])
+    stop_runs(proof, "3e-gui-stop", [run_id], "the GUI run")
     after = dir_names(host, "3e-displays-after-stop", DISPLAY_RECORDS)
     proof.check(
         "7: stopping the run releases exactly its own display",
@@ -2669,7 +2753,7 @@ def check_3e_recovery(
             f"resumed={sum(resumed.values())}/{len(resumed)}",
         )
     finally:
-        stop_runs(host, "3e-recovery-stop", started)
+        stop_runs(proof, "3e-recovery-stop", started, "the restart step")
 
 
 def check_3e_preserved(proof: Proof, before: dict[str, object]) -> None:
@@ -2881,6 +2965,31 @@ def check_slice3e(
     adapter the environment names. Every check that needs a live worker runs on
     the bundled fixture, so the whole mode needs no vendor key."""
     before = _preserved(proof.host, "3e-before")
+    try:
+        _slice3e_steps(
+            proof,
+            accounts,
+            before=before,
+            tokens=tokens,
+            unrelated=unrelated,
+            real_adapter=real_adapter,
+        )
+    finally:
+        # Every create of this mode is under this one guard: a step that
+        # raised still leaves no worker of the proof's running and no run
+        # directory of its own on the host.
+        finish_proof_runs(proof)
+
+
+def _slice3e_steps(
+    proof: Proof,
+    accounts: dict[str, int],
+    *,
+    before: dict[str, object],
+    tokens: dict[str, str],
+    unrelated: str | None,
+    real_adapter: str | None,
+) -> None:
     _step(proof, "2: the setup readback", lambda: check_3e_setup(proof, accounts))
     listed = _step(
         proof, "5: readiness discovery", lambda: check_3e_discovery(proof, tokens)

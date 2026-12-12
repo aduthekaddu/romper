@@ -47,6 +47,7 @@ from runs_host_proof import (
     fixture_agents,
     foreign_runs_verdict,
     is_active,
+    live_runs,
     measured_version,
     new_listeners,
     packages_verdict,
@@ -59,6 +60,7 @@ from runs_host_proof import (
     serve_record_verdict,
     service_listener_verdict,
     split_cli_output,
+    stop_verdict,
     unit_recorded_verdict,
     untouched_verdict,
     usage_rows_verdict,
@@ -1018,6 +1020,26 @@ def test_foreign_runs_verdict_fails_an_active_run_the_proof_did_not_create(
         "c": {**RUN_ROW, "run_id": "c", "state": state},
     }
     assert foreign_runs_verdict(rows, ["a"])[0] is False
+
+
+def test_live_runs_names_the_proofs_own_runs_that_are_still_active() -> None:
+    rows = {
+        "a": {**RUN_ROW, "run_id": "a", "state": "running"},
+        "b": {**RUN_ROW, "run_id": "b", "state": "queued"},
+        "c": {**RUN_ROW, "run_id": "c", "state": "completed"},
+        "d": {**RUN_ROW, "run_id": "d", "state": "running"},
+    }
+    # "d" is somebody else's: the cleanup stops what it started and no more.
+    assert live_runs(rows, ["a", "b", "c"]) == ["a", "b"]
+    # A run the store no longer holds a row for is nothing to stop.
+    assert live_runs({}, ["a"]) == []
+
+
+def test_stop_verdict_passes_only_when_every_stop_took() -> None:
+    assert stop_verdict(["a", "b"], [], [])[0] is True
+    # A stop the service refused, and a run whose worker never settled.
+    assert stop_verdict(["a"], ["a:'run_failed'"], [])[0] is False
+    assert stop_verdict(["a"], [], ["a"])[0] is False
 
 
 def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
