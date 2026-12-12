@@ -90,6 +90,7 @@ TURN_COMMAND_TIMEOUT_SECONDS = 120.0
 NO_ROLLOUT_TEXT = "no rollout found"
 # With this marker every frame names a protocol version romper must refuse.
 BAD_JSONRPC_MARKER = "bad-jsonrpc"
+PATCH_WORKTREE_AND_SCRATCH_MARKER = "patch-worktree-and-scratch"
 # The device-code block a login prints, with a placeholder host and a
 # synthetic code: nothing here is a real endpoint or a real secret.
 DEVICE_URL = "https://example.com/device"
@@ -456,6 +457,32 @@ def _run_turn(thread_id: str, asked: object, record: dict) -> None:
             },
         }
     )
+    if os.path.exists(_marker(PATCH_WORKTREE_AND_SCRATCH_MARKER)):
+        paths = ["/tmp/c16-scratch.txt", "/work/c16-checkout.txt"]
+        item = {
+            "id": "fake-patch-1",
+            "type": "fileChange",
+            "changes": [
+                {"path": path, "kind": {"type": "add"}, "diff": "+c16 patch\n"}
+                for path in paths
+            ],
+        }
+        params = {"threadId": thread_id, "turnId": TURN_ID}
+        _send(
+            {
+                "method": "item/started",
+                "params": {**params, "item": {**item, "status": "inProgress"}},
+            }
+        )
+        for path in paths:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("c16 patch\n")
+        _send(
+            {
+                "method": "item/completed",
+                "params": {**params, "item": {**item, "status": "completed"}},
+            }
+        )
     _send(
         {
             "jsonrpc": "2.0",

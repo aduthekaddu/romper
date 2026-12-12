@@ -157,6 +157,24 @@ def test_codex_worker_maps_command_items_to_tool_events(codex_host: CodexHost) -
     assert counts["items_started"] == counts["peak_open_items"] == 1
 
 
+def test_codex_worker_reports_only_checkout_paths_from_a_patch(
+    codex_host: CodexHost,
+) -> None:
+    (codex_host.log / "patch-worktree-and-scratch").touch()
+
+    run = codex_host.create()
+
+    assert run["snapshot_status"] == "verified"
+    events = codex_host.cli("events", run["run_id"])["events"]
+    assert [
+        event["payload"] for event in events if event["type"] == "file.changed"
+    ] == [
+        {"path": "c16-checkout.txt", "status": "added"},
+    ]
+    (finished,) = [event for event in events if event["type"] == "run.finished"]
+    assert finished["payload"]["worker_counts"]["items_started"] == 2
+
+
 def test_codex_worker_binds_only_its_binary(codex_host: CodexHost) -> None:
     codex_host.create("ROMPER-O4-RUN: /usr/bin/ls /opt/romper /opt/codex/unrelated")
     (turn,) = codex_host.turns()
