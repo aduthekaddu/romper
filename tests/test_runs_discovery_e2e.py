@@ -30,9 +30,13 @@ per file would retire the constraint instead.
 import ast
 import json
 import socket
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
+from queue import Queue
+from threading import Event
 
 import httpx
+import pytest
 from test_runs_agents_e2e import (
     FAKE_CODEX,
     SYNTHETIC_KEY,
@@ -48,7 +52,7 @@ from test_runs_core_e2e import LocalRunsEnv, _cli_output, _cli_payload, _create_
 from test_runs_mcp_e2e import _call, _tool
 from test_runs_rest_read_e2e import RestService
 
-from romper.runs import FIXTURE_WORKER
+from romper.runs import FIXTURE_WORKER, readiness
 from romper.runs.adapters import ADAPTERS, SIGNAL_FIXTURE, TRANSPORTS, adapter_for
 from romper.runs.tokens import SCOPE_READ, SCOPES
 
@@ -453,6 +457,44 @@ def test_agents_needs_read_scope_and_refuses_an_mcp_token(
 
     rest.tokens.revoke("with-read")
     assert _rest_agents(rest, with_read).status_code == 401
+
+
+def test_rest_and_mcp_discovery_refuse_promptly_when_probes_are_full(
+    rest: RestService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered = Queue()
+    release = Event()
+
+    def hold_report(*args, **kwargs):
+        entered.put(None)
+        assert release.wait(15), "test did not release the reports"
+        return []
+
+    monkeypatch.setattr(readiness, "report", hold_report)
+    bearer = rest.bearer()
+    without_read = rest.bearer("without-read", scopes=tuple(SCOPES - {SCOPE_READ}))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        call_rest = pool.submit(_rest_agents, rest, bearer)
+        call_mcp = pool.submit(_tool, rest, bearer, AGENTS_TOOL, {})
+        try:
+            entered.get(timeout=10)
+            entered.get(timeout=10)
+            extra_rest = pool.submit(_rest_agents, rest, bearer)
+            extra_mcp = pool.submit(_tool, rest, bearer, AGENTS_TOOL, {})
+            _, pending = wait([extra_rest, extra_mcp], timeout=5)
+            assert not pending, "discovery waited for an occupied probe slot"
+            assert extra_rest.result().status_code == 503
+            assert extra_rest.result().json()["error"] == "readiness_busy"
+            refused, body = extra_mcp.result()
+            assert refused is True and body["error"] == "readiness_busy", body
+            assert _rest_agents(rest, without_read).status_code == 403
+            refused, body = _tool(rest, without_read, AGENTS_TOOL, {})
+            assert refused is True and body["error"] == "insufficient_scope", body
+        finally:
+            release.set()
+        assert call_rest.result().status_code == 200
+        assert call_mcp.result() == (False, {"agents": []})
+    assert _rest_agents(rest, bearer).status_code == 200
 
 
 def test_agents_counts_the_runs_of_a_root_with_no_store(tmp_path: Path) -> None:
