@@ -367,7 +367,14 @@ vendor install, and it takes the real-adapter steps only for the agent
 `ROMPER_RUNS_REAL_ADAPTER` names. The host it runs on needs
 `[runs] max_concurrent = 2` and `[runs.gui] enabled = true`; a claim that host
 cannot answer prints `BLOCKED`, and a run with one blocked check and no failure
-exits 2 and calls the verdict inconclusive.
+exits 2 and calls the verdict inconclusive. It stops every run it created and
+removes that run's directory before it ends, however the steps went, and the
+rows of those runs stay in the database. It will not restart the runs service
+while a run it did not create is active, and reports the restart step
+`BLOCKED` instead. For the recordings denial it records about five seconds of
+the desktop's own display, because a page that lists nothing of a run proves
+nothing unless it is listing something; no command deletes a desktop
+recording, so that one stays until the desktop's own retention removes it.
 
 > **Unverified live behavior until Tier 2A/2B execution:** Vendor CLI flags and protocol frames (`codex 0.163.0` outer-`bwrap` configuration and `app-server` steering, `claude-code 2.1.304`, `grok 1.0.62`, `agy 1.5.0`, `cursor-agent 2026.10.22-27dcf5f`, `opencode 1.19.3`, `hermes 0.22.2` standalone runtime), Ubuntu 24.04 `bubblewrap` + `romper-run-bwrap` AppArmor userns confinement, `romper-run-display@.service` bare-Xvfb recording, `nftables` `oifname "tailscale0"` + IPv6 egress blocking, and live Tailscale Serve socket publishing are unverified at planning time. Do not treat static design or Tier 1 fixtures as proof of these live boundaries.
 

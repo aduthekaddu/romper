@@ -7,6 +7,7 @@ report, or on a unit that is not running, proves nothing on the host either.
 """
 
 import json
+import sqlite3
 import tempfile
 from pathlib import Path
 
@@ -17,16 +18,20 @@ from runs_host_proof import (
     EGRESS_TARGETS,
     LOCK_TAKEN,
     LOCK_TARGET,
+    MCP_PUBLISHED_PORT,
     PROBE_TARGETS,
     RUN_DISPLAY_TEMPLATE,
     RUN_PUBLISHED_PORT,
     RUN_RESERVED_PORT,
+    RUN_ROW_SQL,
     RUN_SERVE_TARGET,
     RUNS_PACKAGES,
     UNIT_DIR,
     USERNS_REFUSED,
     USERNS_TARGET,
+    VERDICTS,
     VERSION_MARKER,
+    WEB_STATUS,
     WRITABLE_MOUNTS,
     WRITABLE_TARGET,
     Host,
@@ -36,6 +41,7 @@ from runs_host_proof import (
     agent_limit_verdict,
     agent_rows_verdict,
     agents_privacy_verdict,
+    artifact_bytes_verdict,
     artifact_file_verdict,
     artifacts_dir_verdict,
     burst_verdict,
@@ -43,26 +49,39 @@ from runs_host_proof import (
     display_released_verdict,
     distinct_workspaces_verdict,
     egress_verdict,
+    endpoint_codes,
     fixture_agents,
+    foreign_runs_verdict,
     is_active,
+    live_runs,
     measured_version,
     new_listeners,
     packages_verdict,
     peak_verdict,
+    preserved_verdict,
     probe_verdict,
     recovery_verdict,
     refusal_verdict,
+    resume_verdict,
     runtime_tree_verdict,
     same_rows_verdict,
     serve_record_verdict,
     service_listener_verdict,
     split_cli_output,
+    stop_verdict,
     unit_recorded_verdict,
     untouched_verdict,
     usage_rows_verdict,
     version_verdict,
+    web_answer,
+    web_control_verdict,
     web_denial_verdict,
 )
+
+from romper.runs import AgentConfig, RunsConfig
+from romper.runs.audit import digest_text
+from romper.runs.layout import WORKTREE, RunsLayout
+from romper.runs.store import RunStore
 
 TAILNET = ["100.64.0.1", "fd7a:115c::1"]
 PUBLISHED = [
@@ -424,8 +443,27 @@ ROOT = (0, 0)
 RUN_UID = 998
 DIR_0700 = {"uid": 0, "gid": 0, "mode": "0o700", "dir": True, "link": False}
 TREE_0755 = {"uid": 0, "gid": 0, "mode": "0o755", "dir": True, "link": False}
-FILE_0644 = {"uid": 0, "gid": 0, "mode": "0o644", "dir": False, "link": False}
-FILE_0600 = {"uid": 0, "gid": 0, "mode": "0o600", "dir": False, "link": False}
+FILE_0644 = {
+    "uid": 0,
+    "gid": 0,
+    "mode": "0o644",
+    "dir": False,
+    "link": False,
+    "file": True,
+}
+FILE_0600 = {
+    "uid": 0,
+    "gid": 0,
+    "mode": "0o600",
+    "dir": False,
+    "link": False,
+    "file": True,
+}
+# What the readback says about a path that is neither a directory, a symlink
+# nor a regular file: a FIFO or a socket at the name a file was expected at.
+# `dir` and `link` alone cannot tell one from a file, which is why the
+# readback reads the mode's own file bit.
+FIFO_0600 = {**FILE_0600, "file": False}
 COMMIT = "d923a5eb487a17c0a68801bba9ef0f56c81040a8"
 UNIT_PATH = f"{UNIT_DIR}/{RUN_DISPLAY_TEMPLATE}"
 AGENT_ROW = {
@@ -502,6 +540,7 @@ def test_unit_recorded_verdict_passes_an_installed_recorded_unit() -> None:
         ({**FILE_0644, "mode": "0o666"}, [UNIT_PATH]),
         ({**FILE_0644, "uid": 1000}, [UNIT_PATH]),
         ({**FILE_0644, "link": True}, [UNIT_PATH]),
+        ({**FILE_0644, "file": False}, [UNIT_PATH]),
         (DIR_0700, [UNIT_PATH]),
     ],
 )
@@ -516,11 +555,19 @@ def test_packages_verdict_passes_a_recorded_installed_set() -> None:
     assert packages_verdict(recorded, [*recorded, "curl"])[0] is True
 
 
+def test_packages_verdict_passes_a_package_installed_before_romper() -> None:
+    """`apt_install` records the packages it installed and no others, so on a
+    host that already had `git` the ledger names no `git` and the host is
+    healthy. Requiring the ledger to name every declared package would fail
+    such a host and would read romper's ownership rule backwards."""
+    preinstalled = ["git", "libatomic1"]
+    recorded = [name for name in RUNS_PACKAGES if name not in preinstalled]
+    assert packages_verdict(recorded, [*RUNS_PACKAGES, "curl"])[0] is True
+
+
 @pytest.mark.parametrize(
     ("recorded", "installed"),
     [
-        # A declared package romper never recorded as its own.
-        (["bubblewrap"], [*RUNS_PACKAGES]),
         # A declared package recorded and not installed.
         ([*RUNS_PACKAGES], [name for name in RUNS_PACKAGES if name != "bubblewrap"]),
         # A package romper recorded that this host does not have.
@@ -711,6 +758,16 @@ def test_agent_limit_verdict_passes_one_run_per_agent_and_a_waiting_second() -> 
     states = {"a": "running", "b": "queued", "c": "running"}
     agents = {"a": "codex", "b": "codex", "c": "claude"}
     assert agent_limit_verdict(states, agents, {"b": "agent_limit"})[0] is True
+    # The other agent's run finished while the second run of the first agent
+    # was still waiting, which is the same claim a moment later.
+    assert (
+        agent_limit_verdict(
+            {"a": "running", "b": "queued", "c": "completed"},
+            agents,
+            {"b": "agent_limit"},
+        )[0]
+        is True
+    )
 
 
 @pytest.mark.parametrize(
@@ -734,6 +791,26 @@ def test_agent_limit_verdict_passes_one_run_per_agent_and_a_waiting_second() -> 
             {"a": "codex", "b": "codex", "c": "claude"},
             {"b": "agent_limit"},
         ),
+        # The run of the other agent failed instead of starting, which is the
+        # shape this check used to pass: the limit held because one run never
+        # ran at all.
+        (
+            {"a": "running", "b": "queued", "c": "failed"},
+            {"a": "codex", "b": "codex", "c": "claude"},
+            {"b": "agent_limit"},
+        ),
+        (
+            {"a": "running", "b": "queued", "c": "interrupted"},
+            {"a": "codex", "b": "codex", "c": "claude"},
+            {"b": "agent_limit"},
+        ),
+        # One agent's runs only, so nothing says another agent could start.
+        (
+            {"a": "running", "b": "queued"},
+            {"a": "codex", "b": "codex"},
+            {"b": "agent_limit"},
+        ),
+        ({}, {}, {}),
     ],
 )
 def test_agent_limit_verdict_fails_what_it_must_not_accept(
@@ -912,6 +989,9 @@ def test_artifact_file_verdict_passes_a_file_only_root_can_read() -> None:
         ({**FILE_0600, "mode": "0o604"}, "refused", "opened", DIGEST, DIGEST),
         ({**FILE_0600, "gid": 998}, "refused", "opened", DIGEST, DIGEST),
         ({"missing": 2}, "refused", "opened", DIGEST, DIGEST),
+        # A FIFO or a socket where the recording should be: nothing reads it
+        # as the bytes the row's digest names.
+        (FIFO_0600, "refused", "opened", DIGEST, DIGEST),
         # The run account opened it, whatever the mode said.
         (FILE_0600, "opened", "opened", DIGEST, DIGEST),
         # Root could not, so the readback proved nothing.
@@ -929,32 +1009,261 @@ def test_artifact_file_verdict_fails_what_it_must_not_accept(
     )
 
 
-def test_web_denial_verdict_passes_pages_that_name_no_run_artifact() -> None:
-    pages = {
-        "/romper/api/recordings": '{"recordings": []}',
-        "/romper/recordings": "<html>",
+ARTIFACT_ID = "f" * 32
+CONTROL_ID = "a1b2c3d4e5f6"
+
+
+def listing_pages(body: str) -> dict[str, dict[str, str]]:
+    """The two list pages, answered as a live service answers them."""
+    return {
+        "/romper/recordings": {"status": "200", "body": body},
+        "/romper/api/recordings": {"status": "200", "body": body},
     }
-    assert web_denial_verdict(pages, "f" * 32)[0] is True
+
+
+def test_artifact_bytes_verdict_passes_the_bytes_the_row_names() -> None:
+    assert artifact_bytes_verdict("200", DIGEST, DIGEST)[0] is True
 
 
 @pytest.mark.parametrize(
-    ("pages", "artifact"),
+    ("status", "digest", "expected"),
+    [
+        # The route answered, and the bytes are not the bytes the row names.
+        ("200", "b" * 64, DIGEST),
+        # The route refused, or could not be asked at all.
+        ("403", DIGEST, DIGEST),
+        ("409", DIGEST, DIGEST),
+        ("curl-failed", DIGEST, DIGEST),
+        # Nothing came back, and the row holds no digest to compare.
+        ("200", "no-bytes", DIGEST),
+        ("200", DIGEST, ""),
+    ],
+)
+def test_artifact_bytes_verdict_fails_what_it_must_not_accept(
+    status: str, digest: str, expected: str
+) -> None:
+    assert artifact_bytes_verdict(status, digest, expected)[0] is False
+
+
+def test_web_answer_reads_the_status_and_the_body_curl_printed() -> None:
+    """What the readback gets back: the body, then the status marker curl was
+    told to write. A curl that could not ask at all writes the marker alone."""
+    answer = web_answer(f'[{{"id": "{CONTROL_ID}"}}]\n{WEB_STATUS}200\n')
+    assert answer["status"] == "200"
+    assert CONTROL_ID in answer["body"]
+    # What a refused connection really prints: curl's own 000, then the line
+    # the script adds because curl exited nonzero.
+    assert web_answer(f"\n{WEB_STATUS}000\n{WEB_STATUS}curl-failed\n") == {
+        "status": "curl-failed",
+        "body": "",
+    }
+    # A 404 with no body, which is what the byte route answers for a run's
+    # artifact.
+    assert web_answer(f"\n{WEB_STATUS}404\n") == {"status": "404", "body": ""}
+
+
+def test_web_denial_verdict_passes_live_pages_that_name_no_run_artifact() -> None:
+    listings = listing_pages(f'[{{"id": "{CONTROL_ID}", "state": "complete"}}]')
+    served = {"status": "404", "body": ""}
+    assert web_denial_verdict(listings, served, ARTIFACT_ID, CONTROL_ID)[0] is True
+
+
+@pytest.mark.parametrize(
+    ("listings", "served", "artifact", "control"),
     [
         # The run's artifact is named on a page anyone past Access can read.
         (
-            {
-                "/romper/api/recordings": '{"recordings": ["ffffffffffffffffffffffffffffffff"]}'
-            },
-            "f" * 32,
+            listing_pages(f'["{"f" * 32}"]'),
+            {"status": "404", "body": ""},
+            ARTIFACT_ID,
+            CONTROL_ID,
         ),
-        # No artifact to look for, so the pages proved nothing.
-        ({"/romper/api/recordings": "{}"}, ""),
+        # The byte route served the run's recording.
+        (
+            listing_pages(f'["{CONTROL_ID}"]'),
+            {"status": "200", "body": "mp4 bytes"},
+            ARTIFACT_ID,
+            CONTROL_ID,
+        ),
+        # The web service was down, so it denied everything and proved
+        # nothing: a curl that failed, a 502, and an empty body.
+        (
+            {
+                "/romper/recordings": {"status": "curl-failed", "body": ""},
+                "/romper/api/recordings": {"status": "200", "body": CONTROL_ID},
+            },
+            {"status": "404", "body": ""},
+            ARTIFACT_ID,
+            CONTROL_ID,
+        ),
+        (
+            listing_pages(CONTROL_ID)
+            | {"/romper/recordings": {"status": "502", "body": "x"}},
+            {"status": "404", "body": ""},
+            ARTIFACT_ID,
+            CONTROL_ID,
+        ),
+        (
+            listing_pages(""),
+            {"status": "404", "body": ""},
+            ARTIFACT_ID,
+            CONTROL_ID,
+        ),
+        # The byte route could not be asked, so the denial is unread.
+        (
+            listing_pages(CONTROL_ID),
+            {"status": "curl-failed", "body": ""},
+            ARTIFACT_ID,
+            CONTROL_ID,
+        ),
+        # No artifact to look for, and no control to pair it with.
+        (listing_pages(CONTROL_ID), {"status": "404", "body": ""}, "", CONTROL_ID),
+        (listing_pages(CONTROL_ID), {"status": "404", "body": ""}, ARTIFACT_ID, ""),
     ],
 )
 def test_web_denial_verdict_fails_what_it_must_not_accept(
-    pages: dict[str, str], artifact: str
+    listings: dict[str, dict[str, str]],
+    served: dict[str, str],
+    artifact: str,
+    control: str,
 ) -> None:
-    assert web_denial_verdict(pages, artifact)[0] is False
+    assert web_denial_verdict(listings, served, artifact, control)[0] is False
+
+
+def test_web_control_verdict_passes_a_recording_listed_and_served() -> None:
+    listings = listing_pages(f'[{{"id": "{CONTROL_ID}"}}]')
+    served = {"status": "200", "body": "mp4 bytes"}
+    assert web_control_verdict(listings, served, CONTROL_ID)[0] is True
+
+
+@pytest.mark.parametrize(
+    ("listings", "served", "control"),
+    [
+        # Listed and not served, served and not listed, and neither.
+        (listing_pages(CONTROL_ID), {"status": "404", "body": ""}, CONTROL_ID),
+        (listing_pages("[]"), {"status": "200", "body": "mp4"}, CONTROL_ID),
+        (listing_pages("[]"), {"status": "curl-failed", "body": ""}, CONTROL_ID),
+        # Served with no bytes at all.
+        (listing_pages(CONTROL_ID), {"status": "200", "body": ""}, CONTROL_ID),
+        # No recording was made, so there is no control.
+        (listing_pages(CONTROL_ID), {"status": "200", "body": "mp4"}, ""),
+    ],
+)
+def test_web_control_verdict_fails_what_it_must_not_accept(
+    listings: dict[str, dict[str, str]], served: dict[str, str], control: str
+) -> None:
+    assert web_control_verdict(listings, served, control)[0] is False
+
+
+# One run row, as the store's own columns answer it.
+RUN_ROW = {
+    "run_id": "a",
+    "repo": "hold",
+    "agent": "codex",
+    "state": "running",
+    "snapshot_status": "verified",
+    "worker": "fixture",
+    "gui": 0,
+    "display": None,
+    "display_generation": None,
+    "worktree": "/var/lib/romper/runs/a/worktree",
+}
+
+
+def test_foreign_runs_verdict_passes_when_every_active_run_is_the_proofs() -> None:
+    rows = {
+        "a": {**RUN_ROW, "run_id": "a"},
+        "b": {**RUN_ROW, "run_id": "b", "state": "queued"},
+        # Another user's run, settled before this proof started: a restart
+        # has nothing to interrupt in it.
+        "c": {**RUN_ROW, "run_id": "c", "state": "completed"},
+    }
+    assert foreign_runs_verdict(rows, ["a", "b"])[0] is True
+    assert foreign_runs_verdict({}, [])[0] is True
+
+
+@pytest.mark.parametrize("state", ["queued", "starting", "running", "stopping"])
+def test_foreign_runs_verdict_fails_an_active_run_the_proof_did_not_create(
+    state: str,
+) -> None:
+    rows = {
+        "a": {**RUN_ROW, "run_id": "a"},
+        "c": {**RUN_ROW, "run_id": "c", "state": state},
+    }
+    assert foreign_runs_verdict(rows, ["a"])[0] is False
+
+
+def test_the_run_row_readback_answers_every_field_a_3e_check_reads(
+    tmp_path: Path,
+) -> None:
+    """The readback against a real store, because a fabricated row cannot show
+    a column the SQL never asked for. The scheduler check reads the worktree
+    of each run that held a slot, and the screen check reads the display and
+    its generation, so every one of those fields has to come back from the
+    database romper itself built."""
+    root = tmp_path / "local"
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    layout = RunsLayout.local(root)
+    runs = RunStore(
+        layout,
+        scheduler=RunsConfig(
+            repos={}, sandbox=None, agents={"codex": AgentConfig("codex")}
+        ),
+    )
+    runs.prepare_store()
+    worktree = str(layout.run_dir("hostproofrun") / WORKTREE)
+    runs.create_run(
+        run_id="hostproofrun",
+        repo="scratch",
+        agent="codex",
+        worktree=worktree,
+        base_sha="0" * 40,
+        created_at="2026-01-01T00:00:00+00:00",
+        prompt_digest=digest_text("a prompt this test never runs"),
+    )
+    uri = f"file:{layout.database}?mode=ro"
+    with sqlite3.connect(uri, uri=True) as conn:
+        conn.row_factory = sqlite3.Row
+        row = dict(conn.execute(RUN_ROW_SQL).fetchone())
+    assert row["worktree"] == worktree
+    assert row["state"] == "queued"
+    for field in ("run_id", "repo", "agent", "snapshot_status", "gui", "display"):
+        assert field in row
+
+
+def test_live_runs_names_the_proofs_own_runs_that_are_still_active() -> None:
+    rows = {
+        "a": {**RUN_ROW, "run_id": "a", "state": "running"},
+        "b": {**RUN_ROW, "run_id": "b", "state": "queued"},
+        "c": {**RUN_ROW, "run_id": "c", "state": "completed"},
+        "d": {**RUN_ROW, "run_id": "d", "state": "running"},
+    }
+    # "d" is somebody else's: the cleanup stops what it started and no more.
+    assert live_runs(rows, ["a", "b", "c"]) == ["a", "b"]
+    # A run the store no longer holds a row for is nothing to stop.
+    assert live_runs({}, ["a"]) == []
+
+
+def test_stop_verdict_passes_only_when_every_stop_took() -> None:
+    assert stop_verdict(["a", "b"], [], [])[0] is True
+    # A stop the service refused, and a run whose worker never settled.
+    assert stop_verdict(["a"], ["a:'run_failed'"], [])[0] is False
+    assert stop_verdict(["a"], [], ["a"])[0] is False
+
+
+REVISION = "c" * 40
+
+
+def git_refs(fsck: str = "fsck-clean", revision: str = REVISION) -> dict[str, object]:
+    """One snapshot store as `snapshot_refs` reads it back with git."""
+    return {
+        "base_sha": "d" * 40,
+        "revision_sha": revision,
+        "tree_sha": "e" * 40,
+        "files": ["fixture-partial.txt"],
+        "fsck": fsck,
+    }
 
 
 def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
@@ -963,73 +1272,166 @@ def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
         recovery_verdict(
             states,
             {"a": "inactive", "b": "failed"},
-            "inactive",
-            "failed",
-            {"a": "verified", "b": "verified"},
+            {"a": git_refs(), "b": git_refs()},
         )[0]
         is True
     )
 
 
 @pytest.mark.parametrize(
-    ("states", "scopes", "recorder", "artifact", "snapshots"),
+    ("states", "scopes", "snapshots"),
     [
         # A run the restart left running, or settled some other way.
         (
             {"a": "interrupted", "b": "running"},
             {"a": "inactive", "b": "inactive"},
-            "inactive",
-            "failed",
-            {"a": "verified", "b": "verified"},
+            {"a": git_refs(), "b": git_refs()},
         ),
         (
             {"a": "interrupted", "b": "completed"},
             {"a": "inactive", "b": "inactive"},
-            "inactive",
-            "failed",
-            {"a": "verified", "b": "verified"},
+            {"a": git_refs(), "b": git_refs()},
         ),
-        # A snapshot the restart could not verify.
+        # A store git itself could not verify, and one whose latest ref is no
+        # revision at all. The CLI's own snapshot_status field is not read
+        # here: the store is.
         (
             {"a": "interrupted", "b": "interrupted"},
             {"a": "inactive", "b": "inactive"},
-            "inactive",
-            "failed",
-            {"a": "verified", "b": "failed"},
+            {"a": git_refs(), "b": git_refs(fsck="3e-recovery-snapshot-1 exited 128")},
+        ),
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {"a": "inactive", "b": "inactive"},
+            {"a": git_refs(), "b": git_refs(revision="")},
+        ),
+        # A store that was never read for one of the runs.
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {"a": "inactive", "b": "inactive"},
+            {"a": git_refs()},
         ),
         # A scope still alive, which is a worker the restart did not drain.
         (
             {"a": "interrupted", "b": "interrupted"},
             {"a": "active", "b": "inactive"},
-            "inactive",
-            "failed",
-            {"a": "verified", "b": "verified"},
+            {"a": git_refs(), "b": git_refs()},
         ),
-        # The recorder still running, or its row left claiming a good file.
-        (
-            {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive", "b": "inactive"},
-            "active",
-            "failed",
-            {"a": "verified", "b": "verified"},
-        ),
-        (
-            {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive", "b": "inactive"},
-            "inactive",
-            "complete",
-            {"a": "verified", "b": "verified"},
-        ),
+        ({}, {}, {}),
     ],
 )
 def test_recovery_verdict_fails_what_it_must_not_accept(
     states: dict[str, str],
     scopes: dict[str, str],
-    recorder: str,
-    artifact: str,
-    snapshots: dict[str, str],
+    snapshots: dict[str, dict[str, object]],
 ) -> None:
-    assert recovery_verdict(states, scopes, recorder, artifact, snapshots)[0] is False
+    assert recovery_verdict(states, scopes, snapshots)[0] is False
+
+
+def resumed_run(**fields: object) -> dict[str, object]:
+    """One resumed run, as the restart step reads it back."""
+    return {
+        "accepted": True,
+        "turns_before": 1,
+        "turns_after": 2,
+        "scope": "romper-run-a-2.scope",
+        "turn_state": "interrupted",
+    } | fields
+
+
+def test_resume_verdict_passes_a_resume_whose_turn_ran_and_ended() -> None:
+    assert resume_verdict({"a": resumed_run(), "b": resumed_run()})[0] is True
+    assert resume_verdict({"a": resumed_run(turn_state="completed")})[0] is True
+
+
+@pytest.mark.parametrize(
+    "resumed",
+    [
+        # The service took the request and no turn followed it, which is what
+        # the old check read as a pass.
+        {"a": resumed_run(turns_after=1, scope="", turn_state="interrupted")},
+        # A turn that was stored and never got a scope, so no worker ran.
+        {"a": resumed_run(scope="")},
+        # A turn still running when the step ended, or one that failed.
+        {"a": resumed_run(turn_state="running")},
+        {"a": resumed_run(turn_state="failed")},
+        # The request itself was refused.
+        {"a": resumed_run(accepted=False)},
+        # One of the two runs resumed.
+        {"a": resumed_run(), "b": resumed_run(turns_after=1, scope="")},
+        {},
+    ],
+)
+def test_resume_verdict_fails_what_it_must_not_accept(
+    resumed: dict[str, dict[str, object]],
+) -> None:
+    assert resume_verdict(resumed)[0] is False
+
+
+def preserved(**fields: object) -> dict[str, object]:
+    """One preservation snapshot, with the shapes each readback really
+    answers: digests and states per unit, package names, the Serve
+    configuration, the firewall's tables, two endpoint statuses and the
+    desktop's own display."""
+    return {
+        "listeners": ["tcp 127.0.0.1:8783", "tcp 100.64.0.1:8445"],
+        "units": {"romper-runs.service": "a" * 64},
+        "unit_states": {"romper-runs.service": "active"},
+        "packages": ["bubblewrap", "git"],
+        "recorded_packages": ["bubblewrap"],
+        "serve": {"TCP": {"8445": {"HTTPS": True}}},
+        "firewall": {"nftables": [{"table": {"family": "inet", "name": "romper"}}]},
+        "endpoints": {"mcp": "404", "runs": "401"},
+        "desktop": {
+            "record": {"display": ":77", "kind": "desktop"},
+            "socket": {"uid": 1000, "link": False},
+            "unit": "active",
+        },
+    } | fields
+
+
+def test_preserved_verdict_passes_a_host_nothing_of_the_mode_changed() -> None:
+    assert preserved_verdict(preserved(), preserved())[0] is True
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        # A unit romper installed was rewritten, or stopped, while the file
+        # names stayed the same.
+        (preserved(), preserved(units={"romper-runs.service": "b" * 64})),
+        (preserved(), preserved(unit_states={"romper-runs.service": "failed"})),
+        # A package appeared, a Serve entry changed, a firewall table changed,
+        # and an endpoint stopped answering what it answered.
+        (preserved(), preserved(packages=["bubblewrap", "git", "nmap"])),
+        (preserved(), preserved(serve={"TCP": {"8445": {"HTTPS": False}}})),
+        (preserved(), preserved(firewall={"nftables": []})),
+        (preserved(), preserved(endpoints={"mcp": "404", "runs": "503"})),
+        # A readback that could not read: both sides agree, and the field is
+        # unproven rather than unchanged.
+        (
+            preserved(recorded_packages=[]),
+            preserved(recorded_packages=[]),
+        ),
+        (
+            preserved(endpoints={"mcp": "404", "runs": "curl-failed"}),
+            preserved(endpoints={"mcp": "404", "runs": "curl-failed"}),
+        ),
+        (
+            preserved(serve={"unreadable": 1}),
+            preserved(serve={"unreadable": 1}),
+        ),
+        (
+            preserved(desktop={"record": {"unreadable": "FileNotFoundError"}}),
+            preserved(desktop={"record": {"unreadable": "FileNotFoundError"}}),
+        ),
+        ({}, {}),
+    ],
+)
+def test_preserved_verdict_fails_what_it_must_not_accept(
+    before: dict[str, object], after: dict[str, object]
+) -> None:
+    assert preserved_verdict(before, after)[0] is False
 
 
 def test_untouched_verdict_reads_every_field_it_was_given() -> None:
@@ -1087,16 +1489,37 @@ def test_version_verdict_reads_only_the_build_the_catalog_pins(
     assert version_verdict(shown, pinned)[0] is passed
 
 
-def test_usage_rows_verdict_reads_a_declared_frame_and_an_honest_gap() -> None:
-    row = {"machine": "host", "agent": "codex", "event_id": "x", "model": "gpt"}
-    assert usage_rows_verdict([row], "codex", "protocol")[0] is True
-    assert usage_rows_verdict([], "codex", "none")[0] is True
+def usage_row(event_id: str) -> dict[str, object]:
+    """One ledger row, with the columns the usage readback selects."""
+    return {
+        "machine": "host",
+        "agent": "codex",
+        "event_id": event_id,
+        "model": "gpt",
+    }
+
+
+def test_usage_rows_verdict_reads_one_row_for_each_turn_that_ran() -> None:
+    """A real adapter step drives two turns on one run, a create and a resume,
+    and reads the ledger for both. One row for each turn is the pass; one row
+    for two turns is a turn whose spend nothing recorded."""
+    turns = ["event-1", "event-2"]
+    rows = [usage_row(event) for event in turns]
+    assert usage_rows_verdict(rows, "codex", "protocol", turns)[0] is True
+    assert usage_rows_verdict([], "codex", "none", turns)[0] is True
+    # One row for two turns, which is the shape a host really answers with.
+    assert usage_rows_verdict(rows[:1], "codex", "protocol", turns)[0] is False
     # A row the ledger does not hold for an adapter that promised one.
-    assert usage_rows_verdict([], "codex", "protocol")[0] is False
-    # Two rows for one turn would double-count the spend.
-    assert usage_rows_verdict([row, row], "codex", "protocol")[0] is False
+    assert usage_rows_verdict([], "codex", "protocol", turns)[0] is False
+    # The same turn counted twice would double its spend.
+    assert (
+        usage_rows_verdict([rows[0], rows[0]], "codex", "protocol", turns[:1])[0]
+        is False
+    )
     # A row for an adapter that declared no frame is a number nothing read.
-    assert usage_rows_verdict([row], "codex", "none")[0] is False
+    assert usage_rows_verdict(rows, "codex", "none", turns)[0] is False
+    # No turn ran, so the ledger proves nothing either way.
+    assert usage_rows_verdict([], "codex", "protocol", [])[0] is False
 
 
 def test_fixture_agents_names_only_ready_rows_on_the_bundled_worker() -> None:
@@ -1120,6 +1543,25 @@ def test_measured_version_reads_the_line_the_measurement_ended_with() -> None:
     assert measured_version("help text with no marker\n") == ""
 
 
+def test_stdout_carries_the_verdict_and_the_name_alone(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """What a person sees while the proof runs: one line per check, with no
+    readback on it. A detail can hold a path, an address or a host name, so it
+    is kept with the command output under --out and printed nowhere."""
+    out = tmp_path / "out"
+    proof = Proof(Host(None, out))
+    proof.check("a claim with a readback behind it", False, "listeners=3 /var/lib")
+    proof.blocked("a claim this host could not answer", "no --token-file")
+    assert capsys.readouterr().out == (
+        "FAIL  a claim with a readback behind it\n"
+        "BLOCKED  a claim this host could not answer\n"
+    )
+    kept = (out / VERDICTS).read_text(encoding="utf-8")
+    assert "listeners=3 /var/lib" in kept
+    assert "no --token-file" in kept
+
+
 def test_a_blocked_check_is_neither_a_pass_nor_a_failure() -> None:
     """The verdict a missing install reaches: the run says what it could not
     prove, and `failed` stays empty so a caller cannot read it as a pass."""
@@ -1130,3 +1572,49 @@ def test_a_blocked_check_is_neither_a_pass_nor_a_failure() -> None:
     assert proof.unproven() == ["a claim this host could not answer"]
     proof.check("a claim this host answered wrongly", False)
     assert proof.failed() == ["a claim this host answered wrongly"]
+
+
+def test_endpoint_codes_asks_the_doors_under_this_host_tailnet_name(
+    tmp_path: Path,
+) -> None:
+    """How the preservation comparison reads the two tailnet doors. Tailscale
+    serves them under this host's own tailnet name and chooses the handler by
+    the name the request carries, so a request to a bare tailnet address is
+    refused before any handler sees it: measured on a serving host, where
+    `curl https://ADDRESS:443/v1/agents` ends in `tlsv1 alert internal error`
+    and the same request under the name answers a status. A refusal would read
+    as a field nothing was read from, which fails the comparison on a host the
+    mode changed nothing on, so the request carries the name and pins it to the
+    address."""
+
+    class Recorder(Host):
+        def __init__(self) -> None:
+            super().__init__(None, tmp_path / "out")
+            self.scripts: list[str] = []
+
+        def sh(self, label: str, script: str) -> str:
+            self.scripts.append(script)
+            return "401\n"
+
+    host = Recorder()
+    codes = endpoint_codes(host, "endpoints", TAILNET_HOST, TAILNET)
+    assert codes == {"mcp": "401", "runs": "401"}
+    assert len(host.scripts) == 2
+    doors = (
+        (MCP_PUBLISHED_PORT, host.scripts[0]),
+        (RUN_PUBLISHED_PORT, host.scripts[1]),
+    )
+    for port, script in doors:
+        assert f"--resolve {TAILNET_HOST}:{port}:{TAILNET[0]}" in script
+        assert f"https://{TAILNET_HOST}:{port}" in script
+        assert f"https://{TAILNET[0]}:" not in script
+    # No name or no address is a door this host does not have, and the
+    # comparison says so rather than reading a refusal as an answer.
+    assert endpoint_codes(host, "endpoints", "", TAILNET) == {
+        "mcp": "no-tailnet-door",
+        "runs": "no-tailnet-door",
+    }
+    assert endpoint_codes(host, "endpoints", TAILNET_HOST, []) == {
+        "mcp": "no-tailnet-door",
+        "runs": "no-tailnet-door",
+    }
