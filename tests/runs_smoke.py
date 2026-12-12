@@ -406,7 +406,9 @@ def drive(host: Host, out: Path, report: Report) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("host", nargs="?", metavar="HOST", help="SSH destination")
     parser.add_argument(
         "--local", action="store_true", help="drive this machine without SSH"
