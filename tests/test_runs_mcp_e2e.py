@@ -42,6 +42,7 @@ _ARGUMENTS: dict[str, dict[str, object]] = {
     "run_get": {"run_id": ""},
     "run_events": {"run_id": ""},
     "run_diff": {"run_id": ""},
+    "run_artifacts": {"run_id": ""},
     "run_message": {"run_id": "", "prompt": PROMPT},
     "run_steer": {"run_id": "", "prompt": PROMPT},
     "run_resume": {"run_id": "", "prompt": PROMPT},

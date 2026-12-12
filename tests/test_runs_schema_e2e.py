@@ -1285,6 +1285,7 @@ def test_cli_refuses_a_v3_store_without_changing_bytes(
             ("list",),
             ("events", run_id),
             ("diff", run_id),
+            ("artifacts", run_id),
             (
                 "create",
                 "--repo",

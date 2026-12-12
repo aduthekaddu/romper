@@ -41,7 +41,17 @@ from test_runs_gui_e2e import (  # noqa: F401  (screen and bwrap are fixtures)
 from test_runs_gui_e2e import _gui_run as _gui_run_row
 
 from romper import record
-from romper.runs import GuiConfig, RepoConfig, SandboxConfig, artifacts, codex, driver
+from romper.runs import (
+    Caller,
+    GuiConfig,
+    RepoConfig,
+    RunError,
+    SandboxConfig,
+    Transport,
+    artifacts,
+    codex,
+    driver,
+)
 from romper.runs import _run_capture as run_capture
 from romper.runs.driver import MonotonicClock
 from romper.runs.launcher import DisplayLease
@@ -49,7 +59,11 @@ from romper.runs.layout import RunsLayout
 from romper.runs.store import RunStore
 from romper.web.server import create_app
 
-pytest_plugins = ["test_runs_core_e2e", "test_runs_gui_e2e"]
+pytest_plugins = [
+    "test_runs_core_e2e",
+    "test_runs_gui_e2e",
+    "test_runs_rest_read_e2e",
+]
 
 BASE_REF = "refs/heads/main"
 # Long enough for ffmpeg to put real frames in the file, short enough for a
@@ -655,7 +669,7 @@ def test_the_media_type_comes_from_the_fixed_table(gui_store) -> None:
 
 def test_the_gui_table_takes_a_recording_cap(runs_env: LocalRunsEnv) -> None:
     """The one bound an operator sets on a recording's length."""
-    from romper.runs import RunError, parse_gui_table, parse_runs_table
+    from romper.runs import parse_gui_table, parse_runs_table
 
     repos = {"scratch": {"path": "/repos/scratch", "base_ref": "refs/heads/main"}}
     table = {"repos": repos, "gui": {"enabled": True, "max_recording_seconds": 60}}
@@ -679,3 +693,279 @@ def test_the_artifacts_directory_is_never_handed_to_the_worker(gui_store) -> Non
     handover = source.split("def give_worker_dirs", 1)[1].split("\n    def ", 1)[0]
     assert "ARTIFACTS" not in handover and "artifacts" not in handover
     assert json.dumps(artifacts.ARTIFACTS) == '"artifacts"'
+
+
+def _plant_artifact(
+    env: LocalRunsEnv,
+    run_id: str,
+    *,
+    state: str,
+    body: bytes = b"synthetic artifact bytes",
+) -> dict[str, object]:
+    """Give a completed run one artifact, through the store's own writers and
+    the recorder's own file rules, so the serving tests read a real row and a
+    real root-only file.
+
+    Only the daemon ever writes one in earnest; a local root gives a run no
+    display at all, so a serving test plants what a host would have left.
+    """
+    layout = RunsLayout.local(env.local_root)
+    try:
+        runs = RunStore(layout)
+        with runs._write_tx() as conn:
+            conn.execute("UPDATE runs SET gui = 1 WHERE run_id = ?", (run_id,))
+        ident = artifacts.new_artifact_id()
+        name = artifacts.artifact_name(ident)
+        runs.insert_artifact(
+            artifact_id=ident,
+            run_id=run_id,
+            turn_id=None,
+            kind=artifacts.RECORDING,
+            name=name,
+            media_type=artifacts.MEDIA_TYPES[artifacts.RECORDING],
+            unit=artifacts.recorder_unit(ident),
+            display=99,
+            display_generation=secrets.token_hex(16),
+            created_at=MonotonicClock().now(),
+        )
+        run_dir_fd = _run_dir_fd(layout, run_id)
+        try:
+            dir_fd = artifacts.open_artifacts_dir(layout, run_dir_fd)
+        finally:
+            os.close(run_dir_fd)
+        try:
+            fd = os.open(
+                name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=dir_fd,
+            )
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(body)
+        finally:
+            os.close(dir_fd)
+        if state != artifacts.STATE_RECORDING:
+            runs.settle_artifact(
+                run_id=run_id,
+                artifact_id=ident,
+                state=state,
+                size=len(body) if state == artifacts.STATE_COMPLETE else None,
+                sha256=(
+                    hashlib.sha256(body).hexdigest()
+                    if state == artifacts.STATE_COMPLETE
+                    else None
+                ),
+                reason=None
+                if state == artifacts.STATE_COMPLETE
+                else artifacts.RECORDING_UNPLAYABLE,
+                finished_at=MonotonicClock().now(),
+                event=None,
+            )
+        listed = runs.list_artifacts(run_id)
+        assert len(listed) == 1, listed
+        return {**listed[0], "name": name, "body": body}
+    finally:
+        layout.close()
+
+
+def test_artifact_fetch_needs_read_scope_and_the_run_s_repo(rest) -> None:
+    """3D's gate, on the bytes: no token is 401, a scope-poor or cross-repo
+    token is 403, and a `runs:read` token for the run's own repository gets the
+    file with the digest its row published."""
+    from test_runs_resume_e2e import _completed_run
+
+    from romper.runs.tokens import SCOPE_READ, SCOPE_STOP
+
+    run_id = str(_completed_run(rest.env, "SYNTHETIC-ARTIFACT-GATE")["run_id"])
+    planted = _plant_artifact(rest.env, run_id, state=artifacts.STATE_COMPLETE)
+    listing = f"/v1/runs/{run_id}/artifacts"
+    fetch = f"{listing}/{planted['artifact_id']}"
+
+    for path in (listing, fetch):
+        assert rest.get(path, None).status_code == 401, path
+        assert rest.get(path, "not-a-bearer").status_code == 401, path
+
+    poor = rest.bearer("artifact-no-read", scopes=(SCOPE_STOP,), repos=("scratch",))
+    for path in (listing, fetch):
+        refused = rest.get(path, poor)
+        assert refused.status_code == 403, (path, refused.text)
+        assert refused.json()["error"] == "insufficient_scope", refused.text
+
+    elsewhere = rest.bearer("artifact-other-repo", scopes=(SCOPE_READ,), repos=("other",))
+    for path in (listing, fetch):
+        refused = rest.get(path, elsewhere)
+        assert refused.status_code == 403, (path, refused.text)
+        assert refused.json()["error"] == "repo_not_allowed", refused.text
+
+    reader = rest.bearer("artifact-reader", scopes=(SCOPE_READ,), repos=("scratch",))
+    listed = rest.get(listing, reader)
+    assert listed.status_code == 200, listed.text
+    assert listed.json() == {"artifacts": [planted_object(planted)]}
+
+    served = rest.get(fetch, reader)
+    assert served.status_code == 200, served.text
+    assert served.content == planted["body"]
+    assert hashlib.sha256(served.content).hexdigest() == planted["sha256"]
+    assert served.headers["content-type"] == "video/mp4"
+    # The answer carries no path of this host and no name of the file.
+    assert str(rest.env.local_root) not in served.headers.get(
+        "content-disposition", ""
+    )
+    for value in listed.text, served.headers.get("content-disposition", ""):
+        assert str(planted["name"]) not in value
+
+
+def planted_object(planted: dict[str, object]) -> dict[str, object]:
+    """The artifact as a surface answers it: the planted row without the two
+    fields only this host keeps."""
+    return {
+        key: value
+        for key, value in planted.items()
+        if key not in ("name", "body")
+    }
+
+
+def test_recording_artifact_fetch_is_409_until_it_completes(rest) -> None:
+    """A partial file is never served: a recording answers 409 with its state,
+    and so does one that failed."""
+    from test_runs_resume_e2e import _completed_run
+
+    from romper.runs.tokens import SCOPE_READ
+
+    reader = rest.bearer("artifact-409", scopes=(SCOPE_READ,), repos=("scratch",))
+    for state in (artifacts.STATE_RECORDING, artifacts.STATE_FAILED):
+        run_id = str(
+            _completed_run(rest.env, f"SYNTHETIC-ARTIFACT-409-{state}")["run_id"]
+        )
+        planted = _plant_artifact(rest.env, run_id, state=state)
+        refused = rest.get(
+            f"/v1/runs/{run_id}/artifacts/{planted['artifact_id']}", reader
+        )
+        assert refused.status_code == 409, (state, refused.text)
+        body = refused.json()
+        assert body["error"] == "artifact_unavailable", body
+        assert body["state"] == state, body
+        # The listing still answers, so a client learns what to wait for.
+        listed = rest.get(f"/v1/runs/{run_id}/artifacts", reader)
+        assert listed.status_code == 200, listed.text
+        assert [one["state"] for one in listed.json()["artifacts"]] == [state]
+
+    unknown = rest.get(f"/v1/runs/{run_id}/artifacts/{'f' * 32}", reader)
+    assert unknown.status_code == 404, unknown.text
+    assert unknown.json()["error"] == "artifact_not_found", unknown.text
+    bad = rest.get(f"/v1/runs/{run_id}/artifacts/not-an-id", reader)
+    assert bad.status_code == 400, bad.text
+
+
+def test_the_cli_lists_a_run_s_artifacts_and_writes_the_bytes_out(
+    rest, tmp_path: Path
+) -> None:
+    """`run artifacts` prints the same objects the route answers, and `--out`
+    writes each complete artifact's bytes into a directory the caller names."""
+    from test_runs_resume_e2e import _completed_run
+
+    run_id = str(_completed_run(rest.env, "SYNTHETIC-ARTIFACT-CLI")["run_id"])
+    planted = _plant_artifact(rest.env, run_id, state=artifacts.STATE_COMPLETE)
+
+    listed = rest.cli_json("artifacts", run_id)
+    assert listed == {"artifacts": [planted_object(planted)]}
+    reader = rest.bearer("artifact-cli-parity", repos=("scratch",))
+    assert rest.get(f"/v1/runs/{run_id}/artifacts", reader).json() == listed
+
+    out = tmp_path / "out"
+    out.mkdir()
+    written = rest.cli_json("artifacts", run_id, "--out", str(out))
+    name = f"{planted['artifact_id']}.mp4"
+    assert [path.name for path in sorted(out.iterdir())] == [name]
+    assert (out / name).read_bytes() == planted["body"]
+    assert written["written"] == [str(out / name)]
+
+    # A second write refuses rather than overwriting what is already there.
+    again = rest.env.run_cli(
+        "run",
+        "artifacts",
+        run_id,
+        "--out",
+        str(out),
+        "--local-root",
+        str(rest.env.local_root),
+        "--json",
+    )
+    assert again.returncode == 1, again.stdout
+    assert json.loads(again.stdout)["error"] == "invalid_request", again.stdout
+    assert (out / name).read_bytes() == planted["body"]
+
+
+def test_the_mcp_tool_answers_the_same_artifacts_as_the_route(rest) -> None:
+    """One operation behind all three doors, so a tool client cannot be told
+    something a route would not say."""
+    from test_runs_resume_e2e import _completed_run
+
+    from romper.runs import load_local_config
+    from romper.runs.mcp_tools import TOOLS, RunArguments, ToolCall
+    from romper.runs.tokens import SCOPE_READ, Grant
+
+    run_id = str(_completed_run(rest.env, "SYNTHETIC-ARTIFACT-MCP")["run_id"])
+    planted = _plant_artifact(rest.env, run_id, state=artifacts.STATE_COMPLETE)
+    layout = RunsLayout.local(rest.env.local_root)
+    try:
+        config = load_local_config(layout, rest.env.local_root, rest.env.config_path)
+        tool = TOOLS["run_artifacts"]
+        caller = Caller(
+            actor="token:artifact-mcp",
+            transport=Transport.MCP,
+            grant=Grant(
+                name="artifact-mcp",
+                scopes=frozenset({SCOPE_READ}),
+                repos=frozenset({"scratch"}),
+            ),
+        )
+        answered = tool.call(
+            ToolCall(layout=layout, config=config, caller=caller),
+            RunArguments(run_id=run_id),
+        )
+        assert answered == {"artifacts": [planted_object(planted)]}
+
+        elsewhere = Caller(
+            actor="token:artifact-mcp-other",
+            transport=Transport.MCP,
+            grant=Grant(
+                name="artifact-mcp-other",
+                scopes=frozenset({SCOPE_READ}),
+                repos=frozenset({"other"}),
+            ),
+        )
+        with pytest.raises(RunError) as refused:
+            tool.call(
+                ToolCall(layout=layout, config=config, caller=elsewhere),
+                RunArguments(run_id=run_id),
+            )
+        assert refused.value.code == "repo_not_allowed"
+    finally:
+        layout.close()
+
+
+def test_the_artifact_object_carries_no_path_and_no_unit(rest) -> None:
+    """What a client is told about an artifact, and what stays on the host."""
+    from test_runs_resume_e2e import _completed_run
+
+    run_id = str(_completed_run(rest.env, "SYNTHETIC-ARTIFACT-FIELDS")["run_id"])
+    planted = _plant_artifact(rest.env, run_id, state=artifacts.STATE_COMPLETE)
+    answered = planted_object(planted)
+    assert set(answered) == {
+        "artifact_id",
+        "run_id",
+        "turn_seq",
+        "kind",
+        "media_type",
+        "state",
+        "bytes",
+        "sha256",
+        "reason",
+        "created_at",
+        "finished_at",
+    }
+    text = json.dumps(answered)
+    assert "unit" not in text and "display" not in text
+    assert str(planted["name"]) not in text
+    assert artifacts.UNIT_PREFIX not in text
