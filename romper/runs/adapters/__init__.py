@@ -28,6 +28,7 @@ from romper.runs.adapters.base import (
 from romper.runs.adapters.base import (
     WorkerSession as WorkerSession,
 )
+from romper.runs.layout import HOME_MOUNT
 
 SIGNAL_FIXTURE = "fixture-sigint"
 
@@ -97,7 +98,7 @@ ADAPTERS = {
         interrupt=Interrupt.SIGINT,
         resume=Resume.SESSION,
         usage=Usage.NONE,
-        credential=BoundData(Path("/home/run/.claude/.credentials.json")),
+        credential=BoundData(Path(HOME_MOUNT) / ".claude/.credentials.json"),
         gui=True,
         ledger_agent="claude",
         flags_verified=False,
@@ -124,7 +125,7 @@ ADAPTERS = {
         interrupt=Interrupt.PROTOCOL,
         resume=Resume.SESSION,
         usage=Usage.NONE,
-        credential=BoundData(Path("/home/run/.grok/auth.json")),
+        credential=BoundData(Path(HOME_MOUNT) / ".grok/auth.json"),
         gui=True,
         ledger_agent="grok",
         flags_verified=False,
@@ -175,7 +176,7 @@ ADAPTERS = {
         interrupt=Interrupt.SIGINT,
         resume=Resume.SESSION,
         usage=Usage.NONE,
-        credential=BoundData(Path("/home/run/.local/share/opencode/auth.json")),
+        credential=BoundData(Path(HOME_MOUNT) / ".local/share/opencode/auth.json"),
         gui=True,
         ledger_agent="opencode",
         flags_verified=False,
@@ -200,10 +201,10 @@ ADAPTERS = {
         resume=Resume.SESSION,
         usage=Usage.NONE,
         credential=BoundData(
-            Path("/home/run/.hermes/auth.json"),
+            Path(HOME_MOUNT) / ".hermes/auth.json",
             (
-                Path("/home/run/.hermes/nous_auth.json"),
-                Path("/home/run/.hermes/shared/nous_auth.json"),
+                Path(HOME_MOUNT) / ".hermes/nous_auth.json",
+                Path(HOME_MOUNT) / ".hermes/shared/nous_auth.json",
             ),
         ),
         gui=True,

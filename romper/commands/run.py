@@ -1012,7 +1012,10 @@ def run(args: argparse.Namespace) -> int:
                         "invalid_credential", "device login is only available for Codex"
                     )
                 settings = read_host_settings(layout.settings, layout.trusted_uid)
-                agent = parse_agents_table(settings.get("runs")).get(args.agent)
+                agents = (
+                    parse_agents_table(settings["runs"]) if "runs" in settings else {}
+                )
+                agent = agents.get(args.agent)
                 if agent is None:
                     raise RunError("unknown_agent", "the run agent is not configured")
                 declared = credential_target(ADAPTERS[agent.worker], agent)
