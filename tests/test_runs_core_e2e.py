@@ -4167,6 +4167,15 @@ def _start_background_run(runs_env: LocalRunsEnv, prompt: str, *extra: str) -> s
     return run_id
 
 
+def _turn_reasons(shown: dict[str, object]) -> list[tuple[object, object]]:
+    """Each turn's state and why. A run carries no reason of its own, so this
+    is what names the code a run settled for."""
+    turns = shown.get("turns")
+    if not isinstance(turns, list):
+        return []
+    return [(turn.get("state"), turn.get("reason")) for turn in turns]
+
+
 def _wait_for_run_state(
     runs_env: LocalRunsEnv,
     run_id: str,
@@ -4182,7 +4191,7 @@ def _wait_for_run_state(
             return payload
         assert time.monotonic() < deadline, (
             f"run {run_id} stayed {payload.get('state')!r}, expected one of "
-            f"{sorted(states)}"
+            f"{sorted(states)}; its turns are {_turn_reasons(payload)}"
         )
         time.sleep(0.1)
 
