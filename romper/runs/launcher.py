@@ -42,7 +42,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from romper.runs import RunError, SandboxConfig, scopes
+from romper.runs import DISPLAY_UNAVAILABLE, RunError, SandboxConfig, scopes
 from romper.runs.egress import HELPER_FLAGS, WorkerEgress
 from romper.runs.layout import HOME_MOUNT, WORKTREE_MOUNT, RunsLayout, RunsMode
 
@@ -432,12 +432,10 @@ def display_cookie_fd(lease: DisplayLease) -> int:
             os.close(fd)
     except OSError:
         raise RunError(
-            "display_unavailable", "a display cookie could not be read"
+            DISPLAY_UNAVAILABLE, "a display cookie could not be read"
         ) from None
     if not cookie or len(cookie) > MAX_COOKIE_BYTES:
-        raise RunError(
-            "display_unavailable", "a display cookie is not one romper wrote"
-        )
+        raise RunError(DISPLAY_UNAVAILABLE, "a display cookie is not one romper wrote")
     return _memfd_holding(cookie, "romper-run-xauth")
 
 
@@ -518,7 +516,7 @@ def worker_argv(
     if display is not None:
         if cookie_fd is None:
             raise RunError(
-                "display_unavailable",
+                DISPLAY_UNAVAILABLE,
                 "a worker with a screen needs the cookie of the display it was given",
             )
         inner += display_argv(display, cookie_fd)

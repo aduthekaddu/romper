@@ -35,6 +35,9 @@ DEFAULT_GUI_SIZE = "1280x800"
 GUI_SIZE_RE = re.compile(r"[1-9][0-9]{2,3}x[1-9][0-9]{2,3}")
 # Why a run that asked for a screen is refused: this root gives none.
 GUI_UNAVAILABLE = "gui_unavailable"
+# Why a run that may have a screen gets none: the display did not come up as
+# romper's own, or it is no longer the one the run was given.
+DISPLAY_UNAVAILABLE = "display_unavailable"
 REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 # A cursor or a limit as a caller wrote it: ASCII digits, no sign, no spaces.

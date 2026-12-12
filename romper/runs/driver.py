@@ -18,6 +18,7 @@ from pathlib import Path
 from romper import display
 from romper.runs import (
     DEFAULT_TURN_TIMEOUT_MINUTES,
+    DISPLAY_UNAVAILABLE,
     GUI_UNAVAILABLE,
     GuiConfig,
     RepoConfig,
@@ -55,9 +56,6 @@ MAX_TURN_EVENTS = 5000
 # often that is asked. Xvfb with no desktop on it needs well under a second.
 DISPLAY_READY_SECONDS = 30.0
 DISPLAY_POLL_SECONDS = 0.05
-# Why a run that asked for a screen gets none: the display did not come up as
-# romper's own.
-DISPLAY_UNAVAILABLE = "display_unavailable"
 
 
 def display_manager() -> display.DisplayManager:
