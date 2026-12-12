@@ -2588,11 +2588,17 @@ def web_bytes(
     The file the bytes land in is made before the privileges are dropped and
     given to the account that fetches them: `mktemp -d` makes a directory only
     root may write in, and curl as the desktop account could not open a file
-    inside it. Root reads the file back, and the directory goes with it."""
+    inside it. Root reads the file back, and the directory goes with it. A
+    `mktemp` that fails ends the readback before it names any path."""
     text = host.sh(
         label,
-        "set +e\n"
+        # The directory is made with `set -e` still in force, so a `mktemp`
+        # that failed ends the script here. Under `set +e` it would leave
+        # `work` empty, and every path below would be the absolute path
+        # `/bytes`, which root would truncate, chown and chmod, following any
+        # symlink somebody had left at that name.
         "work=$(mktemp -d)\n"
+        "set +e\n"
         'printf "" > "$work/bytes"\n'
         f"chown {accounts['desktop_uid']}:{accounts['desktop_gid']} "
         '"$work/bytes"\n'

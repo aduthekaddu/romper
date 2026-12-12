@@ -1244,6 +1244,34 @@ def test_web_bytes_hashes_a_video_on_the_host_and_carries_none_of_it(
     }
 
 
+def test_web_bytes_touches_no_path_when_it_cannot_make_its_own_directory(
+    tmp_path: Path,
+) -> None:
+    """What the byte route's readback does when `mktemp -d` fails: it ends,
+    having named no path.
+
+    The rest of the script runs under `set +e`, so without this an empty
+    `work` would make every path below it the absolute path `/bytes`: root
+    would truncate it, chown it to the desktop account and chmod it, following
+    whatever symlink was left at that name. `mktemp`, `chown`, `chmod` and
+    `setpriv` here are shell functions in front of the real ones, so what runs
+    is the proof's own script and the fake `mktemp` is the only failure in
+    it."""
+    touched = tmp_path / "touched"
+    prelude = (
+        "mktemp() { return 1; }\n"
+        f'chown() {{ echo "chown $*" >> {touched}; }}\n'
+        f'chmod() {{ echo "chmod $*" >> {touched}; }}\n'
+        f'setpriv() {{ echo "setpriv $*" >> {touched}; }}\n'
+    )
+    host = LocalHost(tmp_path / "out", prelude=prelude)
+
+    with pytest.raises(HostError):
+        web_bytes(host, "web-bytes", ACCOUNTS, "/romper/recordings/x.mp4")
+
+    assert not touched.exists()
+
+
 def test_artifact_bytes_verdict_passes_the_bytes_the_row_names() -> None:
     assert artifact_bytes_verdict("200", DIGEST, DIGEST)[0] is True
 
