@@ -150,6 +150,8 @@ RUN_RESERVED_PORT = 8786
 # The Serve entry's HTTPS port. Tailscale listens on it, on the tailnet
 # addresses alone.
 RUN_PUBLISHED_PORT = 8445
+# The MCP service's own Serve port, which step 10 requires still answers.
+MCP_PUBLISHED_PORT = 8443
 # What the store's schema version is at 3E. The plan's section 7 step 2 says
 # 4, which was the version 3E's own chunks landed; the review round that
 # followed them added v5, the column that keeps a run's slot until its worker
@@ -1840,6 +1842,44 @@ def resume_verdict(resumed: dict[str, dict[str, object]]) -> tuple[bool, str]:
     )
 
 
+def _unread(value: object) -> bool:
+    """Whether a readback answered at all. An empty list, an empty mapping, a
+    marker a readback writes when it could not read, and a status curl never
+    got are each a field nothing was read from, and two of those compare
+    equal to each other: that is how a missing ledger or a stopped service
+    passes a comparison of before and after."""
+    if isinstance(value, dict):
+        return (
+            not value
+            or any(key in value for key in ("missing", "unreadable"))
+            or any(_unread(item) for item in value.values())
+        )
+    if isinstance(value, str):
+        return value in ("", "curl-failed", "no-tailnet-address", "not-loaded")
+    if isinstance(value, list):
+        return not value
+    return value is None
+
+
+def preserved_verdict(
+    before: dict[str, object], after: dict[str, object]
+) -> tuple[bool, str]:
+    """10. The host outside romper's runs is as the mode found it, and every
+    field of the comparison was read. Each pair is compared whole, so a unit
+    rewritten under its own name, a package installed, a Serve entry edited, a
+    firewall rule added and an endpoint that stopped answering are all
+    changes. A field neither readback could answer is a failure of its own,
+    because it compares equal to itself."""
+    keys = sorted(set(before) | set(after))
+    unread = sorted(
+        key for key in keys if _unread(before.get(key)) or _unread(after.get(key))
+    )
+    changed = sorted(key for key in keys if before.get(key) != after.get(key))
+    return (bool(keys) and not unread and not changed), (
+        f"compared={len(keys)} unread={unread} changed={changed}"
+    )
+
+
 def untouched_verdict(
     before: dict[str, object], after: dict[str, object]
 ) -> tuple[bool, str]:
@@ -1979,6 +2019,78 @@ except OSError as error:
 print(json.dumps(lines))
 """
 
+UNIT_DIGESTS = """
+import hashlib, json, os, stat
+out = {{}}
+root = {path!r}
+for name in sorted(os.listdir(root)):
+    path = os.path.join(root, name)
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode):
+        out[name] = "link:" + os.readlink(path)
+    elif stat.S_ISREG(info.st_mode):
+        with open(path, "rb") as handle:
+            out[name] = hashlib.sha256(handle.read()).hexdigest()
+    else:
+        out[name] = "dir" if stat.S_ISDIR(info.st_mode) else "other"
+print(json.dumps(out))
+"""
+
+UNIT_STATES = """
+import json, subprocess
+shown = subprocess.run(
+    [
+        "/usr/bin/systemctl",
+        "list-units",
+        "--all",
+        "--plain",
+        "--no-legend",
+        "--no-pager",
+    ],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+out = {}
+for line in shown.stdout.splitlines():
+    fields = line.split()
+    if len(fields) >= 3:
+        out[fields[0]] = fields[2]
+print(json.dumps(out))
+"""
+
+SERVE_STATUS = """
+import json, subprocess
+shown = subprocess.run(
+    ["/usr/bin/tailscale", "serve", "status", "--json"],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+try:
+    value = json.loads(shown.stdout)
+except ValueError:
+    value = {"unreadable": shown.returncode}
+print(json.dumps(value))
+"""
+
+# The tables this host enforces, without the counters a packet moves, so two
+# reads of one unchanged ruleset are one answer.
+FIREWALL_TABLES = """
+import json, subprocess
+shown = subprocess.run(
+    ["/usr/sbin/nft", "-j", "-s", "list", "ruleset"],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+try:
+    value = json.loads(shown.stdout)
+except ValueError:
+    value = {"unreadable": shown.returncode}
+print(json.dumps(value))
+"""
+
 INSTALLED_PACKAGES = """
 import json, subprocess
 shown = subprocess.run(
@@ -2038,13 +2150,80 @@ def usage_rows(host: Host, label: str, ids: list[str]) -> list[dict[str, object]
 
 
 def dir_names(host: Host, label: str, path: str) -> list[str]:
+    """What a directory holds. A directory this host does not have is a
+    failed readback and never an empty directory: an empty list would make
+    "nothing was there before and nothing is there now" a pass."""
     answer = host.py(label, DIR_NAMES.format(path=path))
-    return [str(name) for name in answer] if isinstance(answer, list) else []
+    if not isinstance(answer, list):
+        raise HostError(f"{path} could not be listed: {answer}")
+    return [str(name) for name in answer]
 
 
 def ledger_lines(host: Host, label: str, path: str) -> list[str]:
+    """The lines of one of romper's own ledgers. A ledger this host does not
+    have is a failed readback, for the same reason a missing directory is."""
     answer = host.py(label, LEDGER_LINES.format(path=path))
-    return [str(line) for line in answer] if isinstance(answer, list) else []
+    if not isinstance(answer, list):
+        raise HostError(f"{path} could not be read: {answer}")
+    return [str(line) for line in answer]
+
+
+def unit_digests(host: Host, label: str) -> dict[str, str]:
+    """Every name in romper's unit directory with the digest of its contents,
+    so a unit rewritten under its own name is a change this proof sees."""
+    answer = host.py(label, UNIT_DIGESTS.format(path=UNIT_DIR))
+    if not isinstance(answer, dict):
+        raise HostError(f"{UNIT_DIR} could not be read: {answer}")
+    return {str(name): str(digest) for name, digest in answer.items()}
+
+
+def unit_states(host: Host, label: str) -> dict[str, str]:
+    """The active state of every unit this host has loaded, in one call. A
+    unit is asked for by name through this rather than one `is-active` each,
+    because a template name ends the whole batch."""
+    answer = host.py(label, UNIT_STATES)
+    return (
+        {str(unit): str(state) for unit, state in answer.items()}
+        if isinstance(answer, dict)
+        else {}
+    )
+
+
+def serve_configuration(host: Host, label: str) -> object:
+    """What Tailscale serves for this host, as Tailscale reports it. The
+    record romper keeps of its own entry is read by its own check; this is
+    every entry, so an entry romper never owned is read here too."""
+    return host.py(label, SERVE_STATUS)
+
+
+def firewall_tables(host: Host, label: str) -> object:
+    """Every nftables table this host enforces."""
+    return host.py(label, FIREWALL_TABLES)
+
+
+def endpoint_codes(host: Host, label: str, addresses: list[str]) -> dict[str, str]:
+    """What the two tailnet doors answer a request that carries no bearer.
+    Both are HTTPS entries Tailscale serves on this host's tailnet addresses
+    alone, so the request goes to one of those addresses; the certificate is
+    not the claim here and the status line is."""
+    address = next((one for one in addresses if ":" not in one), "")
+    if not address:
+        return {"mcp": "no-tailnet-address", "runs": "no-tailnet-address"}
+    codes: dict[str, str] = {}
+    for name, port, path in (
+        ("mcp", MCP_PUBLISHED_PORT, "/"),
+        ("runs", RUN_PUBLISHED_PORT, "/v1/agents"),
+    ):
+        codes[name] = host.sh(
+            f"{label}-{name}",
+            "set +e\n"
+            "code=$(curl -sS -k --max-time 10 -o /dev/null "
+            f"-w '%{{http_code}}' https://{address}:{port}{path}) "
+            "|| code=curl-failed\n"
+            'printf "%s\\n" "$code"\n'
+            "exit 0\n",
+        ).strip()
+    return codes
 
 
 def installed_packages(host: Host, label: str) -> list[str]:
@@ -3199,20 +3378,36 @@ def check_3e_recovery(proof: Proof, fixtures: list[str]) -> None:
 
 
 def check_3e_preserved(proof: Proof, before: dict[str, object]) -> None:
-    """10. What the whole mode must leave exactly as it found it: the host's
-    listeners, the units romper installed, the packages it recorded, and the
-    desktop's own display."""
+    """10. What the whole mode must leave exactly as it found it."""
     proof.check(
-        "10: the host's listeners, units, packages and desktop are unchanged",
-        *untouched_verdict(before, _preserved(proof.host, "3e-after")),
+        "10: every unit, package, Serve entry, table and endpoint is unchanged",
+        *preserved_verdict(before, _preserved(proof.host, "3e-after")),
     )
 
 
 def _preserved(host: Host, label: str) -> dict[str, object]:
+    """The host outside romper's runs, read twice and compared whole: every
+    listening socket, the contents and the active state of every unit in
+    romper's unit directory, the packages installed and the packages romper
+    recorded as its own, the Serve configuration, the firewall's own tables,
+    what the two tailnet doors answer, and the desktop's display."""
+    units = unit_digests(host, f"{label}-units")
+    states = unit_states(host, f"{label}-unit-states")
     return {
         "listeners": listeners(host, f"{label}-listeners"),
-        "units": sorted(dir_names(host, f"{label}-units", UNIT_DIR)),
-        "packages": sorted(ledger_lines(host, f"{label}-packages", PACKAGE_LEDGER)),
+        "units": units,
+        "unit_states": {name: states.get(name, "not-loaded") for name in units},
+        "packages": sorted(installed_packages(host, f"{label}-dpkg")),
+        "recorded_packages": sorted(
+            ledger_lines(host, f"{label}-packages", PACKAGE_LEDGER)
+        ),
+        "serve": serve_configuration(host, f"{label}-serve"),
+        "firewall": firewall_tables(host, f"{label}-firewall"),
+        "endpoints": endpoint_codes(
+            host,
+            f"{label}-endpoints",
+            tailnet_addresses(host, f"{label}-tailnet"),
+        ),
         "desktop": desktop_state(host, f"{label}-desktop"),
     }
 

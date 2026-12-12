@@ -56,6 +56,7 @@ from runs_host_proof import (
     new_listeners,
     packages_verdict,
     peak_verdict,
+    preserved_verdict,
     probe_verdict,
     recovery_verdict,
     refusal_verdict,
@@ -1363,6 +1364,72 @@ def test_resume_verdict_fails_what_it_must_not_accept(
     resumed: dict[str, dict[str, object]],
 ) -> None:
     assert resume_verdict(resumed)[0] is False
+
+
+def preserved(**fields: object) -> dict[str, object]:
+    """One preservation snapshot, with the shapes each readback really
+    answers: digests and states per unit, package names, the Serve
+    configuration, the firewall's tables, two endpoint statuses and the
+    desktop's own display."""
+    return {
+        "listeners": ["tcp 127.0.0.1:8783", "tcp 100.64.0.1:8445"],
+        "units": {"romper-runs.service": "a" * 64},
+        "unit_states": {"romper-runs.service": "active"},
+        "packages": ["bubblewrap", "git"],
+        "recorded_packages": ["bubblewrap"],
+        "serve": {"TCP": {"8445": {"HTTPS": True}}},
+        "firewall": {"nftables": [{"table": {"family": "inet", "name": "romper"}}]},
+        "endpoints": {"mcp": "404", "runs": "401"},
+        "desktop": {
+            "record": {"display": ":77", "kind": "desktop"},
+            "socket": {"uid": 1000, "link": False},
+            "unit": "active",
+        },
+    } | fields
+
+
+def test_preserved_verdict_passes_a_host_nothing_of_the_mode_changed() -> None:
+    assert preserved_verdict(preserved(), preserved())[0] is True
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        # A unit romper installed was rewritten, or stopped, while the file
+        # names stayed the same.
+        (preserved(), preserved(units={"romper-runs.service": "b" * 64})),
+        (preserved(), preserved(unit_states={"romper-runs.service": "failed"})),
+        # A package appeared, a Serve entry changed, a firewall table changed,
+        # and an endpoint stopped answering what it answered.
+        (preserved(), preserved(packages=["bubblewrap", "git", "nmap"])),
+        (preserved(), preserved(serve={"TCP": {"8445": {"HTTPS": False}}})),
+        (preserved(), preserved(firewall={"nftables": []})),
+        (preserved(), preserved(endpoints={"mcp": "404", "runs": "503"})),
+        # A readback that could not read: both sides agree, and the field is
+        # unproven rather than unchanged.
+        (
+            preserved(recorded_packages=[]),
+            preserved(recorded_packages=[]),
+        ),
+        (
+            preserved(endpoints={"mcp": "404", "runs": "curl-failed"}),
+            preserved(endpoints={"mcp": "404", "runs": "curl-failed"}),
+        ),
+        (
+            preserved(serve={"unreadable": 1}),
+            preserved(serve={"unreadable": 1}),
+        ),
+        (
+            preserved(desktop={"record": {"unreadable": "FileNotFoundError"}}),
+            preserved(desktop={"record": {"unreadable": "FileNotFoundError"}}),
+        ),
+        ({}, {}),
+    ],
+)
+def test_preserved_verdict_fails_what_it_must_not_accept(
+    before: dict[str, object], after: dict[str, object]
+) -> None:
+    assert preserved_verdict(before, after)[0] is False
 
 
 def test_untouched_verdict_reads_every_field_it_was_given() -> None:
