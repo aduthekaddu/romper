@@ -16,11 +16,15 @@ from pathlib import Path
 import pytest
 from runs_host_proof import (
     ADAPTER_KEYS,
+    AGENT_LIMIT,
     BLOCKED,
+    DRAINED,
     EGRESS_REACHED,
     EGRESS_TARGETS,
     FAIL,
+    GLOBAL_LIMIT,
     INTERRUPT_CLAIMS,
+    LIVE,
     LOCK_TAKEN,
     LOCK_TARGET,
     MCP_PUBLISHED_PORT,
@@ -38,7 +42,9 @@ from runs_host_proof import (
     RUNS_DIR,
     RUNS_PACKAGES,
     SERVICE,
+    SYSTEM_CGROUP,
     UNIT_DIR,
+    UNREAD,
     USERNS_REFUSED,
     USERNS_TARGET,
     VERDICTS,
@@ -57,12 +63,16 @@ from runs_host_proof import (
     artifact_file_verdict,
     artifacts_dir_verdict,
     burst_verdict,
+    check_3e_concurrency,
+    check_3e_real_adapter,
     check_3e_recovery,
     check_restart_and_crash,
+    check_slice3e,
     control_choice,
     display_record_verdict,
     display_released_verdict,
     distinct_workspaces_verdict,
+    drain_state,
     egress_verdict,
     endpoint_codes,
     finish_proof_runs,
@@ -86,9 +96,12 @@ from runs_host_proof import (
     same_rows_verdict,
     serve_record_verdict,
     service_listener_verdict,
+    slot_overlap,
     split_cli_output,
+    steer_verdict,
     stop_verdict,
     unit_digests,
+    unit_drain,
     unit_recorded_verdict,
     unit_snapshot,
     untouched_verdict,
@@ -1244,6 +1257,34 @@ def test_web_bytes_hashes_a_video_on_the_host_and_carries_none_of_it(
     }
 
 
+def test_web_bytes_touches_no_path_when_it_cannot_make_its_own_directory(
+    tmp_path: Path,
+) -> None:
+    """What the byte route's readback does when `mktemp -d` fails: it ends,
+    having named no path.
+
+    The rest of the script runs under `set +e`, so without this an empty
+    `work` would make every path below it the absolute path `/bytes`: root
+    would truncate it, chown it to the desktop account and chmod it, following
+    whatever symlink was left at that name. `mktemp`, `chown`, `chmod` and
+    `setpriv` here are shell functions in front of the real ones, so what runs
+    is the proof's own script and the fake `mktemp` is the only failure in
+    it."""
+    touched = tmp_path / "touched"
+    prelude = (
+        "mktemp() { return 1; }\n"
+        f'chown() {{ echo "chown $*" >> {touched}; }}\n'
+        f'chmod() {{ echo "chmod $*" >> {touched}; }}\n'
+        f'setpriv() {{ echo "setpriv $*" >> {touched}; }}\n'
+    )
+    host = LocalHost(tmp_path / "out", prelude=prelude)
+
+    with pytest.raises(HostError):
+        web_bytes(host, "web-bytes", ACCOUNTS, "/romper/recordings/x.mp4")
+
+    assert not touched.exists()
+
+
 def test_artifact_bytes_verdict_passes_the_bytes_the_row_names() -> None:
     assert artifact_bytes_verdict("200", DIGEST, DIGEST)[0] is True
 
@@ -1421,6 +1462,9 @@ RUN_ROW = {
     "display": None,
     "display_generation": None,
     "worktree": "/var/lib/romper/runs/a/worktree",
+    "worker_held": 0,
+    "started_at": "2026-12-12T10:00:00+00:00",
+    "finished_at": None,
 }
 
 
@@ -1569,6 +1613,10 @@ def test_the_run_row_readback_answers_every_field_a_3e_check_reads(
         row = dict(conn.execute(RUN_ROW_SQL).fetchone())
     assert row["worktree"] == worktree
     assert row["state"] == "queued"
+    # The cleanup reads `worker_held`, and the limit claim reads the two
+    # timestamps that bound a worker's life. A queued run has neither yet.
+    assert row["worker_held"] == 0
+    assert (row["started_at"], row["finished_at"]) == (None, None)
     for field in ("run_id", "repo", "agent", "snapshot_status", "gui", "display"):
         assert field in row
 
@@ -1623,6 +1671,7 @@ def test_a_run_that_would_not_stop_keeps_its_directory(
             # `a` settles; `b`'s worker is still running, so it never does.
             "3e-cleanup-stop-settled-0": cli_answer({"state": "interrupted"}),
             "3e-cleanup-stop-settled-1": cli_answer({"state": "running"}),
+            "3e-cleanup-held": json.dumps(rows),
             "3e-cleanup-remove": "",
             "3e-cleanup-left": json.dumps({f"{RUNS_DIR}/a": {"missing": 2}}),
         },
@@ -1646,6 +1695,50 @@ def test_a_run_that_would_not_stop_keeps_its_directory(
     assert "unsettled=['b']" in details[stopped]
 
 
+def test_a_settled_run_whose_row_still_holds_its_worker_keeps_its_directory(
+    tmp_path: Path,
+) -> None:
+    """The same rule for the run the stops cannot catch: `worker_held` says
+    nothing proved this run's worker gone, and a run settles with it set when
+    its scope would not drain (`romper/runs/store.py` `SLOT_HELD_SQL`). Both
+    runs here are in a terminal state, so neither is one to stop, and `a`'s
+    row still holds its worker.
+
+    The rows are read again after the stops, because a stop that could not
+    prove the worker gone is what sets the flag on a row that has settled."""
+    rows = {
+        "a": {**RUN_ROW, "run_id": "a", "state": "failed", "worker_held": 1},
+        "b": {**RUN_ROW, "run_id": "b", "state": "completed"},
+    }
+    host = AnsweringHost(
+        tmp_path / "out",
+        {
+            "3e-cleanup-rows": json.dumps(rows),
+            "3e-cleanup-held": json.dumps(rows),
+            "3e-cleanup-remove": "",
+            "3e-cleanup-left": json.dumps({f"{RUNS_DIR}/b": {"missing": 2}}),
+        },
+    )
+    proof = Proof(host)
+    proof.created("a")
+    proof.created("b")
+
+    finish_proof_runs(proof)
+
+    # Nothing was stopped: a terminal run is nothing to stop.
+    assert "3e-cleanup-stop-0" not in host.labels
+    removal = next(
+        script for label, script in host.scripts if label == "3e-cleanup-remove"
+    )
+    assert f"{RUNS_DIR}/b" in removal
+    assert f"{RUNS_DIR}/a" not in removal
+    name, verdict, detail = proof.results[-1]
+    assert name == "12: every run directory this proof made is removed"
+    assert verdict == FAIL
+    assert f"worker_held=['{RUNS_DIR}/a']" in detail
+    assert f"kept_live=['{RUNS_DIR}/a']" in detail
+
+
 REVISION = "c" * 40
 
 
@@ -1660,12 +1753,69 @@ def git_refs(fsck: str = "fsck-clean", revision: str = REVISION) -> dict[str, ob
     }
 
 
+def drain(
+    load: str = "not-found",
+    active: str = "inactive",
+    cgroup: str = "cgroup-gone",
+) -> dict[str, str]:
+    """One unit's drainage readback, as `unit_drain` parses it. The default is
+    what a transient scope leaves when its worker is gone: systemd holds no
+    unit under the name and the cgroup went with it."""
+    return {"load": load, "active": active, "cgroup": cgroup}
+
+
+# A unit still loaded whose cgroup holds nothing, which is also a drain, and
+# the same unit with a process still in it.
+EMPTY_UNIT = drain(load="loaded", cgroup="populated 0 frozen 0 ")
+BUSY_UNIT = drain(load="loaded", active="active", cgroup="populated 1 frozen 0 ")
+
+
+@pytest.mark.parametrize(
+    ("answer", "state"),
+    [
+        (drain(), DRAINED),
+        (EMPTY_UNIT, DRAINED),
+        (BUSY_UNIT, LIVE),
+        # A unit that is still being signalled holds its processes until it
+        # has finished, and `systemctl is-active` calls neither of these
+        # `active`, which is how both read as drained before.
+        (
+            drain(load="loaded", active="deactivating", cgroup="populated 1 frozen 0 "),
+            LIVE,
+        ),
+        (
+            drain(load="loaded", active="reloading", cgroup="populated 0 frozen 0 "),
+            LIVE,
+        ),
+        (drain(load="loaded", active="failed", cgroup="populated 0 frozen 0 "), LIVE),
+        (
+            drain(load="loaded", active="activating", cgroup="populated 0 frozen 0 "),
+            LIVE,
+        ),
+        # A name systemd holds no unit for whose cgroup still has a process in
+        # it: the unit is gone and the worker is not.
+        (drain(cgroup="populated 1 frozen 0 "), LIVE),
+        # Answers nothing was read from: no answer at all, a state systemd
+        # does not print, and a cgroup line that is neither count.
+        ({}, UNREAD),
+        (drain(load="unreadable"), UNREAD),
+        (drain(load="loaded", active="no unit"), UNREAD),
+        (drain(load="loaded", active="inactive", cgroup=""), UNREAD),
+        (drain(load="loaded", active="inactive", cgroup="cat: no such file"), UNREAD),
+    ],
+)
+def test_drain_state_reads_a_drain_as_a_unit_with_no_process_left(
+    answer: dict[str, str], state: str
+) -> None:
+    assert drain_state(answer) == state
+
+
 def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
     states = {"a": "interrupted", "b": "interrupted"}
     assert (
         recovery_verdict(
             states,
-            {"a": "inactive", "b": "failed"},
+            {"a": drain(), "b": EMPTY_UNIT},
             {"a": git_refs(), "b": git_refs()},
         )[0]
         is True
@@ -1678,12 +1828,12 @@ def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
         # A run the restart left running, or settled some other way.
         (
             {"a": "interrupted", "b": "running"},
-            {"a": "inactive", "b": "inactive"},
+            {"a": drain(), "b": drain()},
             {"a": git_refs(), "b": git_refs()},
         ),
         (
             {"a": "interrupted", "b": "completed"},
-            {"a": "inactive", "b": "inactive"},
+            {"a": drain(), "b": drain()},
             {"a": git_refs(), "b": git_refs()},
         ),
         # A store git itself could not verify, and one whose latest ref is no
@@ -1691,24 +1841,33 @@ def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
         # here: the store is.
         (
             {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive", "b": "inactive"},
+            {"a": drain(), "b": drain()},
             {"a": git_refs(), "b": git_refs(fsck="3e-recovery-snapshot-1 exited 128")},
         ),
         (
             {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive", "b": "inactive"},
+            {"a": drain(), "b": drain()},
             {"a": git_refs(), "b": git_refs(revision="")},
         ),
         # A store that was never read for one of the runs.
         (
             {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive", "b": "inactive"},
+            {"a": drain(), "b": drain()},
             {"a": git_refs()},
         ),
-        # A scope still alive, which is a worker the restart did not drain.
+        # A scope that still holds a process, and one that is still being
+        # signalled: neither is a worker the restart drained.
         (
             {"a": "interrupted", "b": "interrupted"},
-            {"a": "active", "b": "inactive"},
+            {"a": BUSY_UNIT, "b": drain()},
+            {"a": git_refs(), "b": git_refs()},
+        ),
+        (
+            {"a": "interrupted", "b": "interrupted"},
+            {
+                "a": drain(load="loaded", active="deactivating", cgroup="populated 1 "),
+                "b": drain(),
+            },
             {"a": git_refs(), "b": git_refs()},
         ),
         # A drainage nothing was read of: no scope map at all, one run's scope
@@ -1723,17 +1882,17 @@ def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
         ),
         (
             {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive"},
+            {"a": drain()},
             {"a": git_refs(), "b": git_refs()},
         ),
         (
             {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive", "b": ""},
+            {"a": drain(), "b": {}},
             {"a": git_refs(), "b": git_refs()},
         ),
         (
             {"a": "interrupted", "b": "interrupted"},
-            {"a": "inactive", "b": "no unit"},
+            {"a": drain(), "b": drain(load="loaded", active="no unit")},
             {"a": git_refs(), "b": git_refs()},
         ),
         ({}, {}, {}),
@@ -1741,10 +1900,296 @@ def test_recovery_verdict_passes_a_restart_that_settled_everything() -> None:
 )
 def test_recovery_verdict_fails_what_it_must_not_accept(
     states: dict[str, str],
-    scopes: dict[str, str],
+    scopes: dict[str, dict[str, str]],
     snapshots: dict[str, dict[str, object]],
 ) -> None:
     assert recovery_verdict(states, scopes, snapshots)[0] is False
+
+
+BURST_RUNS_IDS = ("run-a", "run-b", "run-c")
+LIMIT_CLAIM = "6: no more runs held a slot than the limit allows"
+PAIR_RUNS = ("pair-0", "pair-1", "pair-2")
+# The drainage readback's answer for a scope whose worker is gone, and for one
+# that is still being signalled and still holds a process.
+DRAINED_SCOPE = "LoadState=not-found ActiveState=inactive \ncgroup-gone\n"
+LEAVING_SCOPE = "LoadState=loaded ActiveState=deactivating \npopulated 1 frozen 0 \n"
+
+
+def burst_spans(**lives: dict[str, object]) -> dict[str, dict[str, object]]:
+    """The rows the limit claim is computed from: both runs that hold a slot
+    started a second apart and neither has ended, and the run that waits for
+    one has no worker yet. Each keyword edits one of those rows, or adds a row
+    of its own, which is how a run of somebody else's joins the window."""
+    rows = {
+        "run-a": {**RUN_ROW, "run_id": "run-a"},
+        "run-b": {
+            **RUN_ROW,
+            "run_id": "run-b",
+            "started_at": "2026-12-12T10:00:01+00:00",
+        },
+        "run-c": {**RUN_ROW, "run_id": "run-c", "state": "queued", "started_at": None},
+    }
+    for run, life in lives.items():
+        rows[run] = {**rows.get(run, {**RUN_ROW, "run_id": run}), **life}
+    return rows
+
+
+class BurstHost(Host):
+    """The host step 6 drives, answering by the label of each call and by the
+    run id the script names. Two runs of the burst hold a slot and the third
+    waits on the global limit; `scoped` says which runs have a turn that names
+    a scope unit, and `drains` is the drainage answer for each of them."""
+
+    def __init__(
+        self,
+        out: Path,
+        *,
+        scoped: tuple[str, ...] = BURST_RUNS_IDS,
+        drains: dict[str, str] | None = None,
+        spans: dict[str, dict[str, object]] | None = None,
+    ) -> None:
+        super().__init__(None, out)
+        self.scripts: list[tuple[str, str]] = []
+        self.scoped = scoped
+        self.drains = drains or {}
+        self.spans = spans if spans is not None else burst_spans()
+
+    @property
+    def labels(self) -> list[str]:
+        return [label for label, _ in self.scripts]
+
+    def _named(self, script: str) -> str:
+        return next((run for run in (*BURST_RUNS_IDS, *PAIR_RUNS) if run in script), "")
+
+    def _turns(self, run: str) -> str:
+        scope = f"romper-run-{run}-1.scope" if run in self.scoped else None
+        return json.dumps([{"state": "running", "scope_unit": scope}])
+
+    def _run(self, label: str, interpreter: str, script: str) -> str:
+        self.scripts.append((label, script))
+        named = self._named(script)
+        if label in [f"3e-burst-fixture-{one}" for one in "abc"]:
+            return cli_answer({"run_id": f"run-{label[-1]}", "state": "queued"})
+        if label in [f"3e-agent-limit-{index}" for index in range(3)]:
+            return cli_answer({"run_id": f"pair-{label[-1]}", "state": "queued"})
+        if label == "3e-burst-rows":
+            return json.dumps(
+                {
+                    run: {**RUN_ROW, "run_id": run, "state": state}
+                    for run, state in zip(
+                        BURST_RUNS_IDS, ("running", "running", "queued"), strict=True
+                    )
+                }
+            )
+        if label == "3e-agent-limit-rows":
+            return json.dumps(
+                {
+                    run: {**RUN_ROW, "run_id": run, "state": state}
+                    for run, state in zip(
+                        PAIR_RUNS, ("running", "queued", "running"), strict=True
+                    )
+                }
+            )
+        if label == "3e-burst-spans":
+            return json.dumps(self.spans)
+        if label in ("3e-burst-show", "3e-agent-limit-show"):
+            waiting = named in ("run-c", "pair-1")
+            limit = GLOBAL_LIMIT if named == "run-c" else AGENT_LIMIT
+            return cli_answer({"queue": {"blocked_by": limit if waiting else None}})
+        if label.startswith("3e-burst-store-"):
+            run = label.removeprefix("3e-burst-store-")
+            return json.dumps({f"{RUNS_DIR}/{run}/snapshots.git": {"uid": 0}})
+        if label.startswith(("3e-burst-turns-", "3e-burst-scope-")):
+            return self._turns(label.split("-", 3)[3])
+        if label.startswith("3e-burst-drain-"):
+            return self.drains.get(label.removeprefix("3e-burst-drain-"), DRAINED_SCOPE)
+        if "-stop-settled-" in label or label.startswith("3e-burst-queued-"):
+            return cli_answer({"state": "completed", "snapshot_status": "verified"})
+        if "-stop-" in label:
+            return cli_answer({"run_id": named, "state": "stopping"})
+        if label == "3e-unrelated":
+            return "active\n"
+        raise AssertionError(f"the step asked the host for {label!r}")
+
+
+def test_slot_overlap_counts_only_the_workers_inside_the_window() -> None:
+    """Which rows the count is over: this step's own workers, and any other
+    worker whose life meets the window they span. A run that ended before the
+    window and one that started after it are no part of this claim, and a run
+    of somebody else's inside it counts like any other."""
+    ended = {"state": "completed", "finished_at": "2026-12-12T10:00:05+00:00"}
+    ours = burst_spans(
+        **{
+            "run-a": ended,
+            "run-b": {**ended, "finished_at": "2026-12-12T10:00:06+00:00"},
+        }
+    )
+    mine = list(BURST_RUNS_IDS)
+    assert slot_overlap(ours, mine) == (2, "workers=2 window_open=False")
+    outside = ours | {
+        "before": {
+            **RUN_ROW,
+            "run_id": "before",
+            "state": "completed",
+            "started_at": "2026-12-12T09:00:00+00:00",
+            "finished_at": "2026-12-12T09:30:00+00:00",
+        },
+        "after": {
+            **RUN_ROW,
+            "run_id": "after",
+            "state": "completed",
+            "started_at": "2026-12-12T11:00:00+00:00",
+            "finished_at": "2026-12-12T11:30:00+00:00",
+        },
+    }
+    assert slot_overlap(outside, mine)[0] == 2
+    # One run of somebody else's, alive while both of ours were.
+    theirs = ours | {
+        "theirs": {
+            **RUN_ROW,
+            "run_id": "theirs",
+            "state": "running",
+            "started_at": "2026-12-12T10:00:02+00:00",
+        }
+    }
+    assert slot_overlap(theirs, mine)[0] == 3
+
+
+def test_the_burst_step_drains_the_scope_of_every_run_it_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 6 driven end to end. The claim that every scope of a stopped run is
+    gone is read for all three runs the burst started, the run that waited for
+    a slot included, and each answer has to say the unit holds no process."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    host = BurstHost(tmp_path / "out")
+    proof = Proof(host)
+
+    check_3e_concurrency(proof, [f"fixture-{one}" for one in "abc"], "other.scope")
+
+    drained = "6: every scope of a stopped run is gone"
+    asked = [label for label in host.labels if label.startswith("3e-burst-drain-")]
+    assert sorted(asked) == [f"3e-burst-drain-{run}" for run in BURST_RUNS_IDS]
+    results = {name: (verdict, detail) for name, verdict, detail in proof.results}
+    assert results[drained] == (PASS, "units=3 unread=[] live=[]")
+    # The limit claim is computed from the rows' own timestamps, and nothing
+    # samples the slots while the burst runs.
+    assert "3e-burst-spans" in host.labels
+    assert not [label for label in host.labels if label.endswith("-slots")]
+    assert results[LIMIT_CLAIM] == (PASS, "peak=2 limit=2 workers=2 window_open=True")
+
+
+@pytest.mark.parametrize(
+    ("lives", "verdict", "detail"),
+    [
+        # A third worker alive inside the window, which is the limit not
+        # holding. A sample taken before it started and another after it ended
+        # would miss it, and no sample can prove there was no such moment.
+        (
+            {"run-c": {"state": "running", "started_at": "2026-12-12T10:00:02+00:00"}},
+            FAIL,
+            "peak=3 limit=2",
+        ),
+        # A worker the store does not bound: one of this step's own rows holds
+        # a slot and nothing says since when, so the count over the window
+        # cannot be read.
+        (
+            {"run-a": {"worker_held": 1, "started_at": None}},
+            BLOCKED,
+            "runs=3 with a worker life the store bounds=1",
+        ),
+        # The same for a run of somebody else's, which counts against the
+        # limit like any other.
+        (
+            {"other": {"state": "running", "worker_held": 1, "started_at": None}},
+            BLOCKED,
+            "the store bounds no worker life for ['other']",
+        ),
+        # Neither of the two runs that held a slot has a start the store
+        # names, so the window itself cannot be placed.
+        (
+            {
+                "run-a": {"state": "completed", "started_at": None},
+                "run-b": {"state": "completed", "started_at": None},
+            },
+            BLOCKED,
+            "with a worker life the store bounds=0",
+        ),
+    ],
+)
+def test_the_burst_step_computes_the_peak_it_claims(
+    lives: dict[str, dict[str, object]],
+    verdict: str,
+    detail: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The claim that no more runs held a slot than the limit allows, read out
+    of the store's own start and end timestamps over the window this step's
+    runs span."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    host = BurstHost(tmp_path / "out", spans=burst_spans(**lives))
+    proof = Proof(host)
+
+    check_3e_concurrency(proof, [f"fixture-{one}" for one in "abc"], "other.scope")
+
+    results = {name: (answer, shown) for name, answer, shown in proof.results}
+    assert results[LIMIT_CLAIM][0] == verdict
+    assert detail in results[LIMIT_CLAIM][1]
+
+
+@pytest.mark.parametrize(
+    ("scoped", "drains", "unproven"),
+    [
+        # The run that waited for a slot ran a turn like the other two, and its
+        # scope was read for neither a name nor a drain: before this the step
+        # asked only about the runs that held a slot when it read the store, so
+        # this run's worker was never read of at all.
+        (("run-a", "run-b"), {}, "unread=['run-c']"),
+        # A scope still being signalled, which `systemctl is-active` calls
+        # neither `active` nor gone.
+        (BURST_RUNS_IDS, {"run-c": LEAVING_SCOPE}, "live=['run-c']"),
+    ],
+)
+def test_the_burst_step_fails_a_scope_it_could_not_prove_drained(
+    scoped: tuple[str, ...],
+    drains: dict[str, str],
+    unproven: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    host = BurstHost(tmp_path / "out", scoped=scoped, drains=drains)
+    proof = Proof(host)
+
+    check_3e_concurrency(proof, [f"fixture-{one}" for one in "abc"], "other.scope")
+
+    drained = "6: every scope of a stopped run is gone"
+    results = {name: (verdict, detail) for name, verdict, detail in proof.results}
+    assert results[drained][0] == FAIL
+    assert unproven in results[drained][1]
+
+
+def test_the_drainage_readback_asks_systemd_and_the_cgroup(tmp_path: Path) -> None:
+    """What one drainage answer is read from: the unit's own two states and the
+    cgroup of that name. `systemctl is-active` alone cannot say a scope is
+    empty, so a readback that asks it alone is one this claim may not use."""
+    host = BurstHost(tmp_path / "out")
+    unit = "romper-run-run-a-1.scope"
+
+    answer = unit_drain(host, "3e-burst-drain-run-a", unit)
+
+    script = host.scripts[-1][1]
+    assert f"systemctl show -p LoadState,ActiveState {unit}" in script
+    assert f"{SYSTEM_CGROUP}/{unit}/cgroup.events" in script
+    assert answer == {
+        "load": "not-found",
+        "active": "inactive",
+        "cgroup": "cgroup-gone",
+    }
+    # A scope no turn named is not asked after at all.
+    assert unit_drain(host, "3e-burst-drain-none", "") == {}
+    assert len(host.scripts) == 1
 
 
 # Where the desktop's own X server puts its socket, as the step reads it back.
@@ -1755,6 +2200,10 @@ class RecoveryHost(Host):
     """The host step 9 drives, answering by the label of each call. `scoped`
     says which runs have a turn that names a scope unit, which is what the
     drainage readback can be read of."""
+
+    # What the drainage readback prints for a scope whose worker is gone:
+    # systemd holds no unit under the name, and the cgroup went with it.
+    drained = "LoadState=not-found ActiveState=inactive \ncgroup-gone\n"
 
     def __init__(self, out: Path, *, scoped: tuple[str, ...]) -> None:
         super().__init__(None, out)
@@ -1789,11 +2238,11 @@ class RecoveryHost(Host):
         if label.startswith("3e-recovery-snapshot"):
             return f"{'d' * 40}\n{REVISION}\n{'e' * 40}\nfixture-partial.txt \nfsck-clean\n"
         if label.startswith("3e-recovery-scope"):
-            return "inactive\n"
+            return self.drained
         if label.startswith("3e-recovery-artifacts"):
             return json.dumps([{"unit": "romper-record-x.service", "state": "failed"}])
         if label.startswith("3e-recovery-recorder"):
-            return "inactive\n"
+            return self.drained
         if label.startswith("3e-recovery-desktop"):
             if label.endswith("-record"):
                 return json.dumps({"display": ":77", "kind": "desktop"})
@@ -1839,7 +2288,7 @@ def test_the_restart_step_reads_a_scope_back_for_every_run_it_left_live(
     verdicts = {name: verdict for name, verdict, _ in proof.results}
     assert verdicts[RECOVERY_CLAIMS[0]] == PASS
     details = {name: detail for name, _, detail in proof.results}
-    assert "unread_scopes=[]" in details[RECOVERY_CLAIMS[0]]
+    assert "unread=[] live=[]" in details[RECOVERY_CLAIMS[0]]
 
 
 def test_the_restart_step_fails_a_run_whose_scope_it_could_not_read(
@@ -1861,7 +2310,32 @@ def test_the_restart_step_fails_a_run_whose_scope_it_could_not_read(
     verdicts = {name: verdict for name, verdict, _ in proof.results}
     details = {name: detail for name, _, detail in proof.results}
     assert verdicts[RECOVERY_CLAIMS[0]] == FAIL
-    assert "unread_scopes=['b']" in details[RECOVERY_CLAIMS[0]]
+    assert "unread=['b']" in details[RECOVERY_CLAIMS[0]]
+
+
+def test_the_restart_claims_say_what_the_operators_flag_covers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What both lines of step 9 say about the flag. A restart settles every
+    active run on the host, and a read of the store cannot close the window
+    between the read and the restart, so the flag is the operator's word that
+    no other client creates runs while this proof runs. Excluding one needs a
+    maintenance state the run service does not have, which is issue #105, so
+    the BLOCKED line without the flag and the proved line with it both carry
+    that, where the person reading --out sees it."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    refused = Proof(AnsweringHost(tmp_path / "refused", {}))
+    check_3e_recovery(refused, ["fixture-a", "fixture-b"], restart_allowed=False)
+
+    allowed = Proof(RecoveryHost(tmp_path / "allowed", scoped=("a", "b")))
+    check_3e_recovery(allowed, ["fixture-a", "fixture-b"], restart_allowed=True)
+
+    blocked = {name: detail for name, _, detail in refused.results}
+    proved = {name: detail for name, _, detail in allowed.results}
+    for detail in (blocked[RECOVERY_CLAIMS[0]], proved[RECOVERY_CLAIMS[0]]):
+        assert "no other client creates runs" in detail
+        assert "#105" in detail
+    assert RESTART_FLAG in blocked[RECOVERY_CLAIMS[0]]
 
 
 def resumed_run(**fields: object) -> dict[str, object]:
@@ -2116,6 +2590,141 @@ def test_version_verdict_reads_only_the_build_the_catalog_pins(
     assert version_verdict(shown, pinned)[0] is passed
 
 
+def steer_row(state: str, seq: int = 1) -> dict[str, object]:
+    """One steer as the store holds it, with the columns the readback selects."""
+    return {
+        "seq": seq,
+        "turn_id": 1,
+        "state": state,
+        "settled_at": "2026-12-12T10:00:03+00:00",
+    }
+
+
+def test_steer_verdict_reads_a_steer_the_worker_answered() -> None:
+    assert steer_verdict(0, [steer_row("delivered")], "completed")[0] is True
+
+
+@pytest.mark.parametrize(
+    ("code", "rows", "state"),
+    [
+        # The service refused the steer.
+        (1, [steer_row("delivered")], "completed"),
+        # A steer the worker never answered, and one it refused. Each leaves a
+        # turn that ends by itself, which is what the old check read as a
+        # steer taking effect.
+        (0, [steer_row("pending")], "completed"),
+        (0, [steer_row("sent")], "completed"),
+        (0, [steer_row("rejected")], "completed"),
+        # The service accepted a steer the store holds nothing for.
+        (0, [], "completed"),
+        # A run that never settled.
+        (0, [steer_row("delivered")], "running"),
+    ],
+)
+def test_steer_verdict_fails_what_it_must_not_accept(
+    code: int, rows: list[dict[str, object]], state: str
+) -> None:
+    assert steer_verdict(code, rows, state)[0] is False
+
+
+class AdapterHost(Host):
+    """The host steps 3 and 4 drive for one real CLI. `steers` is what the
+    store holds for the run the steer was sent to."""
+
+    def __init__(self, out: Path, *, steers: list[dict[str, object]]) -> None:
+        super().__init__(None, out)
+        self.scripts: list[tuple[str, str]] = []
+        self.steers = steers
+
+    @property
+    def labels(self) -> list[str]:
+        return [label for label, _ in self.scripts]
+
+    def _run(self, label: str, interpreter: str, script: str) -> str:
+        self.scripts.append((label, script))
+        if label == "3e-measure-codex":
+            return f"codex 1.2.3\n{VERSION_MARKER}codex-cli 1.2.3\n"
+        if label == "3e-real-create-codex":
+            return cli_answer(
+                {
+                    "run_id": "real-1",
+                    "state": "completed",
+                    "snapshot_status": "verified",
+                }
+            )
+        if label == "3e-real-resume-codex":
+            return cli_answer({"run_id": "real-1", "state": "completed"})
+        if label == "3e-real-snapshot-codex":
+            return (
+                f"{'d' * 40}\n{REVISION}\n{'e' * 40}\nROMPER_PROOF.txt \nfsck-clean\n"
+            )
+        if label == "3e-real-resumed-codex":
+            return (
+                f"{'d' * 40}\n{'f' * 40}\n{'e' * 40}\nROMPER_PROOF.txt \nfsck-clean\n"
+            )
+        if label == "3e-real-turn-codex":
+            return cli_answer({"run_id": "real-2", "state": "running"})
+        if label == "3e-real-steer-codex":
+            return cli_answer({"run_id": "real-2", "steer": 1})
+        if label == "3e-real-steered-codex":
+            return cli_answer({"state": "completed"})
+        if label == "3e-real-steers-codex":
+            return json.dumps(self.steers)
+        if label == "3e-real-turns-codex":
+            return json.dumps([{"seq": 1}, {"seq": 2}])
+        if label == "3e-real-usage-codex":
+            return json.dumps([])
+        raise AssertionError(f"the step asked the host for {label!r}")
+
+
+@pytest.mark.parametrize(
+    ("steers", "verdict"),
+    [
+        ([steer_row("delivered")], PASS),
+        # The steer the service accepted is still pending: the worker never
+        # answered it, and the turn completed anyway.
+        ([steer_row("pending")], FAIL),
+    ],
+)
+def test_the_real_adapter_step_reads_its_steer_back_from_the_store(
+    steers: list[dict[str, object]],
+    verdict: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Steps 3 and 4 driven end to end for one CLI that steers. The steer claim
+    is read from the store's own steer row, so a steer the service accepted
+    and a turn that ended are not enough for it to pass."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(
+        "runs_host_proof.catalog_pin",
+        lambda key: {"version": "codex-cli 1.2.3", "command": "codex"},
+    )
+    host = AdapterHost(tmp_path / "out", steers=steers)
+    proof = Proof(host)
+    listed = {
+        "agents": [
+            {
+                "agent": "codex",
+                "worker": "codex",
+                "status": "ready",
+                "capabilities": {"steer": "turn", "usage": "none"},
+            }
+        ]
+    }
+
+    check_3e_real_adapter(proof, "codex", listed)
+
+    assert "3e-real-steers-codex" in host.labels
+    claim = "4: codex answers a steer or an interrupt"
+    results = {name: (answer, shown) for name, answer, shown in proof.results}
+    assert results[claim][0] == verdict
+    assert (
+        f"delivered={sum(1 for row in steers if row['state'] == 'delivered')}"
+        in (results[claim][1])
+    )
+
+
 def usage_row(event_id: str) -> dict[str, object]:
     """One ledger row, with the columns the usage readback selects."""
     return {
@@ -2219,6 +2828,97 @@ def test_the_whole_run_ends_in_one_verdict_word(
         "BLOCKED  a claim this host could not answer\n"
         f"verdict: {'INCONCLUSIVE' if verdict else 'FAIL'}\n"
     )
+
+
+def test_the_real_adapter_variable_is_a_catalog_key_or_a_usage_error(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What `ROMPER_RUNS_REAL_ADAPTER` may hold. Its value becomes part of the
+    name of five checks, and every check name is printed, so a value that is
+    not an adapter this proof can measure ends the run before it reads the
+    host, and neither the message nor the output holds any part of it. An
+    adapter the catalog pins reaches steps 3 and 4 as it always did."""
+    monkeypatch.setattr(Host, "py", lambda self, label, script: {"root_uid": 0})
+    driven: list[object] = []
+
+    def one_step(proof: Proof, accounts: dict[str, int], **rest: object) -> None:
+        driven.append(rest.get("real_adapter"))
+
+    monkeypatch.setattr("runs_host_proof.check_slice3e", one_step)
+    argv = ["--local", "--out", str(tmp_path / "out"), "--slice3e"]
+
+    secret = "codex; cat /etc/romper/secrets/runs-tokens"
+    monkeypatch.setenv("ROMPER_RUNS_REAL_ADAPTER", secret)
+    with pytest.raises(SystemExit) as refused:
+        main(argv)
+
+    assert refused.value.code == 2
+    printed = capsys.readouterr()
+    assert "runs-tokens" not in printed.err + printed.out
+    assert "ROMPER_RUNS_REAL_ADAPTER" in printed.err
+    assert driven == []
+
+    # An empty value names no adapter, which blocks steps 3 and 4 rather than
+    # refusing the run, and a catalog key is driven.
+    monkeypatch.setenv("ROMPER_RUNS_REAL_ADAPTER", "")
+    main(argv)
+    monkeypatch.setenv("ROMPER_RUNS_REAL_ADAPTER", "codex")
+    main(argv)
+    assert driven == [None, "codex"]
+
+
+def test_the_preservation_comparison_reads_the_host_after_the_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When step 10 reads the host the second time: after step 12 has stopped
+    the mode's runs and removed their directories.
+
+    Step 12 is part of what this mode does to the host, so a comparison made
+    before it ran could not see what the cleanup left behind. The two reads
+    here record which host calls had already been made, and the steps between
+    them are stubbed out: what this proves is the order."""
+    host = AnsweringHost(
+        tmp_path / "out",
+        {
+            "3e-cleanup-rows": json.dumps({}),
+            "3e-cleanup-held": json.dumps({}),
+            "3e-cleanup-remove": "",
+            "3e-cleanup-left": json.dumps({}),
+        },
+    )
+    proof = Proof(host)
+    seen: list[list[str]] = []
+
+    def read_host(given: Host, label: str) -> dict[str, object]:
+        seen.append(list(host.labels))
+        return {"listeners": ["tcp 127.0.0.1:8786"]}
+
+    def one_step(proof: Proof, accounts: dict[str, int], **rest: object) -> None:
+        proof.created("a")
+
+    monkeypatch.setattr("runs_host_proof._preserved", read_host)
+    monkeypatch.setattr("runs_host_proof._slice3e_steps", one_step)
+
+    check_slice3e(
+        proof,
+        {"root_uid": 0},
+        tokens={},
+        unrelated=None,
+        real_adapter=None,
+        restart_allowed=False,
+    )
+
+    names = [name for name, _, _ in proof.results]
+    assert names == [
+        "12: every run directory this proof made is removed",
+        "10: every unit, package, Serve entry, table and endpoint is unchanged",
+    ]
+    # The first read saw a host nothing had been asked of; the second saw the
+    # cleanup's own calls behind it.
+    assert seen[0] == []
+    assert "3e-cleanup-remove" in seen[1]
 
 
 def test_a_blocked_check_is_neither_a_pass_nor_a_failure() -> None:

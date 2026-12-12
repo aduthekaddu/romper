@@ -369,14 +369,20 @@ vendor install, and it takes the real-adapter steps only for the agent
 cannot answer prints `BLOCKED`, and a run with one blocked check and no failure
 exits 2 and calls the verdict inconclusive. Step 9 restarts the run service,
 which settles every active run on the host whoever created it, so it runs only
-with `--allow-service-restart`, which the operator passes after making sure
-nobody else is using this host's run service; without that flag step 9 creates
-nothing and reports its claims `BLOCKED`, and with it the store is read once
-more immediately before the restart and a run of somebody else's still blocks
-the step. The same flag gates the 3B gate's restart and SIGKILL steps. It
-stops every run it created and removes that run's directory before it ends,
-however the steps went, and the rows of those runs stay in the database. A run
-it could not stop keeps its directory, and the step names that directory. For
+with `--allow-service-restart`. That flag is the operator's word that no other
+client creates runs on this host while the proof runs: a read of the store
+cannot close the window between the read and the restart, and the run service
+has no maintenance state that would refuse a create for a proof's length,
+which issue #105 holds. Without the flag step 9 creates nothing and reports
+its claims `BLOCKED`, and with it the store is read once more immediately
+before the restart and a run of somebody else's still blocks the step. The
+blocked line and the proved line both say what the flag covers. The same flag
+gates the 3B gate's restart and SIGKILL steps. It stops every run it created
+and removes that run's directory before it ends, however the steps went, and
+the rows of those runs stay in the database. A run it could not stop keeps its
+directory, and so does a run whose row still holds its worker; the step names
+each one it kept. The host outside romper's runs is compared after that
+cleanup, because the cleanup is part of what the mode does to the host. For
 the recordings denial it reads a recording the desktop already made, because a
 page that lists nothing of a run proves nothing unless it is listing
 something. It asks `romper record` for nothing: starting a recording prunes
