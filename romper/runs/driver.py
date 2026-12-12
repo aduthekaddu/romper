@@ -411,6 +411,7 @@ def drive_turn(
     # ranks it above a stop, so the run reports what ended the turn.
     failure: str | None = None
     outcome = TurnOutcome.COMPLETED
+    launch_error: RunError | None = None
     # What this turn's worker had stored, and what the cap turned away.
     events_stored = 0
     events_dropped = 0
@@ -586,12 +587,12 @@ def drive_turn(
         session.verify_exited()
     except RunError as error:
         if not started:
-            raise LaunchFailed(error.code) from error
-        # The worker had accepted the input, so this is the turn's own
-        # failure: it settles with the checkout the worker left, by the
-        # ranking, instead of failing the run with no snapshot.
-        failure = error.code
-        outcome = TurnOutcome.FAILED
+            launch_error = error
+        else:
+            # The worker accepted the input, so the turn settles with the
+            # checkout it left, by the usual ranking.
+            failure = error.code
+            outcome = TurnOutcome.FAILED
     finally:
         # Nothing of this turn may still write to the run before it is read,
         # and a launch that never finished its handshake leaves a scope too.
@@ -611,6 +612,8 @@ def drive_turn(
             )
     if undrained is not None:
         raise RunError(SCOPE_UNDRAINED, f"the run scope is not drained: {undrained}")
+    if launch_error is not None:
+        raise LaunchFailed(launch_error.code) from launch_error
 
     counts = None if session is None else session.worker_counts()
     previous_revision = parent_sha if turn_seq > 1 else None
