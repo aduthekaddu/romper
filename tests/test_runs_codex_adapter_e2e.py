@@ -155,6 +155,7 @@ def test_codex_worker_maps_command_items_to_tool_events(codex_host: CodexHost) -
     counts = finished["payload"]["worker_counts"]
     assert 0 < counts["frames"] < counts["bytes"]
     assert counts["items_started"] == counts["peak_open_items"] == 1
+    assert counts["paths_skipped"] == 0
 
 
 def test_codex_worker_reports_only_checkout_paths_from_a_patch(
@@ -172,7 +173,9 @@ def test_codex_worker_reports_only_checkout_paths_from_a_patch(
         {"path": "c16-checkout.txt", "status": "added"},
     ]
     (finished,) = [event for event in events if event["type"] == "run.finished"]
-    assert finished["payload"]["worker_counts"]["items_started"] == 2
+    counts = finished["payload"]["worker_counts"]
+    assert counts["items_started"] == 2
+    assert counts["paths_skipped"] == 1
 
 
 def test_codex_worker_binds_only_its_binary(codex_host: CodexHost) -> None:
