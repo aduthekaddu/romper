@@ -1072,8 +1072,9 @@ def test_daemon_migrates_a_v2_store_to_v4_once(
     assert _query(db_path, "PRAGMA foreign_key_check") == []
     assert _query(db_path, "SELECT * FROM webhook_outbox") == []
     assert _query(db_path, "SELECT * FROM webhook_cursor") == []
-    # The migration adds v3's two tables, v4's three columns on `runs`, and
-    # changes no other column of any v2 table.
+    assert _query(db_path, "SELECT * FROM artifacts") == []
+    # The migration adds v3's two tables, v4's own table, v4's three columns
+    # on `runs`, and changes no other column of any v2 table.
     after_tables = _read_table_info(db_path)
     assert {
         name: columns
@@ -1088,6 +1089,7 @@ def test_daemon_migrates_a_v2_store_to_v4_once(
         == V4_RUNS_TABLE_INFO
     )
     assert set(after_tables) - set(tables_before) == {
+        "artifacts",
         "webhook_cursor",
         "webhook_outbox",
     }
@@ -1283,7 +1285,6 @@ def test_cli_refuses_a_v3_store_without_changing_bytes(
             ("list",),
             ("events", run_id),
             ("diff", run_id),
-            ("artifacts", run_id),
             (
                 "create",
                 "--repo",

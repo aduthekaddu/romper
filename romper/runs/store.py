@@ -308,6 +308,36 @@ V4_COLUMNS = {
     ),
 }
 
+# v4's own table: one row per file a run left behind, which today is one
+# recording per turn of a GUI run. `unit` is the exact recorder unit, written
+# before that unit starts, so a teardown stops the recorder this row names and
+# never a name it guessed. `media_type` comes from `artifacts.MEDIA_TYPES` and
+# never from the file, and `name` is the file's name under the run's own
+# `artifacts/` directory, which is the only place a run artifact is ever
+# written. The unique key over (run_id, name) keeps one file to one row.
+V4_TABLE_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS artifacts (
+        artifact_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        turn_id INTEGER REFERENCES turns(turn_id),
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        media_type TEXT NOT NULL,
+        state TEXT NOT NULL,
+        bytes INTEGER,
+        sha256 TEXT,
+        display INTEGER,
+        display_generation TEXT,
+        unit TEXT,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        finished_at TEXT,
+        UNIQUE (run_id, name)
+    )
+    """,
+)
+
 
 @dataclass(frozen=True)
 class RunsPage:
@@ -1516,9 +1546,11 @@ def _migrate_to_v3(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_to_v4(conn: sqlite3.Connection) -> None:
-    """Bring a v3 store to v4: the display columns on `runs`, and no row
-    rewritten."""
+    """Bring a v3 store to v4: the display columns on `runs`, the artifacts
+    table, and no row rewritten."""
     _add_columns(conn, V4_COLUMNS)
+    for statement in V4_TABLE_STATEMENTS:
+        conn.execute(statement)
 
 
 # Each step and the version it lands on, in order. A store at a version below
