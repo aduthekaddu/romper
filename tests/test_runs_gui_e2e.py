@@ -203,7 +203,7 @@ def _enable_gui(env: LocalRunsEnv, size: str = "1280x800") -> None:
         handle.write(f'\n[runs.gui]\nenabled = true\nsize = "{size}"\n')
 
 
-def _create_gui(env: LocalRunsEnv) -> dict[str, object]:
+def _create_gui(env: LocalRunsEnv, *, gui: bool = True) -> dict[str, object]:
     _, payload = _cli_payload(
         env,
         [
@@ -215,7 +215,7 @@ def _create_gui(env: LocalRunsEnv) -> dict[str, object]:
             "codex",
             "--prompt",
             PROMPT,
-            "--gui",
+            *(["--gui"] if gui else []),
             "--json",
             "--config",
             str(env.config_path),
@@ -250,9 +250,36 @@ def test_gui_run_without_the_config_gate_refuses_gui_unavailable(
     assert "gui_unavailable" in audit
     assert '"outcome":"denied"' in audit
     _enable_gui(gui_runs_env)
-    # With the gate open the same request passes it and refuses for the only
-    # other reason this root has: no daemon owns its runs.
-    assert _create_gui(gui_runs_env)["error"] == "daemon_unavailable"
+    # With the gate open the request still refuses, because this root is a
+    # local one and has no display unit either way. A headless request on the
+    # same root passes every screen check and refuses for the only other
+    # reason this root has: no daemon owns its runs.
+    assert _create_gui(gui_runs_env)["error"] == "gui_unavailable"
+    assert _create_gui(gui_runs_env, gui=False)["error"] == "daemon_unavailable"
+
+
+def test_a_local_root_refuses_a_gui_run_before_anything_is_stored(
+    gui_runs_env: LocalRunsEnv,
+) -> None:
+    """A display is a systemd unit running as the run account, which a local
+    root has neither of, so the request is refused where it was asked for.
+
+    Before this, a local root with the gate open stored the run, let the daemon
+    claim it and build its worktree, and refused `gui_unavailable` at the
+    acquire, which no audit record of the create said anything about.
+    """
+    _enable_gui(gui_runs_env)
+    refused = _create_gui(gui_runs_env)
+    assert refused["error"] == "gui_unavailable", refused
+    assert "local root" in str(refused["message"]), refused
+    denied = [
+        json.loads(line)
+        for line in gui_runs_env.audit_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [one["reason"] for one in denied] == ["gui_unavailable"]
+    assert denied[0]["outcome"] == "denied"
+    assert denied[0]["action"] == "create_run"
 
 
 def test_display_record_written_before_the_unit_starts(displays, gui_store) -> None:
