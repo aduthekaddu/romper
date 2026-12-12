@@ -437,6 +437,43 @@ def test_host_run_hands_its_worker_dirs_over_before_it_is_ready(
         layout.close()
 
 
+def test_launch_failure_with_an_undrained_scope_never_captures_the_checkout(
+    tmp_path: Path, unchecked_launch: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _host_root(tmp_path)
+    repo, base_sha = _seeded_repo(root)
+    layout = _host_layout(root)
+    run_id = "hostscopefail1"
+    captured = []
+
+    def refuse_launch(*args, **kwargs):
+        raise RunError("worker_failed", "synthetic launch failure")
+
+    def capture(*args, **kwargs):
+        captured.append(True)
+        raise RunError("git_failed", "synthetic snapshot refusal")
+
+    monkeypatch.setattr(launcher, "host_launch", refuse_launch)
+    monkeypatch.setattr(driver, "drain_scope", lambda *args: "still populated")
+    monkeypatch.setattr(driver.worktree, "capture_snapshot", capture)
+    try:
+        claim = _queued_host_run(layout, run_id, base_sha)
+        driver.drive_claimed_run(
+            layout, RepoConfig(slug="scratch", path=repo, base_ref=BASE_REF), claim
+        )
+        runs = RunStore(layout)
+        run = runs.show_run(run_id)
+        assert captured == []
+        assert _finished_reasons(runs, run_id) == [driver.SCOPE_UNDRAINED]
+        assert (run["state"], run["snapshot_status"], run["resumable"]) == (
+            "failed",
+            "failed",
+            False,
+        )
+    finally:
+        layout.close()
+
+
 def test_host_run_is_ready_only_after_the_handover_is_proven(
     tmp_path: Path, unchecked_launch: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
