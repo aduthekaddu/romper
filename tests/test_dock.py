@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -217,7 +218,8 @@ class FakePanels:
     --restart with no panel running becomes the panel and does not return.
     A panel told to quit exits exit_takes seconds later, or never when None.
     A fresh start brings up `starts` panels. The commands in `hangs`, such as
-    pgrep or --quit, never return."""
+    pgrep or --quit, never return. pgrep fails with scan_error when set, and
+    also lists the pids added with other() and gone()."""
 
     def __init__(self, proc, *, exit_takes=1.0, starts=1, hangs=()):
         self.proc = proc
@@ -227,26 +229,47 @@ class FakePanels:
         self.now = 0.0
         self.envs = {}
         self.exits = {}
+        self.others = []
+        self.scan_error = None
         self.next_pid = 500
 
-    def run(self, display=":77", manager=MANAGER):
+    def entry(self, environ, state="S"):
+        """A new pid's /proc entry; environ None makes it unreadable."""
         pid = self.next_pid
         self.next_pid += 1
+        (self.proc / str(pid)).mkdir()
+        if environ is None:
+            (self.proc / str(pid) / "environ").mkdir()
+        else:
+            (self.proc / str(pid) / "environ").write_bytes(environ)
+        (self.proc / str(pid) / "stat").write_text(f"{pid} (xfce4-panel) {state} 1\n")
+        return pid
+
+    def run(self, display=":77", manager=MANAGER):
         env = {"DISPLAY": display, "DBUS_SESSION_BUS_ADDRESS": f"bus-{display}"}
         if manager:
             env["SESSION_MANAGER"] = manager
+        pid = self.entry(b"".join(f"{k}={v}\0".encode() for k, v in env.items()))
         self.envs[pid] = env
-        (self.proc / str(pid)).mkdir()
-        environ = b"".join(f"{k}={v}\0".encode() for k, v in env.items())
-        (self.proc / str(pid) / "environ").write_bytes(environ)
         return pid
+
+    def other(self, environ=None, state="S"):
+        """An xfce4-panel process that holds no display's bus, such as a
+        zombie (state Z)."""
+        pid = self.entry(environ, state)
+        self.others.append(pid)
+        return pid
+
+    def gone(self):
+        """A pid pgrep lists that has exited before /proc is read."""
+        self.others.append(self.next_pid)
+        self.next_pid += 1
 
     def running(self, display=None):
         for pid, at in list(self.exits.items()):
             if self.now >= at:
                 del self.exits[pid], self.envs[pid]
-                (self.proc / str(pid) / "environ").unlink()
-                (self.proc / str(pid)).rmdir()
+                shutil.rmtree(self.proc / str(pid))
         return [
             pid
             for pid, env in sorted(self.envs.items())
@@ -269,7 +292,9 @@ class FakePanels:
             return hang(argv, **kwargs)
         if argv[0] == "pgrep":
             assert argv == ["pgrep", "-u", desktop.USER, "-x", "xfce4-panel"]
-            out = "".join(f"{pid}\n" for pid in self.running())
+            if self.scan_error:
+                return subprocess.CompletedProcess(argv, 3, "", self.scan_error)
+            out = "".join(f"{pid}\n" for pid in sorted(self.running() + self.others))
             return subprocess.CompletedProcess(argv, 0 if out else 1, out, "")
         env = assignments(argv)
         owners = self.running(env["DISPLAY"])
@@ -368,3 +393,43 @@ def test_an_xfconf_query_that_does_not_return_is_an_error():
     xfconf = dock.Xfconf(ENV, runner=hang)
     with pytest.raises(dock.DockError, match="xfconf-query .* did not finish"):
         xfconf.plugin_ids()
+
+
+def test_a_failed_panel_scan_is_an_error(tmp_path):
+    panels = FakePanels(tmp_path)
+    panels.run()
+    panels.scan_error = "pgrep: cannot open /proc"
+    with pytest.raises(dock.DockError, match="cannot open /proc"):
+        restart(panels)
+
+
+def test_a_panel_whose_environment_cannot_be_read_is_an_error(tmp_path):
+    panels = FakePanels(tmp_path)
+    panels.other()
+    with pytest.raises(dock.DockError, match="cannot tell the display of panel"):
+        restart(panels)
+    assert panels.running(":77") == []
+
+
+def test_a_panel_with_no_display_is_an_error(tmp_path):
+    panels = FakePanels(tmp_path)
+    panels.other(b"DBUS_SESSION_BUS_ADDRESS=bus-:77\0")
+    with pytest.raises(dock.DockError, match="cannot tell the display of panel"):
+        restart(panels)
+    assert panels.running(":77") == []
+
+
+def test_a_panel_that_exited_and_is_not_yet_reaped_does_not_count(tmp_path):
+    panels = FakePanels(tmp_path)
+    panels.run()
+    panels.other(state="Z")
+    restart(panels)
+    assert len(panels.running(":77")) == 1
+
+
+def test_a_panel_that_exits_before_its_environment_is_read_does_not_count(tmp_path):
+    panels = FakePanels(tmp_path)
+    panels.run()
+    panels.gone()
+    restart(panels)
+    assert len(panels.running(":77")) == 1
