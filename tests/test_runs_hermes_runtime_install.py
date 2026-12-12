@@ -161,11 +161,12 @@ def _bytes(tree: Path) -> dict[str, tuple[int, bytes]]:
     }
 
 
-def _runtime(tmp_path: Path, version: str = VERSION) -> Path:
-    return tmp_path / "apps" / "hermes-run" / version
+def _runtime(tmp_path: Path) -> Path:
+    return tmp_path / "apps" / "hermes-run" / VERSION
 
 
-def _world_writable(tree: Path) -> list[Path]:
+def _writable_by_others(tree: Path) -> list[Path]:
+    """Every path in TREE an account other than its owner may write."""
     return [path for path in sorted(tree.rglob("*")) if path.lstat().st_mode & 0o022]
 
 
@@ -201,7 +202,7 @@ def test_installer_builds_the_runtime_outside_the_desktop_home(tmp_path):
     # and no part of it writable by anyone but its owner.
     assert binary.is_file() and not binary.is_symlink()
     assert _head(checkout) == fixture.commit
-    assert _world_writable(tree) == []
+    assert _writable_by_others(tree) == []
     assert f"chown -R root:root {tree}" in calls(tmp_path)
     # Only the script the recipe pins, at the digest it pins.
     assert f"fetch {fixture.url} {fixture.sha256}" in calls(tmp_path)
