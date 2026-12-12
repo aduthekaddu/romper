@@ -242,36 +242,41 @@ def test_host_keeps_only_a_failed_commands_stderr_privately(
     assert kept[0].stat().st_mode & 0o777 == 0o600
 
 
+# The state a fake run is in after each write.
+FAKE_STATES = {
+    "create": "running",
+    "steer": "running",
+    "message": "running",
+    "resume": "running",
+    "interrupt": "interrupted",
+    "stop": "stopped",
+}
+
+
 class FakeService:
     """One transport's view of a fake run service: a run per create, whose
-    state follows the last write, and a fixed answer for every read."""
+    state follows the last write, and a fixed answer for every read. Two
+    views share one `state`, as two transports share one service."""
 
-    STATES = {
-        "create": "running",
-        "steer": "running",
-        "message": "running",
-        "resume": "running",
-        "interrupt": "interrupted",
-        "stop": "stopped",
-    }
-
-    def __init__(self, name, *, odd=None):
+    def __init__(self, name, state, *, odd=None):
         self.name = name
         self.odd = odd
         self.calls = []
-        self.state = {}
+        self.state = state
 
     def call(self, step, fields):
         import runs_smoke
 
         self.calls.append(step)
-        run_id = fields.get("run_id") or f"{self.name}-{len(self.state)}"
-        if step in self.STATES:
-            self.state[run_id] = self.STATES[step]
+        run_id = fields.get("run_id") or (
+            f"{self.name}-{len(self.state)}" if step == "create" else "every run"
+        )
+        if step in FAKE_STATES:
+            self.state[run_id] = FAKE_STATES[step]
         body = {
             "run_id": run_id,
             "state": self.state.get(run_id, "completed"),
-            "created_at": f"{self.name}-moment",
+            "created_at": f"{run_id}-moment",
             "turn": {"seq": 1, "state": "running"},
         }
         if step == "create":
@@ -285,7 +290,8 @@ class FakeService:
 def test_rest_and_mcp_results_are_compared_not_just_called(odd):
     import runs_smoke
 
-    rest, mcp = FakeService("rest"), FakeService("mcp", odd=odd)
+    state = {}
+    rest, mcp = FakeService("rest", state), FakeService("mcp", state, odd=odd)
     report = runs_smoke.Report()
 
     runs_smoke.dual_drive(rest, mcp, report)

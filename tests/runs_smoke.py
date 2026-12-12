@@ -21,23 +21,28 @@ email and home path replaced by a placeholder, so they can be published.
 """
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
 import re
 import subprocess
+import time
 import uuid
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import Protocol
 
 import httpx
 from mcp_smoke import ProofError, failure_details
 
 from romper import cli
-from romper.provision.ssh import Remote
+from romper.provision import ssh
 from romper.runs import mcp_tools, server, store
+from romper.runs.errors import error_status
+from romper.runs.transitions import STEER_DELIVERY
 
 ROMPER = "/opt/romper/bin/romper"
 # What stops a drive part way: the report says so and the run exits 1. Anything
@@ -375,7 +380,7 @@ class Host:
     """The installed host, over SSH or, with no target, this machine."""
 
     def __init__(self, target: str | None, *, evidence: Path):
-        self.remote = None if target is None else Remote(target)
+        self.remote = None if target is None else ssh.Remote(target)
         self.evidence = evidence
 
     def command(self, argv: list[str]) -> bytes:
@@ -396,6 +401,230 @@ class Host:
 
     def cli(self, *args: str) -> object:
         return json.loads(self.command(["sudo", "-n", ROMPER, *args, "--json"]))
+
+
+def step(name: str) -> Step:
+    return next(s for s in STEPS if s.name == name)
+
+
+@dataclass(frozen=True)
+class Answer:
+    """What one call answered. A tool call has no status line, so an MCP
+    refusal carries the status the error table gives its code, and a success
+    200: the two transports answer in one shape."""
+
+    status: int
+    body: object
+
+    @property
+    def ok(self) -> bool:
+        return 200 <= self.status < 300
+
+
+class Remote(Protocol):
+    """One transport to the run service. A call names a step of `STEPS`, and
+    the transport turns it into that step's route or tool."""
+
+    def call(self, step: str, fields: Mapping[str, object]) -> Answer: ...
+
+
+REPO = "scratch"
+OTHER_REPO = "other"
+AGENT = "codex"
+# What REST sends that the step's tool does not take: a steer is a message
+# with the steer delivery.
+REST_FIELDS: dict[str, dict[str, object]] = {"steer": {"delivery": STEER_DELIVERY}}
+
+
+class Rest:
+    """The REST routes, as a tailnet client calls them."""
+
+    def __init__(self, http: httpx.Client, authorization: str | None):
+        self.http = http
+        self.headers = {} if authorization is None else {"Authorization": authorization}
+
+    def call(self, name: str, fields: Mapping[str, object]) -> Answer:
+        return self.route(step(name).routes[0], {**REST_FIELDS.get(name, {}), **fields})
+
+    def route(self, route: str, fields: Mapping[str, object]) -> Answer:
+        method, template = route.split(" ", 1)
+        names = re.findall(r"{(\w+)}", template)
+        path = template.format(**{name: fields[name] for name in names})
+        rest = {k: v for k, v in fields.items() if k not in names}
+        headers = dict(self.headers)
+        if (key := rest.pop("idempotency_key", None)) is not None:
+            headers[server.IDEMPOTENCY_HEADER] = str(key)
+        if method == "GET":
+            response = self.http.get(path, params=rest, headers=headers)
+        else:
+            takes_body = {
+                f"{r.method} {server.BASE_PATH}{r.path}": r.body for r in server.ROUTES
+            }[route]
+            response = self.http.request(
+                method, path, json=rest if takes_body else None, headers=headers
+            )
+        if response.headers.get("content-type", "").startswith(server.JSON_TYPE):
+            body = response.json()
+        elif response.is_success:
+            # An artifact's bytes: their digest is what the listing names.
+            body = {
+                "bytes": len(response.content),
+                "sha256": hashlib.sha256(response.content).hexdigest(),
+            }
+        else:
+            body = None
+        if route == step("create").routes[0] and response.is_success:
+            # The tool says in a field what the route says with 200 or 201.
+            body = {**body, "replayed": response.status_code == 200}
+        return Answer(response.status_code, body)
+
+
+class Mcp:
+    """The MCP tools, as JSON-RPC over the same door. The service is
+    stateless, so each call stands alone, as `tests/test_runs_mcp_e2e.py`
+    calls it."""
+
+    ACCEPT = "application/json, text/event-stream"
+
+    def __init__(self, http: httpx.Client, authorization: str | None):
+        self.http = http
+        self.headers = {"Accept": self.ACCEPT}
+        if authorization is not None:
+            self.headers["Authorization"] = authorization
+
+    def call(self, name: str, fields: Mapping[str, object]) -> Answer:
+        return self.tool(step(name).tools[0], fields)
+
+    def rpc(self, method: str, params: Mapping[str, object]) -> Answer:
+        response = self.http.post(
+            server.MCP_PATH,
+            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": dict(params)},
+            headers=self.headers,
+        )
+        if response.status_code != 200:
+            return Answer(response.status_code, None)
+        payload = response.json()
+        if "result" not in payload:
+            raise ProofError("MCP answered a JSON-RPC error")
+        return Answer(200, payload["result"])
+
+    def tool(self, name: str, arguments: Mapping[str, object]) -> Answer:
+        answer = self.rpc("tools/call", {"name": name, "arguments": dict(arguments)})
+        if not answer.ok:
+            return answer
+        [content] = answer.body["content"]
+        body = json.loads(content["text"])
+        if answer.body.get("isError"):
+            return Answer(error_status(body["code"]), body)
+        return Answer(200, body)
+
+
+@dataclass(frozen=True)
+class Move:
+    """One write of the lifecycle: the step, the fields it sends besides the
+    run id, and the run states the drive waits for before the next move."""
+
+    step: str
+    fields: Mapping[str, object] = field(default_factory=dict)
+    until: frozenset[str] = frozenset()
+
+
+PROMPT = "romper acceptance: append one line to NOTES.md"
+# One run end to end. The same moves go over REST and over MCP, each on a run
+# of its own, so every write is made once by each transport.
+LIFECYCLE: tuple[Move, ...] = (
+    Move("create", {"repo": REPO, "agent": AGENT, "prompt": PROMPT}, {"running"}),
+    Move("steer", {"prompt": "romper acceptance: also add a second line"}),
+    Move("interrupt", until={"interrupted"}),
+    Move("resume", {"prompt": PROMPT}, {"running"}),
+    Move("message", {"prompt": "romper acceptance: queued behind the turn"}),
+    Move("stop", until={"stopped"}),
+)
+# The reads, made over both transports on one settled run.
+READS: tuple[str, ...] = ("list", "get", "events", "diff", "artifacts")
+# Values that name one run or one moment: two runs made by the same moves
+# differ in these by design, and agree in everything else.
+IDENTITY = frozenset(
+    {
+        "run_id",
+        "worktree",
+        "turn_id",
+        "created_at",
+        "started_at",
+        "finished_at",
+        "revision_sha",
+        "tree_sha",
+    }
+)
+SETTLE_SECONDS = 180
+
+
+def comparable(value: object) -> object:
+    """`value` with every identity value masked."""
+    if isinstance(value, dict):
+        return {
+            key: "*" if key in IDENTITY else comparable(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [comparable(item) for item in value]
+    return value
+
+
+def wait_for(remote: Remote, run_id: str, states: frozenset[str]) -> object:
+    """The run once it is in one of `states`, read through `remote`."""
+    deadline = time.monotonic() + SETTLE_SECONDS
+    while True:
+        answer = remote.call("get", {"run_id": run_id})
+        if answer.ok and answer.body["state"] in states:
+            return answer.body
+        if time.monotonic() > deadline:
+            raise ProofError(f"Run did not reach {sorted(states)}")
+        time.sleep(1)
+
+
+def lifecycle(remote: Remote) -> tuple[str, dict[str, Answer]]:
+    """Make the lifecycle's moves through one transport, on one new run."""
+    answers: dict[str, Answer] = {}
+    run_id = ""
+    for move in LIFECYCLE:
+        fields = dict(move.fields) if not run_id else {"run_id": run_id, **move.fields}
+        answers[move.step] = remote.call(move.step, fields)
+        if not run_id:
+            if not answers[move.step].ok:
+                raise ProofError("Create was refused")
+            run_id = str(answers[move.step].body["run_id"])
+        if move.until:
+            wait_for(remote, run_id, move.until)
+    return run_id, answers
+
+
+def _parity(report: Report, name: str, rest: Answer, mcp: Answer, same: bool) -> None:
+    if same:
+        agree = rest == mcp
+    else:
+        agree = rest.ok and mcp.ok and comparable(rest.body) == comparable(mcp.body)
+    report.add(
+        f"parity {name}",
+        Verdict.PASS if agree else Verdict.FAIL,
+        f"rest {rest.status}, mcp {mcp.status}, "
+        + ("same answer" if agree else "answers differ"),
+    )
+
+
+def dual_drive(rest: Remote, mcp: Remote, report: Report) -> str:
+    """The lifecycle over each transport, then every read of the REST run
+    over both. A write is compared with its twin on the other run, identity
+    masked; a read of one settled run must be the same answer, byte for byte
+    once parsed. Answers the REST run's id."""
+    run_id, by_rest = lifecycle(rest)
+    _, by_mcp = lifecycle(mcp)
+    for move in LIFECYCLE:
+        _parity(report, move.step, by_rest[move.step], by_mcp[move.step], False)
+    for name in READS:
+        fields = {} if name == "list" else {"run_id": run_id}
+        _parity(report, name, rest.call(name, fields), mcp.call(name, fields), True)
+    return run_id
 
 
 def drive(host: Host, out: Path, report: Report) -> None:
