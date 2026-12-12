@@ -92,13 +92,16 @@ def _item(item: dict[str, object]) -> dict[str, object]:
     }
 
 
-def _file_change(path: str) -> dict[str, object]:
+def _file_change(*paths: str, status: str = "completed") -> dict[str, object]:
     return _item(
         {
             "type": "fileChange",
             "id": "scripted-patch",
-            "status": "completed",
-            "changes": [{"path": path, "kind": {"type": "add"}, "diff": "+a\n"}],
+            "status": status,
+            "changes": [
+                {"path": path, "kind": {"type": "add"}, "diff": "+a\n"}
+                for path in paths
+            ],
         }
     )
 
@@ -423,6 +426,35 @@ def test_sandboxed_patch_reports_checkout_paths_and_counts_skips(
     )
     assert events == expected
     assert worker.session.paths_skipped == (1 if reported is None else 0)
+
+
+@pytest.mark.parametrize("status", ["failed", "declined"])
+def test_a_patch_that_was_not_applied_counts_no_skipped_path(scripted_worker, status):
+    """The skip count says how many paths of applied patches fell outside the
+    checkout. A patch that failed or was declined changed nothing, so its
+    paths are neither events nor skips."""
+    worker = scripted_worker(
+        _one_turn(_file_change("/tmp/x", status=status)), sandboxed_codex=True
+    )
+    events: list[tuple[str, dict[str, object]]] = []
+
+    assert _run(worker, events=events) is TurnOutcome.COMPLETED
+
+    assert events == []
+    assert worker.session.paths_skipped == 0
+
+
+def test_a_refused_patch_counts_no_skipped_path(scripted_worker):
+    """A patch with one path romper refuses ends the turn, and the paths
+    before it in the same patch count for nothing either."""
+    worker = scripted_worker(
+        _one_turn(_file_change("/tmp/x", "/work/.git/config")), sandboxed_codex=True
+    )
+
+    with pytest.raises(RunError, match="invalid fileChange path"):
+        _run(worker)
+
+    assert worker.session.paths_skipped == 0
 
 
 @pytest.mark.parametrize("path", ["/work", "/work/"])
