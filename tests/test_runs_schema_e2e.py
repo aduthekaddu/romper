@@ -10,7 +10,9 @@ file.
 """
 
 import json
+import os
 import sqlite3
+import time
 from pathlib import Path
 
 from test_runs_core_e2e import (
@@ -25,6 +27,9 @@ from test_runs_core_e2e import (
     _write_runs_config,
 )
 from test_runs_daemon_e2e import _held_daemon_lock
+
+from romper.runs import driver
+from romper.runs.layout import RunsLayout
 
 pytest_plugins = ["test_runs_core_e2e"]
 
@@ -354,13 +359,22 @@ V4_RUNS_TABLE_INFO = (
     ("display_generation", "TEXT", 0, None, 0),
 )
 
-# What v5 puts on every run row: no run holds a slot the moment the column
-# arrives, because the daemon that migrates settles what it finds active
-# before it claims anything.
+# What v5 puts on a run row that settled with its worker proved gone, and on
+# every run the daemon that migrates settles itself before it claims anything.
 V5_RUN_COLUMNS = {"worker_held": 0}
 V5_RUNS_TABLE_INFO = (("worker_held", "INTEGER", 1, "0", 0),)
 # Every key v5 adds to a row, on any table.
 V5_ADDED_KEYS = {*V5_RUN_COLUMNS, "recorder"}
+
+# The two reasons a store before v5 recorded for a run it settled closed
+# without proving its worker gone, and the run each is written on here: one the
+# driver failed on its own undrained scope, one a recovery failed after its
+# wait for the worker lock ran out. v4 had no column to mark them with, so the
+# upgrade has to, or their live workers are counted by nothing.
+V4_UNPROVED_RUNS = {
+    "scope_undrained": "00000000000000e1",
+    "worker_unavailable": "00000000000000e2",
+}
 
 # Every column the steps above v2 add to `runs`, in the order SQLite reports
 # them: each ALTER lands after the table's last column.
@@ -817,7 +831,12 @@ def _write_v4_store(runs_env: LocalRunsEnv) -> Path:
     `artifacts` table from the frozen v4 DDL, with one artifact row that was
     still recording and one that had settled. The step to v5 is then read
     against a store that holds a row in every table its version keeps rows in,
-    and against the pair of artifact rows it has to tell apart."""
+    and against the pair of artifact rows it has to tell apart.
+
+    It also holds the two failures a version without `worker_held` settled
+    with a process of the run possibly still alive, which is the state v5's
+    other column exists to record.
+    """
     db_path = _write_v3_store(runs_env)
     run_id = str(V1_RUNS["done"]["run_id"])
     conn = sqlite3.connect(db_path)
@@ -840,6 +859,66 @@ def _write_v4_store(runs_env: LocalRunsEnv) -> Path:
                 """,
                 (state[:4] * 8, run_id, name, state, f"romper-run-record-{state}", AT),
             )
+        for reason, unproved_id in V4_UNPROVED_RUNS.items():
+            conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, repo, agent, state, snapshot_status, resumable,
+                    worktree_ready, worktree, base_sha, revision_sha, tree_sha,
+                    created_at, started_at, finished_at, worker,
+                    adapter_thread_id
+                ) VALUES (?, 'scratch', 'codex', 'failed', 'failed', 0, 1, ?,
+                          ?, NULL, NULL, ?, ?, ?, 'fixture', NULL)
+                """,
+                (
+                    unproved_id,
+                    str(runs_env.local_root / "runs" / unproved_id / "worktree"),
+                    SHA_A,
+                    AT,
+                    AT,
+                    AT,
+                ),
+            )
+            cursor = conn.execute(
+                """
+                INSERT INTO turns (
+                    run_id, seq, state, created_at, started_at, finished_at,
+                    prompt_length, prompt_sha256, delivery, revision_sha,
+                    tree_sha, snapshot_status
+                ) VALUES (?, 1, 'failed', ?, ?, ?, 7, ?, 'initial', NULL, NULL,
+                          'failed')
+                """,
+                (unproved_id, AT, AT, AT, "d" * 64),
+            )
+            turn_id = int(cursor.lastrowid)
+            for seq, event_type, payload in (
+                (1, "run.queued", {"repo": "scratch", "agent": "codex"}),
+                (2, "run.started", {"turn_seq": 1}),
+                (
+                    3,
+                    "run.finished",
+                    {
+                        "status": "failed",
+                        "snapshot_status": "failed",
+                        "reason": reason,
+                    },
+                ),
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO events (
+                        run_id, seq, turn_id, type, created_at, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        unproved_id,
+                        seq,
+                        turn_id,
+                        event_type,
+                        AT,
+                        json.dumps(payload, separators=(",", ":")),
+                    ),
+                )
         conn.execute("PRAGMA user_version = 4")
         conn.commit()
     finally:
@@ -1339,8 +1418,10 @@ def test_daemon_migrates_a_v3_store_to_v5_once(
 def test_daemon_migrates_a_v4_store_to_v5_once(
     unserved_runs_env: LocalRunsEnv, run_daemon
 ) -> None:
-    """A v4 store becomes v5 in place. `worker_held` arrives at 0 on every
-    run, so no settled run holds a slot the moment the column exists. Every
+    """A v4 store becomes v5 in place. By the time the daemon is ready no run
+    holds a slot: every worker of this store is long gone, so the rows the
+    upgrade marked are released again by the pass that proves it, and the test
+    below holds the case where one of those workers is still alive. Every
     artifact row gains the claim on its recorder's stop, held by the row that
     was still recording and dropped by the row that had settled, which is where
     v4's own recovery looked. Every value the store already held stays exactly
@@ -1392,6 +1473,67 @@ def test_daemon_migrates_a_v4_store_to_v5_once(
     assert second.notify == "READY=1", second.output()
     assert _read_schema(db_path)[0] == SCHEMA_VERSION
     assert _rows_of(db_path, V4_ROW_TABLES) == after
+
+
+def _held_run_ids(db_path: Path) -> list[str]:
+    return [
+        str(row["run_id"])
+        for row in _query(
+            db_path, "SELECT run_id FROM runs WHERE worker_held = 1 ORDER BY run_id"
+        )
+    ]
+
+
+def test_an_upgrade_keeps_the_slot_of_a_v4_run_whose_worker_outlived_it(
+    unserved_runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """A worker that outlived the version that settled its run is counted
+    again after the upgrade.
+
+    v4 recorded nothing for a run it failed closed without proving its worker
+    gone: the row went terminal, which the scheduler stops counting at once,
+    and no later pass revisits a terminal run, so the upgrade is the only
+    place left to mark it. Both runs here still hold their worker lock when
+    the daemon migrates, so its release pass can prove neither worker gone and
+    both keep their agent's slot. Dropping the lock is what frees them, which
+    is the same pass a v5 settle relies on.
+
+    The run this store failed with a worker that did exit holds its lock too,
+    so an upgrade that marked every settled run would keep a slot of its own
+    that nothing could ever free.
+    """
+    runs_env = unserved_runs_env
+    db_path = _write_v4_store(runs_env)
+    assert _read_schema(db_path)[0] == 4
+    layout = RunsLayout.local(runs_env.local_root)
+    proved_id = str(V1_RUNS["lost"]["run_id"])
+    locks: list[int] = []
+    try:
+        for run_id in (*V4_UNPROVED_RUNS.values(), proved_id):
+            run_dir_fd = layout.open_run_dir(run_id, create=True)
+            try:
+                locks.append(driver.take_worker_lock(layout, run_dir_fd))
+            finally:
+                os.close(run_dir_fd)
+
+        first = run_daemon(runs_env.local_root, runs_env.config_path)
+        assert first.notify == "READY=1", first.output()
+        assert _read_schema(db_path)[0] == SCHEMA_VERSION
+        # Exactly the two unproved failures, and neither of the runs this
+        # store settled with nothing left of them.
+        assert _held_run_ids(db_path) == sorted(V4_UNPROVED_RUNS.values())
+
+        while locks:
+            os.close(locks.pop())
+        deadline = time.monotonic() + 30
+        while _held_run_ids(db_path) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert _held_run_ids(db_path) == [], first.output()
+        assert first.stop() == 0, first.output()
+    finally:
+        for lock_fd in locks:
+            os.close(lock_fd)
+        layout.close()
 
 
 def test_cli_refuses_a_v3_store_without_changing_bytes(

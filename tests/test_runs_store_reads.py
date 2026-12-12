@@ -8,6 +8,7 @@ and the statements one read runs.
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -15,7 +16,7 @@ from pathlib import Path
 import pytest
 from test_runs_transitions import AT, PROMPT, _create, _store
 
-from romper.runs import RunError, RunsConfig, daemon, usage
+from romper.runs import AgentConfig, RunError, RunsConfig, daemon, driver, usage
 from romper.runs import store as store_module
 from romper.runs.adapters import ADAPTERS
 from romper.runs.audit import RunsAudit, digest_text
@@ -91,6 +92,62 @@ def _payloads(runs: RunStore, run_id: str, event_type: str) -> list[dict[str, ob
         for event in runs.show_run(run_id)["events"]
         if event["type"] == event_type
     ]
+
+
+def test_one_held_worker_pass_stops_at_its_own_budget(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """One pass of the held-worker proofs is bounded as a whole.
+
+    Each proof is bounded on its own, but the number of them is not: the
+    upgrade to v5 marks every run an older store settled without proving its
+    worker gone, all at once. The pass runs in the claim loop ahead of every
+    claim and inside the stop's own budget, so a pass with no bound of its own
+    holds both up for as many rows as there are. What one pass does not reach
+    keeps its slot, which is the safe side, and the next pass a second later
+    goes on from there.
+    """
+    layout, _ = _store(tmp_path)
+    # A limit of its own: every run here holds its slot at once, which the
+    # two-slot store these tests share would refuse to claim past the second.
+    runs = RunStore(
+        layout,
+        scheduler=RunsConfig(
+            repos={},
+            sandbox=None,
+            agents={"codex": AgentConfig("codex", max_concurrent=8)},
+            max_concurrent=8,
+        ),
+    )
+    asked: list[str] = []
+
+    def slow_proof(_layout: object, held: store_module.HeldWorker) -> bool:
+        asked.append(held.run_id)
+        time.sleep(0.1)
+        return True
+
+    try:
+        for index in range(6):
+            run_id = f"storeheld{index}"
+            turn_id = _running(runs, layout, run_id)
+            runs.fail_run(
+                run_id=run_id,
+                turn_id=turn_id,
+                reason=driver.SCOPE_UNDRAINED,
+                finished_at=AT,
+                worker_held=True,
+            )
+        held = runs.held_workers()
+        assert len(held) == 6
+        monkeypatch.setattr(daemon, "_worker_proven_gone", slow_proof)
+
+        daemon._release_proven_workers(layout, runs, held, seconds=0.25)
+
+        assert 0 < len(asked) < len(held), asked
+        # Every row the budget turned away still holds its agent's slot.
+        assert len(runs.held_workers()) == len(held) - len(asked)
+    finally:
+        layout.close()
 
 
 def test_daemon_only_sees_pending_usage_when_due(tmp_path: Path, monkeypatch) -> None:

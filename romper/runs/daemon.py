@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING
 
 from romper import display
 from romper.runs import (
+    WORKER_HELD_REASON,
     RunError,
     RunsConfig,
     artifacts,
@@ -89,7 +90,6 @@ CRASH_REASON = "daemon_crashed"
 SHUTDOWN_REASON = "daemon_stopping"
 # Why a run whose own thread ended without settling it was settled instead.
 THREAD_GONE_REASON = "run_thread_gone"
-WORKER_HELD_REASON = "worker_unavailable"
 SNAPSHOT_UNSAFE_REASON = "snapshot_unsafe"
 # Why a run failed with refs of a snapshot no row names still on disk: the
 # settle could not delete them, so it does not report that it cleaned up.
@@ -122,6 +122,13 @@ HTTPS_PORT_ENV = "ROMPER_RUNS_HTTPS_PORT"
 # How long one pass of the usage outbox may spend. A pass before READY=1 and a
 # pass at the end of a stop get the same bound, inside the stop's own budget.
 USAGE_PASS_SECONDS = 5.0
+# How long one pass of the held-worker proofs may spend. Each proof is bounded
+# on its own, but the number of them is not: the upgrade to v5 marks every run
+# an older store settled without proving its worker gone, all at once. The
+# pass runs ahead of every claim and inside the stop's own budget, so it gets
+# a bound of its own. What a pass does not reach keeps its slot, which is the
+# safe side, and the next pass goes on from there.
+WORKER_PROOF_PASS_SECONDS = 5.0
 
 
 class ShutdownExpired(BaseException):
@@ -417,16 +424,26 @@ def _worker_proven_gone(layout: RunsLayout, held: store.HeldWorker) -> bool:
 
 
 def _release_proven_workers(
-    layout: RunsLayout, runs: store.RunStore, held_workers: list[store.HeldWorker]
+    layout: RunsLayout,
+    runs: store.RunStore,
+    held_workers: list[store.HeldWorker],
+    *,
+    seconds: float = WORKER_PROOF_PASS_SECONDS,
 ) -> None:
-    """Give back the slot of every settled run whose worker is now proven gone.
+    """One bounded pass: give back the slot of every settled run whose worker
+    is now proven gone.
 
     A run that failed closed with an undrained scope or a worker lock still
     held keeps its agent's slot, so this pass is what ends that hold once the
     worker has left. It refuses nothing: a read or a write that fails leaves
     the slot held, which is the safe side, and the next pass asks again (B9).
+    The pass's own budget ends it for the same reason, because the rows it
+    did not reach are exactly the rows it proved nothing about.
     """
+    deadline = time.monotonic() + seconds
     for held in held_workers:
+        if time.monotonic() >= deadline:
+            return
         try:
             if not _worker_proven_gone(layout, held):
                 continue

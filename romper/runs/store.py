@@ -19,6 +19,7 @@ from romper.runs import (
     FIXTURE_WORKER,
     LOCAL_CLI,
     THREAD_MISSING,
+    UNPROVED_WORKER_REASONS,
     RunError,
     RunsConfig,
     check_idempotency_key,
@@ -349,10 +350,11 @@ V4_TABLE_STATEMENTS = (
 # because nothing proved its worker gone. It is written by the settle that
 # could not prove the drain, and cleared only by a pass that proves the worker
 # gone, so the scheduler counts a possibly live worker and starts no second one
-# beside it. A store upgraded while a worker ran starts at 0, which is what the
-# version it came from recorded; the daemon that runs the step settles every
-# run it still finds active before it claims anything, and that settle writes
-# the column.
+# beside it. A run the upgrade finds active starts at 0, because the daemon
+# that runs the step settles every run it still finds active before it claims
+# anything, and that settle writes the column. A run an earlier version had
+# already settled is terminal and is never revisited, so the upgrade is the
+# last place that can mark it, which `_hold_unproved_workers` is for.
 #
 # On `artifacts`, whether this row still claims a stop for the recorder it
 # names. What a client may fetch and whether a recorder is still running are
@@ -368,6 +370,13 @@ V5_COLUMNS = {
 V5_BACKFILL = (
     f"UPDATE artifacts SET recorder = '{RECORDER_RUNNING}' WHERE state = 'recording'"
 )
+
+# Every run an earlier version settled. The version before v5 had no column
+# for a worker it could not prove gone, so the reason it wrote is all it left:
+# the upgrade reads each of these runs' reason and marks the ones that say a
+# process of the run may still be alive. An active run has no `run.finished`
+# event, so this reaches none of them.
+SETTLED_RUNS_QUERY = "SELECT DISTINCT run_id FROM events WHERE type = 'run.finished'"
 
 
 @dataclass(frozen=True)
@@ -1732,13 +1741,36 @@ def _migrate_to_v4(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _hold_unproved_workers(conn: sqlite3.Connection) -> None:
+    """Mark the slot of every run an earlier version settled without proving
+    its worker gone.
+
+    Those runs are terminal, and nothing revisits a terminal run, so a worker
+    of one that outlived the upgrade would be counted by nothing and a second
+    worker of its agent could start beside it. Marking the rows held puts them
+    in front of the release pass, which frees each slot as soon as it has
+    proved that worker gone, so a worker that did not survive costs one
+    read-only pass and one that did keeps its slot.
+    """
+    for row in conn.execute(SETTLED_RUNS_QUERY).fetchall():
+        run_id = str(row["run_id"])
+        if _failure_reason(conn, run_id) in UNPROVED_WORKER_REASONS:
+            _hold_worker(conn, run_id)
+
+
 def _migrate_to_v5(conn: sqlite3.Connection) -> None:
-    """Bring a v4 store to v5: the held-worker column on `runs`, and the
-    recorder claim on `artifacts`, held by every row that was still recording
-    and dropped by every row that had settled, which is what v4's own recovery
-    read."""
+    """Bring a v4 store to v5: the held-worker column on `runs` and the
+    recorder claim on `artifacts`, then what each one has to say about the
+    rows already there.
+
+    The claim is held by every artifact row that was still recording and
+    dropped by every row that had settled, which is what v4's own recovery
+    read. The held-worker column is marked on the runs an earlier version
+    settled without proving its worker gone.
+    """
     _add_columns(conn, V5_COLUMNS)
     conn.execute(V5_BACKFILL)
+    _hold_unproved_workers(conn)
 
 
 # Each step and the version it lands on, in order. A store at a version below

@@ -12,6 +12,7 @@ import subprocess
 import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from romper.runs import (
     DISPLAY_UNAVAILABLE,
     FIXTURE_WORKER,
     GUI_UNAVAILABLE,
+    SCOPE_UNDRAINED,
     AgentConfig,
     GuiConfig,
     RepoConfig,
@@ -52,8 +54,6 @@ SCOPE_GRACE_SECONDS = 5.0
 # How long the daemon waits for the scope systemd-run created to be loaded and
 # to carry an invocation id. The worker has already answered a frame by then.
 INVOCATION_WAIT_SECONDS = 5.0
-# Why a run whose scope would not drain is failed closed.
-SCOPE_UNDRAINED = "scope_undrained"
 # Why a resumed run whose checkout no longer holds its snapshot is refused.
 WORKTREE_CHANGED = "worktree_changed"
 # How long one minute of `[runs] turn_timeout` is. The fault driver scales it
@@ -292,6 +292,20 @@ class ScopeUndrained(RunError):
         super().__init__(SCOPE_UNDRAINED, f"the run scope is not drained: {detail}")
 
 
+@dataclass
+class DrainProof:
+    """Whether this run's worker is proved gone, read by every exit.
+
+    A turn sets it unproved before anything of the run can start, and only
+    that turn's own drain sets it back, so a failure that leaves the question
+    open keeps the run's agent slot however the driver leaves the turn. The
+    daemon's release pass gives the slot back once it has proved the worker
+    gone, read-only.
+    """
+
+    proved: bool = True
+
+
 class MonotonicClock:
     def __init__(self, floor: str | None = None) -> None:
         self._last = datetime.fromisoformat(floor).astimezone(UTC) if floor else None
@@ -433,6 +447,7 @@ def drive_turn(
     prompt_digest: dict[str, int | str],
     clock: MonotonicClock,
     lock_fd: int,
+    drain: DrainProof,
     spec: AdapterSpec = ADAPTERS[FIXTURE_WORKER],
     pin: readiness.WorkerPin | None = None,
     settings: AgentConfig | None = None,
@@ -463,9 +478,16 @@ def drive_turn(
     recording is started before the worker and stopped at the teardown, and
     neither call can fail this turn: an artifact is evidence attached to a
     run, never a condition of it (Q13).
+
+    `drain` is the caller's record of whether this turn's worker is proved
+    gone. The teardown is the only thing that can prove it, so any other way
+    out of this turn leaves the caller holding the run's slot.
     """
     run_dir = layout.run_dir(run_id)
     scope = start_scope(layout, runs, run_id=run_id, turn_id=turn_id, turn_seq=turn_seq)
+    # From here a worker of this run can exist, and nothing but this turn's own
+    # teardown can say it is gone again.
+    drain.proved = False
     session: WorkerSession | None = None
     recording: artifacts.Recording | None = None
     undrained: str | None = None
@@ -660,9 +682,15 @@ def drive_turn(
         # Nothing of this turn may still write to the run before it is read,
         # and a launch that never finished its handshake leaves a scope too.
         handle = None if session is None else session.proc
-        if session is not None:
-            session.close()
-        undrained = drain_scope(layout, scope, handle)
+        try:
+            if session is not None:
+                session.close()
+        finally:
+            # The drain is both the only thing that stops the scope and the
+            # only thing that proves the worker gone, so a close that failed
+            # does not skip it, and a drain that fails proves nothing.
+            undrained = drain_scope(layout, scope, handle)
+            drain.proved = undrained is None
         if recording is not None:
             # The worker is gone, so the recorder has every frame of this turn
             # there will be. Its own unit is stopped here and its row settled.
@@ -730,12 +758,17 @@ def drive_claimed_run(
     """Build a claimed run's workspace, then drive its turns: the claimed
     one, and each turn queued behind it, on the checkout the turn before it
     left. Any error settles the run failed. A shutdown instead leaves the run
-    as it is, for the daemon to settle with the recovery table."""
+    as it is, for the daemon to settle with the recovery table.
+
+    A failure keeps the run's agent slot unless the turn's teardown proved its
+    worker gone. One rule, read by every handler here, so no way out of a turn
+    can free a slot beside a worker that may still be alive."""
     runs = store.RunStore(layout)
     clock = MonotonicClock()
     run_dir_fd: int | None = None
     lock_fd: int | None = None
     screen: launcher.DisplayLease | None = None
+    drain = DrainProof()
     try:
         # Stored values are parsed here, inside the handler, so a bad one
         # settles the run failed instead of ending the thread.
@@ -845,6 +878,7 @@ def drive_claimed_run(
                 prompt_digest=claim.prompt_digest,
                 clock=clock,
                 lock_fd=lock_fd,
+                drain=drain,
                 spec=spec,
                 pin=pin,
                 settings=settings,
@@ -878,21 +912,28 @@ def drive_claimed_run(
             code=failure.code,
             clock=clock,
         )
-    except ScopeUndrained as error:
-        # A worker that may still be alive keeps the run's slot, which only a
-        # later drain gives back.
+    except RunError as error:
+        # `ScopeUndrained` arrives here too, with its own reason code. Its
+        # hold is the same rule as every other failure's: a worker that may
+        # still be alive keeps the run's slot, which only a later proof of its
+        # exit gives back.
         fail_run(
             runs,
             claim.run_id,
             claim.turn_id,
             error.code,
             clock,
-            worker_held=True,
+            worker_held=not drain.proved,
         )
-    except RunError as error:
-        fail_run(runs, claim.run_id, claim.turn_id, error.code, clock)
     except BaseException:
-        fail_run(runs, claim.run_id, claim.turn_id, "run_failed", clock)
+        fail_run(
+            runs,
+            claim.run_id,
+            claim.turn_id,
+            "run_failed",
+            clock,
+            worker_held=not drain.proved,
+        )
         raise
     finally:
         if screen is not None:

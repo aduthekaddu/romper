@@ -842,6 +842,7 @@ def _drive_one_turn(
             prompt_digest=claim.prompt_digest,
             clock=MonotonicClock(claim.created_at),
             lock_fd=lock_fd,
+            drain=driver.DrainProof(),
             sandbox=SandboxConfig(bwrap=bwrap),
             screen=lease,
             gui=GuiConfig(enabled=True, size="320x240", max_recording_seconds=30),

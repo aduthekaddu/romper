@@ -155,6 +155,21 @@ def test_generic_cli_refuses_a_relative_command(unserved_runs_env):
     _refused(unserved_runs_env, "invalid_config", "absolute")
 
 
+@pytest.mark.parametrize("worker", ["cli", "acp"])
+def test_a_generic_worker_row_with_no_command_is_refused(unserved_runs_env, worker):
+    """A generic row runs whatever command it names, so a row naming that
+    worker and no command has nothing to run and is refused where it is
+    written.
+
+    An agent's own key is a different thing: `cli` and `acp` are two of the
+    registry's own rows, and naming one with no table runs the bundled
+    fixture, as naming any other built-in with no table does (decision 27).
+    """
+    with unserved_runs_env.config_path.open("a", encoding="utf-8") as stream:
+        stream.write(f"\n[runs.agents.{worker}]\nworker = {json.dumps(worker)}\n")
+    _refused(unserved_runs_env, "invalid_config", "command must be an argv array")
+
+
 @pytest.mark.parametrize("mode", [0o720, 0o702], ids=["group", "other"])
 def test_generic_cli_refuses_a_group_writable_command(unserved_runs_env, mode):
     _configure(unserved_runs_env, mode=mode)

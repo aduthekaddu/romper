@@ -366,10 +366,12 @@ def _agent_report(
     way_out, egress_reason = _egress(layout, config)
     # Each check that ran, with the reason it failed or None. A check that
     # never ran is in neither list: a digest is only checked for a file this
-    # root pins at all.
+    # root pins at all, and a runtime tree is no such file. What proved the
+    # tree is the resolver inside the binary check, which reports under its
+    # own name, so a report of one claims no digest (decision 44).
     checks: list[tuple[str, Reason | None]] = [(CHECK_SANDBOX, sandbox_reason)]
     checks.append((CHECK_BINARY, binary_reason))
-    if pinned is not None:
+    if isinstance(pinned, PinnedBinary):
         digest_reason = _digest(layout, setting, pinned)
         checks.append((CHECK_DIGEST, digest_reason))
         if digest_reason is not None:
@@ -486,9 +488,11 @@ def _verify_pin(layout: RunsLayout, setting: AgentConfig, pinned: WorkerPin) -> 
 
 
 def _digest(
-    layout: RunsLayout, setting: AgentConfig, pinned: WorkerPin
+    layout: RunsLayout, setting: AgentConfig, pinned: PinnedBinary
 ) -> Reason | None:
-    """Whether every file this pin covers is the file the pin names."""
+    """Whether every file this pin covers is the file the pin names. Only a
+    pin that names files has this check; a report never claims it for one that
+    does not."""
     try:
         _verify_pin(layout, setting, pinned)
     except RunError as error:
