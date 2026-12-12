@@ -194,6 +194,31 @@ def sync(
     return changed
 
 
+PANEL_VARS = ("DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER")
+PANEL_SECONDS = 10.0
+
+
+def panels(
+    display: str, runner: Runner = subprocess.run, proc: Path = Path("/proc")
+) -> dict[int, dict[str, str]]:
+    """The desktop user's xfce4-panel processes on display, by PID, each
+    with its PANEL_VARS."""
+    result = runner(
+        ["pgrep", "-u", desktop.USER, "-x", "xfce4-panel"],
+        capture_output=True,
+        text=True,
+    )
+    found = {}
+    for value in result.stdout.split():
+        try:
+            env = desktop.session_env(int(value), proc, PANEL_VARS)
+        except (ValueError, desktop.DesktopError):
+            continue
+        if env["DISPLAY"] == display:
+            found[int(value)] = env
+    return found
+
+
 def restart_panel(
     env: dict[str, str],
     runner: Runner = subprocess.run,
@@ -202,7 +227,52 @@ def restart_panel(
     clock: Callable[[], float] = time.monotonic,
     proc: Path = Path("/proc"),
 ) -> None:
-    runner(
-        desktop.as_desktop_user(["xfce4-panel", "--restart"], env),
-        capture_output=True,
+    """Start the display's panel again so it shows the dock, and fail unless
+    exactly one panel then runs there.
+
+    The old panel quits, and the new one starts once it has exited. With
+    xfce4-panel --restart the old panel starts the new one before it exits,
+    and a new panel that finds the old one still on the session bus quits,
+    which leaves the desktop with no panel (#80)."""
+    display = env["DISPLAY"]
+
+    def wait(done: Callable[[], bool]) -> bool:
+        deadline = clock() + PANEL_SECONDS
+        while not done():
+            if clock() > deadline:
+                return False
+            sleep(0.2)
+        return True
+
+    old = panels(display, runner, proc)
+    if old:
+        result = runner(
+            desktop.as_desktop_user(["xfce4-panel", "--quit"], env),
+            capture_output=True,
+            text=True,
+        )
+        if not wait(lambda: not panels(display, runner, proc)):
+            message = f"the panel on {display} did not quit"
+            if result.returncode:
+                message += f": {result.stderr.strip()}"
+            raise DockError(message)
+    # With the old panel's session manager the new panel joins the Xfce
+    # session, which starts it again if it crashes.
+    start_env = dict(env)
+    for panel in old.values():
+        if "SESSION_MANAGER" in panel:
+            start_env["SESSION_MANAGER"] = panel["SESSION_MANAGER"]
+    # It starts in the session's home, as the session started the old one,
+    # and holds none of this command's pipes, so a caller that reads them
+    # is not kept waiting.
+    popen(
+        desktop.as_desktop_user(["xfce4-panel"], start_env),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        cwd=env["HOME"],
     )
+    if not wait(lambda: len(panels(display, runner, proc)) == 1):
+        count = len(panels(display, runner, proc))
+        raise DockError(f"{count} panels run on {display} after the restart, not one")
