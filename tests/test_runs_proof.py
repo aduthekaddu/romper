@@ -738,16 +738,20 @@ class FakeUninstallHost:
     the data wants once it is gone; every `KEPT` and `RESTORED` entry
     answers a reading of its own. `breaks` names an entry the uninstall
     changes, `doubles` one the reinstall changes, which is what a store
-    counted twice looks like, and `again` one that only the second run of
-    `moment`'s command changes.
+    counted twice looks like, `again` one that only the second run of
+    `moment`'s command changes, and `wrong` one that never reads the way the
+    data says.
 
     A readback two entries share is answered from the state the host is in,
     as the host itself would answer it.
     """
 
-    def __init__(self, *, breaks=(), doubles=(), again=(), moment="uninstall"):
+    def __init__(
+        self, *, breaks=(), doubles=(), again=(), wrong=(), moment="uninstall"
+    ):
         import runs_smoke
 
+        self.wrong = set(wrong)
         self.breaks = set(breaks)
         self.doubles = set(doubles)
         self.again = set(again)
@@ -773,7 +777,7 @@ class FakeUninstallHost:
         if group == "restored" and not self.installed:
             return runs_smoke.ABSENT
         if entry.want not in (runs_smoke.SAME, runs_smoke.STILL):
-            return entry.want
+            return "another reading" if entry.name in self.wrong else entry.want
         if entry.name in self.breaks and self.uninstalls:
             return f"{entry.name} changed"
         if entry.name in self.doubles and self.setups:
@@ -1017,3 +1021,26 @@ def test_a_second_uninstall_or_setup_must_change_nothing(monkeypatch, moment):
     verdicts = {check.name: check.verdict for check in report.checks}
     assert verdicts[f"second {moment}"] is runs_smoke.Verdict.FAIL
     assert (host.uninstalls, host.setups) == (2, 2)
+
+
+def test_a_reading_the_host_never_had_is_no_verdict_on_the_uninstall(monkeypatch):
+    """One entry's own text and this host disagreeing before anything
+    happened says the readback or the host is wrong, not that the uninstall
+    or the reinstall broke something, so it is INCONCLUSIVE."""
+    import runs_smoke
+
+    monkeypatch.setenv("reuse_expected", "1")
+    wrong = next(
+        entry.name
+        for entry in runs_smoke.KEPT
+        if entry.want not in (runs_smoke.SAME, runs_smoke.STILL)
+    )
+    host = FakeUninstallHost(wrong={wrong})
+    report = runs_smoke.Report()
+
+    runs_smoke.uninstall_phase(host, runs_smoke.pre_uninstall(host), report)
+
+    verdicts = {check.name: check.verdict for check in report.checks}
+    assert verdicts[f"uninstall {wrong}"] is runs_smoke.Verdict.INCONCLUSIVE
+    assert verdicts[f"reinstall {wrong}"] is runs_smoke.Verdict.INCONCLUSIVE
+    assert runs_smoke.Verdict.FAIL not in verdicts.values(), report.text()

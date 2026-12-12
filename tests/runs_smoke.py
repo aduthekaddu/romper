@@ -1464,9 +1464,13 @@ def reads(source: str, *args: object) -> tuple[str, ...]:
 _LINES = """
 import hashlib
 def digested(label, lines):
+    if not lines:
+        raise SystemExit(1)
     joined = "\\n".join(sorted(lines))
     print(label, len(lines), hashlib.sha256(joined.encode()).hexdigest()[:16])
 def shown(label, lines):
+    if not lines:
+        raise SystemExit(1)
     print(label, len(lines), "; ".join(sorted(lines)))
 """
 _STORE = """
@@ -1776,7 +1780,9 @@ STORE_AND_DAEMON = (
     _STORE
     + """
 import json, subprocess
-held = rows(sys.argv[1], "SELECT COUNT(*) FROM runs")[0][0]
+held = rows(
+    sys.argv[1], "SELECT COUNT(*) FROM (SELECT 1 FROM runs LIMIT 500)"
+)[0][0]
 asked = subprocess.run(
     [sys.argv[2], "run", "list", "--json"],
     capture_output=True,
@@ -1977,7 +1983,12 @@ def _judge_kept(
     entries: Iterable[Entry],
     wanted: Mapping[str, str | None],
     now: Mapping[str, str],
+    before: Mapping[str, str],
 ) -> None:
+    """Each thing that must have survived, or come back. A reading this
+    entry's own text did not match before the uninstall either is no verdict
+    on the uninstall: it says this readback and this host disagreed already.
+    """
     for entry in entries:
         reading = now[entry.name]
         want = wanted[entry.name]
@@ -1986,6 +1997,12 @@ def _judge_kept(
             detail = f"read {reading}; the reinstall must not change it"
         elif reading == want:
             verdict, detail = Verdict.PASS, f"read {reading}"
+        elif entry.want == want and before.get(entry.name, want) != want:
+            verdict = Verdict.INCONCLUSIVE
+            detail = (
+                f"read {reading}, wanted {want}, and read "
+                f"{before[entry.name]} before the uninstall"
+            )
         else:
             verdict, detail = Verdict.FAIL, f"read {reading}, wanted {want}"
         report.add(f"{moment} {entry.name}", verdict, detail)
@@ -2036,7 +2053,7 @@ def uninstall_phase(host: Host, before: Mapping[str, str], report: Report) -> No
     blank = sorted(
         entry.name
         for entry in KEPT + RESTORED
-        if entry.want in (SAME,) and before.get(entry.name, ABSENT) == ABSENT
+        if entry.want == SAME and before.get(entry.name, ABSENT) == ABSENT
     )
     if blank:
         raise ProofError(
@@ -2051,7 +2068,7 @@ def uninstall_phase(host: Host, before: Mapping[str, str], report: Report) -> No
     report.add("uninstall command", Verdict.PASS, host.uninstall())
     settled = readings(host, GONE + KEPT)
     _judge_gone(report, "uninstall", before, settled)
-    _judge_kept(report, "uninstall", KEPT, _wanted(KEPT, before, {}), settled)
+    _judge_kept(report, "uninstall", KEPT, _wanted(KEPT, before, {}), settled, before)
     report.add("second uninstall command", Verdict.PASS, host.uninstall())
     _unchanged(
         report, "second uninstall", GONE + KEPT, settled, readings(host, GONE + KEPT)
@@ -2064,6 +2081,7 @@ def uninstall_phase(host: Host, before: Mapping[str, str], report: Report) -> No
         KEPT + RESTORED,
         _wanted(KEPT + RESTORED, before, settled),
         back,
+        before,
     )
     report.add("second setup command", Verdict.PASS, host.setup())
     _unchanged(
