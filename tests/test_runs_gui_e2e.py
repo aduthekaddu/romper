@@ -1,0 +1,473 @@
+"""A run that asks for a screen gets one display, and no run can reach another's.
+
+The display a GUI run gets is reserved before it exists, recorded on the run's
+row before its unit starts, and released once, by the run that holds it. What
+the worker sees of X is one socket inside its own `/tmp` and one cookie, so the
+two sandbox tests here are the decider for `DISPLAY=:<N>`: the first proves a
+worker reaches its own display, and the second proves the same worker reaches
+neither a sibling's socket nor its abstract address.
+"""
+
+import errno
+import os
+import secrets
+import signal
+import socket as socket_module
+import subprocess
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from conftest import CLI_TIMEOUT_SECONDS
+from test_runs_core_e2e import LocalRunsEnv, _cli_payload, _run_git
+from test_runs_sandbox_e2e import (
+    REQUIRE_SANDBOX_ENV,
+    SANDBOX_BINARY_ENV,
+    _sandbox_unavailable,
+)
+
+from romper import display as display_module
+from romper.runs import GuiConfig, RunError, launcher, parse_runs_table
+from romper.runs.audit import digest_text
+from romper.runs.driver import DisplayLease, MonotonicClock
+from romper.runs.layout import RunsLayout
+from romper.runs.store import RunStore
+
+pytest_plugins = ["test_runs_core_e2e"]
+
+REPOS = {"scratch": {"path": "/repos/scratch", "base_ref": "refs/heads/main"}}
+PROMPT = "draw something"
+# A screen small enough to start in a test and large enough for xdpyinfo to
+# report a size at all.
+TEST_SCREEN = "320x240x24"
+XVFB_READY_SECONDS = 20.0
+# The abstract address every X server binds beside its filesystem socket. A
+# worker in its own network namespace owns its own abstract namespace, so this
+# address reaches nothing of the host.
+ABSTRACT_PROBE = (
+    "import socket, sys\n"
+    "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+    "try:\n"
+    "    s.connect('\\0/tmp/.X11-unix/X' + sys.argv[1])\n"
+    "except OSError as error:\n"
+    "    print(error.errno)\n"
+    "else:\n"
+    "    print('connected')\n"
+)
+
+
+class FakeDisplays:
+    """The one allocator, as the run path uses it: a reservation, a unit start
+    that makes the display's socket and cookie, and a stop that checks what the
+    caller holds. It records every call, so a test can read the order."""
+
+    def __init__(self, root: Path, *, uid: int | None = None) -> None:
+        self.x11 = root / ".X11-unix"
+        self.x11.mkdir(parents=True)
+        self.runtime = root / "runtime"
+        self.runtime.mkdir()
+        self.uid = os.geteuid() if uid is None else uid
+        self.records: dict[str, display_module.DisplaySession] = {}
+        self.calls: list[tuple[str, object]] = []
+        self.sockets: list[socket_module.socket] = []
+        self.on_start = None
+
+    def reserve(self, *, kind, display=None, env=None):
+        assert kind == display_module.RUN_KIND
+        number = 78 + len(self.records)
+        name = display or f":{number}"
+        record = display_module.DisplaySession(
+            name,
+            display_module.display_unit(name, kind),
+            str(self.runtime),
+            str(self.runtime / f"Xauthority{display_module.display_number(name)}"),
+            None,
+            secrets.token_hex(16),
+            kind,
+        )
+        self.records[name] = record
+        self.calls.append(("reserve", (name, env)))
+        return record
+
+    def start_reserved(self, record):
+        self.calls.append(("start", record.display))
+        if self.on_start is not None:
+            self.on_start(record)
+        number = display_module.display_number(record.display)
+        listener = socket_module.socket(socket_module.AF_UNIX)
+        listener.bind(str(self.x11 / f"X{number}"))
+        listener.listen(1)
+        self.sockets.append(listener)
+        Path(record.authority).write_bytes(b"cookie")
+        Path(record.authority).chmod(0o600)
+        return record
+
+    def unit_invocation_id(self, unit):
+        self.calls.append(("invocation", unit))
+        return "b" * 32
+
+    def unit_is_active(self, unit, invocation_id):
+        return True
+
+    def stop(self, display, *, expected_generation=None, kind=None):
+        record = self.records.get(display)
+        if record is None:
+            raise ValueError("display is not managed by romper")
+        if kind is not None and record.kind != kind:
+            raise ValueError(f"{display} is not a {kind} display")
+        if expected_generation is not None and record.generation != expected_generation:
+            raise ValueError(f"{display} is not the display the caller was given")
+        self.calls.append(("stop", display))
+        del self.records[display]
+
+    def close(self) -> None:
+        for listener in self.sockets:
+            listener.close()
+
+
+@pytest.fixture
+def displays(tmp_path, monkeypatch):
+    from romper.runs import driver
+
+    fake = FakeDisplays(tmp_path / "displays")
+    monkeypatch.setattr(driver, "display_manager", lambda: fake)
+    try:
+        yield fake
+    finally:
+        fake.close()
+
+
+@pytest.fixture
+def runs_env(unserved_runs_env: LocalRunsEnv) -> LocalRunsEnv:
+    env = unserved_runs_env
+    base_sha = _run_git(
+        env.scratch_repo, "rev-parse", "HEAD", ceiling=env.local_root
+    ).stdout.strip()
+    return replace(env, base_sha=base_sha)
+
+
+@pytest.fixture
+def gui_store(runs_env: LocalRunsEnv):
+    layout = RunsLayout.local(runs_env.local_root)
+    runs = RunStore(layout)
+    runs.prepare_store()
+    try:
+        yield layout, runs, runs_env
+    finally:
+        layout.close()
+
+
+def _gui_run(layout: RunsLayout, runs: RunStore, env: LocalRunsEnv) -> str:
+    run_id = secrets.token_hex(8)
+    created = runs.create_run(
+        run_id=run_id,
+        repo="scratch",
+        agent="codex",
+        worktree=str(layout.run_dir(run_id) / "worktree"),
+        base_sha=env.base_sha,
+        created_at=MonotonicClock().now(),
+        prompt_digest=digest_text(PROMPT),
+        gui=True,
+    )
+    assert created.claimed
+    return run_id
+
+
+def _row(runs: RunStore, run_id: str) -> tuple[int, int | None, str | None]:
+    with runs._read_conn() as conn:
+        row = conn.execute(
+            "SELECT gui, display, display_generation FROM runs WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+    return int(row["gui"]), row["display"], row["display_generation"]
+
+
+def _enable_gui(env: LocalRunsEnv, size: str = "1280x800") -> None:
+    with env.config_path.open("a", encoding="utf-8") as handle:
+        handle.write(f'\n[runs.gui]\nenabled = true\nsize = "{size}"\n')
+
+
+def _create_gui(env: LocalRunsEnv) -> dict[str, object]:
+    _, payload = _cli_payload(
+        env,
+        [
+            "run",
+            "create",
+            "--repo",
+            "scratch",
+            "--agent",
+            "codex",
+            "--prompt",
+            PROMPT,
+            "--gui",
+            "--json",
+            "--config",
+            str(env.config_path),
+            "--local-root",
+            str(env.local_root),
+        ],
+    )
+    return payload
+
+
+def test_the_gui_table_is_off_by_default_and_checks_its_keys() -> None:
+    assert parse_runs_table({"repos": REPOS}) is not None
+    with pytest.raises(RunError) as unknown:
+        parse_runs_table({"repos": REPOS, "gui": {"enabled": True, "stream": 1}})
+    assert unknown.value.code == "invalid_config"
+    for table in ({"enabled": "yes"}, {"size": "huge"}, {"size": 1280}):
+        with pytest.raises(RunError) as err:
+            parse_runs_table({"repos": REPOS, "gui": table})
+        assert err.value.code == "invalid_config"
+        assert "runs.gui" in str(err.value)
+
+
+def test_gui_run_without_the_config_gate_refuses_gui_unavailable(
+    runs_env: LocalRunsEnv,
+) -> None:
+    """A screen is a second kind of resource on the host, so the request alone
+    is not enough: a root that never configured one refuses before anything is
+    stored or audited as a create."""
+    refused = _create_gui(runs_env)
+    assert refused["error"] == "gui_unavailable", refused
+    audit = runs_env.audit_log.read_text(encoding="utf-8")
+    assert "gui_unavailable" in audit
+    assert '"outcome": "denied"' in audit
+    _enable_gui(runs_env)
+    # With the gate open the same request passes it and refuses for the only
+    # other reason this root has: no daemon owns its runs.
+    assert _create_gui(runs_env)["error"] == "daemon_unavailable"
+
+
+def test_display_record_written_before_the_unit_starts(displays, gui_store) -> None:
+    from romper.runs import driver
+
+    layout, runs, env = gui_store
+    run_id = _gui_run(layout, runs, env)
+    seen: list[tuple[int, int | None, str | None]] = []
+    displays.on_start = lambda record: seen.append(_row(runs, run_id))
+    assert _row(runs, run_id) == (1, None, None)
+    lease = driver.acquire_display(
+        layout, runs, run_id=run_id, gui=GuiConfig(enabled=True)
+    )
+    assert seen == [(1, 78, lease.generation)]
+    assert [name for name, _ in displays.calls][:2] == ["reserve", "start"]
+    assert lease.display == 78
+    assert lease.socket == displays.x11 / "X78"
+    assert _row(runs, run_id) == (1, 78, lease.generation)
+
+
+def test_the_display_unit_is_asked_for_the_configured_size(displays, gui_store):
+    from romper.runs import driver
+
+    layout, runs, env = gui_store
+    run_id = _gui_run(layout, runs, env)
+    driver.acquire_display(
+        layout, runs, run_id=run_id, gui=GuiConfig(enabled=True, size="800x600")
+    )
+    assert displays.calls[0] == (
+        "reserve",
+        (":78", {"ROMPER_RUN_DISPLAY_SIZE": "800x600"}),
+    )
+
+
+def test_display_is_released_once_and_only_by_its_run(displays, gui_store) -> None:
+    from romper.runs import daemon, driver
+
+    layout, runs, env = gui_store
+    run_id = _gui_run(layout, runs, env)
+    lease = driver.acquire_display(
+        layout, runs, run_id=run_id, gui=GuiConfig(enabled=True)
+    )
+    other = _gui_run(layout, runs, env)
+    stolen = driver.acquire_display(
+        layout, runs, run_id=other, gui=GuiConfig(enabled=True)
+    )
+
+    # The generation the row holds is the one the display was reserved with, so
+    # a run that names another run's number stops nothing.
+    with pytest.raises(ValueError):
+        displays.stop(
+            f":{stolen.display}",
+            expected_generation=lease.generation,
+            kind=display_module.RUN_KIND,
+        )
+
+    assert driver.release_display(layout, runs, run_id=run_id, lease=lease)
+    assert _row(runs, run_id) == (1, None, None)
+    assert ("stop", ":78") in displays.calls
+    # Released once: the second release has no row to clear and stops nothing.
+    before = list(displays.calls)
+    assert not driver.release_display(layout, runs, run_id=run_id, lease=lease)
+    assert displays.calls == before
+
+    # A daemon that ends while the other run holds its display settles that
+    # run on its next start, and the display goes with it.
+    daemon._release_recorded_display(runs, runs.read_active_run(other))
+    assert ("stop", ":79") in displays.calls
+    assert _row(runs, other) == (1, None, None)
+
+
+def _free_display(x11: Path) -> int:
+    for number in range(120, 200):
+        if (
+            not (x11 / f"X{number}").exists()
+            and not Path(f"/tmp/.X{number}-lock").exists()
+        ):
+            return number
+    raise AssertionError("no display number is free on this host")
+
+
+class Screen:
+    """A real Xvfb of this test's own, with its own cookie file."""
+
+    def __init__(self, number: int, proc: subprocess.Popen, authority: Path) -> None:
+        self.number = number
+        self.proc = proc
+        self.authority = authority
+        self.socket = Path(f"/tmp/.X11-unix/X{number}")
+
+
+@pytest.fixture
+def screen(tmp_path):
+    """Start Xvfb displays for this test and stop each one by its exact pid."""
+    started: list[Screen] = []
+
+    def start() -> Screen:
+        number = _free_display(Path("/tmp/.X11-unix"))
+        authority = tmp_path / f"Xauthority{number}"
+        authority.write_bytes(b"")
+        subprocess.run(
+            [
+                "xauth",
+                "-q",
+                "-f",
+                str(authority),
+                "add",
+                f":{number}",
+                ".",
+                os.urandom(16).hex(),
+            ],
+            check=True,
+            timeout=CLI_TIMEOUT_SECONDS,
+        )
+        proc = subprocess.Popen(
+            [
+                "Xvfb",
+                f":{number}",
+                "-screen",
+                "0",
+                TEST_SCREEN,
+                "-auth",
+                str(authority),
+                "-nolisten",
+                "tcp",
+                "-noreset",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        screen = Screen(number, proc, authority)
+        started.append(screen)
+        deadline = time.monotonic() + XVFB_READY_SECONDS
+        while time.monotonic() < deadline:
+            if screen.socket.exists():
+                return screen
+            assert proc.poll() is None, "Xvfb stopped before its socket appeared"
+            time.sleep(0.05)
+        raise AssertionError(f"Xvfb :{number} never created its socket")
+
+    try:
+        yield start
+    finally:
+        for screen in started:
+            if screen.proc.poll() is None:
+                os.kill(screen.proc.pid, signal.SIGTERM)
+            screen.proc.wait(timeout=CLI_TIMEOUT_SECONDS)
+
+
+def _in_sandbox(bwrap: Path, lease: DisplayLease, argv: list[str]):
+    """Run one command inside the sandbox a GUI worker gets: its own `/tmp`
+    holding the single bound socket, the single cookie, and nothing else."""
+    cookie_fd = launcher.display_cookie_fd(lease)
+    try:
+        return subprocess.run(
+            [
+                *launcher.sandbox_argv(bwrap),
+                *launcher.display_argv(lease, cookie_fd),
+                *launcher.SANDBOX_REMOUNTS,
+                "--",
+                *argv,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=CLI_TIMEOUT_SECONDS,
+            check=False,
+            pass_fds=(cookie_fd,),
+        )
+    finally:
+        os.close(cookie_fd)
+
+
+def _lease(screen: Screen) -> DisplayLease:
+    return DisplayLease(
+        display=screen.number,
+        generation="c" * 32,
+        socket=screen.socket,
+        authority=screen.authority,
+        invocation_id="d" * 32,
+    )
+
+
+@pytest.fixture(scope="session")
+def bwrap() -> Path:
+    """The sandbox binary these tests run a worker inside, read through the
+    same gate the other sandbox tests use, so one host fact decides both."""
+    reason = _sandbox_unavailable()
+    if reason is not None:
+        if os.environ.get(REQUIRE_SANDBOX_ENV) == "1":
+            pytest.fail(reason)
+        pytest.skip(reason)
+    return Path(os.environ[SANDBOX_BINARY_ENV])
+
+
+def test_gui_worker_connects_to_its_own_display(bwrap, screen) -> None:
+    mine = screen()
+    result = _in_sandbox(bwrap, _lease(mine), ["/usr/bin/xdpyinfo"])
+    assert result.returncode == 0, result.stderr
+    assert "dimensions:" in result.stdout
+    assert f":{mine.number}" in result.stdout
+
+
+def test_gui_worker_cannot_reach_a_sibling_display(bwrap, screen) -> None:
+    mine = screen()
+    sibling = screen()
+    lease = _lease(mine)
+    control = _in_sandbox(bwrap, lease, ["/usr/bin/xdpyinfo"])
+    assert control.returncode == 0, control.stderr
+
+    through_path = _in_sandbox(
+        bwrap,
+        lease,
+        ["/usr/bin/xdpyinfo", "-display", f":{sibling.number}"],
+    )
+    assert through_path.returncode != 0
+    assert "unable to open display" in through_path.stderr
+
+    abstract = _in_sandbox(
+        bwrap,
+        lease,
+        [
+            launcher.SANDBOX_PYTHON,
+            "-I",
+            "-c",
+            ABSTRACT_PROBE,
+            str(sibling.number),
+        ],
+    )
+    assert abstract.returncode == 0, abstract.stderr
+    assert abstract.stdout.strip() == str(errno.ECONNREFUSED), abstract.stdout
+    # The control runs last as well, so a sandbox that could reach nothing at
+    # all cannot pass for isolation.
+    assert _in_sandbox(bwrap, lease, ["/usr/bin/xdpyinfo"]).returncode == 0
