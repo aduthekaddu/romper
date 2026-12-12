@@ -117,6 +117,12 @@ def _fixture(tmp_path: Path, *, pinned: str | None = None) -> Hermes:
         f'"$*" "$(compgen -e | sort | tr "\\n" " ")" >> "{log}"\n'
         f'mkdir -p "$HOME/{Path(CHECKOUT).parent}"\n'
         f'cp -R "{source}" "$HOME/{CHECKOUT}"\n'
+        # A vendor script sets its own modes, and this one leaves a settings
+        # file and a directory that anybody may write, as a script with a
+        # loose umask does.
+        f'printf "defaults\\n" > "$HOME/{CHECKOUT}/.env"\n'
+        f'chmod 0666 "$HOME/{CHECKOUT}/.env"\n'
+        f'chmod 0777 "$HOME/{Path(BINARY).parent}" "$HOME/{CHECKOUT}"\n'
     )
     recipe = tmp_path / "catalog" / "hermes.toml"
     recipe.parent.mkdir(exist_ok=True)
@@ -168,6 +174,12 @@ def _ledger(tmp_path: Path) -> list[str]:
     return path.read_text().splitlines() if path.exists() else []
 
 
+def _said(tmp_path: Path) -> str:
+    """What the step told the operator, as lib.sh's log would print it."""
+    path = tmp_path / "log"
+    return path.read_text() if path.exists() else ""
+
+
 def _script_log(fixture: Hermes) -> dict[str, str]:
     """What setup handed the install script, from the one run it made."""
     lines = fixture.log.read_text().splitlines()
@@ -201,7 +213,18 @@ def test_installer_builds_the_runtime_outside_the_desktop_home(tmp_path):
     assert log["home"] == str(tree)
     assert log["pwd"] == str(tree)
     assert log["args"] == f"--commit {fixture.pinned} --non-interactive"
-    assert log["env"].split() == ["HOME", "LANG", "LOGNAME", "PATH", "TERM", "USER"]
+    # The six setup sets, and PWD and SHLVL, which the script's own shell
+    # sets. Nothing of romper's own environment reaches a vendor script.
+    assert log["env"].split() == [
+        "HOME",
+        "LANG",
+        "LOGNAME",
+        "PATH",
+        "PWD",
+        "SHLVL",
+        "TERM",
+        "USER",
+    ]
     # The desktop's install is still every byte it was.
     assert _bytes(tmp_path / "homes" / "romper" / ".hermes") == desktop
 
@@ -221,7 +244,7 @@ def test_installer_refuses_a_checkout_at_another_commit(tmp_path):
     # The rest of setup is unharmed: a host keeps working and `hermes` runs
     # are the only thing missing.
     assert result.returncode == 0, result.stderr
-    assert "Hermes" in result.stdout
+    assert "Hermes runs are unavailable" in _said(tmp_path)
     assert fixture.log.is_file(), "the step never ran the script"
     assert not _runtime(tmp_path).exists()
     assert not any(
