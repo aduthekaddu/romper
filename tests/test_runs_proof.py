@@ -729,3 +729,153 @@ def test_drive_revokes_every_token_it_minted_when_it_stops(tmp_path):
     assert [name.rsplit("-", 1)[1] for name in host.revoked] == ["owner", "other"]
     assert report.checks[-1].name == "cleanup tokens"
     assert report.checks[-1].verdict is runs_smoke.Verdict.PASS
+
+
+class FakeUninstallHost:
+    """The host section 4 describes, and the two commands that move it.
+
+    Every `GONE` thing is there while romper is installed and answers what
+    the data wants once it is gone; every `KEPT` and `RESTORED` entry
+    answers a reading of its own. `breaks` names an entry the uninstall
+    changes and `doubles` one the reinstall changes, which is what a store
+    counted twice looks like.
+    """
+
+    def __init__(self, *, breaks=(), doubles=()):
+        import runs_smoke
+
+        self.breaks = set(breaks)
+        self.doubles = set(doubles)
+        self.installed = True
+        self.uninstalls = 0
+        self.setups = 0
+        self.entries = {
+            entry.argv: (group, entry)
+            for group, entries in (
+                ("gone", runs_smoke.GONE),
+                ("kept", runs_smoke.KEPT),
+                ("restored", runs_smoke.RESTORED),
+            )
+            for entry in entries
+        }
+
+    def _reading(self, group, entry):
+        import runs_smoke
+
+        if group == "gone":
+            return "present" if self.installed else entry.want
+        if group == "restored" and not self.installed:
+            return runs_smoke.ABSENT
+        if entry.want not in (runs_smoke.SAME, runs_smoke.STILL):
+            return entry.want
+        if entry.name in self.breaks and self.uninstalls:
+            return f"{entry.name} changed"
+        if entry.name in self.doubles and self.setups:
+            return f"{entry.name} doubled"
+        return f"{entry.name} reading"
+
+    def attempt(self, argv):
+        import runs_smoke
+
+        reading = self._reading(*self.entries[tuple(argv)])
+        if reading == runs_smoke.ABSENT:
+            return 1, b""
+        return 0, f"{reading}\n".encode()
+
+    def uninstall(self):
+        self.uninstalls += 1
+        self.installed = False
+        return "romper uninstall"
+
+    def setup(self):
+        self.setups += 1
+        self.installed = True
+        return "setup"
+
+
+def _same_entry(runs_smoke, want):
+    return next(entry.name for entry in runs_smoke.KEPT if entry.want == want)
+
+
+@pytest.mark.parametrize("missing", ["every reading", "one digest"])
+def test_phase_refuses_to_run_without_a_pre_uninstall_digest_set(monkeypatch, missing):
+    """With nothing read before the uninstall, every comparison after it
+    would pass on nothing, so the phase refuses before it changes the host."""
+    import runs_smoke
+    from mcp_smoke import ProofError
+
+    monkeypatch.setenv("reuse_expected", "1")
+    host = FakeUninstallHost()
+    before = {} if missing == "every reading" else runs_smoke.pre_uninstall(host)
+    if missing == "one digest":
+        before[_same_entry(runs_smoke, runs_smoke.SAME)] = runs_smoke.ABSENT
+    report = runs_smoke.Report()
+
+    with pytest.raises(ProofError):
+        runs_smoke.uninstall_phase(host, before, report)
+
+    assert (host.uninstalls, host.setups) == (0, 0)
+    assert report.checks == []
+
+
+def test_phase_refuses_unless_the_session_reuses_the_expected_file(monkeypatch):
+    """`romper apps expected` needs the installed CLI, which the uninstall
+    takes away, so the session must already hold the saved file."""
+    import runs_smoke
+    from mcp_smoke import ProofError
+
+    monkeypatch.delenv("reuse_expected", raising=False)
+    host = FakeUninstallHost()
+    report = runs_smoke.Report()
+
+    with pytest.raises(ProofError):
+        runs_smoke.uninstall_phase(host, runs_smoke.pre_uninstall(host), report)
+
+    assert (host.uninstalls, host.setups) == (0, 0)
+
+
+@pytest.mark.parametrize("want", ["SAME", "STILL"])
+def test_kept_entry_failing_its_digest_fails_the_phase(monkeypatch, want):
+    """A thing that must survive and reads differently afterwards fails the
+    phase, whether the uninstall changed it or the reinstall did."""
+    import runs_smoke
+
+    monkeypatch.setenv("reuse_expected", "1")
+    kind = getattr(runs_smoke, want)
+    broken = _same_entry(runs_smoke, kind)
+    moved = {"breaks" if kind == runs_smoke.SAME else "doubles": {broken}}
+    host = FakeUninstallHost()
+    report = runs_smoke.Report()
+
+    runs_smoke.uninstall_phase(host, runs_smoke.pre_uninstall(host), report)
+    assert report.passed(), report.text()
+
+    broken_host = FakeUninstallHost(**moved)
+    broken_report = runs_smoke.Report()
+    runs_smoke.uninstall_phase(
+        broken_host, runs_smoke.pre_uninstall(broken_host), broken_report
+    )
+
+    assert not broken_report.passed()
+    failed = {
+        check.name
+        for check in broken_report.checks
+        if check.verdict is runs_smoke.Verdict.FAIL
+    }
+    assert failed and all(name.endswith(broken) for name in failed), failed
+
+
+def test_every_host_readback_compiles():
+    """Each readback runs on the host, where no test reaches it, so the
+    Python it sends is compiled here."""
+    import runs_smoke
+
+    sources = [
+        entry.argv[entry.argv.index("-c") + 1]
+        for entry in runs_smoke.GONE + runs_smoke.KEPT + runs_smoke.RESTORED
+        if "-c" in entry.argv
+    ]
+
+    assert sources
+    for source in sources:
+        compile(source, "<readback>", "exec")
