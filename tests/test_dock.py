@@ -201,6 +201,14 @@ def assignments(argv):
     return dict(arg.split("=", 1) for arg in argv if "=" in arg)
 
 
+def hang(argv, **kwargs):
+    """A command that never returns: subprocess.run raises once its timeout
+    passes, and without one it would wait for good."""
+    if "timeout" not in kwargs:
+        raise AssertionError(f"{argv} never returns and nothing stops it")
+    raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+
 class FakePanels:
     """The romper user's xfce4-panel processes as pgrep, /proc and the
     panel's own commands show them, with xfce4-panel 4.18's rules: a panel
@@ -208,12 +216,14 @@ class FakePanels:
     --restart has the old panel start the new one before it exits, and
     --restart with no panel running becomes the panel and does not return.
     A panel told to quit exits exit_takes seconds later, or never when None.
-    A fresh start brings up `starts` panels."""
+    A fresh start brings up `starts` panels. The commands in `hangs`, such as
+    pgrep or --quit, never return."""
 
-    def __init__(self, proc, *, exit_takes=1.0, starts=1):
+    def __init__(self, proc, *, exit_takes=1.0, starts=1, hangs=()):
         self.proc = proc
         self.exit_takes = exit_takes
         self.starts = starts
+        self.hangs = hangs
         self.now = 0.0
         self.envs = {}
         self.exits = {}
@@ -255,6 +265,8 @@ class FakePanels:
         self.now += seconds
 
     def runner(self, argv, **kwargs):
+        if (argv[0] if argv[0] == "pgrep" else argv[-1]) in self.hangs:
+            return hang(argv, **kwargs)
         if argv[0] == "pgrep":
             assert argv == ["pgrep", "-u", desktop.USER, "-x", "xfce4-panel"]
             out = "".join(f"{pid}\n" for pid in self.running())
@@ -335,3 +347,24 @@ def test_a_panel_that_never_exits_is_an_error(tmp_path):
     with pytest.raises(dock.DockError, match="did not quit"):
         restart(panels)
     assert panels.running(":77") == [old]
+
+
+def test_a_quit_that_does_not_return_is_an_error(tmp_path):
+    panels = FakePanels(tmp_path, hangs=("--quit",))
+    old = panels.run()
+    with pytest.raises(dock.DockError, match="xfce4-panel --quit did not finish"):
+        restart(panels)
+    assert panels.running(":77") == [old]
+
+
+def test_a_panel_scan_that_does_not_return_is_an_error(tmp_path):
+    panels = FakePanels(tmp_path, hangs=("pgrep",))
+    panels.run()
+    with pytest.raises(dock.DockError, match="pgrep .* did not finish"):
+        restart(panels)
+
+
+def test_an_xfconf_query_that_does_not_return_is_an_error():
+    xfconf = dock.Xfconf(ENV, runner=hang)
+    with pytest.raises(dock.DockError, match="xfconf-query .* did not finish"):
+        xfconf.plugin_ids()
