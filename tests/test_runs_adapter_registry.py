@@ -11,6 +11,7 @@ from romper.usage.model import AGENTS
 RUNS = Path(store.__file__).parent
 FIXTURES = Path(__file__).parent / "fixtures" / "runs"
 TRANSPORT_FIXTURES = {
+    Transport.APP_SERVER: RUNS / "_codex_fixture.py",
     Transport.ACP: FIXTURES / "acp_fixture.py",
     Transport.NDJSON_ONESHOT: FIXTURES / "ndjson_oneshot_fixture.py",
     Transport.NDJSON_BIDI: FIXTURES / "ndjson_bidi_fixture.py",
