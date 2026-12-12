@@ -231,21 +231,30 @@ sys.stdout.write(
 PYTHON
 }
 
+# Nothing from here to the display unit ends setup. Every way this step can
+# fail costs the Hermes runtime and nothing else: $hermes_reason says which
+# one, the log says so once, and `romper run agents` reads hermes
+# not_ready(runtime_absent) until a later setup gets it right.
+hermes_reason=
+hermes_home=
 pins=()
 mapfile -d '' -t pins < <(hermes_pins)
-((${#pins[@]} >= 6)) ||
-  die "setup cannot read the pinned Hermes recipe at $hermes_catalog, so it cannot build the runtime a coding run drives."
-hermes_home=$hermes_runtimes/${pins[0]}
-hermes_commit=${pins[1]}
-hermes_url=${pins[2]}
-hermes_sha=${pins[3]}
-hermes_checkout=$hermes_home/${pins[4]}
-hermes_binary=$hermes_home/${pins[5]}
-hermes_args=("${pins[@]:6}")
+if ((${#pins[@]} >= 6)); then
+  hermes_home=$hermes_runtimes/${pins[0]}
+  hermes_commit=${pins[1]}
+  hermes_url=${pins[2]}
+  hermes_sha=${pins[3]}
+  hermes_checkout=$hermes_home/${pins[4]}
+  hermes_binary=$hermes_home/${pins[5]}
+  hermes_args=("${pins[@]:6}")
+else
+  hermes_reason="setup could not read the pinned Hermes recipe at $hermes_catalog"
+fi
 # Every removal below names this one path, so it has to be a path under the
 # runtime directory and never that directory itself.
-[[ $hermes_home == "$hermes_runtimes"/?* ]] ||
-  die "the Hermes recipe names no version, so setup has no path to build its runtime at."
+if [[ -z $hermes_reason && $hermes_home != "$hermes_runtimes"/?* ]]; then
+  hermes_reason="the Hermes recipe at $hermes_catalog names no version, so setup has no path to build a runtime at"
+fi
 
 # hermes_built succeeds when the tree holds the checkout the catalog pins and
 # the program a run would launch. The commit is read the way romper apps
@@ -288,21 +297,31 @@ hermes_build() {
   return "$status"
 }
 
-if [[ -e $hermes_home || -L $hermes_home ]]; then
-  owned "$hermes_home" || die "$hermes_home exists but romper did not create it."
-  plain_dir "$hermes_home" || die "$hermes_home must be a regular directory."
+# Anything at that path romper did not record is somebody else's: setup
+# builds nothing there and removes nothing of theirs.
+if [[ -z $hermes_reason ]] && [[ -e $hermes_home || -L $hermes_home ]] &&
+  ! owned "$hermes_home"; then
+  hermes_reason="$hermes_home exists but romper did not create it, so setup left it as it is"
 fi
-hermes_ready=0
-if hermes_built || hermes_build; then
-  if hermes_hold && hermes_built; then
+if [[ -z $hermes_reason ]]; then
+  # A path romper did record is romper's own to rebuild. A recorded path that
+  # is not a plain directory is rebuilt rather than read, because a link there
+  # could stand in for the checkout the commit check reads.
+  if { plain_dir "$hermes_home" && hermes_built; } || hermes_build; then
+    hermes_hold && hermes_built ||
+      hermes_reason="setup could not make the pinned Hermes runtime at $hermes_home root's own"
+  else
+    hermes_reason="setup could not build the pinned Hermes runtime at $hermes_home"
+  fi
+  if [[ -z $hermes_reason ]]; then
     own "$hermes_home"
-    hermes_ready=1
+  else
+    rm -rf "$hermes_home"
+    forget "$hermes_home"
   fi
 fi
-if ((!hermes_ready)); then
-  rm -rf "$hermes_home"
-  forget "$hermes_home"
-  log "Hermes runs are unavailable: setup could not build the pinned Hermes runtime at $hermes_home. Runs of every other agent are unaffected."
+if [[ -n $hermes_reason ]]; then
+  log "Hermes runs are unavailable: $hermes_reason. Runs of every other agent are unaffected."
 fi
 
 # A run that asks for a screen gets this unit: one Xvfb as the run account,
