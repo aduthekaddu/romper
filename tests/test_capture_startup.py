@@ -17,7 +17,14 @@ def running_recording(tmp_path, monkeypatch):
     record = Recording("a" * 32, ":78", "running", time.time(), 10, 1024**2)
     recorder.save(record)
     monkeypatch.setattr("romper.record.Recorder.configured", lambda: recorder)
-    return recorder, record
+    # `capture` takes the stop signals first, and a test that calls it in this
+    # process gets this process's own handlers back.
+    handlers = {
+        name: signal.getsignal(name) for name in (signal.SIGINT, signal.SIGTERM)
+    }
+    yield recorder, record
+    for name, handler in handlers.items():
+        signal.signal(name, handler)
 
 
 def test_capture_marks_environment_lookup_failure_as_failed(
