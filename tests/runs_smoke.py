@@ -1234,6 +1234,86 @@ def web_phase(
     )
 
 
+SERVICE = "romper-runs.service"
+# The desktop's display, which no run owns, so a restart must leave it.
+DESKTOP_DISPLAY_SOCKET = "/tmp/.X11-unix/X77"
+RESTART_RUNS = 2
+
+
+def _survived(what: str, before: bool, after: bool) -> tuple[Verdict, str]:
+    if not before:
+        return Verdict.INCONCLUSIVE, f"{what} was not there before the restart"
+    if not after:
+        return Verdict.FAIL, f"{what} is gone after the restart"
+    return Verdict.PASS, f"{what} is still there after the restart"
+
+
+def restart_phase(rest: Remote, host: Host, report: Report) -> None:
+    """A service restart with two runs active. Both settle interrupted and
+    resumable on a verified snapshot, no run scope is left, a scope romper
+    never recorded and the desktop's display survive, and both resume."""
+    unrelated = f"romper-proof-unrelated-{uuid.uuid4().hex[:12]}.scope"
+
+    def active(unit: str) -> bool:
+        return host.attempt(["systemctl", "is-active", unit])[0] == 0
+
+    def display() -> bool:
+        return host.attempt(["test", "-S", DESKTOP_DISPLAY_SOCKET])[0] == 0
+
+    host.attempt(
+        ["sudo", "-n", "setsid", "-f", "systemd-run", "--scope", "--quiet"]
+        + [f"--unit={unrelated}", "sleep", "900"]
+    )
+    run_ids: list[str] = []
+    fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT}
+    try:
+        for _ in range(RESTART_RUNS):
+            run_ids.append(str(_body(rest.call("create", fields))["run_id"]))
+        for run_id in run_ids:
+            wait_for(rest, run_id, frozenset({"running"}))
+        before = active(unrelated), display()
+        if host.attempt(["sudo", "-n", "systemctl", "restart", SERVICE])[0]:
+            raise ProofError("The service restart failed")
+        _until(lambda: active(SERVICE), bool)
+        runs = [wait_for(rest, run_id, SETTLED_RUN_STATES) for run_id in run_ids]
+        left = [r for r in run_ids if active(scopes.unit_name(r, 1))]
+        after = active(unrelated), display()
+        settled = all(
+            run["state"] == "interrupted"
+            and run.get("resumable") is True
+            and run.get("snapshot_status") == "verified"
+            for run in runs
+        )
+        report.add(
+            "restart settles",
+            Verdict.PASS if settled else Verdict.FAIL,
+            ", ".join(f"{run['state']} {run.get('snapshot_status')}" for run in runs),
+        )
+        report.add(
+            "restart scopes",
+            Verdict.FAIL if left else Verdict.PASS,
+            f"{len(left)} of {len(run_ids)} run scopes still active",
+        )
+        report.add(
+            "restart unrelated scope",
+            *_survived("a scope romper never recorded", before[0], after[0]),
+        )
+        report.add("restart desktop display", *_survived(":77", before[1], after[1]))
+        resumed = [
+            rest.call("resume", {"run_id": run_id, "prompt": PROMPT}).ok
+            for run_id in run_ids
+        ]
+        report.add(
+            "restart resume",
+            Verdict.PASS if all(resumed) else Verdict.FAIL,
+            f"{sum(resumed)} of {len(run_ids)} resumed",
+        )
+    finally:
+        for run_id in run_ids:
+            rest.call("stop", {"run_id": run_id})
+        host.attempt(["sudo", "-n", "systemctl", "stop", unrelated])
+
+
 def drive(host: Host, out: Path, report: Report) -> None:
     """Run each step against the host. A step that makes no call yet is
     INCONCLUSIVE, never PASS."""
