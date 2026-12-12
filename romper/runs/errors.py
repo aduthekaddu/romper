@@ -92,6 +92,7 @@ LOCAL_ONLY: frozenset[str] = frozenset(
         # `run credential` and `run agents`: no route manages either.
         "binary_mismatch",
         "credential_changed",
+        "credential_channel_absent",
         "credential_missing",
         "credential_store_unsafe",
         "credential_too_large",
