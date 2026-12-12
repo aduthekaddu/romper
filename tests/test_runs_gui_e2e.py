@@ -511,6 +511,46 @@ def test_a_display_its_settle_could_not_stop_is_released_at_the_same_start(
     assert _released(audit_log) == [("daemon", 78)]
 
 
+@pytest.mark.parametrize(
+    "damage",
+    ["bytes no reader can parse", "a display number it cannot hold", "a field of none"],
+)
+def test_one_record_the_start_cannot_read_keeps_no_other_orphan(
+    host_displays, damage
+) -> None:
+    """One record the daemon cannot read keeps its own number and no other.
+
+    A record it cannot read is a number it cannot release safely, so that one
+    stays for the next start (B9). Reading them one at a time is the whole
+    point: a pass that reads the records as one list gives up on the first bad
+    one and leaves every other orphan's number taken for good.
+    """
+    from romper.runs import daemon
+
+    layout, runs, manager, audit_log = host_displays
+    damaged = manager.reserve(kind=display_module.RUN_KIND)
+    orphan = manager.reserve(kind=display_module.RUN_KIND)
+    assert (damaged.display, orphan.display) == (":78", ":79")
+    path = manager.directory / "78.json"
+    record = json.loads(path.read_text())
+    if damage == "bytes no reader can parse":
+        path.write_text("{not json")
+    elif damage == "a display number it cannot hold":
+        path.write_text(json.dumps(record | {"display": ":1"}))
+    else:
+        path.write_text(json.dumps(record | {"colour": "green"}))
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    assert _released(audit_log) == [("daemon", 79)]
+    assert manager.runner.units[orphan.unit] == "inactive"
+    # The number nobody could read is still held, and its record is still
+    # there to be read by a start that can. Every other record has gone.
+    assert sorted(p.name for p in manager.directory.glob("*.json")) == ["78.json"]
+    assert path.is_file()
+    assert manager.reserve(kind=display_module.RUN_KIND).display == ":79"
+
+
 def test_a_local_root_releases_no_display_record(host_displays, tmp_path) -> None:
     """A local root never reserves a run display, so no record is ever its own:
     the records belong to the host's daemon, whose rows this store cannot
