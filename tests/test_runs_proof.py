@@ -495,3 +495,97 @@ def test_concurrency_phase_reads_the_limit_from_the_host_config_not_a_constant(
     assert len(service.runs) == burst
     assert sorted(service.stopped) == sorted(service.runs)
     assert report.checks and report.passed(), report.text()
+
+
+class Answering:
+    """A transport that answers every call and every route with one answer."""
+
+    def __init__(self, status, body=None):
+        self.status = status
+        self.body = {} if body is None else body
+
+    def call(self, step, fields):
+        import runs_smoke
+
+        return runs_smoke.Answer(self.status, self.body)
+
+    def route(self, route, fields):
+        return self.call(route, fields)
+
+
+class AttemptingHost:
+    def __init__(self, code):
+        self.code = code
+
+    def attempt(self, argv):
+        return self.code, b""
+
+
+def _auth_case(runs_smoke):
+    both = (Answering(200), Answering(200))
+    probes = runs_smoke.auth_probes(both, {"revoked": both}, "r1")
+    return probes, "rest revoked"
+
+
+def _scope_case(runs_smoke):
+    def token(*scopes):
+        return runs_smoke.Token(
+            frozenset(scopes), frozenset({"scratch"}), Answering(200), Answering(200)
+        )
+
+    tokens = {"reader": token("runs:read"), "publisher": token("runs:publish")}
+    probes = runs_smoke.scope_probes(tokens, {"run_id": "r1", "repo": "scratch"})
+    return probes, "publisher rest get"
+
+
+def _sandbox_case(runs_smoke):
+    targets = [{"name": n, "kind": "read"} for n in ("etc-secrets", "public-name")]
+    outcomes = {"etc-secrets": "read", "public-name": "resolved"}
+    probes = runs_smoke.run_probes(outcomes, targets, {"public-name": "resolved"})
+    return probes, "etc-secrets"
+
+
+def _display_case(runs_smoke):
+    names = ("own-display", "display-77-abstract", "sibling-path")
+    targets = [{"name": n, "kind": "x11"} for n in names]
+    outcomes = {
+        "own-display": "connected",
+        "display-77-abstract": "connected",
+        "sibling-path": "ECONNREFUSED",
+    }
+    probes = runs_smoke.run_probes(outcomes, targets, {"own-display": "connected"})
+    return probes, "display-77-abstract"
+
+
+def _artifact_case(runs_smoke):
+    owner = Answering(200, {"sha256": "ab", "bytes": 3})
+    probes = runs_smoke.artifact_probes(
+        {"owner": owner, "other repo": owner, "no token": Answering(401)},
+        AttemptingHost(1),
+        {"run_id": "r1", "artifact_id": "a1", "sha256": "ab"},
+    )
+    return probes, "other repo"
+
+
+def _web_case(runs_smoke):
+    def web_get(path):
+        return 200, "recordings desk-1 a1"
+
+    return runs_smoke.web_probes(web_get, "a1", "desk-1"), "listing"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [_auth_case, _scope_case, _sandbox_case, _display_case, _artifact_case, _web_case],
+)
+def test_denial_probe_fails_when_the_target_is_reachable(case):
+    import runs_smoke
+
+    probes, reached = case(runs_smoke)
+    family = probes[0].family
+    report = runs_smoke.Report()
+
+    runs_smoke.judge(report, family, probes)
+
+    verdicts = {check.name: check.verdict for check in report.checks}
+    assert verdicts[f"{family} {reached}"] is runs_smoke.Verdict.FAIL
