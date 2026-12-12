@@ -1473,15 +1473,20 @@ def test_an_upgrade_keeps_the_slot_of_a_v4_run_whose_worker_outlived_it(
     the daemon migrates, so its release pass can prove neither worker gone and
     both keep their agent's slot. Dropping the lock is what frees them, which
     is the same pass a v5 settle relies on.
+
+    The run this store failed with a worker that did exit holds its lock too,
+    so an upgrade that marked every settled run would keep a slot of its own
+    that nothing could ever free.
     """
     runs_env = unserved_runs_env
     db_path = _write_v4_store(runs_env)
     assert _read_schema(db_path)[0] == 4
     layout = RunsLayout.local(runs_env.local_root)
+    proved_id = str(V1_RUNS["lost"]["run_id"])
     locks: list[int] = []
     try:
-        for unproved_id in V4_UNPROVED_RUNS.values():
-            run_dir_fd = layout.open_run_dir(unproved_id, create=True)
+        for run_id in (*V4_UNPROVED_RUNS.values(), proved_id):
+            run_dir_fd = layout.open_run_dir(run_id, create=True)
             try:
                 locks.append(driver.take_worker_lock(layout, run_dir_fd))
             finally:
