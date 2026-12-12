@@ -64,6 +64,63 @@ def test_driver_covers_every_run_subcommand_or_names_its_reason(monkeypatch):
     }
 
 
+def test_report_carries_no_address_token_or_private_path(tmp_path, monkeypatch, capsys):
+    import sys
+
+    import runs_smoke
+
+    minted = "Mq3" + "x" * 37 + "-_9"
+    leaked = "Lk7" + "y" * 37 + "_-8"
+    name = "node-7.tail1234.ts.net"
+    tailnet_v4 = "100.101.102.103"
+    tailnet_v6 = "fd7a:115c:a1e0::1234"
+    lan = "172.26.3.4"
+    home = "/home/romper/.codex/auth.json"
+
+    def drive(host, out, report):
+        report.withhold(minted)
+        report.add(
+            "rest create",
+            runs_smoke.Verdict.PASS,
+            f"POST https://{name}:8445/v1/runs with Authorization: Bearer "
+            f"{leaked} from {tailnet_v4}; bearer {minted} kept in memory",
+        )
+        report.add(
+            "serve",
+            runs_smoke.Verdict.PASS,
+            f"listeners [{tailnet_v6}]:8445 and {lan}:22, none on 127.0.0.1:8786",
+        )
+        report.add(
+            "isolation",
+            runs_smoke.Verdict.PASS,
+            f"worker refused {home}, 169.254.169.254, fd00:ec2::254, "
+            "100.64.0.0/10 and fd7a:115c:a1e0::/48",
+        )
+
+    monkeypatch.setattr(runs_smoke, "Host", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runs_smoke, "drive", drive)
+    out = tmp_path / "proof" / "runs"
+    monkeypatch.setattr(sys, "argv", ["runs_smoke.py", "HOST", "--out", str(out)])
+
+    assert runs_smoke.main() == 0
+
+    result = (out / "result.txt").read_text()
+    assert result == (
+        "PASS rest create: POST https://TAILNET_HOST:8445/v1/runs with "
+        "Authorization: Bearer [redacted] from TAILNET_HOST; bearer [redacted] "
+        "kept in memory\n"
+        "PASS serve: listeners [TAILNET_HOST]:8445 and HOST:22, none on "
+        "127.0.0.1:8786\n"
+        "PASS isolation: worker refused PRIVATE_PATH, 169.254.169.254, "
+        "fd00:ec2::254, 100.64.0.0/10 and fd7a:115c:a1e0::/48\n"
+    )
+    assert capsys.readouterr().out == result
+    for private in (minted, leaked, name, tailnet_v4, tailnet_v6, lan, "/home/"):
+        assert private not in result
+    assert out.stat().st_mode & 0o777 == 0o700
+    assert (out / "result.txt").stat().st_mode & 0o777 == 0o600
+
+
 def test_driver_expects_every_canonical_event_type(monkeypatch):
     import runs_smoke
 
