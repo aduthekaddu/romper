@@ -482,22 +482,27 @@ def test_a_start_that_failed_late_leaves_no_recorder_behind(
 
 
 class StuckRecorder:
-    """A recorder whose unit systemd would not end: the stop refuses and the
-    unit is still active afterwards, which is what a stop that timed out
-    leaves. It starts no process, because what the settle has to decide is
-    what the row says about a file something may still be writing."""
+    """A recorder the settle cannot prove is gone, in the two shapes that
+    happen: a stop that refused and left the unit active, and a systemd that
+    could not be asked at all. It starts no process, because what the settle
+    has to decide is what the row says about a file something may still be
+    writing."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, unreadable: bool = False) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.unreadable = unreadable
 
     def start(self, recording: artifacts.Recording) -> None:
         self.calls.append(("start", recording.unit))
 
     def stop(self, unit: str) -> None:
         self.calls.append(("stop", unit))
-        raise ValueError("recorder unit failed to stop")
+        if not self.unreadable:
+            raise ValueError("recorder unit failed to stop")
 
     def active(self, unit: str) -> bool:
+        if self.unreadable:
+            raise OSError("systemd could not be asked")
         return True
 
 
@@ -524,8 +529,9 @@ def _write_playable(path: Path) -> None:
     made.unlink()
 
 
+@pytest.mark.parametrize("unreadable", [False, True], ids=["still-active", "unknown"])
 def test_a_stop_that_did_not_take_publishes_nothing_about_the_file(
-    capture_tools, recorder, gui_store, monkeypatch
+    capture_tools, recorder, gui_store, monkeypatch, unreadable: bool
 ) -> None:
     """A recording is published only once its recorder is known to be gone.
 
@@ -534,11 +540,12 @@ def test_a_stop_that_did_not_take_publishes_nothing_about_the_file(
     from the file rather than from the recorder. A stop that did not take
     therefore used to publish `complete` with the size and digest of a file
     that was still growing, and a client that checked the digest of the bytes
-    it fetched would have found another one.
+    it fetched would have found another one. A state systemd could not answer
+    is the same answer: nothing is proved finished, so nothing is published.
     """
     layout, runs, env = gui_store
     run_id = _gui_run_row(layout, runs, env)
-    stuck = StuckRecorder()
+    stuck = StuckRecorder(unreadable=unreadable)
     monkeypatch.setattr(artifacts, "recorder_units", lambda: stuck)
 
     recording = _record_one(layout, runs, run_id, _lease(95, Path("/nonexistent")))
