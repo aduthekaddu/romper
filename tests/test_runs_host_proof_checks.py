@@ -1421,6 +1421,7 @@ RUN_ROW = {
     "display": None,
     "display_generation": None,
     "worktree": "/var/lib/romper/runs/a/worktree",
+    "worker_held": 0,
 }
 
 
@@ -1623,6 +1624,7 @@ def test_a_run_that_would_not_stop_keeps_its_directory(
             # `a` settles; `b`'s worker is still running, so it never does.
             "3e-cleanup-stop-settled-0": cli_answer({"state": "interrupted"}),
             "3e-cleanup-stop-settled-1": cli_answer({"state": "running"}),
+            "3e-cleanup-held": json.dumps(rows),
             "3e-cleanup-remove": "",
             "3e-cleanup-left": json.dumps({f"{RUNS_DIR}/a": {"missing": 2}}),
         },
@@ -1644,6 +1646,50 @@ def test_a_run_that_would_not_stop_keeps_its_directory(
     assert [verdict for _, verdict, _ in proof.results] == [FAIL, FAIL]
     assert f"kept_live=['{RUNS_DIR}/b']" in details[removed]
     assert "unsettled=['b']" in details[stopped]
+
+
+def test_a_settled_run_whose_row_still_holds_its_worker_keeps_its_directory(
+    tmp_path: Path,
+) -> None:
+    """The same rule for the run the stops cannot catch: `worker_held` says
+    nothing proved this run's worker gone, and a run settles with it set when
+    its scope would not drain (`romper/runs/store.py` `SLOT_HELD_SQL`). Both
+    runs here are in a terminal state, so neither is one to stop, and `a`'s
+    row still holds its worker.
+
+    The rows are read again after the stops, because a stop that could not
+    prove the worker gone is what sets the flag on a row that has settled."""
+    rows = {
+        "a": {**RUN_ROW, "run_id": "a", "state": "failed", "worker_held": 1},
+        "b": {**RUN_ROW, "run_id": "b", "state": "completed"},
+    }
+    host = AnsweringHost(
+        tmp_path / "out",
+        {
+            "3e-cleanup-rows": json.dumps(rows),
+            "3e-cleanup-held": json.dumps(rows),
+            "3e-cleanup-remove": "",
+            "3e-cleanup-left": json.dumps({f"{RUNS_DIR}/b": {"missing": 2}}),
+        },
+    )
+    proof = Proof(host)
+    proof.created("a")
+    proof.created("b")
+
+    finish_proof_runs(proof)
+
+    # Nothing was stopped: a terminal run is nothing to stop.
+    assert "3e-cleanup-stop-0" not in host.labels
+    removal = next(
+        script for label, script in host.scripts if label == "3e-cleanup-remove"
+    )
+    assert f"{RUNS_DIR}/b" in removal
+    assert f"{RUNS_DIR}/a" not in removal
+    name, verdict, detail = proof.results[-1]
+    assert name == "12: every run directory this proof made is removed"
+    assert verdict == FAIL
+    assert f"worker_held=['{RUNS_DIR}/a']" in detail
+    assert f"kept_live=['{RUNS_DIR}/a']" in detail
 
 
 REVISION = "c" * 40

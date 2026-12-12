@@ -2061,7 +2061,7 @@ def usage_rows_verdict(
 # itself built, which is what says the column names are real.
 RUN_ROW_SQL = (
     "SELECT run_id, repo, agent, state, snapshot_status, worker, gui,"
-    " display, display_generation, worktree FROM runs"
+    " display, display_generation, worktree, worker_held FROM runs"
 )
 
 RUN_ROWS = """
@@ -2722,6 +2722,22 @@ def live_runs(rows: dict[str, dict[str, object]], mine: list[str]) -> list[str]:
     return [run for run in mine if str(rows.get(run, {}).get("state")) in ACTIVE_STATES]
 
 
+def held_workers(rows: dict[str, dict[str, object]], mine: list[str]) -> list[str]:
+    """12. Which of this proof's own runs the store says still hold a worker.
+
+    A row's `worker_held` is set when nothing proved the run's worker gone, and
+    the run keeps the scheduler's slot for as long as it stays set
+    (`romper/runs/store.py` `SLOT_HELD_SQL`). Settling does not clear it: a run
+    that settled with an undrained scope is in a terminal state with a process
+    that may still write to its worktree, its snapshot store and its
+    artifacts. So this is nothing to stop and nothing to remove either."""
+    return [
+        run
+        for run in mine
+        if str(rows.get(run, {}).get("worker_held", 0)) not in ("0", "None", "")
+    ]
+
+
 def stop_verdict(
     runs: list[str], refused: list[str], unsettled: list[str]
 ) -> tuple[bool, str]:
@@ -2772,16 +2788,18 @@ def finish_proof_runs(proof: Proof) -> None:
     removal is read back. The store keeps the row that named the directory:
     there is no command that removes a run, and a settled row names no work.
 
-    A run that would not stop keeps its directory. Its worker can still be
-    writing to that directory, and a worker whose files are pulled out from
-    under it is a second failure on top of the stop that did not take. The
-    claim fails and names the directory, so the person reading --out knows
-    what is still on the host and which run it belongs to.
+    A run that would not stop keeps its directory, and so does a run whose row
+    still holds its worker. Either one can still be writing to that directory,
+    and a worker whose files are pulled out from under it is a second failure
+    on top of the stop that did not take. The claim fails and names each
+    directory it kept, so the person reading --out knows what is still on the
+    host and which run it belongs to.
 
     This runs however the mode ends, so a step that raised leaves no worker
     on the host and no recording on its disk.
     """
     host = proof.host
+    mine = [run for run in proof.runs if RUN_ID_RE.fullmatch(run)]
     try:
         rows = run_rows(host, "3e-cleanup-rows")
     except HostError as error:
@@ -2793,11 +2811,21 @@ def finish_proof_runs(proof: Proof) -> None:
         live_runs(rows, proof.runs),
         "the mode's own, at the end",
     )
-    mine = [run for run in proof.runs if RUN_ID_RE.fullmatch(run)]
-    kept = sorted(f"{RUNS_DIR}/{run}" for run in mine if run in live)
-    paths = [f"{RUNS_DIR}/{run}" for run in mine if run not in live]
     if not mine:
         return
+    name = "12: every run directory this proof made is removed"
+    # The rows again, after the stops: a stop that could not prove the worker
+    # gone leaves `worker_held` set on a row that has already settled, which
+    # the read before the stops cannot show.
+    try:
+        settled = run_rows(host, "3e-cleanup-held")
+    except HostError as error:
+        proof.check(name, False, f"the rows could not be read back: {error}")
+        return
+    held = held_workers(settled, mine)
+    keep = {*live, *held}
+    kept = sorted(f"{RUNS_DIR}/{run}" for run in mine if run in keep)
+    paths = [f"{RUNS_DIR}/{run}" for run in mine if run not in keep]
     if paths:
         host.sh(
             "3e-cleanup-remove",
@@ -2809,9 +2837,10 @@ def finish_proof_runs(proof: Proof) -> None:
         if "missing" not in info
     )
     proof.check(
-        "12: every run directory this proof made is removed",
+        name,
         not left and not kept,
-        f"directories={len(paths)} left={left} kept_live={kept}",
+        f"directories={len(paths)} left={left} kept_live={kept} "
+        f"worker_held={sorted(f'{RUNS_DIR}/{run}' for run in held)}",
     )
 
 
