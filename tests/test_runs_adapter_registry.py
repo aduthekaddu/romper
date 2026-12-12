@@ -5,9 +5,23 @@ from test_runs_transitions import _create, _store
 
 from romper import catalog
 from romper.runs import store
+from romper.runs.adapters import Transport
 from romper.usage.model import AGENTS
 
 RUNS = Path(store.__file__).parent
+FIXTURES = Path(__file__).parent / "fixtures" / "runs"
+TRANSPORT_FIXTURES = {
+    Transport.ACP: FIXTURES / "acp_fixture.py",
+    Transport.NDJSON_ONESHOT: FIXTURES / "ndjson_oneshot_fixture.py",
+    Transport.NDJSON_BIDI: FIXTURES / "ndjson_bidi_fixture.py",
+}
+
+
+def test_every_transport_has_one_fixture() -> None:
+    assert set(TRANSPORT_FIXTURES) == set(Transport)
+    fixtures = list(TRANSPORT_FIXTURES.values())
+    assert len(set(fixtures)) == len(fixtures)
+    assert all(path.is_file() for path in fixtures)
 
 
 def test_every_adapter_row_is_total() -> None:
@@ -18,7 +32,6 @@ def test_every_adapter_row_is_total() -> None:
         Resume,
         Steer,
         TmpfsFile,
-        Transport,
         Usage,
     )
 
