@@ -14,13 +14,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from romper.runs import (
+    CODEX_WORKER,
     DEFAULT_TURN_TIMEOUT_MINUTES,
+    FIXTURE_WORKER,
+    AgentConfig,
     RepoConfig,
     RunError,
     SandboxConfig,
     codex,
     egress,
     launcher,
+    readiness,
     scopes,
     store,
     usage,
@@ -197,9 +201,11 @@ def drive_turn(
     base_sha: str,
     parent_sha: str | None = None,
     thread_id: str | None = None,
+    prompt: str | None,
     prompt_digest: dict[str, int | str],
     clock: MonotonicClock,
     lock_fd: int,
+    pin: readiness.PinnedBinary | None = None,
     sandbox: SandboxConfig | None = None,
     egress_watch: egress.EgressWatch | None = None,
     stopping: Callable[[], bool] | None = None,
@@ -223,7 +229,7 @@ def drive_turn(
     """
     run_dir = layout.run_dir(run_id)
     scope = start_scope(layout, runs, run_id=run_id, turn_id=turn_id, turn_seq=turn_seq)
-    session: codex.CodexFixtureSession | None = None
+    session: codex.CodexSession | None = None
     undrained: str | None = None
     started = False
     # The code of a failure this driver found while the turn ran. The settle
@@ -242,12 +248,19 @@ def drive_turn(
             if scope is None
             else launcher.host_launch(layout, scope, way_out)
         )
-        session = codex.CodexFixtureSession.start(
+        session = codex.CodexSession.start(
             worktree=run_dir / WORKTREE,
             home_dir=run_dir / HOME,
             lock_fd=lock_fd,
             sandbox=launch,
             thread_id=thread_id,
+            pinned=pin,
+            layout=layout,
+            startup_timeout=(
+                codex.FIXTURE_TIMEOUT_SECONDS
+                if pin is None
+                else codex.HANDSHAKE_DEADLINE_SECONDS
+            ),
         )
         if scope is not None:
             # The worker answered its first frame, so systemd-run has started
@@ -354,20 +367,21 @@ def drive_turn(
                 payload={"turn_seq": turn_seq, **payload},
             )
 
-        def claim_steer() -> tuple[int, dict[str, int | str]] | None:
+        def claim_steer() -> tuple[int, str] | None:
             # D5: read, then claim. A stop or an interrupt that settles the
             # steer in between makes the claim match nothing.
             seq = runs.next_pending_steer(run_id)
             if seq is None:
                 return None
-            digest = runs.claim_steer(run_id=run_id, seq=seq)
-            return None if digest is None else (seq, digest)
+            text = runs.claim_steer(run_id=run_id, seq=seq)
+            return None if text is None else (seq, text)
 
         def settle_steer(seq: int, code: str | None) -> None:
             runs.settle_steer(run_id=run_id, seq=seq, code=code, settled_at=clock.now())
 
+        timeout_seconds = turn_timeout * SECONDS_PER_MINUTE
         outcome = session.run_turn(
-            prompt_digest=prompt_digest,
+            prompt=prompt or "",
             on_event=record_event,
             on_started=record_started,
             on_request=record_approval,
@@ -379,8 +393,12 @@ def drive_turn(
             should_abandon=stopping,
             claim_steer=claim_steer,
             on_steer=settle_steer,
-            timeout=codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS,
-            turn_timeout=turn_timeout * SECONDS_PER_MINUTE,
+            idle_timeout=(
+                codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS
+                if pin is None
+                else timeout_seconds + codex.CANCEL_GRACE_SECONDS
+            ),
+            turn_timeout=timeout_seconds,
         )
         if not session.escalated:
             # A worker the driver had to stop is reaped below instead.
@@ -431,6 +449,18 @@ def drive_turn(
                 turn_outcome=outcome,
                 failure=failure,
                 events_dropped=events_dropped,
+                worker_counts=(
+                    None
+                    if pin is None or session is None
+                    else {
+                        "frames": session.reader.frames_read,
+                        "bytes": session.reader.bytes_read,
+                        "items_started": session.items_started,
+                        "peak_open_items": session.peak_open_items,
+                        "paths_skipped": session.paths_skipped,
+                        "events": events_stored,
+                    }
+                ),
                 before_commit=publish_refs,
             )
     return str(settled["state"])
@@ -442,6 +472,7 @@ def drive_claimed_run(
     claim: store.RunClaim,
     *,
     sandbox: SandboxConfig | None = None,
+    settings: AgentConfig | None = None,
     stopping: Callable[[], bool] | None = None,
     stop_lock: AbstractContextManager[bool] | None = None,
     turn_timeout: int = DEFAULT_TURN_TIMEOUT_MINUTES,
@@ -481,7 +512,8 @@ def drive_claimed_run(
                 run_dir_fd = layout.open_run_dir(claim.run_id, create=False)
             except OSError as error:
                 raise LaunchFailed(WORKTREE_CHANGED) from error
-            codex.ensure_codex_fixture_available()
+            if claim.worker == FIXTURE_WORKER:
+                codex.ensure_codex_fixture_available()
             try:
                 worktree.check_resumed_worktree(
                     run_dir_fd, run_dir, layout, tree_sha=str(claim.tree_sha or "")
@@ -490,7 +522,8 @@ def drive_claimed_run(
                 raise LaunchFailed(error.code) from error
         else:
             run_dir_fd = layout.open_run_dir(claim.run_id, create=True)
-            codex.ensure_codex_fixture_available()
+            if claim.worker == FIXTURE_WORKER:
+                codex.ensure_codex_fixture_available()
             src_git_dir, _ = worktree.resolve_source_repo(
                 layout, repo.path, repo.base_ref
             )
@@ -525,6 +558,13 @@ def drive_claimed_run(
                 return
             if lock_fd is None:
                 lock_fd = take_worker_lock(layout, run_dir_fd)
+            pin = (
+                readiness.require_pinned_binary(
+                    layout, settings or AgentConfig(agent="codex")
+                )
+                if claim.worker == CODEX_WORKER
+                else None
+            )
             settled = drive_turn(
                 layout,
                 runs,
@@ -536,9 +576,11 @@ def drive_claimed_run(
                 base_sha=claim.base_sha,
                 parent_sha=claim.revision_sha,
                 thread_id=claim.thread_id,
+                prompt=claim.prompt,
                 prompt_digest=claim.prompt_digest,
                 clock=clock,
                 lock_fd=lock_fd,
+                pin=pin,
                 sandbox=sandbox,
                 egress_watch=egress_watch,
                 stopping=stopping,

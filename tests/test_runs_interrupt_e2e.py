@@ -499,3 +499,47 @@ def test_steer_refuses_while_interrupting(runs_env: LocalRunsEnv, run_daemon) ->
         _kill_leftover_group(pids)
     _interrupted(interrupted.returncode, json.loads(interrupted.stdout), "operator")
     assert _shown(runs_env, run_id)["state"] == "interrupted"
+
+
+def _control_records(
+    runs_env: LocalRunsEnv, run_id: str
+) -> list[tuple[object, object, bool]]:
+    """Every audit record of an interrupt of this run: its outcome, the reason
+    it names, and whether it names a repository."""
+    _, records = _read_audit_records(runs_env.audit_log)
+    return [
+        (record["outcome"], record.get("reason"), "repo" in record)
+        for record in records
+        if record.get("action") == "interrupt" and record.get("run_id") == run_id
+    ]
+
+
+def test_a_refused_interrupt_is_recorded_as_denied(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """Every refusal exits 1 after a denied audit record. An interrupt the
+    store refuses leaves the request's own record and a denial that names the
+    code (3C-A1-7); one for a run this host does not hold is refused before
+    the request, so it leaves a denial alone, with no repository to name
+    (3C-A1-pre)."""
+    served = _start(run_daemon, runs_env)
+    settled_run = str(_completed_run(runs_env, P1)["run_id"])
+    unknown_run = "f" * 16
+
+    settled_code, settled_payload = _interrupt(runs_env, settled_run)
+    unknown_code, unknown_payload = _interrupt(runs_env, unknown_run)
+
+    assert (settled_code, settled_payload["error"]) == (1, "no_active_turn"), (
+        settled_payload
+    )
+    assert (unknown_code, unknown_payload["error"]) == (1, "run_not_found"), (
+        unknown_payload
+    )
+    assert _control_records(runs_env, settled_run) == [
+        ("requested", None, True),
+        ("denied", "no_active_turn", True),
+    ]
+    assert _control_records(runs_env, unknown_run) == [
+        ("denied", "run_not_found", False)
+    ]
+    assert served.stop() == 0, served.output()

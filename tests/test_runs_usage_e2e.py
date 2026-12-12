@@ -469,6 +469,55 @@ def test_resumed_turns_record_separate_rows_without_overlap(
     }
 
 
+def test_a_thread_total_reported_before_the_turn_is_not_the_turns_own(
+    runs_env: LocalRunsEnv, run_daemon
+) -> None:
+    """The pinned app-server reports what a resumed thread has already counted
+    before it starts the turn (measured on HOST at C16's Tier 2A). Those
+    tokens were spent by the turns before this one, so the report sets this
+    turn's baseline: it reaches neither the turn row nor the ledger, and the
+    turn it arrives in front of still runs.
+    """
+    _start(run_daemon, runs_env)
+    _seed_usage(
+        runs_env,
+        steps=[{"last": {"input": 100, "output": 10, "cached": 20}}],
+        before_turn={"input": 100, "output": 10, "cached": 20},
+    )
+    run_id = _start_background_run(runs_env, P1)
+    _completed(runs_env, run_id)
+    resumed = _resume(runs_env, run_id, P2)
+    assert resumed.returncode == 0, _cli_output(resumed)
+    _wait_for_turn(runs_env, run_id, 2, frozenset({"completed"}))
+
+    turn_counts = {
+        "model": FIXTURE_MODEL,
+        "state": "counting",
+        "input": 80,
+        "output": 10,
+        "cache_read": 20,
+        "cache_write": 0,
+    }
+    assert [_shown_usage(runs_env, run_id, seq) for seq in (1, 2)] == [
+        turn_counts,
+        turn_counts,
+    ]
+    # The ledger is read only once both turns have reached it: the report
+    # before the turn adds no row of its own, so the two delivered rows are
+    # the two turns, and the totals below are what the ledger holds for good.
+    delivered = _wait_for_outbox(runs_env, count=2, state="delivered")
+    assert [row["event_id"] for row in delivered] == [
+        _event_id(run_id, 1),
+        _event_id(run_id, 2),
+    ]
+    assert _ledger_totals(runs_env) == {
+        "input": 160,
+        "output": 20,
+        "cache_read": 40,
+        "cache_write": 0,
+    }
+
+
 def test_ledger_replay_after_crash_between_ingest_and_mark(
     runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:

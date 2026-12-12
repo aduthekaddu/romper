@@ -20,8 +20,10 @@ from romper import config
 from romper.runs import RunError
 from romper.runs.egress import (
     DIGEST_MARKER,
+    RESOLV_OPTIONS,
     RULES_MARKER,
     EgressPlan,
+    EgressWatch,
     build_plan,
     fresh,
     host_plan,
@@ -29,6 +31,7 @@ from romper.runs.egress import (
     parse_egress_table,
     render_nft,
 )
+from romper.runs.layout import RunsLayout
 
 RUN_UID = 1502
 
@@ -65,12 +68,24 @@ def _host_plan(
     servers: list[str],
     routes4: list[dict] | None = None,
     routes6: list[dict] | None = None,
+    held: list[str] | None = None,
 ) -> EgressPlan:
+    """The plan a host with these answers has. `held` is what `ip -j addr`
+    says this host's own links carry."""
+    links = [
+        {
+            "ifname": "ens5",
+            "addr_info": [
+                {"family": "inet", "local": address, "scope": "global"}
+                for address in held or []
+            ],
+        }
+    ]
     return host_plan(
         _settings(tmp_path / "romper.toml", body),
         trusted_uid=os.getuid(),
         resolv_conf=resolv_conf(tmp_path / "resolv.conf", servers),
-        ip_binary=str(stub_ip(tmp_path / "ip", routes4 or [], routes6 or [])),
+        ip_binary=str(stub_ip(tmp_path / "ip", routes4 or [], routes6 or [], links)),
     )
 
 
@@ -178,16 +193,19 @@ def test_digest_ignores_host_resolvers_and_order() -> None:
         listed=[],
         host_resolvers=[PUBLIC_RESOLVER],
         routes=[PUBLIC_NETWORK, GLOBAL_V6_HOST, GLOBAL_V6_PREFIX],
+        host_addresses=[],
     )
     other = build_plan(
         listed=[],
         host_resolvers=[OTHER_PUBLIC_RESOLVER],
         routes=[GLOBAL_V6_PREFIX, PUBLIC_NETWORK, GLOBAL_V6_HOST],
+        host_addresses=[],
     )
     changed = build_plan(
         listed=[PUBLIC_RESOLVER],
         host_resolvers=[],
         routes=[PUBLIC_NETWORK, GLOBAL_V6_HOST, GLOBAL_V6_PREFIX],
+        host_addresses=[],
     )
 
     assert one.host_resolvers != other.host_resolvers
@@ -200,7 +218,7 @@ def test_the_refused_rules_carry_azure_s_platform_address() -> None:
     """Decision 21: neither the module nor this test may hold the address as a
     literal, so both build it from its octets and this looks for the module's
     copy among the rules that refuse a private destination."""
-    plan = build_plan(listed=[], host_resolvers=[], routes=[])
+    plan = build_plan(listed=[], host_resolvers=[], routes=[], host_addresses=[])
 
     refusals = [
         line
@@ -215,9 +233,14 @@ def test_the_refused_rules_carry_azure_s_platform_address() -> None:
 
 
 def test_fresh_reads_the_loaded_digest() -> None:
-    plan_a = build_plan(listed=[PUBLIC_RESOLVER], host_resolvers=[], routes=[])
+    plan_a = build_plan(
+        listed=[PUBLIC_RESOLVER], host_resolvers=[], routes=[], host_addresses=[]
+    )
     plan_b = build_plan(
-        listed=[PUBLIC_RESOLVER], host_resolvers=[], routes=[PUBLIC_NETWORK]
+        listed=[PUBLIC_RESOLVER],
+        host_resolvers=[],
+        routes=[PUBLIC_NETWORK],
+        host_addresses=[],
     )
 
     assert fresh(plan_a, nft_table(plan_a.digest))
@@ -239,7 +262,9 @@ def test_fresh_reads_the_loaded_digest() -> None:
     ids=["no-table", "no-comment", "bad-digest", "not-json", "not-a-list"],
 )
 def test_fresh_refuses_a_ruleset_with_no_readable_digest(ruleset: str) -> None:
-    plan = build_plan(listed=[PUBLIC_RESOLVER], host_resolvers=[], routes=[])
+    plan = build_plan(
+        listed=[PUBLIC_RESOLVER], host_resolvers=[], routes=[], host_addresses=[]
+    )
 
     with pytest.raises(RunError) as refusal:
         fresh(plan, ruleset)
@@ -278,6 +303,7 @@ def test_the_rendered_block_carries_the_sets_the_digest_and_the_rules() -> None:
         listed=[PRIVATE_RESOLVER],
         host_resolvers=[],
         routes=[PUBLIC_NETWORK, GLOBAL_V6_PREFIX],
+        host_addresses=[],
     )
 
     rendered = render_nft(plan, run_uid=RUN_UID)
@@ -342,3 +368,158 @@ def test_the_owner_s_mac_refuses_a_resolver_it_could_never_reach(
         config.load(settings)
 
     assert "runs.egress.dns" in str(refusal.value)
+
+
+PUBLIC_V6_RESOLVER = v6(0x2620, 0xFE, 0, 0, 0, 0, 0, 10)
+# Two routes that overlap: a subnet and a host inside it, the shape a DHCP
+# lease leaves behind (this host's own main table holds one).
+OVERLAPPING_NETWORK = f"{v4(93, 184, 216, 0)}/24"
+OVERLAPPING_HOST = f"{v4(93, 184, 216, 1)}/32"
+
+
+def test_setup_refuses_a_resolver_list_a_sandbox_could_not_reach(
+    tmp_path: Path,
+) -> None:
+    """A sandbox gets IPv4 only from the egress helper, so a worker can reach
+    no IPv6 resolver. A list of IPv6 resolvers alone is refused, naming the
+    key to set, as a list of private ones is (3C-C-1)."""
+    with pytest.raises(RunError) as refusal:
+        _host_plan(
+            tmp_path,
+            body=f'{REPO_SECTION}\n[runs.egress]\ndns = ["{PUBLIC_V6_RESOLVER}"]\n',
+            servers=[PUBLIC_RESOLVER],
+        )
+
+    assert refusal.value.code == "invalid_config"
+    assert "[runs.egress] dns" in refusal.value.message
+
+
+def test_a_resolver_list_with_both_families_is_kept(tmp_path: Path) -> None:
+    """The paired case: an IPv6 resolver beside an IPv4 one is kept, so a
+    worker reaches the first and the rules hold both."""
+    plan = _host_plan(
+        tmp_path,
+        body=f"{REPO_SECTION}\n[runs.egress]\n"
+        f'dns = ["{PUBLIC_V6_RESOLVER}", "{PUBLIC_RESOLVER}"]\n',
+        servers=[],
+    )
+
+    assert (plan.resolvers4, plan.resolvers6) == (
+        (PUBLIC_RESOLVER,),
+        (str(PUBLIC_V6_RESOLVER),),
+    )
+
+
+def test_the_on_link_sets_merge_overlapping_prefixes() -> None:
+    """Routes overlap, and nftables refuses a whole ruleset whose interval set
+    holds conflicting intervals ("Error: conflicting intervals specified").
+    Both on-link sets carry `auto-merge`, so the rules load (3C-C-2)."""
+    plan = build_plan(
+        listed=[PUBLIC_RESOLVER],
+        host_resolvers=[],
+        routes=[
+            OVERLAPPING_NETWORK,
+            OVERLAPPING_HOST,
+            GLOBAL_V6_PREFIX,
+            GLOBAL_V6_HOST,
+        ],
+        host_addresses=[],
+    )
+
+    sets, _, _ = render_nft(plan, run_uid=RUN_UID).partition(f"\n{RULES_MARKER}\n")
+    blocks = {
+        name: block
+        for name, block in (
+            (part.split("{", 1)[0].strip(), part) for part in sets.split("  set ")[1:]
+        )
+    }
+
+    assert sorted(blocks) == [
+        "run_onlink4",
+        "run_onlink6",
+        "run_resolvers4",
+        "run_resolvers6",
+    ]
+    assert [name for name, block in blocks.items() if "auto-merge" in block] == [
+        "run_onlink4",
+        "run_onlink6",
+    ]
+    assert [name for name, block in blocks.items() if "flags interval" in block] == [
+        "run_onlink4",
+        "run_onlink6",
+    ]
+
+
+def test_a_workers_resolver_file_names_only_what_it_can_reach(
+    tmp_path: Path,
+) -> None:
+    """A sandbox reaches no IPv6 address, so an IPv6 resolver beside an IPv4
+    one stays in the rules and out of the worker's `resolv.conf`: a worker
+    that asked it would spend its resolver timeouts on a line it can never
+    reach.
+
+    The layout is built on a temporary root and the helper is a file this
+    test writes, so what is under test is which resolvers reach the file.
+    """
+    plan = build_plan(
+        listed=[PUBLIC_V6_RESOLVER, PUBLIC_RESOLVER],
+        host_resolvers=[],
+        routes=[],
+        host_addresses=[],
+    )
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    layout = RunsLayout.local(root)
+    helper = layout.egress_helper
+    helper.parent.mkdir(parents=True)
+    helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    helper.chmod(0o755)
+
+    way_out = EgressWatch(layout=layout).worker(plan)
+
+    assert way_out is not None
+    assert way_out.resolv_conf.decode("ascii").splitlines() == [
+        f"nameserver {PUBLIC_RESOLVER}",
+        RESOLV_OPTIONS,
+    ]
+
+
+def test_a_host_resolver_on_an_address_this_host_holds_is_dropped(
+    tmp_path: Path,
+) -> None:
+    """The firewall refuses every worker socket to this host's own addresses
+    (`fib daddr type { local, broadcast }`), so a nameserver on one of them
+    would leave a worker with no DNS at all. It is dropped as a private one
+    is, whatever the route table says, and a host whose only upstream server
+    is its own address is refused by name (3C-C-4)."""
+    with pytest.raises(RunError) as refusal:
+        _host_plan(
+            tmp_path,
+            body=REPO_SECTION,
+            servers=[PUBLIC_RESOLVER],
+            held=[PUBLIC_RESOLVER],
+        )
+
+    assert refusal.value.code == "invalid_config"
+    assert "[runs.egress] dns" in refusal.value.message
+
+
+def test_a_listed_resolver_on_an_address_this_host_holds_is_refused(
+    tmp_path: Path,
+) -> None:
+    """The same rule for a resolver the operator listed. Listing one is the
+    operator's choice of where a worker resolves names, but Slice 3B's guards
+    sit above the plan's own accept rules, so a query to one of this host's own
+    addresses is refused before that accept is read. Such a worker would get a
+    resolver file no query can leave for, which is the state 3C-C-1 ended, so
+    setup refuses and names the key to change (3C-C-4)."""
+    with pytest.raises(RunError) as refusal:
+        _host_plan(
+            tmp_path,
+            body=f'{REPO_SECTION}\n[runs.egress]\ndns = ["{PUBLIC_RESOLVER}"]\n',
+            servers=[OTHER_PUBLIC_RESOLVER],
+            held=[PUBLIC_RESOLVER],
+        )
+
+    assert refusal.value.code == "invalid_config"
+    assert "[runs.egress] dns" in refusal.value.message

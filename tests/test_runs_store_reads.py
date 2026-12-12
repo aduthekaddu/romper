@@ -1,0 +1,221 @@
+"""What the store writes in an event payload, and what it reads for a page.
+
+These tests drive the real store in a private local root, as
+`tests/test_runs_transitions.py` does, and read back the events a run holds
+and the statements one read runs.
+"""
+
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from test_runs_transitions import AT, PROMPT, _create, _store
+
+from romper.runs import RunError
+from romper.runs import store as store_module
+from romper.runs.audit import digest_text
+from romper.runs.store import RunStore
+from romper.runs.transitions import Action
+
+SECOND_PROMPT = "SYNTHETIC-STORE-SECOND-PROMPT"
+
+
+def _running(runs: RunStore, layout, run_id: str) -> int:
+    """A run with its first turn running, which is what a second turn queues
+    behind."""
+    turn_id = _create(runs, layout, run_id)
+    assert runs.claim_run(run_id) is not None
+    runs.mark_worktree_ready(run_id)
+    runs.mark_running(
+        run_id=run_id,
+        turn_id=turn_id,
+        turn_seq=1,
+        delivery="initial",
+        started_at=AT,
+        base_sha="0" * 40,
+        message_at=AT,
+        prompt_digest=digest_text(PROMPT),
+    )
+    return turn_id
+
+
+def _payloads(runs: RunStore, run_id: str, event_type: str) -> list[dict[str, object]]:
+    return [
+        dict(event["payload"])
+        for event in runs.show_run(run_id)["events"]
+        if event["type"] == event_type
+    ]
+
+
+def test_every_queued_event_names_its_turn(tmp_path: Path) -> None:
+    """Every event payload carries the seq of the turn it belongs to, so a
+    client can map an event to a turn it has read. The event row names a turn
+    id, which no reply exposes (3C-A2-3)."""
+    layout, runs = _store(tmp_path)
+    run_id = "storequeuedturnseq"
+
+    turn_id = _running(runs, layout, run_id)
+    runs.settle_background_run(
+        run_id=run_id,
+        turn_id=turn_id,
+        revision_sha="1" * 40,
+        tree_sha="2" * 40,
+        finished_at=AT,
+    )
+    runs.queue_turn(
+        run_id=run_id,
+        action=Action.RESUME,
+        prompt=SECOND_PROMPT,
+        prompt_digest=digest_text(SECOND_PROMPT),
+        created_at=AT,
+    )
+
+    assert [
+        payload.get("turn_seq") for payload in _payloads(runs, run_id, "run.queued")
+    ] == [1, 2]
+
+
+def _statements(monkeypatch, call) -> list[str]:
+    """Every SQL statement the store's read connections run during `call`."""
+    seen: list[str] = []
+    original = store_module._open_committed_read_tx
+
+    def traced(path: Path) -> sqlite3.Connection:
+        conn = original(path)
+        conn.set_trace_callback(seen.append)
+        return conn
+
+    monkeypatch.setattr(store_module, "_open_committed_read_tx", traced)
+    try:
+        call()
+    finally:
+        monkeypatch.undo()
+    return seen
+
+
+def test_an_events_page_reads_no_turn(tmp_path: Path, monkeypatch) -> None:
+    """An events page reads events alone. A stream asks for a page on every
+    tick, so reading every turn and every steer of the run for it is a cost
+    that repeats per tick per stream (3C-A2-4). `show` reads them, because its
+    reply carries them."""
+    layout, runs = _store(tmp_path)
+    run_id = "storeeventspagereads"
+    _running(runs, layout, run_id)
+
+    page = _statements(monkeypatch, lambda: runs.events_page(run_id, limit=1))
+    shown = _statements(monkeypatch, lambda: runs.show_run(run_id))
+
+    assert [statement for statement in page if "FROM turns" in statement] == []
+    assert [statement for statement in page if "FROM steers" in statement] == []
+    assert [statement for statement in page if "FROM events" in statement] != []
+    assert [statement for statement in shown if "FROM turns" in statement] != []
+    assert [statement for statement in shown if "FROM steers" in statement] != []
+
+
+def test_usage_is_refused_after_the_turn_settled(tmp_path: Path) -> None:
+    """The settle queues this turn's counts for the outbox, so counts written
+    after it would never be sent. The write is refused and the row keeps what
+    the turn reported while it ran (3C-A2-2)."""
+    layout, runs = _store(tmp_path)
+    run_id = "storeusageafterthesettle"
+    turn_id = _running(runs, layout, run_id)
+    runs.record_turn_usage(
+        run_id=run_id,
+        turn_id=turn_id,
+        state="counting",
+        model="fixture",
+        counts=(1, 2, 3, 4),
+        created_at=AT,
+        event=None,
+    )
+    runs.settle_background_run(
+        run_id=run_id,
+        turn_id=turn_id,
+        revision_sha="1" * 40,
+        tree_sha="2" * 40,
+        finished_at=AT,
+    )
+
+    with pytest.raises(RunError) as refusal:
+        runs.record_turn_usage(
+            run_id=run_id,
+            turn_id=turn_id,
+            state="counting",
+            model="fixture",
+            counts=(9, 9, 9, 9),
+            created_at=AT,
+            event=None,
+        )
+
+    assert refusal.value.code == "store_unavailable"
+    [turn] = runs.show_run(run_id)["turns"]
+    assert turn["usage"]["input"] == 1, turn
+
+
+# Another process's write that bumps the scrub counter and closes, as a CLI
+# command does. With "hold" it stays connected until its stdin closes.
+_BUMP = (
+    "import sqlite3, sys\n"
+    "conn = sqlite3.connect(sys.argv[1], timeout=10, isolation_level=None)\n"
+    "conn.execute('UPDATE store_scrub SET pending = pending + 1 WHERE id = 1')\n"
+    "if sys.argv[2:] == ['hold']:\n"
+    "    print('written', flush=True)\n"
+    "    sys.stdin.read()\n"
+    "conn.close()\n"
+)
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        pytest.param(lambda layout, runs: runs.queued_run_ids(), id="read"),
+        pytest.param(
+            lambda layout, runs: _create(runs, layout, "storecheckwrite"), id="write"
+        ),
+        pytest.param(lambda layout, runs: runs.prepare_store(), id="prepare"),
+    ],
+)
+def test_a_store_check_keeps_the_lock_a_live_read_holds(tmp_path: Path, check) -> None:
+    """The daemon's threads share one store, so one thread's store call checks
+    the database file while another thread's connection reads it. Closing a
+    descriptor on the file would drop every lock this process holds on it,
+    and the next connection elsewhere to close would believe it was the last
+    and delete the log and its index under the live read. Reads in this
+    process would then use the deleted index: stale rows, or "database disk
+    image is malformed" (#77)."""
+    layout, runs = _store(tmp_path)
+    database = layout.database
+    shm = Path(f"{database}-shm")
+
+    with runs._read_conn() as held:
+        held.execute("SELECT pending FROM store_scrub WHERE id = 1").fetchone()
+        shm_inode = shm.stat().st_ino
+        check(layout, runs)
+        subprocess.run([sys.executable, "-c", _BUMP, str(database)], check=True)
+
+        assert Path(f"{database}-wal").exists()
+        assert shm.exists() and shm.stat().st_ino == shm_inode
+
+        writer = subprocess.Popen(
+            [sys.executable, "-c", _BUMP, str(database), "hold"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert writer.stdout.readline() == "written\n"
+            with runs._read_conn() as conn:
+                read = conn.execute(
+                    "SELECT pending FROM store_scrub WHERE id = 1"
+                ).fetchone()["pending"]
+        finally:
+            writer.stdin.close()
+            writer.wait(timeout=30)
+
+    with runs._read_conn() as conn:
+        committed = conn.execute(
+            "SELECT pending FROM store_scrub WHERE id = 1"
+        ).fetchone()["pending"]
+    assert read == committed

@@ -214,10 +214,18 @@ class EgressPlan:
     host_resolvers: tuple[str, ...]
 
     @property
-    def resolvers(self) -> tuple[str, ...]:
+    def reachable_resolvers(self) -> tuple[str, ...]:
         """The resolvers a worker's resolv.conf names: the listed ones, or the
-        host's public ones when none is listed."""
-        return self.resolvers4 + self.resolvers6 or self.host_resolvers
+        host's public ones when none is listed, and of those only the ones a
+        sandboxed worker could actually ask.
+
+        The egress helper gives a sandbox IPv4 only, so an IPv6 resolver is of
+        no use to a worker however the rules read: it stays in the rules and
+        out of the file, because a worker that asked it would spend its
+        resolver timeouts on it (3C-C-1).
+        """
+        listed = self.resolvers4 + self.resolvers6 or self.host_resolvers
+        return tuple(one for one in listed if ipaddress.ip_address(one).version == 4)
 
     @property
     def digest(self) -> str:
@@ -254,6 +262,15 @@ def _sorted_networks(networks: Iterable[Network], version: int) -> tuple[str, ..
     )
 
 
+def _address_or_none(value: str) -> Address | None:
+    """One literal address, or None for anything else a host's own answers
+    may hold: a name, a prefix, or an empty line."""
+    try:
+        return ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+
+
 def _sorted_addresses(addresses: Iterable[Address], version: int) -> tuple[str, ...]:
     chosen = {address for address in addresses if address.version == version}
     return tuple(str(address) for address in sorted(chosen, key=lambda one: one.packed))
@@ -264,16 +281,27 @@ def build_plan(
     listed: Sequence[str],
     host_resolvers: Sequence[str],
     routes: Sequence[str],
+    host_addresses: Sequence[str],
 ) -> EgressPlan:
-    """The plan these three answers make.
+    """The plan these four answers make.
 
     Pure: `listed` is what the operator configured, `host_resolvers` the
-    nameserver lines of the host's own file, and `routes` the destinations of
-    the main table with the default routes left out. A listed resolver
-    replaces the host's own, because listing one is the operator's choice of
-    where a worker resolves names.
+    nameserver lines of the host's own file, `routes` the destinations of the
+    main table with the default routes left out, and `host_addresses` the
+    addresses this host's own links carry. A listed resolver replaces the
+    host's own, because listing one is the operator's choice of where a worker
+    resolves names. One of this host's own addresses is refused either way: the
+    firewall's own guards sit above these rules, so no query would reach it.
     """
     resolvers = [_resolver_address(entry) for entry in listed]
+    held = {_address_or_none(entry) for entry in host_addresses}
+    for address in resolvers:
+        if address in held:
+            raise _refuse_dns(
+                f"{address} is one of this host's own addresses, which the "
+                "firewall refuses every worker socket to, so no query would "
+                "reach it"
+            )
     prefixes = [
         network
         for network in (ipaddress.ip_network(route, strict=False) for route in routes)
@@ -287,9 +315,11 @@ def build_plan(
             if "%" in value or "/" in value:
                 # A scoped server is on a link a worker never reaches.
                 continue
-            try:
-                address = ipaddress.ip_address(value)
-            except ValueError:
+            address = _address_or_none(value)
+            if address is None or address in held:
+                # The firewall refuses every worker socket to this host's own
+                # addresses, whatever covers them in the route table, so a
+                # resolver on one would leave a worker with no DNS (3C-C-4).
                 continue
             network = _host_network(address)
             if (
@@ -372,6 +402,30 @@ def read_routes(ip_binary: str = IP_BINARY) -> tuple[str, ...]:
     return tuple(found)
 
 
+def read_host_addresses(ip_binary: str = IP_BINARY) -> tuple[str, ...]:
+    """Every global address this host's own links carry, both families. One
+    read answers for both: `ip -j addr` lists every address of every link."""
+    answer = _read_command([ip_binary, "-j", "addr", "show", "scope", "global"])
+    try:
+        links = json.loads(answer or "[]")
+    except json.JSONDecodeError:
+        raise RunError(
+            "egress_unavailable", f"{ip_binary} answered no address list"
+        ) from None
+    if not isinstance(links, list):
+        raise RunError("egress_unavailable", f"{ip_binary} answered no address list")
+    found: list[str] = []
+    for link in links:
+        entries = link.get("addr_info") if isinstance(link, dict) else None
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            local = entry.get("local") if isinstance(entry, dict) else None
+            if isinstance(local, str) and _address_or_none(local) is not None:
+                found.append(local)
+    return tuple(found)
+
+
 def host_plan(
     settings: Path,
     *,
@@ -400,14 +454,15 @@ def host_plan(
         listed=listed,
         host_resolvers=read_host_resolvers(resolv_conf) if configured else (),
         routes=read_routes(ip_binary),
+        host_addresses=read_host_addresses(ip_binary) if configured else (),
     )
-    if configured and not plan.resolvers:
+    if configured and not plan.reachable_resolvers:
         raise RunError(
             "invalid_config",
             "coding runs are configured, but this host has no resolver a "
-            "worker may use: its own are private, so name a public resolver, "
-            "or a private one you accept opening port 53 to, in "
-            "[runs.egress] dns",
+            "worker may use: its own are private and a sandbox reaches no "
+            "IPv6 address, so name a public IPv4 resolver, or a private one "
+            "you accept opening port 53 to, in [runs.egress] dns",
         )
     return plan
 
@@ -448,6 +503,11 @@ def render_nft(plan: EgressPlan, *, run_uid: int) -> str:
         lines.append(f"    type {kind}")
         if interval:
             lines.append("    flags interval")
+            # Routes overlap: a subnet and a host route inside it both belong
+            # to the main table. nftables refuses a whole ruleset whose
+            # interval set holds conflicting intervals, so the set merges them
+            # itself (3C-C-2).
+            lines.append("    auto-merge")
         if elements:
             lines.append(f"    elements = {{ {_elements(elements)} }}")
         lines.append("  }")
@@ -602,7 +662,7 @@ class EgressWatch:
             resolvers: Sequence[str] = (self.sandbox.egress.resolver,)
         else:
             helper = self.layout.egress_helper
-            resolvers = () if plan is None else plan.resolvers
+            resolvers = () if plan is None else plan.reachable_resolvers
         if not os.access(helper, os.X_OK):
             raise RunError(
                 "egress_unavailable",

@@ -308,7 +308,7 @@ def _install_append_event_error(observer_path: Path) -> None:
     from romper.runs import codex
     from romper.runs.store import RunStore
 
-    original_start = codex.CodexFixtureSession.start
+    original_start = codex.CodexSession.start
     original_append = RunStore.append_event
     calls = 0
 
@@ -335,7 +335,7 @@ def _install_append_event_error(observer_path: Path) -> None:
         )
         raise RuntimeError("synthetic unexpected error appending an event")
 
-    codex.CodexFixtureSession.start = wrapped_start
+    codex.CodexSession.start = wrapped_start
     RunStore.append_event = wrapped_append  # type: ignore[method-assign]
 
 

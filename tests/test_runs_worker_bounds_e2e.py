@@ -86,6 +86,9 @@ WAIT_SECONDS = 60.0
 # Enough steers to overfill a one-page stdin pipe, and how long one of them
 # may take to reach the store.
 MAX_DEAF_STEERS = 24
+# Why a steer is refused once the turn it would steer is over. Every other
+# refusal is a run that broke, which is a failure of the test's own premise.
+TURN_OVER_CODES = frozenset({"steer_unavailable", "run_stopping", "run_not_active"})
 STEER_STORE_SECONDS = 10.0
 
 
@@ -224,6 +227,7 @@ def test_fixture_flood_emits_the_items_and_frames_it_names(tmp_path: Path) -> No
     )
     fixture = _RawFixture(worktree, home, tmp_path / "stderr.log")
     seen: list[tuple[object, object, object]] = []
+    deltas = []
     try:
         fixture.start_turn(P1)
         fixture.until({"method": "turn/started"})
@@ -232,6 +236,9 @@ def test_fixture_flood_emits_the_items_and_frames_it_names(tmp_path: Path) -> No
             if frame.get("method") == "turn/completed":
                 break
             params = frame.get("params")
+            if frame.get("method") == "item/commandExecution/outputDelta":
+                assert isinstance(params, dict)
+                deltas.append(params["delta"])
             if not isinstance(params, dict) or "item" not in params:
                 continue
             item = params["item"]
@@ -250,9 +257,10 @@ def test_fixture_flood_emits_the_items_and_frames_it_names(tmp_path: Path) -> No
     assert len(starts) == 4, seen
     assert len(messages) == 4, seen
     assert len(completed_commands) == 2, seen
-    assert {entry[2] for entry in completed_commands} == {"o" * 32}, seen
+    assert {entry[2] for entry in completed_commands} == {None}, seen
+    assert deltas == ["o" * 32] * 2
     assert _flood_report(worktree) | {"pid": 0} == {
-        "frames": 9,
+        "frames": 11,
         "items": 2,
         "messages": 3,
         "open_items": 2,
@@ -429,7 +437,7 @@ def test_long_turn_with_many_frames_completes(
         "pid": _flood_sent(runs_env, run_id)["pid"],  # type: ignore[index]
     }
     assert _finished(runs_env, run_id)["events_dropped"] == 0
-    # None of those items carried output, so none of them wrote an event.
+    # The reasoning items exercise the frame reader without writing events.
     assert [event["type"] for event in _worker_events(runs_env, run_id)] == [
         "file.changed",
         "file.changed",
@@ -700,9 +708,19 @@ def _steer_the_deaf_worker(
                 ended = steer.poll() is not None
                 if len(_steer_rows(runs_env, run_id)) > stored:
                     break
-                # A turn that has ended takes no more steers, and the test
-                # asserts how it ended.
+                # A turn that has ended takes no more steers, so that is
+                # where this stops, and the test asserts how it ended. Any
+                # other refusal means the run broke for a reason this test is
+                # not about, and the command's own words say which.
                 if ended or time.monotonic() >= deadline:
+                    assert ended, (
+                        f"steer {index} neither stored a row nor ended in "
+                        f"{STEER_STORE_SECONDS} s"
+                    )
+                    said = _finish_cli(steer)
+                    assert json.loads(said.stdout).get("error") in TURN_OVER_CODES, (
+                        _cli_output(said)
+                    )
                     return stored
                 time.sleep(0.02)
         finally:

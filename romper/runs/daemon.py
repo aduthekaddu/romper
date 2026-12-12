@@ -981,6 +981,7 @@ def _claim_until_stopped(
                     args=(layout, config.repos.get(claim.repo), claim),
                     kwargs={
                         "sandbox": config.sandbox,
+                        "settings": config.agent("codex"),
                         "turn_timeout": config.turn_timeout,
                         "stopping": lambda: shutdown.requested,
                         "stop_lock": shutdown.lock,

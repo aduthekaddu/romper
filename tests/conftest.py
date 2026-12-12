@@ -292,6 +292,7 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
         *,
         launcher: Sequence[str] = (),
         expect_ready: bool = True,
+        host: bool = False,
     ) -> RunDaemon:
         """With expect_ready off, return as soon as the process is started: a
         test whose fault gate holds the daemon before it reports readiness
@@ -310,10 +311,11 @@ def run_daemon() -> Iterator[Callable[..., RunDaemon]]:
                     *(launcher or [romper_executable()]),
                     "run",
                     "daemon",
-                    "--config",
-                    str(config),
-                    "--local-root",
-                    str(local_root),
+                    *(
+                        []
+                        if host
+                        else ["--config", str(config), "--local-root", str(local_root)]
+                    ),
                     "--json",
                 ],
                 cwd=local_root,

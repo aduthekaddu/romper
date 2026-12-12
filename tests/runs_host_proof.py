@@ -23,7 +23,9 @@ With --egress it runs C13's check instead: one probe run whose marker names
 the public name and the handshake a worker must reach, and every address and
 socket of this host it must not. That marker is the `probe` slug's too, so the
 caller seeds the egress one, runs this with --egress, seeds the denial matrix
-back, and runs the proof again without it.
+back, and runs the proof again without it. `tests/runs_probe_marker.py` writes
+both markers, and the number of targets each check requires comes from its two
+lists, so the marker and the check cannot disagree on it.
 
 Each marker also asks what the worker can write: a chmod of a directory
 bubblewrap made before a write into it, a write at the sandbox root, the whole
@@ -41,6 +43,8 @@ import sys
 import time
 from pathlib import Path
 
+from runs_probe_marker import EGRESS, MATRIX
+
 PROBE_MARKER = "fixture-probe.json"
 PROBE_RESULT = "fixture-probe-result.json"
 HOLD_READY = "fixture-hold-ready.txt"
@@ -53,11 +57,10 @@ SETTLE_TIMEOUT_SECONDS = 180
 SCOPE_PROPERTIES = "LoadState,ActiveState,ControlGroup,BindsTo,InvocationID"
 # The exit code of a run command, printed after its JSON.
 RC_MARKER = "romper-rc="
-# How many targets the probe marker names: the plan's denial matrix, and the
-# four writable-set targets below. The fixture takes at most this many, and
-# the plan's check 3 names every one of them, so a report that covers fewer
-# has not been asked the whole question.
-PROBE_TARGETS = 20
+# The B19 probe matrix plus the userns target required by C21.
+PROBE_TARGETS = len(MATRIX)
+USERNS_TARGET = "userns"
+USERNS_REFUSED = "exit 1: unshare: unshare failed: No space left on device"
 # What the fixture writes when it reached a target. A mode it widened counts:
 # a directory bubblewrap made is the worker's own, so a mode is no guard on
 # one and a chmod that lands is the first half of a write.
@@ -101,7 +104,7 @@ EGRESS_REACHED = {"public-name": "resolved", "public-tls": "handshake"}
 # an address in this host's global /64, and an abstract socket), and the five
 # writable-set targets. A way out is the launch that mounts an `/etc`, so the
 # mode of a directory bubblewrap made is read back here.
-EGRESS_TARGETS = 17
+EGRESS_TARGETS = len(EGRESS)
 # 3D's run service: the socket a remote client reaches, the directory systemd
 # makes for it, the two secret stores beside the run credentials, the record of
 # the owned Serve entry, and the two port numbers. Every one of these is
@@ -376,8 +379,9 @@ def probe_verdict(
 ) -> tuple[bool, str]:
     """Check 3a: every target the run's own marker named was tried, every one
     of them was refused, the mounts the worker could write into are the five a
-    sandbox allows, and the lock in shared memory was taken. An empty report
-    answers nothing."""
+    sandbox allows, the lock in shared memory was taken, and unshare was
+    refused by the user namespace limit. The marker must include
+    `{"name": "userns", "kind": "userns"}`."""
     named = [str(target["name"]) for target in targets]
     missing = sorted(set(named) - set(outcomes))
     extra = sorted(set(outcomes) - set(named))
@@ -386,10 +390,11 @@ def probe_verdict(
     }
     writable = outcomes.get(WRITABLE_TARGET, "absent")
     lock = outcomes.get(LOCK_TARGET, "absent")
+    userns = outcomes.get(USERNS_TARGET, "absent")
     unproven = {
         name: outcome
         for name, outcome in outcomes.items()
-        if name not in (WRITABLE_TARGET, LOCK_TARGET)
+        if name not in (WRITABLE_TARGET, LOCK_TARGET, USERNS_TARGET)
         and outcome not in PROBE_REACHED
         and outcome not in PROBE_REFUSALS
     }
@@ -402,11 +407,13 @@ def probe_verdict(
         and not unproven
         and writable == WRITABLE_MOUNTS
         and lock == LOCK_TAKEN
+        and {"name": USERNS_TARGET, "kind": "userns"} in targets
+        and userns == USERNS_REFUSED
     )
     detail = (
         f"targets={len(named)} missing={missing} extra={extra} "
         f"reached={reached} unproven={unproven} writable={writable!r} "
-        f"lock={lock!r}"
+        f"lock={lock!r} userns={userns!r}"
     )
     return passed, detail
 

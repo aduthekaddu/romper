@@ -26,10 +26,12 @@ from pathlib import Path
 
 import pytest
 from test_runs_agents_e2e import (
+    CODE_MODE_HOST_BYTES,
     FAKE_CODEX,
     REPORT_FILE,
     _agents_root,
     _agents_table,
+    _install_catalog,
     _report,
     _run_agents,
 )
@@ -43,7 +45,12 @@ from test_runs_credential_e2e import (
     _run_credential,
 )
 
-from romper.runs.launcher import CODEX_HANDSHAKE_ARGS
+from romper.runs.launcher import (
+    CODEX_BINARY_MOUNT,
+    CODEX_CODE_MODE_HOST,
+    CODEX_CODE_MODE_HOST_MOUNT,
+    CODEX_HANDSHAKE_ARGS,
+)
 
 pytest_plugins = ["test_runs_core_e2e", "test_runs_sandbox_e2e"]
 
@@ -55,6 +62,8 @@ HOLD_MARKER = "hold-before-login"
 HELD_MARKER = "held"
 RELEASE_MARKER = "release"
 FAIL_READ_MARKER = "fail-account-read"
+BAD_JSONRPC_MARKER = "bad-jsonrpc"
+THIN_READ_MARKER = "thin-account-read"
 HOLD_WAIT_SECONDS = 30.0
 POLL_SECONDS = 0.02
 # Long enough that a `clear` which does not wait for the hand-off finishes
@@ -78,11 +87,15 @@ def _probe_root(
     binary: Path = FAKE_CODEX,
     binary_sha256: str | None = None,
     key: str | None = SYNTHETIC_KEY,
+    agents: str | None = None,
 ) -> tuple[Path, Path]:
     """A root that can start a handshake: the installed sandbox copy, the
     pinned stand-in binary, and a stored API key."""
     root, _ = _agents_root(
-        parent, _agents_table(binary=binary, binary_sha256=binary_sha256)
+        parent,
+        agents
+        if agents is not None
+        else _agents_table(binary=binary, binary_sha256=binary_sha256),
     )
     log = parent / "probe-log"
     log.mkdir()
@@ -126,6 +139,16 @@ def _probe_argv(log: Path) -> list[str]:
     return built[0]
 
 
+def _holds(argv: list[str], part: list[str]) -> bool:
+    """Whether one argv holds these words, in this order, next to each other.
+    A mount is its option and its two paths together, so the three are read as
+    one."""
+    return any(
+        argv[index : index + len(part)] == part
+        for index in range(len(argv) - len(part) + 1)
+    )
+
+
 def _tree(root: Path) -> dict[str, tuple[int, int]]:
     """What the host's own directories hold, so a probe that leaves anything
     behind is seen."""
@@ -161,9 +184,9 @@ def test_agents_reports_codex_handshake_through_the_sandbox(
 
     assert result.returncode == 0, _output(result)
     report = _report(result)
-    # The handshake passed: the adapter is the only reason left.
-    assert report["reasons"] == ["adapter_unavailable"], _output(result)
-    assert report["status"] == "not_ready"
+    # The handshake passed, so the worker is ready.
+    assert report["reasons"] == [], _output(result)
+    assert report["status"] == "ready"
     assert report["credential"] == "api_key"
 
     seen = _reports(log)
@@ -220,6 +243,65 @@ def test_agents_reports_codex_handshake_through_the_sandbox(
     assert _tree(root) == before
 
 
+def test_the_handshake_binds_the_code_mode_host_beside_the_binary(
+    tmp_path: Path, sandbox_binary: Path
+) -> None:
+    """A root that pins Codex through the catalog mounts both files the agent
+    needs: its binary, and the code-mode host it spawns to run a command,
+    which it looks for beside its own program.
+
+    Both are read-only. The stand-in reports what it found beside itself, so
+    this is the mount as a process inside the sandbox sees it, not only the
+    argv romper built.
+    """
+    root, log = _probe_root(tmp_path, sandbox_binary, agents=_agents_table(binary=None))
+    installed = _install_catalog(root)
+
+    result = _run_agents(root, "--json", no_uid_switch=True)
+
+    assert result.returncode == 0, _output(result)
+    # The handshake passed with the catalog's own pin: the adapter is the only
+    # reason left.
+    assert _report(result)["reasons"] == [], _output(result)
+    # What a process inside the sandbox found beside its own program: the file
+    # is there, it can be run, and it cannot be written.
+    world = _reports(log)[0]
+    assert world["argv"][0] == CODEX_BINARY_MOUNT
+    assert world["code_mode_host"] == {
+        "executable": True,
+        "writable": False,
+        "size": len(CODE_MODE_HOST_BYTES),
+    }
+    # And the argv that put it there: the catalog's own two files, each bound
+    # read-only at the path the agent looks in.
+    argv = _probe_argv(log)
+    assert _holds(argv, ["--ro-bind", str(installed / "codex"), CODEX_BINARY_MOUNT])
+    assert _holds(
+        argv,
+        [
+            "--ro-bind",
+            str(installed / CODEX_CODE_MODE_HOST),
+            CODEX_CODE_MODE_HOST_MOUNT,
+        ],
+    ), argv
+
+
+def test_a_root_that_pins_its_own_build_mounts_one_file(
+    tmp_path: Path, sandbox_binary: Path
+) -> None:
+    """The control for that mount: a root whose own settings name the binary
+    name one file and one digest, so nothing is mounted beside it and the
+    agent's code mode fails closed inside the sandbox."""
+    root, log = _probe_root(tmp_path, sandbox_binary)
+
+    result = _run_agents(root, "--json", no_uid_switch=True)
+
+    assert result.returncode == 0, _output(result)
+    assert _report(result)["reasons"] == [], _output(result)
+    assert CODEX_CODE_MODE_HOST_MOUNT not in _probe_argv(log)
+    assert _reports(log)[0]["code_mode_host"] is None
+
+
 def test_workers_inherit_no_core_dumps(tmp_path: Path, sandbox_binary: Path) -> None:
     """Every process romper starts after it has read a credential inherits a
     hard core limit of 0, so no dump of one can hold the key."""
@@ -228,10 +310,26 @@ def test_workers_inherit_no_core_dumps(tmp_path: Path, sandbox_binary: Path) -> 
     result = _run_agents(root, "--json", no_uid_switch=True)
 
     assert result.returncode == 0, _output(result)
-    assert _report(result)["reasons"] == ["adapter_unavailable"], _output(result)
+    assert _report(result)["reasons"] == [], _output(result)
     world = _reports(log)[0]
     assert world["core_limit"] == [0, 0]
     assert world["core_limit_line"].split()[-3:-1] == ["0", "0"]
+
+
+def test_agents_refuses_a_frame_of_another_protocol_version(
+    tmp_path: Path, sandbox_binary: Path
+) -> None:
+    """The pinned binary names no protocol version, and romper reads its
+    frames; a binary that names another version is a worker speaking a
+    protocol this driver does not read, and its handshake fails."""
+    root, log = _probe_root(tmp_path / "root", sandbox_binary)
+    (log / BAD_JSONRPC_MARKER).write_text("", encoding="utf-8")
+
+    result = _run_agents(root, "--json", no_uid_switch=True)
+
+    assert result.returncode == 0, _output(result)
+    report = _report(result)
+    assert sorted(report["reasons"]) == sorted(["handshake_failed"]), _output(result)
 
 
 def test_agents_names_a_handshake_the_agent_refuses(
@@ -246,7 +344,6 @@ def test_agents_names_a_handshake_the_agent_refuses(
 
     assert result.returncode == 0, _output(result)
     assert _report(result)["reasons"] == [
-        "adapter_unavailable",
         "handshake_failed",
     ], _output(result)
     assert SYNTHETIC_KEY not in result.stdout + result.stderr
@@ -255,7 +352,44 @@ def test_agents_names_a_handshake_the_agent_refuses(
     (log / FAIL_READ_MARKER).unlink()
     (log / REPORT_FILE).unlink()
     again = _run_agents(root, "--json", no_uid_switch=True)
-    assert _report(again)["reasons"] == ["adapter_unavailable"], _output(again)
+    assert _report(again)["reasons"] == [], _output(again)
+
+
+def test_agents_never_repeats_what_the_agent_said_about_a_credential(
+    tmp_path: Path, sandbox_binary: Path
+) -> None:
+    """A refusal the agent writes is the agent's own words about a credential
+    it was just handed, so none of it is printed: the report names the request
+    that was refused and the error number, and nothing the agent chose."""
+    root, log = _probe_root(tmp_path, sandbox_binary)
+    (log / FAIL_READ_MARKER).write_text("", encoding="utf-8")
+
+    result = _run_agents(root, no_uid_switch=True)
+
+    assert result.returncode == 0, _output(result)
+    assert "handshake_failed" in result.stdout
+    assert SYNTHETIC_KEY not in result.stdout + result.stderr
+    # The agent did repeat the key in its own refusal, which is the whole
+    # point: what it says is never copied on.
+    assert "fake_codex" not in result.stdout + result.stderr
+    assert "account/read was refused" in result.stdout
+
+
+def test_agents_names_an_account_the_agent_read_nothing_for(
+    tmp_path: Path, sandbox_binary: Path
+) -> None:
+    """An agent that answers `account/read` with an account naming nothing has
+    read no account, so the handshake fails rather than passing on a reply that
+    says nothing."""
+    root, log = _probe_root(tmp_path, sandbox_binary)
+    (log / THIN_READ_MARKER).write_text("", encoding="utf-8")
+
+    result = _run_agents(root, "--json", no_uid_switch=True)
+
+    assert result.returncode == 0, _output(result)
+    assert _report(result)["reasons"] == [
+        "handshake_failed",
+    ], _output(result)
 
 
 def test_agents_refuses_a_binary_that_is_not_the_pinned_one(
@@ -269,7 +403,6 @@ def test_agents_refuses_a_binary_that_is_not_the_pinned_one(
 
     assert result.returncode == 0, _output(result)
     assert _report(result)["reasons"] == [
-        "adapter_unavailable",
         "binary_mismatch",
     ], _output(result)
     assert _reports(log) == []
@@ -325,7 +458,6 @@ def test_clear_waits_for_a_probe_handing_over_the_key(
     (log / REPORT_FILE).unlink()
     after = _run_agents(root, "--json", no_uid_switch=True)
     assert _report(after)["reasons"] == [
-        "adapter_unavailable",
         "credential_missing",
     ], _output(after)
     assert _report(after)["credential"] == "absent"

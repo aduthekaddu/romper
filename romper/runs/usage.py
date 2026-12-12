@@ -179,6 +179,30 @@ class TurnUsage:
         self._total: Counts | None = None
         self._faulted = False
 
+    def thread_total(self, params: object) -> None:
+        """Take a `thread/tokenUsage/updated` the worker sent before it started
+        this turn as the thread's own total, which is this turn's baseline.
+
+        A resumed thread reports what it has already counted as soon as it
+        opens (measured against the pinned app-server). Every one of those
+        tokens belongs to a turn that already recorded it, so the whole total
+        is the baseline and this report advances nothing. The caller sends
+        only reports that arrived before the turn, so the last of them is the
+        baseline. One romper cannot read leaves the baseline as it was, and a
+        turn whose first report is its own sets it from that report's `last`
+        as before.
+        """
+        if self._faulted:
+            return
+        usage = params.get("tokenUsage") if isinstance(params, Mapping) else None
+        if not isinstance(usage, Mapping):
+            return
+        try:
+            total = _breakdown(usage.get("total"))
+        except (ValueError, TypeError, KeyError, OverflowError):
+            return
+        self._baseline, self._total = total, total
+
     def report(self, params: object) -> Advance | Fault | None:
         """What one `thread/tokenUsage/updated` changes: an advance to record,
         the fault it broke, or nothing when it repeats totals already taken."""

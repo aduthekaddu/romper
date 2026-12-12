@@ -1246,3 +1246,42 @@ def test_a_turn_end_names_its_failure_or_none() -> None:
         TurnReported(turn_id=10, outcome=TurnOutcome.FAILED)
     with pytest.raises(ValueError):
         TurnReported(turn_id=10, failure="worker_output_limit")
+
+
+def test_a_report_of_another_turn_settles_nothing() -> None:
+    """A driver reports the turn it drives. A report that names another turn
+    is a report from a turn that already ended, so neither a failure the
+    driver found nor the worker's own report settles the running turn
+    (3C-A1-2, 3C-A1-3)."""
+    running = TurnView(turn_id=10, seq=1, state=TurnState.RUNNING)
+    view = RunView(
+        state=RunState.RUNNING,
+        worktree_ready=True,
+        active_turn=running,
+        turns=(running,),
+    )
+
+    reported = apply(view, TurnReported(turn_id=11))
+    failed = apply(view, DriverFailed(turn_id=11, code="run_failed"))
+
+    assert isinstance(reported, Refusal), reported
+    assert isinstance(failed, Refusal), failed
+
+
+@pytest.mark.parametrize("run_state", [RunState.STARTING, RunState.STOPPING])
+def test_a_turn_still_waiting_for_its_worker_is_not_reported(run_state) -> None:
+    """Only a turn a worker accepted ends with a verified snapshot. A report
+    for the turn the driver is still launching would settle a queued turn and
+    mark its snapshot verified, whether the run is starting or stopping after
+    a stop that arrived there (3C-A1-3)."""
+    launching = _queued(10, 1)
+    view = RunView(
+        state=run_state,
+        worktree_ready=True,
+        queued_turns=(launching,),
+        turns=(launching,),
+    )
+
+    result = apply(view, TurnReported(turn_id=10))
+
+    assert isinstance(result, Refusal), result
