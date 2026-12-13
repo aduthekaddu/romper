@@ -1465,6 +1465,7 @@ RUN_ROW = {
     "worker_held": 0,
     "started_at": "2026-12-12T10:00:00+00:00",
     "finished_at": None,
+    "launched": 1,
 }
 
 
@@ -1619,6 +1620,14 @@ def test_the_run_row_readback_answers_every_field_a_3e_check_reads(
     assert (row["started_at"], row["finished_at"]) == (None, None)
     for field in ("run_id", "repo", "agent", "snapshot_status", "gui", "display"):
         assert field in row
+    # A run launched a worker once a turn names its scope, which the driver
+    # writes before the launch and the ack may never follow.
+    assert row["launched"] == 0
+    with sqlite3.connect(layout.database) as conn:
+        conn.execute("UPDATE turns SET scope_unit = 'romper-run-hostproofrun-1.scope'")
+    with sqlite3.connect(uri, uri=True) as conn:
+        conn.row_factory = sqlite3.Row
+        assert dict(conn.execute(RUN_ROW_SQL).fetchone())["launched"] == 1
 
 
 def test_live_runs_names_the_proofs_own_runs_that_are_still_active() -> None:
@@ -1916,18 +1925,28 @@ LEAVING_SCOPE = "LoadState=loaded ActiveState=deactivating \npopulated 1 frozen 
 
 
 def burst_spans(**lives: dict[str, object]) -> dict[str, dict[str, object]]:
-    """The rows the limit claim is computed from: both runs that hold a slot
-    started a second apart and neither has ended, and the run that waits for
-    one has no worker yet. Each keyword edits one of those rows, or adds a row
-    of its own, which is how a run of somebody else's joins the window."""
+    """The rows the limit claim is computed from, once every run of the burst
+    has settled: the two runs that held a slot started a second apart and were
+    stopped together, and the run that waited for a slot started after that
+    and completed. Every one of them launched a worker. Each keyword edits one
+    of those rows, or adds a row of its own, which is how a run of somebody
+    else's joins the window."""
+    stopped = {"state": "stopped", "finished_at": "2026-12-12T10:00:10+00:00"}
     rows = {
-        "run-a": {**RUN_ROW, "run_id": "run-a"},
+        "run-a": {**RUN_ROW, **stopped, "run_id": "run-a"},
         "run-b": {
             **RUN_ROW,
+            **stopped,
             "run_id": "run-b",
             "started_at": "2026-12-12T10:00:01+00:00",
         },
-        "run-c": {**RUN_ROW, "run_id": "run-c", "state": "queued", "started_at": None},
+        "run-c": {
+            **RUN_ROW,
+            "run_id": "run-c",
+            "state": "completed",
+            "started_at": "2026-12-12T10:00:11+00:00",
+            "finished_at": "2026-12-12T10:00:12+00:00",
+        },
     }
     for run, life in lives.items():
         rows[run] = {**rows.get(run, {**RUN_ROW, "run_id": run}), **life}
@@ -1947,12 +1966,14 @@ class BurstHost(Host):
         scoped: tuple[str, ...] = BURST_RUNS_IDS,
         drains: dict[str, str] | None = None,
         spans: dict[str, dict[str, object]] | None = None,
+        before: dict[str, dict[str, object]] | None = None,
     ) -> None:
         super().__init__(None, out)
         self.scripts: list[tuple[str, str]] = []
         self.scoped = scoped
         self.drains = drains or {}
         self.spans = spans if spans is not None else burst_spans()
+        self.before = before or {}
 
     @property
     def labels(self) -> list[str]:
@@ -1990,7 +2011,13 @@ class BurstHost(Host):
                     )
                 }
             )
+        if label == "3e-burst-before":
+            return json.dumps(self.before)
         if label == "3e-burst-spans":
+            # Until the run that waited has settled, its row names no end, and
+            # a count read then is not over every worker of the burst.
+            if "3e-burst-queued-0" not in self.labels:
+                raise AssertionError("the spans were read before the burst settled")
             return json.dumps(self.spans)
         if label in ("3e-burst-show", "3e-agent-limit-show"):
             waiting = named in ("run-c", "pair-1")
@@ -2017,15 +2044,9 @@ def test_slot_overlap_counts_only_the_workers_inside_the_window() -> None:
     worker whose life meets the window they span. A run that ended before the
     window and one that started after it are no part of this claim, and a run
     of somebody else's inside it counts like any other."""
-    ended = {"state": "completed", "finished_at": "2026-12-12T10:00:05+00:00"}
-    ours = burst_spans(
-        **{
-            "run-a": ended,
-            "run-b": {**ended, "finished_at": "2026-12-12T10:00:06+00:00"},
-        }
-    )
+    ours = burst_spans()
     mine = list(BURST_RUNS_IDS)
-    assert slot_overlap(ours, mine) == (2, "workers=2 window_open=False")
+    assert slot_overlap(ours, mine, {}) == (2, "workers=3 window_open=False")
     outside = ours | {
         "before": {
             **RUN_ROW,
@@ -2042,7 +2063,7 @@ def test_slot_overlap_counts_only_the_workers_inside_the_window() -> None:
             "finished_at": "2026-12-12T11:30:00+00:00",
         },
     }
-    assert slot_overlap(outside, mine)[0] == 2
+    assert slot_overlap(outside, mine, {})[0] == 2
     # One run of somebody else's, alive while both of ours were.
     theirs = ours | {
         "theirs": {
@@ -2052,7 +2073,50 @@ def test_slot_overlap_counts_only_the_workers_inside_the_window() -> None:
             "started_at": "2026-12-12T10:00:02+00:00",
         }
     }
-    assert slot_overlap(theirs, mine)[0] == 3
+    assert slot_overlap(theirs, mine, {})[0] == 3
+
+
+# A run that failed long before the burst. A failed row may have settled with
+# its worker held and given the slot back later, and that release writes no
+# time, so its end is bounded only by a read that saw it released.
+OLD_FAILURE = {
+    **RUN_ROW,
+    "run_id": "old",
+    "state": "failed",
+    "started_at": "2026-12-12T09:00:00+00:00",
+    "finished_at": "2026-12-12T09:30:00+00:00",
+}
+
+
+def test_slot_overlap_bounds_a_worker_by_its_drain_or_not_at_all() -> None:
+    """When the store bounds a worker's life, and when it does not.
+
+    A worker starts before it acknowledges, so a run that launched one and
+    failed before the acknowledgment has no start the store names. And a row
+    that settled `failed` may have kept its worker past the settle: every
+    settle that holds a worker writes `failed`, and the release that later
+    gives the slot back writes no time. Neither life is bounded, and either
+    one inside the window makes the count unproven rather than a pass."""
+    mine = list(BURST_RUNS_IDS)
+    unacknowledged = burst_spans(
+        **{"run-c": {"state": "failed", "started_at": None, "launched": 1}}
+    )
+    assert slot_overlap(unacknowledged, mine, {})[0] is None
+    # The same row with no turn that named a scope never launched a worker.
+    refused = burst_spans(
+        **{"run-c": {"state": "failed", "started_at": None, "launched": 0}}
+    )
+    assert slot_overlap(refused, mine, {})[0] == 2
+    settled_failed = burst_spans(**{"run-b": {"state": "failed"}})
+    assert slot_overlap(settled_failed, mine, {})[0] is None
+    # A failure from before the burst whose release a read before the burst
+    # saw is no part of the window; one that read did not see could be.
+    old = burst_spans(old=OLD_FAILURE)
+    assert slot_overlap(old, mine, {"old": OLD_FAILURE})[0] == 2
+    assert slot_overlap(old, mine, {})[0] is None
+    assert (
+        slot_overlap(old, mine, {"old": {**OLD_FAILURE, "worker_held": 1}})[0] is None
+    )
 
 
 def test_the_burst_step_drains_the_scope_of_every_run_it_started(
@@ -2076,7 +2140,13 @@ def test_the_burst_step_drains_the_scope_of_every_run_it_started(
     # samples the slots while the burst runs.
     assert "3e-burst-spans" in host.labels
     assert not [label for label in host.labels if label.endswith("-slots")]
-    assert results[LIMIT_CLAIM] == (PASS, "peak=2 limit=2 workers=2 window_open=True")
+    assert results[LIMIT_CLAIM] == (PASS, "peak=2 limit=2 workers=3 window_open=False")
+    # The count is read once every run of the burst has settled, and what it
+    # leaves out was read before the burst created anything.
+    assert host.labels.index("3e-burst-before") < host.labels.index(
+        "3e-burst-fixture-a"
+    )
+    assert host.labels.index("3e-burst-spans") > host.labels.index("3e-burst-queued-0")
 
 
 @pytest.mark.parametrize(
@@ -2096,7 +2166,7 @@ def test_the_burst_step_drains_the_scope_of_every_run_it_started(
         (
             {"run-a": {"worker_held": 1, "started_at": None}},
             BLOCKED,
-            "runs=3 with a worker life the store bounds=1",
+            "runs=3 with a worker life the store bounds=2",
         ),
         # The same for a run of somebody else's, which counts against the
         # limit like any other.
@@ -2106,14 +2176,29 @@ def test_the_burst_step_drains_the_scope_of_every_run_it_started(
             "the store bounds no worker life for ['other']",
         ),
         # Neither of the two runs that held a slot has a start the store
-        # names, so the window itself cannot be placed.
+        # names: each launched a worker and failed before it acknowledged.
         (
             {
-                "run-a": {"state": "completed", "started_at": None},
-                "run-b": {"state": "completed", "started_at": None},
+                "run-a": {"state": "failed", "started_at": None},
+                "run-b": {"state": "failed", "started_at": None},
             },
             BLOCKED,
-            "with a worker life the store bounds=0",
+            "with a worker life the store bounds=1",
+        ),
+        # The run that waited launched a worker that failed before it
+        # acknowledged, which the count used to leave out as a run that never
+        # ran.
+        (
+            {"run-c": {"state": "failed", "started_at": None}},
+            BLOCKED,
+            "with a worker life the store bounds=2",
+        ),
+        # A stopped run whose settle may have kept its worker: its end is the
+        # settle, and the worker's drain can come after it.
+        (
+            {"run-b": {"state": "failed"}},
+            BLOCKED,
+            "with a worker life the store bounds=2",
         ),
     ],
 )
