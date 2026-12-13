@@ -95,13 +95,17 @@ def live_run_ids(cgroup_root: Path) -> set[str] | None:
 
     A scope directory this root cannot read counts as holding a process, for
     the reason `drained` refuses a scope it cannot read: nothing then proves
-    what is still inside it. A slice that cannot be listed is no answer at all,
-    never an empty one: an empty set says no run has a live worker, and a
-    listing that failed has not read that.
+    what is still inside it. A slice that is not there holds no unit, which is
+    the answer `cgroup_state` gives a scope whose directory has gone. A slice
+    that is there and cannot be listed is no answer at all, never an empty
+    one: an empty set says no run has a live worker, and a listing that failed
+    has not read that.
     """
     live: set[str] = set()
     try:
         entries = sorted((cgroup_root / "system.slice").iterdir())
+    except FileNotFoundError:
+        return live
     except OSError:
         return None
     for entry in entries:
