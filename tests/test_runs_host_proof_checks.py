@@ -2991,7 +2991,9 @@ CLEANUP_REPLIES = {
     "3e-cleanup-remove": "",
     "3e-cleanup-left": json.dumps({}),
 }
-PRESERVED_CLAIM = "10: every unit, package, Serve entry, table and endpoint is unchanged"
+PRESERVED_CLAIM = (
+    "10: every unit, package, Serve entry, table and endpoint is unchanged"
+)
 
 
 @pytest.mark.parametrize(
