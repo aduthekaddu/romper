@@ -628,15 +628,105 @@ def test_a_recorder_no_stop_proved_gone_is_stopped_at_the_next_start(
 
     daemon.recover(layout, runs, RunsAudit(layout))
 
-    # The next start asked for that unit again, by the name the row holds.
+    # The next start asked for that unit again, by the name the row holds:
+    # once in the pass over every held claim, which runs before anything of
+    # the start hands a display back, and once in this run's own settle, which
+    # releases this run's display. A run settled by a shutdown or by a thread
+    # that ended has no pass in front of it, so the settle keeps its own ask,
+    # and a unit that will not stop is asked twice at one start.
     assert stuck.calls == [
         ("start", recording.unit),
+        ("stop", recording.unit),
         ("stop", recording.unit),
         ("stop", recording.unit),
     ]
     # The artifact settled once and says what it said before: the stop that
     # was asked for again is the recorder's, not the artifact's.
     assert _only_row(runs, run_id) == settled
+
+
+@pytest.mark.parametrize("unreadable", [False, True], ids=["still-active", "unknown"])
+def test_a_recorder_claim_a_settled_run_holds_is_stopped_at_the_next_start(
+    recorder, gui_store, monkeypatch, unreadable: bool
+) -> None:
+    """A claim outlives the run that made it, so the retry cannot need the run.
+
+    The claim and the run's own row settle apart: a stop that could not be
+    proved leaves the claim, and the run's row then goes terminal, in its own
+    settle or in the start that settles what a crash left. A start that looked
+    for claims among its active runs alone found none of those rows again, and
+    the recorder it could not prove gone was left writing to a display the
+    next run may be given. So every held claim is asked again, whatever became
+    of the run that holds it.
+    """
+    from romper.runs import daemon
+    from romper.runs.audit import RunsAudit
+    from romper.runs.transitions import Drain, Snapshot
+
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    stuck = StuckRecorder(unreadable=unreadable)
+    monkeypatch.setattr(artifacts, "recorder_units", lambda: stuck)
+    _ready_workspace(layout, runs, env, run_id)
+    recording = _record_one(layout, runs, run_id, _lease(96, Path("/nonexistent")))
+    assert recording is not None
+    artifacts.settle(runs, run_id=run_id, recording=recording, clock=MonotonicClock())
+    runs.settle_recovered_run(
+        run_id=run_id,
+        drain=Drain.FREE,
+        snapshot=Snapshot.NOT_NEEDED,
+        finished_at=MonotonicClock().now(),
+    )
+    settled = _only_row(runs, run_id)
+    assert settled["recorder"] == "running", settled
+    assert runs.active_runs() == []
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    # The next start asked for that unit again, by the name the row holds.
+    assert stuck.calls == [
+        ("start", recording.unit),
+        ("stop", recording.unit),
+        ("stop", recording.unit),
+    ]
+    # The artifact settled once and says what it said before.
+    assert _only_row(runs, run_id) == settled
+
+
+def test_a_claim_dropped_before_its_artifact_settled_asks_for_no_second_stop(
+    recorder, gui_store
+) -> None:
+    """A stop this host already saw take is not asked for again.
+
+    The claim and the artifact are two writes, and a daemon can end between
+    them: the row then says the recorder stopped and the artifact never
+    settled. A start that read the recording rows and asked each one's unit to
+    stop would ask for a unit this host has already seen go, which is one more
+    systemd job for nothing, and a name that another romper could by then have
+    given to another recorder. So the start reads the claim each row holds and
+    asks only where one is held, and settles the artifact either way.
+    """
+    from romper.runs import daemon
+    from romper.runs.audit import RunsAudit
+
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    fake = recorder()
+    _ready_workspace(layout, runs, env, run_id)
+    recording = _record_one(layout, runs, run_id, _lease(97, Path("/nonexistent")))
+    assert recording is not None
+    # What a crash between the two writes leaves: this host saw the unit stop,
+    # and the artifact row is still recording.
+    runs.drop_recorder_claim(run_id=run_id, artifact_id=recording.artifact_id)
+    assert _only_row(runs, run_id)["state"] == artifacts.STATE_RECORDING
+    asked = list(fake.calls)
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    assert fake.calls == asked, "the recorder was already proved gone"
+    settled = _only_row(runs, run_id)
+    assert settled["state"] == artifacts.STATE_FAILED
+    assert settled["reason"] == artifacts.DAEMON_RESTARTED
 
 
 def test_a_recorder_whose_start_failed_asks_for_no_second_stop(

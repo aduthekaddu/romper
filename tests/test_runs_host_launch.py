@@ -839,6 +839,59 @@ def test_host_recovery_stops_the_recorded_scope_and_fails_closed_when_it_will_no
         layout.close()
 
 
+def test_a_settled_run_whose_scope_still_holds_a_process_keeps_its_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host says which settled runs may still have a worker, not the
+    reason each of them settled with.
+
+    A version with no column for an unproved worker left the reason it wrote
+    and nothing else, and a reason cannot answer whether a process is alive: a
+    turn could settle `run_failed`, or with any ordinary worker error, and
+    leave a worker running. So a start reads the host instead. A run scope
+    cgroup that still holds a process is a worker of that run that is still
+    alive, whatever its row says, and the run keeps its agent's slot until the
+    pass that proves that worker gone gives the slot back.
+
+    Nothing is signalled by a name read this way: the scope says which rows to
+    hold, and every stop still goes to the unit a launch recorded.
+    """
+    root = _host_root(tmp_path)
+    _mkdir(_mkdir(_mkdir(root / "var", 0o755) / "log", 0o755) / "romper", 0o700)
+    systemd = Systemd(root, monkeypatch)
+    layout = _host_layout(root)
+    run_id = "hostlegacy1"
+    try:
+        _running_host_run(layout, run_id, invocation=INVOCATION)
+        unit = _unit(run_id)
+        systemd.scope(unit, populated=1, reply=_show(unit))
+        runs = RunStore(layout)
+        active = runs.read_active_run(run_id)
+        assert active is not None
+        # The row an earlier version left: settled with a reason that says
+        # nothing about the worker, and its slot given straight back.
+        driver.fail_run(
+            runs, run_id, active.turn_id, "run_failed", driver.MonotonicClock()
+        )
+        assert runs.active_counts() == {}, "the version that settled it counted none"
+
+        daemon.recover(layout, runs, RunsAudit(layout))
+
+        assert runs.active_counts() == {"codex": 1}, "the live scope holds the slot"
+
+        systemd.scope(unit, populated=0, reply=_show(unit))
+        daemon.recover(layout, runs, RunsAudit(layout))
+
+        assert runs.active_counts() == {}, "the scope emptied, so the slot is free"
+        assert not [
+            call
+            for call in systemd.calls()
+            if "list-units" in call or any("*" in part for part in call)
+        ]
+    finally:
+        layout.close()
+
+
 def test_host_recovery_only_reads_the_unit_the_launch_recorded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -8,7 +8,7 @@ import sqlite3
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -378,6 +378,10 @@ V5_BACKFILL = (
 # event, so this reaches none of them.
 SETTLED_RUNS_QUERY = "SELECT DISTINCT run_id FROM events WHERE type = 'run.finished'"
 
+# The run states that are not active, as the rows spell them: a settled run
+# is one no thread of this daemon owns any more.
+SETTLED_STATE_NAMES = frozenset(str(state) for state in transitions.SETTLED_RUN_STATES)
+
 
 @dataclass(frozen=True)
 class RunsPage:
@@ -415,13 +419,17 @@ class CreateRunResult:
 @dataclass(frozen=True)
 class HeldWorker:
     """A settled run that still holds its agent's slot, with the scope its last
-    launch recorded. Nothing proved this worker gone, so the scheduler keeps
-    counting the run until a drain does. A local run and a run that never
-    launched name no scope."""
+    launch recorded and the display its row still names. Nothing proved this
+    worker gone, so the scheduler keeps counting the run, and the screen it
+    may still be drawing on stays its own, until a drain proves otherwise. A
+    local run and a run that never launched name no scope, and a run that
+    asked for no screen, or whose release took, names no display."""
 
     run_id: str
     scope_unit: str | None
     scope_invocation_id: str | None
+    display: int | None = None
+    display_generation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -490,13 +498,34 @@ class ActiveRun:
 
 @dataclass(frozen=True)
 class ArtifactRecord:
-    """One artifact a run left still recording, as recovery reads it: the row's
-    id, the exact unit to stop, and the turn the event belongs to."""
+    """One artifact a run left work for, as recovery reads it: the row's id,
+    the exact unit to stop, the turn the event belongs to, and whether the row
+    still claims that unit's stop. A row whose claim has gone is a unit this
+    host has seen stop, and nothing asks it again."""
 
     artifact_id: str
     run_id: str
     unit: str
     turn_seq: int | None
+    recorder_held: bool
+
+
+# The fields recovery reads about an artifact row, for the two questions it
+# asks of them: what a run left to settle, and what still claims a stop.
+RECORDING_WORK_SQL = (
+    "SELECT a.artifact_id, a.run_id, a.unit, a.recorder, t.seq AS turn_seq "
+    "FROM artifacts AS a LEFT JOIN turns AS t ON t.turn_id = a.turn_id"
+)
+
+
+def _artifact_record(row) -> ArtifactRecord:
+    return ArtifactRecord(
+        artifact_id=str(row["artifact_id"]),
+        run_id=str(row["run_id"]),
+        unit=str(row["unit"] or ""),
+        turn_seq=None if row["turn_seq"] is None else int(row["turn_seq"]),
+        recorder_held=str(row["recorder"]) == RECORDER_RUNNING,
+    )
 
 
 @dataclass(frozen=True)
@@ -1096,10 +1125,12 @@ SLOT_HELD_SQL = (
 )
 
 # Every run whose slot is held by a worker nothing proved gone, with the scope
-# its last launch recorded, so the drain that frees the slot asks about the
-# exact unit that launch named and never a name it guessed.
+# its last launch recorded and the display its row still names, so the pass
+# that proves the worker gone asks about the exact unit that launch named and
+# releases the exact screen that row holds, never a name it guessed.
 HELD_WORKER_QUERY = """
-    SELECT runs.run_id, held.scope_unit, held.scope_invocation_id
+    SELECT runs.run_id, held.scope_unit, held.scope_invocation_id,
+           runs.display, runs.display_generation
     FROM runs
     LEFT JOIN turns AS held ON held.turn_id = (
         SELECT turn_id FROM turns
@@ -1412,6 +1443,8 @@ def _held_workers(conn: sqlite3.Connection) -> list[HeldWorker]:
             run_id=str(row["run_id"]),
             scope_unit=_optional_text(row["scope_unit"]),
             scope_invocation_id=_optional_text(row["scope_invocation_id"]),
+            display=None if row["display"] is None else int(row["display"]),
+            display_generation=_optional_text(row["display_generation"]),
         )
         for row in conn.execute(HELD_WORKER_QUERY).fetchall()
     ]
@@ -1751,6 +1784,15 @@ def _hold_unproved_workers(conn: sqlite3.Connection) -> None:
     in front of the release pass, which frees each slot as soon as it has
     proved that worker gone, so a worker that did not survive costs one
     read-only pass and one that did keeps its slot.
+
+    This is one of the two halves, and the reason is the weaker one: a version
+    with no column for an unproved worker could settle a run `run_failed`, or
+    with any ordinary worker error, and leave a worker running, so what the
+    reason says is not what decides it. The other half is the start's own pass
+    over the host's run scopes, which holds every settled run a process of
+    which is still alive, whatever its reason. This half is what answers for a
+    store with no scopes to read, a local root's, where the two reasons here
+    are all a start has.
     """
     for row in conn.execute(SETTLED_RUNS_QUERY).fetchall():
         run_id = str(row["run_id"])
@@ -2395,6 +2437,29 @@ class RunStore:
                 "store_unavailable", "runs database could not be read"
             ) from None
 
+    def hold_settled_runs(self, run_ids: Iterable[str]) -> list[str]:
+        """Keep the slot of every settled run named here, and answer which
+        rows this call is the one to mark.
+
+        The caller has proved nothing: it has read that a worker of each of
+        these runs may still be alive, which is the one thing that puts a
+        settled row in front of the release pass. A row that already holds its
+        slot is left as it is, and an active run is left to its own settle,
+        which writes the column from its own drain.
+        """
+        marked: list[str] = []
+        with self._write_tx() as conn:
+            for run_id in run_ids:
+                row = conn.execute(
+                    "SELECT state FROM runs WHERE run_id = ? AND worker_held = 0",
+                    (run_id,),
+                ).fetchone()
+                if row is None or str(row["state"]) not in SETTLED_STATE_NAMES:
+                    continue
+                _hold_worker(conn, run_id)
+                marked.append(run_id)
+        return marked
+
     def release_held_worker(self, run_id: str) -> None:
         """Give back the slot a settled run kept while its worker might still
         have been writing. Only a caller that has just proven that worker gone
@@ -2579,18 +2644,27 @@ class RunStore:
         return {(int(row["display"]), row["display_generation"]) for row in rows}
 
     def clear_settled_displays(self) -> None:
-        """Forget the display every settled run's row still names.
+        """Forget the display every settled run's row still names, unless that
+        run's worker may still be drawing on it.
 
         A run display belongs to an active run only. A run's own thread
         releases its display after the turn settled the run, so a daemon
         killed between the two leaves a settled row that still names one.
+
+        A row whose slot is still held is the one exception: nothing proved
+        that worker gone, so the screen stays the run's own and the row goes
+        on naming exactly the display to end. Forgetting it here would hand
+        the number to the pass that releases what no run names, and that pass
+        would stop a server a live worker may be drawing on. The pass that
+        proves the worker gone releases the display and clears the row.
         """
         active = ",".join("?" * len(transitions.ACTIVE_RUN_STATES))
         states = tuple(str(state) for state in sorted(transitions.ACTIVE_RUN_STATES))
         with self._write_tx() as conn:
             conn.execute(
                 "UPDATE runs SET display = NULL, display_generation = NULL "
-                f"WHERE display IS NOT NULL AND state NOT IN ({active})",
+                "WHERE display IS NOT NULL AND worker_held = 0 "
+                f"AND state NOT IN ({active})",
                 states,
             )
 
@@ -2732,21 +2806,31 @@ class RunStore:
         """
         with self._read_conn() as conn:
             rows = conn.execute(
-                "SELECT a.artifact_id, a.run_id, a.unit, t.seq AS turn_seq "
-                "FROM artifacts AS a LEFT JOIN turns AS t ON t.turn_id = a.turn_id "
+                f"{RECORDING_WORK_SQL} "
                 "WHERE a.run_id = ? AND (a.state = 'recording' OR a.recorder = ?) "
                 "ORDER BY a.created_at, a.artifact_id",
                 (run_id, RECORDER_RUNNING),
             ).fetchall()
-        return [
-            ArtifactRecord(
-                artifact_id=str(row["artifact_id"]),
-                run_id=str(row["run_id"]),
-                unit=str(row["unit"] or ""),
-                turn_seq=None if row["turn_seq"] is None else int(row["turn_seq"]),
-            )
-            for row in rows
-        ]
+        return [_artifact_record(row) for row in rows]
+
+    def held_recorders(self) -> list[ArtifactRecord]:
+        """Every artifact row that still claims a stop for its recorder, over
+        every run this store holds, with the unit each one names.
+
+        The claim is a fact about a unit, not about a run: a stop this host
+        could not see take leaves the claim, and the run's own row settles
+        after that, in its own teardown or in the start that settles what a
+        crash left. A pass that read the active runs for claims therefore
+        found none of those rows again. This one reads the claims themselves,
+        so no run state can decide whether the stop is still owed.
+        """
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"{RECORDING_WORK_SQL} "
+                "WHERE a.recorder = ? ORDER BY a.created_at, a.artifact_id",
+                (RECORDER_RUNNING,),
+            ).fetchall()
+        return [_artifact_record(row) for row in rows]
 
     def drop_recorder_claim(self, *, run_id: str, artifact_id: str) -> None:
         """Record that this host has seen this artifact's recorder stop.

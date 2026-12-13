@@ -69,14 +69,17 @@ systemd-analyze() {
   if [[ -e $T/compiled-paths ]]; then cat "$T/compiled-paths"
   else printf '%s\\n' "$T/vendor"; fi
 }
-# GNU stat -c '%U %a' and -c '%u' on any system, macOS included.
+# GNU stat -c '%U %a', -c '%u %a' and -c '%u' on any system, macOS included.
 stat() {
   python3 -c 'import os, pwd, sys
 s = os.stat(sys.argv[2])
+mode = format(s.st_mode & 0o777, "o")
 if sys.argv[1] == "%u":
     print(s.st_uid)
+elif sys.argv[1] == "%u %a":
+    print(s.st_uid, mode)
 else:
-    print(pwd.getpwuid(s.st_uid).pw_name, format(s.st_mode & 0o777, "o"))' "$2" "${@: -1}"
+    print(pwd.getpwuid(s.st_uid).pw_name, mode)' "$2" "${@: -1}"
 }
 """
 

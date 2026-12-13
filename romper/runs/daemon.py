@@ -27,6 +27,7 @@ rules (invariant 5).
 import asyncio
 import fcntl
 import json
+import math
 import os
 import signal
 import socket
@@ -405,20 +406,53 @@ def _drain_recorded_scope(layout: RunsLayout, run: store.ActiveRun) -> str | Non
     return driver.drain_scope(layout, record, None)
 
 
-def _worker_proven_gone(layout: RunsLayout, held: store.HeldWorker) -> bool:
+def _live_worker_runs(layout: RunsLayout) -> set[str]:
+    """Every run this host says may still have a worker alive, read from the
+    scope cgroups and nothing else.
+
+    It is the one fact both halves of the slot rule read. A start marks the
+    slot of each settled run named here, because a row is otherwise the only
+    thing that says a worker may be alive and an older version wrote no such
+    row: it settled a run with the reason it had, and `run_failed` or any
+    ordinary worker error says nothing about a process. The release pass reads
+    the same set, so a run with a live scope is never called proven gone,
+    whichever of its turns that scope belongs to.
+
+    A local root has no scopes to read, and no run of one has a scope of its
+    own, so the answer there is no run at all.
+    """
+    if layout.mode is not RunsMode.HOST:
+        return set()
+    return scopes.live_run_ids(layout.cgroup_root)
+
+
+def _worker_proven_gone(
+    layout: RunsLayout,
+    held: store.HeldWorker,
+    live_workers: set[str],
+    *,
+    deadline: float = math.inf,
+) -> bool:
     """Whether nothing of this settled run can write or spend any more.
 
-    Both proofs are read-only and bounded: the scope its launch recorded holds
-    no process, and the run's worker lock is free. Nothing is signalled here,
-    because the settle that took the slot already signalled what it could, and
-    a scope this root cannot read as its own is never called empty.
+    Three proofs, all read-only and bounded: no scope of this run holds a
+    process, the scope its own launch recorded holds none either, and the run's
+    worker lock is free. The first is the set every pass reads once, so a run
+    whose older turn's scope is the populated one is not called gone by the
+    last turn's scope alone. Nothing is signalled here, because the settle that
+    took the slot already signalled what it could, and a scope this root cannot
+    read as its own is never called empty.
     """
+    if held.run_id in live_workers:
+        return False
     if held.scope_unit is not None:
         try:
             record = scopes.ScopeRecord(held.scope_unit, held.scope_invocation_id)
         except ValueError:
             return False
-        if not scopes.drained(record, cgroup_root=layout.cgroup_root):
+        if not scopes.drained(
+            record, cgroup_root=layout.cgroup_root, deadline=deadline
+        ):
             return False
     return not _worker_lock_held(layout, held.run_id)
 
@@ -427,29 +461,88 @@ def _release_proven_workers(
     layout: RunsLayout,
     runs: store.RunStore,
     held_workers: list[store.HeldWorker],
+    live_workers: set[str],
     *,
+    start_at: str | None = None,
     seconds: float = WORKER_PROOF_PASS_SECONDS,
-) -> None:
-    """One bounded pass: give back the slot of every settled run whose worker
-    is now proven gone.
+) -> str | None:
+    """One bounded pass: give back the slot, and the display, of every settled
+    run whose worker is now proven gone. Answers the run id the next pass
+    starts at, or None when this one reached the end of the rows.
 
     A run that failed closed with an undrained scope or a worker lock still
-    held keeps its agent's slot, so this pass is what ends that hold once the
-    worker has left. It refuses nothing: a read or a write that fails leaves
-    the slot held, which is the safe side, and the next pass asks again (B9).
-    The pass's own budget ends it for the same reason, because the rows it
-    did not reach are exactly the rows it proved nothing about.
+    held keeps its agent's slot, and keeps the screen it may still have been
+    drawing on, so this pass is what ends both holds once the worker has left.
+    The display goes first: the row naming it is what makes it this run's own
+    rather than an orphan for the pass over unnamed records, and the slot's own
+    answer is the proof, which is already in.
+
+    The rows are read in one order, oldest first, so a pass that always starts
+    at the top would spend its whole budget on the same first rows and never
+    reach the rest: one row whose proof is slow would then keep every later
+    row's slot for as long as it stays slow. So each pass starts where the last
+    one stopped and wraps around, which visits every held row within one pass
+    per row, and a row whose proof spends the budget is the row the next pass
+    starts after rather than at.
+
+    It refuses nothing: a read or a write that fails leaves the slot held,
+    which is the safe side, and the next pass asks again (B9). The budget ends
+    it for the same reason, because the rows it did not reach are exactly the
+    rows it proved nothing about.
+
+    The budget is a bound on the rows, not a deadline the pass cannot pass:
+    it is read before each proof, and the scope read inside one is given the
+    time that is left, down to its own one-second floor. The write that frees a
+    slot waits for the store's lock on the store's own terms, so one row can
+    carry the pass up to BUSY_TIMEOUT_MS, 10 s, past the budget. Bounding that
+    would mean a write that gives up with the slot still held, which the next
+    pass would have to do again.
     """
     deadline = time.monotonic() + seconds
-    for held in held_workers:
+    for held in _from_cursor(held_workers, start_at):
         if time.monotonic() >= deadline:
-            return
+            return held.run_id
         try:
-            if not _worker_proven_gone(layout, held):
+            if not _worker_proven_gone(layout, held, live_workers, deadline=deadline):
                 continue
+            _release_proven_display(runs, held)
             runs.release_held_worker(held.run_id)
         except (RunError, OSError):
             continue
+    return None
+
+
+def _from_cursor(
+    held_workers: list[store.HeldWorker], start_at: str | None
+) -> list[store.HeldWorker]:
+    """The held rows in their own order, rotated to start at this run.
+
+    A cursor that names no row left starts at the top, which is where a daemon
+    with no cursor of its own starts as well: the rows it names were released,
+    so nothing of them is left to visit.
+    """
+    if start_at is None:
+        return held_workers
+    first = next(
+        (index for index, held in enumerate(held_workers) if held.run_id == start_at),
+        0,
+    )
+    return held_workers[first:] + held_workers[:first]
+
+
+def _release_proven_display(runs: store.RunStore, held: store.HeldWorker) -> None:
+    """Release the display a settled run still names, now that its worker is
+    proven gone. A run that asked for no screen, or whose own release took,
+    names none, and a stop that does not take leaves the row naming exactly
+    the display to end for the next pass (entry 43)."""
+    if held.display is None or held.display_generation is None:
+        return
+    driver.release_display(
+        runs,
+        run_id=held.run_id,
+        number=held.display,
+        generation=held.display_generation,
+    )
 
 
 def _settle_recorded_artifacts(
@@ -556,14 +649,13 @@ def _settle_run(
     itself, because a refusal here would also refuse every later start of a
     daemon for this root (B9).
     """
-    # The worker is proven gone before the display it drew on is released, so
-    # nothing of the run can still be drawing when the display stops.
     undrained = _drain_recorded_scope(layout, run)
     _settle_recorded_artifacts(runs, run)
-    _release_recorded_display(runs, run)
     if undrained is not None:
         # A scope that may still hold a process is a worker that may still
-        # write, so the run fails closed with the scope as its reason.
+        # write, so the run fails closed with the scope as its reason. It may
+        # also still be drawing, so it keeps its display as well as its slot,
+        # and the pass that proves the exit releases both.
         _settle(
             runs,
             audit,
@@ -575,6 +667,10 @@ def _settle_run(
         )
         return
     drain = _drain_worker(layout, run.run_id, deadline=deadline)
+    if drain is not Drain.HELD:
+        # The worker is proven gone before the display it drew on is released,
+        # so nothing of the run can still be drawing when the display stops.
+        _release_recorded_display(runs, run)
     if drain is Drain.HELD or not needs_snapshot(run.state, run.worktree_ready):
         _settle(
             runs,
@@ -702,9 +798,17 @@ def recover(
     *,
     shutdown: Shutdown | None = None,
 ) -> None:
-    """Settle every run an earlier daemon left active, then give back the slot
-    of every run whose worker is proven gone and release every run display no
-    active run names, before serving.
+    """Ask every recorder an artifact row still claims to stop, settle every
+    run an earlier daemon left active, then give back the slot of every run
+    whose worker is proven gone and release every run display no active run
+    names, before serving.
+
+    The recorders are asked first because everything below hands a display
+    back and a recorder draws on one. A claim says this host has not seen that
+    unit stop, and the row holding it outlives the run that made it, so no run
+    state can say whether the stop is still owed. Each run's own settle asks
+    again for its own rows, because a shutdown and a dropped thread settle
+    runs with no pass in front of them.
 
     A stop that arrives during the pass ends the settles, so the stop's own
     budget starts without waiting for runs this daemon will never serve. The
@@ -712,11 +816,14 @@ def recover(
     them reaches stays active for the next start (invariant 5), with its
     display.
     """
+    live_workers = _live_worker_runs(layout)
+    runs.hold_settled_runs(live_workers)
+    artifacts.release_held_recorders(runs)
     for run in runs.active_runs():
         if shutdown is not None and shutdown.requested:
             break
         _settle_run(layout, runs, audit, run, reason=CRASH_REASON, shutdown=shutdown)
-    _release_proven_workers(layout, runs, runs.held_workers())
+    _release_proven_workers(layout, runs, runs.held_workers(), live_workers)
     _release_unnamed_displays(layout, runs, audit)
 
 
@@ -1111,8 +1218,11 @@ def _claim_until_stopped(
     if not shutdown.requested:
         _notify("READY=1")
     # The first ask is due at once, because the recovery pass that ran before
-    # this one may have left slots whose workers are already gone.
+    # this one may have left slots whose workers are already gone. Each pass
+    # goes on from where the last one stopped, so one row whose proof is slow
+    # cannot keep every later row's slot.
     proof_due = time.monotonic()
+    proof_from: str | None = None
     while not shutdown.requested:
         if not service.serving():
             # Nothing of the run service answers any more. A daemon that kept
@@ -1128,7 +1238,13 @@ def _claim_until_stopped(
             # worker nothing could prove gone holds its agent's slot, and this
             # is the pass that ends that hold once the worker has left.
             proof_due = time.monotonic() + WORKER_PROOF_SECONDS
-            _release_proven_workers(layout, runs, work.held_workers)
+            proof_from = _release_proven_workers(
+                layout,
+                runs,
+                work.held_workers,
+                _live_worker_runs(layout),
+                start_at=proof_from,
+            )
         for run_id in work.queued_run_ids:
             if shutdown.requested:
                 break

@@ -303,6 +303,47 @@ private_home() {
   fi
 }
 
+# unsafe_ancestor BASE LAST says why one of the directories from BASE down to
+# LAST is not romper's own to read a recorded path through, and prints nothing
+# when every one of them is: a real directory, owned by the account running
+# setup (root) and writable by no other account.
+#
+# Only the last component of a path is the path's own. `rm -rf`, `install -d`
+# and a glob all follow whatever stands above it, and what they reach that way
+# is a tree romper never made, whatever romper recorded about the path itself.
+# A link above the path points it at another tree outright. A directory another
+# account may write is the same thing a moment later: that account can move the
+# checked directory aside and put its own in its place between the check and
+# the line that acts on it. So the chain is what says whether a recorded path
+# is still romper's own, and a chain this account cannot read is refused with
+# the rest.
+unsafe_ancestor() {
+  local current=$1 rest=${2#"$1"} owner mode
+  rest=${rest#/}
+  while :; do
+    if [[ -L $current ]]; then
+      printf '%s is a link, not a directory romper made\n' "$current"
+      return 0
+    fi
+    if [[ -d $current ]]; then
+      # read clears both names even when stat prints nothing at all.
+      read -r owner mode < <(stat -c '%u %a' "$current" 2>/dev/null) || true
+      if [[ -z $mode || $owner != "$EUID" ]] || ((8#$mode & 8#022)); then
+        printf '%s is not a directory uid %s owns alone\n' "$current" "$EUID"
+        return 0
+      fi
+    fi
+    [[ -n $rest ]] || return 1
+    if [[ $rest == */* ]]; then
+      current=$current/${rest%%/*}
+      rest=${rest#*/}
+    else
+      current=$current/$rest
+      rest=
+    fi
+  done
+}
+
 # owned_marker succeeds when $OPT_MARKER is a regular file, not a link, owned
 # by the account running setup (root): install.sh wrote it.
 owned_marker() {

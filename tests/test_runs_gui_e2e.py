@@ -631,7 +631,10 @@ def _killed_inside_acquire(layout, runs, run_id: str, victim, name: str) -> None
 
 
 def _released(audit_log: Path) -> list[tuple[str, int]]:
-    """Who released which run display, as the audit records it."""
+    """Who released which run display, as the audit records it. A log that
+    does not exist is a daemon that recorded nothing at all."""
+    if not audit_log.exists():
+        return []
     records = [json.loads(line) for line in audit_log.read_text().splitlines()]
     return [
         (record["actor"], record["display"])
@@ -704,6 +707,183 @@ def test_a_settled_run_s_display_is_released_at_the_next_start(
     assert _row(runs, run_id) == (1, None, None)
     assert manager.reserve(kind=display_module.RUN_KIND).display == ":78"
     assert _released(audit_log) == [("daemon", 78)]
+
+
+def test_a_settled_run_keeps_its_display_until_its_worker_is_proved_gone(
+    host_displays,
+) -> None:
+    """A display stays held for as long as its worker may still be alive.
+
+    A run that settled with a worker nothing proved gone keeps its agent's
+    slot, and the pass that proves the exit is what gives the slot back. A
+    worker that may be alive may still be drawing, so its display is the same
+    question and gets the same answer: the start that cannot prove the worker
+    gone leaves the display running and the row naming exactly the one to end
+    (entry 43), and the pass that frees the slot releases it.
+
+    Releasing it earlier stops the server a live worker is drawing on and
+    hands that number to the next run, which would then share a screen with a
+    process of the run before it.
+    """
+    from romper.runs import daemon, driver
+
+    layout, runs, manager, audit_log = host_displays
+    run_id = _claimed_gui_run(layout, runs)
+    record = manager.reserve(kind=display_module.RUN_KIND)
+    runs.record_display(run_id=run_id, display=78, generation=record.generation)
+    manager.start_reserved(record)
+    turn_id = runs.read_active_run(run_id).turn_id
+    run_dir_fd = layout.open_run_dir(run_id, create=True)
+    lock_fd = driver.take_worker_lock(layout, run_dir_fd)
+    try:
+        driver.fail_run(
+            runs,
+            run_id,
+            turn_id,
+            driver.SCOPE_UNDRAINED,
+            MonotonicClock(),
+            worker_held=True,
+        )
+        assert runs.active_counts() == {"codex": 1}, "the slot is held"
+
+        daemon.recover(layout, runs, RunsAudit(layout))
+
+        # The worker still holds the run's lock, so nothing proved it gone.
+        assert runs.active_counts() == {"codex": 1}
+        assert manager.runner.units[record.unit] == "active"
+        assert _row(runs, run_id) == (1, 78, record.generation)
+        assert _released(audit_log) == []
+    finally:
+        os.close(lock_fd)
+        os.close(run_dir_fd)
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    # The lock is free, so one pass proves the worker gone, releases the
+    # display it drew on and gives the slot back. The number is free again.
+    assert runs.active_counts() == {}
+    assert manager.runner.units[record.unit] == "inactive"
+    assert _row(runs, run_id) == (1, None, None)
+    assert manager.reserve(kind=display_module.RUN_KIND).display == ":78"
+    # The release is this run's own, as its settle's would have been, so the
+    # audit's line for a display no run named is not written for it.
+    assert _released(audit_log) == []
+
+
+def test_a_turn_that_cannot_prove_its_worker_gone_keeps_its_display(
+    tmp_path, monkeypatch
+) -> None:
+    """A turn's own teardown holds the display by that same rule.
+
+    The teardown released the display on every way out of the turn, including
+    the ways that hold the run's slot because the drain proved nothing. So the
+    one rule is read in one place, `drain.proved`, for the slot and for the
+    screen: the display the turn kept is the display the next start's proof
+    pass releases.
+    """
+    from test_runs_host_layout import BASE_REF, _seeded_repo
+
+    from romper.runs import driver, launcher
+
+    fake = FakeDisplays(tmp_path / "fake-displays")
+    monkeypatch.setattr(driver, "display_manager", lambda: fake)
+    monkeypatch.setattr(launcher, "check_worker_launch", lambda layout: None)
+
+    def refuse_drain(*args: object) -> str:
+        raise OSError("synthetic drain fault")
+
+    def fail_launch(*args: object, **kwargs: object) -> None:
+        raise RunError("worker_failed", "synthetic launch failure")
+
+    monkeypatch.setattr(driver, "drain_scope", refuse_drain)
+    monkeypatch.setattr(launcher, "host_launch", fail_launch)
+    root = _host_root(tmp_path)
+    repo, base_sha = _seeded_repo(root)
+    layout = _host_layout(root)
+    try:
+        runs = RunStore(
+            layout,
+            scheduler=RunsConfig(
+                repos={},
+                sandbox=None,
+                agents={"codex": AgentConfig("codex", max_concurrent=2)},
+            ),
+        )
+        runs.prepare_store()
+        run_id = secrets.token_hex(8)
+        runs.create_run(
+            run_id=run_id,
+            repo="scratch",
+            agent="codex",
+            worktree=str(layout.run_dir(run_id) / "worktree"),
+            base_sha=base_sha,
+            created_at=MonotonicClock().now(),
+            prompt_digest=digest_text(PROMPT),
+            gui=True,
+        )
+        claim = runs.claim_run(run_id)
+        assert claim is not None
+
+        with pytest.raises(OSError):
+            driver.drive_claimed_run(
+                layout,
+                RepoConfig(slug="scratch", path=repo, base_ref=BASE_REF),
+                claim,
+                gui=GuiConfig(enabled=True),
+            )
+
+        assert runs.active_counts() == {"codex": 1}, "the slot is held"
+        # The display is still running and the row still names exactly it.
+        held = fake.records(display_module.RUN_KIND)
+        assert [session.display for session in held] == [":78"]
+        assert _row(runs, run_id) == (1, 78, held[0].generation)
+        assert ("stop", ":78") not in fake.calls
+    finally:
+        fake.close()
+        layout.close()
+
+
+@pytest.mark.parametrize("fault", ["scope", "lock"])
+def test_a_start_that_cannot_prove_a_worker_gone_keeps_its_display(
+    host_displays, monkeypatch, fault: str
+) -> None:
+    """The settle a start writes holds the display by that same rule.
+
+    Two verdicts say a worker may still be alive: a scope the drain could not
+    empty, and a worker lock still held when the bounded grace ran out. Each
+    settles the run with its slot held, and each has to leave the display
+    where it is. The release used to run before either verdict was read.
+    """
+    from romper.runs import daemon, driver
+
+    layout, runs, manager, audit_log = host_displays
+    monkeypatch.setattr(daemon, "DRAIN_GRACE_SECONDS", 0.0)
+    run_id = _claimed_gui_run(layout, runs)
+    record = manager.reserve(kind=display_module.RUN_KIND)
+    runs.record_display(run_id=run_id, display=78, generation=record.generation)
+    manager.start_reserved(record)
+    run = runs.read_active_run(run_id)
+    lock_fd = None
+    run_dir_fd = layout.open_run_dir(run_id, create=True)
+    if fault == "scope":
+        runs.mark_worktree_ready(run_id)
+        runs.record_scope_unit(
+            run_id=run_id, turn_id=run.turn_id, unit=f"romper-run-{run_id}-1.scope"
+        )
+        monkeypatch.setattr(driver, "drain_scope", lambda *args: "still populated")
+    else:
+        lock_fd = driver.take_worker_lock(layout, run_dir_fd)
+    try:
+        daemon.recover(layout, runs, RunsAudit(layout))
+
+        assert runs.active_counts() == {"codex": 1}, "the slot is held"
+        assert manager.runner.units[record.unit] == "active"
+        assert _row(runs, run_id) == (1, 78, record.generation)
+        assert _released(audit_log) == []
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        os.close(run_dir_fd)
 
 
 def test_a_display_its_settle_could_not_stop_is_released_at_the_same_start(

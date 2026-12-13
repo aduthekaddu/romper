@@ -465,14 +465,18 @@ def settle_recorded(runs: RunStore, run, *, clock) -> None:
     A row is here for its artifact, for its recorder, or for both: a stop an
     earlier pass could not complete keeps the row's claim after the artifact
     settled, so the unit is asked again here and the settle below leaves an
-    artifact that has already settled as it is.
+    artifact that has already settled as it is. A row whose claim has gone is
+    a unit this host has already seen stop, so nothing asks it again: its
+    artifact is the only thing left to write, which is what a daemon that
+    ended between the two writes left behind.
     """
     if run is None:
         return
     for row in runs.unfinished_recordings(run.run_id):
-        _drop_claim_once_stopped(
-            runs, run_id=run.run_id, artifact_id=row.artifact_id, unit=row.unit
-        )
+        if row.recorder_held:
+            _drop_claim_once_stopped(
+                runs, run_id=run.run_id, artifact_id=row.artifact_id, unit=row.unit
+            )
         runs.settle_artifact(
             run_id=run.run_id,
             artifact_id=row.artifact_id,
@@ -488,6 +492,26 @@ def settle_recorded(runs: RunStore, run, *, clock) -> None:
                 size=None,
                 digest=None,
             ),
+        )
+
+
+def release_held_recorders(runs: RunStore) -> None:
+    """Ask again for every recorder stop an artifact row still claims.
+
+    A claim says this host has not seen one unit stop. The run that made it
+    settles on its own clock: a stop that could not be proved leaves the
+    claim, and the run's row goes terminal after it, so a pass that looked for
+    claims among the active runs alone left exactly those recorders unasked,
+    writing to a display the next run may be given. This pass reads the claims
+    and no run state, and a start runs it before it releases any display.
+
+    A unit this host still cannot see stop keeps its claim for the next start,
+    and the artifact each row holds is left exactly as it settled: what a
+    client may fetch is that row's own state, which this asks nothing about.
+    """
+    for row in runs.held_recorders():
+        _drop_claim_once_stopped(
+            runs, run_id=row.run_id, artifact_id=row.artifact_id, unit=row.unit
         )
 
 
@@ -647,6 +671,7 @@ __all__ = [
     "open_artifacts_dir",
     "recorder_unit",
     "recorder_units",
+    "release_held_recorders",
     "settle",
     "settle_recorded",
     "start",

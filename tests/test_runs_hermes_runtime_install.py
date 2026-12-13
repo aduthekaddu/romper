@@ -446,6 +446,39 @@ def test_installer_leaves_a_runtime_under_a_linked_parent_and_goes_on(tmp_path, 
     assert "unit romper-runs.service" in calls(tmp_path)
 
 
+@pytest.mark.parametrize("writable", ["", "apps", "apps/hermes-run"])
+def test_installer_leaves_a_runtime_under_a_writable_parent_and_goes_on(
+    tmp_path, writable
+):
+    """A link is not the only way a checked directory stops being romper's.
+
+    Another account that may write a directory above the version directory can
+    move the checked directory aside and put its own in its place after setup
+    read it and before setup uses it, and the removal that starts a build, the
+    `install -d` that follows it and the commit check all go through that
+    directory. So setup refuses a chain it does not own alone, which is the
+    chain readiness refuses as well (`hermes.runtime_reason`), and leaves the
+    tree where it is.
+    """
+    fixture = _fixture(tmp_path)
+    parent = tmp_path / writable if writable else tmp_path
+    parent.mkdir(parents=True, exist_ok=True)
+    parent.chmod(0o777)
+
+    result = run_installer(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert f"{parent} is not a directory" in _said(tmp_path)
+    assert "Hermes runs are unavailable" in _said(tmp_path)
+    # Nothing was downloaded, no script ran, and no runtime was left behind.
+    assert not fixture.log.exists()
+    assert not any(line.startswith("fetch ") for line in calls(tmp_path))
+    assert not _runtime(tmp_path).exists()
+    assert str(_runtime(tmp_path)) not in _ledger(tmp_path)
+    # The run daemon is installed and started, as every other setup does it.
+    assert "unit romper-runs.service" in calls(tmp_path)
+
+
 def test_installer_goes_on_when_it_cannot_read_the_hermes_recipe(tmp_path):
     """The recipe is the only thing that says what to build and from where.
 
@@ -578,6 +611,31 @@ def test_uninstall_leaves_the_runtimes_under_a_linked_parent(tmp_path, link):
     assert f"{linked} is a link" in result.stdout
     # The link and the record both stay: neither is romper's to act on.
     assert linked.is_symlink()
+    assert str(runtime) in _ledger(tmp_path)
+
+
+@pytest.mark.parametrize("writable", ["opt", "opt/apps", "opt/apps/hermes-run"])
+def test_uninstall_leaves_the_runtimes_under_a_writable_parent(tmp_path, writable):
+    """A directory another account may write is one it can swap for its own.
+
+    The glob reads the directory and `rm -rf` follows what it finds, so an
+    account that may write any directory above a runtime tree can put its own
+    tree at the recorded path between the two. Uninstall reads every directory
+    from romper's own folder down, removes nothing under one it does not own
+    alone, and says which one it refused.
+    """
+    writer = tmp_path / writable
+    runtime = tmp_path / "opt" / "apps" / "hermes-run" / VERSION
+    runtime.mkdir(parents=True)
+    (runtime / "inside").write_text("whatever is there now\n")
+    writer.chmod(0o777)
+
+    result = run_uninstall(tmp_path, ledger=(str(runtime),))
+
+    assert result.returncode == 0, result.stderr
+    assert (runtime / "inside").read_text() == "whatever is there now\n"
+    assert f"{writer} is not a directory" in result.stdout
+    # The record stays: the tree is not uninstall's to remove or to forget.
     assert str(runtime) in _ledger(tmp_path)
 
 
