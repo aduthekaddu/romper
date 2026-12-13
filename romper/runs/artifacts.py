@@ -39,6 +39,7 @@ from romper.runs import (
     GuiConfig,
     RunError,
     _run_capture,
+    scopes,
 )
 from romper.runs.layout import ARTIFACTS, RunsLayout
 from romper.runs.store import ArtifactRecord, RunStore
@@ -416,7 +417,7 @@ def settle(
     )
     size: int | None = None
     digest: str | None = None
-    running = _still_running(recording.unit)
+    running = _still_running(runs, recording.unit)
     if not running:
         _drop_recorder_claim(runs, run_id=run_id, artifact_id=recording.artifact_id)
     if running:
@@ -526,7 +527,7 @@ def _drop_claim_once_stopped(
     where it is: the next start asks again.
     """
     failure = _stop_quietly(unit)
-    if not _still_running(unit):
+    if not _still_running(runs, unit):
         _drop_recorder_claim(runs, run_id=run_id, artifact_id=artifact_id)
     return failure
 
@@ -555,15 +556,26 @@ def _stop_quietly(unit: str) -> str | None:
     return None
 
 
-def _still_running(unit: str) -> bool:
-    """Whether this recorder's unit is still running, as systemd reports it.
+def _still_running(runs: RunStore, unit: str) -> bool:
+    """Whether anything of this recorder may still be running: systemd reports
+    its unit running, or the unit's own cgroup still holds a process.
 
-    A state that cannot be read is taken as running. Nothing about the file is
-    published then, which is the answer that keeps a partial recording and a
-    digest of bytes that are still changing out of a client's reach.
+    `inactive` and `failed` are what systemd decided about the unit, not that
+    every process of it has gone: a stop whose final SIGKILL left a process
+    behind ends the unit `failed` with that process still in its cgroup. So a
+    recorder is gone only once its cgroup is gone or reads `populated 0`, the
+    rule a run scope's drain reads.
+
+    A state or a cgroup that cannot be read is taken as running. Nothing about
+    the file is published then, which is the answer that keeps a partial
+    recording and a digest of bytes that are still changing out of a client's
+    reach, and the claim stays for the next start to ask again.
     """
     try:
-        return recorder_units().active(unit)
+        if recorder_units().active(unit):
+            return True
+        service = f"{recorder_unit(unit_id(unit))}.service"
+        return scopes.cgroup_state(runs.layout.cgroup_root, service) == "populated"
     except (OSError, ValueError, subprocess.SubprocessError):
         return True
 
