@@ -4235,16 +4235,23 @@ def check_slice3e(
         # Every create of this mode is under this one guard: a step that
         # raised still leaves no worker of the proof's running and no run
         # directory of its own on the host.
-        finish_proof_runs(proof)
-        # Step 10 reads the host after that cleanup, because the cleanup is
-        # part of what the mode does to the host: run before it, the
-        # comparison cannot see a unit, a package or a listener the cleanup
-        # left behind.
-        _step(
-            proof,
-            "10: the host outside romper's runs",
-            lambda: check_3e_preserved(proof, before),
-        )
+        try:
+            _step(
+                proof,
+                "12: the mode's own runs are stopped and removed",
+                lambda: finish_proof_runs(proof),
+            )
+        finally:
+            # Step 10 reads the host after that cleanup, because the cleanup
+            # is part of what the mode does to the host: run before it, the
+            # comparison cannot see a unit, a package or a listener the
+            # cleanup left behind. It runs however the cleanup ended, since a
+            # cleanup that failed is when what it left matters most.
+            _step(
+                proof,
+                "10: the host outside romper's runs",
+                lambda: check_3e_preserved(proof, before),
+            )
 
 
 def _slice3e_steps(

@@ -2964,6 +2964,87 @@ def test_the_preservation_comparison_reads_the_host_after_the_cleanup(
     assert "3e-cleanup-remove" in seen[1]
 
 
+class RefusingHost(AnsweringHost):
+    """An `AnsweringHost` whose one call `refused` fails the way a host call
+    fails, and whose call `broken` raises an error no step handles."""
+
+    def __init__(
+        self, out: Path, replies: dict[str, str], *, refused: str = "", broken: str = ""
+    ) -> None:
+        super().__init__(out, replies)
+        self.refused = refused
+        self.broken = broken
+
+    def _run(self, label: str, interpreter: str, script: str) -> str:
+        if label == self.refused:
+            self.scripts.append((label, script))
+            raise HostError(f"{label} exited 1")
+        if label == self.broken:
+            self.scripts.append((label, script))
+            raise OSError(f"{label} could not run")
+        return super()._run(label, interpreter, script)
+
+
+CLEANUP_REPLIES = {
+    "3e-cleanup-rows": json.dumps({}),
+    "3e-cleanup-held": json.dumps({}),
+    "3e-cleanup-remove": "",
+    "3e-cleanup-left": json.dumps({}),
+}
+PRESERVED_CLAIM = "10: every unit, package, Serve entry, table and endpoint is unchanged"
+
+
+@pytest.mark.parametrize(
+    ("refused", "broken"), [("3e-cleanup-remove", ""), ("", "3e-cleanup-left")]
+)
+def test_the_preservation_comparison_runs_after_a_cleanup_that_failed(
+    refused: str, broken: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 10 after a step 12 that could not finish. A host call the cleanup
+    makes can fail, and so can the code around it, and either one used to end
+    the guard before step 10 read the host again, so the run lost the one claim
+    that says what the cleanup left. Both are reported now: a failed host call
+    as step 12's own failure, and any other error after step 10 has run."""
+    host = RefusingHost(
+        tmp_path / "out", CLEANUP_REPLIES, refused=refused, broken=broken
+    )
+    proof = Proof(host)
+    seen: list[list[str]] = []
+
+    def read_host(given: Host, label: str) -> dict[str, object]:
+        seen.append(list(host.labels))
+        return {"listeners": ["tcp 127.0.0.1:8786"]}
+
+    def one_step(proof: Proof, accounts: dict[str, int], **rest: object) -> None:
+        proof.created("a")
+
+    monkeypatch.setattr("runs_host_proof._preserved", read_host)
+    monkeypatch.setattr("runs_host_proof._slice3e_steps", one_step)
+
+    def drive() -> None:
+        check_slice3e(
+            proof,
+            {"root_uid": 0},
+            tokens={},
+            unrelated=None,
+            real_adapter=None,
+            restart_allowed=False,
+        )
+
+    if broken:
+        with pytest.raises(OSError, match=broken):
+            drive()
+    else:
+        drive()
+
+    results = {name: verdict for name, verdict, _ in proof.results}
+    assert results[PRESERVED_CLAIM] == PASS
+    assert (refused or broken) in seen[1]
+    if refused:
+        cleanup = "12: the mode's own runs are stopped and removed ran to its end"
+        assert results[cleanup] == FAIL
+
+
 def test_a_blocked_check_is_neither_a_pass_nor_a_failure() -> None:
     """The verdict a missing install reaches: the run says what it could not
     prove, and `failed` stays empty so a caller cannot read it as a pass."""
