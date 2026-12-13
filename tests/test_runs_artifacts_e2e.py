@@ -693,6 +693,65 @@ def test_a_recorder_claim_a_settled_run_holds_is_stopped_at_the_next_start(
     assert _only_row(runs, run_id) == settled
 
 
+class EndedUnitRecorder(StuckRecorder):
+    """A recorder whose unit systemd reports ended, `inactive` or `failed`,
+    and whose stop returns. Whether a process of it is left is the recorder's
+    own cgroup's answer, which the test writes."""
+
+    def stop(self, unit: str) -> None:
+        self.calls.append(("stop", unit))
+
+    def active(self, unit: str) -> bool:
+        return False
+
+
+def test_a_recorder_whose_cgroup_still_holds_a_process_keeps_its_claim(
+    gui_store, monkeypatch
+) -> None:
+    """A unit systemd calls ended is not a recorder proved gone.
+
+    `inactive` and `failed` are what systemd decided about the unit. A stop
+    whose final SIGKILL left a process behind ends the unit `failed` with that
+    process still in its cgroup, writing to the file and drawing from the
+    display. The claim dropped on the unit's state alone, so nothing asked for
+    that recorder again and the next run could be given its display, and the
+    settle read a file something may still be writing. The recorder's own
+    cgroup is what answers, by the rule a run scope's drain already reads:
+    gone, or `populated 0`.
+    """
+    from romper.runs import daemon
+    from romper.runs.audit import RunsAudit
+
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    ended = EndedUnitRecorder()
+    monkeypatch.setattr(artifacts, "recorder_units", lambda: ended)
+    _ready_workspace(layout, runs, env, run_id)
+    recording = _record_one(layout, runs, run_id, _lease(94, Path("/nonexistent")))
+    assert recording is not None
+    _write_playable(recording.path)
+    cgroup = layout.cgroup_root / "system.slice" / f"{recording.unit}.service"
+    cgroup.mkdir(parents=True)
+    (cgroup / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+
+    artifacts.settle(runs, run_id=run_id, recording=recording, clock=MonotonicClock())
+
+    settled = _only_row(runs, run_id)
+    assert settled["recorder"] == "running", "a live cgroup keeps the claim"
+    assert (settled["state"], settled["reason"]) == (
+        artifacts.STATE_FAILED,
+        artifacts.RECORDER_UNAVAILABLE,
+    ), settled
+    assert settled["bytes"] is None and settled["sha256"] is None
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+    assert _only_row(runs, run_id)["recorder"] == "running"
+
+    (cgroup / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+    daemon.recover(layout, runs, RunsAudit(layout))
+    assert _only_row(runs, run_id)["recorder"] == "stopped", "the cgroup emptied"
+
+
 def test_a_claim_dropped_before_its_artifact_settled_asks_for_no_second_stop(
     recorder, gui_store
 ) -> None:
