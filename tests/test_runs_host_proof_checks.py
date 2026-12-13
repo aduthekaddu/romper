@@ -2926,6 +2926,84 @@ def test_stdout_carries_the_verdict_and_the_name_alone(
     assert "no --token-file" in kept
 
 
+class ShellHost(Host):
+    """A `Host` that runs its scripts in this machine's own interpreter, with
+    no sudo and no ssh, so the evidence each call keeps is written by the
+    proof's own code."""
+
+    def _argv(self, interpreter: str) -> list[str]:
+        return [*interpreter.split(), "-s"]
+
+
+def test_a_reused_out_is_refused_before_the_host_is_asked_anything(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--out holds the evidence of one run. A directory that already holds a
+    file, and a link to a directory, each mean the run would write beside or
+    through what is there, so the proof refuses both as a usage error before
+    it asks the host for anything, and leaves what was there as it was."""
+
+    def no_host(host: Host, label: str, interpreter: str, script: str) -> str:
+        raise AssertionError(f"the proof asked the host for {label!r}")
+
+    # `main` drives the real `Host`, which would run each call as root on this
+    # machine, so every call it makes fails here instead.
+    monkeypatch.setattr("runs_host_proof.Host._run", no_host)
+    used = tmp_path / "used"
+    used.mkdir()
+    (used / VERDICTS).write_text("PASS  an earlier run\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    linked = tmp_path / "linked"
+    linked.symlink_to(elsewhere)
+    for out in (used, linked):
+        with pytest.raises(SystemExit) as ended:
+            main(["--local", "--slice3e", "--out", str(out)])
+        assert ended.value.code == 2
+        assert "--out" in capsys.readouterr().err
+    assert (used / VERDICTS).read_text(encoding="utf-8") == "PASS  an earlier run\n"
+    assert list(elsewhere.iterdir()) == []
+    # A directory that does not exist yet, and one that is empty, are fresh.
+    Host(None, tmp_path / "new" / "out")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    Host(None, empty)
+    assert oct(empty.stat().st_mode & 0o777) == "0o700"
+
+
+@pytest.mark.parametrize("name", ["001-planted.private", VERDICTS])
+def test_evidence_is_never_written_through_a_link(name: str, tmp_path: Path) -> None:
+    """A name under --out that turns into a link after the run made the
+    directory. Writing an evidence file through it would put a script's output
+    and a verdict line wherever the link points, so each file is created new,
+    and the verdict file is only ever appended to, and neither follows a link."""
+    target = tmp_path / "target"
+    target.write_text("left alone\n", encoding="utf-8")
+    host = ShellHost(None, tmp_path / "out")
+    (host.out / name).unlink(missing_ok=True)
+    (host.out / name).symlink_to(target)
+    with pytest.raises(OSError):
+        if name == VERDICTS:
+            Proof(host).check("a claim", True, "a detail")
+        else:
+            host.sh("planted", "echo written")
+    assert target.read_text(encoding="utf-8") == "left alone\n"
+
+
+def test_each_call_keeps_its_evidence_in_a_file_of_its_own(tmp_path: Path) -> None:
+    """The calls' own files, written by the code a host run uses."""
+    host = ShellHost(None, tmp_path / "out")
+    assert host.sh("first", "echo one") == "one\n"
+    Proof(host).check("a claim", True, "a detail")
+    kept = host.out / "001-first.private"
+    assert "--- stdout\none\n" in kept.read_text(encoding="utf-8")
+    assert oct(kept.stat().st_mode & 0o777) == "0o600"
+    assert "a detail" in (host.out / VERDICTS).read_text(encoding="utf-8")
+    assert oct((host.out / VERDICTS).stat().st_mode & 0o777) == "0o600"
+
+
 @pytest.mark.parametrize(
     ("verdict", "code"),
     [(True, 2), (False, 1)],
@@ -2975,12 +3053,15 @@ def test_the_real_adapter_variable_is_a_catalog_key_or_a_usage_error(
         driven.append(rest.get("real_adapter"))
 
     monkeypatch.setattr("runs_host_proof.check_slice3e", one_step)
-    argv = ["--local", "--out", str(tmp_path / "out"), "--slice3e"]
+
+    def argv(run: str) -> list[str]:
+        # Each run keeps its evidence in a directory of its own.
+        return ["--local", "--out", str(tmp_path / run), "--slice3e"]
 
     secret = "codex; cat /etc/romper/secrets/runs-tokens"
     monkeypatch.setenv("ROMPER_RUNS_REAL_ADAPTER", secret)
     with pytest.raises(SystemExit) as refused:
-        main(argv)
+        main(argv("refused"))
 
     assert refused.value.code == 2
     printed = capsys.readouterr()
@@ -2991,9 +3072,9 @@ def test_the_real_adapter_variable_is_a_catalog_key_or_a_usage_error(
     # An empty value names no adapter, which blocks steps 3 and 4 rather than
     # refusing the run, and a catalog key is driven.
     monkeypatch.setenv("ROMPER_RUNS_REAL_ADAPTER", "")
-    main(argv)
+    main(argv("empty"))
     monkeypatch.setenv("ROMPER_RUNS_REAL_ADAPTER", "codex")
-    main(argv)
+    main(argv("codex"))
     assert driven == [None, "codex"]
 
 

@@ -359,8 +359,10 @@ For a configured generic agent, set the environment value to `acp` or `cli`
 and pass its name with `--agent`.
 
 The Sub-slice 3E host readback is
-`[host] sudo python3 tests/runs_host_proof.py --local --slice3e --out DIR`. It
-reads back what setup made, readiness on each surface, the scheduler under a
+`[host] sudo python3 tests/runs_host_proof.py --local --slice3e --out DIR`.
+`DIR` must not exist yet or must be empty: the proof refuses any other before
+it asks the host anything, and it creates each evidence file new and never
+through a link. It reads back what setup made, readiness on each surface, the scheduler under a
 burst of runs, one run's private screen and the file its turn left, and a
 daemon restart with live runs. It drives the bundled fixture, so it needs no
 vendor install, and it takes the real-adapter steps only for the agent
@@ -387,7 +389,8 @@ and removes that run's directory before it ends, however the steps went, and
 the rows of those runs stay in the database. A run it could not stop keeps its
 directory, and so does a run whose row still holds its worker; the step names
 each one it kept. The host outside romper's runs is compared after that
-cleanup, because the cleanup is part of what the mode does to the host. For
+cleanup, however the cleanup ended, because the cleanup is part of what the
+mode does to the host. For
 the recordings denial it reads a recording the desktop already made, because a
 page that lists nothing of a run proves nothing unless it is listing
 something. It asks `romper record` for nothing: starting a recording prunes

@@ -355,14 +355,34 @@ WEB_VIDEO = "/romper/recordings/{ident}.mp4"
 RECORDINGS_DIR = "/var/lib/romper/recordings"
 
 
+# How each evidence file is opened: made new, never through a link. A name
+# under --out that already exists, a link included, fails the write rather
+# than send a script's output or a verdict line somewhere else.
+EVIDENCE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+
+
+def _evidence(path: Path, text: str) -> None:
+    """Write one evidence file, which this run makes and nothing else has."""
+    with os.fdopen(os.open(path, EVIDENCE_FLAGS, 0o600), "w", encoding="utf-8") as kept:
+        kept.write(text)
+
+
 class Host:
-    """One installed host, and where this run's evidence is kept."""
+    """One installed host, and where this run's evidence is kept.
+
+    --out holds one run's evidence and nothing else: a directory that does
+    not exist yet, or one that is empty. A directory that already holds a
+    file, and a link, are refused before the host is asked anything, because
+    this run would write beside or through what is there."""
 
     def __init__(self, name: str | None, out: Path) -> None:
         self.name = name
         self.out = out
         self.out.mkdir(parents=True, exist_ok=True)
+        if self.out.is_symlink() or any(self.out.iterdir()):
+            raise FileExistsError(f"--out {self.out} must be a new or empty directory")
         self.out.chmod(0o700)
+        _evidence(self.out / VERDICTS, "")
         self.calls = 0
 
     def _argv(self, interpreter: str) -> list[str]:
@@ -381,13 +401,11 @@ class Host:
             text=True,
             check=False,
         )
-        kept = self.out / f"{self.calls:03d}-{label}.private"
-        kept.write_text(
+        _evidence(
+            self.out / f"{self.calls:03d}-{label}.private",
             f"$ {interpreter} <<EOF\n{script}\nEOF\nrc={done.returncode}\n"
             f"--- stdout\n{done.stdout}\n--- stderr\n{done.stderr}\n",
-            encoding="utf-8",
         )
-        kept.chmod(0o600)
         if done.returncode:
             raise HostError(f"{label} exited {done.returncode}")
         return done.stdout
@@ -395,10 +413,11 @@ class Host:
     def keep(self, line: str) -> None:
         """One line of the verdict file, which is the record of what this run
         judged and what it read to judge it."""
-        kept = self.out / VERDICTS
-        with kept.open("a", encoding="utf-8") as handle:
-            handle.write(f"{line}\n")
-        kept.chmod(0o600)
+        flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
+        with os.fdopen(
+            os.open(self.out / VERDICTS, flags), "a", encoding="utf-8"
+        ) as kept:
+            kept.write(f"{line}\n")
 
     def sh(self, label: str, script: str) -> str:
         """Run a bash script as root and return its stdout."""
@@ -4434,7 +4453,10 @@ def main(argv: list[str] | None = None) -> int:
     if unusable is not None:
         parser.error(unusable)
 
-    host = Host(None if parsed.local else parsed.host, parsed.out)
+    try:
+        host = Host(None if parsed.local else parsed.host, parsed.out)
+    except OSError as error:
+        parser.error(str(error))
     proof = Proof(host)
     accounts = host.py("accounts", ACCOUNTS)
     assert isinstance(accounts, dict)
