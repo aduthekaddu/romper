@@ -159,6 +159,53 @@ def test_one_held_worker_pass_stops_at_its_own_budget(
         layout.close()
 
 
+def test_the_write_that_frees_a_slot_waits_no_longer_than_the_pass_has_left(
+    tmp_path: Path,
+) -> None:
+    """The pass's budget bounds the write that frees a slot as well.
+
+    The write waited for the store's lock on the store's own terms, ten
+    seconds, so one row whose proof was in could carry a pass that far past
+    its budget while another writer held the store, and the claim loop and a
+    stop's own budget waited with it. The write gets what is left of the pass
+    instead, and a write that cannot finish in it leaves the slot held for the
+    next pass, which is the side the pass already takes for a proof it could
+    not finish.
+    """
+    layout, runs = _store(tmp_path)
+    blocker = None
+    try:
+        turn_id = _running(runs, layout, "storeheldwrite")
+        runs.fail_run(
+            run_id="storeheldwrite",
+            turn_id=turn_id,
+            reason=driver.SCOPE_UNDRAINED,
+            finished_at=AT,
+            worker_held=True,
+        )
+        held = runs.held_workers()
+        assert [row.run_id for row in held] == ["storeheldwrite"]
+        blocker = sqlite3.connect(layout.database, isolation_level=None)
+        blocker.execute("BEGIN IMMEDIATE")
+
+        started = time.monotonic()
+        daemon._release_proven_workers(layout, runs, held, set(), seconds=0.5)
+        took = time.monotonic() - started
+
+        assert took < 3.0, f"the pass ran {took:.1f} s on a 0.5 s budget"
+        blocker.execute("ROLLBACK")
+        assert [row.run_id for row in runs.held_workers()] == ["storeheldwrite"]
+
+        daemon._release_proven_workers(layout, runs, held, set(), seconds=0.5)
+        assert runs.held_workers() == [], "with the store free the slot is freed"
+    finally:
+        if blocker is not None:
+            if blocker.in_transaction:
+                blocker.execute("ROLLBACK")
+            blocker.close()
+        layout.close()
+
+
 def test_each_held_worker_pass_goes_on_from_where_the_last_stopped(
     tmp_path: Path, monkeypatch
 ) -> None:
