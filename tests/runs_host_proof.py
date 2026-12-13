@@ -2651,13 +2651,26 @@ UNIT_DRAIN = (
 )
 
 
+# The two unit types this proof asks a drain of: a run's scope, and a
+# recorder's service. systemd reads a name with no type as a service, which
+# is how a recorder's stored name reaches it.
+UNIT_TYPES = (".scope", ".service")
+
+
 def unit_drain(host: Host, label: str, unit: str) -> dict[str, str]:
     """Whether one transient unit still holds a process, read as two facts:
     the state systemd holds for the name, and what the cgroup of that name
     says. A unit with no name to ask about is not asked after and answers
-    nothing, which `drain_state` reads as unread rather than as a drain."""
+    nothing, which `drain_state` reads as unread rather than as a drain.
+
+    Both facts are read of the unit's full name. A recorder's artifact row
+    stores the bare name `systemd-run --unit=` was given, and systemd runs it
+    as a `.service`, the way `systemctl` reads a name with no type: its cgroup
+    is the directory of that full name, and the bare path is never there."""
     if not unit:
         return {}
+    if not unit.endswith(UNIT_TYPES):
+        unit = f"{unit}.service"
     text = host.sh(
         label,
         UNIT_DRAIN.format(

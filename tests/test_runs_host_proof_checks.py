@@ -2196,6 +2196,11 @@ def test_the_drainage_readback_asks_systemd_and_the_cgroup(tmp_path: Path) -> No
 X_SOCKET_PATH = "/tmp/.X11-unix/X77"
 
 
+# A recorder unit as the artifact row stores it: the bare name `systemd-run
+# --unit=` was given, which systemd runs as a `.service` (romper/runs/artifacts.py).
+RECORDER_UNIT = f"romper-run-record-{'f' * 32}"
+
+
 class RecoveryHost(Host):
     """The host step 9 drives, answering by the label of each call. `scoped`
     says which runs have a turn that names a scope unit, which is what the
@@ -2205,10 +2210,26 @@ class RecoveryHost(Host):
     # systemd holds no unit under the name, and the cgroup went with it.
     drained = "LoadState=not-found ActiveState=inactive \ncgroup-gone\n"
 
-    def __init__(self, out: Path, *, scoped: tuple[str, ...]) -> None:
+    def __init__(
+        self, out: Path, *, scoped: tuple[str, ...], recorder_left: bool = False
+    ) -> None:
         super().__init__(None, out)
         self.scripts: list[tuple[str, str]] = []
         self.scoped = scoped
+        self.recorder_left = recorder_left
+
+    def _recorder(self, script: str) -> str:
+        """What the drainage readback prints for the GUI run's recorder. systemd
+        has collected the transient unit, so it holds nothing under the name,
+        and `recorder_left` says whether a process is still in the cgroup the
+        unit ran in, which only the unit's own cgroup path can show."""
+        real = f"{SYSTEM_CGROUP}/{RECORDER_UNIT}.service/cgroup.events"
+        cgroup = (
+            "populated 1 frozen 0 "
+            if self.recorder_left and real in script
+            else "cgroup-gone"
+        )
+        return f"LoadState=not-found ActiveState=inactive \n{cgroup}\n"
 
     def _run(self, label: str, interpreter: str, script: str) -> str:
         self.scripts.append((label, script))
@@ -2240,9 +2261,9 @@ class RecoveryHost(Host):
         if label.startswith("3e-recovery-scope"):
             return self.drained
         if label.startswith("3e-recovery-artifacts"):
-            return json.dumps([{"unit": "romper-record-x.service", "state": "failed"}])
+            return json.dumps([{"unit": RECORDER_UNIT, "state": "failed"}])
         if label.startswith("3e-recovery-recorder"):
-            return self.drained
+            return self._recorder(script)
         if label.startswith("3e-recovery-desktop"):
             if label.endswith("-record"):
                 return json.dumps({"display": ":77", "kind": "desktop"})
@@ -2311,6 +2332,28 @@ def test_the_restart_step_fails_a_run_whose_scope_it_could_not_read(
     details = {name: detail for name, _, detail in proof.results}
     assert verdicts[RECOVERY_CLAIMS[0]] == FAIL
     assert "unread=['b']" in details[RECOVERY_CLAIMS[0]]
+
+
+@pytest.mark.parametrize(("left", "verdict"), [(False, PASS), (True, FAIL)])
+def test_the_restart_step_reads_the_cgroup_the_recorder_unit_ran_in(
+    left: bool, verdict: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The recorder claim of step 9, read from the artifact row's own unit
+    name. The row stores the bare name, and the unit systemd runs is that name
+    with `.service`, so the cgroup is only at that path: a readback of the bare
+    path finds nothing there whatever the recorder left, and calls a recorder
+    with a process still in it gone."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    host = RecoveryHost(tmp_path / "out", scoped=("a", "b"), recorder_left=left)
+    proof = Proof(host)
+
+    check_3e_recovery(proof, ["fixture-a", "fixture-b"], restart_allowed=True)
+
+    script = next(s for label, s in host.scripts if label == "3e-recovery-recorder")
+    assert f"{SYSTEM_CGROUP}/{RECORDER_UNIT}.service/cgroup.events" in script
+    assert f"systemctl show -p LoadState,ActiveState {RECORDER_UNIT}.service" in script
+    verdicts = {name: verdict for name, verdict, _ in proof.results}
+    assert verdicts[RECOVERY_CLAIMS[1]] == verdict
 
 
 def test_the_restart_claims_say_what_the_operators_flag_covers(
