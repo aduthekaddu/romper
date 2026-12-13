@@ -83,8 +83,9 @@ def unit_name(run_id: str, seq: int) -> str:
     return f"romper-run-{run_id}-{seq}.scope"
 
 
-def live_run_ids(cgroup_root: Path) -> set[str]:
-    """Every run with a scope of its own that still holds a process, by run id.
+def live_run_ids(cgroup_root: Path) -> set[str] | None:
+    """Every run with a scope of its own that still holds a process, by run id,
+    or None when the slice could not be listed.
 
     One listing of the slice answers it for every run at once, and it answers
     from the kernel rather than from a row: a scope's cgroup directory holds
@@ -94,15 +95,15 @@ def live_run_ids(cgroup_root: Path) -> set[str]:
 
     A scope directory this root cannot read counts as holding a process, for
     the reason `drained` refuses a scope it cannot read: nothing then proves
-    what is still inside it. A slice that cannot be listed answers with no run
-    at all, because nothing is known about any of them and every row then keeps
-    what it already says.
+    what is still inside it. A slice that cannot be listed is no answer at all,
+    never an empty one: an empty set says no run has a live worker, and a
+    listing that failed has not read that.
     """
     live: set[str] = set()
     try:
         entries = sorted((cgroup_root / "system.slice").iterdir())
     except OSError:
-        return live
+        return None
     for entry in entries:
         found = RUN_SCOPE_RE.fullmatch(entry.name)
         if found is None:

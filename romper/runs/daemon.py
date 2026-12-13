@@ -406,9 +406,9 @@ def _drain_recorded_scope(layout: RunsLayout, run: store.ActiveRun) -> str | Non
     return driver.drain_scope(layout, record, None)
 
 
-def _live_worker_runs(layout: RunsLayout) -> set[str]:
+def _live_worker_runs(layout: RunsLayout) -> set[str] | None:
     """Every run this host says may still have a worker alive, read from the
-    scope cgroups and nothing else.
+    scope cgroups and nothing else, or None when they could not be listed.
 
     It is the one fact both halves of the slot rule read. A start marks the
     slot of each settled run named here, because a row is otherwise the only
@@ -417,6 +417,9 @@ def _live_worker_runs(layout: RunsLayout) -> set[str]:
     ordinary worker error says nothing about a process. The release pass reads
     the same set, so a run with a live scope is never called proven gone,
     whichever of its turns that scope belongs to.
+
+    None proves nothing either way, so a caller given it holds no slot, frees
+    none, forgets no settled run's display and claims nothing (entry 55).
 
     A local root has no scopes to read, and no run of one has a scope of its
     own, so the answer there is no run at all.
@@ -815,14 +818,22 @@ def recover(
     shutdown applies the same table to what is left, and a run neither of
     them reaches stays active for the next start (invariant 5), with its
     display.
+
+    A start that cannot list the run scopes knows nothing about any settled
+    run's worker, so it leaves every settled row as it is: no slot held or
+    freed and no display forgotten. Its claim loop holds the slots once a
+    listing reads, before it claims anything.
     """
     live_workers = _live_worker_runs(layout)
-    runs.hold_settled_runs(live_workers)
+    if live_workers is not None:
+        runs.hold_settled_runs(live_workers)
     artifacts.release_held_recorders(runs)
     for run in runs.active_runs():
         if shutdown is not None and shutdown.requested:
             break
         _settle_run(layout, runs, audit, run, reason=CRASH_REASON, shutdown=shutdown)
+    if live_workers is None:
+        return
     _release_proven_workers(layout, runs, runs.held_workers(), live_workers)
     _release_unnamed_displays(layout, runs, audit)
 
@@ -1223,6 +1234,10 @@ def _claim_until_stopped(
     # cannot keep every later row's slot.
     proof_due = time.monotonic()
     proof_from: str | None = None
+    # Whether a listing of the run scopes has read in this loop, which is what
+    # holds the slot of every settled run it names. Nothing is claimed before
+    # one has, because a start that could not list them held no slot at all.
+    counted = False
     while not shutdown.requested:
         if not service.serving():
             # Nothing of the run service answers any more. A daemon that kept
@@ -1236,16 +1251,23 @@ def _claim_until_stopped(
         if time.monotonic() >= proof_due:
             # Before anything is claimed: a run that failed closed with a
             # worker nothing could prove gone holds its agent's slot, and this
-            # is the pass that ends that hold once the worker has left.
+            # is the pass that ends that hold once the worker has left. A
+            # listing that could not be read proves nothing, so the pass waits
+            # for the next one.
             proof_due = time.monotonic() + WORKER_PROOF_SECONDS
-            proof_from = _release_proven_workers(
-                layout,
-                runs,
-                work.held_workers,
-                _live_worker_runs(layout),
-                start_at=proof_from,
-            )
-        for run_id in work.queued_run_ids:
+            live_workers = _live_worker_runs(layout)
+            if live_workers is not None:
+                if not counted:
+                    runs.hold_settled_runs(live_workers)
+                    counted = True
+                proof_from = _release_proven_workers(
+                    layout,
+                    runs,
+                    work.held_workers,
+                    live_workers,
+                    start_at=proof_from,
+                )
+        for run_id in work.queued_run_ids if counted else ():
             if shutdown.requested:
                 break
             claim = runs.claim_run(run_id)
