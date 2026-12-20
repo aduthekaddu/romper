@@ -493,13 +493,10 @@ def _release_proven_workers(
     it for the same reason, because the rows it did not reach are exactly the
     rows it proved nothing about.
 
-    The budget is a bound on the rows, not a deadline the pass cannot pass:
-    it is read before each proof, and the scope read inside one is given the
-    time that is left, down to its own one-second floor. The write that frees a
-    slot waits for the store's lock on the store's own terms, so one row can
-    carry the pass up to BUSY_TIMEOUT_MS, 10 s, past the budget. Bounding that
-    would mean a write that gives up with the slot still held, which the next
-    pass would have to do again.
+    The budget is read before each proof, the scope read inside one is given
+    the time that is left, down to its own one-second floor, and so is the
+    write that frees the slot: a write another writer keeps waiting past the
+    budget gives up with the slot still held, and the next pass writes it.
     """
     deadline = time.monotonic() + seconds
     for held in _from_cursor(held_workers, start_at):
@@ -509,7 +506,9 @@ def _release_proven_workers(
             if not _worker_proven_gone(layout, held, live_workers, deadline=deadline):
                 continue
             _release_proven_display(runs, held)
-            runs.release_held_worker(held.run_id)
+            runs.release_held_worker(
+                held.run_id, busy=max(0.0, deadline - time.monotonic())
+            )
         except (RunError, OSError):
             continue
     return None
