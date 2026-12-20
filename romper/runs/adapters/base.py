@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -187,6 +189,38 @@ def signal_group(proc: subprocess.Popen[bytes], signum: int) -> None:
         os.killpg(proc.pid, signum)
     except (ProcessLookupError, PermissionError):
         pass
+
+
+GROUP_POLL_SECONDS = 0.05
+
+
+def end_reaped_group(proc: subprocess.Popen[bytes], grace: float) -> bool:
+    """End what is left of a reaped leader's group, and answer whether nothing
+    of it is left.
+
+    A leader that ended on its own and was collected before the teardown
+    signalled its group leaves its children running in that group, and
+    `signal_group` no longer reaches them. Its group's number is still safe to
+    signal while any member is left: the kernel gives no new process a number
+    that a live process still uses as its group. So each round asks with
+    signal 0 whether a member is left, and sends SIGKILL only on a yes. A
+    member this account may not signal is a process it cannot end, which
+    proves nothing gone.
+    """
+    if proc.returncode is None:
+        return False
+    deadline = time.monotonic() + grace
+    while True:
+        try:
+            os.killpg(proc.pid, 0)
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(GROUP_POLL_SECONDS)
 
 
 class WorkerSession(Protocol):
