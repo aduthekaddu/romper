@@ -418,3 +418,50 @@ def test_a_local_turn_proves_nothing_until_its_worker_was_reaped(
             worker.kill()
             worker.wait(timeout=GONE_TIMEOUT_SECONDS)
         layout.close()
+
+
+def test_a_local_turn_whose_leader_left_a_child_proves_nothing_while_it_lives(
+    tmp_path: Path,
+) -> None:
+    """A reaped leader is not the whole of a local worker.
+
+    A local worker runs in a process group of its own, and what it starts
+    stays in that group. The teardown signals the group only while its leader
+    is unreaped, because an empty group's number can go to a new group, so a
+    leader that ended on its own and was collected left the rest of its group
+    running unsignalled, and the drain then answered proved for it: the run's
+    slot came free beside a process that may still write to the run, and a
+    child that closed its inherited descriptors holds no worker lock for the
+    release pass to find either.
+
+    The drain answers proved only once nothing is left in the group, and a
+    group that still has a member keeps its number, so the member can be ended
+    by it.
+    """
+    from romper.runs import driver
+    from romper.runs.layout import RunsLayout
+
+    root = tmp_path / "local-root"
+    root.mkdir(0o700)
+    layout = RunsLayout.local(root)
+    leader = _own_session(LEADER_LEAVES_CHILD, stdout=subprocess.PIPE)
+    assert leader.stdout is not None
+    child_pid = int(leader.stdout.readline().strip())
+    pgid = leader.pid
+    try:
+        assert leader.wait(timeout=GONE_TIMEOUT_SECONDS) == 0
+        assert _in_group(child_pid, pgid), "the child left its leader's group"
+
+        undrained = driver.drain_scope(layout, None, leader)
+
+        if undrained is None:
+            assert not _in_group(child_pid, pgid), (
+                "the drain proved the worker gone while its group still ran"
+            )
+        assert _wait_gone(child_pid, pgid), "the child outlived the teardown"
+        assert driver.drain_scope(layout, None, leader) is None
+    finally:
+        leader.stdout.close()
+        if _in_group(child_pid, pgid):
+            os.kill(child_pid, signal.SIGKILL)
+        layout.close()

@@ -14,6 +14,7 @@ cloudflare=0
 source "$stage/remote/lib.sh"
 [[ $EUID -eq 0 ]] || die 'uninstall.sh must run as root.'
 lock_host
+if unsafe=$(unsafe_ancestor "$OPT"); then die "$unsafe"; fi
 
 # Remove nothing unless romper recorded creating every romper-named unit,
 # root-access file, config folder and table here; a partial uninstall could leave
@@ -161,8 +162,7 @@ done
 opt_goes=0
 if [[ -e $OPT ]] && owned_marker; then opt_goes=1; fi
 hermes_runtimes=$OPT/apps/hermes-run
-unsafe=$(unsafe_ancestor "$OPT" "$hermes_runtimes") || true
-if [[ -n $unsafe ]]; then
+if unsafe=$(unsafe_ancestor "$hermes_runtimes"); then
   log "Left the Hermes runtimes coding runs drive: $unsafe"
 else
   for path in "$hermes_runtimes"/*; do

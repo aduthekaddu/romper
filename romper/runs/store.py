@@ -63,7 +63,8 @@ DRIVEN_TURN_SQL = """
 """
 # The command line's actor, from the one place that names it.
 LOCAL_CLI_ACTOR = LOCAL_CLI.actor
-BUSY_TIMEOUT_MS = 10_000
+# How long one store call waits for a lock another connection holds, unless
+# its caller has less time than that left.
 BUSY_RETRY_SECONDS = 10.0
 # The scrub step never blocks the daemon's poll loop: it retries on the next one.
 SCRUB_BUSY_TIMEOUT_MS = 100
@@ -606,16 +607,24 @@ def _truncate_wal(database: Path) -> bool:
     return tuple(result) == (0, 0, 0)
 
 
-def _open_read_tx(database: Path, *, prepare: bool = False) -> sqlite3.Connection:
+def _busy_ms(seconds: float) -> int:
+    """A wait in seconds as SQLite's busy timeout, which never goes below 0."""
+    return max(0, int(seconds * 1000))
+
+
+def _open_read_tx(
+    database: Path, *, prepare: bool = False, busy: float = BUSY_RETRY_SECONDS
+) -> sqlite3.Connection:
     """Open one read-only transaction on the runs database. Only the prepare
-    step accepts a store it can still bring to this version."""
+    step accepts a store it can still bring to this version. `busy` is how
+    long, in seconds, it waits for a lock another connection holds."""
     conn = sqlite3.connect(
-        f"{database.as_uri()}?mode=ro", uri=True, timeout=10, isolation_level=None
+        f"{database.as_uri()}?mode=ro", uri=True, timeout=busy, isolation_level=None
     )
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only = ON")
-        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        conn.execute(f"PRAGMA busy_timeout = {_busy_ms(busy)}")
         conn.execute("BEGIN DEFERRED")
         if prepare:
             _require_preparable_version(conn)
@@ -627,25 +636,25 @@ def _open_read_tx(database: Path, *, prepare: bool = False) -> sqlite3.Connectio
         raise
 
 
-def _recover_wal(database: Path) -> None:
+def _recover_wal(database: Path, *, busy: float = BUSY_RETRY_SECONDS) -> None:
     """Let one read-write connection rebuild the WAL index a killed writer
     left behind, which a read-only connection may not do (#45). It opens an
     existing database, writes nothing itself, and closes without the
     checkpoint SQLite would otherwise run, so the index is all it changes:
     the database and its log keep their bytes until the version is read."""
     conn = sqlite3.connect(
-        f"{database.as_uri()}?mode=rw", uri=True, timeout=10, isolation_level=None
+        f"{database.as_uri()}?mode=rw", uri=True, timeout=busy, isolation_level=None
     )
     try:
         conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
-        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        conn.execute(f"PRAGMA busy_timeout = {_busy_ms(busy)}")
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
     finally:
         conn.close()
 
 
 def _open_committed_read_tx(
-    database: Path, *, prepare: bool = False
+    database: Path, *, prepare: bool = False, busy: float = BUSY_RETRY_SECONDS
 ) -> sqlite3.Connection:
     """Open one read-only transaction on what the last commit holds, and
     refuse another schema version.
@@ -656,12 +665,12 @@ def _open_committed_read_tx(
     first, so the version read is still the last commit's, never the header's.
     """
     try:
-        return _open_read_tx(database, prepare=prepare)
+        return _open_read_tx(database, prepare=prepare, busy=busy)
     except sqlite3.OperationalError as error:
         if not _needs_wal_recovery(error):
             raise
-    _recover_wal(database)
-    return _open_read_tx(database, prepare=prepare)
+    _recover_wal(database, busy=busy)
+    return _open_read_tx(database, prepare=prepare, busy=busy)
 
 
 def _is_sqlite_busy(error: sqlite3.OperationalError) -> bool:
@@ -669,13 +678,15 @@ def _is_sqlite_busy(error: sqlite3.OperationalError) -> bool:
     return "locked" in text or "busy" in text
 
 
-def _begin_write_tx(conn: sqlite3.Connection) -> None:
-    deadline = time.monotonic() + BUSY_RETRY_SECONDS
+def _begin_write_tx(conn: sqlite3.Connection, busy: float = BUSY_RETRY_SECONDS) -> None:
+    deadline = time.monotonic() + busy
     delay = 0.01
     while True:
         try:
             conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+            conn.execute(
+                f"PRAGMA busy_timeout = {_busy_ms(deadline - time.monotonic())}"
+            )
             mode_row = conn.execute("PRAGMA journal_mode").fetchone()
             if mode_row is None or str(mode_row[0]).lower() != "wal":
                 conn.execute("PRAGMA journal_mode = WAL")
@@ -1962,7 +1973,9 @@ class RunStore:
         return self.layout.mode is RunsMode.HOST
 
     @contextmanager
-    def _write_tx(self, *, prepare: bool = False) -> Iterator[sqlite3.Connection]:
+    def _write_tx(
+        self, *, prepare: bool = False, busy: float = BUSY_RETRY_SECONDS
+    ) -> Iterator[sqlite3.Connection]:
         """One write transaction, and the wakeup its commit owes a stream.
 
         An open event stream reads its events from this store, so a wakeup
@@ -1976,7 +1989,7 @@ class RunStore:
         outer = _WRITING.woken
         _WRITING.woken = woken
         try:
-            with self._transaction(prepare=prepare) as conn:
+            with self._transaction(prepare=prepare, busy=busy) as conn:
                 yield conn
         finally:
             _WRITING.woken = outer
@@ -1984,8 +1997,11 @@ class RunStore:
             wakeup.notify(run_id)
 
     @contextmanager
-    def _transaction(self, *, prepare: bool = False) -> Iterator[sqlite3.Connection]:
-        """One write transaction on this root's store.
+    def _transaction(
+        self, *, prepare: bool = False, busy: float = BUSY_RETRY_SECONDS
+    ) -> Iterator[sqlite3.Connection]:
+        """One write transaction on this root's store, which waits at most
+        `busy` seconds for each lock another connection holds.
 
         Only the prepare step creates the state directory and the database
         file, and only it may build or migrate the schema. Every other writer
@@ -2013,14 +2029,16 @@ class RunStore:
         # closing it checkpoints the log into the file as well (B6), so a
         # refusal that came from the connection would come too late.
         try:
-            _open_committed_read_tx(self.layout.database, prepare=prepare).close()
+            _open_committed_read_tx(
+                self.layout.database, prepare=prepare, busy=busy
+            ).close()
         except sqlite3.Error:
             raise RunError(
                 "store_unavailable", "runs database could not be read"
             ) from None
         try:
             conn = sqlite3.connect(
-                self.layout.database, timeout=10, isolation_level=None
+                self.layout.database, timeout=busy, isolation_level=None
             )
         except sqlite3.Error:
             raise RunError(
@@ -2035,7 +2053,7 @@ class RunStore:
                 _require_preparable_version(conn)
             else:
                 _require_current_version(conn)
-            _begin_write_tx(conn)
+            _begin_write_tx(conn, busy)
             if prepare:
                 _prepare_schema(conn)
             yield conn
@@ -2460,12 +2478,18 @@ class RunStore:
                 marked.append(run_id)
         return marked
 
-    def release_held_worker(self, run_id: str) -> None:
+    def release_held_worker(
+        self, run_id: str, *, busy: float = BUSY_RETRY_SECONDS
+    ) -> None:
         """Give back the slot a settled run kept while its worker might still
         have been writing. Only a caller that has just proven that worker gone
         calls it, and it writes nothing else: the run itself settled when the
-        drain was still unproven and keeps the row it settled with."""
-        with self._write_tx() as conn:
+        drain was still unproven and keeps the row it settled with.
+
+        `busy` bounds the wait for another writer's lock, so a caller with a
+        budget of its own gives it what is left; a write that cannot finish in
+        it refuses and leaves the slot held."""
+        with self._write_tx(busy=busy) as conn:
             conn.execute("UPDATE runs SET worker_held = 0 WHERE run_id = ?", (run_id,))
 
     def active_runs(self) -> list[ActiveRun]:

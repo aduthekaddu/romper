@@ -69,8 +69,20 @@ systemd-analyze() {
   if [[ -e $T/compiled-paths ]]; then cat "$T/compiled-paths"
   else printf '%s\\n' "$T/vendor"; fi
 }
-# GNU stat -c '%U %a', -c '%u %a' and -c '%u' on any system, macOS included.
+"""
+
+# Treat the directories above the fixture as trusted system directories.
+STAT = """
 stat() {
+  local path=${@: -1}
+  if [[ $2 == '%u %a' && $path != "$T" && $T/ == "${path%/}/"* ]]; then
+    echo "$EUID 755"
+    return
+  fi
+  if [[ $2 == '%h' ]]; then
+    command stat "$@"
+    return
+  fi
   python3 -c 'import os, pwd, sys
 s = os.stat(sys.argv[2])
 mode = format(s.st_mode & 0o777, "o")
@@ -98,7 +110,7 @@ def run(
         f"UNIT_DIR={tmp_path}/units\nSUDOERS={tmp_path}/sudoers\n"
         f"POLKIT={tmp_path}/polkit\nOWNED={tmp_path}/owned\nLOCK={tmp_path}/lock\n"
         f"PROFILE_D={tmp_path}/profile.d/romper-apps.sh\nAPPARMOR_DIR={tmp_path}/apparmor.d\n"
-        f"{STUBS}\n{script}"
+        f"{STUBS}\n{STAT}\n{script}"
     )
     return subprocess.run(
         ["bash", "-c", program],
@@ -427,6 +439,76 @@ def test_preflight_refuses_a_home_folder_without_its_account(tmp_path):
     result = run(tmp_path, "preflight")
     assert result.returncode == 1
     assert "will not reuse it" in result.stderr
+
+
+def run_opt_step(tmp_path, name):
+    source = (LIB.parent / name).read_text().split("\nlock_host\n", 1)[1]
+    end = 'rm -f "$OPT_MARKER"' if name == "install.sh" else "found=$(unowned)"
+    step = source[: source.index(end)].replace("/opt/romper", "$OPT")
+    return run(tmp_path, 'install() { touch "$T/install-called"; }\n' + step)
+
+
+@pytest.mark.parametrize("name", ["install.sh", "uninstall.sh"])
+@pytest.mark.parametrize("mode", [0o775, 0o757])
+def test_setup_refuses_a_writable_parent_even_with_a_marker(tmp_path, name, mode):
+    opt = tmp_path / "opt"
+    opt.mkdir()
+    (opt / "marker").write_text("romper\n")
+    tmp_path.chmod(mode)
+
+    result = run_opt_step(tmp_path, name)
+
+    assert result.returncode == 1, result.stderr
+    assert f"{tmp_path} is " in result.stderr
+    assert not (tmp_path / "install-called").exists()
+
+
+@pytest.mark.parametrize("child", ["bin", "share", "libexec", "tools"])
+def test_install_refuses_a_link_before_creating_directories(tmp_path, child):
+    opt = tmp_path / "opt"
+    opt.mkdir()
+    (opt / "marker").write_text("romper\n")
+    (opt / child).symlink_to(tmp_path / "elsewhere")
+
+    result = run_opt_step(tmp_path, "install.sh")
+
+    assert result.returncode == 1, result.stderr
+    assert str(opt / child) in result.stderr
+    assert not (tmp_path / "install-called").exists()
+
+
+def test_preflight_rejects_a_foreign_root(tmp_path):
+    result = run(
+        tmp_path,
+        """
+stat() {
+  if [[ $3 == / ]]; then echo "$((EUID + 1)) 755"
+  else echo "$EUID 755"; fi
+}
+preflight
+""",
+    )
+    assert result.returncode == 1
+    assert "/ is " in result.stderr
+
+
+def test_install_refuses_a_file_in_place_of_a_directory(tmp_path):
+    opt = tmp_path / "opt"
+    opt.mkdir()
+    (opt / "marker").write_text("romper\n")
+    (opt / "bin").touch()
+
+    result = run_opt_step(tmp_path, "install.sh")
+
+    assert result.returncode == 1, result.stderr
+    assert str(opt / "bin") in result.stderr
+    assert not (tmp_path / "install-called").exists()
+
+
+def test_install_creates_directories_when_opt_is_absent(tmp_path):
+    result = run_opt_step(tmp_path, "install.sh")
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "install-called").exists()
 
 
 def test_preflight_refuses_an_opt_folder_romper_did_not_install(tmp_path):

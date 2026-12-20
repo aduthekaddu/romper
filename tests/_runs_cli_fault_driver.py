@@ -759,11 +759,11 @@ def _install_readonly_recovery(observer_path: Path) -> None:
             raise error
         return original_open(database, **kwargs)
 
-    def wrapped_recover(database: Path) -> None:
+    def wrapped_recover(database: Path, **kwargs: object) -> None:
         _append_observer_line(
             observer_path, {"fault": "readonly_recovery", "recovered": True}
         )
-        original_recover(database)
+        original_recover(database, **kwargs)
 
     store._open_read_tx = wrapped_open
     store._recover_wal = wrapped_recover

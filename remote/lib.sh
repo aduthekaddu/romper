@@ -303,42 +303,27 @@ private_home() {
   fi
 }
 
-# unsafe_ancestor BASE LAST says why one of the directories from BASE down to
-# LAST is not romper's own to read a recorded path through, and prints nothing
-# when every one of them is: a real directory, owned by the account running
-# setup (root) and writable by no other account.
-#
-# Only the last component of a path is the path's own. `rm -rf`, `install -d`
-# and a glob all follow whatever stands above it, and what they reach that way
-# is a tree romper never made, whatever romper recorded about the path itself.
-# A link above the path points it at another tree outright. A directory another
-# account may write is the same thing a moment later: that account can move the
-# checked directory aside and put its own in its place between the check and
-# the line that acts on it. So the chain is what says whether a recorded path
-# is still romper's own, and a chain this account cannot read is refused with
-# the rest.
+# unsafe_ancestor LAST reports the first unsafe directory from / through LAST.
+# Anyone who can write to a parent can replace a checked directory with a link.
+# Setup may create missing directories under a safe parent.
 unsafe_ancestor() {
-  local current=$1 rest=${2#"$1"} owner mode
-  rest=${rest#/}
+  local current=/ rest=${1#/} owner mode
   while :; do
     if [[ -L $current ]]; then
       printf '%s is a link, not a directory romper made\n' "$current"
       return 0
     fi
-    if [[ -d $current ]]; then
-      # read clears both names even when stat prints nothing at all.
-      read -r owner mode < <(stat -c '%u %a' "$current" 2>/dev/null) || true
-      if [[ -z $mode || $owner != "$EUID" ]] || ((8#$mode & 8#022)); then
-        printf '%s is not a directory uid %s owns alone\n' "$current" "$EUID"
-        return 0
-      fi
+    [[ -e $current ]] || return 1
+    read -r owner mode < <(stat -c '%u %a' "$current" 2>/dev/null) || true
+    if [[ ! -d $current || -z $mode || $owner != "$EUID" ]] || ((8#$mode & 8#022)); then
+      printf '%s is not a directory uid %s owns alone\n' "$current" "$EUID"
+      return 0
     fi
     [[ -n $rest ]] || return 1
+    current=${current%/}/${rest%%/*}
     if [[ $rest == */* ]]; then
-      current=$current/${rest%%/*}
       rest=${rest#*/}
     else
-      current=$current/$rest
       rest=
     fi
   done
@@ -355,7 +340,7 @@ owned_marker() {
 # an account, home folder or command with romper's names that romper did not
 # create, or a romper-run account in any group but its own.
 preflight() {
-  local name groups
+  local name groups unsafe
   for name in romper romper-tunnel romper-run; do
     owned_account "$name" || true
   done
@@ -372,6 +357,7 @@ preflight() {
   if [[ -e $LINK || -L $LINK ]] && [[ $(readlink "$LINK") != "$OPT/bin/romper" ]]; then
     die "$LINK exists and is not romper's link. romper will not replace it."
   fi
+  if unsafe=$(unsafe_ancestor "$OPT"); then die "$unsafe"; fi
   if [[ -e $OPT ]] && ! owned_marker; then
     die "$OPT exists, but romper did not install it. romper will not replace it."
   fi

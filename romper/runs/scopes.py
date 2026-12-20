@@ -83,8 +83,9 @@ def unit_name(run_id: str, seq: int) -> str:
     return f"romper-run-{run_id}-{seq}.scope"
 
 
-def live_run_ids(cgroup_root: Path) -> set[str]:
-    """Every run with a scope of its own that still holds a process, by run id.
+def live_run_ids(cgroup_root: Path) -> set[str] | None:
+    """Every run with a scope of its own that still holds a process, by run id,
+    or None when the slice could not be listed.
 
     One listing of the slice answers it for every run at once, and it answers
     from the kernel rather than from a row: a scope's cgroup directory holds
@@ -94,15 +95,19 @@ def live_run_ids(cgroup_root: Path) -> set[str]:
 
     A scope directory this root cannot read counts as holding a process, for
     the reason `drained` refuses a scope it cannot read: nothing then proves
-    what is still inside it. A slice that cannot be listed answers with no run
-    at all, because nothing is known about any of them and every row then keeps
-    what it already says.
+    what is still inside it. A slice that is not there holds no unit, which is
+    the answer `cgroup_state` gives a scope whose directory has gone. A slice
+    that is there and cannot be listed is no answer at all, never an empty
+    one: an empty set says no run has a live worker, and a listing that failed
+    has not read that.
     """
     live: set[str] = set()
     try:
         entries = sorted((cgroup_root / "system.slice").iterdir())
-    except OSError:
+    except FileNotFoundError:
         return live
+    except OSError:
+        return None
     for entry in entries:
         found = RUN_SCOPE_RE.fullmatch(entry.name)
         if found is None:
@@ -169,7 +174,11 @@ def _show(unit: str, deadline: float = math.inf) -> dict[str, str] | None:
     return properties
 
 
-def _cgroup(cgroup_root: Path, unit: str) -> Cgroup:
+def cgroup_state(cgroup_root: Path, unit: str) -> Cgroup:
+    """What a system unit's own cgroup holds: `absent` once the directory has
+    gone, `empty` when its `cgroup.events` reads `populated 0`, else
+    `populated`. A directory that is there and cannot be read raises, so no
+    caller can mistake it for one that has gone."""
     directory = cgroup_root / "system.slice" / unit
     for attempt in range(2):
         try:
@@ -209,7 +218,7 @@ def _read_unit(
             properties = _show(record.unit, deadline)
             if properties is None:
                 return Foreign("systemctl show failed")
-            absent = _cgroup(cgroup_root, record.unit) == "absent"
+            absent = cgroup_state(cgroup_root, record.unit) == "absent"
             if properties["ControlGroup"] or absent:
                 break
     except OSError as error:
@@ -240,7 +249,7 @@ def _wait_drained(record: ScopeRecord, cgroup_root: Path, seconds: float) -> boo
     while True:
         now = time.monotonic()
         expired = now >= deadline
-        cgroup = _cgroup(cgroup_root, record.unit)
+        cgroup = cgroup_state(cgroup_root, record.unit)
         if cgroup == "absent" and (expired or now - read_at >= UNIT_READ_SECONDS):
             unit, read_at = _read_unit(record, cgroup_root, deadline), now
         drain = _drain(cgroup, unit, expired)
@@ -265,7 +274,7 @@ def drained(
     a run of these gives what is left of it, down to the read's own floor.
     """
     try:
-        cgroup = _cgroup(cgroup_root, record.unit)
+        cgroup = cgroup_state(cgroup_root, record.unit)
         unit = _read_unit(record, cgroup_root, deadline) if cgroup == "absent" else None
     except OSError:
         return False

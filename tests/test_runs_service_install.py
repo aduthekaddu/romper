@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from test_install_lib import STAT
 from test_install_lib import run as run_lib
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -176,7 +177,7 @@ def run_installer(
     """
     remote = tmp_path / "remote"
     remote.mkdir(exist_ok=True)
-    (remote / "lib.sh").write_text(STUBS + shipped_helper("unsafe_ancestor"))
+    (remote / "lib.sh").write_text(STUBS + STAT + shipped_helper("unsafe_ancestor"))
     if ship_profile:
         # The profile romper ships, not a stand-in, so these tests read back
         # the bytes a host would load.

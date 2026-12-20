@@ -892,6 +892,155 @@ def test_a_settled_run_whose_scope_still_holds_a_process_keeps_its_slot(
         layout.close()
 
 
+def _legacy_live_run(
+    layout: RunsLayout, systemd: "Systemd", run_id: str, *, display: int | None
+) -> None:
+    """A run an earlier version settled with its worker still alive: its own
+    scope still holds a process and its slot was given straight back. With a
+    display, its row still names the screen that worker may be drawing on."""
+    _running_host_run(layout, run_id, invocation=INVOCATION)
+    unit = _unit(run_id)
+    systemd.scope(unit, populated=1, reply=_show(unit))
+    runs = RunStore(layout)
+    active = runs.read_active_run(run_id)
+    assert active is not None
+    if display is not None:
+        with sqlite3.connect(layout.database) as conn:
+            conn.execute(
+                "UPDATE runs SET gui = 1, display = ?, display_generation = ? "
+                "WHERE run_id = ?",
+                (display, "a" * 32, run_id),
+            )
+    driver.fail_run(runs, run_id, active.turn_id, "run_failed", driver.MonotonicClock())
+    assert runs.active_counts() == {}, "the version that settled it counted none"
+
+
+def test_a_start_that_cannot_list_the_run_scopes_proves_no_run_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A listing of the run scopes that could not be read is no answer at all.
+
+    The listing is what says which settled runs may still have a worker, so a
+    slice this root cannot list answered with no live run, and the start then
+    treated a run whose scope still holds a process as one whose worker is
+    gone: it forgot the display that worker may still be drawing on, which the
+    pass over unnamed displays then stops. A start that cannot read the
+    listing has proved nothing, so it changes no settled row until one reads.
+    """
+    root = _host_root(tmp_path)
+    _mkdir(_mkdir(_mkdir(root / "var", 0o755) / "log", 0o755) / "romper", 0o700)
+    systemd = Systemd(root, monkeypatch)
+    layout = _host_layout(root)
+    run_id = "hostlegacy2"
+    try:
+        _legacy_live_run(layout, systemd, run_id, display=81)
+        runs = RunStore(layout)
+        # Searchable, so the scope's own events stay readable, but not
+        # listable: the one read the listing needs is the one that fails.
+        systemd.slice.chmod(0o300)
+
+        daemon.recover(layout, runs, RunsAudit(layout))
+
+        assert runs.named_displays() == {(81, "a" * 32)}, (
+            "a worker nothing proved gone keeps the display it may be drawing on"
+        )
+
+        systemd.slice.chmod(0o755)
+        daemon.recover(layout, runs, RunsAudit(layout))
+
+        assert runs.active_counts() == {"codex": 1}, "the live scope holds the slot"
+        assert runs.named_displays() == {(81, "a" * 32)}
+    finally:
+        systemd.slice.chmod(0o755)
+        layout.close()
+
+
+def test_the_claim_loop_claims_nothing_until_a_listing_of_the_scopes_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A daemon that cannot read the run scopes claims no run until a listing
+    reads, and then holds every slot that listing names first.
+
+    One worker per agent is the default, so a run of an agent whose earlier
+    run's worker is still alive waits until that worker is proved gone. A
+    daemon that cannot list the scopes cannot know which agents those are, so
+    it starts nothing: a claim there would put a second worker beside a live
+    one. The claim loop asks again on every proof pass, and the first listing
+    that reads holds the slots it names before anything is claimed.
+    """
+    root = _host_root(tmp_path)
+    _mkdir(_mkdir(_mkdir(root / "var", 0o755) / "log", 0o755) / "romper", 0o700)
+    systemd = Systemd(root, monkeypatch)
+    layout = _host_layout(root)
+    legacy = "hostlegacy3"
+    waiting = "hostwaiting3"
+    started: list[str] = []
+    threads: dict = {}
+    try:
+        _legacy_live_run(layout, systemd, legacy, display=None)
+        runs = RunStore(layout, scheduler=RunsConfig(repos={}, sandbox=None))
+        runs.create_run(
+            run_id=waiting,
+            repo="scratch",
+            agent="codex",
+            worktree=str(layout.run_dir(waiting) / WORKTREE),
+            base_sha="0" * 40,
+            created_at="2026-01-01T00:00:02+00:00",
+            prompt_digest=digest_text("SYNTHETIC-HOST-WAITING"),
+        )
+
+        class Serving:
+            def serving(self) -> bool:
+                return True
+
+        def loop() -> None:
+            shutdown = daemon.Shutdown(60.0)
+            polls = 0
+
+            def sleep(_seconds: float) -> None:
+                nonlocal polls
+                polls += 1
+                if polls == 2:
+                    shutdown.requested = True
+
+            monkeypatch.setattr(daemon.time, "sleep", sleep)
+            daemon._claim_until_stopped(
+                layout,
+                runs,
+                RunsAudit(layout),
+                RunsConfig({}, None),
+                threads,
+                shutdown,
+                Serving(),
+            )
+            for thread in list(threads.values()):
+                thread.join(timeout=10)
+
+        def drive(_layout, _repo, claim, **_kwargs) -> None:
+            started.append(claim.run_id)
+
+        monkeypatch.setattr(daemon, "_notify", lambda _: None)
+        monkeypatch.setattr(driver, "drive_claimed_run", drive)
+        systemd.slice.chmod(0o300)
+        daemon.recover(layout, runs, RunsAudit(layout))
+
+        loop()
+        assert started == [], "no listing read, so nothing is claimed"
+        assert runs.show_run(waiting)["state"] == "queued"
+
+        systemd.slice.chmod(0o755)
+        loop()
+        assert started == [], "the listing names the live worker, which holds the slot"
+        assert runs.active_counts() == {"codex": 1}
+
+        systemd.scope(_unit(legacy), populated=0, reply=_show(_unit(legacy)))
+        loop()
+        assert started == [waiting], "the worker is proved gone, so its slot is free"
+    finally:
+        systemd.slice.chmod(0o755)
+        layout.close()
+
+
 def test_host_recovery_only_reads_the_unit_the_launch_recorded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

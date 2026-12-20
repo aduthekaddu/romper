@@ -22,10 +22,6 @@ sandbox=/opt/romper/libexec/romper-run-bwrap
 xauth_helper=/opt/romper/libexec/romper-run-xauth
 hermes_catalog=/opt/romper/share/catalog/hermes.toml
 hermes_runtimes=/opt/romper/apps/hermes-run
-# The folder install.sh made, two levels above the runtime directory. Every
-# directory from it down to the runtime directory has to be one romper made and
-# owns alone, so the chain is read from here (see lib.sh's unsafe_ancestor).
-hermes_root=${hermes_runtimes%/*/*}
 romper_python=/opt/romper/tools/romper/bin/python
 
 # A record of the path is not proof that the thing at it is still the one
@@ -272,11 +268,8 @@ fi
 # The chain above that path is read before anything below reads the path
 # itself: the removal that starts a build, the install that follows it and the
 # commit check all go through every directory on it.
-if [[ -z $hermes_reason ]]; then
-  hermes_unsafe=$(unsafe_ancestor "$hermes_root" "$hermes_runtimes") || true
-  if [[ -n $hermes_unsafe ]]; then
-    hermes_reason="$hermes_unsafe, so setup read nothing under it and removed nothing there"
-  fi
+if [[ -z $hermes_reason ]] && hermes_unsafe=$(unsafe_ancestor "$hermes_runtimes"); then
+  hermes_reason="$hermes_unsafe, so setup read nothing under it and removed nothing there"
 fi
 
 # hermes_built succeeds when the tree holds the checkout the catalog pins and
