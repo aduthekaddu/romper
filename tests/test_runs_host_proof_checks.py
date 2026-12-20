@@ -9,11 +9,17 @@ report, or on a unit that is not running, proves nothing on the host either.
 import hashlib
 import json
 import os
+import shlex
+import socket
 import sqlite3
 import tempfile
+from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
+from threading import Thread
 
 import pytest
+import uvicorn
 from runs_host_proof import (
     ADAPTER_KEYS,
     AGENT_LIMIT,
@@ -23,6 +29,7 @@ from runs_host_proof import (
     EGRESS_TARGETS,
     FAIL,
     GLOBAL_LIMIT,
+    HERMES_RUNTIME_PARENT,
     INTERRUPT_CLAIMS,
     LIVE,
     LOCK_TAKEN,
@@ -39,6 +46,7 @@ from runs_host_proof import (
     RUN_RESERVED_PORT,
     RUN_ROW_SQL,
     RUN_SERVE_TARGET,
+    RUN_STORE_VERSION,
     RUNS_DIR,
     RUNS_PACKAGES,
     SERVICE,
@@ -49,7 +57,6 @@ from runs_host_proof import (
     USERNS_TARGET,
     VERDICTS,
     VERSION_MARKER,
-    WEB_STATUS,
     WRITABLE_MOUNTS,
     WRITABLE_TARGET,
     Host,
@@ -105,19 +112,26 @@ from runs_host_proof import (
     unit_recorded_verdict,
     unit_snapshot,
     untouched_verdict,
+    usage_event_id,
+    usage_rows,
     usage_rows_verdict,
     version_verdict,
-    web_answer,
     web_bytes,
     web_control_verdict,
     web_denial_verdict,
+    web_page,
 )
+from starlette.applications import Starlette
 
 from romper.record import Recorder, Recording
 from romper.runs import AgentConfig, RunsConfig
 from romper.runs.audit import digest_text
 from romper.runs.layout import WORKTREE, RunsLayout
 from romper.runs.store import RunStore
+from romper.runs.usage import event_id
+from romper.usage.model import Batch, Counts, Record
+from romper.usage.store import Ledger
+from romper.web.routes_recordings import routes
 
 TAILNET = ["100.64.0.1", "fd7a:115c::1"]
 PUBLISHED = [
@@ -1072,7 +1086,7 @@ def test_artifact_file_verdict_fails_what_it_must_not_accept(
 
 
 ARTIFACT_ID = "f" * 32
-CONTROL_ID = "a1b2c3d4e5f6"
+CONTROL_ID = "b" * 32
 
 
 def listing_pages(body: str) -> dict[str, dict[str, str]]:
@@ -1212,49 +1226,67 @@ def test_control_choice_tells_a_host_that_records_nothing_from_a_failed_recorder
     assert reason
 
 
-def test_web_bytes_hashes_a_video_on_the_host_and_carries_none_of_it(
-    tmp_path: Path,
-) -> None:
-    """What the byte route's readback brings back: a status, a count and a
-    digest, all taken on the host. The video itself never crosses the pipe,
-    because `Host._run` decodes what a call prints as UTF-8 and an MP4 would
-    end the whole proof on its first byte that is not.
-
-    `setpriv` here is a shell function in front of the real one, so the script
-    under test is the proof's own and what answers it is a curl that writes a
-    real MP4: to the file the script named, or to its own stdout when the
-    script named none, which is what a readback that carried the bytes would
-    get. It refuses a file the account it drops to could not write, which is
-    what `mktemp -d` alone leaves: a directory only root may write in."""
-    video = tmp_path / "video.mp4"
-    video.write_bytes(MP4_BYTES)
-    prelude = (
-        "setpriv() {\n"
-        '  local out="" fmt=""\n'
-        "  while [ $# -gt 0 ]; do\n"
-        '    case "$1" in\n'
-        '      -o) out="$2"; shift 2;;\n'
-        '      -w) fmt="$2"; shift 2;;\n'
-        "      *) shift;;\n"
-        "    esac\n"
-        "  done\n"
-        '  if [ -n "$out" ] && [ ! -w "$out" ]; then\n'
-        '    echo "curl: (23) Failure writing output to $out" >&2\n'
-        "    return 23\n"
-        "  fi\n"
-        f'  if [ -n "$out" ]; then cat {video} > "$out"; else cat {video}; fi\n'
-        "  printf \"${fmt//'%{http_code}'/200}\"\n"
-        "}\n"
+def curl_host(out: Path, path: Path) -> LocalHost:
+    """Keep curl and its arguments, replacing the account switch with a private socket."""
+    return LocalHost(
+        out,
+        prelude=(
+            "setpriv() { shift 3; local curl=$1; shift; "
+            f'"$curl" -q --noproxy "*" --unix-socket {shlex.quote(str(path))} '
+            '--max-time 5 "$@"; }\n'
+        ),
     )
-    host = LocalHost(tmp_path / "out", prelude=prelude)
 
-    answer = web_bytes(host, "web-bytes", ACCOUNTS, "/romper/recordings/x.mp4")
 
-    assert answer == {
-        "status": "200",
-        "bytes": str(len(MP4_BYTES)),
-        "sha256": MP4_DIGEST,
+@pytest.fixture
+def recordings_host(tmp_path: Path) -> Iterator[LocalHost]:
+    directory = tmp_path / "recordings"
+    recorder = Recorder(directory=directory)
+    recorder.save(Recording(CONTROL_ID, ":78", "complete", 1000.0, 60, 1 << 20))
+    (directory / f"{CONTROL_ID}.mp4").write_bytes(MP4_BYTES)
+    app = Starlette(routes=routes(recorder))
+    server = uvicorn.Server(uvicorn.Config(app, log_config=None, lifespan="off"))
+    with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_UNIX) as sock:
+        path = Path(work) / "web.sock"
+        sock.bind(str(path))
+        sock.listen()
+        thread = Thread(target=server.run, kwargs={"sockets": [sock]})
+        thread.start()
+        try:
+            yield curl_host(tmp_path / "web", path)
+        finally:
+            server.should_exit = True
+            thread.join()
+
+
+def test_web_checks_use_the_recordings_routes(recordings_host: LocalHost) -> None:
+    host = recordings_host
+    pages = {
+        path: web_page(host, "listing", ACCOUNTS, path)
+        for path in ("/romper/recordings", "/romper/api/recordings")
     }
+    control = web_bytes(
+        host, "control", ACCOUNTS, f"/romper/recordings/{CONTROL_ID}.mp4"
+    )
+    missing = web_bytes(
+        host, "missing", ACCOUNTS, f"/romper/recordings/{ARTIFACT_ID}.mp4"
+    )
+    assert control == CONTROL_BYTES
+    assert missing == REFUSED_BYTES
+    assert web_control_verdict(pages, control, CONTROL_ID, MP4_DIGEST)[0]
+    assert web_denial_verdict(pages, missing, ARTIFACT_ID, CONTROL_ID)[0]
+
+
+def test_curl_connection_failure_cannot_prove_denial(tmp_path: Path) -> None:
+    host = curl_host(tmp_path / "out", tmp_path / "missing.sock")
+    page = web_page(host, "listing", ACCOUNTS, "/romper/api/recordings")
+    video = web_bytes(host, "video", ACCOUNTS, f"/romper/recordings/{ARTIFACT_ID}.mp4")
+    assert page == {"status": "curl-failed", "body": ""}
+    assert video == served_bytes("curl-failed")
+    pages = listing_pages(CONTROL_ID)
+    assert not web_denial_verdict(pages, video, ARTIFACT_ID, CONTROL_ID)[0]
+    pages["/romper/api/recordings"] = page
+    assert not web_denial_verdict(pages, REFUSED_BYTES, ARTIFACT_ID, CONTROL_ID)[0]
 
 
 def test_web_bytes_touches_no_path_when_it_cannot_make_its_own_directory(
@@ -1307,23 +1339,6 @@ def test_artifact_bytes_verdict_fails_what_it_must_not_accept(
     status: str, digest: str, expected: str
 ) -> None:
     assert artifact_bytes_verdict(status, digest, expected)[0] is False
-
-
-def test_web_answer_reads_the_status_and_the_body_curl_printed() -> None:
-    """What the readback gets back: the body, then the status marker curl was
-    told to write. A curl that could not ask at all writes the marker alone."""
-    answer = web_answer(f'[{{"id": "{CONTROL_ID}"}}]\n{WEB_STATUS}200\n')
-    assert answer["status"] == "200"
-    assert CONTROL_ID in answer["body"]
-    # What a refused connection really prints: curl's own 000, then the line
-    # the script adds because curl exited nonzero.
-    assert web_answer(f"\n{WEB_STATUS}000\n{WEB_STATUS}curl-failed\n") == {
-        "status": "curl-failed",
-        "body": "",
-    }
-    # A 404 with no body, which is what the byte route answers for a run's
-    # artifact.
-    assert web_answer(f"\n{WEB_STATUS}404\n") == {"status": "404", "body": ""}
 
 
 def served_bytes(status: str, size: str = "0", digest: str = "no-bytes") -> dict:
@@ -1915,6 +1930,7 @@ def test_recovery_verdict_fails_what_it_must_not_accept(
     assert recovery_verdict(states, scopes, snapshots)[0] is False
 
 
+BURST_AGENTS = ("acp", "cli", "claude")
 BURST_RUNS_IDS = ("run-a", "run-b", "run-c")
 LIMIT_CLAIM = "6: no more runs held a slot than the limit allows"
 PAIR_RUNS = ("pair-0", "pair-1", "pair-2")
@@ -1989,14 +2005,21 @@ class BurstHost(Host):
     def _run(self, label: str, interpreter: str, script: str) -> str:
         self.scripts.append((label, script))
         named = self._named(script)
-        if label in [f"3e-burst-fixture-{one}" for one in "abc"]:
-            return cli_answer({"run_id": f"run-{label[-1]}", "state": "queued"})
+        agent = label.removeprefix("3e-burst-")
+        if agent in BURST_AGENTS:
+            run = BURST_RUNS_IDS[BURST_AGENTS.index(agent)]
+            return cli_answer({"run_id": run, "state": "queued"})
         if label in [f"3e-agent-limit-{index}" for index in range(3)]:
             return cli_answer({"run_id": f"pair-{label[-1]}", "state": "queued"})
         if label == "3e-burst-rows":
             return json.dumps(
                 {
-                    run: {**RUN_ROW, "run_id": run, "state": state}
+                    run: {
+                        **RUN_ROW,
+                        "run_id": run,
+                        "state": state,
+                        "worktree": f"{RUNS_DIR}/{run}/worktree",
+                    }
                     for run, state in zip(
                         BURST_RUNS_IDS, ("running", "running", "queued"), strict=True
                     )
@@ -2129,7 +2152,7 @@ def test_the_burst_step_drains_the_scope_of_every_run_it_started(
     host = BurstHost(tmp_path / "out")
     proof = Proof(host)
 
-    check_3e_concurrency(proof, [f"fixture-{one}" for one in "abc"], "other.scope")
+    check_3e_concurrency(proof, list(BURST_AGENTS), "other.scope")
 
     drained = "6: every scope of a stopped run is gone"
     asked = [label for label in host.labels if label.startswith("3e-burst-drain-")]
@@ -2144,7 +2167,7 @@ def test_the_burst_step_drains_the_scope_of_every_run_it_started(
     # The count is read once every run of the burst has settled, and what it
     # leaves out was read before the burst created anything.
     assert host.labels.index("3e-burst-before") < host.labels.index(
-        "3e-burst-fixture-a"
+        f"3e-burst-{BURST_AGENTS[0]}"
     )
     assert host.labels.index("3e-burst-spans") > host.labels.index("3e-burst-queued-0")
 
@@ -2216,7 +2239,7 @@ def test_the_burst_step_computes_the_peak_it_claims(
     host = BurstHost(tmp_path / "out", spans=burst_spans(**lives))
     proof = Proof(host)
 
-    check_3e_concurrency(proof, [f"fixture-{one}" for one in "abc"], "other.scope")
+    check_3e_concurrency(proof, list(BURST_AGENTS), "other.scope")
 
     results = {name: (answer, shown) for name, answer, shown in proof.results}
     assert results[LIMIT_CLAIM][0] == verdict
@@ -2247,7 +2270,7 @@ def test_the_burst_step_fails_a_scope_it_could_not_prove_drained(
     host = BurstHost(tmp_path / "out", scoped=scoped, drains=drains)
     proof = Proof(host)
 
-    check_3e_concurrency(proof, [f"fixture-{one}" for one in "abc"], "other.scope")
+    check_3e_concurrency(proof, list(BURST_AGENTS), "other.scope")
 
     drained = "6: every scope of a stopped run is gone"
     results = {name: (verdict, detail) for name, verdict, detail in proof.results}
@@ -2335,7 +2358,9 @@ class RecoveryHost(Host):
                     "b": {**RUN_ROW, "run_id": "b", "state": "running"},
                 }
             )
-        if label.startswith("3e-recovery-displays"):
+        if label == "3e-recovery-displays-after":
+            return json.dumps(["77.json"])
+        if label == "3e-recovery-displays-before":
             return json.dumps(["77.json", "78.json"])
         if label == "3e-recovery-restart":
             return ""
@@ -2349,7 +2374,7 @@ class RecoveryHost(Host):
             return json.dumps([{"unit": RECORDER_UNIT, "state": "failed"}])
         if label.startswith("3e-recovery-recorder"):
             return self._recorder(script)
-        if label.startswith("3e-recovery-desktop"):
+        if "-desktop-" in label:
             if label.endswith("-record"):
                 return json.dumps({"display": ":77", "kind": "desktop"})
             if label.endswith("-socket"):
@@ -2853,22 +2878,28 @@ def test_the_real_adapter_step_reads_its_steer_back_from_the_store(
     )
 
 
-def usage_row(event_id: str) -> dict[str, object]:
-    """One ledger row, with the columns the usage readback selects."""
-    return {
-        "machine": "host",
-        "agent": "codex",
-        "event_id": event_id,
-        "model": "gpt",
+@pytest.fixture
+def usage_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LocalHost:
+    database = tmp_path / "usage.sqlite3"
+    now = datetime.now(UTC)
+    records = tuple(
+        Record("codex", event_id(run, seq), "gpt", now, Counts(input=seq), now)
+        for run, seq in (("real-1", 1), ("real-1", 2), ("real-2", 1))
+    )
+    Ledger(database).ingest("host", Batch(records, (), (), now))
+    monkeypatch.setattr("runs_host_proof.USAGE_DATABASE", str(database))
+    return LocalHost(tmp_path / "ledger")
+
+
+def test_usage_rows_verdict_reads_one_row_for_each_turn_that_ran(
+    usage_ledger: LocalHost,
+) -> None:
+    turns = [usage_event_id("real-1", seq) for seq in (1, 2)]
+    rows = usage_rows(usage_ledger, "usage", turns)
+    assert {row["event_id"] for row in rows} == {
+        event_id("real-1", 1),
+        event_id("real-1", 2),
     }
-
-
-def test_usage_rows_verdict_reads_one_row_for_each_turn_that_ran() -> None:
-    """A real adapter step drives two turns on one run, a create and a resume,
-    and reads the ledger for both. One row for each turn is the pass; one row
-    for two turns is a turn whose spend nothing recorded."""
-    turns = ["event-1", "event-2"]
-    rows = [usage_row(event) for event in turns]
     assert usage_rows_verdict(rows, "codex", "protocol", turns)[0] is True
     assert usage_rows_verdict([], "codex", "none", turns)[0] is True
     # One row for two turns, which is the shape a host really answers with.
@@ -3076,6 +3107,189 @@ def test_the_real_adapter_variable_is_a_catalog_key_or_a_usage_error(
     monkeypatch.setenv("ROMPER_RUNS_REAL_ADAPTER", "codex")
     main(argv("codex"))
     assert driven == [None, "codex"]
+
+
+def test_slice3e_runs_every_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    recordings_host: LocalHost,
+    usage_ledger: LocalHost,
+) -> None:
+    """Drive the CLI through cleanup. Only the isolated web and ledger reads run locally."""
+    burst = BurstHost(tmp_path / "burst")
+    recovery = RecoveryHost(tmp_path / "restart", scoped=("a", "b"))
+    adapter = AdapterHost(tmp_path / "adapter", steers=[steer_row("delivered")])
+    listed = {
+        "agents": [
+            {
+                **AGENT_ROW,
+                "agent": key,
+                "worker": "codex" if key == "codex" else "fixture",
+            }
+            for key in ADAPTER_KEYS
+        ]
+    }
+    listed["agents"][-1].update(status="not_ready", reasons=["missing"])
+    tree = f"{HERMES_RUNTIME_PARENT}/1.2.3"
+    artifact = {
+        "artifact_id": ARTIFACT_ID,
+        "name": "turn.mp4",
+        "state": "complete",
+        "sha256": DIGEST,
+    }
+    replies = {
+        "accounts": json.dumps(
+            {
+                **ACCOUNTS,
+                "root_uid": 0,
+                "root_gid": 0,
+                "run_uid": RUN_UID,
+                "run_gid": RUN_UID,
+            }
+        ),
+        "3e-store-version": json.dumps(RUN_STORE_VERSION),
+        "3e-hermes-owners": json.dumps({tree: TREE_0755, f"{tree}/src": TREE_0755}),
+        "3e-hermes-head": COMMIT,
+        "3e-display-unit": json.dumps({UNIT_PATH: FILE_0600}),
+        "3e-owned": json.dumps([UNIT_PATH]),
+        "3e-packages": json.dumps(RUNS_PACKAGES),
+        "3e-dpkg": json.dumps(RUNS_PACKAGES),
+        "3e-rows": "{}",
+        "3e-artifact-dirs": "{}",
+        "3e-agents-cli": cli_answer(listed),
+        "3e-tailnet-name": json.dumps(TAILNET_HOST),
+        "3e-hostname": "HOST",
+        "3e-agents-401": "401",
+        "3e-agents-rest": json.dumps(listed),
+        "3e-agents-403": "403",
+        "3e-create-not-ready": cli_answer(
+            {"error": "agent_not_ready", "reasons": ["missing"]}, 1
+        ),
+        "3e-gui-create": cli_answer({"run_id": "gui", "state": "queued"}),
+        "3e-gui-held": "held",
+        "3e-gui-rows": json.dumps({"gui": {**DISPLAY_ROW, "run_id": "gui"}}),
+        "3e-gui-record": json.dumps(DISPLAY_RECORD),
+        "3e-gui-user": "romper-run",
+        "3e-gui-socket": json.dumps({f"/tmp/.X11-unix/X{DISPLAY}": X_SOCKET}),
+        "3e-gui-unit": "active",
+        "3e-displays-before-stop": json.dumps(["77.json", "78.json"]),
+        "3e-gui-stop-0": cli_answer({"state": "stopping"}),
+        "3e-gui-stop-settled-0": cli_answer({"state": "stopped"}),
+        "3e-displays-after-stop": json.dumps(["77.json"]),
+        "3e-artifact-rows": json.dumps([artifact]),
+        "3e-artifact-as-run": "refused",
+        "3e-artifact-as-root": "opened",
+        "3e-artifact-copy": DIGEST,
+        "3e-artifact-owner": json.dumps(
+            {f"{RUNS_DIR}/gui/artifacts/turn.mp4": FILE_0600}
+        ),
+        "3e-artifact-401-0": "401",
+        "3e-artifact-401-1": "401",
+        "3e-artifact-rest": json.dumps({"artifacts": [artifact]}),
+        "3e-artifact-bytes": f"200\n{DIGEST}\n",
+        "3e-artifact-403-0": "403",
+        "3e-artifact-403-1": "403",
+        "3e-recordings": json.dumps(
+            [
+                recording_row(
+                    CONTROL_ID, "complete", sha256=MP4_DIGEST, bytes=len(MP4_BYTES)
+                )
+            ]
+        ),
+        "3e-cleanup-rows": "{}",
+        "3e-cleanup-held": "{}",
+        "3e-cleanup-remove": "",
+        "3e-cleanup-left": "{}",
+    }
+    snapshot = preserved()
+    for side in ("3e-before", "3e-after"):
+        for field in ("listeners", "units", "unit_states", "serve", "firewall"):
+            replies[f"{side}-{field.replace('_', '-')}"] = json.dumps(snapshot[field])
+        replies[f"{side}-dpkg"] = replies["3e-dpkg"]
+        replies[f"{side}-packages"] = replies["3e-packages"]
+        replies[f"{side}-tailnet-name"] = json.dumps(TAILNET_HOST)
+        replies[f"{side}-tailnet"] = json.dumps(TAILNET)
+        replies[f"{side}-endpoints-mcp"] = "404"
+        replies[f"{side}-endpoints-runs"] = "401"
+
+    calls: dict[str, str] = {}
+
+    def answer(host: Host, label: str, interpreter: str, script: str) -> str:
+        calls[label] = script
+        if label.startswith(("3e-burst-", "3e-agent-limit-", "3e-unrelated")):
+            return burst._run(label, interpreter, script)
+        if label.startswith("3e-recovery-") or "-desktop-" in label:
+            return recovery._run(label, interpreter, script)
+        if label in {
+            "3e-web-0",
+            "3e-web-1",
+            "3e-web-run-bytes",
+            "3e-web-control-bytes",
+        }:
+            return recordings_host.sh(label, script)
+        if label == "3e-real-usage-codex":
+            return json.dumps(usage_ledger.py(label, script))
+        if label.startswith(("3e-measure-", "3e-real-")):
+            return adapter._run(label, interpreter, script)
+        return replies[label]
+
+    monkeypatch.setattr(LocalHost, "_run", Host._run)
+    monkeypatch.setattr(Host, "_run", answer)
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(
+        "runs_host_proof.catalog_pin",
+        lambda key: {"version": "1.2.3", "checkout": "src", "commit": COMMIT},
+    )
+    monkeypatch.setenv("ROMPER_RUNS_REAL_ADAPTER", "codex")
+    out = tmp_path / "out"
+    result = main(
+        [
+            "--local",
+            "--slice3e",
+            "--out",
+            str(out),
+            RESTART_FLAG,
+            "--unrelated-scope",
+            "other.scope",
+            "--token-file",
+            "read",
+            "--scope-poor-token-file",
+            "poor",
+            "--other-repo-token-file",
+            "other",
+        ]
+    )
+
+    lines = capsys.readouterr().out.splitlines()
+    assert result == 2, [line for line in lines if line.startswith(FAIL)]
+    assert lines[-1] == "verdict: INCONCLUSIVE"
+    assert [line for line in lines if line.startswith(BLOCKED)] == [
+        "BLOCKED  5: the MCP agents_list tool answers the same rows",
+        "BLOCKED  7: the worker reaches its own display and no display beside it",
+    ]
+    assert {
+        int(line.split()[1].rstrip(":")) for line in lines if line.startswith(PASS)
+    } == {2, 3, 4, 5, 6, 7, 8, 9, 10, 12}
+    assert "PASS  4: codex records the usage its row declares" in lines
+    assert "PASS  8: the desktop's recording pages show nothing of the run" in lines
+    assert (
+        "PASS  8: a recording of the desktop's own is listed and its bytes are served"
+        in lines
+    )
+    assert "PASS  12: every run directory this proof made is removed" in lines
+    assert f"systemctl restart {SERVICE}" in calls["3e-recovery-restart"]
+    assert list(calls).index("3e-cleanup-remove") < list(calls).index(
+        "3e-after-listeners"
+    )
+    assert {
+        line.split()[-1]
+        for line in calls["3e-cleanup-remove"].splitlines()
+        if line.startswith("rm ")
+    } == {
+        f"{RUNS_DIR}/{run}"
+        for run in (*BURST_RUNS_IDS, *PAIR_RUNS, "gui", "a", "b", "real-1", "real-2")
+    }
 
 
 def test_the_preservation_comparison_reads_the_host_after_the_cleanup(
