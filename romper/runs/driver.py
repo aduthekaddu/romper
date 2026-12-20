@@ -45,8 +45,8 @@ from romper.runs.adapters import (
     WorkerAbandoned,
     WorkerSession,
     adapter_for,
+    end_reaped_group,
 )
-from romper.runs.adapters.base import end_reaped_group
 from romper.runs.layout import HOME, WORKTREE, RunsLayout, RunsMode
 from romper.runs.transitions import RunState, Snapshot, TurnOutcome
 
