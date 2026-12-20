@@ -355,14 +355,34 @@ WEB_VIDEO = "/romper/recordings/{ident}.mp4"
 RECORDINGS_DIR = "/var/lib/romper/recordings"
 
 
+# How each evidence file is opened: made new, never through a link. A name
+# under --out that already exists, a link included, fails the write rather
+# than send a script's output or a verdict line somewhere else.
+EVIDENCE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+
+
+def _evidence(path: Path, text: str) -> None:
+    """Write one evidence file, which this run makes and nothing else has."""
+    with os.fdopen(os.open(path, EVIDENCE_FLAGS, 0o600), "w", encoding="utf-8") as kept:
+        kept.write(text)
+
+
 class Host:
-    """One installed host, and where this run's evidence is kept."""
+    """One installed host, and where this run's evidence is kept.
+
+    --out holds one run's evidence and nothing else: a directory that does
+    not exist yet, or one that is empty. A directory that already holds a
+    file, and a link, are refused before the host is asked anything, because
+    this run would write beside or through what is there."""
 
     def __init__(self, name: str | None, out: Path) -> None:
         self.name = name
         self.out = out
         self.out.mkdir(parents=True, exist_ok=True)
+        if self.out.is_symlink() or any(self.out.iterdir()):
+            raise FileExistsError(f"--out {self.out} must be a new or empty directory")
         self.out.chmod(0o700)
+        _evidence(self.out / VERDICTS, "")
         self.calls = 0
 
     def _argv(self, interpreter: str) -> list[str]:
@@ -381,13 +401,11 @@ class Host:
             text=True,
             check=False,
         )
-        kept = self.out / f"{self.calls:03d}-{label}.private"
-        kept.write_text(
+        _evidence(
+            self.out / f"{self.calls:03d}-{label}.private",
             f"$ {interpreter} <<EOF\n{script}\nEOF\nrc={done.returncode}\n"
             f"--- stdout\n{done.stdout}\n--- stderr\n{done.stderr}\n",
-            encoding="utf-8",
         )
-        kept.chmod(0o600)
         if done.returncode:
             raise HostError(f"{label} exited {done.returncode}")
         return done.stdout
@@ -395,10 +413,11 @@ class Host:
     def keep(self, line: str) -> None:
         """One line of the verdict file, which is the record of what this run
         judged and what it read to judge it."""
-        kept = self.out / VERDICTS
-        with kept.open("a", encoding="utf-8") as handle:
-            handle.write(f"{line}\n")
-        kept.chmod(0o600)
+        flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
+        with os.fdopen(
+            os.open(self.out / VERDICTS, flags), "a", encoding="utf-8"
+        ) as kept:
+            kept.write(f"{line}\n")
 
     def sh(self, label: str, script: str) -> str:
         """Run a bash script as root and return its stdout."""
@@ -1737,32 +1756,60 @@ def _moment(value: object) -> datetime | None:
         return None
 
 
-def worker_life(row: dict[str, object]) -> tuple[datetime, datetime | None] | str:
-    """When one run's worker started and when it ended, or why the store does
-    not say.
+def _set(value: object) -> bool:
+    """Whether one of the store's integer flags is set, as JSON carries it."""
+    return str(value) not in ("0", "None", "")
 
-    `NEVER_RAN` is a row with no start and no slot held: a queued run has no
-    worker yet, and neither has a run that failed before one started.
-    `UNBOUNDED` is a row the store does not bound: a slot held with no start,
-    and a row that started, holds no slot and names no end this can read. An
-    end of None is a worker that has not ended, which is a row that holds a
-    slot now, by its state or because `worker_held` says nothing proved its
-    worker gone."""
+
+def worker_life(row: dict[str, object]) -> tuple[datetime, datetime | None] | str:
+    """When one run's worker started and when it had surely drained, or why
+    the store does not say.
+
+    A run launched a worker when it holds a slot, when its worker acknowledged
+    the input (`started_at`), or when one of its turns names a scope, which
+    the driver writes before the launch. `NEVER_RAN` is a run that did none of
+    those: a queued run, or one refused before a launch.
+
+    `UNBOUNDED` is a worker the store does not bound to its drain:
+    - a launch with no `started_at`, which is a worker that failed before it
+      acknowledged or has not acknowledged yet, so its start is not stored;
+    - a row that settled `failed` and holds no slot now. Every settle that
+      could not prove the drain writes `failed` and keeps the slot
+      (`worker_held`), and the release that gives the slot back once the
+      drain is proved writes no time, so `finished_at` is not when it ended;
+    - a settled row with no `finished_at` this can read.
+    Any other settle is written after the drain was proved, so `finished_at`
+    bounds the worker's life. An end of None is a worker that has not ended,
+    which is a row that holds a slot now.
+
+    A release that a daemon start takes back (`hold_settled_runs`) is not
+    read here: this step restarts nothing, and a restart by another client
+    while the proof runs is what `--allow-service-restart` rules out (#105)."""
     start = _moment(row.get("started_at"))
-    holding = (
-        str(row.get("worker_held", 0)) not in ("0", "None", "")
-        or str(row.get("state")) in SLOT_STATES
-    )
+    holding = _set(row.get("worker_held", 0)) or str(row.get("state")) in SLOT_STATES
+    if start is None and not holding and not _set(row.get("launched", 0)):
+        return NEVER_RAN
     if start is None:
-        return UNBOUNDED if holding else NEVER_RAN
+        return UNBOUNDED
     if holding:
         return start, None
     end = _moment(row.get("finished_at"))
-    return (start, end) if end is not None else UNBOUNDED
+    if end is None or str(row.get("state")) == "failed":
+        return UNBOUNDED
+    return start, end
+
+
+def released(row: dict[str, object]) -> bool:
+    """Whether a row had given back its slot: settled, with no worker held."""
+    return str(row.get("state")) not in ACTIVE_STATES and not _set(
+        row.get("worker_held", 0)
+    )
 
 
 def slot_overlap(
-    rows: dict[str, dict[str, object]], mine: list[str]
+    rows: dict[str, dict[str, object]],
+    mine: list[str],
+    before: dict[str, dict[str, object]],
 ) -> tuple[int | None, str]:
     """6. The most workers the store says were alive at once while this step's
     own runs were, computed from the rows' own timestamps. A count sampled
@@ -1778,8 +1825,14 @@ def slot_overlap(
 
     The answer is None, and the claim unproven rather than passed, when the
     store does not bound a life this count needs: one of this step's own runs,
-    or any row that could fall inside the window."""
-    lives = {run: worker_life(dict(row)) for run, row in rows.items()}
+    or any row that could fall inside the window. `before` is every row read
+    before this step created a run: a row that had given back its slot then
+    ended before any worker of this step started, whatever its row says."""
+    lives = {
+        run: worker_life(dict(row))
+        for run, row in rows.items()
+        if not (run in before and released(before[run]))
+    }
     ours = [lives.get(run, NEVER_RAN) for run in mine]
     spans = [life for life in ours if isinstance(life, tuple)]
     if not spans or UNBOUNDED in ours:
@@ -2228,7 +2281,8 @@ def usage_rows_verdict(
 RUN_ROW_SQL = (
     "SELECT run_id, repo, agent, state, snapshot_status, worker, gui,"
     " display, display_generation, worktree, worker_held, started_at,"
-    " finished_at FROM runs"
+    " finished_at, EXISTS (SELECT 1 FROM turns WHERE turns.run_id ="
+    " runs.run_id AND turns.scope_unit IS NOT NULL) AS launched FROM runs"
 )
 
 RUN_ROWS = """
@@ -2651,13 +2705,26 @@ UNIT_DRAIN = (
 )
 
 
+# The two unit types this proof asks a drain of: a run's scope, and a
+# recorder's service. systemd reads a name with no type as a service, which
+# is how a recorder's stored name reaches it.
+UNIT_TYPES = (".scope", ".service")
+
+
 def unit_drain(host: Host, label: str, unit: str) -> dict[str, str]:
     """Whether one transient unit still holds a process, read as two facts:
     the state systemd holds for the name, and what the cgroup of that name
     says. A unit with no name to ask about is not asked after and answers
-    nothing, which `drain_state` reads as unread rather than as a drain."""
+    nothing, which `drain_state` reads as unread rather than as a drain.
+
+    Both facts are read of the unit's full name. A recorder's artifact row
+    stores the bare name `systemd-run --unit=` was given, and systemd runs it
+    as a `.service`, the way `systemctl` reads a name with no type: its cgroup
+    is the directory of that full name, and the bare path is never there."""
     if not unit:
         return {}
+    if not unit.endswith(UNIT_TYPES):
+        unit = f"{unit}.service"
     text = host.sh(
         label,
         UNIT_DRAIN.format(
@@ -3305,6 +3372,9 @@ def check_3e_concurrency(
     chosen = fixtures[:BURST_RUNS]
     started: list[str] = []
     held: list[str] = []
+    # Every row before the burst creates anything: a run that had given back
+    # its slot by then is no part of the window the limit claim is about.
+    before = run_rows(host, "3e-burst-before")
     try:
         # The runs that fill the limit hold until they are stopped. The one
         # that has to wait for a slot is a run of the scratch repository, so
@@ -3326,21 +3396,6 @@ def check_3e_concurrency(
             "6: three runs at once leave the global limit full and one queued",
             *burst_verdict(states, GLOBAL_CONCURRENCY, waiting),
         )
-        # The highest number of workers alive at once, computed over the window
-        # these runs span rather than sampled while they ran.
-        peak, overlap = slot_overlap(run_rows(host, "3e-burst-spans"), started)
-        limit_name = "6: no more runs held a slot than the limit allows"
-        if peak is None:
-            proof.blocked(limit_name, overlap)
-        elif peak < GLOBAL_CONCURRENCY:
-            proof.blocked(
-                limit_name,
-                f"peak={peak} {overlap}: this host's [runs] max_concurrent is "
-                f"not {GLOBAL_CONCURRENCY}, or no worker started",
-            )
-        else:
-            passed, detail = peak_verdict(peak, GLOBAL_CONCURRENCY)
-            proof.check(limit_name, passed, f"{detail} {overlap}")
         workspaces = {}
         for run in [run for run, state in states.items() if state in SLOT_STATES]:
             store = owners(
@@ -3375,6 +3430,23 @@ def check_3e_concurrency(
             f"state={settled.get('state')!r} "
             f"snapshot={settled.get('snapshot_status')!r}",
         )
+    # The highest number of workers alive at once, computed over the window
+    # these runs span rather than sampled while they ran, once every one of
+    # them has settled: the run that waited is a worker of this window too,
+    # and until it ends its row bounds nothing.
+    peak, overlap = slot_overlap(run_rows(host, "3e-burst-spans"), started, before)
+    limit_name = "6: no more runs held a slot than the limit allows"
+    if peak is None:
+        proof.blocked(limit_name, overlap)
+    elif peak < GLOBAL_CONCURRENCY:
+        proof.blocked(
+            limit_name,
+            f"peak={peak} {overlap}: this host's [runs] max_concurrent is "
+            f"not {GLOBAL_CONCURRENCY}, or no worker started",
+        )
+    else:
+        passed, detail = peak_verdict(peak, GLOBAL_CONCURRENCY)
+        proof.check(limit_name, passed, f"{detail} {overlap}")
     # Every run of the burst, not only the ones a readback happened to name a
     # scope for: a run left out of this map is a worker nothing was read of,
     # and the claim is about every run the step started.
@@ -4222,16 +4294,23 @@ def check_slice3e(
         # Every create of this mode is under this one guard: a step that
         # raised still leaves no worker of the proof's running and no run
         # directory of its own on the host.
-        finish_proof_runs(proof)
-        # Step 10 reads the host after that cleanup, because the cleanup is
-        # part of what the mode does to the host: run before it, the
-        # comparison cannot see a unit, a package or a listener the cleanup
-        # left behind.
-        _step(
-            proof,
-            "10: the host outside romper's runs",
-            lambda: check_3e_preserved(proof, before),
-        )
+        try:
+            _step(
+                proof,
+                "12: the mode's own runs are stopped and removed",
+                lambda: finish_proof_runs(proof),
+            )
+        finally:
+            # Step 10 reads the host after that cleanup, because the cleanup
+            # is part of what the mode does to the host: run before it, the
+            # comparison cannot see a unit, a package or a listener the
+            # cleanup left behind. It runs however the cleanup ended, since a
+            # cleanup that failed is when what it left matters most.
+            _step(
+                proof,
+                "10: the host outside romper's runs",
+                lambda: check_3e_preserved(proof, before),
+            )
 
 
 def _slice3e_steps(
@@ -4374,7 +4453,10 @@ def main(argv: list[str] | None = None) -> int:
     if unusable is not None:
         parser.error(unusable)
 
-    host = Host(None if parsed.local else parsed.host, parsed.out)
+    try:
+        host = Host(None if parsed.local else parsed.host, parsed.out)
+    except OSError as error:
+        parser.error(str(error))
     proof = Proof(host)
     accounts = host.py("accounts", ACCOUNTS)
     assert isinstance(accounts, dict)
