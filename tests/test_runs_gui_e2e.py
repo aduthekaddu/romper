@@ -1134,6 +1134,72 @@ def test_a_start_forgets_a_display_whose_record_it_cannot_read(host_displays) ->
     assert runs.claim_run(run_id) is not None
 
 
+def test_the_first_listing_forgets_a_held_run_s_unreadable_display(
+    host_displays, monkeypatch
+) -> None:
+    """A start that could not list the scopes leaves a held run its slot and
+    its display. The claim loop's first listing then proves the worker gone
+    before it forgets what no stop can be proved of, in the order of a start.
+    The other way round the row was skipped as held, and nothing looked at it
+    again until a restart (3E-X-1)."""
+    from romper.runs import daemon, driver
+
+    layout, runs, manager, _ = host_displays
+    run_id, _, scope = _resumed_gui_run(layout, runs, manager, live=True)
+    daemon.recover(layout, runs, RunsAudit(layout))
+    assert [held.run_id for held in runs.held_workers()] == [run_id]
+    (scope / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+    (manager.directory / "78.json").write_text("not a record\n", encoding="utf-8")
+
+    _, loop = _claim_loop(layout, runs, monkeypatch)
+    launched = []
+    monkeypatch.setattr(
+        driver,
+        "drive_claimed_run",
+        lambda _layout, _repo, claim, **_named: launched.append(claim.run_id),
+    )
+    loop()
+
+    assert launched == [run_id]
+
+
+def test_a_settle_s_display_stop_fits_inside_the_daemon_s_own_stop(
+    host_displays,
+) -> None:
+    """A display that will not stop is not waited for past the time a stopping
+    daemon gives its threads. A settle that waited the command's two minutes
+    spent the whole stop on one display, and every later run was left active.
+    The row goes on naming it, so a later pass asks again (3E-X-2)."""
+    from romper.runs import daemon
+
+    layout, runs, manager, _ = host_displays
+    run_id = _claimed_gui_run(layout, runs)
+    record = manager.reserve(kind=display_module.RUN_KIND)
+    runs.record_display(run_id=run_id, display=78, generation=record.generation)
+    manager.start_reserved(record)
+    systemd = manager.runner
+    waits: list[float] = []
+
+    def hangs(argv, **kwargs):
+        if argv[:2] == ["systemctl", "stop"]:
+            waits.append(kwargs["timeout"])
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return systemd(argv, **kwargs)
+
+    manager.runner = hangs
+    daemon._settle_run(
+        layout,
+        runs,
+        RunsAudit(layout),
+        runs.read_active_run(run_id),
+        reason=daemon.CRASH_REASON,
+    )
+
+    assert waits and max(waits) < daemon.SHUTDOWN_JOIN_SECONDS
+    assert runs.read_active_run(run_id) is None
+    assert _row(runs, run_id)[1] == 78
+
+
 @pytest.fixture
 def failed_launch(tmp_path, monkeypatch):
     """A claimed host run with a screen, and a call that drives it to a launch

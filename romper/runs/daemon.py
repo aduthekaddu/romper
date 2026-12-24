@@ -1314,11 +1314,6 @@ def _claim_until_stopped(
             if live_workers is not None:
                 if not counted:
                     runs.hold_live_workers(live_workers)
-                    # A start that could not list the scopes released no
-                    # display, and a run whose row names one can be given no
-                    # other.
-                    _release_unnamed_displays(layout, runs, audit)
-                    counted = True
                 proof_from = _release_proven_workers(
                     layout,
                     runs,
@@ -1326,6 +1321,13 @@ def _claim_until_stopped(
                     live_workers,
                     start_at=proof_from,
                 )
+                if not counted:
+                    # A start that could not list the scopes released no
+                    # display, and a run whose row names one can be given no
+                    # other. It comes after the pass, as in a start, because
+                    # it leaves the display of a row that is still held.
+                    _release_unnamed_displays(layout, runs, audit)
+                    counted = True
             # Counted from the end of the pass, so one that spent its budget
             # is not due again before the loop has done its other work.
             proof_due = time.monotonic() + WORKER_PROOF_SECONDS

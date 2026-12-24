@@ -2317,15 +2317,20 @@ ENDED_FIRST = "the turn ended before the steer or the interrupt reached it"
 
 
 def ended_first(
-    code: int, answer: dict[str, object], steers: list[dict[str, object]]
+    code: int, answer: dict[str, object], steers: list[dict[str, object]], state: str
 ) -> bool:
-    """4. Whether the turn was over before what was sent to it arrived. The
+    """4. Whether the turn completed before what was sent to it arrived. The
     step only sends to a turn it has read running, so a service that knows no
     running turn, and a steer rejected with the turn's end, each say the turn
-    was faster than the proof. That says nothing about the adapter."""
-    return code != 0 and (
-        answer.get("error") in ("run_not_active", "no_active_turn")
-        or any(row.get("reason") == "turn_ended" for row in steers)
+    was faster than the proof. That says nothing about the adapter, unless the
+    turn failed: then its adapter did."""
+    return (
+        code != 0
+        and state == "completed"
+        and (
+            answer.get("error") in ("run_not_active", "no_active_turn")
+            or any(row.get("reason") == "turn_ended" for row in steers)
+        )
     )
 
 
@@ -3028,14 +3033,14 @@ def digest_with_bearer(
     text = host.sh(
         label,
         "work=$(mktemp -d)\n"
+        "trap 'rm -rf \"$work\"' EXIT\n"
         f"code=$({request}) || code=curl-failed\n"
         'printf "%s\\n" "$code"\n'
         'if [ -s "$work/bytes" ]; then\n'
         '  sha256sum "$work/bytes" | cut -d" " -f1\n'
         "else\n"
         "  echo no-bytes\n"
-        "fi\n"
-        'rm -rf "$work"\n',
+        "fi\n",
     )
     status, _, digest = text.strip().partition("\n")
     return status.strip(), digest.strip()
@@ -3544,7 +3549,14 @@ def check_3e_discovery(proof: Proof, tokens: dict[str, str]) -> object:
         proof.check(
             "5: create refuses a not-ready agent and names its reasons",
             *refusal_verdict(
-                refused_code, refused, "agent_not_ready", tuple(_refused_by_create(row))
+                refused_code,
+                refused,
+                "agent_not_ready",
+                tuple(
+                    reason
+                    for reason in _refused_by_create(row)
+                    if reason not in EGRESS_REASONS
+                ),
             ),
         )
     return listed
@@ -4480,25 +4492,24 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
         )
         settled = wait_settled(host, f"3e-real-steered-{key}", third)
         sent = steer_rows(host, f"3e-real-steers-{key}", third)
-        if ended_first(steer_code, answer, sent):
+        state = str(settled.get("state"))
+        if ended_first(steer_code, answer, sent, state):
             proof.blocked(claims[3], ENDED_FIRST)
         else:
-            proof.check(
-                claims[3],
-                *steer_verdict(steer_code, sent, str(settled.get("state"))),
-            )
+            proof.check(claims[3], *steer_verdict(steer_code, sent, state))
     else:
         interrupt_code, answer = run_cli(
             host, f"3e-real-interrupt-{key}", "interrupt", third
         )
         settled = wait_settled(host, f"3e-real-interrupted-{key}", third)
-        if ended_first(interrupt_code, answer, []):
+        state = str(settled.get("state"))
+        if ended_first(interrupt_code, answer, [], state):
             proof.blocked(claims[3], ENDED_FIRST)
         else:
             proof.check(
                 claims[3],
-                interrupt_code == 0 and settled.get("state") == "interrupted",
-                f"interrupt_rc={interrupt_code} state={settled.get('state')!r}",
+                interrupt_code == 0 and state == "interrupted",
+                f"interrupt_rc={interrupt_code} state={state!r}",
             )
 
     declared = (
