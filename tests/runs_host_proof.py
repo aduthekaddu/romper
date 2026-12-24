@@ -2815,6 +2815,8 @@ UNIT_DRAIN = (
     "  echo\n"
     "else\n"
     "  echo cgroup-gone\n"
+    "else\n"
+    "  echo slice-unread\n"
     "fi\n"
     "exit 0\n"
 )
@@ -2845,6 +2847,7 @@ def unit_drain(host: Host, label: str, unit: str) -> dict[str, str]:
         UNIT_DRAIN.format(
             unit=shlex.quote(unit),
             cgroup=shlex.quote(f"{SYSTEM_CGROUP}/{unit}"),
+            slice=shlex.quote(SYSTEM_CGROUP),
         ),
     )
     lines = text.splitlines()
@@ -2871,7 +2874,8 @@ def drain_state(answer: dict[str, str]) -> str:
     `activating` and `failed` are not a drain either. A field systemd does not
     print, and a cgroup answer that is neither `populated 0`, `populated 1`
     nor a cgroup that is gone, are answers nothing was read from, and they
-    prove neither."""
+    prove neither. A cgroup is gone only where the slice that held it can be
+    read."""
     load = answer.get("load", "")
     active = answer.get("active", "")
     cgroup = answer.get("cgroup", "")
