@@ -18,6 +18,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
@@ -916,7 +917,11 @@ def _legacy_live_run(
     assert runs.active_counts() == {}, "the version that settled it counted none"
 
 
-@pytest.mark.parametrize("fault", ["unlistable", "missing"])
+def _legacy_scope(systemd: "Systemd", run_id: str) -> Path:
+    return systemd.slice / _unit(run_id)
+
+
+@pytest.mark.parametrize("fault", ["unlistable", "missing", "not cgroup v2"])
 def test_a_start_that_cannot_list_the_run_scopes_proves_no_run_gone(
     fault: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -942,8 +947,15 @@ def test_a_start_that_cannot_list_the_run_scopes_proves_no_run_gone(
             # Searchable, so the scope's own events stay readable, but not
             # listable: the one read the listing needs is the one that fails.
             systemd.slice.chmod(0o300)
-        else:
+        elif fault == "missing":
             systemd.slice.rename(away)
+        else:
+            # A slice that lists and has no `cgroup.events` of its own: another
+            # cgroup version, whose scopes say nothing this root can read.
+            events = systemd.slice / "cgroup.events"
+            kept = events.read_text()
+            events.unlink()
+            _legacy_scope(systemd, run_id).rename(away)
 
         daemon.recover(layout, runs, RunsAudit(layout))
 
@@ -953,6 +965,9 @@ def test_a_start_that_cannot_list_the_run_scopes_proves_no_run_gone(
 
         if fault == "missing":
             away.rename(systemd.slice)
+        elif fault == "not cgroup v2":
+            away.rename(_legacy_scope(systemd, run_id))
+            events.write_text(kept)
         systemd.slice.chmod(0o755)
         daemon.recover(layout, runs, RunsAudit(layout))
 
@@ -1120,6 +1135,104 @@ def test_a_run_resumed_before_a_listing_reads_keeps_its_live_workers_slot(
         assert legacy in started, "its worker is proved gone, so it may start"
     finally:
         systemd.slice.chmod(0o755)
+        layout.close()
+
+
+def test_a_resumed_run_waits_for_the_thread_of_its_last_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One thread at a time has a run, and what a client queued stays queued.
+
+    A turn settles its run first, and then its thread gives back the display
+    and the worker lock. A client that resumes in between finds a settled run,
+    and the loop claimed it at once: the second thread met a row that still
+    named the display, or a lock still taken, and failed the run. The run now
+    waits for the thread. When that thread ends, the run it leaves is queued,
+    which is not a run it dropped, so the message queued behind the resume is
+    not cancelled.
+    """
+    root = _host_root(tmp_path)
+    _mkdir(_mkdir(_mkdir(root / "var", 0o755) / "log", 0o755) / "romper", 0o700)
+    Systemd(root, monkeypatch)
+    layout = _host_layout(root)
+    run_id = "hostresumed5"
+    settled, let_go = threading.Event(), threading.Event()
+    first: list[threading.Thread] = []
+    turns: list[list[str]] = []
+    try:
+        runs = RunStore(layout, scheduler=RunsConfig(repos={}, sandbox=None))
+        runs.prepare_store()
+        _queue_waiting_run(layout, runs, run_id)
+
+        def drive(_layout, _repo, claim, **_kwargs) -> None:
+            with sqlite3.connect(layout.database) as conn:
+                states = conn.execute("SELECT state FROM turns ORDER BY seq")
+                turns.append([str(row[0]) for row in states])
+                if len(turns) > 1:
+                    return
+                first.append(threading.current_thread())
+                conn.execute(
+                    "UPDATE runs SET state = 'interrupted', resumable = 1, "
+                    "snapshot_status = 'verified'"
+                )
+                conn.execute("UPDATE turns SET state = 'interrupted'")
+            for action in (Action.RESUME, Action.MESSAGE):
+                runs.queue_turn(
+                    run_id=run_id,
+                    action=action,
+                    prompt=f"SYNTHETIC-HOST-{action}",
+                    prompt_digest=digest_text(f"SYNTHETIC-HOST-{action}"),
+                    created_at="2026-01-01T00:00:03+00:00",
+                )
+            settled.set()
+            let_go.wait(timeout=20)
+
+        shutdown = daemon.Shutdown(60.0)
+        threads: dict[str, threading.Thread] = {}
+        polls = 0
+        while_held: list[int] = []
+
+        def sleep(_seconds: float) -> None:
+            nonlocal polls
+            polls += 1
+            assert settled.wait(timeout=20)
+            shutdown.requested = polls == 5
+
+        def live_runs(threads: dict[str, threading.Thread]) -> set[str]:
+            if polls == 2 and not let_go.is_set():
+                # Two passes met the queued run beside its live thread. That
+                # thread ends here, between a pass's claims and its settle of
+                # the runs whose thread has ended.
+                while_held.append(len(turns))
+                let_go.set()
+                first[0].join(timeout=20)
+            return listed(threads)
+
+        class Serving:
+            def serving(self) -> bool:
+                return True
+
+        listed = daemon.live_runs
+        monkeypatch.setattr(daemon, "live_runs", live_runs)
+        monkeypatch.setattr(daemon.time, "sleep", sleep)
+        monkeypatch.setattr(daemon, "_notify", lambda _: None)
+        monkeypatch.setattr(driver, "drive_claimed_run", drive)
+        daemon._claim_until_stopped(
+            layout,
+            runs,
+            RunsAudit(layout),
+            RunsConfig({}, None),
+            threads,
+            shutdown,
+            Serving(),
+        )
+        for thread in list(threads.values()):
+            thread.join(timeout=20)
+
+        assert while_held == [1], "a second thread started beside the first"
+        assert turns == [["queued"], ["interrupted", "queued", "queued"]]
+    finally:
+        let_go.set()
         layout.close()
 
 

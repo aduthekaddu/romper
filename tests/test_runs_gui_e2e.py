@@ -14,6 +14,7 @@ import os
 import secrets
 import signal
 import socket as socket_module
+import sqlite3
 import subprocess
 import time
 from dataclasses import replace
@@ -23,6 +24,7 @@ import pytest
 from conftest import CLI_TIMEOUT_SECONDS
 from test_display_reserve import Units
 from test_runs_core_e2e import LocalRunsEnv, _cli_payload, _run_git
+from test_runs_host_launch import _claim_loop
 from test_runs_host_layout import _host_layout, _host_logs_dir, _host_root
 from test_runs_sandbox_e2e import (
     REQUIRE_SANDBOX_ENV,
@@ -46,6 +48,7 @@ from romper.runs.driver import MonotonicClock
 from romper.runs.launcher import DisplayLease
 from romper.runs.layout import RunsLayout
 from romper.runs.store import RunStore
+from romper.runs.transitions import Action
 
 pytest_plugins = ["test_runs_core_e2e"]
 
@@ -772,6 +775,114 @@ def test_a_settled_run_keeps_its_display_until_its_worker_is_proved_gone(
     # The release is this run's own, as its settle's would have been, so the
     # audit's line for a display no run named is not written for it.
     assert _released(audit_log) == []
+
+
+def _resumed_gui_run(layout, runs, manager, *, live: bool) -> tuple[str, str, Path]:
+    """A run whose first turn had a screen and that a client has resumed since:
+    queued again, its row naming display 78 still. `live` says whether a
+    process is left in the scope of that first turn, which then holds the slot.
+    Answers the run, the display's unit and the scope's cgroup."""
+    from romper.runs import driver
+
+    run_id = _claimed_gui_run(layout, runs)
+    record = manager.reserve(kind=display_module.RUN_KIND)
+    runs.record_display(run_id=run_id, display=78, generation=record.generation)
+    manager.start_reserved(record)
+    turn_id = runs.read_active_run(run_id).turn_id
+    unit = f"romper-run-{run_id}-1.scope"
+    runs.mark_worktree_ready(run_id)
+    runs.record_scope_unit(run_id=run_id, turn_id=turn_id, unit=unit)
+    scope = layout.cgroup_root / "system.slice" / unit
+    scope.mkdir()
+    (scope / "cgroup.events").write_text(f"populated {int(live)}\nfrozen 0\n")
+    driver.fail_run(
+        runs, run_id, turn_id, "worker_failed", MonotonicClock(), worker_held=live
+    )
+    with sqlite3.connect(layout.database) as conn:
+        conn.execute("UPDATE runs SET state = 'interrupted', resumable = 1")
+    runs.queue_turn(
+        run_id=run_id,
+        action=Action.RESUME,
+        prompt=PROMPT,
+        prompt_digest=digest_text(PROMPT),
+        created_at=MonotonicClock().now(),
+    )
+    return run_id, record.unit, scope
+
+
+@pytest.mark.parametrize("by", ["a start", "a start with no listing", "a stop"])
+def test_a_resumed_run_keeps_the_display_its_last_worker_may_draw_on(
+    host_displays, by: str
+) -> None:
+    """A resume does not give away the screen of a worker still alive.
+
+    A resumed run is queued, and the turn it waits with has no scope and no
+    worker of its own. So a start and a stop that asked that turn about its
+    worker read that there was none, and stopped the display under the worker
+    the turn before it left. The row says the slot is held, and the pass that
+    proves that worker gone is what gives both back (entries 54 and 55).
+    """
+    from romper.runs import daemon
+
+    layout, runs, manager, _ = host_displays
+    run_id, unit, scope = _resumed_gui_run(layout, runs, manager, live=True)
+    if by == "a stop":
+        stop = daemon.Shutdown(60.0)
+        stop.deadline = time.monotonic() + 60.0
+        daemon.shut_down(layout, runs, RunsAudit(layout), {}, stop)
+    else:
+        unlisted = by == "a start with no listing"
+        scope.parent.chmod(0o300 if unlisted else 0o755)
+        try:
+            daemon.recover(layout, runs, RunsAudit(layout))
+        finally:
+            scope.parent.chmod(0o755)
+
+    assert manager.runner.units[unit] == "active"
+    assert _row(runs, run_id)[1] == 78
+    assert [held.run_id for held in runs.held_workers()] == [run_id]
+    assert runs.show_run(run_id)["state"] == "queued"
+
+    (scope / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    assert manager.runner.units[unit] == "inactive"
+    assert _row(runs, run_id) == (1, None, None)
+    assert runs.held_workers() == []
+
+
+@pytest.mark.parametrize("listed_at", ["the start", "the claim loop"])
+def test_a_resumed_run_whose_worker_is_gone_starts_with_no_display_left(
+    host_displays, monkeypatch, listed_at: str
+) -> None:
+    """The other half: a daemon killed before it released a run's display, and
+    a client that resumed the run since. Its worker is gone, so the display
+    goes back before the run is claimed, because a run whose row still names
+    one cannot be given another and would fail at its launch. A start that
+    could not list the scopes releases nothing, so the claim loop does it once
+    a listing reads."""
+    from romper.runs import daemon, driver
+
+    layout, runs, manager, _ = host_displays
+    run_id, unit, scope = _resumed_gui_run(layout, runs, manager, live=False)
+    unlisted = listed_at == "the claim loop"
+    scope.parent.chmod(0o300 if unlisted else 0o755)
+    try:
+        daemon.recover(layout, runs, RunsAudit(layout))
+    finally:
+        scope.parent.chmod(0o755)
+    assert (_row(runs, run_id)[1] == 78) is unlisted
+
+    _, loop = _claim_loop(layout, runs, monkeypatch)
+    at_launch = []
+
+    def drive(_layout, _repo, claim, **_kwargs) -> None:
+        at_launch.append((claim.run_id, _row(runs, run_id), manager.runner.units[unit]))
+
+    monkeypatch.setattr(driver, "drive_claimed_run", drive)
+    loop()
+
+    assert at_launch == [(run_id, (1, None, None), "inactive")]
 
 
 def test_a_turn_that_cannot_prove_its_worker_gone_keeps_its_display(
