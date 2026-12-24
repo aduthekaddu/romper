@@ -780,6 +780,8 @@ def test_a_run_starts_hermes_from_the_environment_its_installer_built(host):
         "no environment",
         "an environment outside the tree",
         "a way out of the tree",
+        "a path no file can have",
+        "a path no terminal can print",
         "an environment that is gone",
         "a record another account may write",
         "a linked record",
@@ -788,7 +790,8 @@ def test_a_run_starts_hermes_from_the_environment_its_installer_built(host):
 def test_a_tree_whose_record_names_no_usable_environment_is_not_ready(host, kind):
     """The record says which program a run starts, so one that is missing, that
     names something outside the tree, or that another account could write is a
-    tree no run may use (3E-DD-3)."""
+    tree no run may use (3E-DD-3). A refusal is one agent's: any other error here
+    ended the report of every agent (3E-EE-2)."""
     from romper.runs.adapters import hermes
 
     tree = build_runtime(host.root.joinpath(*hermes.RUNTIME_PARENT.parts[1:], VERSION))
@@ -808,6 +811,10 @@ def test_a_tree_whose_record_names_no_usable_environment_is_not_ready(host, kind
         _record(tree, "/usr")
     elif kind == "a way out of the tree":
         _record(tree, f"{inside}/../{VERSION}/{ENVIRONMENT}")
+    elif kind == "a path no file can have":
+        _record(tree, f"{inside}/{INSTALL}/\0")
+    elif kind == "a path no terminal can print":
+        _record(tree, f"{inside}/{INSTALL}/\ud800")
     elif kind == "an environment that is gone":
         _record(tree, f"{inside}/{INSTALL}/environments/other/venv")
     elif kind == "a record another account may write":

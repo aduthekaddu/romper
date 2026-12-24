@@ -42,9 +42,10 @@ RUNTIME_PARENT = RUNTIME_ROOT / "apps" / "hermes-run"
 # The one reason code this module reports: a run cannot tell a missing tree
 # from a tree it may not trust, and neither is a missing sign-in.
 RUNTIME_ABSENT = "runtime_absent"
-# The install script's record of a checkout's package environment, beside the
-# checkout, and the program inside that environment.
-RECORDS = "installs/*/facts.json"
+# Where the install script keeps its record of a checkout's package environment,
+# beside the checkout, and the program inside that environment.
+INSTALLS = "installs"
+RECORDS = "*/facts.json"
 PROGRAM = "bin/hermes"
 
 
@@ -107,13 +108,19 @@ def _require_own(layout: RunsLayout, path: Path, *, directory: bool) -> None:
 
 
 def _environment(record: Path, sandbox_tree: Path) -> PurePosixPath:
-    """The package environment this record names, relative to the tree."""
+    """The package environment this record names, relative to the tree. A path
+    with a character no terminal prints is none the install script makes, and
+    some of those characters no file system call takes."""
     try:
         recorded = json.loads(record.read_bytes())["packages"]["venv"]["environment"]
         environment = PurePosixPath(recorded).relative_to(sandbox_tree)
     except (OSError, ValueError, LookupError, TypeError, RecursionError):
         environment = None
-    if environment is None or ".." in environment.parts:
+    if (
+        environment is None
+        or ".." in environment.parts
+        or not str(environment).isprintable()
+    ):
         raise _absent(
             f"{record} names no package environment inside {sandbox_tree}, so "
             "remove that tree and run setup again to build it"
@@ -136,9 +143,9 @@ def runtime(layout: RunsLayout, recipe: catalog.Recipe) -> Runtime:
         raise ValueError(f"{recipe.id} names no checkout inside its install home")
     sandbox_tree = RUNTIME_PARENT / recipe.version
     tree = layout.host_path(sandbox_tree)
-    checkout = tree / source.checkout.removeprefix("~/")
-    _require_own(layout, checkout, directory=True)
-    records = sorted(checkout.parent.glob(RECORDS))
+    installs = (tree / source.checkout.removeprefix("~/")).with_name(INSTALLS)
+    _require_own(layout, installs, directory=True)
+    records = sorted(installs.glob(RECORDS))
     if len(records) != 1:
         raise _absent(
             f"the Hermes runtime at {tree} holds {len(records)} records of a "

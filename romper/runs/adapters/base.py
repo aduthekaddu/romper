@@ -94,6 +94,9 @@ class NdjsonFrames:
         ("interrupted", "interrupted"),
     )
     input: NdjsonInput | None = None
+    # The pointer and value that mark the session frame a turn opens with, for a
+    # worker whose other frames share its kind. Without it every one opens a turn.
+    opening: tuple[str, str] | None = None
     usage_mapper: (
         Callable[[], Callable[[dict[str, object]], usage.Advance | usage.Fault | None]]
         | None

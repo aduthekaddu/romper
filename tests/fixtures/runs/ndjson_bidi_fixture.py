@@ -52,14 +52,15 @@ def main():
                 return
             text = record(json.loads(line))
             emit("message", text="steer received")
-            if text == "answer this as a second turn":
+            if text.startswith("second turn"):
                 # What Claude Code does with a message it reads during its last
                 # model call: it ends the turn it was in, then opens another.
                 emit("done", outcome="completed")
                 emit("session", id="ndjson-bidi-session")
                 time.sleep(4)
                 emit("message", text="second answer")
-                emit("done", outcome="completed")
+                if text == "second turn":
+                    emit("done", outcome="completed")
                 return
 
 

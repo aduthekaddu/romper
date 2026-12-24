@@ -2779,17 +2779,22 @@ def unit_snapshot(host: Host, label: str) -> dict[str, object]:
     `unread=['unit_states']` on a host nothing had changed. A unit that stops
     is still a change, by its state or by losing its entry.
 
-    A unit on its way between two states is read again until it settles. The
-    timer of `romper-usage.service` runs it for a second every five minutes,
-    and a reading inside that second compared `activating` with `inactive` on
-    a host nothing had changed. A unit still on its way when the wait ends is
-    reported as it is."""
+    A unit its own timer starts is read again until it settles. The timer of
+    `romper-usage.service` runs it for a second every five minutes, and a
+    reading inside that second compared `activating` with `inactive` on a host
+    nothing had changed. One still on its way when the wait ends is reported as
+    it is, and so is any other unit at once: a service that keeps ending and
+    starting is `active` now and then, and waiting for that would hide it."""
     units = unit_digests(host, f"{label}-units")
     deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
     while True:
         loaded = unit_states(host, f"{label}-unit-states")
         states = {name: state for name, state in loaded.items() if name in units}
-        moving = UNSETTLED_STATES.intersection(states.values())
+        moving = any(
+            state in UNSETTLED_STATES
+            and f"{name.removesuffix('.service')}.timer" in units
+            for name, state in states.items()
+        )
         if not moving or time.monotonic() >= deadline:
             return {"units": units, "unit_states": states}
         time.sleep(1)

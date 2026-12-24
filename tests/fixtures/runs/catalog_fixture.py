@@ -104,6 +104,8 @@ def ndjson(row):
         emit(type="usage", total=3)
         emit(type="usage", total=5)
         emit(type="result", subtype="success")
+        # Not every system frame opens a turn.
+        emit(type="system", subtype="status", session_id=SESSION)
     elif row == "cli":
         assert Path(sys.argv[1]).read_text() == "catalog turn"
         emit(type="session", id=SESSION)
