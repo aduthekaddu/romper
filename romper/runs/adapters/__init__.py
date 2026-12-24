@@ -116,6 +116,10 @@ ADAPTERS = {
                 "stream-json",
                 # `-p` refuses stream-json output without it.
                 "--verbose",
+                # Nobody is there to ask, and Claude refuses what it would ask
+                # about. The sandbox is the boundary (decision 56).
+                "--permission-mode",
+                "bypassPermissions",
             ),
             input=NdjsonInput(
                 template='{"type":"user","message":{"role":"user","content":[{"type":"text"}]}}',
@@ -135,7 +139,9 @@ ADAPTERS = {
         gui=True,
         ledger_agent="grok",
         flags_verified=False,
-        acp_arguments=("agent", "stdio"),
+        # Without the option Grok asks before every command, and a refusal ends
+        # its turn as cancelled (decision 56).
+        acp_arguments=("agent", "--always-approve", "stdio"),
     ),
     "agy": AdapterSpec(
         key="agy",
