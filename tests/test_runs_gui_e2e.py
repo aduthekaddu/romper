@@ -1117,17 +1117,29 @@ def test_a_settled_run_s_row_names_its_display_until_the_start_stopped_it(
     assert runs.claim_run(run_id) is not None
 
 
-def test_a_start_forgets_a_display_whose_record_it_cannot_read(host_displays) -> None:
+@pytest.mark.parametrize("live", [False, True], ids=["its worker gone", "held"])
+def test_a_proof_pass_forgets_a_display_whose_record_it_cannot_read(
+    host_displays, live
+) -> None:
     """No stop of a display can be proved while its record cannot be read, so a
     row that went on naming one would keep a resumed run waiting for ever. The
-    start forgets it, and the number stays taken (entry 43)."""
+    pass that finds the worker gone forgets it, and the number stays taken
+    (entry 43). Only a start forgot it, before its claim loop had asked every
+    held row, so a run whose worker was proved gone later waited for the next
+    start (3E-Z-1)."""
     from romper.runs import daemon
 
     layout, runs, manager, _ = host_displays
-    run_id, unit, _ = _resumed_gui_run(layout, runs, manager, live=False)
+    run_id, unit, scope = _resumed_gui_run(layout, runs, manager, live=live)
     (manager.directory / "78.json").write_text("not a record\n", encoding="utf-8")
-
     daemon.recover(layout, runs, RunsAudit(layout))
+    if live:
+        assert _row(runs, run_id)[1] == 78, "its worker may still draw on it"
+        (scope / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+
+    daemon._release_proven_workers(
+        layout, runs, runs.read_daemon_work().held_workers, set()
+    )
 
     assert manager.runner.units[unit] == "active"
     assert _row(runs, run_id) == (1, None, None)
@@ -1190,34 +1202,6 @@ def test_a_locked_store_holds_the_display_pass_no_longer_than_its_budget(
     daemon._release_proven_workers(
         layout, runs, runs.read_daemon_work().held_workers, set()
     )
-    assert _row(runs, run_id) == (1, None, None)
-
-
-def test_a_locked_store_ends_a_start_that_cannot_forget_a_display(
-    host_displays, monkeypatch
-) -> None:
-    """No later pass asks for a display whose record cannot be read, so a
-    write of its row that fails ends the start, and the next one writes it.
-    It waits for the lock no longer than the pass may (3E-Y-2)."""
-    from romper.runs import daemon
-
-    layout, runs, manager, _ = host_displays
-    run_id, _, _ = _resumed_gui_run(layout, runs, manager, live=False)
-    (manager.directory / "78.json").write_text("not a record\n", encoding="utf-8")
-    monkeypatch.setattr(daemon, "WORKER_PROOF_PASS_SECONDS", 0.5)
-
-    with contextlib.closing(
-        sqlite3.connect(layout.database, isolation_level=None)
-    ) as other:
-        other.execute("BEGIN IMMEDIATE")
-        began = time.monotonic()
-        with pytest.raises(RunError) as refused:
-            daemon._release_unnamed_displays(layout, runs, RunsAudit(layout))
-        took = time.monotonic() - began
-    assert refused.value.code == "store_unavailable"
-    assert took < 2.0, f"the pass waited {took:.1f} s with a 0.5 s budget"
-
-    daemon._release_unnamed_displays(layout, runs, RunsAudit(layout))
     assert _row(runs, run_id) == (1, None, None)
 
 
