@@ -657,7 +657,12 @@ def test_a_display_stop_the_pass_cut_short_is_the_first_of_the_next_pass(
         cursor: str | None = None
         for _ in range(3):
             cursor = daemon._release_proven_workers(
-                layout, runs, runs.held_workers(), set(), start_at=cursor, seconds=0.25
+                layout,
+                runs,
+                runs.read_daemon_work().held_workers,
+                set(),
+                start_at=cursor,
+                seconds=0.25,
             )
 
         assert runs.named_displays() == {(81, "a" * 32)}

@@ -492,8 +492,9 @@ def _release_proven_workers(
     one stopped and wraps around, which visits every held row within one pass
     per row, and a row whose proof spends the budget is the row the next pass
     starts after rather than at. A row that began with less than the whole
-    budget and saw it run out proved nothing about how slow it is, so the next
-    pass starts at that row and gives it all of it.
+    budget and saw it run out proved nothing about how slow it is, or how slow
+    its display is to stop, so the next pass starts at that row and gives it
+    all of it.
 
     It refuses nothing: a read or a write that fails leaves the slot held,
     which is the safe side, and the next pass asks again (B9). The budget ends
@@ -512,9 +513,10 @@ def _release_proven_workers(
             return held.run_id
         try:
             if _worker_proven_gone(layout, held, live_workers, deadline=deadline):
-                _release_proven_display(runs, held, deadline)
+                shown = _release_proven_display(runs, held, deadline)
                 runs.release_held_worker(held.run_id, busy=store.busy_left(deadline))
-                continue
+                if shown:
+                    continue
         except (RunError, OSError):
             pass
         if index and time.monotonic() >= deadline:
@@ -542,14 +544,15 @@ def _from_cursor(
 
 def _release_proven_display(
     runs: store.RunStore, held: store.HeldWorker, deadline: float
-) -> None:
+) -> bool:
     """Release the display a settled run still names, now that its worker is
-    proven gone. A run that asked for no screen, or whose own release took,
-    names none, and a stop that does not take leaves the row naming exactly
-    the display to end for the next pass (entry 43)."""
+    proven gone, and answer whether the run names none any more. A run that
+    asked for no screen, or whose own release took, names none, and a stop that
+    does not take leaves the row naming exactly the display to end for the next
+    pass (entry 43)."""
     if held.display is None or held.display_generation is None:
-        return
-    driver.release_display(
+        return True
+    return driver.release_display(
         runs,
         run_id=held.run_id,
         number=held.display,
@@ -616,8 +619,11 @@ def _release_unnamed_displays(
     """Release every run display record no active run names.
 
     A run display belongs to a run a driver owns, so the display of a settled
-    row, and of one a client has resumed since, is forgotten first, and every
-    record no row names after that goes. A run's record is its lease, and it is
+    row, and of one a client has resumed since, goes as one no row names does.
+    Its row forgets it only once it has gone, and a row that still names one is
+    asked for again by every proof pass. A display no readable record names is
+    the exception: no stop of it can be proved, so its row forgets it here and
+    the run can go on (entry 43). A run's record is its lease, and it is
     written before the run's row names it (invariant 3), so a daemon killed
     between the two leaves a number that nothing else would ever release. Only
     a host daemon reserves run displays, and it runs this after its settle
@@ -630,29 +636,40 @@ def _release_unnamed_displays(
     start (B9).
 
     The pass has the budget of a proof pass, because a start and every claim
-    wait for it, and each stop gets what is left. systemd goes on with a stop
-    this gave up on. What the budget did not reach stays for the next start.
+    wait for it, and each stop gets an equal share of what is left, so one that
+    hangs leaves the ones after it their time. systemd goes on with a stop this
+    gave up on. What the budget did not reach stays for the next start.
     """
     if layout.mode is not RunsMode.HOST:
         return
-    runs.clear_settled_displays()
-    named = runs.named_displays()
+    settled = runs.settled_displays()
+    kept = runs.named_displays() - settled.keys()
     manager = driver.display_manager()
+    readable = _readable_run_displays(manager)
+    for (number, generation), run_id in settled.items():
+        if (number, generation) not in readable:
+            runs.clear_display(run_id=run_id, display=number, generation=generation)
+    orphans = [one for one in readable if one not in kept]
     deadline = time.monotonic() + WORKER_PROOF_PASS_SECONDS
-    for number, generation in _readable_run_displays(manager):
-        if time.monotonic() >= deadline:
+    for index, (number, generation) in enumerate(orphans):
+        began = time.monotonic()
+        if began >= deadline:
             return
-        if (number, generation) in named:
-            continue
         try:
             audit.record_display_release(display=number)
         except (OSError, ValueError):
             raise RunError(
                 "audit_unavailable", "audit log could not be written safely"
             ) from None
-        driver._stop_display(
-            manager, number=number, generation=generation, deadline=deadline
+        gone = driver._stop_display(
+            manager,
+            number=number,
+            generation=generation,
+            deadline=began + (deadline - began) / (len(orphans) - index),
         )
+        run_id = settled.get((number, generation))
+        if gone and run_id is not None:
+            runs.clear_display(run_id=run_id, display=number, generation=generation)
 
 
 def _settle_run(
@@ -1293,7 +1310,6 @@ def _claim_until_stopped(
             # is the pass that ends that hold once the worker has left. A
             # listing that could not be read proves nothing, so the pass waits
             # for the next one.
-            proof_due = time.monotonic() + WORKER_PROOF_SECONDS
             live_workers = _live_worker_runs(layout)
             if live_workers is not None:
                 if not counted:
@@ -1310,6 +1326,9 @@ def _claim_until_stopped(
                     live_workers,
                     start_at=proof_from,
                 )
+            # Counted from the end of the pass, so one that spent its budget
+            # is not due again before the loop has done its other work.
+            proof_due = time.monotonic() + WORKER_PROOF_SECONDS
         for run_id in work.queued_run_ids if counted else ():
             if shutdown.requested:
                 break

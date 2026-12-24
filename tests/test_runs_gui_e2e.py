@@ -1117,6 +1117,23 @@ def test_a_settled_run_s_row_names_its_display_until_the_start_stopped_it(
     assert runs.claim_run(run_id) is not None
 
 
+def test_a_start_forgets_a_display_whose_record_it_cannot_read(host_displays) -> None:
+    """No stop of a display can be proved while its record cannot be read, so a
+    row that went on naming one would keep a resumed run waiting for ever. The
+    start forgets it, and the number stays taken (entry 43)."""
+    from romper.runs import daemon
+
+    layout, runs, manager, _ = host_displays
+    run_id, unit, _ = _resumed_gui_run(layout, runs, manager, live=False)
+    (manager.directory / "78.json").write_text("not a record\n", encoding="utf-8")
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    assert manager.runner.units[unit] == "active"
+    assert _row(runs, run_id) == (1, None, None)
+    assert runs.claim_run(run_id) is not None
+
+
 @pytest.fixture
 def failed_launch(tmp_path, monkeypatch):
     """A claimed host run with a screen, and a call that drives it to a launch
