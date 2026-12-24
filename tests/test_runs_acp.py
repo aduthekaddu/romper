@@ -221,15 +221,19 @@ def test_acp_a_list_of_commands_is_no_sign_that_the_prompt_was_taken(
 
 def test_acp_an_answer_to_a_prompt_that_was_never_taken_completes_nothing(monkeypatch):
     """An agent that ended its turn with part of the prompt still in romper's
-    hands settled as completed (3E-QQ-1)."""
-    on_started = Mock()
+    hands settled as completed (3E-QQ-1). What it said meanwhile started the
+    turn and was stored as its output (3E-SS-1)."""
+    on_started, on_event = Mock(), Mock()
     with pytest.raises(RunError) as failure:
         _one_turn(
             monkeypatch,
             reply_at=1,
             reason="end_turn",
             on_started=on_started,
+            on_event=on_event,
+            after_the_prompt=(_text_of("test-session", "too early"),),
             prompt_taken=False,
         )
 
-    assert (failure.value.code, on_started.call_count) == ("worker_failed", 0)
+    assert failure.value.code == "worker_failed"
+    assert (on_started.call_count, on_event.call_count) == (0, 0)
