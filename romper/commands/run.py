@@ -773,6 +773,11 @@ def _run_artifacts(args: argparse.Namespace, layout: RunsLayout) -> int:
         return 0
     if not args.out.is_dir() or args.out.is_symlink():
         raise RunError("invalid_request", "--out must name an existing directory")
+    finished = [one for one in entries if one["state"] == artifacts.STATE_COMPLETE]
+    for one in finished:
+        target = args.out / artifacts.artifact_name(one["artifact_id"])
+        if os.path.lexists(target):
+            raise RunError("invalid_request", f"{target} is already there")
     written: list[str] = []
     for one in entries:
         assert isinstance(one, dict)
