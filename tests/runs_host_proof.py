@@ -2808,18 +2808,27 @@ def catalog_pin(key: str) -> dict[str, str]:
     }
 
 
+def signed_curl(token_file: str, path: str, options: str = "") -> str:
+    """The shell command that sends the run service one request signed with the
+    bearer in a root-only file on the host. curl reads the header from its
+    standard input, and `printf` is the shell's own, so the bearer is in no
+    process's arguments, which every account on the host can read."""
+    return (
+        f"printf 'Authorization: Bearer %s\\n' \"$(cat {shlex.quote(token_file)})\" | "
+        f"curl -sS -H @- {options} --unix-socket {RUN_SERVICE_SOCKET} "
+        f"http://localhost/v1{path}"
+    )
+
+
 def status_with_bearer(host: Host, label: str, token_file: str, path: str) -> str:
-    """The status code the run service answers one request with, signed with
-    the bearer in a root-only file on the host. The bearer is read on the host
-    and never printed, so neither this proof's output nor its evidence holds
-    one: the script carries the path and the answer carries the code."""
+    """The status code the run service answers one signed request with. The
+    bearer is read on the host and never printed, so neither this proof's
+    output nor its evidence holds one: the script carries the path and the
+    answer carries the code."""
+    request = signed_curl(token_file, path, "-o /dev/null -w '%{http_code}'")
     return host.sh(
         label,
-        "code=$(curl -sS -o /dev/null -w '%{http_code}' "
-        f"--unix-socket {RUN_SERVICE_SOCKET} "
-        f'-H "Authorization: Bearer $(cat {shlex.quote(token_file)})" '
-        f"http://localhost/v1{path}) || code=curl-failed\n"
-        'printf "%s\\n" "$code"\n',
+        f'code=$({request}) || code=curl-failed\nprintf "%s\\n" "$code"\n',
     ).strip()
 
 
@@ -2840,13 +2849,11 @@ def digest_with_bearer(
     returned. The bytes land in a root-only directory on the host, are hashed
     there and removed with it, so neither they nor the bearer reach this
     output or --out: what comes back is a status and a digest."""
+    request = signed_curl(token_file, path, "-o \"$work/bytes\" -w '%{http_code}'")
     text = host.sh(
         label,
         "work=$(mktemp -d)\n"
-        "code=$(curl -sS -o \"$work/bytes\" -w '%{http_code}' "
-        f"--unix-socket {RUN_SERVICE_SOCKET} "
-        f'-H "Authorization: Bearer $(cat {shlex.quote(token_file)})" '
-        f"http://localhost/v1{path}) || code=curl-failed\n"
+        f"code=$({request}) || code=curl-failed\n"
         'printf "%s\\n" "$code"\n'
         'if [ -s "$work/bytes" ]; then\n'
         '  sha256sum "$work/bytes" | cut -d" " -f1\n'
@@ -2862,13 +2869,7 @@ def digest_with_bearer(
 def answer_with_bearer(host: Host, label: str, token_file: str, path: str) -> object:
     """What the run service answers one signed request with. The body is kept
     under --out like every other answer; only the verdict reaches stdout."""
-    text = host.sh(
-        label,
-        "curl -sS "
-        f"--unix-socket {RUN_SERVICE_SOCKET} "
-        f'-H "Authorization: Bearer $(cat {shlex.quote(token_file)})" '
-        f"http://localhost/v1{path}\n",
-    )
+    text = host.sh(label, f"{signed_curl(token_file, path)}\n")
     try:
         return json.loads(text)
     except json.JSONDecodeError:
