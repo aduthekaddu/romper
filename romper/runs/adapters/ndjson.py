@@ -200,7 +200,7 @@ class NdjsonSession:
         cancel_outcome = TurnOutcome.INTERRUPTED
         writer = self.writer
         shape = frames.input
-        prompt_taken = False
+        prompt_taken = writer is None
         if writer is not None:
             assert shape is not None
 
@@ -247,7 +247,7 @@ class NdjsonSession:
                 _close_stream(stdin)
 
         def control_poll() -> bool:
-            nonlocal cancel_deadline, cancel_outcome
+            nonlocal cancel_deadline, cancel_outcome, exit_deadline
             if should_abandon is not None and should_abandon():
                 raise WorkerAbandoned()
             if check_egress is not None:
@@ -268,8 +268,14 @@ class NdjsonSession:
                 cancel_deadline = now + SIGNAL_INTERRUPT_GRACE_SECONDS
             if cancel_deadline is not None:
                 return now >= cancel_deadline
-            if exit_deadline is not None and now >= exit_deadline:
-                raise RunError("worker_timeout", "NDJSON worker did not exit")
+            # A worker is asked to exit by the end of its input, which waits for
+            # a steer on its way; until then the write's own deadline bounds it.
+            stdin = self.proc.stdin
+            if outcome is not None and (stdin is None or stdin.closed):
+                if exit_deadline is None:
+                    exit_deadline = now + SIGNAL_INTERRUPT_GRACE_SECONDS
+                elif now >= exit_deadline:
+                    raise RunError("worker_timeout", "NDJSON worker did not exit")
             if (
                 input_open
                 and steer_seq is not None
@@ -337,9 +343,9 @@ class NdjsonSession:
                             WORKER_PROTOCOL_ERROR, "worker reported an invalid outcome"
                         )
                     outcome = TurnOutcome(normalized)
+                    exit_deadline = None
                     input_open = False
                     write_input()
-                    exit_deadline = time.monotonic() + SIGNAL_INTERRUPT_GRACE_SECONDS
                 event = event_map.get(kind)
                 if event is not None:
                     payload = {
@@ -364,6 +370,10 @@ class NdjsonSession:
             if rc != 0:
                 raise RunError(
                     "worker_failed", "NDJSON worker exited with an error"
+                ) from None
+            if not prompt_taken:
+                raise RunError(
+                    "worker_failed", "NDJSON worker never took its prompt"
                 ) from None
             if outcome is TurnOutcome.FAILED:
                 # A failed turn settles with the code of its failure, and the
