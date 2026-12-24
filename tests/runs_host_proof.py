@@ -3608,15 +3608,17 @@ def read_json(host: Host, label: str, path: str) -> object:
 
 
 def desktop_state(host: Host, label: str) -> dict[str, object]:
-    """What the desktop's own display looks like now: its record, its socket
-    and its unit. A run may change none of the three."""
+    """What the desktop's own display looks like now: its socket, its unit's
+    state and which start of that unit it is, so a desktop that was restarted
+    is a change as well. A run may change none of the three. There is no record
+    to read: `romper start` owns display 77, and the allocator that writes the
+    records never hands it out."""
     socket = f"{X11_SOCKETS}/X{DESKTOP_DISPLAY}"
+    unit = "romper-desktop.service"
     return {
-        "record": read_json(
-            host, f"{label}-record", f"{DISPLAY_RECORDS}/{DESKTOP_DISPLAY}.json"
-        ),
         "socket": owners(host, f"{label}-socket", [socket]).get(socket),
-        "unit": unit_state(host, f"{label}-unit", "romper-desktop.service"),
+        "unit": unit_state(host, f"{label}-unit", unit),
+        "invocation": unit_property(host, f"{label}-invocation", unit, "InvocationID"),
     }
 
 
