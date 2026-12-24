@@ -367,7 +367,8 @@ burst of runs, one run's private screen and the file its turn left, and a
 daemon restart with live runs. It drives the bundled fixture, so it needs no
 vendor install, and it takes the real-adapter steps only for the agent
 `ROMPER_RUNS_REAL_ADAPTER` names. The host it runs on needs
-`[runs] max_concurrent = 2` and `[runs.gui] enabled = true`; a claim that host
+`[runs] max_concurrent = 2`, `[runs.gui] enabled = true` and the default limit
+of one run for each agent on the bundled fixture; a claim that host
 cannot answer prints `BLOCKED`, and a run with one blocked check and no failure
 exits 2 and calls the verdict inconclusive. The burst's limit claim is counted
 from the store's own times once every run of the burst has settled. A claim
