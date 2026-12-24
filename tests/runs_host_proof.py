@@ -3947,7 +3947,7 @@ def check_3e_artifacts(
 # reports every one of them BLOCKED rather than a restart it did not order.
 RECOVERY_CLAIMS = (
     "9: a restart settles every live run interrupted",
-    "9: the recorder unit is gone and its artifact row is failed",
+    "9: the recorder unit is gone and its artifact row has settled",
     "9: the restart released the GUI run's display and no other",
     "9: the desktop's own display is untouched by the restart",
     "9: every interrupted run resumes and its new turn runs and ends",
@@ -3990,12 +3990,27 @@ def wait_turn_end(host: Host, label: str, run_id: str) -> list[dict[str, object]
         time.sleep(2)
 
 
+def settled_recording_verdict(rows: list[dict[str, object]]) -> tuple[bool, str]:
+    """9. What a restart leaves of the recording it cut. A daemon that is asked
+    to stop ends each turn itself, and that turn's teardown stops the recorder
+    and reads the file, so the row is `complete` with the bytes it counted. A
+    daemon that died first leaves the row to the next start, which fails it. A
+    row still `recording` is one nothing settled."""
+    last = rows[-1] if rows else {}
+    state = last.get("state")
+    counted = isinstance(last.get("bytes"), int) and int(str(last["bytes"])) > 0
+    passed = state == "failed" or (
+        state == "complete" and counted and bool(last.get("sha256"))
+    )
+    return passed, f"rows={len(rows)} artifact={state!r} counted={counted}"
+
+
 def check_3e_recovery(
     proof: Proof, fixtures: list[str], *, restart_allowed: bool
 ) -> None:
     """9. A daemon restart with two runs live, one of them with a screen. Both
     settle interrupted with a snapshot git itself verifies, both scopes are
-    gone, the recorder unit is gone with its artifact row failed, the display
+    gone, the recorder unit is gone with its artifact row settled, the display
     the GUI run held is released, the desktop's display is untouched, and each
     run's resume runs a turn.
 
@@ -4095,12 +4110,10 @@ def check_3e_recovery(
             else []
         )
         recorder: dict[str, str] = {}
-        artifact_state = "none"
         if recorders:
             recorder = unit_drain(
                 host, "3e-recovery-recorder", str(recorders[-1].get("unit") or "")
             )
-            artifact_state = str(recorders[-1].get("state"))
         settled_ok, recovered = recovery_verdict(states, live, snapshots)
         proof.check(RECOVERY_CLAIMS[0], settled_ok, f"{recovered} {RESTART_CONSENT}")
         if screenless is not None:
@@ -4112,13 +4125,11 @@ def check_3e_recovery(
             # The recorder is read for a drain like a run's scope: an artifact
             # row that named no unit, and a unit that is still being
             # signalled, are each a recorder nothing proved gone.
+            row_settled, shown = settled_recording_verdict(recorders)
             proof.check(
                 RECOVERY_CLAIMS[1],
-                bool(recorders)
-                and drain_state(recorder) == DRAINED
-                and artifact_state == "failed",
-                f"rows={len(recorders)} recorder={drain_state(recorder)} "
-                f"{recorder} artifact={artifact_state!r}",
+                row_settled and drain_state(recorder) == DRAINED,
+                f"{shown} recorder={drain_state(recorder)} {recorder}",
             )
             if isinstance(display, int):
                 proof.check(
