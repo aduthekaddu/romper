@@ -31,9 +31,11 @@ from test_runs_usage_e2e import (
 )
 
 from romper import apps, catalog
-from romper.runs.adapters import ADAPTERS
+from romper.runs import AgentConfig, RunError
+from romper.runs.adapters import ADAPTERS, LaunchContext, adapter_for
 from romper.runs.adapters.hermes import RUNTIME_PARENT, runtime
 from romper.runs.layout import RunsLayout, RunsMode
+from romper.runs.readiness import PinnedBinary
 
 pytest_plugins = ["test_runs_core_e2e", "test_runs_egress_e2e"]
 
@@ -217,6 +219,37 @@ def test_a_row_without_a_credential_channel_is_not_ready(
     assert (result.returncode, payload.get("error")) == (1, "agent_not_ready")
     assert "credential_channel_absent" in payload["message"]
     assert _read_table_rows(env.state_dir / "runs.sqlite3", "runs") == []
+
+
+@pytest.mark.parametrize("row", ["claude", "grok"])
+def test_a_row_that_acts_without_asking_starts_nothing_outside_the_sandbox(
+    row, tmp_path
+):
+    """These two run commands with nobody asked (decision 56), and the sandbox
+    is the only thing around them."""
+    root = tmp_path / "local-root"
+    root.mkdir(mode=0o700)
+    program = tmp_path / "worker"
+    program.write_text("#!/bin/true\n")
+    program.chmod(0o700)
+    digest = hashlib.sha256(program.read_bytes()).hexdigest()
+    started = []
+    with closing(RunsLayout.local(root)) as layout:
+        context = LaunchContext(
+            layout=layout,
+            worktree=tmp_path,
+            home_dir=tmp_path,
+            lock_fd=-1,
+            sandbox=None,
+            pinned=PinnedBinary(program, digest, None),
+            thread_id=None,
+            display=None,
+            settings=AgentConfig(row, row),
+            on_spawn=started.append,
+        )
+        with pytest.raises(RunError) as refusal:
+            adapter_for(ADAPTERS[row]).session(ADAPTERS[row], context)
+    assert (refusal.value.code, started) == ("sandbox_unavailable", [])
 
 
 def test_usage_none_writes_no_outbox_row_and_leaves_the_ledger_empty(

@@ -43,7 +43,8 @@ def credential_locations(row, pid):
 
 
 def acp(row):
-    assert sys.argv[1:] == (["agent", "stdio"] if row == "grok" else ["acp"])
+    grok = ["agent", "--always-approve", "stdio"]
+    assert sys.argv[1:] == (grok if row == "grok" else ["acp"])
     initialize = json.loads(sys.stdin.readline())
     assert initialize["method"] == "initialize"
     rpc(initialize, protocolVersion=1)
@@ -79,6 +80,8 @@ def ndjson(row):
             "--input-format",
             "stream-json",
             "--verbose",
+            "--permission-mode",
+            "bypassPermissions",
         ],
         "cursor-agent": [
             "-p",
