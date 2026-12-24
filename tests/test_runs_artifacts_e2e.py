@@ -1510,9 +1510,10 @@ def _plant_artifact(
                 finished_at=MonotonicClock().now(),
                 event=None,
             )
-        listed = runs.list_artifacts(run_id)
-        assert len(listed) == 1, listed
-        return {**listed[0], "name": name, "body": body}
+        [listed] = [
+            one for one in runs.list_artifacts(run_id) if one["artifact_id"] == ident
+        ]
+        return {**listed, "name": name, "body": body}
     finally:
         layout.close()
 
@@ -1693,6 +1694,40 @@ def test_the_cli_lists_a_run_s_artifacts_and_writes_the_bytes_out(
     assert again.returncode == 1, again.stdout
     assert json.loads(again.stdout)["error"] == "invalid_request", again.stdout
     assert (out / name).read_bytes() == planted["body"]
+
+
+def test_an_export_that_meets_one_taken_name_writes_nothing(
+    rest, tmp_path: Path
+) -> None:
+    """`--out` refuses before it writes. A run leaves one recording per turn,
+    and a name already taken by the second one refused only after the first had
+    been copied out (3E-U-1)."""
+    from test_runs_resume_e2e import _completed_run
+
+    run_id = str(_completed_run(rest.env, "SYNTHETIC-ARTIFACT-EXPORT")["run_id"])
+    for _ in range(2):
+        _plant_artifact(rest.env, run_id, state=artifacts.STATE_COMPLETE)
+    second = rest.cli_json("artifacts", run_id)["artifacts"][1]
+    out = tmp_path / "out"
+    out.mkdir()
+    taken = out / f"{second['artifact_id']}.mp4"
+    taken.write_bytes(b"SYNTHETIC-EARLIER-COPY")
+
+    refused = rest.env.run_cli(
+        "run",
+        "artifacts",
+        run_id,
+        "--out",
+        str(out),
+        "--local-root",
+        str(rest.env.local_root),
+        "--json",
+    )
+
+    assert refused.returncode == 1, refused.stdout
+    assert json.loads(refused.stdout)["error"] == "invalid_request", refused.stdout
+    assert list(out.iterdir()) == [taken]
+    assert taken.read_bytes() == b"SYNTHETIC-EARLIER-COPY"
 
 
 def test_the_mcp_tool_answers_the_same_artifacts_as_the_route(rest) -> None:

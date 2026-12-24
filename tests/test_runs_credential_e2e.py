@@ -301,6 +301,36 @@ def test_credential_refuses_a_linked_or_open_secrets_dir(
     assert not _credential_path(root).exists()
 
 
+def test_a_credential_outlives_its_agents_table_and_can_still_be_cleared(
+    tmp_path: Path,
+) -> None:
+    """An operator who takes an agent out of the settings can still see and
+    clear the credential the host keeps for it. Both commands asked the
+    settings first and refused, which left a stored login that no command
+    could remove (3E-U-2). A new one still needs the table, because only the
+    table says how that agent is given it."""
+    root = _credential_root(tmp_path)
+    settings = root / "etc" / "romper" / "romper.toml"
+    settings.write_text('[runs.agents.claude]\nworker = "claude"\n', "utf-8")
+    settings.chmod(0o600)
+    login = json.dumps({"token": SYNTHETIC_KEY})
+    stored = _run_credential(root, "set", "claude", "--json", stdin=f"{login}\n")
+    assert _payload(stored) == {"agent": "claude", "credential": "account"}
+
+    settings.write_text("[runs]\n", "utf-8")
+
+    refused = _run_credential(root, "set", "claude", "--json", stdin=f"{login}\n")
+    assert _payload(refused)["error"] == "unknown_agent"
+    kept = _run_credential(root, "status", "claude", "--json")
+    assert _payload(kept) == {"agent": "claude", "credential": "account"}
+    cleared = _run_credential(root, "clear", "claude", "--json")
+    assert _payload(cleared) == {"agent": "claude", "credential": "absent"}
+    [path] = _secrets_dir(root).glob("claude*")
+    assert SYNTHETIC_KEY not in path.read_text("utf-8")
+    after = _run_credential(root, "status", "claude", "--json")
+    assert _payload(after) == {"agent": "claude", "credential": "absent"}
+
+
 def test_credential_refuses_an_unknown_agent(tmp_path: Path) -> None:
     root = _credential_root(tmp_path)
 
