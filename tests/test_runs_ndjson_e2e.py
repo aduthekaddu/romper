@@ -368,7 +368,13 @@ def test_a_long_steer_is_written_whole_after_the_first_result(bidi_env, run_daem
     ]
 
 
-def _direct_turn(script: str, prompt: str, steers: list[str], written: list[int]):
+def _direct_turn(
+    script: str,
+    prompt: str,
+    steers: list[str],
+    written: list[int],
+    transport: Transport = Transport.NDJSON_BIDI,
+):
     """One turn of a worker with no sandbox around it, whose parent would keep
     the worker's input open. A steer waits for the first frame."""
     worker = subprocess.Popen(
@@ -384,7 +390,7 @@ def _direct_turn(script: str, prompt: str, steers: list[str], written: list[int]
     )
     spec = replace(
         ADAPTERS["cli"],
-        transport=Transport.NDJSON_BIDI,
+        transport=transport,
         ndjson=replace(
             ADAPTERS["cli"].ndjson,
             input=NdjsonInput(template='{"type":"user"}', text="/text"),
@@ -454,6 +460,22 @@ def test_a_worker_that_never_took_its_prompt_completes_nothing(leave_input):
             [],
         )
     assert failure.value.code == "worker_failed"
+
+
+def test_a_one_shot_worker_that_names_its_session_last_has_completed():
+    """Nothing can be sent to a one-shot worker, so a session frame after its
+    result opens no turn. It took the result back, and the run failed
+    (3E-JJ-1)."""
+    outcome = _direct_turn(
+        "emit(type='session', id='one')\n"
+        "emit(type='done', outcome='completed')\n"
+        "emit(type='session', id='one')\n",
+        "go",
+        [],
+        [],
+        Transport.NDJSON_ONESHOT,
+    )
+    assert outcome is TurnOutcome.COMPLETED
 
 
 def test_a_worker_that_only_repeats_its_result_is_not_waited_for():
