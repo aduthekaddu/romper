@@ -363,7 +363,9 @@ class NdjsonSession:
                     payload = {
                         key: _pointer(frame, pointer) for key, pointer in event.fields
                     }
-                    on_event(event.event, payload)
+                    # A tool call of Claude's is a message with no text in it.
+                    if all(isinstance(value, str) for value in payload.values()):
+                        on_event(event.event, payload)
                 if usage_mapper is not None:
                     reported = usage_mapper(frame)
                     if reported is not None:

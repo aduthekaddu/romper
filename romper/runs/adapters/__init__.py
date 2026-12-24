@@ -105,7 +105,6 @@ ADAPTERS = {
         credential=BoundData(Path(HOME_MOUNT) / ".claude/.credentials.json"),
         gui=True,
         ledger_agent="claude",
-        flags_verified=False,
         ndjson=replace(
             STREAM_JSON_FRAMES,
             arguments=(
@@ -191,7 +190,6 @@ ADAPTERS = {
         credential=BoundData(Path(HOME_MOUNT) / ".local/share/opencode/auth.json"),
         gui=True,
         ledger_agent="opencode",
-        flags_verified=False,
         ndjson=NdjsonFrames(
             kind="/type",
             session=("step_start", "/sessionID"),
@@ -221,7 +219,6 @@ ADAPTERS = {
         ),
         gui=True,
         ledger_agent="hermes",
-        flags_verified=False,
         ndjson=NdjsonFrames(
             kind="/type",
             session=("system", "/session_id"),
