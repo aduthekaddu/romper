@@ -2588,7 +2588,8 @@ shown = subprocess.run(
     check=False,
 )
 out = {}
-for line in shown.stdout.splitlines():
+# A listing that ended badly may be cut short, and names nothing here.
+for line in shown.stdout.splitlines() if shown.returncode == 0 else []:
     fields = line.split()
     if len(fields) >= 3:
         out[fields[0]] = fields[2]
