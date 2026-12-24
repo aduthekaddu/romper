@@ -16,6 +16,8 @@ The run sandbox tests in `tests/test_runs_sandbox_e2e.py` and `tests/test_runs_p
 
 The run egress tests in `tests/test_runs_egress_e2e.py` need that bubblewrap and, beside it, the egress helper `slirp4netns`: a sandboxed worker has its own network namespace, so a helper in the host namespace is its only way out. Without the helper they skip by name. CI installs the package and sets `ROMPER_REQUIRE_EGRESS=1`, which makes them fail instead of skip. To run them yourself, install `slirp4netns`; they use it at `/usr/bin/slirp4netns`, the path a romper host installs it at and the one path Ubuntu's own AppArmor profile grants the user namespaces it needs. A machine that keeps it elsewhere names that path in `ROMPER_TEST_EGRESS`. A local root asks for the same way out in its own config: `[runs.sandbox] egress` names the helper, and `resolver` the one address each worker's `/etc/resolv.conf` is rendered from. A host takes both from its egress plan instead.
 
+The screen and recorder tests in `tests/test_runs_gui_e2e.py` and `tests/test_runs_artifacts_e2e.py` use `Xvfb`, `xauth`, `xdpyinfo`, `ffmpeg` and `ffprobe`. On Ubuntu, install `xvfb`, `xauth`, `x11-utils` and `ffmpeg`. CI installs these packages and stops if a tool is missing. On your own machine, a test whose tool is missing skips by name.
+
 `make public-check` is the extra gate before this repository is made public. It runs `make check`, then fails on a commit whose author or committer email is not a GitHub noreply address, and on a public IP address or personal email anywhere in the history. A merge commit it cannot read from GitHub also fails it, unless its full SHA is listed in `scripts/purged-commits.txt` after GitHub Support purged it. It needs `gh` signed in.
 
 ## While you change the tree

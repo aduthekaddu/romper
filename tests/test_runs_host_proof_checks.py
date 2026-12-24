@@ -3040,9 +3040,10 @@ def test_the_unit_snapshot_of_a_real_host_leaves_no_field_unread() -> None:
     names = snapshot["units"]
     states = snapshot["unit_states"]
     assert isinstance(names, dict) and isinstance(states, dict)
-    # The directory really does hold the kinds the fix is about, so this is
-    # not a test that passes because there was nothing to trip over.
-    assert any("@." in name for name in names)
+    # The directory really does hold names systemd lists no loaded unit for,
+    # so this is not a test that passes because there was nothing to trip
+    # over. Every systemd host has the `.wants` directories and the enablements
+    # in them. A template is only on some, and `unit_directory` above has one.
     assert any(name.endswith(".wants") for name in names)
     assert any("/" in name for name in names)
     assert set(states) < set(names)
