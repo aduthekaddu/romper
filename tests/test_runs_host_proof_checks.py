@@ -143,6 +143,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
+from test_runs_hermes_runtime_install import build_runtime
 
 from romper import catalog
 from romper.record import Recorder, Recording
@@ -3753,28 +3754,35 @@ def measured_hermes(
     root.mkdir(mode=0o700)
     layout = RunsLayout.local(root)
     request.addfinalizer(layout.close)
-    built = hermes.runtime(layout, pinned).binary
-    monkeypatch.setattr(
-        "runs_host_proof.HERMES_RUNTIME_PARENT",
-        str(layout.host_path(Path(HERMES_RUNTIME_PARENT))),
-    )
     ran = tmp_path / "ran"
     ran.touch()
+    # Hermes run from its package environment knows its version only when it is
+    # told where its checkout is, and like every CLI it writes into its home.
+    tree = build_runtime(
+        layout.host_path(Path(HERMES_RUNTIME_PARENT)) / pinned.version,
+        f"""#!/bin/sh
+echo "$0" >> {ran}
+mkdir -p "$HOME/.hermes"
+[ -d "$HERMES_INSTALL_ROOT" ] || {{ echo hermes vunknown; exit; }}
+echo hermes {pinned.version}
+""".encode(),
+    )
+    built = hermes.runtime(layout, pinned).binary
+    monkeypatch.setattr("runs_host_proof.HERMES_RUNTIME_PARENT", str(tree.parent))
     desktop = tmp_path / "bin" / "hermes"
-    for path, version in ((built, pinned.version), (desktop, "0.0.1")):
-        path.parent.mkdir(parents=True)
-        path.write_text(
-            f"#!/bin/sh\necho {path} >> {ran}\necho hermes {version}\n",
-            encoding="utf-8",
-        )
-        path.chmod(0o755)
+    desktop.parent.mkdir()
+    desktop.write_text(f'#!/bin/sh\necho "$0" >> {ran}\necho hermes 0.0.1\n')
+    desktop.chmod(0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", f"{desktop.parent}:{os.environ['PATH']}")
     listed = codex_listed("none", version=pinned.version)
     listed["agents"][0].update(agent="hermes", worker="hermes")
 
     class Measured(ShellHost):
         def _run(self, label: str, interpreter: str, script: str) -> str:
-            if label == "3e-measure-hermes":
+            if label in ("3e-measure-hermes", "3e-hermes-environment"):
                 return super()._run(label, interpreter, script)
             return cli_answer({"error": "daemon_unavailable"}, 1)
 
@@ -3787,6 +3795,7 @@ def measured_hermes(
             "run's" if line == str(built) else "desktop's"
             for line in ran.read_text(encoding="utf-8").splitlines()
         }
+        assert list(home.iterdir()) == [], "the measurement wrote into root's home"
         return results["3: hermes on this host is the build the catalog pins"], named
 
     return drive
@@ -3796,7 +3805,8 @@ def test_step_3_measures_the_hermes_a_run_launches(measured_hermes) -> None:
     """The proof runs as root, and the `hermes` on the PATH is the desktop's,
     a file the desktop account may write. A run launches the root-owned tree
     setup built, so that is the program step 3 asks for its version, and the
-    other one never runs (3E-V-17)."""
+    other one never runs (3E-V-17). Every CLI writes into the home it is given,
+    so it is given one that goes when the measurement ends (3E-DD-6)."""
     assert measured_hermes(0o755) == (PASS, {"run's"})
 
 
