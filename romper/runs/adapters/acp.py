@@ -434,11 +434,18 @@ class AcpSession:
                 if reason == "cancelled":
                     mark_started()
                     return cancel_outcome
+                ended = reason in (
+                    "end_turn",
+                    "max_tokens",
+                    "max_turn_requests",
+                    "refusal",
+                )
+                if ended:
+                    mark_started()
                 if cancel_deadline is not None:
                     # Only the cancelled stop reason acknowledges a cancellation.
                     continue
-                if reason in ("end_turn", "max_tokens", "max_turn_requests", "refusal"):
-                    mark_started()
+                if ended:
                     return TurnOutcome.COMPLETED
                 raise RunError(
                     WORKER_PROTOCOL_ERROR, "ACP worker reported an invalid stop reason"
