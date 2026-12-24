@@ -491,7 +491,9 @@ def _release_proven_workers(
     row's slot for as long as it stays slow. So each pass starts where the last
     one stopped and wraps around, which visits every held row within one pass
     per row, and a row whose proof spends the budget is the row the next pass
-    starts after rather than at.
+    starts after rather than at. A row that began with less than the whole
+    budget and saw it run out proved nothing about how slow it is, so the next
+    pass starts at that row and gives it all of it.
 
     It refuses nothing: a read or a write that fails leaves the slot held,
     which is the safe side, and the next pass asks again (B9). The budget ends
@@ -505,16 +507,18 @@ def _release_proven_workers(
     next pass writes it.
     """
     deadline = time.monotonic() + seconds
-    for held in _from_cursor(held_workers, start_at):
+    for index, held in enumerate(_from_cursor(held_workers, start_at)):
         if time.monotonic() >= deadline:
             return held.run_id
         try:
-            if not _worker_proven_gone(layout, held, live_workers, deadline=deadline):
+            if _worker_proven_gone(layout, held, live_workers, deadline=deadline):
+                _release_proven_display(runs, held, deadline)
+                runs.release_held_worker(held.run_id, busy=store.busy_left(deadline))
                 continue
-            _release_proven_display(runs, held, deadline)
-            runs.release_held_worker(held.run_id, busy=store.busy_left(deadline))
         except (RunError, OSError):
-            continue
+            pass
+        if index and time.monotonic() >= deadline:
+            return held.run_id
     return None
 
 
