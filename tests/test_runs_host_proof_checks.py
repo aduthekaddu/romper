@@ -2257,6 +2257,16 @@ def test_slot_overlap_counts_a_slot_from_its_claim_to_its_last_turn() -> None:
     }
     twice = burst_spans(theirs={"state": "completed", "turns": [first, resumed]})
     assert slot_overlap(twice, mine, {})[0] == 2
+    # A resume that was stopped while it waited took no slot, and its end says
+    # nothing of when the first claim gave its own back.
+    waited = resumed | {
+        "state": "stopped",
+        "claimed_at": None,
+        "finished_at": "2026-12-12T10:00:05+00:00",
+        "launched": 0,
+    }
+    stopped = burst_spans(theirs={"state": "stopped", "turns": [first, waited]})
+    assert slot_overlap(stopped, mine, {})[0] == 2
 
 
 # A run that failed long before the burst. A failed row may have settled with
