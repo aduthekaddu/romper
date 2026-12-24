@@ -45,7 +45,7 @@ from romper.runs.adapters import (
     WorkerAbandoned,
     WorkerSession,
     adapter_for,
-    end_reaped_group,
+    group_gone,
 )
 from romper.runs.layout import HOME, WORKTREE, RunsLayout, RunsMode
 from romper.runs.transitions import RunState, Snapshot, TurnOutcome
@@ -428,10 +428,10 @@ def drain_scope(
     A local worker runs in a process group and has no scope, so its group is
     the only proof a local root has: a leader the teardown's reap has not
     collected is a process that may still write, and so is anything the
-    leader left in its group. The rest of the group is ended here, because a
-    leader that was collected before the teardown signalled its group left
-    that group unsignalled. A group that will not empty keeps the run's slot,
-    and the release pass frees it by the run's worker lock. A sandboxed local
+    leader left in its group. The session signalled that group while its
+    leader was unreaped, so this only waits for it to empty. A group that does
+    not keeps the run's slot, and the release pass frees it by the run's
+    worker lock. A sandboxed local
     worker's own processes are in bubblewrap's pid namespace, which ends with
     bubblewrap, the leader. A turn that never launched holds no handle and
     proves what it always did.
@@ -441,7 +441,7 @@ def drain_scope(
             return None
         if handle.poll() is None:
             return "the local worker's own process was not reaped"
-        if not end_reaped_group(handle, SCOPE_GRACE_SECONDS):
+        if not group_gone(handle, SCOPE_GRACE_SECONDS):
             return "a process of the local worker's group is still running"
         return None
     result = scopes.stop(

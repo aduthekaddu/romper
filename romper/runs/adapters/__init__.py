@@ -29,7 +29,7 @@ from romper.runs.adapters.base import (
     WorkerSession as WorkerSession,
 )
 from romper.runs.adapters.base import (
-    end_reaped_group as end_reaped_group,
+    group_gone as group_gone,
 )
 from romper.runs.layout import HOME_MOUNT
 

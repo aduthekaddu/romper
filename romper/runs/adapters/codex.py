@@ -31,6 +31,7 @@ from romper.runs.adapters.base import (
     ProbeContext,
     ProbeResult,
     WorkerAbandoned,
+    leader_exit,
     signal_group,
 )
 from romper.runs.adapters.stdio import (
@@ -540,7 +541,7 @@ class CodexSession:
     def verify_exited(self) -> None:
         if self.escalated:
             return
-        if not self._verified_exit or self.proc.poll() != 0:
+        if not self._verified_exit:
             raise RunError(
                 "worker_failed",
                 "codex fixture did not exit cleanly before snapshot",
@@ -565,7 +566,7 @@ class CodexSession:
                 pass
         remaining = max(0.2, deadline - time.monotonic())
         try:
-            rc = self.proc.wait(timeout=remaining)
+            rc = leader_exit(self.proc, remaining)
         except subprocess.TimeoutExpired:
             raise RunError(
                 "worker_timeout", "codex fixture did not exit in time"
