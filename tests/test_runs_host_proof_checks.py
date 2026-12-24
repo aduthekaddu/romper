@@ -14,6 +14,7 @@ import socket
 import sqlite3
 import tempfile
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Thread
@@ -30,6 +31,7 @@ from runs_host_proof import (
     FAIL,
     GLOBAL_LIMIT,
     HERMES_RUNTIME_PARENT,
+    HOLDING,
     INTERRUPT_CLAIMS,
     LIVE,
     LOCK_TAKEN,
@@ -44,7 +46,6 @@ from runs_host_proof import (
     RUN_DISPLAY_TEMPLATE,
     RUN_PUBLISHED_PORT,
     RUN_RESERVED_PORT,
-    RUN_ROW_SQL,
     RUN_SERVE_TARGET,
     RUN_STORE_VERSION,
     RUNS_DIR,
@@ -62,10 +63,12 @@ from runs_host_proof import (
     Host,
     HostError,
     Proof,
+    SlotHold,
     adapter_blocked_reason,
     agent_limit_verdict,
     agent_rows_verdict,
     agents_privacy_verdict,
+    answer_with_bearer,
     artifact_bytes_verdict,
     artifact_file_verdict,
     artifacts_dir_verdict,
@@ -76,6 +79,7 @@ from runs_host_proof import (
     check_restart_and_crash,
     check_slice3e,
     control_choice,
+    digest_with_bearer,
     display_record_verdict,
     display_released_verdict,
     distinct_workspaces_verdict,
@@ -90,6 +94,8 @@ from runs_host_proof import (
     main,
     measured_version,
     new_listeners,
+    no_survivor,
+    owners,
     packages_verdict,
     peak_verdict,
     preserved_verdict,
@@ -99,12 +105,17 @@ from runs_host_proof import (
     refusal_verdict,
     restart_refusal,
     resume_verdict,
+    run_rows,
+    run_tree_paths,
+    run_tree_verdict,
     runtime_tree_verdict,
     same_rows_verdict,
     serve_record_verdict,
     service_listener_verdict,
+    slot_holds,
     slot_overlap,
     split_cli_output,
+    status_with_bearer,
     steer_verdict,
     stop_verdict,
     unit_digests,
@@ -122,6 +133,9 @@ from runs_host_proof import (
     web_page,
 )
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
 from romper.record import Recorder, Recording
 from romper.runs import AgentConfig, RunsConfig
@@ -1238,25 +1252,31 @@ def curl_host(out: Path, path: Path) -> LocalHost:
     )
 
 
+@contextmanager
+def served(app: Starlette) -> Iterator[Path]:
+    """The unix socket one app answers on, for as long as the block runs."""
+    server = uvicorn.Server(uvicorn.Config(app, log_config=None, lifespan="off"))
+    with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_UNIX) as sock:
+        path = Path(work) / "app.sock"
+        sock.bind(str(path))
+        sock.listen()
+        thread = Thread(target=server.run, kwargs={"sockets": [sock]})
+        thread.start()
+        try:
+            yield path
+        finally:
+            server.should_exit = True
+            thread.join()
+
+
 @pytest.fixture
 def recordings_host(tmp_path: Path) -> Iterator[LocalHost]:
     directory = tmp_path / "recordings"
     recorder = Recorder(directory=directory)
     recorder.save(Recording(CONTROL_ID, ":78", "complete", 1000.0, 60, 1 << 20))
     (directory / f"{CONTROL_ID}.mp4").write_bytes(MP4_BYTES)
-    app = Starlette(routes=routes(recorder))
-    server = uvicorn.Server(uvicorn.Config(app, log_config=None, lifespan="off"))
-    with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_UNIX) as sock:
-        path = Path(work) / "web.sock"
-        sock.bind(str(path))
-        sock.listen()
-        thread = Thread(target=server.run, kwargs={"sockets": [sock]})
-        thread.start()
-        try:
-            yield curl_host(tmp_path / "web", path)
-        finally:
-            server.should_exit = True
-            thread.join()
+    with served(Starlette(routes=routes(recorder))) as path:
+        yield curl_host(tmp_path / "web", path)
 
 
 def test_web_checks_use_the_recordings_routes(recordings_host: LocalHost) -> None:
@@ -1465,8 +1485,119 @@ def test_web_control_verdict_fails_what_it_must_not_accept(
     assert web_control_verdict(listings, served, control, digest)[0] is False
 
 
+def test_the_run_tree_check_reads_a_tree_as_the_host_answers_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check 1c on a real directory tree, read by the proof's own `stat`
+    script. Every account in it is the one that runs this test, so what is
+    judged is the shape of the answer and each mode, and the owners are judged
+    by naming an account that owns none of it."""
+    runs = tmp_path / "runs"
+    sandbox = tmp_path / "bwrap"
+    monkeypatch.setattr("runs_host_proof.RUNS_DIR", str(runs))
+    monkeypatch.setattr("runs_host_proof.SANDBOX_BINARY", str(sandbox))
+    run = runs / "a"
+    for path, mode in (
+        (runs, 0o710),
+        (run, 0o710),
+        (run / "worktree", 0o700),
+        (run / "home", 0o700),
+        (run / "snapshots.git", 0o700),
+    ):
+        path.mkdir()
+        path.chmod(mode)
+    for path, mode in (
+        (runs / "runs.sqlite3", 0o600),
+        (run / "worker.lock", 0o600),
+        (sandbox, 0o750),
+    ):
+        path.touch()
+        path.chmod(mode)
+    host = LocalHost(tmp_path / "out")
+    accounts = {
+        "run_uid": os.getuid(),
+        "run_gid": os.getgid(),
+        "root_uid": os.getuid(),
+        "root_gid": os.getgid(),
+    }
+    tree = owners(host, "tree", run_tree_paths("a"))
+    assert run_tree_verdict(tree, "a", accounts) == (True, "paths=8 wrong=[]")
+
+    for account, number in accounts.items():
+        other = {**accounts, account: number + 1}
+        assert run_tree_verdict(tree, "a", other)[0] is False, account
+    for path in tree:
+        for spoiled in ({**tree[path], "mode": "0o777"}, {"missing": 2}):
+            wrong = run_tree_verdict({**tree, path: spoiled}, "a", accounts)
+            assert wrong == (False, f"paths=8 wrong={[path]}")
+
+
+def test_no_survivor_reads_the_marker_and_not_a_command_line_that_holds_it() -> None:
+    """The readback prints each process left with its command line, so a word
+    of that line is no answer to whether a process is left."""
+    assert no_survivor("no-survivors\n") is True
+    assert no_survivor("no-survivors\nLoadState=not-found\ncgroup-gone\n") is True
+    assert no_survivor("4242 /usr/bin/agent --filter=no-survivors\n") is False
+    assert no_survivor("4242 /usr/bin/agent --sandbox=none\n") is False
+    assert no_survivor("") is False
+
+
+BEARER = "a-bearer-this-test-made-up"
+
+
+def test_a_signed_request_shows_its_bearer_to_the_service_and_to_nobody_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any account on the host can read the arguments of any process, so a
+    bearer in curl's arguments is one every account can read while the request
+    runs. The three signed readbacks run here with the real curl against a
+    socket, with every argument curl is given written down: the service gets
+    the header, and no argument holds the bearer."""
+    token = tmp_path / "token"
+    token.write_text(f"{BEARER}\n")
+    arguments = tmp_path / "arguments"
+    arrived: list[str | None] = []
+
+    async def answer(request: Request) -> JSONResponse:
+        arrived.append(request.headers.get("authorization"))
+        return JSONResponse({"agents": []})
+
+    with served(Starlette(routes=[Route("/v1/agents", answer)])) as path:
+        monkeypatch.setattr("runs_host_proof.RUN_SERVICE_SOCKET", str(path))
+        host = LocalHost(
+            tmp_path / "out",
+            prelude=(
+                f"curl() {{ printf '%s\\n' \"$@\" >> {shlex.quote(str(arguments))}; "
+                'command curl -q "$@"; }\n'
+            ),
+        )
+        code = status_with_bearer(host, "status", str(token), "/agents")
+        body = answer_with_bearer(host, "answer", str(token), "/agents")
+        status, digest = digest_with_bearer(host, "digest", str(token), "/agents")
+
+    assert arrived == [f"Bearer {BEARER}"] * 3
+    assert (code, body, status) == ("200", {"agents": []}, "200")
+    assert digest == hashlib.sha256(b'{"agents":[]}').hexdigest()
+    given = arguments.read_text()
+    assert given.count("http://localhost/v1/agents\n") == 3
+    assert BEARER not in given
+
+
+def turn(turn_id: int = 1, **fields: object) -> dict[str, object]:
+    """One turn, as the row readback names it: claimed, launched and still
+    running, unless the test says otherwise."""
+    return {
+        "turn_id": turn_id,
+        "state": "running",
+        "delivery": "initial",
+        "claimed_at": "2026-12-12T10:00:00+00:00",
+        "finished_at": None,
+        "launched": 1,
+    } | fields
+
+
 # One run row, as the store's own columns answer it.
-RUN_ROW = {
+RUN_ROW: dict[str, object] = {
     "run_id": "a",
     "repo": "hold",
     "agent": "codex",
@@ -1478,9 +1609,7 @@ RUN_ROW = {
     "display_generation": None,
     "worktree": "/var/lib/romper/runs/a/worktree",
     "worker_held": 0,
-    "started_at": "2026-12-12T10:00:00+00:00",
-    "finished_at": None,
-    "launched": 1,
+    "turns": [turn()],
 }
 
 
@@ -1595,7 +1724,7 @@ def test_without_the_flag_the_3b_gate_interrupts_nothing(tmp_path: Path) -> None
 
 
 def test_the_run_row_readback_answers_every_field_a_3e_check_reads(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The readback against a real store, because a fabricated row cannot show
     a column the SQL never asked for. The scheduler check reads the worktree
@@ -1623,26 +1752,34 @@ def test_the_run_row_readback_answers_every_field_a_3e_check_reads(
         created_at="2026-01-01T00:00:00+00:00",
         prompt_digest=digest_text("a prompt this test never runs"),
     )
-    uri = f"file:{layout.database}?mode=ro"
-    with sqlite3.connect(uri, uri=True) as conn:
-        conn.row_factory = sqlite3.Row
-        row = dict(conn.execute(RUN_ROW_SQL).fetchone())
+    monkeypatch.setattr("runs_host_proof.RUNS_DIR", str(layout.database.parent))
+    host = LocalHost(tmp_path / "out")
+    row = run_rows(host, "queued")["hostproofrun"]
     assert row["worktree"] == worktree
     assert row["state"] == "queued"
-    # The cleanup reads `worker_held`, and the limit claim reads the two
-    # timestamps that bound a worker's life. A queued run has neither yet.
+    # The cleanup reads `worker_held`, and the limit claim reads each turn's
+    # claim and end. A queued run has neither yet.
     assert row["worker_held"] == 0
-    assert (row["started_at"], row["finished_at"]) == (None, None)
+    [queued] = row["turns"]
+    assert queued == turn(
+        queued["turn_id"], state="queued", claimed_at=None, launched=0
+    )
     for field in ("run_id", "repo", "agent", "snapshot_status", "gui", "display"):
         assert field in row
-    # A run launched a worker once a turn names its scope, which the driver
+    assert slot_holds(row) == []
+    # A claim is what takes the slot, before any worker is launched.
+    assert runs.claim_run("hostproofrun") is not None
+    row = run_rows(host, "claimed")["hostproofrun"]
+    [claimed] = row["turns"]
+    assert (claimed["state"], claimed["launched"]) == ("queued", 0)
+    since = datetime.fromisoformat(claimed["claimed_at"])
+    assert slot_holds(row) == [SlotHold(since, HOLDING)]
+    # A turn launched a worker once it names its scope, which the driver
     # writes before the launch and the ack may never follow.
-    assert row["launched"] == 0
     with sqlite3.connect(layout.database) as conn:
         conn.execute("UPDATE turns SET scope_unit = 'romper-run-hostproofrun-1.scope'")
-    with sqlite3.connect(uri, uri=True) as conn:
-        conn.row_factory = sqlite3.Row
-        assert dict(conn.execute(RUN_ROW_SQL).fetchone())["launched"] == 1
+    [launched] = run_rows(host, "launched")["hostproofrun"]["turns"]
+    assert launched["launched"] == 1
 
 
 def test_live_runs_names_the_proofs_own_runs_that_are_still_active() -> None:
@@ -1940,33 +2077,40 @@ DRAINED_SCOPE = "LoadState=not-found ActiveState=inactive \ncgroup-gone\n"
 LEAVING_SCOPE = "LoadState=loaded ActiveState=deactivating \npopulated 1 frozen 0 \n"
 
 
+def ended(
+    claimed: str, finished: str | None, state: str = "completed", **fields: object
+) -> dict[str, object]:
+    """The part of a row one settled turn writes, from the times of day its
+    claim and its settle carry."""
+    day = "2026-12-12T{}+00:00"
+    return {
+        "state": state,
+        "turns": [
+            turn(
+                state=state,
+                claimed_at=day.format(claimed),
+                finished_at=None if finished is None else day.format(finished),
+                **fields,
+            )
+        ],
+    }
+
+
 def burst_spans(**lives: dict[str, object]) -> dict[str, dict[str, object]]:
     """The rows the limit claim is computed from, once every run of the burst
-    has settled: the two runs that held a slot started a second apart and were
-    stopped together, and the run that waited for a slot started after that
+    has settled: the two runs that held a slot were claimed a second apart and
+    stopped together, and the run that waited for a slot was claimed after that
     and completed. Every one of them launched a worker. Each keyword edits one
     of those rows, or adds a row of its own, which is how a run of somebody
     else's joins the window."""
-    stopped = {"state": "stopped", "finished_at": "2026-12-12T10:00:10+00:00"}
     rows = {
-        "run-a": {**RUN_ROW, **stopped, "run_id": "run-a"},
-        "run-b": {
-            **RUN_ROW,
-            **stopped,
-            "run_id": "run-b",
-            "started_at": "2026-12-12T10:00:01+00:00",
-        },
-        "run-c": {
-            **RUN_ROW,
-            "run_id": "run-c",
-            "state": "completed",
-            "started_at": "2026-12-12T10:00:11+00:00",
-            "finished_at": "2026-12-12T10:00:12+00:00",
-        },
+        "run-a": {**RUN_ROW, **ended("10:00:00", "10:00:10", "stopped")},
+        "run-b": {**RUN_ROW, **ended("10:00:01", "10:00:10", "stopped")},
+        "run-c": {**RUN_ROW, **ended("10:00:11", "10:00:12")},
     }
     for run, life in lives.items():
-        rows[run] = {**rows.get(run, {**RUN_ROW, "run_id": run}), **life}
-    return rows
+        rows[run] = {**rows.get(run, RUN_ROW), **life}
+    return {run: {**row, "run_id": run} for run, row in rows.items()}
 
 
 class BurstHost(Host):
@@ -2062,84 +2206,132 @@ class BurstHost(Host):
         raise AssertionError(f"the step asked the host for {label!r}")
 
 
-def test_slot_overlap_counts_only_the_workers_inside_the_window() -> None:
-    """Which rows the count is over: this step's own workers, and any other
-    worker whose life meets the window they span. A run that ended before the
-    window and one that started after it are no part of this claim, and a run
-    of somebody else's inside it counts like any other."""
-    ours = burst_spans()
+def test_slot_overlap_counts_only_the_slots_held_inside_the_window() -> None:
+    """Which claims the count is over: this step's own, and any other whose
+    hold of a slot meets the window they span. A run that ended before the
+    window and one claimed after it are no part of this claim, and a run of
+    somebody else's inside it counts like any other."""
     mine = list(BURST_RUNS_IDS)
-    assert slot_overlap(ours, mine, {}) == (2, "workers=3 window_open=False")
-    outside = ours | {
-        "before": {
-            **RUN_ROW,
-            "run_id": "before",
-            "state": "completed",
-            "started_at": "2026-12-12T09:00:00+00:00",
-            "finished_at": "2026-12-12T09:30:00+00:00",
-        },
-        "after": {
-            **RUN_ROW,
-            "run_id": "after",
-            "state": "completed",
-            "started_at": "2026-12-12T11:00:00+00:00",
-            "finished_at": "2026-12-12T11:30:00+00:00",
-        },
-    }
+    assert slot_overlap(burst_spans(), mine, {}) == (2, "holds=3 window_open=False")
+    outside = burst_spans(
+        before=ended("09:00:00", "09:30:00"), after=ended("11:00:00", "11:30:00")
+    )
     assert slot_overlap(outside, mine, {})[0] == 2
-    # One run of somebody else's, alive while both of ours were.
-    theirs = ours | {
-        "theirs": {
-            **RUN_ROW,
-            "run_id": "theirs",
-            "state": "running",
-            "started_at": "2026-12-12T10:00:02+00:00",
-        }
-    }
+    # One run of somebody else's, live while both of ours were.
+    theirs = burst_spans(
+        theirs={"turns": [turn(claimed_at="2026-12-12T10:00:02+00:00")]}
+    )
     assert slot_overlap(theirs, mine, {})[0] == 3
+
+
+def test_slot_overlap_counts_a_slot_from_its_claim_to_its_last_turn() -> None:
+    """A slot is taken by the claim, before the worker answers, and one claim
+    runs every turn queued behind it. The row's own `started_at` is written at
+    each turn's answer, so it named neither end of either of these."""
+    mine = list(BURST_RUNS_IDS)
+    # Claimed while both of ours ran, though its worker answered after them.
+    early = burst_spans(**{"run-c": ended("10:00:09", "10:00:12")})
+    assert slot_overlap(early, mine, {})[0] == 3
+    # A second turn queued behind the first, launched under the same claim.
+    first = turn(
+        1,
+        state="completed",
+        claimed_at="2026-12-12T09:00:00+00:00",
+        finished_at="2026-12-12T09:30:00+00:00",
+    )
+    second = turn(
+        2,
+        state="completed",
+        delivery="queue",
+        claimed_at=None,
+        finished_at="2026-12-12T10:00:05+00:00",
+    )
+    two_turns = burst_spans(theirs={"state": "completed", "turns": [first, second]})
+    assert slot_overlap(two_turns, mine, {})[0] == 3
+    # The same two turns with the run settled and resumed between them hold a
+    # slot twice, and neither hold spans the time between.
+    resumed = second | {
+        "delivery": "resume",
+        "claimed_at": "2026-12-12T11:00:00+00:00",
+        "finished_at": "2026-12-12T11:30:00+00:00",
+    }
+    twice = burst_spans(theirs={"state": "completed", "turns": [first, resumed]})
+    assert slot_overlap(twice, mine, {})[0] == 2
 
 
 # A run that failed long before the burst. A failed row may have settled with
 # its worker held and given the slot back later, and that release writes no
 # time, so its end is bounded only by a read that saw it released.
-OLD_FAILURE = {
-    **RUN_ROW,
-    "run_id": "old",
-    "state": "failed",
-    "started_at": "2026-12-12T09:00:00+00:00",
-    "finished_at": "2026-12-12T09:30:00+00:00",
-}
+OLD_FAILURE = {**RUN_ROW, "run_id": "old", **ended("09:00:00", "09:30:00", "failed")}
 
 
 def test_slot_overlap_bounds_a_worker_by_its_drain_or_not_at_all() -> None:
-    """When the store bounds a worker's life, and when it does not.
+    """When the store bounds a claim's hold of a slot, and when it does not.
 
-    A worker starts before it acknowledges, so a run that launched one and
-    failed before the acknowledgment has no start the store names. And a row
-    that settled `failed` may have kept its worker past the settle: every
-    settle that holds a worker writes `failed`, and the release that later
-    gives the slot back writes no time. Neither life is bounded, and either
-    one inside the window makes the count unproven rather than a pass."""
+    A turn that failed after its launch may have kept its worker past the
+    settle: every settle that holds a worker writes `failed`, and the release
+    that later gives the slot back writes no time. A launch an older version
+    made has no claim time. Neither hold is bounded, and either one inside the
+    window makes the count unproven rather than a pass."""
     mine = list(BURST_RUNS_IDS)
-    unacknowledged = burst_spans(
-        **{"run-c": {"state": "failed", "started_at": None, "launched": 1}}
-    )
-    assert slot_overlap(unacknowledged, mine, {})[0] is None
-    # The same row with no turn that named a scope never launched a worker.
+    settled_failed = burst_spans(**{"run-b": ended("10:00:01", "10:00:10", "failed")})
+    assert slot_overlap(settled_failed, mine, {})[0] is None
+    # A claim that failed before it launched a worker left none behind, so its
+    # slot was free at the settle.
     refused = burst_spans(
-        **{"run-c": {"state": "failed", "started_at": None, "launched": 0}}
+        **{"run-c": ended("10:00:11", "10:00:12", "failed", launched=0)}
     )
     assert slot_overlap(refused, mine, {})[0] == 2
-    settled_failed = burst_spans(**{"run-b": {"state": "failed"}})
-    assert slot_overlap(settled_failed, mine, {})[0] is None
+    legacy = burst_spans(
+        theirs={"turns": [turn(claimed_at=None)], "state": "completed"}
+    )
+    assert slot_overlap(legacy, mine, {})[0] is None
+    # A turn no claim ever took held no slot: a run stopped while it waited.
+    unclaimed = burst_spans(
+        theirs={
+            "state": "stopped",
+            "turns": [turn(state="stopped", claimed_at=None, launched=0)],
+        }
+    )
+    assert slot_overlap(unclaimed, mine, {})[0] == 2
     # A failure from before the burst whose release a read before the burst
     # saw is no part of the window; one that read did not see could be.
     old = burst_spans(old=OLD_FAILURE)
     assert slot_overlap(old, mine, {"old": OLD_FAILURE})[0] == 2
     assert slot_overlap(old, mine, {})[0] is None
-    assert (
-        slot_overlap(old, mine, {"old": {**OLD_FAILURE, "worker_held": 1}})[0] is None
+    held = {**OLD_FAILURE, "worker_held": 1}
+    assert slot_overlap(old, mine, {"old": held})[0] is None
+
+
+def test_slot_overlap_leaves_out_what_had_ended_and_nothing_that_came_after() -> None:
+    """What the read before the burst rules out is the claims it saw end, not
+    the runs it saw. A run of somebody else's that had settled by then and is
+    resumed inside the window takes a slot like any other, and a worker that
+    was still held then lived until a release nothing timed, whatever state
+    its run had settled in."""
+    mine = list(BURST_RUNS_IDS)
+    old = {**RUN_ROW, "run_id": "old", **ended("09:00:00", "09:30:00")}
+    [spent] = old["turns"]
+    again = turn(2, delivery="resume", claimed_at="2026-12-12T10:00:02+00:00")
+    resumed = burst_spans(old={"state": "running", "turns": [spent, again]})
+    assert slot_overlap(resumed, mine, {"old": old})[0] == 3
+    # The same for a run whose first claim had failed: that end is known.
+    [failed] = OLD_FAILURE["turns"]
+    after_failure = burst_spans(old={"state": "running", "turns": [failed, again]})
+    assert slot_overlap(after_failure, mine, {"old": OLD_FAILURE})[0] == 3
+    # A completed run an upgrade held, released while the burst ran.
+    released = burst_spans(old=old)
+    assert slot_overlap(released, mine, {"old": {**old, "worker_held": 1}})[0] is None
+    # Still held after it, it is one more worker for the whole window.
+    still = burst_spans(old={**old, "worker_held": 1})
+    assert slot_overlap(still, mine, {"old": {**old, "worker_held": 1}})[0] == 3
+    # Resumed while its last worker is held, it waits: the slot is the old
+    # claim's, and the turn that waits holds none of its own.
+    waits = turn(2, state="queued", delivery="resume", claimed_at=None, launched=0)
+    queued = burst_spans(
+        old={"state": "queued", "worker_held": 1, "turns": [spent, waits]}
     )
+    assert slot_overlap(queued, mine, {"old": {**old, "worker_held": 1}})[0] == 3
 
 
 def test_the_burst_step_drains_the_scope_of_every_run_it_started(
@@ -2163,7 +2355,7 @@ def test_the_burst_step_drains_the_scope_of_every_run_it_started(
     # samples the slots while the burst runs.
     assert "3e-burst-spans" in host.labels
     assert not [label for label in host.labels if label.endswith("-slots")]
-    assert results[LIMIT_CLAIM] == (PASS, "peak=2 limit=2 workers=3 window_open=False")
+    assert results[LIMIT_CLAIM] == (PASS, "peak=2 limit=2 holds=3 window_open=False")
     # The count is read once every run of the burst has settled, and what it
     # leaves out was read before the burst created anything.
     assert host.labels.index("3e-burst-before") < host.labels.index(
@@ -2175,53 +2367,51 @@ def test_the_burst_step_drains_the_scope_of_every_run_it_started(
 @pytest.mark.parametrize(
     ("lives", "verdict", "detail"),
     [
-        # A third worker alive inside the window, which is the limit not
-        # holding. A sample taken before it started and another after it ended
-        # would miss it, and no sample can prove there was no such moment.
+        # A third slot held inside the window, which is the limit not
+        # holding. A sample taken before it was claimed and another after it
+        # ended would miss it, and no sample can prove there was no such
+        # moment.
         (
-            {"run-c": {"state": "running", "started_at": "2026-12-12T10:00:02+00:00"}},
+            {
+                "run-c": {
+                    "state": "running",
+                    "turns": [turn(claimed_at="2026-12-12T10:00:02+00:00")],
+                }
+            },
             FAIL,
             "peak=3 limit=2",
         ),
-        # A worker the store does not bound: one of this step's own rows holds
+        # A claim the store does not bound: one of this step's own rows holds
         # a slot and nothing says since when, so the count over the window
         # cannot be read.
         (
-            {"run-a": {"worker_held": 1, "started_at": None}},
+            {"run-a": {"worker_held": 1, "turns": [turn(claimed_at=None)]}},
             BLOCKED,
-            "runs=3 with a worker life the store bounds=2",
+            "runs=3 slot holds=3 bounded=2",
         ),
         # The same for a run of somebody else's, which counts against the
         # limit like any other.
         (
-            {"other": {"state": "running", "worker_held": 1, "started_at": None}},
+            {"other": {"worker_held": 1, "turns": [turn(claimed_at=None)]}},
             BLOCKED,
-            "the store bounds no worker life for ['other']",
+            "the store bounds no slot hold for ['other']",
         ),
-        # Neither of the two runs that held a slot has a start the store
-        # names: each launched a worker and failed before it acknowledged.
+        # Neither of the two runs that held a slot has an end the store names:
+        # each launched a worker and failed, and the settle of a worker nothing
+        # proved gone reads the same.
         (
             {
-                "run-a": {"state": "failed", "started_at": None},
-                "run-b": {"state": "failed", "started_at": None},
+                "run-a": ended("10:00:00", "10:00:10", "failed"),
+                "run-b": ended("10:00:01", "10:00:10", "failed"),
             },
             BLOCKED,
-            "with a worker life the store bounds=1",
+            "slot holds=3 bounded=1",
         ),
-        # The run that waited launched a worker that failed before it
-        # acknowledged, which the count used to leave out as a run that never
-        # ran.
+        # A settled turn with no end the store wrote.
         (
-            {"run-c": {"state": "failed", "started_at": None}},
+            {"run-c": ended("10:00:11", None)},
             BLOCKED,
-            "with a worker life the store bounds=2",
-        ),
-        # A stopped run whose settle may have kept its worker: its end is the
-        # settle, and the worker's drain can come after it.
-        (
-            {"run-b": {"state": "failed"}},
-            BLOCKED,
-            "with a worker life the store bounds=2",
+            "slot holds=3 bounded=2",
         ),
     ],
 )
@@ -2233,8 +2423,8 @@ def test_the_burst_step_computes_the_peak_it_claims(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The claim that no more runs held a slot than the limit allows, read out
-    of the store's own start and end timestamps over the window this step's
-    runs span."""
+    of the store's own claim and end times over the window this step's runs
+    span."""
     monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
     host = BurstHost(tmp_path / "out", spans=burst_spans(**lives))
     proof = Proof(host)
@@ -2325,6 +2515,11 @@ class RecoveryHost(Host):
         self.scripts: list[tuple[str, str]] = []
         self.scoped = scoped
         self.recorder_left = recorder_left
+        self.restarted = False
+        # How many times each resumed run's turns were read, and whether every
+        # interrupt was sent to a turn that had been read running.
+        self.reads: dict[str, int] = {}
+        self.refused: list[str] = []
 
     def _recorder(self, script: str) -> str:
         """What the drainage readback prints for the GUI run's recorder. systemd
@@ -2351,11 +2546,14 @@ class RecoveryHost(Host):
         if label.startswith(("3e-recovery-turns", "3e-recovery-count")):
             scope = f"romper-run-{run}-1.scope" if run in self.scoped else ""
             return json.dumps([{"state": "running", "scope_unit": scope}])
-        if label.startswith(("3e-recovery-rows", "3e-recovery-active")):
+        if label.startswith(
+            ("3e-recovery-rows", "3e-recovery-active", "3e-recovery-live")
+        ):
+            state = "interrupted" if self.restarted else "running"
             return json.dumps(
                 {
-                    "a": {**RUN_ROW, "run_id": "a", "state": "running", "display": 78},
-                    "b": {**RUN_ROW, "run_id": "b", "state": "running"},
+                    "a": {**RUN_ROW, "run_id": "a", "state": state, "display": 78},
+                    "b": {**RUN_ROW, "run_id": "b", "state": state},
                 }
             )
         if label == "3e-recovery-displays-after":
@@ -2363,6 +2561,7 @@ class RecoveryHost(Host):
         if label == "3e-recovery-displays-before":
             return json.dumps(["77.json", "78.json"])
         if label == "3e-recovery-restart":
+            self.restarted = True
             return ""
         if label.startswith("3e-recovery-settled"):
             return cli_answer({"state": "interrupted", "resumable": True})
@@ -2384,13 +2583,27 @@ class RecoveryHost(Host):
             return json.dumps([{"state": "running"}, {"state": "interrupted"}])
         if label.startswith("3e-recovery-resumed"):
             scope = f"romper-run-{run}-2.scope" if run in self.scoped else ""
+            # The driver writes the scope before the launch, so the first read
+            # that names one is of a turn its worker has not taken yet.
+            self.reads[run] = self.reads.get(run, 0) + 1
+            state = "running" if self.reads[run] > 1 else "queued"
             return json.dumps(
-                [{"state": "running"}, {"state": "running", "scope_unit": scope}]
+                [{"state": "interrupted"}, {"state": state, "scope_unit": scope}]
             )
+        if label.startswith("3e-recovery-resume-interrupt"):
+            if self.reads.get(run, 0) < 2:
+                self.refused.append(run)
+                return cli_answer({"run_id": run, "error": "no_active_turn"}, 1)
+            return cli_answer({"run_id": run, "turn": 2})
         if label.startswith("3e-recovery-resume"):
             return cli_answer({"run_id": run, "turn": 2})
+        if label.startswith("3e-recovery-stop-settled"):
+            return cli_answer({"state": "interrupted" if self.restarted else "stopped"})
         if label.startswith("3e-recovery-stop"):
-            return cli_answer({"run_id": run, "state": "interrupted"})
+            # What the service answers a stop of a run the restart settled.
+            if self.restarted:
+                return cli_answer({"run_id": run, "error": "run_interrupted"}, 1)
+            return cli_answer({"run_id": run, "state": "stopping"})
         raise AssertionError(f"the step asked the host for {label!r}")
 
 
@@ -2442,6 +2655,48 @@ def test_the_restart_step_fails_a_run_whose_scope_it_could_not_read(
     details = {name: detail for name, _, detail in proof.results}
     assert verdicts[RECOVERY_CLAIMS[0]] == FAIL
     assert "unread=['b']" in details[RECOVERY_CLAIMS[0]]
+
+
+def test_the_restart_step_passes_on_a_host_where_the_restart_settles_every_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every claim of step 9 passes on a healthy host, and nothing the step
+    does on its way out fails it. The restart settles both runs and the resumed
+    turns are interrupted, so there is no run left to stop, and the service
+    refuses a stop of a run that is already interrupted. Each interrupt waits
+    until the store says the resumed turn is running: one sent while the worker
+    was still starting is refused, and the turn then holds until the proof
+    gives up on it."""
+    monkeypatch.setattr("runs_host_proof.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 5)
+    host = RecoveryHost(tmp_path / "out", scoped=("a", "b"))
+    proof = Proof(host)
+
+    check_3e_recovery(proof, ["fixture-a", "fixture-b"], restart_allowed=True)
+
+    assert host.refused == []
+    assert [entry for entry in proof.results if entry[1] != PASS] == []
+    assert {name for name, _, _ in proof.results} == set(RECOVERY_CLAIMS)
+
+
+def test_the_restart_step_stops_the_runs_a_refused_restart_left_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other way out: a run of somebody else's blocks the restart, so both
+    runs of this step are still live, and each one is stopped."""
+    monkeypatch.setattr("runs_host_proof.restart_refusal", lambda *args: "not ours")
+    host = RecoveryHost(tmp_path / "out", scoped=("a", "b"))
+    proof = Proof(host)
+
+    check_3e_recovery(proof, ["fixture-a", "fixture-b"], restart_allowed=True)
+
+    stops = [s for label, s in host.scripts if label.startswith("3e-recovery-stop-")]
+    assert [run for run in ("a", "b") if any(f"stop {run} " in s for s in stops)] == [
+        "a",
+        "b",
+    ]
+    stopped = "12: every run of the restart step is stopped and settled"
+    assert {name: verdict for name, verdict, _ in proof.results}[stopped] == PASS
 
 
 @pytest.mark.parametrize(("left", "verdict"), [(False, PASS), (True, FAIL)])
@@ -2780,6 +3035,20 @@ def test_steer_verdict_fails_what_it_must_not_accept(
     assert steer_verdict(code, rows, state)[0] is False
 
 
+def codex_listed(steer: str) -> dict[str, object]:
+    """What `run agents` answers for one ready CLI that steers this way."""
+    return {
+        "agents": [
+            {
+                "agent": "codex",
+                "worker": "codex",
+                "status": "ready",
+                "capabilities": {"steer": steer, "usage": "none"},
+            }
+        ]
+    }
+
+
 class AdapterHost(Host):
     """The host steps 3 and 4 drive for one real CLI. `steers` is what the
     store holds for the run the steer was sent to."""
@@ -2788,6 +3057,13 @@ class AdapterHost(Host):
         super().__init__(None, out)
         self.scripts: list[tuple[str, str]] = []
         self.steers = steers
+        # How far the run the steer goes to has come, one read at a time: its
+        # turn is stored with no scope, then names one, then its worker takes it.
+        self.turns = [
+            {"seq": 1, "state": "queued", "scope_unit": None},
+            {"seq": 1, "state": "queued", "scope_unit": "romper-run-real-2-1.scope"},
+            {"seq": 1, "state": "running", "scope_unit": "romper-run-real-2-1.scope"},
+        ]
 
     @property
     def labels(self) -> list[str]:
@@ -2817,8 +3093,14 @@ class AdapterHost(Host):
             )
         if label == "3e-real-turn-codex":
             return cli_answer({"run_id": "real-2", "state": "running"})
-        if label == "3e-real-steer-codex":
+        if label == "3e-real-taken-codex":
+            return json.dumps([self.turns.pop(0) if self.turns[1:] else self.turns[0]])
+        if label in ("3e-real-steer-codex", "3e-real-interrupt-codex"):
+            if self.turns[0]["state"] != "running":
+                return cli_answer({"run_id": "real-2", "error": "no_active_turn"}, 1)
             return cli_answer({"run_id": "real-2", "steer": 1})
+        if label == "3e-real-interrupted-codex":
+            return cli_answer({"state": "interrupted"})
         if label == "3e-real-steered-codex":
             return cli_answer({"state": "completed"})
         if label == "3e-real-steers-codex":
@@ -2833,6 +3115,8 @@ class AdapterHost(Host):
 @pytest.mark.parametrize(
     ("steers", "verdict"),
     [
+        # The first two reads of the turn are of a worker still starting, and
+        # the service refuses a steer until the turn is running.
         ([steer_row("delivered")], PASS),
         # The steer the service accepted is still pending: the worker never
         # answered it, and the turn completed anyway.
@@ -2848,25 +3132,15 @@ def test_the_real_adapter_step_reads_its_steer_back_from_the_store(
     """Steps 3 and 4 driven end to end for one CLI that steers. The steer claim
     is read from the store's own steer row, so a steer the service accepted
     and a turn that ended are not enough for it to pass."""
-    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr("runs_host_proof.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 5)
     monkeypatch.setattr(
         "runs_host_proof.catalog_pin",
         lambda key: {"version": "codex-cli 1.2.3", "command": "codex"},
     )
     host = AdapterHost(tmp_path / "out", steers=steers)
     proof = Proof(host)
-    listed = {
-        "agents": [
-            {
-                "agent": "codex",
-                "worker": "codex",
-                "status": "ready",
-                "capabilities": {"steer": "turn", "usage": "none"},
-            }
-        ]
-    }
-
-    check_3e_real_adapter(proof, "codex", listed)
+    check_3e_real_adapter(proof, "codex", codex_listed("turn"))
 
     assert "3e-real-steers-codex" in host.labels
     claim = "4: codex answers a steer or an interrupt"
@@ -2876,6 +3150,27 @@ def test_the_real_adapter_step_reads_its_steer_back_from_the_store(
         f"delivered={sum(1 for row in steers if row['state'] == 'delivered')}"
         in (results[claim][1])
     )
+
+
+def test_the_real_adapter_step_interrupts_a_turn_its_worker_has_taken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same step for a CLI that cannot be steered: the interrupt waits for
+    a running turn as the steer does."""
+    monkeypatch.setattr("runs_host_proof.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 5)
+    monkeypatch.setattr(
+        "runs_host_proof.catalog_pin",
+        lambda key: {"version": "codex-cli 1.2.3", "command": "codex"},
+    )
+    host = AdapterHost(tmp_path / "out", steers=[])
+    proof = Proof(host)
+
+    check_3e_real_adapter(proof, "codex", codex_listed("none"))
+
+    claim = "4: codex answers a steer or an interrupt"
+    results = {name: (answer, shown) for name, answer, shown in proof.results}
+    assert results[claim] == (PASS, "interrupt_rc=0 state='interrupted'")
 
 
 @pytest.fixture
@@ -3236,7 +3531,8 @@ def test_slice3e_runs_every_step(
 
     monkeypatch.setattr(LocalHost, "_run", Host._run)
     monkeypatch.setattr(Host, "_run", answer)
-    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr("runs_host_proof.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 5)
     monkeypatch.setattr(
         "runs_host_proof.catalog_pin",
         lambda key: {"version": "1.2.3", "checkout": "src", "commit": COMMIT},
