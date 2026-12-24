@@ -123,8 +123,6 @@ class Systemd:
         self.bin = _mkdir(root / "bin", 0o755)
         self.cgroup_root = root.joinpath("sys", "fs", "cgroup")
         self.slice = self.cgroup_root / "system.slice"
-        self.slice.mkdir(parents=True)
-        (self.slice / "cgroup.events").write_text("populated 1\nfrozen 0\n")
         (self.state / "cgroup-root").write_text(str(self.cgroup_root))
         stub = self.bin / "systemctl"
         stub.write_text(f"#!{sys.executable}\n{STUB_SYSTEMCTL}")

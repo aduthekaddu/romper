@@ -95,17 +95,14 @@ def live_run_ids(cgroup_root: Path) -> set[str] | None:
 
     A scope directory this root cannot read counts as holding a process, for
     the reason `drained` refuses a scope it cannot read: nothing then proves
-    what is still inside it. A slice that is not there holds no unit, which is
-    the answer `cgroup_state` gives a scope whose directory has gone. A slice
-    that is there and cannot be listed is no answer at all, never an empty
-    one: an empty set says no run has a live worker, and a listing that failed
-    has not read that.
+    what is still inside it. A slice that is missing, is not cgroup v2 or
+    cannot be listed is no answer at all, never an empty one: an empty set says
+    no run has a live worker, and a listing that failed has not read that.
     """
     live: set[str] = set()
     try:
+        _check_slice(cgroup_root)
         entries = sorted((cgroup_root / "system.slice").iterdir())
-    except FileNotFoundError:
-        return live
     except OSError:
         return None
     for entry in entries:
@@ -174,11 +171,17 @@ def _show(unit: str, deadline: float = math.inf) -> dict[str, str] | None:
     return properties
 
 
+def _check_slice(cgroup_root: Path) -> None:
+    if not (cgroup_root / "system.slice" / "cgroup.events").is_file():
+        raise OSError("cgroup root has no cgroup v2 system.slice")
+
+
 def cgroup_state(cgroup_root: Path, unit: str) -> Cgroup:
     """What a system unit's own cgroup holds: `absent` once the directory has
     gone, `empty` when its `cgroup.events` reads `populated 0`, else
-    `populated`. A directory that is there and cannot be read raises, so no
-    caller can mistake it for one that has gone."""
+    `populated`. A directory that is there and cannot be read raises, and so
+    does a host with no cgroup v2 slice to look in, so no caller can mistake
+    either for a unit that has gone."""
     directory = cgroup_root / "system.slice" / unit
     for attempt in range(2):
         try:
@@ -186,6 +189,7 @@ def cgroup_state(cgroup_root: Path, unit: str) -> Cgroup:
             return "empty" if "populated 0" in events else "populated"
         except OSError:
             if not directory.exists(follow_symlinks=False):
+                _check_slice(cgroup_root)
                 return "absent"
             if attempt:
                 raise

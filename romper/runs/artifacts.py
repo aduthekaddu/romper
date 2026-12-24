@@ -164,6 +164,7 @@ class RecorderUnits:
                 "--quiet",
                 "--collect",
                 f"--unit={recording.unit}",
+                "--slice=system.slice",
                 f"--property=BindsTo={display_unit}",
                 f"--property=After={display_unit}",
                 "--property=BindsTo=romper-runs.service",
