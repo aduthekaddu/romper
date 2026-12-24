@@ -638,19 +638,27 @@ def _release_unnamed_displays(
     The pass has the budget of a proof pass, because a start and every claim
     wait for it, and each stop gets an equal share of what is left, so one that
     hangs leaves the ones after it their time. systemd goes on with a stop this
-    gave up on. What the budget did not reach stays for the next start.
+    gave up on. What the budget did not reach stays for the next start. A write
+    waits for another writer's lock no longer than the budget either. One that
+    fails after its display has gone leaves the row to the next proof pass. No
+    pass asks for a display it cannot read, so that write ends the start.
     """
     if layout.mode is not RunsMode.HOST:
         return
+    deadline = time.monotonic() + WORKER_PROOF_PASS_SECONDS
     settled = runs.settled_displays()
     kept = runs.named_displays() - settled.keys()
     manager = driver.display_manager()
     readable = _readable_run_displays(manager)
     for (number, generation), run_id in settled.items():
         if (number, generation) not in readable:
-            runs.clear_display(run_id=run_id, display=number, generation=generation)
+            runs.clear_display(
+                run_id=run_id,
+                display=number,
+                generation=generation,
+                busy=store.busy_left(deadline),
+            )
     orphans = [one for one in readable if one not in kept]
-    deadline = time.monotonic() + WORKER_PROOF_PASS_SECONDS
     for index, (number, generation) in enumerate(orphans):
         began = time.monotonic()
         if began >= deadline:
@@ -669,7 +677,15 @@ def _release_unnamed_displays(
         )
         run_id = settled.get((number, generation))
         if gone and run_id is not None:
-            runs.clear_display(run_id=run_id, display=number, generation=generation)
+            try:
+                runs.clear_display(
+                    run_id=run_id,
+                    display=number,
+                    generation=generation,
+                    busy=store.busy_left(deadline),
+                )
+            except (RunError, OSError):
+                pass
 
 
 def _settle_run(
