@@ -2714,9 +2714,10 @@ class RunStore:
         """Forget the display every settled run's row still names, unless that
         run's worker may still be drawing on it.
 
-        A run display belongs to an active run only. A run's own thread
+        A run display belongs to a run a driver owns. A run's own thread
         releases its display after the turn settled the run, so a daemon
-        killed between the two leaves a settled row that still names one.
+        killed between the two leaves a settled row that still names one, and
+        a client may have resumed that run since, which leaves it queued.
 
         A row whose slot is still held is the one exception: nothing proved
         that worker gone, so the screen stays the run's own and the row goes
@@ -2725,13 +2726,12 @@ class RunStore:
         would stop a server a live worker may be drawing on. The pass that
         proves the worker gone releases the display and clears the row.
         """
-        active = ",".join("?" * len(transitions.ACTIVE_RUN_STATES))
-        states = tuple(str(state) for state in sorted(transitions.ACTIVE_RUN_STATES))
+        states = sorted(UNOWNED_STATE_NAMES)
         with self._write_tx() as conn:
             conn.execute(
                 "UPDATE runs SET display = NULL, display_generation = NULL "
                 "WHERE display IS NOT NULL AND worker_held = 0 "
-                f"AND state NOT IN ({active})",
+                f"AND state IN ({','.join('?' * len(states))})",
                 states,
             )
 
