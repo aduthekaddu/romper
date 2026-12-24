@@ -67,11 +67,15 @@ def main():
                 # What Claude Code does with a message it reads during its last
                 # model call: it ends the turn it was in, then opens another.
                 emit("done", outcome="completed")
+                # Long enough for the wait for this worker's exit to begin.
+                time.sleep(0.5)
                 emit("session", id="ndjson-bidi-session")
                 time.sleep(4)
                 emit("message", text="second answer")
                 if text == "second turn":
                     emit("done", outcome="completed")
+                    # A worker needs a moment to exit, and has it once a turn.
+                    time.sleep(0.5)
                 return
 
 
