@@ -48,6 +48,7 @@ STREAM_JSON_FRAMES = NdjsonFrames(
     ),
     resume_arguments=("--resume", "{session}"),
     outcomes=(("success", "completed"), ("error_during_execution", "failed")),
+    opening=("/subtype", "init"),
 )
 
 ADAPTERS = {

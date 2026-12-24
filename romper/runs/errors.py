@@ -99,6 +99,7 @@ LOCAL_ONLY: frozenset[str] = frozenset(
         "credential_too_large",
         "credential_unreadable",
         "invalid_credential",
+        "runtime_absent",
         "invalid_login",
         "login_failed",
         "login_timeout",

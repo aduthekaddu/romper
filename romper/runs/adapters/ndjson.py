@@ -204,6 +204,7 @@ class NdjsonSession:
             writer.send(_user_frame(shape, prompt))
 
         outcome: TurnOutcome | None = None
+        input_open = True
         exit_deadline: float | None = None
         usage_mapper = (
             frames.usage_mapper()
@@ -219,7 +220,7 @@ class NdjsonSession:
                 raise WorkerAbandoned()
             if check_egress is not None:
                 check_egress()
-            if writer is not None and outcome is None:
+            if writer is not None and input_open:
                 writer.pump()
             control, steer_seq = read_control()
             now = time.monotonic()
@@ -239,7 +240,7 @@ class NdjsonSession:
             if exit_deadline is not None and now >= exit_deadline:
                 raise RunError("worker_timeout", "NDJSON worker did not exit")
             if (
-                outcome is None
+                input_open
                 and steer_seq is not None
                 and claim_steer is not None
                 and writer is not None
@@ -283,10 +284,15 @@ class NdjsonSession:
                     outcome is not None
                     and frames.session is not None
                     and kind == frames.session[0]
+                    and (
+                        frames.opening is None
+                        or _pointer(frame, frames.opening[0]) == frames.opening[1]
+                    )
                 ):
                     # A steer that reached the worker late is answered as a turn
-                    # of its own, after the result of the one it was in. The
-                    # turn's own deadline bounds that answer.
+                    # of its own, after the result of the one it was in, and that
+                    # answer needs a result too. The turn's own deadline bounds it.
+                    outcome = None
                     exit_deadline = None
                 if not started:
                     on_started()
@@ -301,6 +307,7 @@ class NdjsonSession:
                             WORKER_PROTOCOL_ERROR, "worker reported an invalid outcome"
                         )
                     outcome = TurnOutcome(normalized)
+                    input_open = False
                     _close_stream(self.proc.stdin)
                     exit_deadline = time.monotonic() + SIGNAL_INTERRUPT_GRACE_SECONDS
                 event = event_map.get(kind)
