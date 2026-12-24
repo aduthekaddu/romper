@@ -581,26 +581,25 @@ def _drop_claim_once_stopped(
     run_id: str,
     artifact_id: str,
     unit: str,
-    deadline: float | None = None,
-) -> str | None:
+    deadline: float,
+) -> None:
     """Stop one recorder by the unit its row names, and drop the row's claim
     on another stop once this host can see that unit is not running.
 
-    Answers what the stop said went wrong, or None. A stop that could not be
-    completed, and a unit whose state this host cannot read, leave the claim
-    where it is: the next start asks again. A caller with a budget passes the
-    `time.monotonic()` it ends at.
+    A stop that could not be completed, and a unit whose state this host cannot
+    read, leave the claim where it is: the next start asks again. `deadline` is
+    the `time.monotonic()` the caller's budget ends at.
     """
     failure = _stop_quietly(unit, deadline=deadline)
-    if deadline is not None and time.monotonic() >= deadline:
-        # The stop spent the whole share, so the unit has not been seen to stop
-        # and the time left is the next recorder's.
-        return failure
+    if isinstance(failure, subprocess.TimeoutExpired):
+        # The stop hung, so the unit has not been seen to stop and the time
+        # left is the next recorder's. A stop that answered counts even past
+        # its share, or a pass of small shares would drop no claim at all.
+        return
     if not _still_running(runs, unit, deadline=deadline):
         _drop_recorder_claim(
             runs, run_id=run_id, artifact_id=artifact_id, deadline=deadline
         )
-    return failure
 
 
 def _wait(usual: float, deadline: float | None) -> float:
@@ -625,7 +624,7 @@ def _drop_recorder_claim(
         pass
 
 
-def _stop_quietly(unit: str, *, deadline: float | None = None) -> str | None:
+def _stop_quietly(unit: str, *, deadline: float | None = None) -> Exception | None:
     """Stop one recorder unit by its own name, and answer what went wrong.
 
     A stop that fails is not the turn's failure: the file the recorder left is
@@ -635,7 +634,7 @@ def _stop_quietly(unit: str, *, deadline: float | None = None) -> str | None:
     try:
         recorder_units().stop(unit, timeout=_wait(STOP_SECONDS, deadline))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return str(error)
+        return error
     return None
 
 

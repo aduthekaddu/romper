@@ -900,6 +900,39 @@ def test_a_recorder_that_will_not_stop_keeps_no_other_one(
     assert [left[unit] for unit in order] == ["running"] * 3 + ["stopped"]
 
 
+def test_every_recorder_pass_gets_on_however_small_its_shares_are(
+    gui_store, monkeypatch
+) -> None:
+    """A stop that systemd answered is a stop, even past its share of the pass.
+
+    With many claims, or few after some that hung, a share is shorter than one
+    answer takes. Every answer then came too late to count, no claim went, and
+    each start asked for the same ones in the same order (3E-BB-1)."""
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    monkeypatch.setattr(artifacts, "recorder_units", EndedUnitRecorder)
+    for number in (94, 95, 96, 97):
+        assert _record_one(layout, runs, run_id, _lease(number, Path("/nonexistent")))
+
+    def slow_systemd(argv, **kwargs):
+        time.sleep(0.15)
+        return subprocess.CompletedProcess(argv, 0, "inactive\n", "")
+
+    monkeypatch.setattr(
+        artifacts,
+        "recorder_units",
+        lambda: artifacts.RecorderUnits(runner=slow_systemd),
+    )
+    monkeypatch.setattr(artifacts, "RECOVERY_SECONDS", 0.4)
+
+    held = 4
+    while held:
+        artifacts.release_held_recorders(runs)
+        left = len(runs.held_recorders())
+        assert left < held, f"a pass over {held} claims dropped none"
+        held = left
+
+
 def test_a_locked_store_holds_the_recorder_pass_no_longer_than_its_budget(
     gui_store, monkeypatch
 ) -> None:

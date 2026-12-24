@@ -1117,9 +1117,10 @@ def test_a_settled_run_s_row_names_its_display_until_the_start_stopped_it(
     assert runs.claim_run(run_id) is not None
 
 
+@pytest.mark.parametrize("record", ["no session", "a link"])
 @pytest.mark.parametrize("live", [False, True], ids=["its worker gone", "held"])
 def test_a_proof_pass_forgets_a_display_whose_record_it_cannot_read(
-    host_displays, live
+    host_displays, live, record
 ) -> None:
     """No stop of a display can be proved while its record cannot be read, so a
     row that went on naming one would keep a resumed run waiting for ever. The
@@ -1131,7 +1132,11 @@ def test_a_proof_pass_forgets_a_display_whose_record_it_cannot_read(
 
     layout, runs, manager, _ = host_displays
     run_id, unit, scope = _resumed_gui_run(layout, runs, manager, live=live)
-    (manager.directory / "78.json").write_text("not a record\n", encoding="utf-8")
+    lease = manager.directory / "78.json"
+    if record == "a link":
+        lease.symlink_to(lease.rename(manager.directory / "elsewhere"))
+    else:
+        lease.write_text("not a record\n", encoding="utf-8")
     daemon.recover(layout, runs, RunsAudit(layout))
     if live:
         assert _row(runs, run_id)[1] == 78, "its worker may still draw on it"
