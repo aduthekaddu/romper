@@ -480,41 +480,75 @@ def test_a_one_shot_worker_that_names_its_session_last_has_completed():
     assert outcome is TurnOutcome.COMPLETED
 
 
-def test_a_slow_check_of_the_way_out_is_not_the_worker_s_time():
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "time.sleep(1.5)\n",
+        "time.sleep(1.5); emit(type='message', text='bye')\n",
+        (
+            "time.sleep(1.5)\n"
+            "emit(type='session', id='one')\n"
+            "emit(type='done', outcome='completed')\n"
+            "time.sleep(3)\n"
+        ),
+    ],
+    ids=["exits", "speaks", "answers"],
+)
+def test_what_a_worker_did_during_a_slow_check_counts(ending):
     """The firewall is read while a worker runs, and nothing else is read
     meanwhile. A reading of three seconds used up the two a finished worker
     has to exit, and its completed turn failed (3E-KK-1)."""
     began = time.monotonic()
-    waits = [3.0]
+    waits: list[float] = []
 
     def check_egress() -> None:
-        if waits and time.monotonic() - began > 1.5:
-            time.sleep(waits.pop())
+        if time.monotonic() - began > 1.5:
+            # Every later check outlasts the pause between two polls.
+            waits.append(0.3 if waits else 3.0)
+            time.sleep(waits[-1])
 
     outcome = _direct_turn(
         "sys.stdin.readline()\n"
         "emit(type='session', id='one')\n"
         "time.sleep(1)\n"
-        "emit(type='done', outcome='completed')\n"
-        "time.sleep(1.5)\n",
+        "emit(type='done', outcome='completed')\n" + ending,
         "go",
         [],
         [],
         check_egress=check_egress,
     )
-    assert (outcome, waits) == (TurnOutcome.COMPLETED, [])
+    assert (outcome, waits[0]) == (TurnOutcome.COMPLETED, 3.0)
 
 
-def test_a_worker_that_only_repeats_its_result_is_not_waited_for():
+def test_slow_checks_give_a_worker_that_stays_no_more_time():
+    """The time of each check was added to the wait, so checks that were always
+    slow let a finished worker hold its slot (3E-LL-1)."""
+    with pytest.raises(RunError) as failure:
+        _direct_turn(
+            "sys.stdin.readline()\n"
+            "emit(type='session', id='one')\n"
+            "emit(type='done', outcome='completed')\n"
+            "time.sleep(9)\n",
+            "go",
+            [],
+            [],
+            check_egress=lambda: time.sleep(1),
+        )
+    assert failure.value.code == "worker_timeout"
+
+
+@pytest.mark.parametrize("pause", ["time.sleep(0.5)", "pass"], ids=["paused", "flood"])
+def test_a_worker_that_only_repeats_its_result_is_not_waited_for(pause):
     """Every result began the wait for the worker's exit again, so one that
     kept sending them held its slot until the turn's own limit (3E-II-1)."""
     with pytest.raises(RunError) as failure:
         _direct_turn(
             "sys.stdin.readline()\n"
             "emit(type='session', id='one')\n"
-            "for _ in range(16):\n"
+            "end = time.monotonic() + 8\n"
+            "while time.monotonic() < end:\n"
             "    emit(type='done', outcome='completed')\n"
-            "    time.sleep(0.5)\n",
+            f"    {pause}\n",
             "go",
             [],
             [],
