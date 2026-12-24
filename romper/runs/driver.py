@@ -68,6 +68,12 @@ MAX_TURN_EVENTS = 5000
 # How long a run's display has to make its socket and its cookie, and how
 # often that is asked. Xvfb with no desktop on it needs well under a second.
 DISPLAY_READY_SECONDS = 30.0
+# How long a display stop waits for systemd when its caller has no budget of
+# its own, which is every settle. Xvfb ends well under a second after its
+# signal. The run's row names a display this gave up on, and the proof pass
+# asks for it again, so nothing waits longer: a stopping daemon has a minute
+# for all its runs.
+DISPLAY_STOP_SECONDS = 5.0
 # The least a display stop waits for systemd, however little its caller has
 # left: a request cut off before systemd has it would never be carried out.
 DISPLAY_STOP_FLOOR_SECONDS = 1.0
@@ -180,7 +186,8 @@ def release_display(
 
     A caller with a budget passes the `time.monotonic()` it ends at. The stop
     waits no longer than that for systemd, down to a floor of its own, and the
-    write that clears the row no longer than that for the store.
+    write that clears the row no longer than that for the store. Without one
+    the stop waits `DISPLAY_STOP_SECONDS`.
     """
     if not runs.holds_display(run_id=run_id, display=number, generation=generation):
         return False
@@ -218,7 +225,7 @@ def _stop_display(
     shape: this display's own, and a sibling's that the firewall rewrite at
     the end of a stop reads.
     """
-    timeout = display.COMMAND_TIMEOUT_SECONDS
+    timeout = DISPLAY_STOP_SECONDS
     if deadline is not None:
         timeout = max(DISPLAY_STOP_FLOOR_SECONDS, deadline - time.monotonic())
     try:
