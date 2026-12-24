@@ -628,13 +628,20 @@ def _release_unnamed_displays(
     by its own number, generation and kind, and one that cannot be read or
     stopped stays for the next start, because a refusal here would refuse every
     start (B9).
+
+    The pass has the budget of a proof pass, because a start and every claim
+    wait for it, and each stop gets what is left. systemd goes on with a stop
+    this gave up on. What the budget did not reach stays for the next start.
     """
     if layout.mode is not RunsMode.HOST:
         return
     runs.clear_settled_displays()
     named = runs.named_displays()
     manager = driver.display_manager()
+    deadline = time.monotonic() + WORKER_PROOF_PASS_SECONDS
     for number, generation in _readable_run_displays(manager):
+        if time.monotonic() >= deadline:
+            return
         if (number, generation) in named:
             continue
         try:
@@ -643,7 +650,9 @@ def _release_unnamed_displays(
             raise RunError(
                 "audit_unavailable", "audit log could not be written safely"
             ) from None
-        driver._stop_display(manager, number=number, generation=generation)
+        driver._stop_display(
+            manager, number=number, generation=generation, deadline=deadline
+        )
 
 
 def _settle_run(
