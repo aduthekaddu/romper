@@ -958,35 +958,36 @@ def _parse_utc_timestamp(value: object) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
+# Every time a run's rows hold. A claim, a queued turn, a stopped one, a steer
+# and an artifact each write a time with no event beside it, so the last event
+# alone does not say how late a run has got. Every event is written at a time
+# this rule gave, so the last of them is the latest.
+RUN_TIME_QUERIES = (
+    "SELECT created_at, started_at, finished_at FROM runs WHERE run_id = ?",
+    "SELECT created_at FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
+    "SELECT MAX(created_at), MAX(claimed_at), MAX(finished_at) "
+    + "FROM turns WHERE run_id = ?",
+    "SELECT MAX(created_at), MAX(settled_at) FROM steers WHERE run_id = ?",
+    "SELECT MAX(created_at), MAX(finished_at) FROM artifacts WHERE run_id = ?",
+)
+
+
 def _monotonic_timestamp(
     conn: sqlite3.Connection,
     run_id: str,
     candidate: str,
 ) -> str:
+    """This time, or the latest one this run already holds when the clock has
+    been set back since. Every writer of a run's time asks here first."""
     candidate_dt = _parse_utc_timestamp(candidate)
     if candidate_dt is None:
         return candidate
     floor_dt = candidate_dt
-    run_row = conn.execute(
-        "SELECT created_at, started_at FROM runs WHERE run_id = ?",
-        (run_id,),
-    ).fetchone()
-    if run_row is not None:
-        for raw_ts in (run_row["created_at"], run_row["started_at"]):
+    for query in RUN_TIME_QUERIES:
+        for raw_ts in conn.execute(query, (run_id,)).fetchone() or ():
             parsed = _parse_utc_timestamp(raw_ts)
             if parsed is not None and parsed > floor_dt:
                 floor_dt = parsed
-    # A claim writes its own time and no event, so the last event alone does
-    # not say how late this run has got.
-    for query in (
-        "SELECT created_at FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
-        "SELECT claimed_at FROM turns WHERE run_id = ? "
-        + "AND claimed_at IS NOT NULL ORDER BY seq DESC LIMIT 1",
-    ):
-        row = conn.execute(query, (run_id,)).fetchone()
-        parsed = None if row is None else _parse_utc_timestamp(row[0])
-        if parsed is not None and parsed > floor_dt:
-            floor_dt = parsed
     return candidate if floor_dt == candidate_dt else floor_dt.isoformat()
 
 
@@ -2824,7 +2825,7 @@ class RunStore:
                     display,
                     display_generation,
                     unit,
-                    created_at,
+                    _monotonic_timestamp(conn, run_id, created_at),
                 ),
             )
 
@@ -2852,11 +2853,12 @@ class RunStore:
                 "store_unavailable", "an artifact settles complete or failed"
             )
         with self._write_tx() as conn:
+            at = _monotonic_timestamp(conn, run_id, finished_at)
             cursor = conn.execute(
                 "UPDATE artifacts SET state = ?, bytes = ?, sha256 = ?, "
                 "reason = ?, finished_at = ? "
                 "WHERE artifact_id = ? AND run_id = ? AND state = 'recording'",
-                (state, size, sha256, reason, finished_at, artifact_id, run_id),
+                (state, size, sha256, reason, at, artifact_id, run_id),
             )
             if cursor.rowcount != 1:
                 return False
@@ -2870,7 +2872,7 @@ class RunStore:
                     run_id=run_id,
                     turn_id=None if turn_id is None else int(turn_id),
                     event_type="artifact.created",
-                    created_at=finished_at,
+                    created_at=at,
                     payload=event,
                 )
             return True
@@ -3338,7 +3340,7 @@ class RunStore:
                 run_id=run_id,
                 turn_id=turn_id,
                 event_type=event_type,
-                created_at=created_at,
+                created_at=_monotonic_timestamp(conn, run_id, created_at),
                 payload=payload,
             )
 
@@ -3394,7 +3396,7 @@ class RunStore:
                     run_id=run_id,
                     turn_id=turn_id,
                     event_type="usage.updated",
-                    created_at=created_at,
+                    created_at=_monotonic_timestamp(conn, run_id, created_at),
                     payload=event,
                 )
 
