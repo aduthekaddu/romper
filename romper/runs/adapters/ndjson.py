@@ -319,4 +319,10 @@ class NdjsonSession:
                 raise RunError(
                     "worker_failed", "NDJSON worker exited with an error"
                 ) from None
+            if outcome is TurnOutcome.FAILED:
+                # A failed turn settles with the code of its failure, and the
+                # worker's own report is the only one there is.
+                raise RunError(
+                    "worker_failed", "NDJSON worker reported a failed turn"
+                ) from None
             return outcome or TurnOutcome.COMPLETED
