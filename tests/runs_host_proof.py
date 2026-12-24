@@ -103,6 +103,8 @@ RUNS_DIR = "/var/lib/romper/runs"
 SANDBOX_BINARY = "/opt/romper/libexec/romper-run-bwrap"
 SERVICE = "romper-runs.service"
 SETTLE_TIMEOUT_SECONDS = 180
+# The active states systemd gives a unit that is between two others.
+UNSETTLED_STATES = frozenset({"activating", "deactivating", "reloading"})
 SCOPE_PROPERTIES = "LoadState,ActiveState,ControlGroup,BindsTo,InvocationID"
 # The exit code of a run command, printed after its JSON.
 RC_MARKER = "romper-rc="
@@ -246,6 +248,9 @@ FIXTURE_WORKER = "fixture"
 # Where setup builds the Hermes runtime a run executes, and where the pin it
 # is checked against is kept in this checkout.
 HERMES_RUNTIME_PARENT = "/opt/romper/apps/hermes-run"
+# Where a package environment keeps its program, from the folder its checkout
+# is in.
+HERMES_PROGRAMS = "installs/*/environments/*/venv/bin/hermes"
 CATALOG_DIR = "catalog"
 # The one allocator's records, and where an X server puts its socket. Both are
 # read here and neither is written.
@@ -2562,6 +2567,11 @@ for name in sorted(os.listdir(root)):
 print(json.dumps(out))
 """
 
+GLOB = """
+import glob, json
+print(json.dumps(sorted(glob.glob({pattern!r}))))
+"""
+
 UNIT_STATES = """
 import json, subprocess
 shown = subprocess.run(
@@ -2767,13 +2777,22 @@ def unit_snapshot(host: Host, label: str) -> dict[str, object]:
     measured on this serving host, 35 of the 49 names in `/etc/systemd/system`
     are absent from `systemctl list-units --all`, and the comparison answered
     `unread=['unit_states']` on a host nothing had changed. A unit that stops
-    is still a change, by its state or by losing its entry."""
+    is still a change, by its state or by losing its entry.
+
+    A unit on its way between two states is read again until it settles. The
+    timer of `romper-usage.service` runs it for a second every five minutes,
+    and a reading inside that second compared `activating` with `inactive` on
+    a host nothing had changed. A unit still on its way when the wait ends is
+    reported as it is."""
     units = unit_digests(host, f"{label}-units")
-    states = unit_states(host, f"{label}-unit-states")
-    return {
-        "units": units,
-        "unit_states": {name: state for name, state in states.items() if name in units},
-    }
+    deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
+    while True:
+        loaded = unit_states(host, f"{label}-unit-states")
+        states = {name: state for name, state in loaded.items() if name in units}
+        moving = UNSETTLED_STATES.intersection(states.values())
+        if not moving or time.monotonic() >= deadline:
+            return {"units": units, "unit_states": states}
+        time.sleep(1)
 
 
 def unit_states(host: Host, label: str) -> dict[str, str]:
@@ -2955,7 +2974,7 @@ def drainage_verdict(answers: dict[str, dict[str, str]]) -> tuple[bool, str]:
 
 
 def catalog_pin(key: str) -> dict[str, str]:
-    """The version, command, program and pinned commit of one catalog row, read
+    """The version, command, checkout and pinned commit of one catalog row, read
     from this checkout. The pin is the claim a measured host is held to, so it comes
     from the tree being proved and never from the host."""
     name = CATALOG_IDS.get(key)
@@ -2973,18 +2992,28 @@ def catalog_pin(key: str) -> dict[str, str]:
         "command": str(pinned.get("command") or ""),
         "commit": str(source.get("commit") or ""),
         "checkout": str(source.get("checkout") or "").removeprefix("~/"),
-        "binary": str(source.get("binary") or "").removeprefix("~/"),
     }
 
 
-def measured_program(key: str, pin: dict[str, str]) -> str:
-    """The program step 3 runs, as root, for one CLI. Setup's own launcher on
+def measured_command(host: Host, key: str, pin: dict[str, str]) -> list[str]:
+    """The command step 3 runs, as root, for one CLI. Setup's own launcher on
     the PATH answers for every CLI but Hermes, whose launcher there starts the
     desktop's install, a file the desktop account may write. A run launches the
-    root-owned tree setup built beside it, and so does this."""
-    if key == "hermes":
-        return f"{HERMES_RUNTIME_PARENT}/{pin.get('version')}/{pin.get('binary')}"
-    return pin.get("command") or key
+    program inside the package environment of the root-owned tree setup built
+    beside it, and so does this. That program knows its version only when it is
+    told where its checkout is. A tree with no such program, or with two, names
+    a path nothing is at, so the CLI prints no version."""
+    if key != "hermes":
+        return [pin.get("command") or key]
+    tree = Path(HERMES_RUNTIME_PARENT, pin.get("version", ""))
+    checkout = tree / pin.get("checkout", "")
+    programs = host.py(
+        "3e-hermes-environment",
+        GLOB.format(pattern=str(checkout.parent / HERMES_PROGRAMS)),
+    )
+    found = programs if isinstance(programs, list) and len(programs) == 1 else []
+    program = str(found[0]) if found else f"{checkout}/no-program"
+    return ["/usr/bin/env", f"HERMES_INSTALL_ROOT={checkout}", program]
 
 
 def signed_curl(token_file: str, path: str, options: str = "") -> str:
@@ -4335,11 +4364,14 @@ def _preserved(host: Host, label: str) -> dict[str, object]:
 # and the row it confirms or corrects is read by a person from that file.
 MEASURE = """
 export PATH=/opt/romper/apps/bin:$PATH
+HOME=$(mktemp -d) || exit 1
+export HOME
+trap 'rm -rf "$HOME"' EXIT
 type -a {command} 2>&1 || true
 {command} --version 2>&1 | head -5 || true
 {command} --help 2>&1 | head -120 || true
 for sub in {subcommands}; do
-  printf '\\n--- %s %s --help\\n' {command} "$sub"
+  printf '\\n--- %s --help\\n' "$sub"
   {command} "$sub" --help 2>&1 | head -60 || true
 done
 shown=$({command} --version 2>&1) || shown=
@@ -4401,7 +4433,7 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
         measured = host.sh(
             f"3e-measure-{key}",
             MEASURE.format(
-                command=shlex.quote(measured_program(key, pin)),
+                command=shlex.join(measured_command(host, key, pin)),
                 subcommands=" ".join(shlex.quote(name) for name in CLI_SUBCOMMANDS),
                 marker=VERSION_MARKER,
             ),

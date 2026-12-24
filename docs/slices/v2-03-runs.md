@@ -47,12 +47,12 @@ This slice builds a self-hosted cloud-agent run manager modeled on how coordinat
 4. **Canonical normalized event stream**: `run.queued`, `run.started`, `message.user`, `message.assistant`, `tool.started`, `tool.finished`, `command.output`, `file.changed`, `approval.requested`, `artifact.created`, `usage.updated`, `run.finished`.
 5. **Worker adapters** in `romper/runs/adapters/`:
    - **Codex (`codex`)**: `codex app-server` over JSON-RPC stdio for live turn steering and interrupts, with `codex exec --json` and `codex exec resume` fallback (see [non-interactive Codex docs](https://developers.openai.com/codex/noninteractive)).
-   - **Claude Code (`claude`)**: `claude -p --output-format stream-json --input-format stream-json --resume <session-id>`.
+   - **Claude Code (`claude`)**: `claude -p --output-format stream-json --input-format stream-json --verbose --resume <session-id>`.
    - **Grok Build (`grok`)**: `grok agent stdio` (ACP) and `grok -p --output-format streaming-json --session-id <id> --resume <id>`.
    - **Antigravity (`agy`)**: `agy acp` (ACP stdio) and `agy -p --output-format stream-json --input-format stream-json --conversation <id>`.
    - **Cursor CLI (`cursor-agent`)**: `cursor-agent -p --output-format stream-json --stream-partial-output --resume <chatId>`.
    - **OpenCode (`opencode`)**: One process per turn with `opencode run --format json --session <id>`.
-   - **Hermes Agent (`hermes`)**: `hermes chat -q <prompt> --format stream-json --resume <id>` backed by a standalone root-owned runtime outside `/home/romper`.
+   - **Hermes Agent (`hermes`)**: `hermes chat --format stream-json --query-file - --resume <id>`, with the prompt on its standard input, backed by a standalone root-owned runtime outside `/home/romper`.
    - **Generic ACP and CLI adapters**: configurable command templates speaking the [Agent Client Protocol](https://agentclientprotocol.com/protocol/v1/session-setup) or newline-delimited JSON.
    - *(Exact vendor CLI flags, sandbox flags, and wire frames remain unverified against the pinned binaries until their Tier 2A/2B gates.)*
 6. **Concurrency, worktree isolation, and sandboxing**: Configured global and per-agent concurrency limits; isolated per-run worker checkout at `/var/lib/romper/runs/<id>/worktree` materialized from the operator-provisioned repository path (Decision 2); authoritative trusted snapshot store at `/var/lib/romper/runs/<id>/snapshots.git` (`root:root`, `0700`); workers running as dedicated non-root `romper-run` inside `bwrap` (with optional Docker backend only if explicitly configured and already installed) binding only the run worktree read-write and explicitly approved run-only provider credentials when required; never exposing `/home/romper`, `/etc/romper/secrets/`, or `agent_root`.

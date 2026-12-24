@@ -256,10 +256,10 @@ class NotReady(RunError):
 
 
 # What a row's pin is: a file this root hashes, or a runtime tree the resolver
-# beside the registry proved. `RUNTIME_CHECKS` maps the rows that resolve to a
-# tree instead of a file.
+# beside the registry proved. `RUNTIMES` maps the rows that resolve to a tree
+# instead of a file.
 WorkerPin = PinnedBinary | hermes.Runtime
-RUNTIME_CHECKS = {"hermes": (hermes.runtime_reason, hermes.runtime)}
+RUNTIMES = {"hermes": hermes.runtime}
 
 
 def report(
@@ -522,12 +522,8 @@ def _pin(layout: RunsLayout, setting: AgentConfig) -> WorkerPin:
         raise RunError(
             "binary_mismatch", f"the app catalog cannot be read: {error}"
         ) from None
-    resolvers = RUNTIME_CHECKS.get(spec.key)
-    if recipe is not None and resolvers is not None:
-        check, resolve = resolvers
-        reason = check(layout, recipe)
-        if reason is not None:
-            raise RunError(reason.code, reason.message)
+    resolve = RUNTIMES.get(spec.key)
+    if recipe is not None and resolve is not None:
         return resolve(layout, recipe)
     digest = None
     if recipe is not None and (download := recipe.source.download) is not None:
