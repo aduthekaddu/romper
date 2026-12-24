@@ -172,8 +172,8 @@ def release_display(
     The row is what says the run still holds it, so a second release finds
     nothing to do and stops nothing. The row is cleared only once the display
     this run was given is gone, so a stop that did not take leaves a row that
-    still names exactly the display to end, which is what the next start's
-    release pass reads. The answer is whether this call released it.
+    still names exactly the display to end, which is what the claim loop's next
+    pass reads. The answer is whether this call released it.
 
     A caller with a budget passes the `time.monotonic()` it ends at, and the
     write that clears the row waits no longer than that for the store.
