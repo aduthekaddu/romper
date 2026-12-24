@@ -2737,9 +2737,9 @@ class RunStore:
             ) from None
         return {(int(row["display"]), row["display_generation"]) for row in rows}
 
-    def clear_settled_displays(self) -> None:
-        """Forget the display every settled run's row still names, unless that
-        run's worker may still be drawing on it.
+    def settled_displays(self) -> dict[tuple[int, str], str]:
+        """The run each display belongs to whose settled row still names it,
+        unless that run's worker may still be drawing on it.
 
         A run display belongs to a run a driver owns. A run's own thread
         releases its display after the turn settled the run, so a daemon
@@ -2748,19 +2748,26 @@ class RunStore:
 
         A row whose slot is still held is the one exception: nothing proved
         that worker gone, so the screen stays the run's own and the row goes
-        on naming exactly the display to end. Forgetting it here would hand
-        the number to the pass that releases what no run names, and that pass
-        would stop a server a live worker may be drawing on. The pass that
+        on naming exactly the display to end. Answering it here would hand the
+        number to the pass that releases what no active run names, and that
+        pass would stop a server a live worker may be drawing on. The pass that
         proves the worker gone releases the display and clears the row.
         """
-        states = sorted(UNOWNED_STATE_NAMES)
-        with self._write_tx() as conn:
-            conn.execute(
-                "UPDATE runs SET display = NULL, display_generation = NULL "
-                "WHERE display IS NOT NULL AND worker_held = 0 "
-                f"AND state IN ({','.join('?' * len(states))})",
-                states,
-            )
+        try:
+            with self._read_conn() as conn:
+                rows = conn.execute(
+                    "SELECT run_id, display, display_generation FROM runs "
+                    "WHERE display IS NOT NULL AND worker_held = 0 "
+                    f"AND state IN ({_UNOWNED_STATES_SQL})"
+                ).fetchall()
+        except sqlite3.Error:
+            raise RunError(
+                "store_unavailable", "runs database could not be read"
+            ) from None
+        return {
+            (int(row["display"]), row["display_generation"]): str(row["run_id"])
+            for row in rows
+        }
 
     def clear_display(
         self,

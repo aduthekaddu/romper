@@ -613,6 +613,63 @@ def test_a_proof_the_pass_cut_short_is_the_first_of_the_next_pass(
         layout.close()
 
 
+def test_a_display_stop_the_pass_cut_short_is_the_first_of_the_next_pass(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A row whose worker is gone and whose display got only what the rows
+    before it left is asked again first. It was read as done, so a first row
+    that stayed slow left its display running on every pass (3E-W-8)."""
+    layout, runs = _store(tmp_path)
+
+    def proof(
+        _layout: object,
+        held: store_module.HeldWorker,
+        _live: set[str],
+        *,
+        deadline: float,
+    ) -> bool:
+        if held.run_id == "storeshowfirst":
+            time.sleep(0.2)
+            return False
+        return True
+
+    def stop(_manager: object, *, deadline: float, **_named: object) -> bool:
+        left = deadline - time.monotonic()
+        time.sleep(max(0.0, min(0.15, left)))
+        return left >= 0.15
+
+    try:
+        for number, run_id in ((81, "storeshowfirst"), (82, "storeshowlast")):
+            turn_id = _running(runs, layout, run_id)
+            with closing(sqlite3.connect(layout.database)) as conn, conn:
+                conn.execute("UPDATE runs SET gui = 1 WHERE run_id = ?", (run_id,))
+            runs.record_display(run_id=run_id, display=number, generation="a" * 32)
+            runs.fail_run(
+                run_id=run_id,
+                turn_id=turn_id,
+                reason=driver.SCOPE_UNDRAINED,
+                finished_at=AT,
+                worker_held=True,
+            )
+        monkeypatch.setattr(daemon, "_worker_proven_gone", proof)
+        monkeypatch.setattr(driver, "_stop_display", stop)
+
+        cursor: str | None = None
+        for _ in range(3):
+            cursor = daemon._release_proven_workers(
+                layout,
+                runs,
+                runs.read_daemon_work().held_workers,
+                set(),
+                start_at=cursor,
+                seconds=0.25,
+            )
+
+        assert runs.named_displays() == {(81, "a" * 32)}
+    finally:
+        layout.close()
+
+
 def test_recordings_of_one_time_are_listed_in_the_order_of_their_turns(
     tmp_path: Path,
 ) -> None:

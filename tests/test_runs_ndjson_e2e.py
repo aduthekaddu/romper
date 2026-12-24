@@ -330,6 +330,26 @@ def test_a_worker_that_stops_reading_stdin_fails_worker_unresponsive(
     assert 4.5 <= elapsed <= 12.0, elapsed
 
 
+def test_a_turn_its_worker_reports_as_failed_settles_failed(bidi_env, run_daemon):
+    """A worker may report a failed turn and exit with success. That turn had no
+    failure code, so its settle raised and the checkout was lost (3E-W-2)."""
+    _start(run_daemon, bidi_env, launcher=_bidi_command())
+    run_id = _create(bidi_env, "report a failure")
+
+    settled = _settled(bidi_env, run_id)
+
+    assert (settled["state"], settled["turns"][0]["reason"]) == (
+        "failed",
+        "worker_failed",
+    ), settled
+    assert (settled["snapshot_status"], settled["resumable"]) == ("verified", True)
+    root = bidi_env.state_dir / "runs" / run_id / "snapshots.git"
+    assert (
+        _git_store(bidi_env, root, "show", "refs/romper/latest:failed.txt")
+        == "FAILED\n"
+    )
+
+
 def test_bidi_interrupt_uses_the_row_s_channel(
     unserved_runs_env, sandbox_binary, egress_binary, run_daemon
 ):
@@ -364,6 +384,7 @@ def _bidi_cli(observer: str, argv: list[str]) -> int:
         steer=Steer.STDIN,
         ndjson=replace(
             spec.ndjson,
+            outcomes=(*spec.ndjson.outcomes, ("failed", "failed")),
             input=NdjsonInput(
                 template='{"type":"user","message":{"role":"user"}}',
                 text="/message/content",

@@ -564,7 +564,7 @@ def _drop_recorder_claim(runs: RunStore, *, run_id: str, artifact_id: str) -> No
     a claim that stays costs one more stop of a unit that has gone."""
     try:
         runs.drop_recorder_claim(run_id=run_id, artifact_id=artifact_id)
-    except (RunError, sqlite3.Error):
+    except (OSError, RunError, sqlite3.Error):
         pass
 
 

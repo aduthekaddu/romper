@@ -348,7 +348,7 @@ SCHEMA_V5_SQL = {
 # row that was still recording and dropped by a row that had settled, which is
 # where v4's own recovery looked. The column as SQLite reports it, after the
 # table's v4 columns.
-V5_ARTIFACT_CLAIMS = {"recording": "running", "failed": "stopped"}
+V5_ARTIFACT_CLAIMS = {"running.mp4": "running", "settled.mp4": "stopped"}
 V5_ARTIFACTS_TABLE_INFO = (("recorder", "TEXT", 1, "'stopped'", 0),)
 
 # What v4 puts on every run row, and what each column reads as before a run
@@ -1436,7 +1436,8 @@ def test_daemon_migrates_a_v4_store_to_v5_once(
     artifact row gains the claim on its recorder's stop, held by the row that
     was still recording and dropped by the row that had settled, which is where
     v4's own recovery looked. Every value the store already held stays exactly
-    as it was, and a second start migrates nothing again."""
+    as it was, but for the recording its settled run left unfinished, which the
+    same start fails (3E-V-3), and a second start migrates nothing again."""
     runs_env = unserved_runs_env
     db_path = _write_v4_store(runs_env)
     assert _read_schema(db_path)[0] == 4
@@ -1448,6 +1449,16 @@ def test_daemon_migrates_a_v4_store_to_v5_once(
 
     assert _read_schema(db_path)[0] == SCHEMA_VERSION
     after = _rows_of(db_path, V4_ROW_TABLES)
+    [outlived] = [row for row in before["artifacts"] if row["state"] == "recording"]
+    [failed] = [
+        row
+        for row in after["artifacts"]
+        if row["artifact_id"] == outlived["artifact_id"]
+    ]
+    assert failed["finished_at"] is not None
+    outlived.update(
+        state="failed", reason="daemon_restarted", finished_at=failed["finished_at"]
+    )
     assert {
         table: [
             {key: value for key, value in row.items() if key not in V5_ADDED_KEYS}
@@ -1459,7 +1470,7 @@ def test_daemon_migrates_a_v4_store_to_v5_once(
         {key: row[key] for key in V5_RUN_COLUMNS} == V5_RUN_COLUMNS
         for row in after["runs"]
     )
-    assert {str(row["state"]): row["recorder"] for row in after["artifacts"]} == (
+    assert {str(row["name"]): row["recorder"] for row in after["artifacts"]} == (
         V5_ARTIFACT_CLAIMS
     )
     assert _query(db_path, "PRAGMA foreign_key_check") == []
