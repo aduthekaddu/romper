@@ -43,7 +43,7 @@ from romper.runs import (
     scopes,
 )
 from romper.runs.layout import ARTIFACTS, RunsLayout
-from romper.runs.store import ArtifactRecord, RunStore
+from romper.runs.store import ArtifactRecord, RunStore, busy_left
 
 # The one kind of artifact a run produces. The directory every artifact of a
 # run lives in is the layout's, re-exported here because this module is what
@@ -592,7 +592,9 @@ def _drop_claim_once_stopped(
         # and the time left is the next recorder's.
         return failure
     if not _still_running(runs, unit, deadline=deadline):
-        _drop_recorder_claim(runs, run_id=run_id, artifact_id=artifact_id)
+        _drop_recorder_claim(
+            runs, run_id=run_id, artifact_id=artifact_id, deadline=deadline
+        )
     return failure
 
 
@@ -604,12 +606,16 @@ def _wait(usual: float, deadline: float | None) -> float:
     return max(RECOVERY_FLOOR_SECONDS, deadline - time.monotonic())
 
 
-def _drop_recorder_claim(runs: RunStore, *, run_id: str, artifact_id: str) -> None:
+def _drop_recorder_claim(
+    runs: RunStore, *, run_id: str, artifact_id: str, deadline: float | None = None
+) -> None:
     """Write that the recorder has stopped, and let a store that cannot be
     written leave the claim: this runs in a teardown that raises nothing, and
     a claim that stays costs one more stop of a unit that has gone."""
     try:
-        runs.drop_recorder_claim(run_id=run_id, artifact_id=artifact_id)
+        runs.drop_recorder_claim(
+            run_id=run_id, artifact_id=artifact_id, busy=busy_left(deadline)
+        )
     except (OSError, RunError, sqlite3.Error):
         pass
 
