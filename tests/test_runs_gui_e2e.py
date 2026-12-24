@@ -1057,6 +1057,66 @@ def test_orphan_displays_that_will_not_stop_hold_a_start_for_one_pass(
     assert manager.records(display_module.RUN_KIND) == []
 
 
+def test_an_orphan_display_that_will_not_stop_keeps_no_other_one(
+    host_displays, monkeypatch
+) -> None:
+    """Each start reads the leftover displays in one order. A first one that
+    spent the whole pass every time left the ones after it for ever, so each
+    stop gets its share of the pass (3E-W-12)."""
+    from romper.runs import daemon
+
+    layout, runs, manager, _ = host_displays
+    systemd = manager.runner
+    stuck, stoppable = [
+        manager.start_reserved(manager.reserve(kind=display_module.RUN_KIND))
+        for _ in range(2)
+    ]
+    monkeypatch.setattr(daemon, "WORKER_PROOF_PASS_SECONDS", 2.0)
+
+    def hangs(argv, **kwargs):
+        if argv == ["systemctl", "stop", stuck.unit]:
+            time.sleep(kwargs["timeout"])
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return systemd(argv, **kwargs)
+
+    manager.runner = hangs
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    assert systemd.units[stoppable.unit] == "inactive"
+    assert [one.display for one in manager.records(display_module.RUN_KIND)] == [
+        stuck.display
+    ]
+
+
+def test_a_settled_run_s_row_names_its_display_until_the_start_stopped_it(
+    host_displays,
+) -> None:
+    """The start stops a settled run's display before it forgets it. A row that
+    was forgotten first named nothing when the stop failed, so a resume took a
+    second display and nothing asked for the first until a restart
+    (3E-W-12)."""
+    from romper.runs import daemon
+
+    layout, runs, manager, _ = host_displays
+    run_id, unit, _ = _resumed_gui_run(layout, runs, manager, live=False)
+    systemd = manager.runner
+    refused = _refuse_first_stop(manager)
+
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    assert refused == [["systemctl", "stop", unit]]
+    assert _row(runs, run_id)[1] == 78
+    assert runs.claim_run(run_id) is None
+
+    daemon._release_proven_workers(
+        layout, runs, runs.read_daemon_work().held_workers, set()
+    )
+
+    assert systemd.units[unit] == "inactive"
+    assert _row(runs, run_id) == (1, None, None)
+    assert runs.claim_run(run_id) is not None
+
+
 @pytest.fixture
 def failed_launch(tmp_path, monkeypatch):
     """A claimed host run with a screen, and a call that drives it to a launch

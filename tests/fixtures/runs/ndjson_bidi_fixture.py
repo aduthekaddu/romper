@@ -34,6 +34,10 @@ def main():
     signal.signal(signal.SIGINT, interrupted)
     prompt = record(json.loads(sys.stdin.readline()))
     emit("session", id="ndjson-bidi-session")
+    if prompt == "report a failure":
+        Path("failed.txt").write_text("FAILED\n")
+        emit("done", outcome="failed")
+        return
     deadline = time.monotonic() + 40
     while time.monotonic() < deadline:
         if Path("fixture-release.txt").exists():

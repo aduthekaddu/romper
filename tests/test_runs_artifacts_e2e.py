@@ -15,6 +15,7 @@ nothing of a run.
 """
 
 import ast
+import errno
 import hashlib
 import json
 import os
@@ -846,6 +847,29 @@ def test_a_claim_dropped_before_its_artifact_settled_asks_for_no_second_stop(
     settled = _only_row(runs, run_id)
     assert settled["state"] == artifacts.STATE_FAILED
     assert settled["reason"] == artifacts.DAEMON_RESTARTED
+
+
+def test_a_claim_the_store_cannot_drop_fails_no_turn(
+    recorder, gui_store, monkeypatch
+) -> None:
+    """A settle writes the claim before the artifact, and a store file that
+    could not be read is an `OSError`. The artifact settles all the same, and
+    the claim stays for one more stop (3E-W-9)."""
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    recorder()
+    _ready_workspace(layout, runs, env, run_id)
+    recording = _record_one(layout, runs, run_id, _lease(97, Path("/nonexistent")))
+    assert recording is not None
+
+    def unread(**_named: object) -> None:
+        raise OSError(errno.EIO, "synthetic read error")
+
+    monkeypatch.setattr(runs, "drop_recorder_claim", unread)
+
+    artifacts.settle(runs, run_id=run_id, recording=recording, clock=MonotonicClock())
+
+    assert _only_row(runs, run_id)["state"] == artifacts.STATE_FAILED
 
 
 def test_a_recorder_whose_start_failed_asks_for_no_second_stop(

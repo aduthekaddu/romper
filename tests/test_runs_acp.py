@@ -1,5 +1,6 @@
 """ACP turn timing with a scripted peer and a controlled clock."""
 
+import math
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -12,16 +13,22 @@ from romper.runs.transitions import Control, TurnOutcome
 
 
 @pytest.mark.parametrize(
-    ("reply_at", "reason", "expected"),
+    ("reply_at", "reason", "expected", "taken"),
     [
-        (51, "end_turn", TurnOutcome.COMPLETED),
-        (71, "cancelled", TurnOutcome.TURN_TIMEOUT),
+        (51, "end_turn", TurnOutcome.COMPLETED, 1),
+        # No word of the peer's comes before the grace of its cancel ends.
+        (71, "cancelled", TurnOutcome.TURN_TIMEOUT, 0),
+        # The peer's first word is the end of a turn the timeout has already
+        # cancelled. It took the turn, so the turn timed out and its launch did
+        # not fail (3E-W-3).
+        (61, "end_turn", TurnOutcome.TURN_TIMEOUT, 1),
     ],
 )
 def test_acp_quiet_turn_obeys_the_configured_timeout(
-    monkeypatch, reply_at, reason, expected
+    monkeypatch, reply_at, reason, expected, taken
 ):
     clock = 0.0
+    on_started = Mock()
     replies = deque(
         [
             (0, {"id": 1, "result": {"protocolVersion": 1}}),
@@ -32,7 +39,7 @@ def test_acp_quiet_turn_obeys_the_configured_timeout(
 
     def read_frame(deadline, *, on_poll):
         nonlocal clock
-        arrival, frame = replies[0]
+        arrival, frame = replies[0] if replies else (math.inf, None)
         while clock < min(arrival, deadline):
             if on_poll():
                 return None
@@ -52,7 +59,7 @@ def test_acp_quiet_turn_obeys_the_configured_timeout(
         session.run_turn(
             prompt="Synthetic slow turn",
             on_event=Mock(),
-            on_started=Mock(),
+            on_started=on_started,
             on_request=Mock(),
             on_usage=Mock(),
             read_control=lambda: (Control.RUN, None),
@@ -66,3 +73,4 @@ def test_acp_quiet_turn_obeys_the_configured_timeout(
         )
         is expected
     )
+    assert on_started.call_count == taken

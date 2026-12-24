@@ -6,6 +6,7 @@ gives and prove that each verdict can fail: a check that passes on an empty
 report, or on a unit that is not running, proves nothing on the host either.
 """
 
+import errno
 import hashlib
 import json
 import os
@@ -77,6 +78,7 @@ from runs_host_proof import (
     check_3e_discovery,
     check_3e_real_adapter,
     check_3e_recovery,
+    check_3e_setup,
     check_restart_and_crash,
     check_slice3e,
     control_choice,
@@ -89,6 +91,7 @@ from runs_host_proof import (
     drain_state,
     egress_verdict,
     endpoint_codes,
+    exported_digest,
     finish_proof_runs,
     fixture_agents,
     foreign_runs_verdict,
@@ -815,13 +818,23 @@ def test_same_rows_verdict_expects_a_refused_account_login_of_the_cli_alone() ->
     )
 
 
-@pytest.mark.parametrize("other", [None, "credential_missing"])
+@pytest.mark.parametrize(
+    ("other", "asked"),
+    [
+        (None, False),
+        ("credential_missing", True),
+        ("egress_unavailable", False),
+        ("egress_stale", False),
+    ],
+)
 def test_the_not_ready_refusal_never_asks_for_a_run_that_could_start(
-    other: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    other: str | None, asked: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`create` does not ask for the handshake again, so an agent that is not
     ready for that alone would get a real run and spend a real turn. The step
-    asks with an agent `create` refuses, or not at all (3E-V-10)."""
+    asks with an agent `create` refuses, or not at all (3E-V-10). A way out
+    that read badly once may read well a second later, so a refusal for that
+    is no refusal to count on either (3E-W-10)."""
     listed = refused_handshake()
     if other is not None:
         listed["agents"].append(
@@ -843,12 +856,76 @@ def test_the_not_ready_refusal_never_asks_for_a_run_that_could_start(
 
     check_3e_discovery(proof, {})
 
-    asked = [s for label, s in host.scripts if label == "3e-create-not-ready"]
-    assert ["grok" in script for script in asked] == ([True] if other else [])
+    scripts = [s for label, s in host.scripts if label == "3e-create-not-ready"]
+    assert ["grok" in script for script in scripts] == ([True] if asked else [])
     verdicts = {name: verdict for name, verdict, _ in proof.results}
     assert verdicts["5: create refuses a not-ready agent and names its reasons"] == (
-        PASS if other else BLOCKED
+        PASS if asked else BLOCKED
     )
+
+
+@pytest.mark.parametrize(("code", "verdict"), [(errno.ENOENT, PASS), (errno.EIO, FAIL)])
+def test_an_artifacts_directory_that_cannot_be_read_is_not_an_absent_one(
+    code: int, verdict: str, tmp_path: Path
+) -> None:
+    """A run that recorded nothing has no directory. One the readback could not
+    read proves nothing about its owner or its mode (3E-W-6)."""
+    path = f"{RUNS_DIR}/run-1/artifacts"
+    host = AnsweringHost(
+        tmp_path / "out",
+        {
+            "3e-store-version": "5",
+            "3e-hermes-owners": json.dumps(
+                {
+                    f"{HERMES_RUNTIME_PARENT}/{catalog.load()['hermes'].version}": {
+                        "missing": errno.ENOENT
+                    }
+                }
+            ),
+            "3e-display-unit": "{}",
+            "3e-owned": "[]",
+            "3e-packages": "[]",
+            "3e-dpkg": "[]",
+            "3e-rows": json.dumps({"run-1": {}}),
+            "3e-artifact-dirs": json.dumps({path: {"missing": code}}),
+        },
+    )
+    proof = Proof(host)
+
+    check_3e_setup(proof, {"root_uid": 0, "root_gid": 0})
+
+    verdicts = {name: answer for name, answer, _ in proof.results}
+    assert verdicts["2: every artifacts directory is root's own at mode 0700"] == (
+        verdict
+    )
+
+
+@pytest.mark.parametrize("ending", ["exit 1", "exit 0"])
+def test_an_export_the_proof_hashes_leaves_no_copy_behind(
+    ending: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The proof exports a private recording to hash it. An export that fails
+    half way has written some of it, and the copy goes either way (3E-W-7)."""
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setenv("TMPDIR", str(work))
+    romper = tmp_path / "romper"
+    romper.write_text(
+        '#!/bin/sh\nprintf recording > "$5/turn-1.mp4"\n' + ending + "\n",
+        encoding="utf-8",
+    )
+    romper.chmod(0o755)
+    monkeypatch.setattr("runs_host_proof.ROMPER", str(romper))
+    host = LocalHost(tmp_path / "out")
+
+    if ending == "exit 1":
+        with pytest.raises(HostError):
+            exported_digest(host, "run-1", "turn-1.mp4")
+    else:
+        assert exported_digest(host, "run-1", "turn-1.mp4") == (
+            hashlib.sha256(b"recording").hexdigest()
+        )
+    assert list(work.iterdir()) == []
 
 
 def test_agents_privacy_verdict_passes_an_answer_that_names_neither() -> None:
@@ -3551,13 +3628,13 @@ def test_the_real_adapter_step_interrupts_a_turn_its_worker_has_taken(
     assert results[claim] == (PASS, "interrupt_rc=0 state='interrupted'")
 
 
-def test_step_3_measures_the_hermes_a_run_launches(
+@pytest.fixture
+def measured_hermes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
-) -> None:
-    """The proof runs as root, and the `hermes` on the PATH is the desktop's,
-    a file the desktop account may write. A run launches the root-owned tree
-    setup built, so that is the program step 3 asks for its version, and the
-    other one never runs. The shell here is this machine's own."""
+):
+    """Drive step 3 for a Hermes whose installed file has this mode, and answer
+    the claim's verdict and the programs that ran. The shell is this machine's
+    own, and the desktop's `hermes` is first on its PATH."""
     pinned = catalog.load()["hermes"]
     root = tmp_path / "host"
     root.mkdir(mode=0o700)
@@ -3569,6 +3646,7 @@ def test_step_3_measures_the_hermes_a_run_launches(
         str(layout.host_path(Path(HERMES_RUNTIME_PARENT))),
     )
     ran = tmp_path / "ran"
+    ran.touch()
     desktop = tmp_path / "bin" / "hermes"
     for path, version in ((built, pinned.version), (desktop, "0.0.1")):
         path.parent.mkdir(parents=True)
@@ -3587,12 +3665,33 @@ def test_step_3_measures_the_hermes_a_run_launches(
                 return super()._run(label, interpreter, script)
             return cli_answer({"error": "daemon_unavailable"}, 1)
 
-    proof = Proof(Measured(None, tmp_path / "out"))
-    check_3e_real_adapter(proof, "hermes", listed)
+    def drive(mode: int) -> tuple[str, set[str]]:
+        built.chmod(mode)
+        proof = Proof(Measured(None, tmp_path / "out"))
+        check_3e_real_adapter(proof, "hermes", listed)
+        results = {name: verdict for name, verdict, _ in proof.results}
+        named = {
+            "run's" if line == str(built) else "desktop's"
+            for line in ran.read_text(encoding="utf-8").splitlines()
+        }
+        return results["3: hermes on this host is the build the catalog pins"], named
 
-    results = {name: verdict for name, verdict, _ in proof.results}
-    assert results["3: hermes on this host is the build the catalog pins"] == PASS
-    assert set(ran.read_text(encoding="utf-8").splitlines()) == {str(built)}
+    return drive
+
+
+def test_step_3_measures_the_hermes_a_run_launches(measured_hermes) -> None:
+    """The proof runs as root, and the `hermes` on the PATH is the desktop's,
+    a file the desktop account may write. A run launches the root-owned tree
+    setup built, so that is the program step 3 asks for its version, and the
+    other one never runs (3E-V-17)."""
+    assert measured_hermes(0o755) == (PASS, {"run's"})
+
+
+def test_a_cli_that_will_not_run_names_no_version(measured_hermes) -> None:
+    """The path of a run's Hermes holds its version, and so does the shell's
+    own message about a file it may not run. That message is no version of the
+    program, so the claim is BLOCKED and never PASS (3E-W-4)."""
+    assert measured_hermes(0o644) == (BLOCKED, set())
 
 
 @pytest.fixture
@@ -3606,8 +3705,10 @@ def one_adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
 
     def drive(listed: dict[str, object], **answers: object) -> dict[str, str]:
-        proof = Proof(AdapterHost(tmp_path / "out", **{"steers": [], **answers}))
+        host = AdapterHost(tmp_path / "out", **{"steers": [], **answers})
+        proof = Proof(host)
         check_3e_real_adapter(proof, "codex", listed)
+        drive.labels = host.labels
         return {name: verdict for name, verdict, _ in proof.results}
 
     return drive
@@ -3676,9 +3777,13 @@ def test_a_binary_the_config_names_is_not_measured_through_the_path(
 ) -> None:
     """The measurement asks the CLI on the PATH. A config that pins a binary of
     its own runs another one, so the claim about the catalog's build is
-    BLOCKED (3E-V-15)."""
+    BLOCKED (3E-V-15), and the program nothing checked never runs (3E-W-5)."""
     claim = "3: codex on this host is the build the catalog pins"
-    assert one_adapter(codex_listed("none", version=None))[claim] == BLOCKED
+    verdicts = one_adapter(codex_listed("none", version=None))
+    assert verdicts[claim] == BLOCKED
+    assert "3e-measure-codex" not in one_adapter.labels
+    completed = "4: codex completes a real turn whose change is in the snapshot store"
+    assert verdicts[completed] == PASS
 
 
 @pytest.fixture

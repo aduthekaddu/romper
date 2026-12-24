@@ -3039,6 +3039,16 @@ def digest_with_bearer(
     return status.strip(), digest.strip()
 
 
+def exported_digest(host: Host, run_id: str, name: str) -> str:
+    """The digest of one recording as `run artifacts --out` copies it."""
+    return host.sh(
+        "3e-artifact-copy",
+        f"work=$(mktemp -d) && {ROMPER} run artifacts {shlex.quote(run_id)} "
+        f'--out "$work" >/dev/null && sha256sum "$work"/{shlex.quote(name)} '
+        '| cut -d" " -f1 && rm -rf "$work"\n',
+    ).strip()
+
+
 def answer_with_bearer(host: Host, label: str, token_file: str, path: str) -> object:
     """What the run service answers one signed request with. The body is kept
     under --out like every other answer; only the verdict reaches stdout."""
@@ -3910,12 +3920,7 @@ def check_3e_artifacts(
         f"if /usr/bin/cat {shlex.quote(path)} >/dev/null 2>&1; "
         "then echo opened; else echo refused; fi\n",
     )
-    copied = host.sh(
-        "3e-artifact-copy",
-        f"work=$(mktemp -d) && {ROMPER} run artifacts {shlex.quote(run_id)} "
-        f'--out "$work" >/dev/null && sha256sum "$work"/{shlex.quote(artifact_name)} '
-        '| cut -d" " -f1 && rm -rf "$work"\n',
-    ).strip()
+    copied = exported_digest(host, run_id, artifact_name)
     proof.check(
         ARTIFACT_CLAIMS[1],
         *artifact_file_verdict(

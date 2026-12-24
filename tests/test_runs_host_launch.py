@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -992,10 +993,14 @@ def _queue_waiting_run(layout: RunsLayout, runs: RunStore, run_id: str) -> None:
 
 
 def _claim_loop(
-    layout: RunsLayout, runs: RunStore, monkeypatch: pytest.MonkeyPatch
+    layout: RunsLayout,
+    runs: RunStore,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    polls: int = 2,
 ) -> tuple[list[str], Callable[[], None]]:
     """The runs the daemon's claim loop started, in order, and a call that
-    drives that loop for two polls. Nothing is launched: a claimed run stays
+    drives that loop for that many polls. Nothing is launched: a claimed run stays
     `starting`, which holds its slot as a launch would."""
     started: list[str] = []
     threads: dict = {}
@@ -1006,12 +1011,12 @@ def _claim_loop(
 
     def loop() -> None:
         shutdown = daemon.Shutdown(60.0)
-        polls = 0
+        polled = 0
 
         def sleep(_seconds: float) -> None:
-            nonlocal polls
-            polls += 1
-            if polls == 2:
+            nonlocal polled
+            polled += 1
+            if polled == polls:
                 shutdown.requested = True
 
         monkeypatch.setattr(daemon.time, "sleep", sleep)
@@ -1033,6 +1038,35 @@ def _claim_loop(
     monkeypatch.setattr(daemon, "_notify", lambda _: None)
     monkeypatch.setattr(driver, "drive_claimed_run", drive)
     return started, loop
+
+
+def test_a_slow_proof_pass_leaves_the_claim_loop_its_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The next pass is due a second after the last one ended. Counted from its
+    start, a pass that spent its budget was due again at once, and the loop did
+    little else for as long as one display would not stop (3E-W-11)."""
+    root = _host_root(tmp_path)
+    _mkdir(_mkdir(_mkdir(root / "var", 0o755) / "log", 0o755) / "romper", 0o700)
+    Systemd(root, monkeypatch)
+    layout = _host_layout(root)
+    passes: list[float] = []
+
+    def slow_pass(*_args: object, **_named: object) -> None:
+        passes.append(time.monotonic())
+        threading.Event().wait(daemon.WORKER_PROOF_SECONDS + 0.1)
+
+    try:
+        runs = RunStore(layout, scheduler=RunsConfig(repos={}, sandbox=None))
+        runs.prepare_store()
+        monkeypatch.setattr(daemon, "_release_proven_workers", slow_pass)
+        _, loop = _claim_loop(layout, runs, monkeypatch, polls=4)
+
+        loop()
+
+        assert len(passes) == 1
+    finally:
+        layout.close()
 
 
 def test_the_claim_loop_claims_nothing_until_a_listing_of_the_scopes_reads(
