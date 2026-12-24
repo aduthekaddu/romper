@@ -865,6 +865,18 @@ def listeners(host: Host, label: str) -> list[str]:
     return [str(line) for line in answer]
 
 
+# What prints every process the run account still has, one line each with its
+# command line, or the marker alone when it has none.
+SURVIVORS = f"pgrep -u romper-run -a || echo {NO_SURVIVORS}\n"
+
+
+def no_survivor(text: str) -> bool:
+    """Whether a `SURVIVORS` readback found no process. The marker is a whole
+    line, because a process that is left prints its command line, and that can
+    hold any word."""
+    return NO_SURVIVORS in text.splitlines()
+
+
 def wait_settled(host: Host, label: str, run_id: str) -> dict[str, object]:
     deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
     while True:
@@ -1049,7 +1061,7 @@ def check_live_worker(proof: Proof, accounts: dict[str, int]) -> None:
     settled = wait_settled(host, "show-live-settled", run_id)
     survivors = host.sh(
         "survivors-live",
-        f"pgrep -u romper-run -a || echo none\n"
+        f"{SURVIVORS}"
         f"systemctl show -p LoadState {unit} | cat\n"
         f"test -d /sys/fs/cgroup/system.slice/{unit} && echo cgroup-there "
         "|| echo cgroup-gone\n"
@@ -1059,8 +1071,8 @@ def check_live_worker(proof: Proof, accounts: dict[str, int]) -> None:
         "2c stop drains the worker, its scope and every process it left",
         settled.get("state") == "stopped"
         and settled.get("snapshot_status") == "verified"
-        and "none" in survivors
-        and "cgroup-gone" in survivors,
+        and no_survivor(survivors)
+        and "cgroup-gone" in survivors.splitlines(),
         f"stop={stopped.get('state')} survivors={survivors.split()}",
     )
     refs = snapshot_refs(host, "snapshot-live", run_id)
@@ -1177,13 +1189,11 @@ def check_worker_egress(proof: Proof) -> None:
         not gained,
         f"gained={len(gained)}",
     )
-    survivors = host.sh(
-        "survivors-egress", "pgrep -u romper-run -a || echo none\nexit 0\n"
-    )
+    survivors = host.sh("survivors-egress", f"{SURVIVORS}exit 0\n")
     proof.check(
         "E3 no process of the run account is left after the settle",
-        "none" in survivors,
-        f"survivors={len(survivors.split()) if 'none' not in survivors else 0}",
+        no_survivor(survivors),
+        f"survivors={0 if no_survivor(survivors) else len(survivors.splitlines())}",
     )
 
 
@@ -1289,10 +1299,7 @@ def check_restart_and_crash(
         drain = unit_drain(host, f"drain-{label.split()[1]}", unit)
         state = host.sh(
             f"state-{label.split()[1]}",
-            "set +e\n"
-            "pgrep -u romper-run -a || echo no-survivors\n"
-            f"systemctl is-active {unrelated}\n"
-            "exit 0\n",
+            f"set +e\n{SURVIVORS}systemctl is-active {unrelated}\nexit 0\n",
         )
         proof.check(
             f"{label}: {INTERRUPT_CLAIMS[0]}",
@@ -1305,7 +1312,7 @@ def check_restart_and_crash(
         survivors = state.replace("\n", " | ")
         proof.check(
             f"{label}: {INTERRUPT_CLAIMS[1]}",
-            drain_state(drain) == DRAINED and "no-survivors" in state,
+            drain_state(drain) == DRAINED and no_survivor(state),
             f"scope={drain_state(drain)} {drain} {survivors}",
         )
         proof.check(
