@@ -829,6 +829,17 @@ def run_json(host: Host, label: str, *arguments: str) -> dict[str, object]:
     return run_cli(host, label, *arguments)[1]
 
 
+def changed_files(host: Host, label: str, run_id: str) -> list[str]:
+    """The files the latest snapshot changed from the commit the run began at,
+    read with git out of the trusted store."""
+    return host.sh(
+        label,
+        "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\n"
+        f"git --git-dir={RUNS_DIR}/{run_id}/snapshots.git diff --name-only "
+        "refs/romper/base refs/romper/latest\n",
+    ).split()
+
+
 def snapshot_refs(host: Host, label: str, run_id: str) -> dict[str, object]:
     """The trusted snapshot store, read with git rather than through romper."""
     git = f"git --git-dir={RUNS_DIR}/{run_id}/snapshots.git"
@@ -1637,7 +1648,8 @@ def _refused_by_create(row: dict[str, object]) -> list[str]:
 def _rows_a_client_gets(answer: object) -> object:
     """The CLI's own answer as a remote client would get it. Only the CLI on
     the host may spend an account login on a handshake, so a row signed in that
-    way carries `handshake` there and nowhere else."""
+    way says there, and nowhere else, that the handshake passed or was
+    refused."""
     if not isinstance(answer, dict) or not isinstance(answer.get("agents"), list):
         return answer
     rows = []
@@ -2299,6 +2311,22 @@ def steer_verdict(
     )
 
 
+ENDED_FIRST = "the turn ended before the steer or the interrupt reached it"
+
+
+def ended_first(
+    code: int, answer: dict[str, object], steers: list[dict[str, object]]
+) -> bool:
+    """4. Whether the turn was over before what was sent to it arrived. The
+    step only sends to a turn it has read running, so a service that knows no
+    running turn, and a steer rejected with the turn's end, each say the turn
+    was faster than the proof. That says nothing about the adapter."""
+    return code != 0 and (
+        answer.get("error") in ("run_not_active", "no_active_turn")
+        or any(row.get("reason") == "turn_ended" for row in steers)
+    )
+
+
 def version_verdict(shown: str, pinned: str) -> tuple[bool, str]:
     """3. The CLI on this host is the build the app catalog pins. The version
     is read out of the program's own `--version`, so a host running another
@@ -2391,7 +2419,7 @@ uri = "file:{db}?mode=ro"
 conn = sqlite3.connect(uri, uri=True)
 conn.row_factory = sqlite3.Row
 rows = conn.execute(
-    "SELECT seq, turn_id, state, settled_at FROM steers WHERE run_id = ?"
+    "SELECT seq, turn_id, state, reason, settled_at FROM steers WHERE run_id = ?"
     " ORDER BY seq",
     ({run_id!r},),
 ).fetchall()
@@ -2659,6 +2687,20 @@ def usage_rows(host: Host, label: str, ids: list[str]) -> list[dict[str, object]
     return [dict(row) for row in answer]
 
 
+def delivered_usage(
+    host: Host, label: str, ids: list[str], expected: int
+) -> list[dict[str, object]]:
+    """The ledger's rows for these turns once this many are in it. The daemon
+    delivers a turn's usage after the turn has settled, and tries again later
+    when another writer holds the ledger. The rows are the last ones read."""
+    deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
+    while True:
+        rows = usage_rows(host, label, ids)
+        if len(rows) >= expected or time.monotonic() >= deadline:
+            return rows
+        time.sleep(2)
+
+
 def dir_names(host: Host, label: str, path: str) -> list[str]:
     """What a directory holds. A directory this host does not have is a
     failed readback and never an empty directory: an empty list would make
@@ -2813,7 +2855,7 @@ UNIT_DRAIN = (
     "if [ -d {cgroup} ]; then\n"
     "  cat {cgroup}/cgroup.events | tr '\\n' ' '\n"
     "  echo\n"
-    "else\n"
+    "elif [ -e {slice}/cgroup.events ]; then\n"
     "  echo cgroup-gone\n"
     "else\n"
     "  echo slice-unread\n"
@@ -3474,7 +3516,6 @@ def check_3e_discovery(proof: Proof, tokens: dict[str, str]) -> object:
             "--prompt",
             "this run is never created",
         )
-        reasons = tuple(str(reason) for reason in (row.get("reasons") or []) if reason)
         proof.check(
             "5: create refuses a not-ready agent and names its reasons",
             *refusal_verdict(
@@ -4330,7 +4371,12 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
         for name in claims:
             proof.blocked(name, "the CLI printed no version: it is not installed")
         return
-    proof.check(claims[0], *version_verdict(shown, pin.get("version", "")))
+    if row.get("version") is None:
+        # The row names no version when `[runs.agents]` pins a binary by its
+        # digest, and then a run executes that one and not the one on the PATH.
+        proof.blocked(claims[0], "the host's config names a binary of its own")
+    else:
+        proof.check(claims[0], *version_verdict(shown, pin.get("version", "")))
 
     code, created = create_run(
         proof,
@@ -4349,15 +4395,17 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
             proof.blocked(name, f"no run was stored: {created.get('error')!r}")
         return
     refs = snapshot_refs(host, f"3e-real-snapshot-{key}", run_id)
+    changed = changed_files(host, f"3e-real-changed-{key}", run_id)
     proof.check(
         claims[1],
         code == 0
         and created.get("state") == "completed"
         and created.get("snapshot_status") == "verified"
-        and REAL_FILE in refs["files"],
+        and REAL_FILE in refs["files"]
+        and REAL_FILE in changed,
         f"rc={code} state={created.get('state')!r} "
         f"snapshot={created.get('snapshot_status')!r} "
-        f"file={REAL_FILE in refs['files']}",
+        f"file={REAL_FILE in refs['files']} changed={REAL_FILE in changed}",
     )
     resume_code, resumed = run_cli(
         host,
@@ -4399,7 +4447,7 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
     if not isinstance(third, str):
         proof.blocked(claims[3], f"no run was stored: {started.get('error')!r}")
     elif steers:
-        steer_code, _ = run_cli(
+        steer_code, answer = run_cli(
             host,
             f"3e-real-steer-{key}",
             "steer",
@@ -4408,34 +4456,41 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
             "Stop counting and reply with the single word STEERED.",
         )
         settled = wait_settled(host, f"3e-real-steered-{key}", third)
-        proof.check(
-            claims[3],
-            *steer_verdict(
-                steer_code,
-                steer_rows(host, f"3e-real-steers-{key}", third),
-                str(settled.get("state")),
-            ),
-        )
+        sent = steer_rows(host, f"3e-real-steers-{key}", third)
+        if ended_first(steer_code, answer, sent):
+            proof.blocked(claims[3], ENDED_FIRST)
+        else:
+            proof.check(
+                claims[3],
+                *steer_verdict(steer_code, sent, str(settled.get("state"))),
+            )
     else:
-        interrupt_code, _ = run_cli(
+        interrupt_code, answer = run_cli(
             host, f"3e-real-interrupt-{key}", "interrupt", third
         )
         settled = wait_settled(host, f"3e-real-interrupted-{key}", third)
-        proof.check(
-            claims[3],
-            interrupt_code == 0 and settled.get("state") == "interrupted",
-            f"interrupt_rc={interrupt_code} state={settled.get('state')!r}",
-        )
+        if ended_first(interrupt_code, answer, []):
+            proof.blocked(claims[3], ENDED_FIRST)
+        else:
+            proof.check(
+                claims[3],
+                interrupt_code == 0 and settled.get("state") == "interrupted",
+                f"interrupt_rc={interrupt_code} state={settled.get('state')!r}",
+            )
 
     declared = (
         str(capabilities.get("usage")) if isinstance(capabilities, dict) else "none"
     )
     turns = turn_rows(host, f"3e-real-turns-{key}", run_id)
     ids = [usage_event_id(run_id, int(str(turn.get("seq")))) for turn in turns]
+    expected = 0 if declared == "none" else len(ids)
     proof.check(
         claims[4],
         *usage_rows_verdict(
-            usage_rows(host, f"3e-real-usage-{key}", ids), key, declared, ids
+            delivered_usage(host, f"3e-real-usage-{key}", ids, expected),
+            key,
+            declared,
+            ids,
         ),
     )
 
