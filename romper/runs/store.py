@@ -2964,12 +2964,15 @@ class RunStore:
 
     def list_artifacts(self, run_id: str) -> list[dict[str, object]]:
         """Every artifact of this run, oldest first, as the three surfaces
-        answer it. No row carries a path: the bytes come from the one fetch."""
+        answer it. A clock set back can give two turns' artifacts one time, and
+        the turn orders those. No row carries a path: the bytes come from the
+        one fetch."""
         with self._read_conn() as conn:
             rows = conn.execute(
                 "SELECT a.*, t.seq AS turn_seq "
                 "FROM artifacts AS a LEFT JOIN turns AS t ON t.turn_id = a.turn_id "
-                "WHERE a.run_id = ? ORDER BY a.created_at, a.artifact_id",
+                "WHERE a.run_id = ? "
+                "ORDER BY a.created_at, a.turn_id, a.artifact_id",
                 (run_id,),
             ).fetchall()
         return [_serialize_artifact(row) for row in rows]
