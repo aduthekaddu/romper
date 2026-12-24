@@ -26,6 +26,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -48,6 +49,7 @@ from romper.runs import (
 )
 from romper.runs import _run_capture as run_capture
 from romper.runs.adapters import codex
+from romper.runs.adapters.base import WorkerAbandoned
 from romper.runs.driver import MonotonicClock
 from romper.runs.launcher import DisplayLease
 from romper.runs.layout import RunsLayout
@@ -950,6 +952,84 @@ def test_daemon_restart_mid_recording_settles_the_artifact_failed_and_the_run_in
     assert runs.show_run(run_id)["state"] == "interrupted"
 
 
+def test_a_recording_its_run_outlived_is_settled_by_the_next_start(
+    recorder, gui_store, monkeypatch
+) -> None:
+    """A store that refused one write leaves no recording unfinished for ever.
+
+    The recorder had stopped and its row said so, the write that settles the
+    artifact failed, and the run settled after it. A start read the claims and
+    the active runs, and this row was neither, so a client saw a recording
+    that never ended. The start settles it and adds no event to a run that has
+    already ended (3E-V-3)."""
+    from romper.runs import daemon
+    from romper.runs.audit import RunsAudit
+
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    fake = recorder(fail_start=False)
+    claim = _ready_workspace(layout, runs, env, run_id)
+    recording = _record_one(layout, runs, run_id, _lease(94, Path("/nonexistent")))
+    assert recording is not None
+
+    def refuses(**_kwargs: object) -> bool:
+        raise RunError("store_unavailable", "synthetic refused write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runs, "settle_artifact", refuses)
+        artifacts.settle(
+            runs, run_id=run_id, recording=recording, clock=MonotonicClock()
+        )
+    runs.fail_run(
+        run_id=run_id,
+        turn_id=claim.turn_id,
+        reason="worker_failed",
+        finished_at=MonotonicClock().now(),
+        worker_held=False,
+    )
+    left = _only_row(runs, run_id)
+    assert (left["state"], left["recorder"]) == (artifacts.STATE_RECORDING, "stopped")
+
+    def events() -> list[str]:
+        with runs._read_conn() as conn:
+            rows = conn.execute(
+                "SELECT type FROM events WHERE run_id = ? ORDER BY seq", (run_id,)
+            ).fetchall()
+        return [str(row["type"]) for row in rows]
+
+    before = events()
+    daemon.recover(layout, runs, RunsAudit(layout))
+
+    settled = _only_row(runs, run_id)
+    assert settled["state"] == artifacts.STATE_FAILED, settled
+    assert settled["reason"] == artifacts.DAEMON_RESTARTED
+    assert events() == before
+    assert [name for name, _ in fake.calls] == ["start", "stop"]
+
+
+def test_a_turn_a_daemon_stop_ends_keeps_the_recording_it_made(
+    capture_tools, bwrap, screen, screen_lease, recorder, displays, gui_store
+) -> None:
+    """A daemon asked to stop ends each turn itself, and that turn's own
+    teardown stops the recorder and reads the file. So a restart leaves a
+    recording that is `complete`; only a daemon that died leaves one `failed`.
+    The host proof reads this row after a restart (3E-V-8)."""
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    mine = screen()
+    lease = screen_lease(mine)
+    displays.invocation = lease.invocation_id
+    fake = recorder(fail_start=False, wait_for_bytes=True)
+
+    with pytest.raises(WorkerAbandoned):
+        _drive_one_turn(
+            layout, runs, env, run_id, lease, bwrap, stopping=lambda: bool(fake.procs)
+        )
+
+    row = _only_row(runs, run_id)
+    assert (row["state"], row["recorder"]) == (artifacts.STATE_COMPLETE, "stopped")
+
+
 def test_a_failed_recording_does_not_fail_the_run(
     capture_tools, bwrap, screen, screen_lease, recorder, displays, gui_store
 ) -> None:
@@ -1029,6 +1109,8 @@ def _drive_one_turn(
     run_id: str,
     lease: DisplayLease,
     bwrap: Path,
+    *,
+    stopping: Callable[[], bool] | None = None,
 ) -> str:
     """Drive this run's one turn with a screen."""
     claim = _ready_workspace(layout, runs, env, run_id)
@@ -1053,6 +1135,7 @@ def _drive_one_turn(
             sandbox=SandboxConfig(bwrap=bwrap),
             screen=lease,
             gui=GuiConfig(enabled=True, size="320x240", max_recording_seconds=30),
+            stopping=stopping,
         )
     finally:
         if lock_fd is not None:

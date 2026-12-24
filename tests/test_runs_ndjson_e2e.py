@@ -17,13 +17,21 @@ from test_runs_core_e2e import (
     _create_args,
     _git_store,
     _read_table_rows,
+    _run_id_args,
     _wait_for_observer_line,
     _wait_for_run_state,
 )
 from test_runs_egress_e2e import _add_egress_config
-from test_runs_interrupt_e2e import _interrupt, _interrupted
-from test_runs_queue_e2e import _queue, _release_turn, _settled, _start, _worktree
-from test_runs_resume_e2e import _events, _resume, _run_row, _snapshot_ref
+from test_runs_interrupt_e2e import _interrupt, _interrupted, _with_turn_timeout
+from test_runs_queue_e2e import (
+    _gated,
+    _queue,
+    _release_turn,
+    _settled,
+    _start,
+    _worktree,
+)
+from test_runs_resume_e2e import _events, _resume, _run_row, _shown, _snapshot_ref
 from test_runs_sandbox_e2e import _add_sandbox_config
 from test_runs_steer_e2e import _steer, _steer_rows
 
@@ -179,6 +187,41 @@ def test_generic_cli_refuses_a_group_writable_command(unserved_runs_env, mode):
 def test_generic_cli_refuses_a_digest_mismatch(unserved_runs_env):
     _configure(unserved_runs_env, mismatch=True)
     _refused(unserved_runs_env, "agent_not_ready", "binary_mismatch")
+
+
+@pytest.mark.parametrize("ended_by", ["a stop", "the turn timeout"])
+def test_a_worker_that_never_answers_fails_its_launch_and_keeps_its_work(
+    unserved_runs_env, sandbox_binary, run_daemon, tmp_path, ended_by
+):
+    """A turn its worker never took is a launch that failed, whatever ended
+    the wait. It settled as a turn the store did not know, so the run failed
+    with `store_unavailable` and lost the checkout (3E-V-4)."""
+    env = unserved_runs_env
+    _add_sandbox_config(env, sandbox_binary)
+    _configure(env)
+    if ended_by == "a stop":
+        _start(run_daemon, env)
+    else:
+        _with_turn_timeout(env, 3)
+        _gated(run_daemon, env, tmp_path, "minute_scale")
+    run_id = _create(env, "silent")
+    made = _worktree(env, run_id) / "silent.txt"
+    deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
+    while not made.exists():
+        assert time.monotonic() < deadline, _shown(env, run_id)
+        time.sleep(0.05)
+    if ended_by == "a stop":
+        _cli_payload(env, _run_id_args(env, "stop", run_id))
+
+    settled = _settled(env, run_id)
+
+    assert (settled["state"], settled["turns"][0]["reason"]) == (
+        "failed",
+        "worker_timeout",
+    ), settled
+    assert (settled["snapshot_status"], settled["resumable"]) == ("verified", True)
+    root = env.state_dir / "runs" / run_id / "snapshots.git"
+    assert _git_store(env, root, "show", "refs/romper/latest:silent.txt") == "SILENT\n"
 
 
 def test_unparsable_frame_fails_the_turn_with_worker_protocol_error(oneshot_env):

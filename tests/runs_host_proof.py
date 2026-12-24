@@ -60,6 +60,7 @@ without those targets fails the count this file holds.
 """
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -345,6 +346,10 @@ GLOBAL_CONCURRENCY = 2
 # the run service's ports: a number romper changed has to fail this proof
 # rather than be followed by it.
 WEB_PORT = 8783
+# Every request of this proof. `-q` comes first, which is where curl takes it
+# as reading no settings file: the account that asks may keep one that changes
+# the request or prints it.
+CURL = "curl -q"
 # The line curl is told to write after a page's body, so one readback carries
 # the status and the body and a curl that could not ask at all is told apart
 # from a page that answered nothing.
@@ -822,6 +827,17 @@ def run_cli(host: Host, label: str, *arguments: str) -> tuple[int, dict[str, obj
 def run_json(host: Host, label: str, *arguments: str) -> dict[str, object]:
     """One `romper run` command's JSON, where its exit code is not the claim."""
     return run_cli(host, label, *arguments)[1]
+
+
+def changed_files(host: Host, label: str, run_id: str) -> list[str]:
+    """The files the latest snapshot changed from the commit the run began at,
+    read with git out of the trusted store."""
+    return host.sh(
+        label,
+        "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\n"
+        f"git --git-dir={RUNS_DIR}/{run_id}/snapshots.git diff --name-only "
+        "refs/romper/base refs/romper/latest\n",
+    ).split()
 
 
 def snapshot_refs(host: Host, label: str, run_id: str) -> dict[str, object]:
@@ -1434,7 +1450,7 @@ def check_run_service(proof: Proof, accounts: dict[str, int]) -> None:
 
     status = host.sh(
         "socket-401",
-        "curl -s -o /dev/null -w '%{http_code}' --unix-socket "
+        f"{CURL} -s -o /dev/null -w '%{{http_code}}' --unix-socket "
         f"{RUN_SERVICE_SOCKET} http://localhost/v1/runs || true",
     ).strip()
     proof.check(
@@ -1447,7 +1463,7 @@ def check_run_service(proof: Proof, accounts: dict[str, int]) -> None:
     as_romper = host.sh(
         "socket-denied",
         "rc=0\n"
-        "answer=$(runuser -u romper -- curl -s -o /dev/null -w '%{http_code}' "
+        f"answer=$(runuser -u romper -- {CURL} -s -o /dev/null -w '%{{http_code}}' "
         f"--unix-socket {RUN_SERVICE_SOCKET} http://localhost/v1/runs "
         "2>/dev/null) || rc=$?\n"
         'echo "code=${answer:-none} rc=$rc"',
@@ -1615,10 +1631,25 @@ def agent_rows_verdict(
     )
 
 
+# The reason of a handshake that was refused, which `create` never asks for.
+HANDSHAKE_FAILED = "handshake_failed"
+
+
+def _refused_by_create(row: dict[str, object]) -> list[str]:
+    """The reasons of one readiness row that `create` refuses a run for. It runs
+    every check but the handshake, so an agent that is not ready for that alone
+    would get a run, and a real turn with it."""
+    reasons = row.get("reasons")
+    if not isinstance(reasons, list):
+        return []
+    return [str(reason) for reason in reasons if reason and reason != HANDSHAKE_FAILED]
+
+
 def _rows_a_client_gets(answer: object) -> object:
     """The CLI's own answer as a remote client would get it. Only the CLI on
     the host may spend an account login on a handshake, so a row signed in that
-    way carries `handshake` there and nowhere else."""
+    way says there, and nowhere else, that the handshake passed or was
+    refused."""
     if not isinstance(answer, dict) or not isinstance(answer.get("agents"), list):
         return answer
     rows = []
@@ -1627,7 +1658,13 @@ def _rows_a_client_gets(answer: object) -> object:
             verified = row.get("verified")
             if isinstance(verified, list):
                 kept = [check for check in verified if check != "handshake"]
-                row = {**row, "verified": kept}
+                reasons = _refused_by_create(row)
+                row = {
+                    **row,
+                    "verified": kept,
+                    "status": "not_ready" if reasons else "ready",
+                    "reasons": reasons,
+                }
         rows.append(row)
     return {**answer, "agents": rows}
 
@@ -2274,6 +2311,22 @@ def steer_verdict(
     )
 
 
+ENDED_FIRST = "the turn ended before the steer or the interrupt reached it"
+
+
+def ended_first(
+    code: int, answer: dict[str, object], steers: list[dict[str, object]]
+) -> bool:
+    """4. Whether the turn was over before what was sent to it arrived. The
+    step only sends to a turn it has read running, so a service that knows no
+    running turn, and a steer rejected with the turn's end, each say the turn
+    was faster than the proof. That says nothing about the adapter."""
+    return code != 0 and (
+        answer.get("error") in ("run_not_active", "no_active_turn")
+        or any(row.get("reason") == "turn_ended" for row in steers)
+    )
+
+
 def version_verdict(shown: str, pinned: str) -> tuple[bool, str]:
     """3. The CLI on this host is the build the app catalog pins. The version
     is read out of the program's own `--version`, so a host running another
@@ -2350,13 +2403,23 @@ rows = conn.execute(
 print(json.dumps([dict(row) for row in rows]))
 """
 
+HELD_RECORDERS = """
+import json, sqlite3
+uri = "file:{db}?mode=ro"
+conn = sqlite3.connect(uri, uri=True)
+rows = conn.execute(
+    "SELECT DISTINCT run_id FROM artifacts WHERE recorder = 'running'"
+).fetchall()
+print(json.dumps(sorted(row[0] for row in rows)))
+"""
+
 STEER_ROWS = """
 import json, sqlite3
 uri = "file:{db}?mode=ro"
 conn = sqlite3.connect(uri, uri=True)
 conn.row_factory = sqlite3.Row
 rows = conn.execute(
-    "SELECT seq, turn_id, state, settled_at FROM steers WHERE run_id = ?"
+    "SELECT seq, turn_id, state, reason, settled_at FROM steers WHERE run_id = ?"
     " ORDER BY seq",
     ({run_id!r},),
 ).fetchall()
@@ -2585,6 +2648,15 @@ def artifact_rows(host: Host, label: str, run_id: str) -> list[dict[str, object]
     return [dict(row) for row in answer]
 
 
+def held_recorders(host: Host, label: str, mine: list[str]) -> list[str]:
+    """Which of this proof's own runs have a recorder the host has not seen
+    stop. The claim is on the artifact's row and outlives the run's settle, and
+    that recorder writes into the run's directory."""
+    answer = host.py(label, HELD_RECORDERS.format(db=f"{RUNS_DIR}/runs.sqlite3"))
+    assert isinstance(answer, list)
+    return [run for run in answer if run in mine]
+
+
 def steer_rows(host: Host, label: str, run_id: str) -> list[dict[str, object]]:
     """Every steer the store holds for one run, out of the store opened read
     only. The worker's own reply to a steer is what writes the state here, so
@@ -2613,6 +2685,20 @@ def usage_rows(host: Host, label: str, ids: list[str]) -> list[dict[str, object]
     )
     assert isinstance(answer, list)
     return [dict(row) for row in answer]
+
+
+def delivered_usage(
+    host: Host, label: str, ids: list[str], expected: int
+) -> list[dict[str, object]]:
+    """The ledger's rows for these turns once this many are in it. The daemon
+    delivers a turn's usage after the turn has settled, and tries again later
+    when another writer holds the ledger. The rows are the last ones read."""
+    deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
+    while True:
+        rows = usage_rows(host, label, ids)
+        if len(rows) >= expected or time.monotonic() >= deadline:
+            return rows
+        time.sleep(2)
 
 
 def dir_names(host: Host, label: str, path: str) -> list[str]:
@@ -2729,7 +2815,7 @@ def endpoint_codes(
         codes[name] = host.sh(
             f"{label}-{name}",
             "set +e\n"
-            "code=$(curl -sS -k --max-time 10 -o /dev/null "
+            f"code=$({CURL} -sS -k --max-time 10 -o /dev/null "
             f"-w '%{{http_code}}' --resolve {shlex.quote(f'{hostname}:{port}:{address}')} "
             f"https://{hostname}:{port}{path}) "
             "|| code=curl-failed\n"
@@ -2769,8 +2855,10 @@ UNIT_DRAIN = (
     "if [ -d {cgroup} ]; then\n"
     "  cat {cgroup}/cgroup.events | tr '\\n' ' '\n"
     "  echo\n"
-    "else\n"
+    "elif [ -e {slice}/cgroup.events ]; then\n"
     "  echo cgroup-gone\n"
+    "else\n"
+    "  echo slice-unread\n"
     "fi\n"
     "exit 0\n"
 )
@@ -2801,6 +2889,7 @@ def unit_drain(host: Host, label: str, unit: str) -> dict[str, str]:
         UNIT_DRAIN.format(
             unit=shlex.quote(unit),
             cgroup=shlex.quote(f"{SYSTEM_CGROUP}/{unit}"),
+            slice=shlex.quote(SYSTEM_CGROUP),
         ),
     )
     lines = text.splitlines()
@@ -2827,7 +2916,8 @@ def drain_state(answer: dict[str, str]) -> str:
     `activating` and `failed` are not a drain either. A field systemd does not
     print, and a cgroup answer that is neither `populated 0`, `populated 1`
     nor a cgroup that is gone, are answers nothing was read from, and they
-    prove neither."""
+    prove neither. A cgroup is gone only where the slice that held it can be
+    read."""
     load = answer.get("load", "")
     active = answer.get("active", "")
     cgroup = answer.get("cgroup", "")
@@ -2858,8 +2948,8 @@ def drainage_verdict(answers: dict[str, dict[str, str]]) -> tuple[bool, str]:
 
 
 def catalog_pin(key: str) -> dict[str, str]:
-    """The version, command and pinned commit of one catalog row, read from
-    this checkout. The pin is the claim a measured host is held to, so it comes
+    """The version, command, program and pinned commit of one catalog row, read
+    from this checkout. The pin is the claim a measured host is held to, so it comes
     from the tree being proved and never from the host."""
     name = CATALOG_IDS.get(key)
     if name is None:
@@ -2876,17 +2966,29 @@ def catalog_pin(key: str) -> dict[str, str]:
         "command": str(pinned.get("command") or ""),
         "commit": str(source.get("commit") or ""),
         "checkout": str(source.get("checkout") or "").removeprefix("~/"),
+        "binary": str(source.get("binary") or "").removeprefix("~/"),
     }
+
+
+def measured_program(key: str, pin: dict[str, str]) -> str:
+    """The program step 3 runs, as root, for one CLI. Setup's own launcher on
+    the PATH answers for every CLI but Hermes, whose launcher there starts the
+    desktop's install, a file the desktop account may write. A run launches the
+    root-owned tree setup built beside it, and so does this."""
+    if key == "hermes":
+        return f"{HERMES_RUNTIME_PARENT}/{pin.get('version')}/{pin.get('binary')}"
+    return pin.get("command") or key
 
 
 def signed_curl(token_file: str, path: str, options: str = "") -> str:
     """The shell command that sends the run service one request signed with the
     bearer in a root-only file on the host. curl reads the header from its
     standard input, and `printf` is the shell's own, so the bearer is in no
-    process's arguments, which every account on the host can read."""
+    process's arguments, which every account on the host can read. `CURL` reads
+    no settings file, so none can make curl print the header it sends."""
     return (
         f"printf 'Authorization: Bearer %s\\n' \"$(cat {shlex.quote(token_file)})\" | "
-        f"curl -sS -H @- {options} --unix-socket {RUN_SERVICE_SOCKET} "
+        f"{CURL} -sS -H @- {options} --unix-socket {RUN_SERVICE_SOCKET} "
         f"http://localhost/v1{path}"
     )
 
@@ -2906,7 +3008,7 @@ def status_with_bearer(host: Host, label: str, token_file: str, path: str) -> st
 def status_without_bearer(host: Host, label: str, path: str) -> str:
     return host.sh(
         label,
-        "code=$(curl -sS -o /dev/null -w '%{http_code}' "
+        f"code=$({CURL} -sS -o /dev/null -w '%{{http_code}}' "
         f"--unix-socket {RUN_SERVICE_SOCKET} "
         f"http://localhost/v1{path}) || code=curl-failed\n"
         'printf "%s\\n" "$code"\n',
@@ -2971,7 +3073,7 @@ def web_page(
         label,
         "set +e\n"
         f"setpriv --reuid={accounts['desktop_uid']} "
-        f"--regid={accounts['desktop_gid']} --clear-groups /usr/bin/curl -sS "
+        f"--regid={accounts['desktop_gid']} --clear-groups /usr/bin/{CURL} -sS "
         f"-w '\\n{WEB_STATUS}%{{http_code}}\\n' "
         f"http://127.0.0.1:{WEB_PORT}{page} 2>/dev/null\n"
         f"[ $? -eq 0 ] || printf '{WEB_STATUS}curl-failed\\n'\n"
@@ -3009,7 +3111,7 @@ def web_bytes(
         'chmod 0600 "$work/bytes"\n'
         'chmod 0711 "$work"\n'
         f"setpriv --reuid={accounts['desktop_uid']} "
-        f"--regid={accounts['desktop_gid']} --clear-groups /usr/bin/curl -sS "
+        f"--regid={accounts['desktop_gid']} --clear-groups /usr/bin/{CURL} -sS "
         f"-o \"$work/bytes\" -w '{WEB_STATUS}%{{http_code}}\\n' "
         f"http://127.0.0.1:{WEB_PORT}{page} 2>/dev/null\n"
         f"[ $? -eq 0 ] || printf '{WEB_STATUS}curl-failed\\n'\n"
@@ -3199,11 +3301,13 @@ def finish_proof_runs(proof: Proof) -> None:
     there is no command that removes a run, and a settled row names no work.
 
     A run that would not stop keeps its directory, and so does a run whose row
-    still holds its worker. Either one can still be writing to that directory,
+    still holds its worker, one a client has resumed since, and one whose
+    recorder nothing proved gone. Each can still be writing to that directory,
     and a worker whose files are pulled out from under it is a second failure
     on top of the stop that did not take. The claim fails and names each
     directory it kept, so the person reading --out knows what is still on the
-    host and which run it belongs to.
+    host and which run it belongs to. A directory counts as removed only when
+    the host says the path is not there.
 
     This runs however the mode ends, so a step that raised leaves no worker
     on the host and no recording on its disk.
@@ -3229,11 +3333,12 @@ def finish_proof_runs(proof: Proof) -> None:
     # the read before the stops cannot show.
     try:
         settled = run_rows(host, "3e-cleanup-held")
+        recorders = held_recorders(host, "3e-cleanup-recorders", mine)
     except HostError as error:
         proof.check(name, False, f"the rows could not be read back: {error}")
         return
     held = held_workers(settled, mine)
-    keep = {*live, *held}
+    keep = {*live, *live_runs(settled, mine), *held, *recorders}
     kept = sorted(f"{RUNS_DIR}/{run}" for run in mine if run in keep)
     paths = [f"{RUNS_DIR}/{run}" for run in mine if run not in keep]
     if paths:
@@ -3244,13 +3349,14 @@ def finish_proof_runs(proof: Proof) -> None:
     left = sorted(
         path
         for path, info in owners(host, "3e-cleanup-left", paths).items()
-        if "missing" not in info
+        if info.get("missing") != errno.ENOENT
     )
     proof.check(
         name,
         not left and not kept,
         f"directories={len(paths)} left={left} kept_live={kept} "
-        f"worker_held={sorted(f'{RUNS_DIR}/{run}' for run in held)}",
+        f"worker_held={sorted(f'{RUNS_DIR}/{run}' for run in held)} "
+        f"recorder_held={recorders}",
     )
 
 
@@ -3400,12 +3506,14 @@ def check_3e_discovery(proof: Proof, tokens: dict[str, str]) -> object:
     waiting = [
         row
         for row in rows
-        if isinstance(row, dict) and row.get("status") == "not_ready"
+        if isinstance(row, dict)
+        and row.get("status") == "not_ready"
+        and _refused_by_create(row)
     ]
     if not waiting:
         proof.blocked(
             "5: create refuses a not-ready agent and names its reasons",
-            "every agent on this host is ready",
+            "create would refuse no agent on this host",
         )
     else:
         row = waiting[0]
@@ -3419,10 +3527,11 @@ def check_3e_discovery(proof: Proof, tokens: dict[str, str]) -> object:
             "--prompt",
             "this run is never created",
         )
-        reasons = tuple(str(reason) for reason in (row.get("reasons") or []) if reason)
         proof.check(
             "5: create refuses a not-ready agent and names its reasons",
-            *refusal_verdict(refused_code, refused, "agent_not_ready", reasons),
+            *refusal_verdict(
+                refused_code, refused, "agent_not_ready", tuple(_refused_by_create(row))
+            ),
         )
     return listed
 
@@ -3918,7 +4027,7 @@ def check_3e_artifacts(
 # reports every one of them BLOCKED rather than a restart it did not order.
 RECOVERY_CLAIMS = (
     "9: a restart settles every live run interrupted",
-    "9: the recorder unit is gone and its artifact row is failed",
+    "9: the recorder unit is gone and its artifact row has settled",
     "9: the restart released the GUI run's display and no other",
     "9: the desktop's own display is untouched by the restart",
     "9: every interrupted run resumes and its new turn runs and ends",
@@ -3961,12 +4070,27 @@ def wait_turn_end(host: Host, label: str, run_id: str) -> list[dict[str, object]
         time.sleep(2)
 
 
+def settled_recording_verdict(rows: list[dict[str, object]]) -> tuple[bool, str]:
+    """9. What a restart leaves of the recording it cut. A daemon that is asked
+    to stop ends each turn itself, and that turn's teardown stops the recorder
+    and reads the file, so the row is `complete` with the bytes it counted. A
+    daemon that died first leaves the row to the next start, which fails it. A
+    row still `recording` is one nothing settled."""
+    last = rows[-1] if rows else {}
+    state = last.get("state")
+    counted = isinstance(last.get("bytes"), int) and int(str(last["bytes"])) > 0
+    passed = state == "failed" or (
+        state == "complete" and counted and bool(last.get("sha256"))
+    )
+    return passed, f"rows={len(rows)} artifact={state!r} counted={counted}"
+
+
 def check_3e_recovery(
     proof: Proof, fixtures: list[str], *, restart_allowed: bool
 ) -> None:
     """9. A daemon restart with two runs live, one of them with a screen. Both
     settle interrupted with a snapshot git itself verifies, both scopes are
-    gone, the recorder unit is gone with its artifact row failed, the display
+    gone, the recorder unit is gone with its artifact row settled, the display
     the GUI run held is released, the desktop's display is untouched, and each
     run's resume runs a turn.
 
@@ -4066,12 +4190,10 @@ def check_3e_recovery(
             else []
         )
         recorder: dict[str, str] = {}
-        artifact_state = "none"
         if recorders:
             recorder = unit_drain(
                 host, "3e-recovery-recorder", str(recorders[-1].get("unit") or "")
             )
-            artifact_state = str(recorders[-1].get("state"))
         settled_ok, recovered = recovery_verdict(states, live, snapshots)
         proof.check(RECOVERY_CLAIMS[0], settled_ok, f"{recovered} {RESTART_CONSENT}")
         if screenless is not None:
@@ -4083,13 +4205,11 @@ def check_3e_recovery(
             # The recorder is read for a drain like a run's scope: an artifact
             # row that named no unit, and a unit that is still being
             # signalled, are each a recorder nothing proved gone.
+            row_settled, shown = settled_recording_verdict(recorders)
             proof.check(
                 RECOVERY_CLAIMS[1],
-                bool(recorders)
-                and drain_state(recorder) == DRAINED
-                and artifact_state == "failed",
-                f"rows={len(recorders)} recorder={drain_state(recorder)} "
-                f"{recorder} artifact={artifact_state!r}",
+                row_settled and drain_state(recorder) == DRAINED,
+                f"{shown} recorder={drain_state(recorder)} {recorder}",
             )
             if isinstance(display, int):
                 proof.check(
@@ -4189,12 +4309,12 @@ def _preserved(host: Host, label: str) -> dict[str, object]:
     }
 
 
-# What step 3 asks each CLI, with `/opt/romper/apps/bin` on PATH as the plan
-# says. Every answer is kept under --out: this is a measurement, and the row it
-# confirms or corrects is read by a person from that file.
+# What step 3 asks each CLI, with `/opt/romper/apps/bin` on PATH, where setup
+# puts the launchers. Every answer is kept under --out: this is a measurement,
+# and the row it confirms or corrects is read by a person from that file.
 MEASURE = """
 export PATH=/opt/romper/apps/bin:$PATH
-command -v -a {command} 2>&1 || true
+type -a {command} 2>&1 || true
 {command} --version 2>&1 | head -5 || true
 {command} --help 2>&1 | head -120 || true
 for sub in {subcommands}; do
@@ -4248,11 +4368,10 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
             proof.blocked(name, reason or "adapter_absent")
         return
     pin = catalog_pin(key)
-    command = pin.get("command") or key
     measured = host.sh(
         f"3e-measure-{key}",
         MEASURE.format(
-            command=shlex.quote(command),
+            command=shlex.quote(measured_program(key, pin)),
             subcommands=" ".join(shlex.quote(name) for name in CLI_SUBCOMMANDS),
             marker=VERSION_MARKER,
         ),
@@ -4262,7 +4381,12 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
         for name in claims:
             proof.blocked(name, "the CLI printed no version: it is not installed")
         return
-    proof.check(claims[0], *version_verdict(shown, pin.get("version", "")))
+    if row.get("version") is None:
+        # The row names no version when `[runs.agents]` pins a binary by its
+        # digest, and then a run executes that one and not the one on the PATH.
+        proof.blocked(claims[0], "the host's config names a binary of its own")
+    else:
+        proof.check(claims[0], *version_verdict(shown, pin.get("version", "")))
 
     code, created = create_run(
         proof,
@@ -4281,15 +4405,17 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
             proof.blocked(name, f"no run was stored: {created.get('error')!r}")
         return
     refs = snapshot_refs(host, f"3e-real-snapshot-{key}", run_id)
+    changed = changed_files(host, f"3e-real-changed-{key}", run_id)
     proof.check(
         claims[1],
         code == 0
         and created.get("state") == "completed"
         and created.get("snapshot_status") == "verified"
-        and REAL_FILE in refs["files"],
+        and REAL_FILE in refs["files"]
+        and REAL_FILE in changed,
         f"rc={code} state={created.get('state')!r} "
         f"snapshot={created.get('snapshot_status')!r} "
-        f"file={REAL_FILE in refs['files']}",
+        f"file={REAL_FILE in refs['files']} changed={REAL_FILE in changed}",
     )
     resume_code, resumed = run_cli(
         host,
@@ -4331,7 +4457,7 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
     if not isinstance(third, str):
         proof.blocked(claims[3], f"no run was stored: {started.get('error')!r}")
     elif steers:
-        steer_code, _ = run_cli(
+        steer_code, answer = run_cli(
             host,
             f"3e-real-steer-{key}",
             "steer",
@@ -4340,34 +4466,41 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
             "Stop counting and reply with the single word STEERED.",
         )
         settled = wait_settled(host, f"3e-real-steered-{key}", third)
-        proof.check(
-            claims[3],
-            *steer_verdict(
-                steer_code,
-                steer_rows(host, f"3e-real-steers-{key}", third),
-                str(settled.get("state")),
-            ),
-        )
+        sent = steer_rows(host, f"3e-real-steers-{key}", third)
+        if ended_first(steer_code, answer, sent):
+            proof.blocked(claims[3], ENDED_FIRST)
+        else:
+            proof.check(
+                claims[3],
+                *steer_verdict(steer_code, sent, str(settled.get("state"))),
+            )
     else:
-        interrupt_code, _ = run_cli(
+        interrupt_code, answer = run_cli(
             host, f"3e-real-interrupt-{key}", "interrupt", third
         )
         settled = wait_settled(host, f"3e-real-interrupted-{key}", third)
-        proof.check(
-            claims[3],
-            interrupt_code == 0 and settled.get("state") == "interrupted",
-            f"interrupt_rc={interrupt_code} state={settled.get('state')!r}",
-        )
+        if ended_first(interrupt_code, answer, []):
+            proof.blocked(claims[3], ENDED_FIRST)
+        else:
+            proof.check(
+                claims[3],
+                interrupt_code == 0 and settled.get("state") == "interrupted",
+                f"interrupt_rc={interrupt_code} state={settled.get('state')!r}",
+            )
 
     declared = (
         str(capabilities.get("usage")) if isinstance(capabilities, dict) else "none"
     )
     turns = turn_rows(host, f"3e-real-turns-{key}", run_id)
     ids = [usage_event_id(run_id, int(str(turn.get("seq")))) for turn in turns]
+    expected = 0 if declared == "none" else len(ids)
     proof.check(
         claims[4],
         *usage_rows_verdict(
-            usage_rows(host, f"3e-real-usage-{key}", ids), key, declared, ids
+            delivered_usage(host, f"3e-real-usage-{key}", ids, expected),
+            key,
+            declared,
+            ids,
         ),
     )
 

@@ -491,7 +491,9 @@ def _release_proven_workers(
     row's slot for as long as it stays slow. So each pass starts where the last
     one stopped and wraps around, which visits every held row within one pass
     per row, and a row whose proof spends the budget is the row the next pass
-    starts after rather than at.
+    starts after rather than at. A row that began with less than the whole
+    budget and saw it run out proved nothing about how slow it is, so the next
+    pass starts at that row and gives it all of it.
 
     It refuses nothing: a read or a write that fails leaves the slot held,
     which is the safe side, and the next pass asks again (B9). The budget ends
@@ -505,16 +507,18 @@ def _release_proven_workers(
     next pass writes it.
     """
     deadline = time.monotonic() + seconds
-    for held in _from_cursor(held_workers, start_at):
+    for index, held in enumerate(_from_cursor(held_workers, start_at)):
         if time.monotonic() >= deadline:
             return held.run_id
         try:
-            if not _worker_proven_gone(layout, held, live_workers, deadline=deadline):
+            if _worker_proven_gone(layout, held, live_workers, deadline=deadline):
+                _release_proven_display(runs, held, deadline)
+                runs.release_held_worker(held.run_id, busy=store.busy_left(deadline))
                 continue
-            _release_proven_display(runs, held, deadline)
-            runs.release_held_worker(held.run_id, busy=store.busy_left(deadline))
         except (RunError, OSError):
-            continue
+            pass
+        if index and time.monotonic() >= deadline:
+            return held.run_id
     return None
 
 
@@ -624,13 +628,20 @@ def _release_unnamed_displays(
     by its own number, generation and kind, and one that cannot be read or
     stopped stays for the next start, because a refusal here would refuse every
     start (B9).
+
+    The pass has the budget of a proof pass, because a start and every claim
+    wait for it, and each stop gets what is left. systemd goes on with a stop
+    this gave up on. What the budget did not reach stays for the next start.
     """
     if layout.mode is not RunsMode.HOST:
         return
     runs.clear_settled_displays()
     named = runs.named_displays()
     manager = driver.display_manager()
+    deadline = time.monotonic() + WORKER_PROOF_PASS_SECONDS
     for number, generation in _readable_run_displays(manager):
+        if time.monotonic() >= deadline:
+            return
         if (number, generation) in named:
             continue
         try:
@@ -639,7 +650,9 @@ def _release_unnamed_displays(
             raise RunError(
                 "audit_unavailable", "audit log could not be written safely"
             ) from None
-        driver._stop_display(manager, number=number, generation=generation)
+        driver._stop_display(
+            manager, number=number, generation=generation, deadline=deadline
+        )
 
 
 def _settle_run(
@@ -833,7 +846,8 @@ def recover(
     unit stop, and the row holding it outlives the run that made it, so no run
     state can say whether the stop is still owed. Each run's own settle asks
     again for its own rows, because a shutdown and a dropped thread settle
-    runs with no pass in front of them.
+    runs with no pass in front of them. A recording whose run settled and left
+    it unfinished is failed here, because no settle of a run reads it again.
 
     A stop that arrives during the pass ends the settles, so the stop's own
     budget starts without waiting for runs this daemon will never serve. The
@@ -850,6 +864,7 @@ def recover(
     if live_workers is not None:
         runs.hold_live_workers(live_workers)
     artifacts.release_held_recorders(runs)
+    artifacts.settle_outlived(runs, clock=driver.MonotonicClock())
     for run in runs.active_runs():
         if shutdown is not None and shutdown.requested:
             break

@@ -722,6 +722,10 @@ def drive_turn(
             idle_timeout=None,
             turn_timeout=timeout_seconds,
         )
+        if not started:
+            # A stop or the timeout ended the wait for a worker that never took
+            # the turn. The store holds a launch and no turn to settle.
+            raise RunError("worker_timeout", "worker never took the turn")
         session.verify_exited()
     except RunError as error:
         if not started:

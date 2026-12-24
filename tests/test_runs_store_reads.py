@@ -565,6 +565,99 @@ def test_each_held_worker_pass_goes_on_from_where_the_last_stopped(
         layout.close()
 
 
+def test_a_proof_the_pass_cut_short_is_the_first_of_the_next_pass(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A row that got only what the rows before it left is asked again first.
+
+    A first row that spends almost the whole budget on every pass left the last
+    row a proof too short to end. The pass had then visited every row, so the
+    next one started at the top, and the last row's slot stayed held for as
+    long as the first one stayed slow (3E-V-1)."""
+    layout, runs = _store(tmp_path)
+
+    def proof(
+        _layout: object,
+        held: store_module.HeldWorker,
+        _live: set[str],
+        *,
+        deadline: float,
+    ) -> bool:
+        if held.run_id == "storecutfirst":
+            time.sleep(0.2)
+            return False
+        left = deadline - time.monotonic()
+        time.sleep(max(0.0, min(0.15, left)))
+        return left >= 0.15
+
+    try:
+        for run_id in ("storecutfirst", "storecutlast"):
+            turn_id = _running(runs, layout, run_id)
+            runs.fail_run(
+                run_id=run_id,
+                turn_id=turn_id,
+                reason=driver.SCOPE_UNDRAINED,
+                finished_at=AT,
+                worker_held=True,
+            )
+        monkeypatch.setattr(daemon, "_worker_proven_gone", proof)
+
+        cursor: str | None = None
+        for _ in range(3):
+            cursor = daemon._release_proven_workers(
+                layout, runs, runs.held_workers(), set(), start_at=cursor, seconds=0.25
+            )
+
+        assert [held.run_id for held in runs.held_workers()] == ["storecutfirst"]
+    finally:
+        layout.close()
+
+
+def test_recordings_of_one_time_are_listed_in_the_order_of_their_turns(
+    tmp_path: Path,
+) -> None:
+    """A clock set back gives two recordings of a run the same time. The list
+    is oldest first by the turn each one belongs to then, and not by its random
+    id (3E-V-5)."""
+    layout, runs = _store(tmp_path)
+    run_id = "storesametime"
+    try:
+        first = _running(runs, layout, run_id)
+        second = runs.queue_turn(
+            run_id=run_id,
+            action=Action.MESSAGE,
+            prompt=SECOND_PROMPT,
+            prompt_digest=digest_text(SECOND_PROMPT),
+            created_at=AT,
+        )
+        assert second is not None
+        with closing(sqlite3.connect(layout.database)) as conn:
+            [last] = conn.execute("SELECT MAX(turn_id) FROM turns").fetchone()
+            conn.execute("UPDATE runs SET gui = 1")
+            conn.commit()
+        assert last != first
+        for artifact_id, turn_id in (("b" * 32, first), ("a" * 32, last)):
+            runs.insert_artifact(
+                artifact_id=artifact_id,
+                run_id=run_id,
+                turn_id=turn_id,
+                kind="recording",
+                name=f"{artifact_id}.mp4",
+                media_type="video/mp4",
+                unit=f"romper-run-record-{artifact_id}",
+                display=81,
+                display_generation="a" * 32,
+                created_at=AT,
+            )
+
+        listed = runs.list_artifacts(run_id)
+
+        assert len({one["created_at"] for one in listed}) == 1, listed
+        assert [one["artifact_id"] for one in listed] == ["b" * 32, "a" * 32]
+    finally:
+        layout.close()
+
+
 def test_daemon_only_sees_pending_usage_when_due(tmp_path: Path, monkeypatch) -> None:
     now = datetime.fromisoformat(AT)
 

@@ -2935,6 +2935,19 @@ class RunStore:
             ).fetchall()
         return [_artifact_record(row) for row in rows]
 
+    def outlived_recordings(self) -> list[ArtifactRecord]:
+        """Every unfinished artifact of a run that has settled. The settle of
+        an active run finishes its own (`unfinished_recordings`), so these are
+        the rows whose own write was refused before their run settled."""
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"{RECORDING_WORK_SQL} JOIN runs ON runs.run_id = a.run_id "
+                "WHERE a.state = 'recording' AND runs.state NOT IN "
+                "('queued', 'starting', 'running', 'stopping') "
+                "ORDER BY a.created_at, a.artifact_id"
+            ).fetchall()
+        return [_artifact_record(row) for row in rows]
+
     def drop_recorder_claim(self, *, run_id: str, artifact_id: str) -> None:
         """Record that this host has seen this artifact's recorder stop.
 
@@ -2951,12 +2964,15 @@ class RunStore:
 
     def list_artifacts(self, run_id: str) -> list[dict[str, object]]:
         """Every artifact of this run, oldest first, as the three surfaces
-        answer it. No row carries a path: the bytes come from the one fetch."""
+        answer it. A clock set back can give two turns' artifacts one time, and
+        the turn orders those. No row carries a path: the bytes come from the
+        one fetch."""
         with self._read_conn() as conn:
             rows = conn.execute(
                 "SELECT a.*, t.seq AS turn_seq "
                 "FROM artifacts AS a LEFT JOIN turns AS t ON t.turn_id = a.turn_id "
-                "WHERE a.run_id = ? ORDER BY a.created_at, a.artifact_id",
+                "WHERE a.run_id = ? "
+                "ORDER BY a.created_at, a.turn_id, a.artifact_id",
                 (run_id,),
             ).fetchall()
         return [_serialize_artifact(row) for row in rows]
