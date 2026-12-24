@@ -44,6 +44,16 @@ CANCELLED = {"outcome": {"outcome": "cancelled"}}
 REFUSAL = {"code": -32601, "message": "romper grants no approval"}
 FINISHED_TOOL = ("completed", "failed")
 REJECT_OPTION = ("reject_once", "reject_always")
+# The updates that show an agent at work on its prompt. The others tell of the
+# session itself, such as the commands it offers, and may come at any time.
+TURN_UPDATES = (
+    "user_message_chunk",
+    "agent_message_chunk",
+    "agent_thought_chunk",
+    "tool_call",
+    "tool_call_update",
+    "plan",
+)
 
 
 def _parse_frame(line: bytes) -> dict[str, object]:
@@ -220,9 +230,10 @@ class AcpSession:
         cancel_outcome = TurnOutcome.INTERRUPTED
         accepted = False
         requests = 0
+        resuming = self.thread_id is not None
         # The session a peer spoke of before its reply to `session/new` named
         # one. Grok lists a new session's commands first.
-        early_session: object = None
+        early_session: str | None = None
 
         def mark_started() -> None:
             nonlocal accepted
@@ -264,7 +275,11 @@ class AcpSession:
                     named = (
                         params.get("sessionId") if isinstance(params, dict) else None
                     )
-                    if self.thread_id is None and early_session is None:
+                    if (
+                        self.thread_id is None
+                        and early_session is None
+                        and isinstance(named, str)
+                    ):
                         early_session = named
                     if named is None or named != (self.thread_id or early_session):
                         raise RunError(
@@ -275,8 +290,12 @@ class AcpSession:
                         raise RunError(
                             WORKER_PROTOCOL_ERROR, "ACP session update is not an object"
                         )
-                    mark_started()
-                    _update_events(update, on_event)
+                    if update.get("sessionUpdate") in TURN_UPDATES:
+                        mark_started()
+                    # A stored session's replay is recorded. A new session has
+                    # nothing of this turn to tell before its prompt.
+                    if resuming or turn_deadline is not None:
+                        _update_events(update, on_event)
                 return True
 
             request_id = frame["id"]
@@ -380,7 +399,6 @@ class AcpSession:
             )
 
         params: dict[str, object] = {"cwd": WORKTREE_MOUNT, "mcpServers": []}
-        resuming = self.thread_id is not None
         method = "session/new"
         if resuming:
             session_capabilities = capabilities.get("sessionCapabilities")
