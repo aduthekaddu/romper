@@ -317,7 +317,8 @@ class NdjsonSession:
                         if started:
                             on_thread_id(session)
                 if (
-                    outcome is not None
+                    writer is not None
+                    and outcome is not None
                     and frames.session is not None
                     and kind == frames.session[0]
                     and (
