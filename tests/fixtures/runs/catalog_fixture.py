@@ -119,6 +119,12 @@ def ndjson(row):
         user = json.loads(sys.stdin.readline())
         assert user["message"]["content"][0]["text"] == "catalog turn"
         emit(type="system", subtype="init", session_id=SESSION)
+        # Measured with a signed-in Claude Code 2.1.304: each tool call is an
+        # assistant message with no text in it.
+        emit(
+            type="assistant",
+            message={"content": [{"type": "tool_use", "name": "Bash", "input": {}}]},
+        )
         emit(type="assistant", message={"content": [{"type": "text", "text": answer}]})
         if Path("fixture-gate.txt").exists():
             steer = json.loads(sys.stdin.readline())
