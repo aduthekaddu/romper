@@ -2801,6 +2801,9 @@ def unit_snapshot(host: Host, label: str) -> dict[str, object]:
     ) and time.monotonic() < deadline:
         time.sleep(1)
         loaded = unit_states(host, f"{label}-unit-states")
+        if not loaded:
+            # systemctl could not ask, which says nothing of the unit.
+            continue
         for name in moving:
             del states[name]
             if name in loaded:

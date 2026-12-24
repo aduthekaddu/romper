@@ -8,7 +8,6 @@ import subprocess
 import sys
 import time
 from dataclasses import replace
-from functools import partial
 from pathlib import Path
 
 import pytest
@@ -355,7 +354,8 @@ def test_a_steer_during_the_second_turn_is_refused_and_costs_nothing(
 
 def test_a_long_steer_is_written_whole_after_the_first_result(bidi_env, run_daemon):
     """A steer longer than a pipe holds was cut off when the worker's result
-    arrived while romper was still writing it (3E-FF-1)."""
+    arrived while romper was still writing it (3E-FF-1), and a worker slow to
+    read the rest was given two seconds to exit (3E-HH-1)."""
     _start(run_daemon, bidi_env, launcher=_bidi_command())
     run_id = _running_bidi(bidi_env, "finish before reading")
     steer = "x" * MAX_PROMPT_BYTES
@@ -368,24 +368,15 @@ def test_a_long_steer_is_written_whole_after_the_first_result(bidi_env, run_daem
     ]
 
 
-@pytest.mark.parametrize("prompt_read", [True, False])
-def test_a_worker_that_closed_its_input_settles_its_own_turn(prompt_read):
-    """A steer written as the worker finished met a closed pipe and failed a
-    turn the worker had completed (3E-FF-2). A worker that never took its
-    prompt has completed nothing."""
-    read = "sys.stdin.readline()" if prompt_read else "pass"
+def _direct_turn(script: str, prompt: str, steers: list[str], written: list[int]):
+    """One turn of a worker with no sandbox around it, whose parent would keep
+    the worker's input open. A steer waits for the first frame."""
     worker = subprocess.Popen(
         [
             sys.executable,
             "-c",
-            (
-                "import json, os, sys, time\n"
-                f"{read}\n"
-                "os.close(0)\n"
-                "print(json.dumps({'type': 'session', 'id': 'one'}), flush=True)\n"
-                "time.sleep(1)\n"
-                "print(json.dumps({'type': 'done', 'outcome': 'completed'}))\n"
-            ),
+            "import json, os, subprocess, sys, time\n"
+            "def emit(**frame): print(json.dumps(frame), flush=True)\n" + script,
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -401,17 +392,15 @@ def test_a_worker_that_closed_its_input_settles_its_own_turn(prompt_read):
     )
     interrupt_read, interrupt_write = os.pipe()
     session = NdjsonSession(worker, spec, None, False, interrupt_write)
-    started, steers, written = [], ["too late"], []
+    started: list[bool] = []
     try:
-        turn = partial(
-            session.run_turn,
-            prompt="go" if prompt_read else "x" * MAX_PROMPT_BYTES,
+        return session.run_turn(
+            prompt=prompt,
             on_event=lambda kind, payload: None,
             on_started=lambda: started.append(True),
             on_thread_id=lambda thread: None,
             on_request=lambda request: None,
             on_usage=lambda usage: None,
-            # The first frame says the input is closed, so the steer meets that.
             read_control=lambda: (Control.RUN, 1 if started and steers else None),
             check_egress=None,
             should_abandon=None,
@@ -421,16 +410,50 @@ def test_a_worker_that_closed_its_input_settles_its_own_turn(prompt_read):
             idle_timeout=None,
             turn_timeout=30,
         )
-        if prompt_read:
-            assert turn() is TurnOutcome.COMPLETED
-            assert (steers, written) == ([], [])
-        else:
-            with pytest.raises(RunError) as failure:
-                turn()
-            assert failure.value.code == "worker_failed"
     finally:
         session.close()
         os.close(interrupt_read)
+
+
+def test_a_worker_that_closed_its_input_settles_its_own_turn():
+    """A steer written as the worker finished met a closed pipe and failed a
+    turn the worker had completed (3E-FF-2)."""
+    steers, written = ["too late"], []
+    outcome = _direct_turn(
+        "sys.stdin.readline()\n"
+        "os.close(0)\n"
+        "emit(type='session', id='one')\n"
+        "time.sleep(1)\n"
+        "emit(type='done', outcome='completed')\n",
+        "go",
+        steers,
+        written,
+    )
+    assert (outcome, steers, written) == (TurnOutcome.COMPLETED, [], [])
+
+
+@pytest.mark.parametrize(
+    "leave_input",
+    [
+        "os.close(0)",
+        # A child keeps the pipe whole, so no write to it ever fails.
+        "subprocess.Popen(['/usr/bin/sleep', '20'], stdout=subprocess.DEVNULL)",
+    ],
+    ids=["closed", "held"],
+)
+def test_a_worker_that_never_took_its_prompt_completes_nothing(leave_input):
+    """A worker that reported success with its prompt still in romper's hands
+    settled as completed (3E-HH-2)."""
+    with pytest.raises(RunError) as failure:
+        _direct_turn(
+            f"{leave_input}\n"
+            "emit(type='session', id='one')\n"
+            "emit(type='done', outcome='completed')\n",
+            "x" * MAX_PROMPT_BYTES,
+            [],
+            [],
+        )
+    assert failure.value.code == "worker_failed"
 
 
 def test_steer_claimed_commits_before_the_frame_is_written(
