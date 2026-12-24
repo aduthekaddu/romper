@@ -1146,6 +1146,36 @@ def test_a_proof_pass_forgets_a_display_whose_record_it_cannot_read(
     assert runs.claim_run(run_id) is not None
 
 
+def test_a_read_that_fails_once_loses_no_display(host_displays, monkeypatch) -> None:
+    """A record this host could not open for a moment is not a record nothing
+    can read. The row went on that one failure and no later pass asked for the
+    display, so its server ran until a restart (3E-AA-1)."""
+    from romper.runs import daemon
+
+    layout, runs, manager, _ = host_displays
+    run_id, unit, _ = _resumed_gui_run(layout, runs, manager, live=False)
+    systemd = manager.runner
+    _refuse_first_stop(manager)
+
+    def one_pass() -> None:
+        daemon._release_proven_workers(
+            layout, runs, runs.read_daemon_work().held_workers, set()
+        )
+
+    def out_of_descriptors(_display: str) -> None:
+        raise OSError(errno.EMFILE, "too many open files")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "record", out_of_descriptors)
+        one_pass()
+    assert systemd.units[unit] == "active"
+    assert _row(runs, run_id)[1] == 78
+
+    one_pass()
+    assert systemd.units[unit] == "inactive"
+    assert _row(runs, run_id) == (1, None, None)
+
+
 def test_the_first_listing_forgets_a_held_run_s_unreadable_display(
     host_displays, monkeypatch
 ) -> None:
