@@ -19,6 +19,7 @@ from test_runs_core_e2e import (
     _read_table_rows,
 )
 from test_runs_egress_e2e import _add_egress_config
+from test_runs_hermes_runtime_install import build_runtime
 from test_runs_ndjson_e2e import _create
 from test_runs_queue_e2e import _settled, _start, _worktree
 from test_runs_resume_e2e import _events, _run_row, _snapshot_ref
@@ -31,7 +32,7 @@ from test_runs_usage_e2e import (
 
 from romper import apps, catalog
 from romper.runs.adapters import ADAPTERS
-from romper.runs.adapters.hermes import runtime
+from romper.runs.adapters.hermes import RUNTIME_PARENT, runtime
 from romper.runs.layout import RunsLayout, RunsMode
 
 pytest_plugins = ["test_runs_core_e2e", "test_runs_egress_e2e"]
@@ -65,6 +66,7 @@ def _install(env, row):
             installed.parent.mkdir(parents=True, exist_ok=True)
             text = original.read_text()
             if recipe.source.format == "script":
+                build_runtime(layout.host_path(RUNTIME_PARENT / recipe.version))
                 command = runtime(layout, recipe).binary
             else:
                 command = layout.host_path(apps.binary_path(recipe))

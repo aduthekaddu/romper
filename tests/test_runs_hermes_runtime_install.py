@@ -14,6 +14,7 @@ here runs the real script, reaches the network, touches `/opt` or
 `/home/romper`, or needs root. Every path is under a temporary root.
 """
 
+import json
 import os
 import stat
 import subprocess
@@ -457,7 +458,7 @@ def test_installer_leaves_a_runtime_under_a_writable_parent_and_goes_on(
     read it and before setup uses it, and the removal that starts a build, the
     `install -d` that follows it and the commit check all go through that
     directory. So setup refuses a chain it does not own alone, which is the
-    chain readiness refuses as well (`hermes.runtime_reason`), and leaves the
+    chain readiness refuses as well (`hermes.runtime`), and leaves the
     tree where it is.
     """
     fixture = _fixture(tmp_path)
@@ -648,14 +649,44 @@ def _runtime_parents(tree: Path) -> Path:
     return tree
 
 
-def _build_runtime(tree: Path) -> Path:
-    """The runtime tree the way setup leaves it: the program inside the pinned
-    checkout, owned by this user, writable by nobody else."""
-    binary = tree / BINARY
-    _runtime_parents(binary)
-    binary.write_text("#!/usr/bin/env bash\nexit 0\n")
-    binary.chmod(0o755)
+# Where the vendor's installer keeps what it knows about a checkout, beside that
+# checkout: one directory per checkout, with the record of the package
+# environment it built inside it.
+INSTALL = f"{Path(CHECKOUT).parent}/installs/0123456789abcdef"
+RECORD = f"{INSTALL}/facts.json"
+ENVIRONMENT = f"{INSTALL}/environments/26bad273/venv"
+PROGRAM = f"{ENVIRONMENT}/bin/hermes"
+
+
+def _record(tree: Path, environment: object) -> None:
+    record = tree / RECORD
+    record.write_text(
+        json.dumps({"packages": {"venv": {"environment": environment}}, "schema": 1})
+    )
+    record.chmod(0o644)
+
+
+def build_runtime(tree: Path, program: bytes = b"#!/bin/sh\nexit 0\n") -> Path:
+    """The runtime tree the way setup leaves it: the pinned checkout with its
+    launcher, the package environment with the program a run starts, and the
+    installer's record of that environment by its path on the host. All of it
+    is owned by this user and writable by nobody else."""
+    for path, content in ((BINARY, b"#!/bin/sh\nexit 1\n"), (PROGRAM, program)):
+        _runtime_parents(tree / path).write_bytes(content)
+        (tree / path).chmod(0o755)
+    _record(tree, f"/opt/romper/apps/hermes-run/{VERSION}/{ENVIRONMENT}")
     return tree
+
+
+def _refused(host, recipe) -> str:
+    """What readiness says about a tree no run may start Hermes from."""
+    from romper.runs import RunError
+    from romper.runs.adapters import hermes
+
+    with pytest.raises(RunError) as refusal:
+        hermes.runtime(host, recipe)
+    assert refusal.value.code == "runtime_absent"
+    return refusal.value.message
 
 
 @pytest.fixture
@@ -686,13 +717,9 @@ def test_hermes_row_is_not_ready_without_the_runtime(host):
     # An installed host with no runtime built yet: romper's own folder and the
     # directories under it, and nothing at the version directory.
     _runtime_parents(tree)
-    absent = hermes.runtime_reason(host, recipe)
-    assert absent is not None and absent.code == "runtime_absent"
+    assert str(tree) in _refused(host, recipe)
 
-    assert _build_runtime(tree) == hermes.runtime(host, recipe).tree
-    assert str(tree) in absent.message
-    assert hermes.runtime(host, recipe).binary == tree / BINARY
-    assert hermes.runtime_reason(host, recipe) is None
+    assert build_runtime(tree) == hermes.runtime(host, recipe).tree
     # No slot counts: this asks what the row needs, not what runs on it.
     report = readiness._agent_report(host, config, "hermes", handshake=False, active={})
     assert "runtime_absent" not in {reason.code for reason in report.reasons}
@@ -714,9 +741,8 @@ def test_the_runtime_check_refuses_a_tree_another_account_could_change(host, kin
     from romper.runs.adapters import hermes
 
     recipe = catalog.load_file(RECIPE)
-    tree = _build_runtime(host.root.joinpath(*hermes.RUNTIME_PARENT.parts[1:], VERSION))
-    assert hermes.runtime_reason(host, recipe) is None
-    binary = tree / BINARY
+    tree = build_runtime(host.root.joinpath(*hermes.RUNTIME_PARENT.parts[1:], VERSION))
+    binary = hermes.runtime(host, recipe).binary
     if kind == "group-writable tree":
         tree.chmod(0o775)
     elif kind == "other-writable program":
@@ -730,9 +756,67 @@ def test_the_runtime_check_refuses_a_tree_another_account_could_change(host, kin
         binary.unlink()
         binary.symlink_to(elsewhere)
 
-    reason = hermes.runtime_reason(host, recipe)
+    _refused(host, recipe)
 
-    assert reason is not None and reason.code == "runtime_absent"
+
+def test_a_run_starts_hermes_from_the_environment_its_installer_built(host):
+    """The checkout's own launcher looks for its packages in the home of the
+    account that runs it. A run's home is its own and holds none, so every
+    Hermes run ended before its first frame. The program inside the package
+    environment carries them (3E-DD-3)."""
+    from romper.runs.adapters import hermes
+
+    tree = build_runtime(host.root.joinpath(*hermes.RUNTIME_PARENT.parts[1:], VERSION))
+
+    assert hermes.runtime(host, catalog.load_file(RECIPE)).binary == tree / PROGRAM
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "no record",
+        "a second record",
+        "no JSON",
+        "no environment",
+        "an environment outside the tree",
+        "a way out of the tree",
+        "an environment that is gone",
+        "a record another account may write",
+        "a linked record",
+    ],
+)
+def test_a_tree_whose_record_names_no_usable_environment_is_not_ready(host, kind):
+    """The record says which program a run starts, so one that is missing, that
+    names something outside the tree, or that another account could write is a
+    tree no run may use (3E-DD-3)."""
+    from romper.runs.adapters import hermes
+
+    tree = build_runtime(host.root.joinpath(*hermes.RUNTIME_PARENT.parts[1:], VERSION))
+    record = tree / RECORD
+    inside = f"/opt/romper/apps/hermes-run/{VERSION}"
+    if kind == "no record":
+        record.unlink()
+    elif kind == "a second record":
+        _runtime_parents(record.parent.with_name("f" * 16) / record.name).write_bytes(
+            record.read_bytes()
+        )
+    elif kind == "no JSON":
+        record.write_text("{")
+    elif kind == "no environment":
+        _record(tree, None)
+    elif kind == "an environment outside the tree":
+        _record(tree, "/usr")
+    elif kind == "a way out of the tree":
+        _record(tree, f"{inside}/../{VERSION}/{ENVIRONMENT}")
+    elif kind == "an environment that is gone":
+        _record(tree, f"{inside}/{INSTALL}/environments/other/venv")
+    elif kind == "a record another account may write":
+        record.chmod(0o666)
+    else:
+        record.rename(record.with_name("elsewhere.json"))
+        record.symlink_to("elsewhere.json")
+
+    _refused(host, catalog.load_file(RECIPE))
 
 
 @pytest.mark.parametrize("depth", [1, 2, 3])
@@ -752,13 +836,10 @@ def test_the_runtime_check_refuses_a_linked_parent(host, depth):
     linked = tree.parents[depth - 1]
     # Somebody else's tree, laid out exactly as setup leaves its own.
     foreign = host.root / "elsewhere"
-    _build_runtime(foreign / tree.relative_to(linked))
+    build_runtime(foreign / tree.relative_to(linked))
     _runtime_parents(linked)
     linked.symlink_to(foreign)
-    # The program the pin covers is there to read, through the link.
-    assert hermes.runtime(host, recipe).binary.is_file()
+    # The program is there to read, through the link.
+    assert (tree / PROGRAM).is_file()
 
-    reason = hermes.runtime_reason(host, recipe)
-
-    assert reason is not None and reason.code == "runtime_absent"
-    assert str(linked) in reason.message
+    assert str(linked) in _refused(host, recipe)
