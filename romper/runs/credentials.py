@@ -117,15 +117,23 @@ def check_agent(agent: str) -> str:
     return agent
 
 
-def read_secret_line(prompt: str) -> str:
+def read_secret_line(prompt: str, *, editable: bool = True) -> str:
     """One line typed at the prompt with no echo. When stdin is not a terminal
-    it is read as it comes, which is how the tests drive this."""
+    it is read as it comes.
+
+    A terminal keeps at most 4,095 characters of a line that can be edited and
+    drops the rest, so a caller whose value may be longer gives the editing up.
+    """
     if not sys.stdin.isatty():
         return sys.stdin.readline()
     fd = sys.stdin.fileno()
     previous = termios.tcgetattr(fd)
     quiet = list(previous)
     quiet[3] &= ~termios.ECHO
+    if not editable:
+        quiet[3] &= ~termios.ICANON
+        quiet[6] = [*previous[6]]
+        quiet[6][termios.VMIN], quiet[6][termios.VTIME] = 1, 0
     # Echo is off first, so nothing typed ahead of the prompt is shown.
     termios.tcsetattr(fd, termios.TCSADRAIN, quiet)
     sys.stderr.write(prompt)
