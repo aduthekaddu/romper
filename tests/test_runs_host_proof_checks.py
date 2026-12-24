@@ -74,6 +74,7 @@ from runs_host_proof import (
     artifacts_dir_verdict,
     burst_verdict,
     check_3e_concurrency,
+    check_3e_discovery,
     check_3e_real_adapter,
     check_3e_recovery,
     check_restart_and_crash,
@@ -91,6 +92,7 @@ from runs_host_proof import (
     finish_proof_runs,
     fixture_agents,
     foreign_runs_verdict,
+    held_recorders,
     is_active,
     live_runs,
     main,
@@ -787,6 +789,63 @@ def test_same_rows_verdict_expects_the_account_probe_of_the_cli_alone() -> None:
             {"cli": handshaken("api_key", "handshake"), "rest": handshaken("api_key")}
         )[0]
         is False
+    )
+
+
+def refused_handshake() -> dict[str, object]:
+    """The CLI's row for an account login the provider no longer takes."""
+    [row] = handshaken("account")["agents"]
+    return {"agents": [{**row, "status": "not_ready", "reasons": ["handshake_failed"]}]}
+
+
+def test_same_rows_verdict_expects_a_refused_account_login_of_the_cli_alone() -> None:
+    """The same difference when the login is refused: only the CLI asked, so
+    only its row can say so (3E-V-10)."""
+    assert (
+        same_rows_verdict({"cli": refused_handshake(), "rest": handshaken("account")})[
+            0
+        ]
+        is True
+    )
+    assert (
+        same_rows_verdict({"cli": refused_handshake(), "rest": refused_handshake()})[0]
+        is False
+    )
+
+
+@pytest.mark.parametrize("other", [None, "credential_missing"])
+def test_the_not_ready_refusal_never_asks_for_a_run_that_could_start(
+    other: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`create` does not ask for the handshake again, so an agent that is not
+    ready for that alone would get a real run and spend a real turn. The step
+    asks with an agent `create` refuses, or not at all (3E-V-10)."""
+    listed = refused_handshake()
+    if other is not None:
+        listed["agents"].append(
+            {**AGENT_ROW, "agent": "grok", "status": "not_ready", "reasons": [other]}
+        )
+    monkeypatch.setattr("runs_host_proof.tailnet_name", lambda *_: TAILNET_HOST)
+    monkeypatch.setattr("runs_host_proof.status_without_bearer", lambda *_: "401")
+    host = AnsweringHost(
+        tmp_path / "out",
+        {
+            "3e-agents-cli": cli_answer(listed),
+            "3e-hostname": "proof-host",
+            "3e-create-not-ready": cli_answer(
+                {"error": "agent_not_ready", "reasons": [other]}, 1
+            ),
+        },
+    )
+    proof = Proof(host)
+
+    check_3e_discovery(proof, {})
+
+    asked = [s for label, s in host.scripts if label == "3e-create-not-ready"]
+    assert ["grok" in script for script in asked] == ([True] if other else [])
+    verdicts = {name: verdict for name, verdict, _ in proof.results}
+    assert verdicts["5: create refuses a not-ready agent and names its reasons"] == (
+        PASS if other else BLOCKED
     )
 
 
@@ -1611,6 +1670,11 @@ def test_a_signed_request_shows_its_bearer_to_the_service_and_to_nobody_else(
     the header, and no argument holds the bearer."""
     token = tmp_path / "token"
     token.write_text(f"{BEARER}\n")
+    # The settings root keeps for its own curl, which can print each header a
+    # request sends. The proof keeps what a call prints as evidence (3E-V-6).
+    (tmp_path / ".curlrc").write_text('trace-ascii = "/dev/stderr"\n')
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CURL_HOME", str(tmp_path))
     arguments = tmp_path / "arguments"
     arrived: list[str | None] = []
 
@@ -1624,7 +1688,7 @@ def test_a_signed_request_shows_its_bearer_to_the_service_and_to_nobody_else(
             tmp_path / "out",
             prelude=(
                 f"curl() {{ printf '%s\\n' \"$@\" >> {shlex.quote(str(arguments))}; "
-                'command curl -q "$@"; }\n'
+                'command curl "$@"; }\n'
             ),
         )
         code = status_with_bearer(host, "status", str(token), "/agents")
@@ -1637,6 +1701,8 @@ def test_a_signed_request_shows_its_bearer_to_the_service_and_to_nobody_else(
     given = arguments.read_text()
     assert given.count("http://localhost/v1/agents\n") == 3
     assert BEARER not in given
+    kept = [path.read_text() for path in (tmp_path / "out").iterdir()]
+    assert kept and not [text for text in kept if BEARER in text]
 
 
 def turn(turn_id: int = 1, **fields: object) -> dict[str, object]:
@@ -1836,6 +1902,25 @@ def test_the_run_row_readback_answers_every_field_a_3e_check_reads(
         conn.execute("UPDATE turns SET scope_unit = 'romper-run-hostproofrun-1.scope'")
     [launched] = run_rows(host, "launched")["hostproofrun"]["turns"]
     assert launched["launched"] == 1
+    # The cleanup keeps the directory of a run whose recorder is not known to
+    # have stopped. That claim is on the artifact's own row.
+    assert held_recorders(host, "none", ["hostproofrun"]) == []
+    with sqlite3.connect(layout.database) as conn:
+        conn.execute("UPDATE runs SET gui = 1")
+    runs.insert_artifact(
+        artifact_id="a" * 32,
+        run_id="hostproofrun",
+        turn_id=int(str(launched["turn_id"])),
+        kind="recording",
+        name="turn.mp4",
+        media_type="video/mp4",
+        unit=RECORDER_UNIT,
+        display=81,
+        display_generation="b" * 32,
+        created_at="2026-01-01T00:00:00+00:00",
+    )
+    assert held_recorders(host, "held", ["hostproofrun"]) == ["hostproofrun"]
+    assert held_recorders(host, "another", ["someoneelses"]) == []
 
 
 def test_live_runs_names_the_proofs_own_runs_that_are_still_active() -> None:
@@ -1888,7 +1973,11 @@ def test_a_run_that_would_not_stop_keeps_its_directory(
             # `a` settles; `b`'s worker is still running, so it never does.
             "3e-cleanup-stop-settled-0": cli_answer({"state": "interrupted"}),
             "3e-cleanup-stop-settled-1": cli_answer({"state": "running"}),
-            "3e-cleanup-held": json.dumps(rows),
+            # The rows after the stops, where `a`'s has settled as well.
+            "3e-cleanup-held": json.dumps(
+                {**rows, "a": {**rows["a"], "state": "interrupted"}}
+            ),
+            "3e-cleanup-recorders": "[]",
             "3e-cleanup-remove": "",
             "3e-cleanup-left": json.dumps({f"{RUNS_DIR}/a": {"missing": 2}}),
         },
@@ -1932,6 +2021,7 @@ def test_a_settled_run_whose_row_still_holds_its_worker_keeps_its_directory(
         {
             "3e-cleanup-rows": json.dumps(rows),
             "3e-cleanup-held": json.dumps(rows),
+            "3e-cleanup-recorders": "[]",
             "3e-cleanup-remove": "",
             "3e-cleanup-left": json.dumps({f"{RUNS_DIR}/b": {"missing": 2}}),
         },
@@ -1957,6 +2047,50 @@ def test_a_settled_run_whose_row_still_holds_its_worker_keeps_its_directory(
 
 
 REVISION = "c" * 40
+
+
+@pytest.mark.parametrize("why", ["resumed", "recorder", "unreadable"])
+def test_the_cleanup_removes_no_directory_something_may_still_use(
+    why: str, tmp_path: Path
+) -> None:
+    """Three more ways a settled run's directory is not the proof's to remove
+    or not proved removed: a client resumed the run after the stops, so it is
+    live again (3E-V-7); its recorder is not known to have stopped and writes
+    into it (3E-V-9); and a removal whose readback failed for another reason
+    than an absent path (3E-V-11)."""
+    settled = {
+        "a": {**RUN_ROW, "run_id": "a", "state": "completed"},
+        "b": {**RUN_ROW, "run_id": "b", "state": "completed"},
+    }
+    later = json.loads(json.dumps(settled))
+    if why == "resumed":
+        later["a"]["state"] = "queued"
+    left = {f"{RUNS_DIR}/b": {"missing": 2}}
+    if why == "unreadable":
+        left[f"{RUNS_DIR}/a"] = {"missing": 5}
+    host = AnsweringHost(
+        tmp_path / "out",
+        {
+            "3e-cleanup-rows": json.dumps(settled),
+            "3e-cleanup-held": json.dumps(later),
+            "3e-cleanup-recorders": json.dumps(["a"] if why == "recorder" else []),
+            "3e-cleanup-remove": "",
+            "3e-cleanup-left": json.dumps(left),
+        },
+    )
+    proof = Proof(host)
+    proof.created("a")
+    proof.created("b")
+
+    finish_proof_runs(proof)
+
+    removal = next(s for label, s in host.scripts if label == "3e-cleanup-remove")
+    assert f"{RUNS_DIR}/b" in removal
+    assert (f"{RUNS_DIR}/a" in removal) is (why == "unreadable")
+    name, verdict, detail = proof.results[-1]
+    assert name == "12: every run directory this proof made is removed"
+    assert verdict == FAIL
+    assert f"{RUNS_DIR}/a" in detail
 
 
 def git_refs(fsck: str = "fsck-clean", revision: str = REVISION) -> dict[str, object]:
@@ -2604,6 +2738,28 @@ def test_the_drainage_readback_asks_systemd_and_the_cgroup(tmp_path: Path) -> No
     assert len(host.scripts) == 1
 
 
+@pytest.mark.parametrize(("readable", "state"), [(True, DRAINED), (False, UNREAD)])
+def test_a_host_whose_slice_is_not_there_proves_no_drain(
+    readable: bool, state: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cgroup that is not there means its processes are gone only where the
+    slice that held it is. With no `system.slice` to look in nothing was read,
+    which is the rule the product's own drain reads (3E-V-16)."""
+    tree = tmp_path / "system.slice"
+    monkeypatch.setattr("runs_host_proof.SYSTEM_CGROUP", str(tree))
+    if readable:
+        tree.mkdir()
+        (tree / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+    host = LocalHost(
+        tmp_path / "out",
+        prelude=(
+            "systemctl() { echo LoadState=not-found; echo ActiveState=inactive; }\n"
+        ),
+    )
+
+    assert drain_state(unit_drain(host, "drain", "romper-run-a-1.scope")) == state
+
+
 # Where the desktop's own X server puts its socket, as the step reads it back.
 X_SOCKET_PATH = "/tmp/.X11-unix/X77"
 
@@ -2617,6 +2773,9 @@ DESKTOP_INVOCATION = "c" * 32
 RECORDER_UNIT = f"romper-run-record-{'f' * 32}"
 
 
+COMPLETE_RECORDING = {"state": "complete", "bytes": 4096, "sha256": DIGEST}
+
+
 class RecoveryHost(Host):
     """The host step 9 drives, answering by the label of each call. `scoped`
     says which runs have a turn that names a scope unit, which is what the
@@ -2627,12 +2786,22 @@ class RecoveryHost(Host):
     drained = "LoadState=not-found ActiveState=inactive \ncgroup-gone\n"
 
     def __init__(
-        self, out: Path, *, scoped: tuple[str, ...], recorder_left: bool = False
+        self,
+        out: Path,
+        *,
+        scoped: tuple[str, ...],
+        recorder_left: bool = False,
+        artifact: dict[str, object] | None = None,
     ) -> None:
         super().__init__(None, out)
         self.scripts: list[tuple[str, str]] = []
         self.scoped = scoped
         self.recorder_left = recorder_left
+        # What a restart leaves of the recording. The daemon ends each turn
+        # itself when it is asked to stop, and that turn's teardown stops the
+        # recorder and reads the file, so the row says `complete`
+        # (`test_a_turn_a_daemon_stop_ends_keeps_the_recording_it_made`).
+        self.artifact = artifact or COMPLETE_RECORDING
         self.restarted = False
         # How many times each resumed run's turns were read, and whether every
         # interrupt was sent to a turn that had been read running.
@@ -2692,7 +2861,7 @@ class RecoveryHost(Host):
         if label.startswith("3e-recovery-scope"):
             return self.drained
         if label.startswith("3e-recovery-artifacts"):
-            return json.dumps([{"unit": RECORDER_UNIT, "state": "failed"}])
+            return json.dumps([{"unit": RECORDER_UNIT, **self.artifact}])
         if label.startswith("3e-recovery-recorder"):
             return self._recorder(script)
         if "-desktop-" in label:
@@ -2839,6 +3008,37 @@ def test_the_restart_step_reads_the_cgroup_the_recorder_unit_ran_in(
     script = next(s for label, s in host.scripts if label == "3e-recovery-recorder")
     assert f"{SYSTEM_CGROUP}/{RECORDER_UNIT}.service/cgroup.events" in script
     assert f"systemctl show -p LoadState,ActiveState {RECORDER_UNIT}.service" in script
+    verdicts = {name: verdict for name, verdict, _ in proof.results}
+    assert verdicts[RECOVERY_CLAIMS[1]] == verdict
+
+
+@pytest.mark.parametrize(
+    ("artifact", "verdict"),
+    [
+        (COMPLETE_RECORDING, PASS),
+        # A daemon that died before its turn ended leaves it to the next start.
+        ({"state": "failed", "bytes": None, "sha256": None}, PASS),
+        # Nothing settled the row.
+        ({"state": "recording", "bytes": None, "sha256": None}, FAIL),
+        # A recording called finished with no bytes behind it.
+        ({"state": "complete", "bytes": 0, "sha256": DIGEST}, FAIL),
+        ({"state": "complete", "bytes": 4096, "sha256": None}, FAIL),
+    ],
+)
+def test_the_restart_step_reads_a_recording_its_restart_settled(
+    artifact: dict[str, object],
+    verdict: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The claim asked for a `failed` recording, which only a daemon that died
+    leaves, so it failed on a healthy host (3E-V-8)."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    host = RecoveryHost(tmp_path / "out", scoped=("a", "b"), artifact=artifact)
+    proof = Proof(host)
+
+    check_3e_recovery(proof, ["fixture-a", "fixture-b"], restart_allowed=True)
+
     verdicts = {name: verdict for name, verdict, _ in proof.results}
     assert verdicts[RECOVERY_CLAIMS[1]] == verdict
 
@@ -3185,15 +3385,18 @@ def test_steer_verdict_fails_what_it_must_not_accept(
     assert steer_verdict(code, rows, state)[0] is False
 
 
-def codex_listed(steer: str) -> dict[str, object]:
+def codex_listed(
+    steer: str, *, usage: str = "none", version: str | None = "1.2.3"
+) -> dict[str, object]:
     """What `run agents` answers for one ready CLI that steers this way."""
     return {
         "agents": [
             {
                 "agent": "codex",
                 "worker": "codex",
+                "version": version,
                 "status": "ready",
-                "capabilities": {"steer": steer, "usage": "none"},
+                "capabilities": {"steer": steer, "usage": usage},
             }
         ]
     }
@@ -3203,10 +3406,24 @@ class AdapterHost(Host):
     """The host steps 3 and 4 drive for one real CLI. `steers` is what the
     store holds for the run the steer was sent to."""
 
-    def __init__(self, out: Path, *, steers: list[dict[str, object]]) -> None:
+    def __init__(
+        self,
+        out: Path,
+        *,
+        steers: list[dict[str, object]],
+        late: str | None = None,
+        changed: str = "ROMPER_PROOF.txt",
+        usage: list[list[dict[str, object]]] | None = None,
+    ) -> None:
         super().__init__(None, out)
         self.scripts: list[tuple[str, str]] = []
         self.steers = steers
+        # What the service answers a steer or an interrupt when the turn has
+        # ended since the step last read it, and what the first turn changed.
+        self.late = late
+        self.changed = changed
+        # What the ledger holds, one read at a time.
+        self.usage = usage or [[]]
         # How far the run the steer goes to has come, one read at a time: its
         # turn is stored with no scope, then names one, then its worker takes it.
         self.turns = [
@@ -3249,12 +3466,17 @@ class AdapterHost(Host):
             turn = self.turns.pop(0) if self.turns[1:] else self.turns[0]
             self.read = str(turn["state"])
             return json.dumps([turn])
+        if label == "3e-real-changed-codex":
+            return f"{self.changed}\n"
         if label in ("3e-real-steer-codex", "3e-real-interrupt-codex"):
+            if self.late is not None:
+                return cli_answer({"run_id": "real-2", "error": self.late}, 1)
             if self.read != "running":
                 return cli_answer({"run_id": "real-2", "error": "no_active_turn"}, 1)
             return cli_answer({"run_id": "real-2", "steer": 1})
         if label == "3e-real-interrupted-codex":
-            return cli_answer({"state": "interrupted"})
+            ended = "interrupted" if self.late is None else "completed"
+            return cli_answer({"state": ended})
         if label == "3e-real-steered-codex":
             return cli_answer({"state": "completed"})
         if label == "3e-real-steers-codex":
@@ -3262,7 +3484,7 @@ class AdapterHost(Host):
         if label == "3e-real-turns-codex":
             return json.dumps([{"seq": 1}, {"seq": 2}])
         if label == "3e-real-usage-codex":
-            return json.dumps([])
+            return json.dumps(self.usage.pop(0) if self.usage[1:] else self.usage[0])
         raise AssertionError(f"the step asked the host for {label!r}")
 
 
@@ -3325,6 +3547,77 @@ def test_the_real_adapter_step_interrupts_a_turn_its_worker_has_taken(
     claim = "4: codex answers a steer or an interrupt"
     results = {name: (answer, shown) for name, answer, shown in proof.results}
     assert results[claim] == (PASS, "interrupt_rc=0 state='interrupted'")
+
+
+@pytest.fixture
+def one_adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Drive steps 3 and 4 for one CLI and answer each claim's verdict."""
+    monkeypatch.setattr("runs_host_proof.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(
+        "runs_host_proof.catalog_pin",
+        lambda key: {"version": "1.2.3", "command": "codex"},
+    )
+
+    def drive(listed: dict[str, object], **answers: object) -> dict[str, str]:
+        proof = Proof(AdapterHost(tmp_path / "out", **{"steers": [], **answers}))
+        check_3e_real_adapter(proof, "codex", listed)
+        return {name: verdict for name, verdict, _ in proof.results}
+
+    return drive
+
+
+@pytest.mark.parametrize(
+    ("steer", "late", "verdict"),
+    [
+        ("turn", "run_not_active", BLOCKED),
+        ("none", "no_active_turn", BLOCKED),
+        # A refusal that has nothing to do with the turn's end.
+        ("turn", "steer_unsupported", FAIL),
+        ("none", "daemon_unavailable", FAIL),
+    ],
+)
+def test_a_turn_that_ended_before_its_steer_proves_nothing(
+    one_adapter, steer: str, late: str, verdict: str
+) -> None:
+    """A fast model can end its turn between the read that saw it running and
+    the steer or the interrupt. The adapter did nothing wrong, and nothing was
+    proved, so the claim is BLOCKED (3E-V-12)."""
+    verdicts = one_adapter(codex_listed(steer), late=late)
+    assert verdicts["4: codex answers a steer or an interrupt"] == verdict
+
+
+def test_the_usage_claim_waits_for_the_outbox(one_adapter) -> None:
+    """The daemon delivers a turn's usage after the turn has settled, and later
+    still when another writer holds the ledger (3E-V-13)."""
+    delivered = [
+        {"event_id": usage_event_id("real-1", seq), "agent": "codex"} for seq in (1, 2)
+    ]
+    claim = "4: codex records the usage its row declares"
+    listed = codex_listed("none", usage="protocol")
+    assert one_adapter(listed, usage=[[], delivered[:1], delivered])[claim] == PASS
+
+
+def test_a_real_turn_has_to_make_the_change_it_was_asked_for(one_adapter) -> None:
+    """A repository that held the file already would have passed a turn that
+    changed nothing (3E-V-14)."""
+    claim = "4: codex completes a real turn whose change is in the snapshot store"
+    assert one_adapter(codex_listed("none"))[claim] == PASS
+
+
+def test_a_real_turn_that_changed_nothing_fails(one_adapter) -> None:
+    claim = "4: codex completes a real turn whose change is in the snapshot store"
+    assert one_adapter(codex_listed("none"), changed="")[claim] == FAIL
+
+
+def test_a_binary_the_config_names_is_not_measured_through_the_path(
+    one_adapter,
+) -> None:
+    """The measurement asks the CLI on the PATH. A config that pins a binary of
+    its own runs another one, so the claim about the catalog's build is
+    BLOCKED (3E-V-15)."""
+    claim = "3: codex on this host is the build the catalog pins"
+    assert one_adapter(codex_listed("none", version=None))[claim] == BLOCKED
 
 
 @pytest.fixture
@@ -3575,6 +3868,7 @@ def test_slice3e_runs_every_step(
                 **AGENT_ROW,
                 "agent": key,
                 "worker": "codex" if key == "codex" else "fixture",
+                "version": "1.2.3" if key == "codex" else None,
             }
             for key in ADAPTER_KEYS
         ]
@@ -3656,6 +3950,7 @@ def test_slice3e_runs_every_step(
         ),
         "3e-cleanup-rows": "{}",
         "3e-cleanup-held": "{}",
+        "3e-cleanup-recorders": "[]",
         "3e-cleanup-remove": "",
         "3e-cleanup-left": "{}",
     }
@@ -3767,6 +4062,7 @@ def test_the_preservation_comparison_reads_the_host_after_the_cleanup(
         {
             "3e-cleanup-rows": json.dumps({}),
             "3e-cleanup-held": json.dumps({}),
+            "3e-cleanup-recorders": "[]",
             "3e-cleanup-remove": "",
             "3e-cleanup-left": json.dumps({}),
         },
@@ -3828,6 +4124,7 @@ class RefusingHost(AnsweringHost):
 CLEANUP_REPLIES = {
     "3e-cleanup-rows": json.dumps({}),
     "3e-cleanup-held": json.dumps({}),
+    "3e-cleanup-recorders": "[]",
     "3e-cleanup-remove": "",
     "3e-cleanup-left": json.dumps({}),
 }
