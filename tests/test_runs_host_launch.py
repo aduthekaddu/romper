@@ -1190,7 +1190,7 @@ def test_a_resumed_run_waits_for_the_thread_of_its_last_turn(
         shutdown = daemon.Shutdown(60.0)
         threads: dict[str, threading.Thread] = {}
         polls = 0
-        while_held: list[int] = []
+        while_held: list[bool] = []
 
         def sleep(_seconds: float) -> None:
             nonlocal polls
@@ -1203,7 +1203,7 @@ def test_a_resumed_run_waits_for_the_thread_of_its_last_turn(
                 # Two passes met the queued run beside its live thread. That
                 # thread ends here, between a pass's claims and its settle of
                 # the runs whose thread has ended.
-                while_held.append(len(turns))
+                while_held.append(threads.get(run_id) is first[0])
                 let_go.set()
                 first[0].join(timeout=20)
             return listed(threads)
@@ -1229,7 +1229,7 @@ def test_a_resumed_run_waits_for_the_thread_of_its_last_turn(
         for thread in list(threads.values()):
             thread.join(timeout=20)
 
-        assert while_held == [1], "a second thread started beside the first"
+        assert while_held == [True], "a second thread started beside the first"
         assert turns == [["queued"], ["interrupted", "queued", "queued"]]
     finally:
         let_go.set()

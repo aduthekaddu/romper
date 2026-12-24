@@ -861,11 +861,13 @@ def test_a_resumed_run_whose_worker_is_gone_starts_with_no_display_left(
     goes back before the run is claimed, because a run whose row still names
     one cannot be given another and would fail at its launch. A start that
     could not list the scopes releases nothing, so the claim loop does it once
-    a listing reads."""
+    a listing reads. A record no row names goes the same way."""
     from romper.runs import daemon, driver
 
     layout, runs, manager, _ = host_displays
     run_id, unit, scope = _resumed_gui_run(layout, runs, manager, live=False)
+    orphan = manager.reserve(kind=display_module.RUN_KIND)
+    manager.start_reserved(orphan)
     unlisted = listed_at == "the claim loop"
     scope.parent.chmod(0o300 if unlisted else 0o755)
     try:
@@ -884,6 +886,8 @@ def test_a_resumed_run_whose_worker_is_gone_starts_with_no_display_left(
     loop()
 
     assert at_launch == [(run_id, (1, None, None), "inactive")]
+    assert manager.runner.units[orphan.unit] == "inactive"
+    assert manager.records(display_module.RUN_KIND) == []
 
 
 def _refuse_first_stop(manager) -> list[list[str]]:
