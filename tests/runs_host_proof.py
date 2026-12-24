@@ -1611,9 +1611,29 @@ def agent_rows_verdict(
     )
 
 
+def _rows_a_client_gets(answer: object) -> object:
+    """The CLI's own answer as a remote client would get it. Only the CLI on
+    the host may spend an account login on a handshake, so a row signed in that
+    way carries `handshake` there and nowhere else."""
+    if not isinstance(answer, dict) or not isinstance(answer.get("agents"), list):
+        return answer
+    rows = []
+    for row in answer["agents"]:
+        if isinstance(row, dict) and row.get("credential") == "account":
+            verified = row.get("verified")
+            if isinstance(verified, list):
+                kept = [check for check in verified if check != "handshake"]
+                row = {**row, "verified": kept}
+        rows.append(row)
+    return {**answer, "agents": rows}
+
+
 def same_rows_verdict(answers: dict[str, object]) -> tuple[bool, str]:
     """5. The three surfaces answer with the same rows. Each row is compared
-    whole, so a surface that drops a field or a reason fails here."""
+    whole, so a surface that drops a field or a reason fails here. The one
+    difference allowed is the CLI's handshake with an account login."""
+    if "cli" in answers:
+        answers = {**answers, "cli": _rows_a_client_gets(answers["cli"])}
     shaped = {
         surface: answer["agents"]
         for surface, answer in answers.items()
