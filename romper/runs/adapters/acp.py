@@ -201,8 +201,12 @@ class AcpSession:
     def worker_counts(self) -> dict[str, int]:
         return {"frames": self.reader.frames_read, "bytes": self.reader.bytes_read}
 
-    def _send(self, **frame: object) -> None:
-        self.writer.send((json.dumps({"jsonrpc": "2.0", **frame}) + "\n").encode())
+    def _send(
+        self, *, on_written: Callable[[], None] | None = None, **frame: object
+    ) -> None:
+        self.writer.send(
+            (json.dumps({"jsonrpc": "2.0", **frame}) + "\n").encode(), on_written
+        )
 
     def run_turn(
         self,
@@ -229,6 +233,7 @@ class AcpSession:
         cancel_deadline: float | None = None
         cancel_outcome = TurnOutcome.INTERRUPTED
         accepted = False
+        prompt_taken = False
         requests = 0
         resuming = self.thread_id is not None
         # The session a peer spoke of before its reply to `session/new` named
@@ -240,6 +245,10 @@ class AcpSession:
             if turn_deadline is not None and not accepted:
                 on_started()
                 accepted = True
+
+        def mark_taken() -> None:
+            nonlocal prompt_taken
+            prompt_taken = True
 
         def poll() -> bool:
             nonlocal cancel_deadline, cancel_outcome
@@ -447,6 +456,7 @@ class AcpSession:
                 "sessionId": self.thread_id,
                 "prompt": [{"type": "text", "text": prompt}],
             },
+            on_written=mark_taken,
         )
         try:
             prompted = response(3)
@@ -464,6 +474,8 @@ class AcpSession:
             raise RunError(
                 WORKER_PROTOCOL_ERROR, "ACP worker reported an invalid stop reason"
             )
+        if not prompt_taken and cancel_deadline is None:
+            raise RunError("worker_failed", "ACP worker never took its prompt")
         mark_started()
         if reason == "cancelled" or cancel_deadline is not None:
             # The request has had its one answer. An end that crossed the cancel

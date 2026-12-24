@@ -47,6 +47,8 @@ CATALOG_ROWS = {
     "opencode": "opencode",
     "hermes": "hermes",
 }
+# The rows whose options drove real turns on an installed host.
+MEASURED = ("claude", "opencode", "hermes")
 NO_CREDENTIAL = ("agy", "cursor-agent")
 FIXTURE = Path(__file__).parent / "fixtures" / "runs" / "catalog_fixture.py"
 MARKER = "SYNTHETIC-ROW-CREDENTIAL"
@@ -153,7 +155,7 @@ def test_each_row_drives_its_transport_fixture_to_completion(
         env = replace(env, row=row, behavior="synthetic_channel")
     _start(run_daemon, env, launcher=env.launcher())
 
-    assert ADAPTERS[row].flags_verified is False
+    assert ADAPTERS[row].flags_verified is (row in MEASURED)
     run_id = _create(env, "catalog turn", "--wait", agent=row)
     assert _settled(env, run_id)["state"] == "completed"
     assert _run_row(env, run_id)["adapter_thread_id"] == "catalog-fixture-session"
