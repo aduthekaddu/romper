@@ -347,7 +347,7 @@ V4_TABLE_STATEMENTS = (
     """,
 )
 
-# v5's two columns. On `runs`, whether this run still holds its agent's slot
+# v5's three columns. On `runs`, whether this run still holds its agent's slot
 # because nothing proved its worker gone. It is written by the settle that
 # could not prove the drain, and cleared only by a pass that proves the worker
 # gone, so the scheduler counts a possibly live worker and starts no second one
@@ -356,6 +356,11 @@ V4_TABLE_STATEMENTS = (
 # anything, and that settle writes the column. A run an earlier version had
 # already settled is terminal and is never revisited, so the upgrade is the
 # last place that can mark it, which `_hold_unproved_workers` is for.
+#
+# On `turns`, when the scheduler claimed the turn and so gave its run a slot.
+# `started_at` is stamped later, when the agent takes the turn, so it cannot say
+# when the slot was taken. A turn another turn's worker carried has no claim of
+# its own, and neither has a turn an older version ran: both stay empty.
 #
 # On `artifacts`, whether this row still claims a stop for the recorder it
 # names. What a client may fetch and whether a recorder is still running are
@@ -366,6 +371,7 @@ V4_TABLE_STATEMENTS = (
 # A v4 row keeps the claim exactly where v4's own recovery would have looked.
 V5_COLUMNS = {
     "runs": (("worker_held", "INTEGER NOT NULL DEFAULT 0"),),
+    "turns": (("claimed_at", "TEXT"),),
     "artifacts": (("recorder", f"TEXT NOT NULL DEFAULT '{RECORDER_STOPPED}'"),),
 }
 V5_BACKFILL = (
@@ -1821,9 +1827,9 @@ def _hold_unproved_workers(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_to_v5(conn: sqlite3.Connection) -> None:
-    """Bring a v4 store to v5: the held-worker column on `runs` and the
-    recorder claim on `artifacts`, then what each one has to say about the
-    rows already there.
+    """Bring a v4 store to v5: the held-worker column on `runs`, the claim
+    time on `turns` and the recorder claim on `artifacts`, then what the first
+    and the last have to say about the rows already there.
 
     The claim is held by every artifact row that was still recording and
     dropped by every row that had settled, which is what v4's own recovery
@@ -2535,7 +2541,16 @@ class RunStore:
         return None if row is None else _active_run(row)
 
     def claim_run(self, run_id: str) -> RunClaim | None:
-        """Move the first eligible run of its agent to starting."""
+        """Move the first eligible run of its agent to starting, and record
+        when its turn took the slot.
+
+        A run whose own earlier worker may still be alive waits for the pass
+        that proves it gone, whatever the limits leave free: two workers of
+        one run would write to one checkout. It keeps no other run waiting.
+
+        The time is read inside the transaction, after the count that allowed
+        the claim, so it is never earlier than the settle that freed the slot.
+        """
         if self._scheduler is None:
             raise RunError("store_unavailable", "claim requires a scheduler config")
         with self._write_tx() as conn:
@@ -2554,7 +2569,15 @@ class RunStore:
             _write_outcome(
                 conn, run_id=run_id, view=view, outcome=outcome, host=self._host
             )
-            return _launch(conn, run_id)
+            launch = _launch(conn, run_id)
+            conn.execute(
+                "UPDATE turns SET claimed_at = ? WHERE turn_id = ?",
+                (
+                    _monotonic_timestamp(conn, run_id, datetime.now(UTC).isoformat()),
+                    launch.turn_id,
+                ),
+            )
+            return launch
 
     def read_launch(self, run_id: str) -> RunClaim | None:
         """The turn the driver launches next under its claim, once the turn
@@ -2579,6 +2602,10 @@ class RunStore:
                 return False
             _write_outcome(
                 conn, run_id=run_id, view=view, outcome=outcome, host=self._host
+            )
+            conn.execute(
+                "UPDATE turns SET claimed_at = NULL WHERE turn_id = ?",
+                (_launch(conn, run_id).turn_id,),
             )
             return True
 
