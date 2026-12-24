@@ -551,9 +551,9 @@ def _release_proven_display(
     does not take leaves the row naming exactly the display to end for the next
     pass (entry 43).
 
-    A display whose record this host cannot read is the exception: no stop of
-    it can be proved, so the row forgets it here, the run can go on, and the
-    number stays taken."""
+    A display whose record is broken is the exception: no stop of it can ever
+    be proved, so the row forgets it here, the run can go on, and the number
+    stays taken."""
     if held.display is None or held.display_generation is None:
         return True
     if driver.release_display(
