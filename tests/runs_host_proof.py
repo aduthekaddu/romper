@@ -1972,18 +1972,14 @@ def display_record_verdict(
 
 
 def display_released_verdict(
-    before: list[str], after: list[str], number: int, keep: tuple[int, ...]
+    before: list[str], after: list[str], number: int
 ) -> tuple[bool, str]:
     """7. Stopping the run released exactly its own display: that number's
-    record is gone, and every other record the host had, the desktop's
-    included, is still there."""
+    record is gone, and every other record the host had is still there. The
+    desktop's own display has no record, and is read by `desktop_state`."""
     gone = f"{number}.json" not in after
-    kept = sorted(f"{other}.json" for other in keep if f"{other}.json" in before)
-    survived = all(name in after for name in kept)
     lost = sorted(set(before) - set(after) - {f"{number}.json", f"{number}.env"})
-    return (gone and survived and not lost), (
-        f"released={gone} kept={len(kept)} others_lost={len(lost)}"
-    )
+    return (gone and not lost), f"released={gone} others_lost={len(lost)}"
 
 
 def artifact_file_verdict(
@@ -2618,6 +2614,19 @@ def dir_names(host: Host, label: str, path: str) -> list[str]:
     if not isinstance(answer, list):
         raise HostError(f"{path} could not be listed: {answer}")
     return [str(name) for name in answer]
+
+
+def displays_after_release(host: Host, label: str, number: int) -> list[str]:
+    """The display records of this host once this number's is gone. A run
+    settles before its display is released, so the first read after a stop or a
+    restart can still find it. The names are the last ones read, so a display
+    nothing releases is read back as one that is still there."""
+    deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
+    while True:
+        names = dir_names(host, label, DISPLAY_RECORDS)
+        if f"{number}.json" not in names or time.monotonic() >= deadline:
+            return names
+        time.sleep(1)
 
 
 def ledger_lines(host: Host, label: str, path: str) -> list[str]:
@@ -3727,10 +3736,10 @@ def check_3e_artifacts(
     before = dir_names(host, "3e-displays-before-stop", DISPLAY_RECORDS)
     desktop_before = desktop_state(host, "3e-desktop-before-stop")
     stop_runs(proof, "3e-gui-stop", [run_id], "the GUI run")
-    after = dir_names(host, "3e-displays-after-stop", DISPLAY_RECORDS)
+    after = displays_after_release(host, "3e-displays-after-stop", number)
     proof.check(
         "7: stopping the run releases exactly its own display",
-        *display_released_verdict(before, after, number, (DESKTOP_DISPLAY,)),
+        *display_released_verdict(before, after, number),
     )
     proof.check(
         "7: the desktop's own display is untouched by the run's stop",
@@ -4065,9 +4074,10 @@ def check_3e_recovery(
                     RECOVERY_CLAIMS[2],
                     *display_released_verdict(
                         before_displays,
-                        dir_names(host, "3e-recovery-displays-after", DISPLAY_RECORDS),
+                        displays_after_release(
+                            host, "3e-recovery-displays-after", display
+                        ),
                         display,
-                        (DESKTOP_DISPLAY,),
                     ),
                 )
             else:
