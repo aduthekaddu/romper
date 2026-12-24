@@ -4048,7 +4048,16 @@ def check_3e_recovery(
             }
         proof.check(RECOVERY_CLAIMS[4], *resume_verdict(resumed))
     finally:
-        stop_runs(proof, "3e-recovery-stop", started, "the restart step")
+        # The restart settles both runs and each resumed turn is interrupted,
+        # so on a healthy host nothing is left to stop, and the service refuses
+        # a stop of a run that has settled. What this finds live is a run a
+        # refused restart or a step that raised left behind.
+        stop_runs(
+            proof,
+            "3e-recovery-stop",
+            live_runs(run_rows(host, "3e-recovery-live"), started),
+            "the restart step",
+        )
 
 
 def check_3e_preserved(proof: Proof, before: dict[str, object]) -> None:
