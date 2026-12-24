@@ -28,6 +28,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -82,6 +83,17 @@ DAEMON_RESTARTED = "daemon_restarted"
 # the host's disk however long its screen is busy. How long one may run is
 # `[runs.gui] max_recording_seconds`, whose default this re-exports.
 MAX_RECORDING_BYTES = 2 * 1024**3
+# How long a turn's own settle waits for its recorder to finish the file, past
+# the unit's `TimeoutStopSec`, and for systemd to say whether it has.
+STOP_SECONDS = 90.0
+STATE_SECONDS = 30.0
+# How long one pass over the recorders earlier turns left waits for systemd. A
+# start, the claim loop and a stopping daemon wait for that pass, and the
+# artifact of each fails whatever its file holds.
+RECOVERY_SECONDS = 5.0
+# The least such a pass waits for one answer, however little it has left: a
+# request cut off before systemd has it would never be carried out.
+RECOVERY_FLOOR_SECONDS = 1.0
 # The event every settled artifact appends, which is one of the canonical event
 # types the store already holds.
 ARTIFACT_EVENT = "artifact.created"
@@ -187,19 +199,19 @@ class RecorderUnits:
         if result.returncode:
             raise ValueError("recorder unit failed to start")
 
-    def stop(self, unit: str) -> None:
+    def stop(self, unit: str, *, timeout: float = STOP_SECONDS) -> None:
         # The name is read back through `unit_id`, so a row the store somehow
         # holds cannot reach systemd unchecked.
         checked = recorder_unit(unit_id(unit))
         result = self.runner(
             ["systemctl", "stop", f"{checked}.service"],
             capture_output=True,
-            timeout=90,
+            timeout=timeout,
         )
         if result.returncode:
             raise ValueError("recorder unit failed to stop")
 
-    def active(self, unit: str) -> bool:
+    def active(self, unit: str, *, timeout: float = STATE_SECONDS) -> bool:
         """Whether systemd still has this recorder's own unit running.
 
         The stop cannot answer this: `systemctl stop` refuses a transient unit
@@ -218,7 +230,7 @@ class RecorderUnits:
             ],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=timeout,
         )
         if result.returncode:
             raise ValueError("recorder unit state could not be read")
@@ -474,11 +486,9 @@ def settle_recorded(runs: RunStore, run, *, clock) -> None:
     """
     if run is None:
         return
-    for row in runs.unfinished_recordings(run.run_id):
-        if row.recorder_held:
-            _drop_claim_once_stopped(
-                runs, run_id=run.run_id, artifact_id=row.artifact_id, unit=row.unit
-            )
+    unfinished = runs.unfinished_recordings(run.run_id)
+    _stop_left_recorders(runs, [row for row in unfinished if row.recorder_held])
+    for row in unfinished:
         runs.settle_artifact(
             run_id=run.run_id,
             artifact_id=row.artifact_id,
@@ -536,26 +546,58 @@ def release_held_recorders(runs: RunStore) -> None:
     and the artifact each row holds is left exactly as it settled: what a
     client may fetch is that row's own state, which this asks nothing about.
     """
-    for row in runs.held_recorders():
+    _stop_left_recorders(runs, runs.held_recorders())
+
+
+def _stop_left_recorders(runs: RunStore, claims: list[ArtifactRecord]) -> None:
+    """Ask each recorder these rows claim to stop, in one bounded pass.
+
+    Each gets an equal share of what is left, so one that hangs leaves the
+    ones after it their time. systemd goes on with a stop this gave up on, and
+    a claim the pass did not drop stays for the next start.
+    """
+    deadline = time.monotonic() + RECOVERY_SECONDS
+    for index, row in enumerate(claims):
+        began = time.monotonic()
+        if began >= deadline:
+            return
         _drop_claim_once_stopped(
-            runs, run_id=row.run_id, artifact_id=row.artifact_id, unit=row.unit
+            runs,
+            run_id=row.run_id,
+            artifact_id=row.artifact_id,
+            unit=row.unit,
+            deadline=began + (deadline - began) / (len(claims) - index),
         )
 
 
 def _drop_claim_once_stopped(
-    runs: RunStore, *, run_id: str, artifact_id: str, unit: str
+    runs: RunStore,
+    *,
+    run_id: str,
+    artifact_id: str,
+    unit: str,
+    deadline: float | None = None,
 ) -> str | None:
     """Stop one recorder by the unit its row names, and drop the row's claim
     on another stop once this host can see that unit is not running.
 
     Answers what the stop said went wrong, or None. A stop that could not be
     completed, and a unit whose state this host cannot read, leave the claim
-    where it is: the next start asks again.
+    where it is: the next start asks again. A caller with a budget passes the
+    `time.monotonic()` it ends at.
     """
-    failure = _stop_quietly(unit)
-    if not _still_running(runs, unit):
+    failure = _stop_quietly(unit, deadline=deadline)
+    if not _still_running(runs, unit, deadline=deadline):
         _drop_recorder_claim(runs, run_id=run_id, artifact_id=artifact_id)
     return failure
+
+
+def _wait(usual: float, deadline: float | None) -> float:
+    """How long to wait for one answer of systemd's: the usual time, or what
+    is left of the caller's budget, down to the floor."""
+    if deadline is None:
+        return usual
+    return max(RECOVERY_FLOOR_SECONDS, deadline - time.monotonic())
 
 
 def _drop_recorder_claim(runs: RunStore, *, run_id: str, artifact_id: str) -> None:
@@ -568,7 +610,7 @@ def _drop_recorder_claim(runs: RunStore, *, run_id: str, artifact_id: str) -> No
         pass
 
 
-def _stop_quietly(unit: str) -> str | None:
+def _stop_quietly(unit: str, *, deadline: float | None = None) -> str | None:
     """Stop one recorder unit by its own name, and answer what went wrong.
 
     A stop that fails is not the turn's failure: the file the recorder left is
@@ -576,13 +618,13 @@ def _stop_quietly(unit: str) -> str | None:
     is `failed` on its own row.
     """
     try:
-        recorder_units().stop(unit)
+        recorder_units().stop(unit, timeout=_wait(STOP_SECONDS, deadline))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return str(error)
     return None
 
 
-def _still_running(runs: RunStore, unit: str) -> bool:
+def _still_running(runs: RunStore, unit: str, *, deadline: float | None = None) -> bool:
     """Whether anything of this recorder may still be running: systemd reports
     its unit running, or the unit's own cgroup still holds a process.
 
@@ -598,7 +640,7 @@ def _still_running(runs: RunStore, unit: str) -> bool:
     reach, and the claim stays for the next start to ask again.
     """
     try:
-        if recorder_units().active(unit):
+        if recorder_units().active(unit, timeout=_wait(STATE_SECONDS, deadline)):
             return True
         service = f"{recorder_unit(unit_id(unit))}.service"
         return scopes.cgroup_state(runs.layout.cgroup_root, service) == "populated"

@@ -12,23 +12,9 @@ from romper.runs.adapters import Interrupt, acp
 from romper.runs.transitions import Control, TurnOutcome
 
 
-@pytest.mark.parametrize(
-    ("reply_at", "reason", "expected", "taken"),
-    [
-        (51, "end_turn", TurnOutcome.COMPLETED, 1),
-        # No word of the peer's comes before the grace of its cancel ends.
-        (71, "cancelled", TurnOutcome.TURN_TIMEOUT, 0),
-        # The peer's first word is the end of a turn the timeout has already
-        # cancelled. It took the turn, so the turn timed out and its launch did
-        # not fail (3E-W-3).
-        (61, "end_turn", TurnOutcome.TURN_TIMEOUT, 1),
-    ],
-)
-def test_acp_quiet_turn_obeys_the_configured_timeout(
-    monkeypatch, reply_at, reason, expected, taken
-):
+def _one_turn(monkeypatch, *, reply_at: int, reason: object, on_started: Mock):
+    """One turn with a 60 s timeout whose peer ends it at `reply_at`."""
     clock = 0.0
-    on_started = Mock()
     replies = deque(
         [
             (0, {"id": 1, "result": {"protocolVersion": 1}}),
@@ -54,23 +40,56 @@ def test_acp_quiet_turn_obeys_the_configured_timeout(
     session.thread_id = None
     session.writer = Mock()
     session.reader = SimpleNamespace(read_frame=read_frame)
-
-    assert (
-        session.run_turn(
-            prompt="Synthetic slow turn",
-            on_event=Mock(),
-            on_started=on_started,
-            on_request=Mock(),
-            on_usage=Mock(),
-            read_control=lambda: (Control.RUN, None),
-            check_egress=None,
-            should_abandon=None,
-            claim_steer=None,
-            on_steer=Mock(),
-            interrupt=Interrupt.PROTOCOL,
-            idle_timeout=None,
-            turn_timeout=60,
-        )
-        is expected
+    return session.run_turn(
+        prompt="Synthetic slow turn",
+        on_event=Mock(),
+        on_started=on_started,
+        on_request=Mock(),
+        on_usage=Mock(),
+        read_control=lambda: (Control.RUN, None),
+        check_egress=None,
+        should_abandon=None,
+        claim_steer=None,
+        on_steer=Mock(),
+        interrupt=Interrupt.PROTOCOL,
+        idle_timeout=None,
+        turn_timeout=60,
     )
+
+
+@pytest.mark.parametrize(
+    ("reply_at", "reason", "expected", "taken"),
+    [
+        (51, "end_turn", TurnOutcome.COMPLETED, 1),
+        # No word of the peer's comes before the grace of its cancel ends.
+        (71, "cancelled", TurnOutcome.TURN_TIMEOUT, 0),
+        # The peer's first word is the end of a turn the timeout has already
+        # cancelled. It took the turn, so the turn timed out and its launch did
+        # not fail (3E-W-3).
+        (61, "end_turn", TurnOutcome.TURN_TIMEOUT, 1),
+    ],
+)
+def test_acp_quiet_turn_obeys_the_configured_timeout(
+    monkeypatch, reply_at, reason, expected, taken
+):
+    on_started = Mock()
+
+    outcome = _one_turn(
+        monkeypatch, reply_at=reply_at, reason=reason, on_started=on_started
+    )
+
+    assert outcome is expected
     assert on_started.call_count == taken
+
+
+@pytest.mark.parametrize("reply_at", [30, 61], ids=["running", "cancelled"])
+def test_an_acp_stop_reason_the_protocol_does_not_name_fails_the_turn(
+    monkeypatch, reply_at
+):
+    """A cancel does not hide an end the protocol has no name for. The peer's
+    answer was skipped once a cancel was out, so the run settled by the stop or
+    the timeout and never said its worker broke the protocol (3E-Z-2)."""
+    with pytest.raises(RunError) as refused:
+        _one_turn(monkeypatch, reply_at=reply_at, reason="done", on_started=Mock())
+
+    assert refused.value.code == "worker_protocol_error"

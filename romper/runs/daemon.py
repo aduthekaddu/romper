@@ -549,15 +549,28 @@ def _release_proven_display(
     proven gone, and answer whether the run names none any more. A run that
     asked for no screen, or whose own release took, names none, and a stop that
     does not take leaves the row naming exactly the display to end for the next
-    pass (entry 43)."""
+    pass (entry 43).
+
+    A display whose record this host cannot read is the exception: no stop of
+    it can be proved, so the row forgets it here, the run can go on, and the
+    number stays taken."""
     if held.display is None or held.display_generation is None:
         return True
-    return driver.release_display(
+    if driver.release_display(
         runs,
         run_id=held.run_id,
         number=held.display,
         generation=held.display_generation,
         deadline=deadline,
+    ):
+        return True
+    if driver.display_record_reads(held.display):
+        return False
+    return runs.clear_display(
+        run_id=held.run_id,
+        display=held.display,
+        generation=held.display_generation,
+        busy=store.busy_left(deadline),
     )
 
 
@@ -621,27 +634,24 @@ def _release_unnamed_displays(
     A run display belongs to a run a driver owns, so the display of a settled
     row, and of one a client has resumed since, goes as one no row names does.
     Its row forgets it only once it has gone, and a row that still names one is
-    asked for again by every proof pass. A display no readable record names is
-    the exception: no stop of it can be proved, so its row forgets it here and
-    the run can go on (entry 43). A run's record is its lease, and it is
-    written before the run's row names it (invariant 3), so a daemon killed
-    between the two leaves a number that nothing else would ever release. Only
-    a host daemon reserves run displays, and it runs this after its settle
-    pass, and again at the claim loop's first listing of the scopes, each
-    before it claims a run, so no reservation of its own is in flight. A record
-    an active run names is left to that run's settle, which drains the worker
-    first: a stop that ended the settle pass leaves such runs. Each record goes
-    by its own number, generation and kind, and one that cannot be read or
-    stopped stays for the next start, because a refusal here would refuse every
-    start (B9).
+    asked for again by every proof pass (entry 43). A run's record is its
+    lease, and it is written before the run's row names it (invariant 3), so a
+    daemon killed between the two leaves a number that nothing else would ever
+    release. Only a host daemon reserves run displays, and it runs this after
+    its settle pass, and again at the claim loop's first listing of the scopes,
+    each before it claims a run, so no reservation of its own is in flight. A
+    record an active run names is left to that run's settle, which drains the
+    worker first: a stop that ended the settle pass leaves such runs. Each
+    record goes by its own number, generation and kind, and one that cannot be
+    read or stopped stays for the next start, because a refusal here would
+    refuse every start (B9).
 
     The pass has the budget of a proof pass, because a start and every claim
     wait for it, and each stop gets an equal share of what is left, so one that
     hangs leaves the ones after it their time. systemd goes on with a stop this
     gave up on. What the budget did not reach stays for the next start. A write
-    waits for another writer's lock no longer than the budget either. One that
-    fails after its display has gone leaves the row to the next proof pass. No
-    pass asks for a display it cannot read, so that write ends the start.
+    waits for another writer's lock no longer than the budget either, and one
+    that fails leaves the row to the next proof pass.
     """
     if layout.mode is not RunsMode.HOST:
         return
@@ -650,14 +660,6 @@ def _release_unnamed_displays(
     kept = runs.named_displays() - settled.keys()
     manager = driver.display_manager()
     readable = _readable_run_displays(manager)
-    for (number, generation), run_id in settled.items():
-        if (number, generation) not in readable:
-            runs.clear_display(
-                run_id=run_id,
-                display=number,
-                generation=generation,
-                busy=store.busy_left(deadline),
-            )
     orphans = [one for one in readable if one not in kept]
     for index, (number, generation) in enumerate(orphans):
         began = time.monotonic()

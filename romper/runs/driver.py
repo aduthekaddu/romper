@@ -248,6 +248,16 @@ def _stop_display(
         return False
 
 
+def display_record_reads(number: int) -> bool:
+    """Whether this host can read what this display's record says, which is
+    what any stop of it is decided by. A display with no record reads."""
+    try:
+        display_manager().record(f":{number}")
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def _wait_for_display(socket_path: Path, authority: Path) -> None:
     """Wait for the display's unit to make its socket and its cookie."""
     deadline = time.monotonic() + DISPLAY_READY_SECONDS
