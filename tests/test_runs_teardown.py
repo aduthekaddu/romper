@@ -8,6 +8,7 @@ tests hold that rule against the cases it has to get right.
 """
 
 import fcntl
+import hashlib
 import json
 import os
 import signal
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from conftest import (
@@ -39,6 +41,19 @@ LEADER_LEAVES_CHILD = (
     "else:\n"
     "    sys.stdout.write(f'{pid}\\n')\n"
     "    sys.stdout.flush()\n"
+)
+# The same for an NDJSON worker, which names the child in a frame and ends its
+# turn. The child gives up stdout, so the end of the worker's output is seen.
+TURN_LEAVES_CHILD = (
+    "import json, os, time\n"
+    "pid = os.fork()\n"
+    "if pid == 0:\n"
+    "    os.close(1)\n"
+    "    time.sleep(30)\n"
+    "else:\n"
+    "    for frame in ({'type': 'message', 'text': str(pid)},\n"
+    "                  {'type': 'done', 'outcome': 'completed'}):\n"
+    "        print(json.dumps(frame), flush=True)\n"
 )
 # A process that opens a run's lock file and takes no lock on it, as anything
 # reading the state of a run may.
@@ -500,4 +515,117 @@ def test_a_session_ends_what_its_finished_worker_left_in_its_group(
         if _in_group(child_pid, pgid):
             os.kill(child_pid, signal.SIGKILL)
         leader.wait(timeout=GONE_TIMEOUT_SECONDS)
+        layout.close()
+
+
+def test_an_ndjson_session_ends_what_its_finished_worker_left_in_its_group(
+    tmp_path: Path,
+) -> None:
+    """The same for a command worker, whose turn ends at its exit status."""
+    from romper.runs import driver
+    from romper.runs.adapters import ADAPTERS, ndjson
+    from romper.runs.layout import RunsLayout
+    from romper.runs.transitions import Control, TurnOutcome
+
+    root = tmp_path / "local-root"
+    root.mkdir(0o700)
+    layout = RunsLayout.local(root)
+    interrupt_read, interrupt_write = os.pipe()
+    leader = _own_session(
+        TURN_LEAVES_CHILD, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
+    )
+    pgid = leader.pid
+    said: list[object] = []
+    session = ndjson.NdjsonSession(
+        leader, ADAPTERS["cli"], None, resume=False, interrupt_fd=interrupt_write
+    )
+    try:
+        outcome = session.run_turn(
+            prompt="",
+            on_event=lambda kind, payload: said.append(payload["text"]),
+            on_started=lambda: None,
+            on_thread_id=lambda thread: None,
+            on_request=lambda request: None,
+            on_usage=lambda usage: None,
+            read_control=lambda: (Control.RUN, None),
+            check_egress=None,
+            should_abandon=None,
+            claim_steer=None,
+            on_steer=lambda seq, reply: None,
+            interrupt=ADAPTERS["cli"].interrupt,
+            idle_timeout=None,
+            turn_timeout=GONE_TIMEOUT_SECONDS,
+        )
+        assert outcome is TurnOutcome.COMPLETED
+        child_pid = int(str(said[0]))
+        assert _in_group(child_pid, pgid), "the child ended before the close"
+
+        session.close()
+
+        assert driver.drain_scope(layout, None, leader) is None
+        assert not _in_group(child_pid, pgid), "the child outlived the turn"
+    finally:
+        os.close(interrupt_read)
+        for pid in said:
+            if _in_group(int(str(pid)), pgid):
+                os.kill(int(str(pid)), signal.SIGKILL)
+        leader.wait(timeout=GONE_TIMEOUT_SECONDS)
+        layout.close()
+
+
+@pytest.mark.parametrize("worker", ["acp", "cli"])
+def test_a_command_worker_is_reported_before_its_session_can_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker: str
+) -> None:
+    """A session that fails after its worker started gives nothing back, so the
+    launch names the process first. The driver proves that process gone, or
+    keeps the slot."""
+    from romper.runs import AgentConfig, RunError, launcher
+    from romper.runs.adapters import ADAPTERS, acp, base, ndjson
+    from romper.runs.layout import RunsLayout
+    from romper.runs.readiness import PinnedBinary
+
+    def refuses(*args: object) -> None:
+        raise RunError("worker_protocol_error", "no session")
+
+    root = tmp_path / "local-root"
+    root.mkdir(0o700)
+    layout = RunsLayout.local(root)
+    command = tmp_path / "worker"
+    command.write_bytes(b"#!/bin/true\n")
+    command.chmod(0o700)
+    digest = hashlib.sha256(command.read_bytes()).hexdigest()
+    started: list[subprocess.Popen[bytes]] = []
+    reported: list[subprocess.Popen[bytes]] = []
+
+    def start(**kwargs: object) -> subprocess.Popen[bytes]:
+        started.append(_own_session(IDLE_CHILD, stdin=subprocess.PIPE))
+        return started[-1]
+
+    monkeypatch.setattr(launcher, "start_worker", start)
+    monkeypatch.setattr(acp, "AcpSession", refuses)
+    monkeypatch.setattr(ndjson, "NdjsonSession", refuses)
+    context = base.LaunchContext(
+        layout=layout,
+        worktree=tmp_path,
+        home_dir=tmp_path,
+        lock_fd=-1,
+        sandbox=SimpleNamespace(),  # type: ignore[arg-type]
+        pinned=PinnedBinary(command, digest, None),
+        thread_id=None,
+        display=None,
+        settings=AgentConfig(worker, worker),
+        on_spawn=reported.append,
+    )
+    adapter = acp.AcpAdapter() if worker == "acp" else ndjson.NdjsonAdapter()
+    try:
+        with pytest.raises(RunError, match="no session"):
+            adapter.session(ADAPTERS[worker], context)
+
+        assert started and reported == started
+    finally:
+        for process in started:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=GONE_TIMEOUT_SECONDS)
         layout.close()
