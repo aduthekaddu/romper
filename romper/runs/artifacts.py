@@ -587,6 +587,10 @@ def _drop_claim_once_stopped(
     `time.monotonic()` it ends at.
     """
     failure = _stop_quietly(unit, deadline=deadline)
+    if deadline is not None and time.monotonic() >= deadline:
+        # The stop spent the whole share, so the unit has not been seen to stop
+        # and the time left is the next recorder's.
+        return failure
     if not _still_running(runs, unit, deadline=deadline):
         _drop_recorder_claim(runs, run_id=run_id, artifact_id=artifact_id)
     return failure
