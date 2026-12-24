@@ -38,7 +38,8 @@ def main():
         # More than a pipe holds, so romper is still writing when this turn ends.
         select.select([sys.stdin], [], [], 40)
         emit("done", outcome="completed")
-        time.sleep(0.5)
+        # Longer than the wait for a worker with no more input to exit.
+        time.sleep(3)
         record(json.loads(sys.stdin.readline()))
         emit("session", id="ndjson-bidi-session")
         emit("message", text="second answer")

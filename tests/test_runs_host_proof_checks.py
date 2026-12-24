@@ -3463,6 +3463,26 @@ def test_the_wait_for_a_timer_s_unit_keeps_the_first_reading_of_the_others(
     }
 
 
+def test_a_reading_that_failed_settles_no_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`systemctl` answers nothing when it cannot ask, and a unit still on its
+    way was then left out as one no longer loaded (3E-HH-3)."""
+    monkeypatch.setattr("runs_host_proof.time.sleep", lambda _seconds: None)
+    states = ["activating", None, "failed"]
+
+    class DeafHost(Host):
+        def _run(self, label: str, interpreter: str, script: str) -> str:
+            if label.endswith("-unit-states"):
+                state = states.pop(0)
+                return json.dumps({"romper-usage.service": state} if state else {})
+            names = ["romper-usage.service", "romper-usage.timer"]
+            return json.dumps(dict.fromkeys(names, "a" * 64))
+
+    snapshot = unit_snapshot(DeafHost(None, tmp_path / "out"), "after")
+    assert snapshot["unit_states"] == {"romper-usage.service": "failed"}
+
+
 def test_a_unit_that_never_settles_is_read_as_it_is(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
