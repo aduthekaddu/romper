@@ -3260,13 +3260,20 @@ class RunStore:
                         settled_run=_serialize_run(row), needs_wait=False
                     )
                 return StopRequestResult(needs_wait=True)
+            finished_at = _monotonic_timestamp(conn, run_id, requested_at)
             if not outcome.settles_run:
+                # The driver ends the turn it has. The turns queued behind it
+                # and the steer it was never sent end here.
                 _write_outcome(
-                    conn, run_id=run_id, view=view, outcome=outcome, host=self._host
+                    conn,
+                    run_id=run_id,
+                    view=view,
+                    outcome=outcome,
+                    at=finished_at,
+                    host=self._host,
                 )
                 return StopRequestResult(needs_wait=True)
             # No daemon thread holds a queued run, so the stop settles it here.
-            finished_at = _monotonic_timestamp(conn, run_id, requested_at)
             _write_outcome(
                 conn,
                 run_id=run_id,
