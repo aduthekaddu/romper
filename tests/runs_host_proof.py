@@ -1620,6 +1620,20 @@ def agent_rows_verdict(
     )
 
 
+# The reason of a handshake that was refused, which `create` never asks for.
+HANDSHAKE_FAILED = "handshake_failed"
+
+
+def _refused_by_create(row: dict[str, object]) -> list[str]:
+    """The reasons of one readiness row that `create` refuses a run for. It runs
+    every check but the handshake, so an agent that is not ready for that alone
+    would get a run, and a real turn with it."""
+    reasons = row.get("reasons")
+    if not isinstance(reasons, list):
+        return []
+    return [str(reason) for reason in reasons if reason and reason != HANDSHAKE_FAILED]
+
+
 def _rows_a_client_gets(answer: object) -> object:
     """The CLI's own answer as a remote client would get it. Only the CLI on
     the host may spend an account login on a handshake, so a row signed in that
@@ -1632,7 +1646,13 @@ def _rows_a_client_gets(answer: object) -> object:
             verified = row.get("verified")
             if isinstance(verified, list):
                 kept = [check for check in verified if check != "handshake"]
-                row = {**row, "verified": kept}
+                reasons = _refused_by_create(row)
+                row = {
+                    **row,
+                    "verified": kept,
+                    "status": "not_ready" if reasons else "ready",
+                    "reasons": reasons,
+                }
         rows.append(row)
     return {**answer, "agents": rows}
 
@@ -3429,12 +3449,14 @@ def check_3e_discovery(proof: Proof, tokens: dict[str, str]) -> object:
     waiting = [
         row
         for row in rows
-        if isinstance(row, dict) and row.get("status") == "not_ready"
+        if isinstance(row, dict)
+        and row.get("status") == "not_ready"
+        and _refused_by_create(row)
     ]
     if not waiting:
         proof.blocked(
             "5: create refuses a not-ready agent and names its reasons",
-            "every agent on this host is ready",
+            "create would refuse no agent on this host",
         )
     else:
         row = waiting[0]
@@ -3451,7 +3473,9 @@ def check_3e_discovery(proof: Proof, tokens: dict[str, str]) -> object:
         reasons = tuple(str(reason) for reason in (row.get("reasons") or []) if reason)
         proof.check(
             "5: create refuses a not-ready agent and names its reasons",
-            *refusal_verdict(refused_code, refused, "agent_not_ready", reasons),
+            *refusal_verdict(
+                refused_code, refused, "agent_not_ready", tuple(_refused_by_create(row))
+            ),
         )
     return listed
 
