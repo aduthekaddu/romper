@@ -306,6 +306,10 @@ NO_SURVIVORS = "no-survivors"
 # the run holds the slot now, or it gave the slot back and nothing says when.
 HOLDING = "holding"
 UNBOUNDED = "unbounded"
+# How far the host's clock may move against its monotonic clock during the
+# burst before the step calls it set. A clock being slewed drifts less than this
+# and never goes back; systemd-timesyncd sets one that is 0.4 s off or more.
+CLOCK_STEP_SECONDS = 0.3
 # The states a run holds a slot in, as the scheduler counts them.
 SLOT_STATES = ("starting", "running", "stopping")
 # The states a turn is not finished in, as the transition table names them.
@@ -2376,6 +2380,11 @@ rows = [
 print(json.dumps(rows))
 """
 
+CLOCK_OFFSET = """
+import json, time
+print(json.dumps(time.time() - time.monotonic()))
+"""
+
 DIR_NAMES = """
 import json, os
 try:
@@ -2614,6 +2623,12 @@ def dir_names(host: Host, label: str, path: str) -> list[str]:
     if not isinstance(answer, list):
         raise HostError(f"{path} could not be listed: {answer}")
     return [str(name) for name in answer]
+
+
+def clock_offset(host: Host, label: str) -> float:
+    """How far this host's wall clock is ahead of its monotonic clock, which
+    changes only when somebody sets or slews the wall clock."""
+    return float(str(host.py(label, CLOCK_OFFSET)))
 
 
 def displays_after_release(host: Host, label: str, number: int) -> list[str]:
@@ -3432,6 +3447,7 @@ def check_3e_concurrency(
     # Every row before the burst creates anything: a run that had given back
     # its slot by then is no part of the window the limit claim is about.
     before = run_rows(host, "3e-burst-before")
+    clock = clock_offset(host, "3e-burst-clock-before")
     try:
         # The runs that fill the limit hold until they are stopped. The one
         # that has to wait for a slot is a run of the scratch repository, so
@@ -3498,7 +3514,13 @@ def check_3e_concurrency(
     # it ends its row bounds nothing.
     peak, overlap = slot_overlap(run_rows(host, "3e-burst-spans"), started, before)
     limit_name = "6: no more runs held a slot than the limit allows"
-    if peak is None:
+    # The rows of different runs are in order only on a clock nobody set.
+    stepped = clock_offset(host, "3e-burst-clock-after") - clock
+    if abs(stepped) > CLOCK_STEP_SECONDS:
+        proof.blocked(
+            limit_name, f"the host's clock was set by {stepped:.1f} s in the burst"
+        )
+    elif peak is None:
         proof.blocked(limit_name, overlap)
     elif peak < GLOBAL_CONCURRENCY:
         proof.blocked(
