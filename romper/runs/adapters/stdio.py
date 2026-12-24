@@ -74,7 +74,9 @@ class FrameReader:
 
     def gave_all(self, mark: float) -> bool:
         """Whether each whole line within the first `mark` bytes was given out."""
-        return self.bytes_read >= mark and b"\n" not in self._buf
+        newline = self._buf.find(b"\n")
+        line_end = self.bytes_read - len(self._buf) + newline
+        return self.bytes_read >= mark and (newline == -1 or line_end >= mark)
 
     def read_frame(
         self,

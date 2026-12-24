@@ -537,18 +537,27 @@ def test_slow_checks_give_a_worker_that_stays_no_more_time():
     assert failure.value.code == "worker_timeout"
 
 
-@pytest.mark.parametrize("pause", ["time.sleep(0.5)", "pass"], ids=["paused", "flood"])
-def test_a_worker_that_only_repeats_its_result_is_not_waited_for(pause):
+@pytest.mark.parametrize(
+    "repeat",
+    [
+        "emit(type='done', outcome='completed'); time.sleep(0.5)",
+        # More than one read takes, so whole lines always wait for the reader.
+        "sys.stdout.write((json.dumps(done) + '\\n') * 5000)",
+    ],
+    ids=["paused", "flood"],
+)
+def test_a_worker_that_only_repeats_its_result_is_not_waited_for(repeat):
     """Every result began the wait for the worker's exit again, so one that
-    kept sending them held its slot until the turn's own limit (3E-II-1)."""
+    kept sending them held its slot until the turn's own limit (3E-II-1). A
+    worker that sent them without a pause still did (3E-MM-1)."""
     with pytest.raises(RunError) as failure:
         _direct_turn(
             "sys.stdin.readline()\n"
             "emit(type='session', id='one')\n"
+            "done = {'type': 'done', 'outcome': 'completed'}\n"
             "end = time.monotonic() + 8\n"
             "while time.monotonic() < end:\n"
-            "    emit(type='done', outcome='completed')\n"
-            f"    {pause}\n",
+            f"    {repeat}\n",
             "go",
             [],
             [],
