@@ -128,7 +128,7 @@ class FakeRecorder:
         if self.fail_late_start:
             raise subprocess.TimeoutExpired("systemd-run", 30)
 
-    def active(self, unit: str) -> bool:
+    def active(self, unit: str, *, timeout: float | None = None) -> bool:
         proc = self.procs.get(unit)
         return proc is not None and proc.poll() is None
 
@@ -148,7 +148,7 @@ class FakeRecorder:
                 return
             time.sleep(0.05)
 
-    def stop(self, unit: str) -> None:
+    def stop(self, unit: str, *, timeout: float | None = None) -> None:
         self.calls.append(("stop", unit))
         if self.fail_stop:
             raise ValueError("recorder unit failed to stop")
@@ -562,12 +562,12 @@ class StuckRecorder:
     def start(self, recording: artifacts.Recording) -> None:
         self.calls.append(("start", recording.unit))
 
-    def stop(self, unit: str) -> None:
+    def stop(self, unit: str, *, timeout: float | None = None) -> None:
         self.calls.append(("stop", unit))
         if not self.unreadable:
             raise ValueError("recorder unit failed to stop")
 
-    def active(self, unit: str) -> bool:
+    def active(self, unit: str, *, timeout: float | None = None) -> bool:
         if self.unreadable:
             raise OSError("systemd could not be asked")
         return True
@@ -735,10 +735,10 @@ class EndedUnitRecorder(StuckRecorder):
     and whose stop returns. Whether a process of it is left is the recorder's
     own cgroup's answer, which the test writes."""
 
-    def stop(self, unit: str) -> None:
+    def stop(self, unit: str, *, timeout: float | None = None) -> None:
         self.calls.append(("stop", unit))
 
-    def active(self, unit: str) -> bool:
+    def active(self, unit: str, *, timeout: float | None = None) -> bool:
         return False
 
 
