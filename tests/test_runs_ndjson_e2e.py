@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -374,6 +375,7 @@ def _direct_turn(
     steers: list[str],
     written: list[int],
     transport: Transport = Transport.NDJSON_BIDI,
+    check_egress: Callable[[], None] | None = None,
 ):
     """One turn of a worker with no sandbox around it, whose parent would keep
     the worker's input open. A steer waits for the first frame."""
@@ -408,7 +410,7 @@ def _direct_turn(
             on_request=lambda request: None,
             on_usage=lambda usage: None,
             read_control=lambda: (Control.RUN, 1 if started and steers else None),
-            check_egress=None,
+            check_egress=check_egress,
             should_abandon=None,
             claim_steer=lambda seq: steers.pop(),
             on_steer=lambda seq, reply: written.append(seq),
@@ -476,6 +478,31 @@ def test_a_one_shot_worker_that_names_its_session_last_has_completed():
         Transport.NDJSON_ONESHOT,
     )
     assert outcome is TurnOutcome.COMPLETED
+
+
+def test_a_slow_check_of_the_way_out_is_not_the_worker_s_time():
+    """The firewall is read while a worker runs, and nothing else is read
+    meanwhile. A reading of three seconds used up the two a finished worker
+    has to exit, and its completed turn failed (3E-KK-1)."""
+    began = time.monotonic()
+    waits = [3.0]
+
+    def check_egress() -> None:
+        if waits and time.monotonic() - began > 1.5:
+            time.sleep(waits.pop())
+
+    outcome = _direct_turn(
+        "sys.stdin.readline()\n"
+        "emit(type='session', id='one')\n"
+        "time.sleep(1)\n"
+        "emit(type='done', outcome='completed')\n"
+        "time.sleep(1.5)\n",
+        "go",
+        [],
+        [],
+        check_egress=check_egress,
+    )
+    assert (outcome, waits) == (TurnOutcome.COMPLETED, [])
 
 
 def test_a_worker_that_only_repeats_its_result_is_not_waited_for():

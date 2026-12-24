@@ -248,6 +248,7 @@ class NdjsonSession:
 
         def control_poll() -> bool:
             nonlocal cancel_deadline, cancel_outcome, exit_deadline
+            began = time.monotonic()
             if should_abandon is not None and should_abandon():
                 raise WorkerAbandoned()
             if check_egress is not None:
@@ -255,6 +256,10 @@ class NdjsonSession:
             write_input()
             control, steer_seq = read_control()
             now = time.monotonic()
+            if exit_deadline is not None:
+                # Nothing the worker says is read during this poll, so the time
+                # its checks take is not the worker's.
+                exit_deadline += now - began
             if cancel_deadline is None and (
                 control is not Control.RUN or now >= deadline
             ):
