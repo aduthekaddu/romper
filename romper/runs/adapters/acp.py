@@ -242,7 +242,7 @@ class AcpSession:
 
         def mark_started() -> None:
             nonlocal accepted
-            if turn_deadline is not None and not accepted:
+            if prompt_taken and not accepted:
                 on_started()
                 accepted = True
 
@@ -302,8 +302,8 @@ class AcpSession:
                     if update.get("sessionUpdate") in TURN_UPDATES:
                         mark_started()
                     # A stored session's replay is recorded. A new session has
-                    # nothing of this turn to tell before its prompt.
-                    if resuming or turn_deadline is not None:
+                    # nothing of this turn to tell before it has its prompt.
+                    if resuming or prompt_taken:
                         _update_events(update, on_event)
                 return True
 
