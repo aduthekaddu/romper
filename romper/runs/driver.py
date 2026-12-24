@@ -508,6 +508,12 @@ def drive_turn(
     # teardown can say it is gone again.
     drain.proved = False
     session: WorkerSession | None = None
+    handle: subprocess.Popen[bytes] | None = None
+
+    def record_worker(proc: subprocess.Popen[bytes]) -> None:
+        nonlocal handle
+        handle = proc
+
     recording: artifacts.Recording | None = None
     undrained: str | None = None
     started = False
@@ -554,6 +560,7 @@ def drive_turn(
                 display=screen,
                 prompt=prompt or "",
                 settings=settings,
+                on_spawn=record_worker,
             ),
         )
         if scope is not None:
@@ -700,7 +707,8 @@ def drive_turn(
     finally:
         # Nothing of this turn may still write to the run before it is read,
         # and a launch that never finished its handshake leaves a scope too.
-        handle = None if session is None else session.proc
+        # The process is the one the launch reported, because a handshake that
+        # failed gives back no session and may leave its worker alive.
         try:
             if session is not None:
                 session.close()

@@ -156,6 +156,9 @@ class LaunchContext:
     display: launcher.DisplayLease | None
     prompt: str = ""
     settings: AgentConfig | None = None
+    # Told of the worker's process as soon as there is one, so a launch that
+    # fails after that still says which process to prove gone.
+    on_spawn: Callable[[subprocess.Popen[bytes]], None] = lambda proc: None
 
 
 @dataclass(frozen=True)
