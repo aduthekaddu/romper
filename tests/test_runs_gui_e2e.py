@@ -139,7 +139,7 @@ class FakeDisplays:
     def unit_is_active(self, unit, invocation_id):
         return True
 
-    def stop(self, display, *, expected_generation=None, kind=None):
+    def stop(self, display, *, expected_generation=None, kind=None, timeout=None):
         record = self.sessions.get(display)
         if record is None:
             raise ValueError("display is not managed by romper")
@@ -977,6 +977,45 @@ def test_a_settled_run_s_display_is_asked_to_stop_again_by_the_next_pass(
     assert one_pass() == "inactive"
     assert _row(runs, run_id) == (1, None, None)
     assert runs.read_daemon_work().held_workers == []
+
+
+def test_a_display_stop_that_hangs_spends_only_what_its_pass_has_left(
+    host_displays,
+) -> None:
+    """A stop systemd is slow to finish holds one pass for that pass's budget.
+
+    The pass runs ahead of every claim and asks again each time, so a stop
+    given its usual two minutes would keep every run of the host waiting, pass
+    after pass. systemd goes on with the stop, and a later pass finds the
+    display gone (3E-T-2)."""
+    from romper.runs import daemon
+
+    layout, runs, manager, _ = host_displays
+    run_id, unit, _ = _resumed_gui_run(layout, runs, manager, live=False)
+    systemd = manager.runner
+
+    def hangs(argv, **kwargs):
+        if argv[:2] == ["systemctl", "stop"]:
+            time.sleep(min(kwargs["timeout"], 6.0))
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return systemd(argv, **kwargs)
+
+    def one_pass() -> float:
+        started = time.monotonic()
+        daemon._release_proven_workers(
+            layout, runs, runs.read_daemon_work().held_workers, set(), seconds=0.5
+        )
+        return time.monotonic() - started
+
+    manager.runner = hangs
+    took = one_pass()
+    assert took < 3.0, f"the pass ran {took:.1f} s on a 0.5 s budget"
+    assert _row(runs, run_id)[1] == 78
+
+    manager.runner = systemd
+    one_pass()
+    assert systemd.units[unit] == "inactive"
+    assert _row(runs, run_id) == (1, None, None)
 
 
 @pytest.fixture

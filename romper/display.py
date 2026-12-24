@@ -22,6 +22,9 @@ DIRECTORY = Path("/run/romper-displays")
 DESKTOP_KIND = "desktop"
 RUN_KIND = "run"
 KINDS = (DESKTOP_KIND, RUN_KIND)
+# How long one systemctl or nft command may take: longer than systemd gives a
+# unit to stop before it kills it.
+COMMAND_TIMEOUT_SECONDS = 130.0
 
 
 def display_number(display: str) -> int:
@@ -165,8 +168,10 @@ class DisplayManager:
         # of what says a number is taken.
         self.locks = locks
 
-    def _run(self, *args: str):
-        result = self.runner(list(args), capture_output=True, text=True, timeout=130)
+    def _run(self, *args: str, timeout: float = COMMAND_TIMEOUT_SECONDS):
+        result = self.runner(
+            list(args), capture_output=True, text=True, timeout=timeout
+        )
         if result.returncode:
             raise ValueError("display lifecycle command failed")
         return result
@@ -561,6 +566,7 @@ class DisplayManager:
         *,
         expected_generation: str | None = None,
         kind: str | None = None,
+        timeout: float = COMMAND_TIMEOUT_SECONDS,
     ) -> None:
         """Stop the display this record names, and remove the record.
 
@@ -573,6 +579,9 @@ class DisplayManager:
         stop a desktop display and the desktop path can never stop a run's.
         Both are checked before anything is stopped, so a refusal leaves the
         display and its record exactly as they were.
+
+        `timeout` bounds the wait for systemd. A stop it cuts short keeps the
+        record, and systemd goes on with it, so a later stop ends at once.
         """
         if display_number(display) == 77:
             raise ValueError("the primary desktop cannot be stopped by an agent")
@@ -594,7 +603,7 @@ class DisplayManager:
                 if record.kind == RUN_KIND
                 else [f"romper-display-stream@{number}.service", record.unit]
             )
-            self._run("systemctl", "stop", *units)
+            self._run("systemctl", "stop", *units, timeout=timeout)
             if record.stream_port is not None:
                 self._remove_stream_port(record.stream_port)
             path.unlink()

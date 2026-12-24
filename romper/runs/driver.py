@@ -68,6 +68,9 @@ MAX_TURN_EVENTS = 5000
 # How long a run's display has to make its socket and its cookie, and how
 # often that is asked. Xvfb with no desktop on it needs well under a second.
 DISPLAY_READY_SECONDS = 30.0
+# The least a display stop waits for systemd, however little its caller has
+# left: a request cut off before systemd has it would never be carried out.
+DISPLAY_STOP_FLOOR_SECONDS = 1.0
 DISPLAY_POLL_SECONDS = 0.05
 
 
@@ -175,12 +178,15 @@ def release_display(
     still names exactly the display to end, which is what the claim loop's next
     pass reads. The answer is whether this call released it.
 
-    A caller with a budget passes the `time.monotonic()` it ends at, and the
-    write that clears the row waits no longer than that for the store.
+    A caller with a budget passes the `time.monotonic()` it ends at. The stop
+    waits no longer than that for systemd, down to a floor of its own, and the
+    write that clears the row no longer than that for the store.
     """
     if not runs.holds_display(run_id=run_id, display=number, generation=generation):
         return False
-    if not _stop_display(display_manager(), number=number, generation=generation):
+    if not _stop_display(
+        display_manager(), number=number, generation=generation, deadline=deadline
+    ):
         return False
     return runs.clear_display(
         run_id=run_id,
@@ -190,7 +196,9 @@ def release_display(
     )
 
 
-def _stop_display(manager, *, number: int, generation: str) -> bool:
+def _stop_display(
+    manager, *, number: int, generation: str, deadline: float | None = None
+) -> bool:
     """Stop one run's display by its own number, generation and kind, and
     answer whether that display is gone.
 
@@ -210,9 +218,15 @@ def _stop_display(manager, *, number: int, generation: str) -> bool:
     shape: this display's own, and a sibling's that the firewall rewrite at
     the end of a stop reads.
     """
+    timeout = display.COMMAND_TIMEOUT_SECONDS
+    if deadline is not None:
+        timeout = max(DISPLAY_STOP_FLOOR_SECONDS, deadline - time.monotonic())
     try:
         manager.stop(
-            f":{number}", expected_generation=generation, kind=display.RUN_KIND
+            f":{number}",
+            expected_generation=generation,
+            kind=display.RUN_KIND,
+            timeout=timeout,
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
