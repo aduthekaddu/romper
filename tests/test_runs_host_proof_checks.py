@@ -3396,6 +3396,53 @@ def test_the_unit_snapshot_of_a_real_host_leaves_no_field_unread() -> None:
     )
 
 
+class TimerHost(Host):
+    """A host whose timer starts a oneshot service. Each reading of the units
+    answers the next of these states for it, and the last one from then on."""
+
+    def __init__(self, out: Path, states: list[str]) -> None:
+        super().__init__(None, out)
+        self.states = states
+
+    def _run(self, label: str, interpreter: str, script: str) -> str:
+        if not label.endswith("-unit-states"):
+            return json.dumps({"romper-usage.service": "a" * 64})
+        state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        # A unit outside romper's directory is nobody's change here, so its
+        # state must not hold the reading up.
+        return json.dumps({"romper-usage.service": state, "other.mount": "activating"})
+
+
+def test_a_unit_read_on_its_way_between_two_states_is_read_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timer starts `romper-usage.service` every five minutes, on a host
+    this mode never touches. A first reading taken in the second it runs said
+    `activating`, the last one said `inactive`, and step 10 called that a
+    change (3E-DD-1)."""
+    monkeypatch.setattr("runs_host_proof.time.sleep", lambda _seconds: None)
+    host = TimerHost(tmp_path / "out", ["activating", "deactivating", "inactive"])
+    before = unit_snapshot(host, "before")
+    assert before["unit_states"] == {"romper-usage.service": "inactive"}
+    assert preserved_verdict(before, unit_snapshot(host, "after"))[0] is True
+
+
+def test_a_unit_that_never_settles_is_read_as_it_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The wait has an end, and what it ends on is reported: a unit stuck on
+    its way up is a change from one that was active (3E-DD-1)."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr("runs_host_proof.time.sleep", lambda _seconds: None)
+    before = unit_snapshot(TimerHost(tmp_path / "before", ["active"]), "before")
+    after = unit_snapshot(TimerHost(tmp_path / "after", ["activating"]), "after")
+    assert after["unit_states"] == {"romper-usage.service": "activating"}
+    assert preserved_verdict(before, after) == (
+        False,
+        "compared=2 unread=[] changed=['unit_states']",
+    )
+
+
 @pytest.mark.parametrize(
     ("before", "after"),
     [
