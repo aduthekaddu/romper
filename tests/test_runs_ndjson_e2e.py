@@ -347,6 +347,33 @@ def test_a_steer_during_the_second_turn_is_refused_and_costs_nothing(
     assert _settled(bidi_env, run_id)["state"] == "completed"
 
 
+def test_a_long_steer_is_written_whole_after_the_first_result(bidi_env, run_daemon):
+    """A steer longer than a pipe holds was cut off when the worker's result
+    arrived while romper was still writing it (3E-FF-1)."""
+    _start(run_daemon, bidi_env, launcher=_bidi_command())
+    run_id = _running_bidi(bidi_env, "finish before reading")
+    steer = "x" * MAX_PROMPT_BYTES
+    code, reply = _steer(bidi_env, run_id, steer)
+    assert (code, reply["steer"]["state"]) == (0, "delivered"), reply
+
+    assert _settled(bidi_env, run_id)["state"] == "completed"
+    assert _fixture_log(bidi_env, run_id, "ndjson-stdin.jsonl")[1:] == [
+        {"sha256": hashlib.sha256(steer.encode()).hexdigest()}
+    ]
+
+
+def test_a_steer_to_a_worker_that_reads_no_more_leaves_its_turn_alone(
+    bidi_env, run_daemon
+):
+    """A worker closes its input when it is about to finish. A steer that met
+    the closed pipe failed the turn the worker then completed (3E-FF-2)."""
+    _start(run_daemon, bidi_env, launcher=_bidi_command())
+    run_id = _running_bidi(bidi_env, "read no more")
+    code, reply = _steer(bidi_env, run_id, "too late")
+    assert (code, reply["error"]) == (1, "steer_rejected"), reply
+    assert _settled(bidi_env, run_id)["state"] == "completed"
+
+
 def test_steer_claimed_commits_before_the_frame_is_written(
     bidi_env, run_daemon, tmp_path
 ):
