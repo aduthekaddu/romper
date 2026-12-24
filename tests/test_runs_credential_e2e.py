@@ -10,9 +10,11 @@ without that bootstrap, against the installed CLI, in
 
 import json
 import os
+import pty
 import stat
 import subprocess
 import sys
+import termios
 import time
 from pathlib import Path
 
@@ -329,6 +331,74 @@ def test_a_credential_outlives_its_agents_table_and_can_still_be_cleared(
     assert SYNTHETIC_KEY not in path.read_text("utf-8")
     after = _run_credential(root, "status", "claude", "--json")
     assert _payload(after) == {"agent": "claude", "credential": "absent"}
+
+
+def _type_credential(
+    root: Path, *args: str, typed: str
+) -> tuple[subprocess.CompletedProcess[str], bytes, bool]:
+    """The command at a terminal, with this line typed once its prompt shows.
+    Answers its result, what the terminal echoed, and whether the terminal was
+    left as it was found."""
+    master, slave = pty.openpty()
+    try:
+        found = termios.tcgetattr(slave)
+        with subprocess.Popen(
+            _credential_command(root, *args),
+            stdin=slave,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as proc:
+            assert proc.stderr is not None
+            shown = ""
+            while not shown.endswith("(not shown): "):
+                char = proc.stderr.read(1)
+                assert char, f"the command ended before its prompt: {shown}"
+                shown += char
+            os.set_blocking(master, False)
+            rest = memoryview(f"{typed}\n".encode())
+            deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
+            while rest and proc.poll() is None:
+                assert time.monotonic() < deadline, "the prompt stopped reading"
+                try:
+                    rest = rest[os.write(master, rest[:512]) :]
+                except BlockingIOError:
+                    time.sleep(0.01)
+            stdout, stderr = proc.communicate(timeout=CLI_TIMEOUT_SECONDS)
+        restored = termios.tcgetattr(slave) == found
+        try:
+            echoed = os.read(master, 65536)
+        except BlockingIOError:
+            echoed = b""
+    finally:
+        os.close(master)
+        os.close(slave)
+    result = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+    return result, echoed, restored
+
+
+@pytest.mark.parametrize("size", [100, 20_000])
+def test_an_account_of_any_size_can_be_typed_at_the_prompt(
+    tmp_path: Path, size: int
+) -> None:
+    """A terminal that lets a line be edited keeps 4,095 characters of it and
+    drops the rest without a word. Some sign-in files are longer, so the prompt
+    that asks for one refused every one of them as no JSON (3E-CC-1)."""
+    root = _credential_root(tmp_path)
+    settings = root / "etc" / "romper" / "romper.toml"
+    settings.write_text('[runs.agents.claude]\nworker = "claude"\n', "utf-8")
+    settings.chmod(0o600)
+    login = {"token": SYNTHETIC_KEY, "padding": "x" * size}
+
+    stored, echoed, restored = _type_credential(
+        root, "set", "claude", "--json", typed=json.dumps(login)
+    )
+
+    assert _payload(stored) == {"agent": "claude", "credential": "account"}
+    [path] = _secrets_dir(root).glob("claude*")
+    assert json.loads(path.read_text("utf-8"))["auth"] == login
+    assert SYNTHETIC_KEY.encode() not in echoed
+    assert restored
 
 
 def test_credential_refuses_an_unknown_agent(tmp_path: Path) -> None:
