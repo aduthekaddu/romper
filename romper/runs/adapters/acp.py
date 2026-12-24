@@ -220,6 +220,9 @@ class AcpSession:
         cancel_outcome = TurnOutcome.INTERRUPTED
         accepted = False
         requests = 0
+        # The session a peer spoke of before its reply to `session/new` named
+        # one. Grok lists a new session's commands first.
+        early_session: object = None
 
         def mark_started() -> None:
             nonlocal accepted
@@ -252,17 +255,18 @@ class AcpSession:
             return False
 
         def handle_notification_or_request(frame: dict[str, object]) -> bool:
-            nonlocal requests
+            nonlocal requests, early_session
             method, params = frame.get("method"), frame.get("params")
             if not isinstance(method, str):
                 return False
             if "id" not in frame:
                 if method == "session/update":
-                    if (
-                        not isinstance(params, dict)
-                        or self.thread_id is None
-                        or params.get("sessionId") != self.thread_id
-                    ):
+                    named = (
+                        params.get("sessionId") if isinstance(params, dict) else None
+                    )
+                    if self.thread_id is None and early_session is None:
+                        early_session = named
+                    if named is None or named != (self.thread_id or early_session):
                         raise RunError(
                             WORKER_PROTOCOL_ERROR, "ACP updated the wrong session"
                         )
@@ -412,6 +416,8 @@ class AcpSession:
                 raise RunError(
                     WORKER_PROTOCOL_ERROR, "ACP worker reported an invalid session id"
                 )
+            if early_session not in (None, session):
+                raise RunError(WORKER_PROTOCOL_ERROR, "ACP updated the wrong session")
             self.thread_id = str(session)
 
         requests = 0
