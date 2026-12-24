@@ -15,6 +15,7 @@ nothing of a run.
 """
 
 import ast
+import contextlib
 import errno
 import hashlib
 import json
@@ -23,6 +24,7 @@ import pwd
 import secrets
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -852,7 +854,7 @@ def test_recorders_that_will_not_stop_are_not_waited_for_one_by_one(
         )
     took = time.monotonic() - began
 
-    assert took < 4.0, f"the pass waited {took:.1f} s on a 0.5 s budget"
+    assert took < 2.5, f"the pass waited {took:.1f} s on a 0.5 s budget"
     rows = _artifact_rows(runs, run_id)
     assert [row["recorder"] for row in rows] == ["running"] * 3
     settled = artifacts.STATE_RECORDING if by == "a start" else artifacts.STATE_FAILED
@@ -864,7 +866,8 @@ def test_a_recorder_that_will_not_stop_keeps_no_other_one(
 ) -> None:
     """Every start reads the claims in one order, so each stop gets its share
     of the pass: a first one that took all of it would leave the ones after it
-    for ever (3E-Z-3)."""
+    for ever (3E-Z-3). Three that hung did, because each was asked whether it
+    had stopped after its stop had spent its share (3E-AA-2)."""
     layout, runs, env = gui_store
     run_id = _gui_run_row(layout, runs, env)
     monkeypatch.setattr(
@@ -872,14 +875,18 @@ def test_a_recorder_that_will_not_stop_keeps_no_other_one(
         "recorder_units",
         lambda: artifacts.RecorderUnits(runner=_hanging_systemd),
     )
-    stuck, stoppable = [
+    recordings = [
         _record_one(layout, runs, run_id, _lease(number, Path("/nonexistent")))
-        for number in (94, 95)
+        for number in (94, 95, 96, 97)
     ]
-    assert stuck is not None and stoppable is not None
+    # The pass reads the claims by time and then by id, and four recordings of
+    # one moment may share a time.
+    order = [row.unit for row in runs.held_recorders()]
+    assert len(recordings) == len(order) == 4
+    hung = {f"{unit}.service" for unit in order[:3]}
 
     def systemd(argv, **kwargs):
-        if argv[-1] == f"{stuck.unit}.service":
+        if argv[-1] in hung:
             time.sleep(kwargs["timeout"])
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
         return subprocess.CompletedProcess(argv, 0, "inactive\n", "")
@@ -887,12 +894,65 @@ def test_a_recorder_that_will_not_stop_keeps_no_other_one(
     monkeypatch.setattr(
         artifacts, "recorder_units", lambda: artifacts.RecorderUnits(runner=systemd)
     )
-    monkeypatch.setattr(artifacts, "RECOVERY_SECONDS", 4.0, raising=False)
-    monkeypatch.setattr(artifacts, "STOP_SECONDS", 4.0, raising=False)
     artifacts.release_held_recorders(runs)
 
-    left = {row["artifact_id"]: row["recorder"] for row in _artifact_rows(runs, run_id)}
-    assert left == {stuck.artifact_id: "running", stoppable.artifact_id: "stopped"}
+    left = {str(row["unit"]): row["recorder"] for row in _artifact_rows(runs, run_id)}
+    assert [left[unit] for unit in order] == ["running"] * 3 + ["stopped"]
+
+
+def test_a_locked_store_holds_the_recorder_pass_no_longer_than_its_budget(
+    gui_store, monkeypatch
+) -> None:
+    """The pass bounds its writes as it bounds its stops. A claim it could not
+    write stays, and the next start asks again (3E-AA-3)."""
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    monkeypatch.setattr(artifacts, "recorder_units", EndedUnitRecorder)
+    assert _record_one(layout, runs, run_id, _lease(94, Path("/nonexistent")))
+    monkeypatch.setattr(artifacts, "RECOVERY_SECONDS", 0.5)
+
+    with contextlib.closing(
+        sqlite3.connect(layout.database, isolation_level=None)
+    ) as other:
+        other.execute("BEGIN IMMEDIATE")
+        began = time.monotonic()
+        artifacts.release_held_recorders(runs)
+        took = time.monotonic() - began
+    assert took < 2.0, f"the pass waited {took:.1f} s on a 0.5 s budget"
+    assert _only_row(runs, run_id)["recorder"] == "running"
+
+    artifacts.release_held_recorders(runs)
+    assert _only_row(runs, run_id)["recorder"] == "stopped"
+
+
+def test_a_recorder_that_did_not_start_is_not_waited_for(
+    gui_store, monkeypatch
+) -> None:
+    """A recording that never began has no file to finish, so its turn does not
+    wait a turn's ninety seconds for its unit to stop. The worker has not been
+    started yet, and a daemon that is asked to stop waits for this thread
+    (3E-AA-4)."""
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+
+    def systemd(argv, **kwargs):
+        if argv[0] == "systemd-run":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return _hanging_systemd(argv, **kwargs)
+
+    monkeypatch.setattr(
+        artifacts, "recorder_units", lambda: artifacts.RecorderUnits(runner=systemd)
+    )
+    monkeypatch.setattr(artifacts, "RECOVERY_SECONDS", 0.5)
+
+    began = time.monotonic()
+    recording = _record_one(layout, runs, run_id, _lease(94, Path("/nonexistent")))
+    took = time.monotonic() - began
+
+    assert recording is None
+    assert took < 3.0, f"the turn waited {took:.1f} s for a recording it never had"
+    row = _only_row(runs, run_id)
+    assert (row["state"], row["recorder"]) == (artifacts.STATE_FAILED, "running")
 
 
 def test_a_claim_dropped_before_its_artifact_settled_asks_for_no_second_stop(

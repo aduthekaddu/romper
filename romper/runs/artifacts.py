@@ -43,7 +43,7 @@ from romper.runs import (
     scopes,
 )
 from romper.runs.layout import ARTIFACTS, RunsLayout
-from romper.runs.store import ArtifactRecord, RunStore
+from romper.runs.store import ArtifactRecord, RunStore, busy_left
 
 # The one kind of artifact a run produces. The directory every artifact of a
 # run lives in is the layout's, re-exported here because this module is what
@@ -87,9 +87,9 @@ MAX_RECORDING_BYTES = 2 * 1024**3
 # the unit's `TimeoutStopSec`, and for systemd to say whether it has.
 STOP_SECONDS = 90.0
 STATE_SECONDS = 30.0
-# How long one pass over the recorders earlier turns left waits for systemd. A
-# start, the claim loop and a stopping daemon wait for that pass, and the
-# artifact of each fails whatever its file holds.
+# How long one pass over the recorders earlier turns left waits for systemd,
+# and a turn for one that did not start. A start, the claim loop and a stopping
+# daemon wait for these, and each artifact fails whatever its file holds.
 RECOVERY_SECONDS = 5.0
 # The least such a pass waits for one answer, however little it has left: a
 # request cut off before systemd has it would never be carried out.
@@ -382,9 +382,14 @@ def start(
         # keeps no handle: the unit the row already names is stopped here. The
         # row keeps its claim on a stop until this host sees that unit stop,
         # so a stop that could not be completed is asked for again at the next
-        # start, whatever this settle writes about the artifact.
+        # start, whatever this settle writes about the artifact. No file is
+        # kept, so the turn waits no longer than a recovery does.
         _drop_claim_once_stopped(
-            runs, run_id=run_id, artifact_id=recording.artifact_id, unit=recording.unit
+            runs,
+            run_id=run_id,
+            artifact_id=recording.artifact_id,
+            unit=recording.unit,
+            deadline=time.monotonic() + RECOVERY_SECONDS,
         )
         _settle_row(
             runs,
@@ -587,8 +592,14 @@ def _drop_claim_once_stopped(
     `time.monotonic()` it ends at.
     """
     failure = _stop_quietly(unit, deadline=deadline)
+    if deadline is not None and time.monotonic() >= deadline:
+        # The stop spent the whole share, so the unit has not been seen to stop
+        # and the time left is the next recorder's.
+        return failure
     if not _still_running(runs, unit, deadline=deadline):
-        _drop_recorder_claim(runs, run_id=run_id, artifact_id=artifact_id)
+        _drop_recorder_claim(
+            runs, run_id=run_id, artifact_id=artifact_id, deadline=deadline
+        )
     return failure
 
 
@@ -600,12 +611,16 @@ def _wait(usual: float, deadline: float | None) -> float:
     return max(RECOVERY_FLOOR_SECONDS, deadline - time.monotonic())
 
 
-def _drop_recorder_claim(runs: RunStore, *, run_id: str, artifact_id: str) -> None:
+def _drop_recorder_claim(
+    runs: RunStore, *, run_id: str, artifact_id: str, deadline: float | None = None
+) -> None:
     """Write that the recorder has stopped, and let a store that cannot be
     written leave the claim: this runs in a teardown that raises nothing, and
     a claim that stays costs one more stop of a unit that has gone."""
     try:
-        runs.drop_recorder_claim(run_id=run_id, artifact_id=artifact_id)
+        runs.drop_recorder_claim(
+            run_id=run_id, artifact_id=artifact_id, busy=busy_left(deadline)
+        )
     except (OSError, RunError, sqlite3.Error):
         pass
 

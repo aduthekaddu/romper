@@ -2955,14 +2955,17 @@ class RunStore:
             ).fetchall()
         return [_artifact_record(row) for row in rows]
 
-    def drop_recorder_claim(self, *, run_id: str, artifact_id: str) -> None:
+    def drop_recorder_claim(
+        self, *, run_id: str, artifact_id: str, busy: float = BUSY_RETRY_SECONDS
+    ) -> None:
         """Record that this host has seen this artifact's recorder stop.
 
         It is the one way the claim goes, and it says nothing about the
         artifact: the row's own state answers what a client may fetch. A row
         that no longer exists, or a claim already dropped, is nothing to do.
+        `busy` bounds the wait for another writer's lock.
         """
-        with self._write_tx() as conn:
+        with self._write_tx(busy=busy) as conn:
             conn.execute(
                 "UPDATE artifacts SET recorder = ? "
                 "WHERE artifact_id = ? AND run_id = ?",

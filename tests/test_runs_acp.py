@@ -13,7 +13,8 @@ from romper.runs.transitions import Control, TurnOutcome
 
 
 def _one_turn(monkeypatch, *, reply_at: int, reason: object, on_started: Mock):
-    """One turn with a 60 s timeout whose peer ends it at `reply_at`."""
+    """One turn with a 60 s timeout whose peer ends it at `reply_at`. Answers
+    how the turn ended, and when."""
     clock = 0.0
     replies = deque(
         [
@@ -40,7 +41,7 @@ def _one_turn(monkeypatch, *, reply_at: int, reason: object, on_started: Mock):
     session.thread_id = None
     session.writer = Mock()
     session.reader = SimpleNamespace(read_frame=read_frame)
-    return session.run_turn(
+    outcome = session.run_turn(
         prompt="Synthetic slow turn",
         on_event=Mock(),
         on_started=on_started,
@@ -55,30 +56,33 @@ def _one_turn(monkeypatch, *, reply_at: int, reason: object, on_started: Mock):
         idle_timeout=None,
         turn_timeout=60,
     )
+    return outcome, clock
 
 
 @pytest.mark.parametrize(
-    ("reply_at", "reason", "expected", "taken"),
+    ("reply_at", "reason", "expected", "taken", "ends_at"),
     [
-        (51, "end_turn", TurnOutcome.COMPLETED, 1),
+        (51, "end_turn", TurnOutcome.COMPLETED, 1, 51),
         # No word of the peer's comes before the grace of its cancel ends.
-        (71, "cancelled", TurnOutcome.TURN_TIMEOUT, 0),
+        (71, "cancelled", TurnOutcome.TURN_TIMEOUT, 0, 70),
         # The peer's first word is the end of a turn the timeout has already
         # cancelled. It took the turn, so the turn timed out and its launch did
-        # not fail (3E-W-3).
-        (61, "end_turn", TurnOutcome.TURN_TIMEOUT, 1),
+        # not fail (3E-W-3). A request has one answer, so nothing waits for a
+        # second one until the grace ends (3E-AA-5).
+        (61, "end_turn", TurnOutcome.TURN_TIMEOUT, 1, 61),
     ],
 )
 def test_acp_quiet_turn_obeys_the_configured_timeout(
-    monkeypatch, reply_at, reason, expected, taken
+    monkeypatch, reply_at, reason, expected, taken, ends_at
 ):
     on_started = Mock()
 
-    outcome = _one_turn(
+    outcome, ended = _one_turn(
         monkeypatch, reply_at=reply_at, reason=reason, on_started=on_started
     )
 
     assert outcome is expected
+    assert ended == ends_at
     assert on_started.call_count == taken
 
 

@@ -38,6 +38,8 @@ HANDSHAKE_SECONDS = 30.0
 CANCEL_GRACE_SECONDS = 10.0
 MAX_SERVER_REQUESTS = 21
 PERMISSION = "session/request_permission"
+# Every way the protocol says a prompt can end.
+STOP_REASONS = ("cancelled", "end_turn", "max_tokens", "max_turn_requests", "refusal")
 CANCELLED = {"outcome": {"outcome": "cancelled"}}
 REFUSAL = {"code": -32601, "message": "romper grants no approval"}
 FINISHED_TOOL = ("completed", "failed")
@@ -423,34 +425,24 @@ class AcpSession:
             },
         )
         try:
-            while True:
-                prompted = response(3)
-                if prompted is None:
-                    return cancel_outcome
-                result = prompted.get("result")
-                if not isinstance(result, dict):
-                    raise RunError("worker_failed", "ACP worker refused the prompt")
-                reason = result.get("stopReason")
-                if reason == "cancelled":
-                    mark_started()
-                    return cancel_outcome
-                ended = reason in (
-                    "end_turn",
-                    "max_tokens",
-                    "max_turn_requests",
-                    "refusal",
-                )
-                if not ended:
-                    raise RunError(
-                        WORKER_PROTOCOL_ERROR,
-                        "ACP worker reported an invalid stop reason",
-                    )
-                mark_started()
-                if cancel_deadline is not None:
-                    # Only the cancelled stop reason acknowledges a cancellation.
-                    continue
-                return TurnOutcome.COMPLETED
+            prompted = response(3)
         except WorkerExited:
             if cancel_deadline is not None:
                 return cancel_outcome
             raise
+        if prompted is None:
+            return cancel_outcome
+        result = prompted.get("result")
+        if not isinstance(result, dict):
+            raise RunError("worker_failed", "ACP worker refused the prompt")
+        reason = result.get("stopReason")
+        if reason not in STOP_REASONS:
+            raise RunError(
+                WORKER_PROTOCOL_ERROR, "ACP worker reported an invalid stop reason"
+            )
+        mark_started()
+        if reason == "cancelled" or cancel_deadline is not None:
+            # The request has had its one answer. An end that crossed the cancel
+            # is still the end of a turn romper asked to stop.
+            return cancel_outcome
+        return TurnOutcome.COMPLETED
