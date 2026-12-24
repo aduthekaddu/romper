@@ -632,6 +632,54 @@ def last_scope(host: Host, label: str, run_id: str) -> str:
 # proves nothing, and only Tier 1 can show that this one can.
 
 
+def run_tree_paths(run_id: str) -> list[str]:
+    """Every path check 1c reads the owner and mode of, for one run."""
+    run = f"{RUNS_DIR}/{run_id}"
+    return [
+        RUNS_DIR,
+        f"{RUNS_DIR}/runs.sqlite3",
+        run,
+        f"{run}/worktree",
+        f"{run}/home",
+        f"{run}/snapshots.git",
+        f"{run}/worker.lock",
+        SANDBOX_BINARY,
+    ]
+
+
+def run_tree_verdict(
+    tree: dict[str, dict[str, object]], run_id: str, accounts: dict[str, int]
+) -> tuple[bool, str]:
+    """1c. The run tree keeps D8's owners and modes. The run account's user id
+    and its group id are different numbers, so each readback is compared with
+    the one it belongs to. Only the fields named here are compared, so a field
+    the readback gains is no difference."""
+    root, worker = {"uid": accounts["root_uid"]}, {"uid": accounts["run_uid"]}
+    root_group = {"gid": accounts["root_gid"]}
+    worker_group = {"gid": accounts["run_gid"]}
+    directory = {"dir": True, "link": False}
+    file = {"file": True, "link": False}
+    run = f"{RUNS_DIR}/{run_id}"
+    wanted: dict[str, dict[str, object]] = {
+        RUNS_DIR: {**root, **worker_group, "mode": "0o710", **directory},
+        f"{RUNS_DIR}/runs.sqlite3": {**root, "mode": "0o600", **file},
+        run: {**root, **worker_group, "mode": "0o710", **directory},
+        f"{run}/worktree": {**worker, **worker_group, "mode": "0o700", **directory},
+        f"{run}/home": {**worker, **worker_group, "mode": "0o700", **directory},
+        f"{run}/snapshots.git": {**root, **root_group, "mode": "0o700", **directory},
+        f"{run}/worker.lock": {**root, "mode": "0o600", **file},
+        # The daemon runs this copy as root, twice per run, before the uid
+        # switch, so only root may change it (D2).
+        SANDBOX_BINARY: {**root, **worker_group, "mode": "0o750", **file},
+    }
+    wrong = sorted(
+        path
+        for path, fields in wanted.items()
+        if {field: tree.get(path, {}).get(field) for field in fields} != fields
+    )
+    return not wrong, f"paths={len(wanted)} wrong={wrong}"
+
+
 def split_cli_output(text: str) -> tuple[int, dict[str, object]]:
     """One run command's exit code and its JSON. The code is part of the
     contract (Q12), so a command whose code is lost is a failed readback."""
@@ -929,84 +977,12 @@ def check_completed_run(proof: Proof, accounts: dict[str, int]) -> str:
         ),
         f"files={refs['files']}",
     )
-    tree = owners(
-        host,
-        "owners-complete",
-        [
-            RUNS_DIR,
-            f"{RUNS_DIR}/runs.sqlite3",
-            f"{RUNS_DIR}/{run_id}",
-            f"{RUNS_DIR}/{run_id}/worktree",
-            f"{RUNS_DIR}/{run_id}/home",
-            f"{RUNS_DIR}/{run_id}/snapshots.git",
-            f"{RUNS_DIR}/{run_id}/worker.lock",
-            SANDBOX_BINARY,
-        ],
-    )
-    # The account's user id and its group id are different numbers, so each
-    # readback is compared with the one it belongs to.
-    worker, worker_group = accounts["run_uid"], accounts["run_gid"]
-    root, root_group = accounts["root_uid"], accounts["root_gid"]
+    tree = owners(host, "owners-complete", run_tree_paths(run_id))
+    kept, detail = run_tree_verdict(tree, run_id, accounts)
     proof.check(
         "1c the run tree keeps D8's owners and modes",
-        all(
-            [
-                tree[RUNS_DIR]
-                == {
-                    "uid": root,
-                    "gid": worker_group,
-                    "mode": "0o710",
-                    "dir": True,
-                    "link": False,
-                },
-                tree[f"{RUNS_DIR}/{run_id}"]
-                == {
-                    "uid": root,
-                    "gid": worker_group,
-                    "mode": "0o710",
-                    "dir": True,
-                    "link": False,
-                },
-                tree[f"{RUNS_DIR}/{run_id}/worktree"]
-                == {
-                    "uid": worker,
-                    "gid": worker_group,
-                    "mode": "0o700",
-                    "dir": True,
-                    "link": False,
-                },
-                tree[f"{RUNS_DIR}/{run_id}/home"]
-                == {
-                    "uid": worker,
-                    "gid": worker_group,
-                    "mode": "0o700",
-                    "dir": True,
-                    "link": False,
-                },
-                tree[f"{RUNS_DIR}/{run_id}/snapshots.git"]
-                == {
-                    "uid": root,
-                    "gid": root_group,
-                    "mode": "0o700",
-                    "dir": True,
-                    "link": False,
-                },
-                tree[f"{RUNS_DIR}/runs.sqlite3"]["mode"] == "0o600",
-                tree[f"{RUNS_DIR}/runs.sqlite3"]["uid"] == root,
-                tree[f"{RUNS_DIR}/{run_id}/worker.lock"]["uid"] == root,
-                # The daemon runs this copy as root, twice per run, before the
-                # uid switch, so only root may change it (D2).
-                tree[SANDBOX_BINARY]
-                == {
-                    "uid": root,
-                    "gid": worker_group,
-                    "mode": "0o750",
-                    "dir": False,
-                    "link": False,
-                },
-            ]
-        ),
-        json.dumps(tree),
+        kept,
+        f"{detail} {json.dumps(tree)}",
     )
     rows = turn_rows(host, "turn-complete", run_id)
     proof.check(
