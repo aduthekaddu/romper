@@ -3819,13 +3819,19 @@ RECOVERY_CLAIMS = (
 def wait_new_turn(
     host: Host, label: str, run_id: str, before: int
 ) -> list[dict[str, object]]:
-    """Wait until a run has a turn after the ones it had and that turn names a
-    scope of its own, which is a worker systemd really started. The rows are
-    the last ones read, whether or not it happened."""
+    """Wait until a run has a turn after the ones it had, and that turn names a
+    scope of its own and has left `queued`: the worker systemd started for it
+    has taken it. The driver names the scope before it launches, and until the
+    worker has the turn the service refuses to steer it or interrupt it. The
+    rows are the last ones read, whether or not it happened."""
     deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
     while True:
         turns = turn_rows(host, label, run_id)
-        if len(turns) > before and str(turns[-1].get("scope_unit") or ""):
+        if (
+            len(turns) > before
+            and str(turns[-1].get("scope_unit") or "")
+            and str(turns[-1].get("state")) != "queued"
+        ):
             return turns
         if time.monotonic() >= deadline:
             return turns
@@ -4210,6 +4216,8 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
         "Count slowly from 1 to 50, one line each, and change no file.",
     )
     third = started.get("run_id")
+    if isinstance(third, str):
+        wait_new_turn(host, f"3e-real-taken-{key}", third, 0)
     if not isinstance(third, str):
         proof.blocked(claims[3], f"no run was stored: {started.get('error')!r}")
     elif steers:
