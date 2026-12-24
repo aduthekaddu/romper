@@ -24,6 +24,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from test_display_reserve import Units
 from test_runs_host_layout import (
     BASE_REF,
     RUN_GID,
@@ -36,6 +37,7 @@ from test_runs_host_layout import (
     _seeded_repo,
 )
 
+from romper.display import RUN_KIND, DisplayManager, display_number
 from romper.runs import (
     AgentConfig,
     RepoConfig,
@@ -896,11 +898,16 @@ def test_a_settled_run_whose_scope_still_holds_a_process_keeps_its_slot(
 
 
 def _legacy_live_run(
-    layout: RunsLayout, systemd: "Systemd", run_id: str, *, display: int | None
+    layout: RunsLayout,
+    systemd: "Systemd",
+    run_id: str,
+    *,
+    display: tuple[int, str] | None,
 ) -> None:
     """A run an earlier version settled with its worker still alive: its own
     scope still holds a process and its slot was given straight back. With a
-    display, its row still names the screen that worker may be drawing on."""
+    display, its number and generation, its row still names the screen that
+    worker may be drawing on."""
     _running_host_run(layout, run_id, invocation=INVOCATION)
     unit = _unit(run_id)
     systemd.scope(unit, populated=1, reply=_show(unit))
@@ -912,7 +919,7 @@ def _legacy_live_run(
             conn.execute(
                 "UPDATE runs SET gui = 1, display = ?, display_generation = ? "
                 "WHERE run_id = ?",
-                (display, "a" * 32, run_id),
+                (*display, run_id),
             )
     driver.fail_run(runs, run_id, active.turn_id, "run_failed", driver.MonotonicClock())
     assert runs.active_counts() == {}, "the version that settled it counted none"
@@ -931,9 +938,9 @@ def test_a_start_that_cannot_list_the_run_scopes_proves_no_run_gone(
     The listing is what says which settled runs may still have a worker, so a
     slice this root cannot list answered with no live run, and the start then
     treated a run whose scope still holds a process as one whose worker is
-    gone: it forgot the display that worker may still be drawing on, which the
-    pass over unnamed displays then stops. A start that cannot read the
-    listing has proved nothing, so it changes no settled row until one reads.
+    gone: it stopped the display that worker may still be drawing on. A start
+    that cannot read the listing has proved nothing, so it changes no settled
+    row and stops no display until one reads.
     """
     root = _host_root(tmp_path)
     _mkdir(_mkdir(_mkdir(root / "var", 0o755) / "log", 0o755) / "romper", 0o700)
@@ -941,7 +948,14 @@ def test_a_start_that_cannot_list_the_run_scopes_proves_no_run_gone(
     layout = _host_layout(root)
     run_id = "hostlegacy2"
     try:
-        _legacy_live_run(layout, systemd, run_id, display=81)
+        units = Units()
+        displays = DisplayManager(
+            directory=tmp_path / "displays", runner=units, x11=tmp_path, locks=tmp_path
+        )
+        monkeypatch.setattr(driver, "display_manager", lambda: displays)
+        held = displays.start_reserved(displays.reserve(kind=RUN_KIND))
+        screen = (display_number(held.display), held.generation)
+        _legacy_live_run(layout, systemd, run_id, display=screen)
         runs = RunStore(layout)
         away = systemd.cgroup_root / "away"
         if fault == "unlistable":
@@ -960,9 +974,10 @@ def test_a_start_that_cannot_list_the_run_scopes_proves_no_run_gone(
 
         daemon.recover(layout, runs, RunsAudit(layout))
 
-        assert runs.named_displays() == {(81, "a" * 32)}, (
+        assert units.units[held.unit] == "active", (
             "a worker nothing proved gone keeps the display it may be drawing on"
         )
+        assert runs.named_displays() == {screen}
 
         if fault == "missing":
             away.rename(systemd.slice)
@@ -973,7 +988,8 @@ def test_a_start_that_cannot_list_the_run_scopes_proves_no_run_gone(
         daemon.recover(layout, runs, RunsAudit(layout))
 
         assert runs.active_counts() == {"codex": 1}, "the live scope holds the slot"
-        assert runs.named_displays() == {(81, "a" * 32)}
+        assert units.units[held.unit] == "active"
+        assert runs.named_displays() == {screen}
     finally:
         if systemd.slice.exists():
             systemd.slice.chmod(0o755)
