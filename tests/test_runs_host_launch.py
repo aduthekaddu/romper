@@ -1113,7 +1113,7 @@ def test_a_run_resumed_before_a_listing_reads_keeps_its_live_workers_slot(
 
         # One slot is the live worker's, so only a second slot is free.
         assert started == [waiting][: limit - 1]
-        assert runs.active_counts() == {"codex": limit}
+        assert [held.run_id for held in runs.held_workers()] == [legacy]
 
         systemd.scope(_unit(legacy), populated=0, reply=_show(_unit(legacy)))
         loop()

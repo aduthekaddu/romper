@@ -379,9 +379,10 @@ V5_BACKFILL = (
 # event, so this reaches none of them.
 SETTLED_RUNS_QUERY = "SELECT DISTINCT run_id FROM events WHERE type = 'run.finished'"
 
-# The run states that are not active, as the rows spell them: a settled run
-# is one no thread of this daemon owns any more.
-SETTLED_STATE_NAMES = frozenset(str(state) for state in transitions.SETTLED_RUN_STATES)
+# The states no driver owns a run in: settled, or waiting for a claim.
+UNOWNED_STATE_NAMES = frozenset(
+    str(state) for state in (*transitions.SETTLED_RUN_STATES, RunState.QUEUED)
+)
 
 
 @dataclass(frozen=True)
@@ -1163,7 +1164,7 @@ HELD_WORKER_QUERY = """
 # A resume enqueues a new turn on an existing run. The turn ID is assigned
 # under the store's write lock, so it orders both fresh runs and resumes.
 QUEUED_RUN_SQL = f"""
-    SELECT runs.run_id, runs.agent, turns.turn_id
+    SELECT runs.run_id, runs.agent, runs.worker_held, turns.turn_id
     FROM runs JOIN turns ON turns.turn_id = ({DRIVEN_TURN_SQL})
     WHERE runs.state = 'queued'
 """
@@ -1186,7 +1187,7 @@ def _queue_status(
                (SELECT COUNT(*) FROM active) AS global_active,
                (SELECT COUNT(*) FROM active WHERE agent = waiting.agent) AS agent_active,
                (SELECT COUNT(*) FROM queued AS earlier
-                WHERE earlier.agent = waiting.agent
+                WHERE earlier.agent = waiting.agent AND earlier.worker_held = 0
                   AND earlier.turn_id < waiting.turn_id) AS position
         FROM queued AS waiting
         WHERE waiting.run_id = ?
@@ -2463,15 +2464,17 @@ class RunStore:
                 "store_unavailable", "runs database could not be read"
             ) from None
 
-    def hold_settled_runs(self, run_ids: Iterable[str]) -> list[str]:
+    def hold_live_workers(self, run_ids: Iterable[str]) -> list[str]:
         """Keep the slot of every settled run named here, and answer which
         rows this call is the one to mark.
 
         The caller has proved nothing: it has read that a worker of each of
         these runs may still be alive, which is the one thing that puts a
-        settled row in front of the release pass. A row that already holds its
-        slot is left as it is, and an active run is left to its own settle,
-        which writes the column from its own drain.
+        settled row in front of the release pass. A settled run that a client
+        has resumed since is queued, and the worker its last turn left is as
+        alive as before, so it is held as well. A row that already holds its
+        slot is left as it is, and a run a driver owns is left to its own
+        settle, which writes the column from its own drain.
         """
         marked: list[str] = []
         with self._write_tx() as conn:
@@ -2480,7 +2483,7 @@ class RunStore:
                     "SELECT state FROM runs WHERE run_id = ? AND worker_held = 0",
                     (run_id,),
                 ).fetchone()
-                if row is None or str(row["state"]) not in SETTLED_STATE_NAMES:
+                if row is None or str(row["state"]) not in UNOWNED_STATE_NAMES:
                     continue
                 _hold_worker(conn, run_id)
                 marked.append(run_id)
@@ -2538,6 +2541,11 @@ class RunStore:
         with self._write_tx() as conn:
             queue = _queue_status(conn, run_id, self._scheduler)
             if queue is None or queue["blocked_by"] is not None or queue["position"]:
+                return None
+            held = conn.execute(
+                "SELECT worker_held FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if held["worker_held"]:
                 return None
             view = _read_view(conn, run_id)
             outcome = transitions.apply(view, transitions.RunClaimed())

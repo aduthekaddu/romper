@@ -1782,7 +1782,7 @@ def worker_life(row: dict[str, object]) -> tuple[datetime, datetime | None] | st
     bounds the worker's life. An end of None is a worker that has not ended,
     which is a row that holds a slot now.
 
-    A release that a daemon start takes back (`hold_settled_runs`) is not
+    A release that a daemon start takes back (`hold_live_workers`) is not
     read here: this step restarts nothing, and a restart by another client
     while the proof runs is what `--allow-service-restart` rules out (#105)."""
     start = _moment(row.get("started_at"))

@@ -827,7 +827,7 @@ def recover(
     """
     live_workers = _live_worker_runs(layout)
     if live_workers is not None:
-        runs.hold_settled_runs(live_workers)
+        runs.hold_live_workers(live_workers)
     artifacts.release_held_recorders(runs)
     for run in runs.active_runs():
         if shutdown is not None and shutdown.requested:
@@ -1259,7 +1259,7 @@ def _claim_until_stopped(
             live_workers = _live_worker_runs(layout)
             if live_workers is not None:
                 if not counted:
-                    runs.hold_settled_runs(live_workers)
+                    runs.hold_live_workers(live_workers)
                     counted = True
                 proof_from = _release_proven_workers(
                     layout,
