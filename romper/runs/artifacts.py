@@ -87,9 +87,9 @@ MAX_RECORDING_BYTES = 2 * 1024**3
 # the unit's `TimeoutStopSec`, and for systemd to say whether it has.
 STOP_SECONDS = 90.0
 STATE_SECONDS = 30.0
-# How long one pass over the recorders earlier turns left waits for systemd. A
-# start, the claim loop and a stopping daemon wait for that pass, and the
-# artifact of each fails whatever its file holds.
+# How long one pass over the recorders earlier turns left waits for systemd,
+# and a turn for one that did not start. A start, the claim loop and a stopping
+# daemon wait for these, and each artifact fails whatever its file holds.
 RECOVERY_SECONDS = 5.0
 # The least such a pass waits for one answer, however little it has left: a
 # request cut off before systemd has it would never be carried out.
@@ -382,9 +382,14 @@ def start(
         # keeps no handle: the unit the row already names is stopped here. The
         # row keeps its claim on a stop until this host sees that unit stop,
         # so a stop that could not be completed is asked for again at the next
-        # start, whatever this settle writes about the artifact.
+        # start, whatever this settle writes about the artifact. No file is
+        # kept, so the turn waits no longer than a recovery does.
         _drop_claim_once_stopped(
-            runs, run_id=run_id, artifact_id=recording.artifact_id, unit=recording.unit
+            runs,
+            run_id=run_id,
+            artifact_id=recording.artifact_id,
+            unit=recording.unit,
+            deadline=time.monotonic() + RECOVERY_SECONDS,
         )
         _settle_row(
             runs,
