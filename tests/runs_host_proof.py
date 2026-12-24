@@ -70,8 +70,10 @@ import sys
 import time
 import tomllib
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 from runs_probe_marker import EGRESS, MATRIX
 
@@ -299,10 +301,10 @@ SYSTEM_CGROUP = "/sys/fs/cgroup/system.slice"
 DRAINED = "drained"
 LIVE = "live"
 UNREAD = "unread"
-# What a run row says about the life of its worker, when it is not a span: a
-# row whose worker never started, and a row whose worker's life the store does
-# not bound.
-NEVER_RAN = "never-ran"
+NO_SURVIVORS = "no-survivors"
+# Where one claim's hold of a slot ends, when it is not a time the store wrote:
+# the run holds the slot now, or it gave the slot back and nothing says when.
+HOLDING = "holding"
 UNBOUNDED = "unbounded"
 # The states a run holds a slot in, as the scheduler counts them.
 SLOT_STATES = ("starting", "running", "stopping")
@@ -1737,49 +1739,98 @@ def _set(value: object) -> bool:
     return str(value) not in ("0", "None", "")
 
 
-def worker_life(row: dict[str, object]) -> tuple[datetime, datetime | None] | str:
-    """When one run's worker started and when it had surely drained, or why
-    the store does not say.
+@dataclass(frozen=True)
+class SlotHold:
+    """One claim's hold of a slot. A `start` of None is a claim an older
+    version made and wrote no time for."""
 
-    A run launched a worker when it holds a slot, when its worker acknowledged
-    the input (`started_at`), or when one of its turns names a scope, which
-    the driver writes before the launch. `NEVER_RAN` is a run that did none of
-    those: a queued run, or one refused before a launch.
+    start: datetime | None
+    end: datetime | Literal["holding", "unbounded"]
 
-    `UNBOUNDED` is a worker the store does not bound to its drain:
-    - a launch with no `started_at`, which is a worker that failed before it
-      acknowledged or has not acknowledged yet, so its start is not stored;
-    - a row that settled `failed` and holds no slot now. Every settle that
-      could not prove the drain writes `failed` and keeps the slot
-      (`worker_held`), and the release that gives the slot back once the
-      drain is proved writes no time, so `finished_at` is not when it ended;
-    - a settled row with no `finished_at` this can read.
-    Any other settle is written after the drain was proved, so `finished_at`
-    bounds the worker's life. An end of None is a worker that has not ended,
-    which is a row that holds a slot now.
+    @property
+    def bounded(self) -> bool:
+        return self.start is not None and self.end != UNBOUNDED
 
-    A release that a daemon start takes back (`hold_live_workers`) is not
-    read here: this step restarts nothing, and a restart by another client
-    while the proof runs is what `--allow-service-restart` rules out (#105)."""
-    start = _moment(row.get("started_at"))
-    holding = _set(row.get("worker_held", 0)) or str(row.get("state")) in SLOT_STATES
-    if start is None and not holding and not _set(row.get("launched", 0)):
-        return NEVER_RAN
-    if start is None:
-        return UNBOUNDED
-    if holding:
-        return start, None
-    end = _moment(row.get("finished_at"))
-    if end is None or str(row.get("state")) == "failed":
-        return UNBOUNDED
-    return start, end
+    def reaches(self, close: datetime | None) -> bool:
+        """Whether this hold could have begun by the time a window closed."""
+        return self.start is None or close is None or self.start <= close
 
 
-def released(row: dict[str, object]) -> bool:
-    """Whether a row had given back its slot: settled, with no worker held."""
-    return str(row.get("state")) not in ACTIVE_STATES and not _set(
-        row.get("worker_held", 0)
-    )
+def _holds_slot(row: dict[str, object]) -> bool:
+    """Whether a run held one of the scheduler's slots when its row was read:
+    it was active past its claim, or its worker was not proved gone."""
+    return _set(row.get("worker_held", 0)) or str(row.get("state")) in SLOT_STATES
+
+
+def _claims(row: dict[str, object]) -> list[list[dict[str, object]]]:
+    """The turns of a run, one list for each time the run took a slot.
+
+    One claim runs the turn it names and every turn queued behind it, so only
+    the first turn of each list carries `claimed_at`. A resume of a settled run
+    begins the next list. A list whose first turn was neither claimed nor
+    launched took no slot, and is left out."""
+    turns = row.get("turns")
+    claims: list[list[dict[str, object]]] = []
+    for turn in turns if isinstance(turns, list) else []:
+        begins = turn.get("claimed_at") is not None or turn.get("delivery") == "resume"
+        if begins or not claims:
+            claims.append([])
+        claims[-1].append(turn)
+    return [
+        claim
+        for claim in claims
+        if claim[0].get("claimed_at") is not None
+        or any(_set(turn.get("launched")) for turn in claim)
+    ]
+
+
+def slot_holds(
+    row: dict[str, object], before: dict[str, object] | None = None
+) -> list[SlotHold]:
+    """Every time one run held a slot, from its claim to the settle or the
+    release that gave the slot back. `before` is the same run's row in an
+    earlier read: a claim that had given its slot back by then is left out.
+
+    The store writes no end for two kinds of hold, which are `UNBOUNDED`:
+    - a claim whose turn failed after a launch. Every settle that could not
+      prove its worker gone writes `failed` and keeps the slot
+      (`worker_held`), and the release that gives the slot back once the drain
+      is proved writes no time, so `finished_at` is not when it ended;
+    - a claim whose worker `before` saw held and this row does not, whatever
+      state it had settled in, for the same reason.
+    Any other settle is written after the drain was proved, so the last
+    `finished_at` of the claim's turns is when the slot was free.
+
+    A slot a daemon start takes back (`hold_live_workers`) is not read here:
+    this step restarts nothing, and a restart by another client while the
+    proof runs is what `--allow-service-restart` rules out (#105)."""
+    claims = _claims(row)
+    seen = [claim[0].get("turn_id") for claim in _claims(before or {})]
+    kept = seen.pop() if seen and before and _holds_slot(before) else None
+    was_held = before is not None and _set(before.get("worker_held", 0))
+    holds: list[SlotHold] = []
+    for claim in claims:
+        first = claim[0].get("turn_id")
+        if first in seen:
+            continue
+        start = _moment(claim[0].get("claimed_at"))
+        launched = any(_set(turn.get("launched")) for turn in claim)
+        failed = any(str(turn.get("state")) == "failed" for turn in claim)
+        ends = [_moment(turn.get("finished_at")) for turn in claim]
+        settled = [end for end in ends if end is not None]
+        if claim is claims[-1] and _holds_slot(row):
+            holds.append(SlotHold(start, HOLDING))
+        elif (
+            (failed and launched)
+            or (first == kept and was_held)
+            or len(settled) < len(ends)
+        ):
+            holds.append(SlotHold(start, UNBOUNDED))
+        else:
+            holds.append(SlotHold(start, max(settled)))
+    if not claims and _holds_slot(row):
+        holds.append(SlotHold(None, HOLDING))
+    return holds
 
 
 def slot_overlap(
@@ -1787,77 +1838,58 @@ def slot_overlap(
     mine: list[str],
     before: dict[str, dict[str, object]],
 ) -> tuple[int | None, str]:
-    """6. The most workers the store says were alive at once while this step's
-    own runs were, computed from the rows' own timestamps. A count sampled
+    """6. The most slots the store says were held at once while this step's own
+    runs held theirs, computed from the times the rows carry. A count sampled
     between two reads cannot say a limit was never passed, because the moment
     it was passed can fall between two samples.
 
-    The window is the workers of this step's own runs, from the first of their
-    starts to the last of their ends: a run that ran before them is no part of
-    this claim, and a run of somebody else's inside the window is, because the
-    limit is the whole host's. A window with a worker that has not ended has
-    no end either, and every later row counts. A run of this step's own with
-    no worker yet, which is what a queued run is, adds nothing to the window.
+    The window is this step's own holds, from the first claim to the last end:
+    a run that ended before them is no part of this claim, and a run of
+    somebody else's inside the window is, because the limit is the whole
+    host's. A window with a hold that has not ended has no end either, and
+    every later claim counts. A run of this step's own that took no slot adds
+    nothing to the window.
 
     The answer is None, and the claim unproven rather than passed, when the
-    store does not bound a life this count needs: one of this step's own runs,
-    or any row that could fall inside the window. `before` is every row read
-    before this step created a run: a row that had given back its slot then
-    ended before any worker of this step started, whatever its row says."""
-    lives = {
-        run: worker_life(dict(row))
-        for run, row in rows.items()
-        if not (run in before and released(before[run]))
-    }
-    ours = [lives.get(run, NEVER_RAN) for run in mine]
-    spans = [life for life in ours if isinstance(life, tuple)]
-    if not spans or UNBOUNDED in ours:
-        return None, (
-            f"runs={len(mine)} with a worker life the store bounds={len(spans)}"
-        )
-    begin = min(start for start, _ in spans)
-    ends = [end for _, end in spans]
-    close = None if any(end is None for end in ends) else max(ends)
+    store does not bound a hold this count needs: one of this step's own, or
+    any that could fall inside the window. `before` is every row read before
+    this step created a run, which is what rules out the holds that had ended
+    by then, whatever their rows say."""
+    holds = {run: slot_holds(row, before.get(run)) for run, row in rows.items()}
+    ours = [hold for run in mine for hold in holds.get(run, [])]
+    spans = [hold for hold in ours if hold.bounded]
+    if not spans or len(spans) < len(ours):
+        return None, f"runs={len(mine)} slot holds={len(ours)} bounded={len(spans)}"
+    begin = min(hold.start for hold in spans if hold.start is not None)
+    ends = [hold.end for hold in spans if isinstance(hold.end, datetime)]
+    close = max(ends) if len(ends) == len(spans) else None
     unbounded = sorted(
         run
-        for run, life in lives.items()
-        if life == UNBOUNDED and _could_overlap(rows[run], close)
+        for run, held in holds.items()
+        if any(not hold.bounded and hold.reaches(close) for hold in held)
     )
     if unbounded:
-        return None, f"the store bounds no worker life for {unbounded}"
+        return None, f"the store bounds no slot hold for {unbounded}"
+    # Every hold left has a start, and one with no time for an end is held now.
     counted = [
-        life
-        for life in lives.values()
-        if isinstance(life, tuple) and _overlaps(life, begin, close)
+        (hold.start, hold.end if isinstance(hold.end, datetime) else None)
+        for held in holds.values()
+        for hold in held
+        if hold.start is not None
+        and hold.reaches(close)
+        and not (isinstance(hold.end, datetime) and hold.end <= begin)
     ]
-    peak = 0
-    for moment in sorted({begin, *(start for start, _ in counted)}):
-        if moment < begin or (close is not None and moment > close):
-            continue
-        peak = max(
-            peak,
-            sum(
-                1
-                for start, end in counted
-                if start <= moment and (end is None or moment < end)
-            ),
+    # The count can only rise at a claim, so the moments to read are the claims
+    # inside the window and its first moment, which holds from before it cross.
+    peak = max(
+        sum(
+            1
+            for start, end in counted
+            if start <= moment and (end is None or moment < end)
         )
-    return peak, f"workers={len(counted)} window_open={close is None}"
-
-
-def _could_overlap(row: dict[str, object], close: datetime | None) -> bool:
-    """Whether a row the store does not bound could fall inside the window. A
-    row with no start at all holds a slot now, so it could; a row that started
-    after the window closed could not."""
-    start = _moment(row.get("started_at"))
-    return start is None or close is None or start <= close
-
-
-def _overlaps(
-    life: tuple[datetime, datetime | None], begin: datetime, close: datetime | None
-) -> bool:
-    start, end = life
-    return (close is None or start <= close) and (end is None or end > begin)
+        for moment in {begin, *(start for start, _ in counted if start > begin)}
+    )
+    return peak, f"holds={len(counted)} window_open={close is None}"
 
 
 def distinct_workspaces_verdict(
@@ -2256,9 +2288,13 @@ def usage_rows_verdict(
 # itself built, which is what says the column names are real.
 RUN_ROW_SQL = (
     "SELECT run_id, repo, agent, state, snapshot_status, worker, gui,"
-    " display, display_generation, worktree, worker_held, started_at,"
-    " finished_at, EXISTS (SELECT 1 FROM turns WHERE turns.run_id ="
-    " runs.run_id AND turns.scope_unit IS NOT NULL) AS launched FROM runs"
+    " display, display_generation, worktree, worker_held FROM runs"
+)
+# The turns of every run, oldest first, with the times that say when each claim
+# held a slot and whether the turn launched a worker.
+RUN_TURNS_SQL = (
+    "SELECT run_id, turn_id, state, delivery, claimed_at, finished_at,"
+    " scope_unit IS NOT NULL AS launched FROM turns ORDER BY run_id, seq"
 )
 
 RUN_ROWS = """
@@ -2266,8 +2302,12 @@ import json, sqlite3
 uri = "file:{db}?mode=ro"
 conn = sqlite3.connect(uri, uri=True)
 conn.row_factory = sqlite3.Row
-rows = conn.execute({sql!r}).fetchall()
-print(json.dumps({{row["run_id"]: dict(row) for row in rows}}))
+conn.execute("BEGIN")
+rows = {{row["run_id"]: dict(row) | {{"turns": []}} for row in conn.execute({runs!r})}}
+for row in conn.execute({turns!r}):
+    turn = dict(row)
+    rows[turn.pop("run_id")]["turns"].append(turn)
+print(json.dumps(rows))
 """
 
 ARTIFACT_ROWS = """
@@ -2493,9 +2533,13 @@ print(json.dumps(sorted(installed)))
 
 
 def run_rows(host: Host, label: str) -> dict[str, dict[str, object]]:
-    """Every run row this host holds, out of the store opened read only."""
+    """Every run row this host holds with that run's turns, out of the store
+    opened read only and read in one transaction."""
     answer = host.py(
-        label, RUN_ROWS.format(db=f"{RUNS_DIR}/runs.sqlite3", sql=RUN_ROW_SQL)
+        label,
+        RUN_ROWS.format(
+            db=f"{RUNS_DIR}/runs.sqlite3", runs=RUN_ROW_SQL, turns=RUN_TURNS_SQL
+        ),
     )
     assert isinstance(answer, dict)
     return {str(run): dict(row) for run, row in answer.items()}
@@ -3407,10 +3451,10 @@ def check_3e_concurrency(
             f"state={settled.get('state')!r} "
             f"snapshot={settled.get('snapshot_status')!r}",
         )
-    # The highest number of workers alive at once, computed over the window
-    # these runs span rather than sampled while they ran, once every one of
-    # them has settled: the run that waited is a worker of this window too,
-    # and until it ends its row bounds nothing.
+    # The highest number of slots held at once, computed over the window these
+    # runs span rather than sampled while they ran, once every one of them has
+    # settled: the run that waited took a slot in this window too, and until
+    # it ends its row bounds nothing.
     peak, overlap = slot_overlap(run_rows(host, "3e-burst-spans"), started, before)
     limit_name = "6: no more runs held a slot than the limit allows"
     if peak is None:
