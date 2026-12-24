@@ -345,6 +345,10 @@ GLOBAL_CONCURRENCY = 2
 # the run service's ports: a number romper changed has to fail this proof
 # rather than be followed by it.
 WEB_PORT = 8783
+# Every request of this proof. `-q` comes first, which is where curl takes it
+# as reading no settings file: the account that asks may keep one that changes
+# the request or prints it.
+CURL = "curl -q"
 # The line curl is told to write after a page's body, so one readback carries
 # the status and the body and a curl that could not ask at all is told apart
 # from a page that answered nothing.
@@ -1434,7 +1438,7 @@ def check_run_service(proof: Proof, accounts: dict[str, int]) -> None:
 
     status = host.sh(
         "socket-401",
-        "curl -s -o /dev/null -w '%{http_code}' --unix-socket "
+        f"{CURL} -s -o /dev/null -w '%{{http_code}}' --unix-socket "
         f"{RUN_SERVICE_SOCKET} http://localhost/v1/runs || true",
     ).strip()
     proof.check(
@@ -1447,7 +1451,7 @@ def check_run_service(proof: Proof, accounts: dict[str, int]) -> None:
     as_romper = host.sh(
         "socket-denied",
         "rc=0\n"
-        "answer=$(runuser -u romper -- curl -s -o /dev/null -w '%{http_code}' "
+        f"answer=$(runuser -u romper -- {CURL} -s -o /dev/null -w '%{{http_code}}' "
         f"--unix-socket {RUN_SERVICE_SOCKET} http://localhost/v1/runs "
         "2>/dev/null) || rc=$?\n"
         'echo "code=${answer:-none} rc=$rc"',
@@ -2729,7 +2733,7 @@ def endpoint_codes(
         codes[name] = host.sh(
             f"{label}-{name}",
             "set +e\n"
-            "code=$(curl -sS -k --max-time 10 -o /dev/null "
+            f"code=$({CURL} -sS -k --max-time 10 -o /dev/null "
             f"-w '%{{http_code}}' --resolve {shlex.quote(f'{hostname}:{port}:{address}')} "
             f"https://{hostname}:{port}{path}) "
             "|| code=curl-failed\n"
@@ -2883,10 +2887,11 @@ def signed_curl(token_file: str, path: str, options: str = "") -> str:
     """The shell command that sends the run service one request signed with the
     bearer in a root-only file on the host. curl reads the header from its
     standard input, and `printf` is the shell's own, so the bearer is in no
-    process's arguments, which every account on the host can read."""
+    process's arguments, which every account on the host can read. `CURL` reads
+    no settings file, so none can make curl print the header it sends."""
     return (
         f"printf 'Authorization: Bearer %s\\n' \"$(cat {shlex.quote(token_file)})\" | "
-        f"curl -sS -H @- {options} --unix-socket {RUN_SERVICE_SOCKET} "
+        f"{CURL} -sS -H @- {options} --unix-socket {RUN_SERVICE_SOCKET} "
         f"http://localhost/v1{path}"
     )
 
@@ -2906,7 +2911,7 @@ def status_with_bearer(host: Host, label: str, token_file: str, path: str) -> st
 def status_without_bearer(host: Host, label: str, path: str) -> str:
     return host.sh(
         label,
-        "code=$(curl -sS -o /dev/null -w '%{http_code}' "
+        f"code=$({CURL} -sS -o /dev/null -w '%{{http_code}}' "
         f"--unix-socket {RUN_SERVICE_SOCKET} "
         f"http://localhost/v1{path}) || code=curl-failed\n"
         'printf "%s\\n" "$code"\n',
@@ -2971,7 +2976,7 @@ def web_page(
         label,
         "set +e\n"
         f"setpriv --reuid={accounts['desktop_uid']} "
-        f"--regid={accounts['desktop_gid']} --clear-groups /usr/bin/curl -sS "
+        f"--regid={accounts['desktop_gid']} --clear-groups /usr/bin/{CURL} -sS "
         f"-w '\\n{WEB_STATUS}%{{http_code}}\\n' "
         f"http://127.0.0.1:{WEB_PORT}{page} 2>/dev/null\n"
         f"[ $? -eq 0 ] || printf '{WEB_STATUS}curl-failed\\n'\n"
@@ -3009,7 +3014,7 @@ def web_bytes(
         'chmod 0600 "$work/bytes"\n'
         'chmod 0711 "$work"\n'
         f"setpriv --reuid={accounts['desktop_uid']} "
-        f"--regid={accounts['desktop_gid']} --clear-groups /usr/bin/curl -sS "
+        f"--regid={accounts['desktop_gid']} --clear-groups /usr/bin/{CURL} -sS "
         f"-o \"$work/bytes\" -w '{WEB_STATUS}%{{http_code}}\\n' "
         f"http://127.0.0.1:{WEB_PORT}{page} 2>/dev/null\n"
         f"[ $? -eq 0 ] || printf '{WEB_STATUS}curl-failed\\n'\n"
