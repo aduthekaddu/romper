@@ -456,6 +456,23 @@ def test_a_worker_that_never_took_its_prompt_completes_nothing(leave_input):
     assert failure.value.code == "worker_failed"
 
 
+def test_a_worker_that_only_repeats_its_result_is_not_waited_for():
+    """Every result began the wait for the worker's exit again, so one that
+    kept sending them held its slot until the turn's own limit (3E-II-1)."""
+    with pytest.raises(RunError) as failure:
+        _direct_turn(
+            "sys.stdin.readline()\n"
+            "emit(type='session', id='one')\n"
+            "for _ in range(16):\n"
+            "    emit(type='done', outcome='completed')\n"
+            "    time.sleep(0.5)\n",
+            "go",
+            [],
+            [],
+        )
+    assert failure.value.code == "worker_timeout"
+
+
 def test_steer_claimed_commits_before_the_frame_is_written(
     bidi_env, run_daemon, tmp_path
 ):
