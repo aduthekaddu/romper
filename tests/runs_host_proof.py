@@ -103,6 +103,8 @@ RUNS_DIR = "/var/lib/romper/runs"
 SANDBOX_BINARY = "/opt/romper/libexec/romper-run-bwrap"
 SERVICE = "romper-runs.service"
 SETTLE_TIMEOUT_SECONDS = 180
+# The active states systemd gives a unit that is between two others.
+UNSETTLED_STATES = frozenset({"activating", "deactivating", "reloading"})
 SCOPE_PROPERTIES = "LoadState,ActiveState,ControlGroup,BindsTo,InvocationID"
 # The exit code of a run command, printed after its JSON.
 RC_MARKER = "romper-rc="
@@ -2767,13 +2769,22 @@ def unit_snapshot(host: Host, label: str) -> dict[str, object]:
     measured on this serving host, 35 of the 49 names in `/etc/systemd/system`
     are absent from `systemctl list-units --all`, and the comparison answered
     `unread=['unit_states']` on a host nothing had changed. A unit that stops
-    is still a change, by its state or by losing its entry."""
+    is still a change, by its state or by losing its entry.
+
+    A unit on its way between two states is read again until it settles. The
+    timer of `romper-usage.service` runs it for a second every five minutes,
+    and a reading inside that second compared `activating` with `inactive` on
+    a host nothing had changed. A unit still on its way when the wait ends is
+    reported as it is."""
     units = unit_digests(host, f"{label}-units")
-    states = unit_states(host, f"{label}-unit-states")
-    return {
-        "units": units,
-        "unit_states": {name: state for name, state in states.items() if name in units},
-    }
+    deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
+    while True:
+        loaded = unit_states(host, f"{label}-unit-states")
+        states = {name: state for name, state in loaded.items() if name in units}
+        moving = UNSETTLED_STATES.intersection(states.values())
+        if not moving or time.monotonic() >= deadline:
+            return {"units": units, "unit_states": states}
+        time.sleep(1)
 
 
 def unit_states(host: Host, label: str) -> dict[str, str]:
