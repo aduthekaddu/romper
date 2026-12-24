@@ -299,6 +299,25 @@ def test_stdin_steer_reaches_a_running_turn(bidi_env, run_daemon):
     )
 
 
+def test_a_steer_answered_as_a_second_turn_is_waited_for(bidi_env, run_daemon):
+    """Claude Code ends the turn it is in and opens another for a message that
+    reached it late. The first result started a two second wait for the worker
+    to exit, so an answer that took longer failed the run (3E-DD-5)."""
+    _start(run_daemon, bidi_env, launcher=_bidi_command())
+    run_id = _running_bidi(bidi_env)
+    code, reply = _steer(bidi_env, run_id, "answer this as a second turn")
+    assert (code, reply["steer"]["state"]) == (0, "delivered"), reply
+
+    settled = _settled(bidi_env, run_id)
+
+    assert settled["state"] == "completed", settled
+    assert [
+        event["payload"]["text"]
+        for event in _events(bidi_env, run_id)
+        if event["type"] == "message.assistant"
+    ] == ["steer received", "second answer"]
+
+
 def test_steer_claimed_commits_before_the_frame_is_written(
     bidi_env, run_daemon, tmp_path
 ):

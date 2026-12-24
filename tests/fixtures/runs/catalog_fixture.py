@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 MARKER = b"SYNTHETIC-ROW-CREDENTIAL"
@@ -77,6 +78,7 @@ def ndjson(row):
             "stream-json",
             "--input-format",
             "stream-json",
+            "--verbose",
         ],
         "cursor-agent": [
             "-p",
@@ -85,7 +87,7 @@ def ndjson(row):
             "--stream-partial-output",
         ],
         "opencode": ["run", "--format", "json"],
-        "hermes": ["chat", "--format", "stream-json"],
+        "hermes": ["chat", "--format", "stream-json", "--query-file", "-"],
         "cli": ["/run/romper-prompt", ""],
     }
     args = expected[row]
@@ -121,9 +123,12 @@ def ndjson(row):
             )
             emit(type="result", subtype="success")
         else:
-            emit(type="session", session_id=SESSION)
-            emit(type="message", text=answer)
-            emit(type="done", status="completed")
+            emit(type="system", subtype="init", session_id=SESSION)
+            emit(type="text", text=answer)
+            emit(type="result", session_id=SESSION, exit_code=0, text=answer)
+            # Hermes names the session with one more model call after its
+            # result, so it exits later than a worker that has nothing to do.
+            time.sleep(3)
 
 
 def main(row):
