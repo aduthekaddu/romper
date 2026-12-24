@@ -1,7 +1,6 @@
 #!/usr/bin/python3
 import hashlib
 import json
-import os
 import select
 import signal
 import sys
@@ -34,14 +33,6 @@ def interrupted(_signal, _frame):
 def main():
     signal.signal(signal.SIGINT, interrupted)
     prompt = record(json.loads(sys.stdin.readline()))
-    if prompt == "read no more":
-        # The input is closed before the first frame, so a steer to the running
-        # turn always meets a closed pipe.
-        os.close(0)
-        emit("session", id="ndjson-bidi-session")
-        time.sleep(6)
-        emit("done", outcome="completed")
-        return
     emit("session", id="ndjson-bidi-session")
     if prompt == "finish before reading":
         # More than a pipe holds, so romper is still writing when this turn ends.

@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import os
 import signal
 import subprocess
 import sys
 import time
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -35,7 +37,11 @@ from test_runs_resume_e2e import _events, _resume, _run_row, _shown, _snapshot_r
 from test_runs_sandbox_e2e import _add_sandbox_config
 from test_runs_steer_e2e import _steer, _steer_rows
 
-from romper.runs import MAX_PROMPT_BYTES
+from romper.runs import MAX_PROMPT_BYTES, RunError
+from romper.runs.adapters import ADAPTERS
+from romper.runs.adapters.base import Interrupt, NdjsonInput, Transport
+from romper.runs.adapters.ndjson import NdjsonSession
+from romper.runs.transitions import Control, TurnOutcome
 
 pytest_plugins = ["test_runs_core_e2e", "test_runs_egress_e2e"]
 
@@ -362,16 +368,69 @@ def test_a_long_steer_is_written_whole_after_the_first_result(bidi_env, run_daem
     ]
 
 
-def test_a_steer_to_a_worker_that_reads_no_more_leaves_its_turn_alone(
-    bidi_env, run_daemon
-):
-    """A worker closes its input when it is about to finish. A steer that met
-    the closed pipe failed the turn the worker then completed (3E-FF-2)."""
-    _start(run_daemon, bidi_env, launcher=_bidi_command())
-    run_id = _running_bidi(bidi_env, "read no more")
-    code, reply = _steer(bidi_env, run_id, "too late")
-    assert (code, reply["error"]) == (1, "steer_rejected"), reply
-    assert _settled(bidi_env, run_id)["state"] == "completed"
+@pytest.mark.parametrize("prompt_read", [True, False])
+def test_a_worker_that_closed_its_input_settles_its_own_turn(prompt_read):
+    """A steer written as the worker finished met a closed pipe and failed a
+    turn the worker had completed (3E-FF-2). A worker that never took its
+    prompt has completed nothing."""
+    read = "sys.stdin.readline()" if prompt_read else "pass"
+    worker = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json, os, sys, time\n"
+                f"{read}\n"
+                "os.close(0)\n"
+                "print(json.dumps({'type': 'session', 'id': 'one'}), flush=True)\n"
+                "time.sleep(1)\n"
+                "print(json.dumps({'type': 'done', 'outcome': 'completed'}))\n"
+            ),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    spec = replace(
+        ADAPTERS["cli"],
+        transport=Transport.NDJSON_BIDI,
+        ndjson=replace(
+            ADAPTERS["cli"].ndjson,
+            input=NdjsonInput(template='{"type":"user"}', text="/text"),
+        ),
+    )
+    interrupt_read, interrupt_write = os.pipe()
+    session = NdjsonSession(worker, spec, None, False, interrupt_write)
+    started, steers, written = [], ["too late"], []
+    try:
+        turn = partial(
+            session.run_turn,
+            prompt="go" if prompt_read else "x" * MAX_PROMPT_BYTES,
+            on_event=lambda kind, payload: None,
+            on_started=lambda: started.append(True),
+            on_thread_id=lambda thread: None,
+            on_request=lambda request: None,
+            on_usage=lambda usage: None,
+            # The first frame says the input is closed, so the steer meets that.
+            read_control=lambda: (Control.RUN, 1 if started and steers else None),
+            check_egress=None,
+            should_abandon=None,
+            claim_steer=lambda seq: steers.pop(),
+            on_steer=lambda seq, reply: written.append(seq),
+            interrupt=Interrupt.SIGINT,
+            idle_timeout=None,
+            turn_timeout=30,
+        )
+        if prompt_read:
+            assert turn() is TurnOutcome.COMPLETED
+            assert (steers, written) == ([], [])
+        else:
+            with pytest.raises(RunError) as failure:
+                turn()
+            assert failure.value.code == "worker_failed"
+    finally:
+        session.close()
+        os.close(interrupt_read)
 
 
 def test_steer_claimed_commits_before_the_frame_is_written(
