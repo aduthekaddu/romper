@@ -113,6 +113,8 @@ ADAPTERS = {
                 "stream-json",
                 "--input-format",
                 "stream-json",
+                # `-p` refuses stream-json output without it.
+                "--verbose",
             ),
             input=NdjsonInput(
                 template='{"type":"user","message":{"role":"user","content":[{"type":"text"}]}}',
@@ -215,10 +217,12 @@ ADAPTERS = {
         flags_verified=False,
         ndjson=NdjsonFrames(
             kind="/type",
-            session=("session", "/session_id"),
-            terminal=("done", "/status"),
-            events=(NdjsonEvent("message", "message.assistant", (("text", "/text"),)),),
-            arguments=("chat", "--format", "stream-json"),
+            session=("system", "/session_id"),
+            # Its `result` frame is not its last act: it names the session with
+            # one more model call and exits after that, so the exit is the end.
+            terminal=None,
+            events=(NdjsonEvent("text", "message.assistant", (("text", "/text"),)),),
+            arguments=("chat", "--format", "stream-json", "--query-file", "-"),
             resume_arguments=("--resume", "{session}"),
             prompt_stdin=True,
         ),

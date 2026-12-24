@@ -279,6 +279,15 @@ class NdjsonSession:
                         self.thread_id = session
                         if started:
                             on_thread_id(session)
+                if (
+                    outcome is not None
+                    and frames.session is not None
+                    and kind == frames.session[0]
+                ):
+                    # A steer that reached the worker late is answered as a turn
+                    # of its own, after the result of the one it was in. The
+                    # turn's own deadline bounds that answer.
+                    exit_deadline = None
                 if not started:
                     on_started()
                     started = True
