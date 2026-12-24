@@ -976,12 +976,15 @@ def _monotonic_timestamp(
             parsed = _parse_utc_timestamp(raw_ts)
             if parsed is not None and parsed > floor_dt:
                 floor_dt = parsed
-    event_row = conn.execute(
+    # A claim writes its own time and no event, so the last event alone does
+    # not say how late this run has got.
+    for query in (
         "SELECT created_at FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
-        (run_id,),
-    ).fetchone()
-    if event_row is not None:
-        parsed = _parse_utc_timestamp(event_row["created_at"])
+        "SELECT claimed_at FROM turns WHERE run_id = ? "
+        + "AND claimed_at IS NOT NULL ORDER BY seq DESC LIMIT 1",
+    ):
+        row = conn.execute(query, (run_id,)).fetchone()
+        parsed = None if row is None else _parse_utc_timestamp(row[0])
         if parsed is not None and parsed > floor_dt:
             floor_dt = parsed
     return candidate if floor_dt == candidate_dt else floor_dt.isoformat()
@@ -2549,7 +2552,10 @@ class RunStore:
         one run would write to one checkout. It keeps no other run waiting.
 
         The time is read inside the transaction, after the count that allowed
-        the claim, so it is never earlier than the settle that freed the slot.
+        the claim, so it is later than the settle that freed the slot on a
+        host whose clock was not set back in between. Only this run's own times
+        are held in order: a time from a clock that was once set ahead would
+        otherwise be written into every later run.
         """
         if self._scheduler is None:
             raise RunError("store_unavailable", "claim requires a scheduler config")
