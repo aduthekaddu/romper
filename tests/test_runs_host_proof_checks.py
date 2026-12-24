@@ -3438,6 +3438,31 @@ def test_a_service_no_timer_starts_is_read_once(tmp_path: Path) -> None:
     assert states == {"romper-usage.service": "activating"}
 
 
+def test_the_wait_for_a_timer_s_unit_keeps_the_first_reading_of_the_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reading every unit again gave a service that keeps ending and starting
+    a second chance to look `active` (3E-FF-3)."""
+    monkeypatch.setattr("runs_host_proof.time.sleep", lambda _seconds: None)
+    readings = [
+        {"romper-usage.service": "activating", "romper-web.service": "activating"},
+        {"romper-usage.service": "inactive", "romper-web.service": "active"},
+    ]
+
+    class FlappingHost(Host):
+        def _run(self, label: str, interpreter: str, script: str) -> str:
+            if label.endswith("-unit-states"):
+                return json.dumps(readings.pop(0))
+            names = [*readings[0], "romper-usage.timer"]
+            return json.dumps(dict.fromkeys(names, "a" * 64))
+
+    states = unit_snapshot(FlappingHost(None, tmp_path / "out"), "after")["unit_states"]
+    assert states == {
+        "romper-usage.service": "inactive",
+        "romper-web.service": "activating",
+    }
+
+
 def test_a_unit_that_never_settles_is_read_as_it_is(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

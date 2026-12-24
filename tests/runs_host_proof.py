@@ -2783,21 +2783,29 @@ def unit_snapshot(host: Host, label: str) -> dict[str, object]:
     `romper-usage.service` runs it for a second every five minutes, and a
     reading inside that second compared `activating` with `inactive` on a host
     nothing had changed. One still on its way when the wait ends is reported as
-    it is, and so is any other unit at once: a service that keeps ending and
-    starting is `active` now and then, and waiting for that would hide it."""
+    it is. Every other unit keeps its first reading: a service that keeps
+    ending and starting is `active` now and then, and a second reading of it
+    would hide that."""
     units = unit_digests(host, f"{label}-units")
+    loaded = unit_states(host, f"{label}-unit-states")
+    states = {name: state for name, state in loaded.items() if name in units}
+    timed = {
+        name
+        for name in states
+        if name.endswith(".service")
+        and f"{name.removesuffix('.service')}.timer" in units
+    }
     deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
-    while True:
-        loaded = unit_states(host, f"{label}-unit-states")
-        states = {name: state for name, state in loaded.items() if name in units}
-        moving = any(
-            state in UNSETTLED_STATES
-            and f"{name.removesuffix('.service')}.timer" in units
-            for name, state in states.items()
-        )
-        if not moving or time.monotonic() >= deadline:
-            return {"units": units, "unit_states": states}
+    while (
+        moving := {name for name in timed if states.get(name) in UNSETTLED_STATES}
+    ) and time.monotonic() < deadline:
         time.sleep(1)
+        loaded = unit_states(host, f"{label}-unit-states")
+        for name in moving:
+            del states[name]
+            if name in loaded:
+                states[name] = loaded[name]
+    return {"units": units, "unit_states": states}
 
 
 def unit_states(host: Host, label: str) -> dict[str, str]:

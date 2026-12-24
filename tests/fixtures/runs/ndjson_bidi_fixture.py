@@ -34,6 +34,16 @@ def main():
     signal.signal(signal.SIGINT, interrupted)
     prompt = record(json.loads(sys.stdin.readline()))
     emit("session", id="ndjson-bidi-session")
+    if prompt == "finish before reading":
+        # More than a pipe holds, so romper is still writing when this turn ends.
+        select.select([sys.stdin], [], [], 40)
+        emit("done", outcome="completed")
+        time.sleep(0.5)
+        record(json.loads(sys.stdin.readline()))
+        emit("session", id="ndjson-bidi-session")
+        emit("message", text="second answer")
+        emit("done", outcome="completed")
+        return
     if prompt == "report a failure":
         Path("failed.txt").write_text("FAILED\n")
         emit("done", outcome="failed")
