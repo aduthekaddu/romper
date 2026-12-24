@@ -779,10 +779,7 @@ def _run_artifacts(args: argparse.Namespace, layout: RunsLayout) -> int:
         if os.path.lexists(target):
             raise RunError("invalid_request", f"{target} is already there")
     written: list[str] = []
-    for one in entries:
-        assert isinstance(one, dict)
-        if one["state"] != artifacts.STATE_COMPLETE:
-            continue
+    for one in finished:
         fetched = operations.read_artifact_file(
             layout,
             run_id=args.run_id,
@@ -1017,7 +1014,12 @@ def run(args: argparse.Namespace) -> int:
             credentials.check_agent(args.agent)
             layout = _open_layout(args)
             target = None
-            if args.agent != CODEX_WORKER:
+            # A stored credential can be read and cleared whatever the settings
+            # say: an agent taken out of them leaves its credential behind.
+            kept = args.operation in ("status", "clear") and (
+                credentials.read_credential(layout, args.agent).generation > 0
+            )
+            if args.agent != CODEX_WORKER and not kept:
                 if args.operation == "login":
                     raise RunError(
                         "invalid_credential", "device login is only available for Codex"
