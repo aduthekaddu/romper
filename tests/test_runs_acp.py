@@ -12,13 +12,21 @@ from romper.runs.adapters import Interrupt, acp
 from romper.runs.transitions import Control, TurnOutcome
 
 
-def _one_turn(monkeypatch, *, reply_at: int, reason: object, on_started: Mock):
+def _one_turn(
+    monkeypatch,
+    *,
+    reply_at: int,
+    reason: object,
+    on_started: Mock,
+    before_the_session: tuple[dict[str, object], ...] = (),
+):
     """One turn with a 60 s timeout whose peer ends it at `reply_at`. Answers
     how the turn ended, and when."""
     clock = 0.0
     replies = deque(
         [
             (0, {"id": 1, "result": {"protocolVersion": 1}}),
+            *((0, frame) for frame in before_the_session),
             (0, {"id": 2, "result": {"sessionId": "test-session"}}),
             (reply_at, {"id": 3, "result": {"stopReason": reason}}),
         ]
@@ -95,5 +103,48 @@ def test_an_acp_stop_reason_the_protocol_does_not_name_fails_the_turn(
     the timeout and never said its worker broke the protocol (3E-Z-2)."""
     with pytest.raises(RunError) as refused:
         _one_turn(monkeypatch, reply_at=reply_at, reason="done", on_started=Mock())
+
+    assert refused.value.code == "worker_protocol_error"
+
+
+def _commands_of(session: object) -> dict[str, object]:
+    return {
+        "method": "session/update",
+        "params": {
+            "sessionId": session,
+            "update": {"sessionUpdate": "available_commands_update"},
+        },
+    }
+
+
+def test_acp_takes_an_update_of_a_session_its_reply_has_not_named_yet(monkeypatch):
+    """Grok lists a new session's commands before it answers `session/new`.
+    romper took that for another session's update, and every signed-in Grok run
+    failed before its prompt was sent (3E-OO-1)."""
+    outcome, _ = _one_turn(
+        monkeypatch,
+        reply_at=1,
+        reason="end_turn",
+        on_started=Mock(),
+        before_the_session=(_commands_of("test-session"),) * 2,
+    )
+
+    assert outcome is TurnOutcome.COMPLETED
+
+
+@pytest.mark.parametrize(
+    "named",
+    [("other-session",), ("test-session", "other-session"), (None,), (7,)],
+    ids=["other", "two", "none", "number"],
+)
+def test_acp_refuses_an_early_update_of_another_session(monkeypatch, named):
+    with pytest.raises(RunError) as refused:
+        _one_turn(
+            monkeypatch,
+            reply_at=1,
+            reason="end_turn",
+            on_started=Mock(),
+            before_the_session=tuple(_commands_of(session) for session in named),
+        )
 
     assert refused.value.code == "worker_protocol_error"

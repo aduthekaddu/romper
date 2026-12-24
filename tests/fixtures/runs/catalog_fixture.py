@@ -50,6 +50,25 @@ def acp(row):
     rpc(initialize, protocolVersion=1)
     new = json.loads(sys.stdin.readline())
     assert new["method"] == "session/new"
+    if row == "grok":
+        # Measured with a signed-in Grok 1.0.62: it speaks of the session
+        # before its reply names it.
+        emit(
+            jsonrpc="2.0",
+            method="_x.ai/session/setup",
+            params={"sessionId": SESSION, "phase": "start"},
+        )
+        emit(
+            jsonrpc="2.0",
+            method="session/update",
+            params={
+                "sessionId": SESSION,
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [],
+                },
+            },
+        )
     rpc(new, sessionId=SESSION)
     prompt = json.loads(sys.stdin.readline())
     assert prompt["method"] == "session/prompt"
