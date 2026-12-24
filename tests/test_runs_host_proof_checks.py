@@ -864,6 +864,70 @@ def test_the_not_ready_refusal_never_asks_for_a_run_that_could_start(
     )
 
 
+def test_a_refusal_need_not_repeat_a_reason_of_the_way_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The way out may read well by the time `create` is asked, and its refusal
+    then names only what still stands (3E-X-4)."""
+    listed = every_row()
+    listed["agents"].append(
+        {
+            **AGENT_ROW,
+            "agent": "grok",
+            "status": "not_ready",
+            "reasons": ["credential_missing", "egress_stale"],
+        }
+    )
+    monkeypatch.setattr("runs_host_proof.tailnet_name", lambda *_: TAILNET_HOST)
+    monkeypatch.setattr("runs_host_proof.status_without_bearer", lambda *_: "401")
+    host = AnsweringHost(
+        tmp_path / "out",
+        {
+            "3e-agents-cli": cli_answer(listed),
+            "3e-hostname": "proof-host",
+            "3e-create-not-ready": cli_answer(
+                {"error": "agent_not_ready", "reasons": ["credential_missing"]}, 1
+            ),
+        },
+    )
+    proof = Proof(host)
+
+    check_3e_discovery(proof, {})
+
+    verdicts = {name: verdict for name, verdict, _ in proof.results}
+    assert verdicts["5: create refuses a not-ready agent and names its reasons"] == (
+        PASS
+    )
+
+
+def test_the_bytes_of_a_signed_request_go_when_their_digest_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bytes are a private recording, so they go however the shell that
+    fetched them ends (3E-X-5)."""
+    work, tools = tmp_path / "work", tmp_path / "bin"
+    work.mkdir()
+    tools.mkdir()
+    for name, script in (
+        (
+            "curl",
+            'for word; do [ "$last" = -o ] && printf x > "$word"; last=$word; done\n',
+        ),
+        ("sha256sum", "exit 1\n"),
+    ):
+        (tools / name).write_text(f"#!/bin/sh\n{script}", encoding="utf-8")
+        (tools / name).chmod(0o755)
+    token = tmp_path / "token"
+    token.write_text("synthetic\n", encoding="utf-8")
+    monkeypatch.setenv("TMPDIR", str(work))
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+
+    with pytest.raises(HostError):
+        digest_with_bearer(LocalHost(tmp_path / "out"), "bytes", str(token), "/x")
+
+    assert list(work.iterdir()) == []
+
+
 @pytest.mark.parametrize(("code", "verdict"), [(errno.ENOENT, PASS), (errno.EIO, FAIL)])
 def test_an_artifacts_directory_that_cannot_be_read_is_not_an_absent_one(
     code: int, verdict: str, tmp_path: Path
@@ -3491,6 +3555,7 @@ class AdapterHost(Host):
         *,
         steers: list[dict[str, object]],
         late: str | None = None,
+        ended: str = "completed",
         changed: str = "ROMPER_PROOF.txt",
         usage: list[list[dict[str, object]]] | None = None,
     ) -> None:
@@ -3500,6 +3565,7 @@ class AdapterHost(Host):
         # What the service answers a steer or an interrupt when the turn has
         # ended since the step last read it, and what the first turn changed.
         self.late = late
+        self.ended = ended
         self.changed = changed
         # What the ledger holds, one read at a time.
         self.usage = usage or [[]]
@@ -3554,10 +3620,10 @@ class AdapterHost(Host):
                 return cli_answer({"run_id": "real-2", "error": "no_active_turn"}, 1)
             return cli_answer({"run_id": "real-2", "steer": 1})
         if label == "3e-real-interrupted-codex":
-            ended = "interrupted" if self.late is None else "completed"
+            ended = "interrupted" if self.late is None else self.ended
             return cli_answer({"state": ended})
         if label == "3e-real-steered-codex":
-            return cli_answer({"state": "completed"})
+            return cli_answer({"state": self.ended})
         if label == "3e-real-steers-codex":
             return json.dumps(self.steers)
         if label == "3e-real-turns-codex":
@@ -3747,6 +3813,30 @@ def test_a_steer_the_turn_s_end_rejected_proves_nothing(
         codex_listed("turn"), late="steer_rejected", steers=[rejected]
     )
     assert verdicts["4: codex answers a steer or an interrupt"] == verdict
+
+
+@pytest.mark.parametrize(
+    ("steer", "answers"),
+    [
+        ("turn", {"late": "run_not_active"}),
+        ("none", {"late": "no_active_turn"}),
+        (
+            "turn",
+            {
+                "late": "steer_rejected",
+                "steers": [{**steer_row("rejected"), "reason": "turn_ended"}],
+            },
+        ),
+    ],
+)
+def test_a_turn_that_failed_before_its_steer_fails_the_claim(
+    one_adapter, steer: str, answers: dict[str, object]
+) -> None:
+    """The turn was over first here as well, because the adapter failed it.
+    That is the adapter's failure and not a turn too fast to steer
+    (3E-X-3)."""
+    verdicts = one_adapter(codex_listed(steer), ended="failed", **answers)
+    assert verdicts["4: codex answers a steer or an interrupt"] == FAIL
 
 
 def test_the_usage_claim_waits_for_the_outbox(one_adapter) -> None:
