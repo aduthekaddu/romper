@@ -39,6 +39,11 @@ def inspect_worker(pid, prompt_file):
 def main():
     prompt_file, session = sys.argv[1:3]
     prompt = Path(prompt_file).read_bytes()
+    if prompt == b"silent":
+        # A worker that did some work and never wrote a frame.
+        Path("silent.txt").write_text("SILENT\n")
+        time.sleep(60)
+        return
     if prompt != b"late session":
         emit(
             "session",

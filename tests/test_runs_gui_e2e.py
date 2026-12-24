@@ -1022,6 +1022,41 @@ def test_a_display_stop_that_hangs_spends_only_what_its_pass_has_left(
     assert _row(runs, run_id) == (1, None, None)
 
 
+def test_orphan_displays_that_will_not_stop_hold_a_start_for_one_pass(
+    host_displays, monkeypatch
+) -> None:
+    """The pass over the displays no run names is bounded as a whole.
+
+    It runs before a start serves and before the claim loop claims, and a stop
+    given its usual two minutes for each display kept every run of the host
+    waiting that long for each one. What the pass does not reach stays for the
+    next start, as a display that would not stop does (3E-V-2)."""
+    from romper.runs import daemon
+
+    layout, runs, manager, _ = host_displays
+    systemd = manager.runner
+    for _ in range(3):
+        manager.start_reserved(manager.reserve(kind=display_module.RUN_KIND))
+    monkeypatch.setattr(daemon, "WORKER_PROOF_PASS_SECONDS", 0.5)
+
+    def hangs(argv, **kwargs):
+        if argv[:2] == ["systemctl", "stop"]:
+            time.sleep(min(kwargs["timeout"], 2.0))
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return systemd(argv, **kwargs)
+
+    manager.runner = hangs
+    started = time.monotonic()
+    daemon.recover(layout, runs, RunsAudit(layout))
+    took = time.monotonic() - started
+    assert took < 2.0, f"the start waited {took:.1f} s on a 0.5 s pass"
+    assert len(manager.records(display_module.RUN_KIND)) == 3
+
+    manager.runner = systemd
+    daemon.recover(layout, runs, RunsAudit(layout))
+    assert manager.records(display_module.RUN_KIND) == []
+
+
 @pytest.fixture
 def failed_launch(tmp_path, monkeypatch):
     """A claimed host run with a screen, and a call that drives it to a launch
