@@ -3444,6 +3444,11 @@ def check_3e_concurrency(
             "6: three runs at once leave the global limit full and one queued",
             *burst_verdict(states, GLOBAL_CONCURRENCY, waiting),
         )
+        # A run fills its slot from the claim, while its worker has no store
+        # and no scope yet, and a run stopped that early never gets a scope.
+        for index, run in enumerate(held):
+            if states.get(run) in SLOT_STATES:
+                wait_held(host, f"3e-burst-held-{index}", run)
         workspaces = {}
         for run in [run for run, state in states.items() if state in SLOT_STATES]:
             store = owners(
