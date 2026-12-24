@@ -126,4 +126,16 @@ jobs:
           # AppArmor profile grants user namespaces to.
           test -x /usr/bin/slirp4netns
           echo "ROMPER_REQUIRE_EGRESS=1" >> "$GITHUB_ENV"
+      # The screen and recorder tests start a real X server, record it, and
+      # read the file back. These are the packages a romper host installs for
+      # that. A tool that is missing afterwards fails here, because the tests
+      # that need it would skip and leave the run green.
+      - name: Install the screen and recorder tools
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg x11-utils xauth xvfb
+          for tool in Xvfb ffmpeg ffprobe xauth xdpyinfo; do
+            command -v "$tool"
+          done
       - run: make check

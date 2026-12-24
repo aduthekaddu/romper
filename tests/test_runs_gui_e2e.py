@@ -1463,6 +1463,16 @@ def _lease(screen: Screen) -> DisplayLease:
     )
 
 
+@pytest.fixture
+def xdpyinfo() -> str:
+    """The client these tests ask a display with. The sandbox has the host's
+    `/usr`, so the host has to have it."""
+    path = "/usr/bin/xdpyinfo"
+    if not Path(path).is_file():
+        pytest.skip(f"this machine has no {path}")
+    return path
+
+
 @pytest.fixture(scope="session")
 def bwrap() -> Path:
     """The sandbox binary these tests run a worker inside, read through the
@@ -1475,11 +1485,11 @@ def bwrap() -> Path:
     return Path(os.environ[SANDBOX_BINARY_ENV])
 
 
-def test_gui_worker_connects_to_its_own_display(bwrap, screen) -> None:
+def test_gui_worker_connects_to_its_own_display(bwrap, screen, xdpyinfo) -> None:
     mine = screen()
     lease = _lease(mine)
     try:
-        result = _in_sandbox(bwrap, lease, ["/usr/bin/xdpyinfo"])
+        result = _in_sandbox(bwrap, lease, [xdpyinfo])
     finally:
         lease.close()
     assert result.returncode == 0, result.stderr
@@ -1487,12 +1497,14 @@ def test_gui_worker_connects_to_its_own_display(bwrap, screen) -> None:
     assert f":{mine.number}" in result.stdout
 
 
-def test_gui_worker_cannot_reach_a_sibling_display(bwrap, screen, request) -> None:
+def test_gui_worker_cannot_reach_a_sibling_display(
+    bwrap, screen, xdpyinfo, request
+) -> None:
     mine = screen()
     sibling = screen()
     lease = _lease(mine)
     request.addfinalizer(lease.close)
-    control = _in_sandbox(bwrap, lease, ["/usr/bin/xdpyinfo"])
+    control = _in_sandbox(bwrap, lease, [xdpyinfo])
     assert control.returncode == 0, control.stderr
 
     # The worker's own `/tmp` is a fresh tmpfs holding exactly one socket, so
@@ -1508,7 +1520,7 @@ def test_gui_worker_cannot_reach_a_sibling_display(bwrap, screen, request) -> No
     through_path = _in_sandbox(
         bwrap,
         lease,
-        ["/usr/bin/xdpyinfo", "-display", f":{sibling.number}"],
+        [xdpyinfo, "-display", f":{sibling.number}"],
     )
     assert through_path.returncode != 0
     assert "unable to open display" in through_path.stderr
@@ -1528,4 +1540,4 @@ def test_gui_worker_cannot_reach_a_sibling_display(bwrap, screen, request) -> No
     assert abstract.stdout.strip() == str(errno.ECONNREFUSED), abstract.stdout
     # The control runs last as well, so a sandbox that could reach nothing at
     # all cannot pass for isolation.
-    assert _in_sandbox(bwrap, lease, ["/usr/bin/xdpyinfo"]).returncode == 0
+    assert _in_sandbox(bwrap, lease, [xdpyinfo]).returncode == 0

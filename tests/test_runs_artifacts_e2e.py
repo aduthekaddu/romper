@@ -740,7 +740,7 @@ class EndedUnitRecorder(StuckRecorder):
 
 
 def test_a_recorder_whose_cgroup_still_holds_a_process_keeps_its_claim(
-    gui_store, monkeypatch
+    capture_tools, gui_store, monkeypatch
 ) -> None:
     """A unit systemd calls ended is not a recorder proved gone.
 
@@ -787,7 +787,7 @@ def test_a_recorder_whose_cgroup_still_holds_a_process_keeps_its_claim(
 
 
 def test_a_recorder_on_a_host_whose_slice_cannot_be_read_keeps_its_claim(
-    gui_store, monkeypatch
+    capture_tools, gui_store, monkeypatch
 ) -> None:
     """A cgroup that is not there means the recorder is gone only where its
     slice is. With no cgroup v2 `system.slice` to look in, nothing was read."""
