@@ -854,7 +854,7 @@ def test_recorders_that_will_not_stop_are_not_waited_for_one_by_one(
         )
     took = time.monotonic() - began
 
-    assert took < 4.0, f"the pass waited {took:.1f} s on a 0.5 s budget"
+    assert took < 2.5, f"the pass waited {took:.1f} s on a 0.5 s budget"
     rows = _artifact_rows(runs, run_id)
     assert [row["recorder"] for row in rows] == ["running"] * 3
     settled = artifacts.STATE_RECORDING if by == "a start" else artifacts.STATE_FAILED
