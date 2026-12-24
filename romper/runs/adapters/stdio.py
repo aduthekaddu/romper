@@ -28,6 +28,10 @@ class WorkerExited(RunError):
     pass
 
 
+class WorkerInputClosed(RunError):
+    pass
+
+
 class FrameReader:
     def __init__(
         self,
@@ -156,6 +160,10 @@ class FrameWriter:
                 self._written += os.write(self._fd, memoryview(data)[self._written :])
             except BlockingIOError:
                 pass
+            except BrokenPipeError:
+                raise WorkerInputClosed(
+                    "worker_failed", "worker closed its input"
+                ) from None
             except OSError:
                 raise RunError("worker_failed", "failed writing to worker") from None
             if self._written < len(data):

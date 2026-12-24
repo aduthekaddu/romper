@@ -30,6 +30,7 @@ from romper.runs.adapters.stdio import (
     FrameReader,
     FrameWriter,
     WorkerExited,
+    WorkerInputClosed,
     _close_stream,
     _reap_process_group,
 )
@@ -199,12 +200,20 @@ class NdjsonSession:
         cancel_outcome = TurnOutcome.INTERRUPTED
         writer = self.writer
         shape = frames.input
+        prompt_taken = False
         if writer is not None:
             assert shape is not None
-            writer.send(_user_frame(shape, prompt))
+
+            def on_prompt() -> None:
+                nonlocal prompt_taken
+                prompt_taken = True
+
+            writer.send(_user_frame(shape, prompt), on_prompt)
 
         outcome: TurnOutcome | None = None
-        input_open = True
+        # Whether a steer may still be sent. The first result ends that, and the
+        # stream is closed once the worker has what was already on its way.
+        input_open = writer is not None
         exit_deadline: float | None = None
         usage_mapper = (
             frames.usage_mapper()
@@ -214,14 +223,36 @@ class NdjsonSession:
         terminal_outcomes = dict(frames.outcomes)
         event_map = {event.kind: event for event in frames.events}
 
+        def write_input(
+            data: bytes = b"", on_written: Callable[[], None] | None = None
+        ) -> None:
+            nonlocal input_open
+            stdin = self.proc.stdin
+            if writer is None or stdin is None or stdin.closed:
+                return
+            try:
+                if data:
+                    writer.send(data, on_written)
+                else:
+                    writer.pump()
+            except WorkerInputClosed:
+                # A worker closes its input when it is about to finish. Once it
+                # has the prompt, its output and its exit settle the turn.
+                if not prompt_taken:
+                    raise
+                input_open = False
+                _close_stream(stdin)
+                return
+            if not input_open and not writer.pending_bytes:
+                _close_stream(stdin)
+
         def control_poll() -> bool:
             nonlocal cancel_deadline, cancel_outcome
             if should_abandon is not None and should_abandon():
                 raise WorkerAbandoned()
             if check_egress is not None:
                 check_egress()
-            if writer is not None and input_open:
-                writer.pump()
+            write_input()
             control, steer_seq = read_control()
             now = time.monotonic()
             if cancel_deadline is None and (
@@ -243,12 +274,11 @@ class NdjsonSession:
                 input_open
                 and steer_seq is not None
                 and claim_steer is not None
-                and writer is not None
                 and shape is not None
             ):
                 text = claim_steer(steer_seq)
                 if text is not None:
-                    writer.send(
+                    write_input(
                         _user_frame(shape, text), lambda: on_steer(steer_seq, None)
                     )
             return False
@@ -308,7 +338,7 @@ class NdjsonSession:
                         )
                     outcome = TurnOutcome(normalized)
                     input_open = False
-                    _close_stream(self.proc.stdin)
+                    write_input()
                     exit_deadline = time.monotonic() + SIGNAL_INTERRUPT_GRACE_SECONDS
                 event = event_map.get(kind)
                 if event is not None:
