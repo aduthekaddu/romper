@@ -8,6 +8,7 @@ worker reaches its own display, and the second proves the same worker reaches
 neither a sibling's socket nor its abstract address.
 """
 
+import contextlib
 import errno
 import json
 import os
@@ -885,17 +886,103 @@ def test_a_resumed_run_whose_worker_is_gone_starts_with_no_display_left(
     assert at_launch == [(run_id, (1, None, None), "inactive")]
 
 
-def test_a_turn_that_cannot_prove_its_worker_gone_keeps_its_display(
-    tmp_path, monkeypatch
-) -> None:
-    """A turn's own teardown holds the display by that same rule.
+def _refuse_first_stop(manager) -> list[list[str]]:
+    """Make the first `systemctl stop` fail, as a busy systemd does, and answer
+    the list that names it. The manager keeps the display's record then."""
+    units = manager.runner
+    refused: list[list[str]] = []
 
-    The teardown released the display on every way out of the turn, including
-    the ways that hold the run's slot because the drain proved nothing. So the
-    one rule is read in one place, `drain.proved`, for the slot and for the
-    screen: the display the turn kept is the display the next start's proof
-    pass releases.
-    """
+    def run(argv, **kwargs):
+        if argv[:2] == ["systemctl", "stop"] and not refused:
+            refused.append(list(argv))
+            return subprocess.CompletedProcess(argv, 1, "")
+        return units(argv, **kwargs)
+
+    manager.runner = run
+    return refused
+
+
+def test_a_resumed_run_waits_for_a_display_that_would_not_stop(
+    host_displays, monkeypatch
+) -> None:
+    """The pass that proves a worker gone frees its slot even when the display
+    it drew on will not stop, because no process can spend any more. The run
+    itself waits: the next pass asks for the stop again, and only a run whose
+    row names no display is claimed (3E-T-2)."""
+    from romper.runs import daemon, driver
+
+    layout, runs, manager, _ = host_displays
+    run_id, unit, scope = _resumed_gui_run(layout, runs, manager, live=True)
+    systemd = manager.runner
+    refused = _refuse_first_stop(manager)
+    daemon.recover(layout, runs, RunsAudit(layout))
+    assert runs.active_counts() == {"codex": 1}, "its worker is alive"
+    (scope / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+
+    _, loop = _claim_loop(layout, runs, monkeypatch)
+    monkeypatch.setattr(daemon, "WORKER_PROOF_SECONDS", 0.0)
+    at_launch = []
+
+    def drive(_layout, _repo, claim, **_kwargs) -> None:
+        at_launch.append((claim.run_id, _row(runs, run_id), systemd.units[unit]))
+
+    monkeypatch.setattr(driver, "drive_claimed_run", drive)
+    loop()
+
+    assert refused == [["systemctl", "stop", unit]]
+    assert at_launch == [(run_id, (1, None, None), "inactive")]
+
+
+def test_a_settled_run_s_display_is_asked_to_stop_again_by_the_next_pass(
+    host_displays,
+) -> None:
+    """A display whose own run could not stop it goes without a restart.
+
+    A settled run whose worker is gone holds no slot, so nothing but its row
+    asks for the stop again. Every pass reads that row and holds no slot for
+    it. A run whose own thread is still giving the display back is left to that
+    thread, which holds the worker lock until it has (3E-T-2)."""
+    from romper.runs import daemon, driver
+
+    layout, runs, manager, _ = host_displays
+    run_id = _claimed_gui_run(layout, runs)
+    record = manager.reserve(kind=display_module.RUN_KIND)
+    runs.record_display(run_id=run_id, display=78, generation=record.generation)
+    manager.start_reserved(record)
+    turn_id = runs.read_active_run(run_id).turn_id
+    run_dir_fd = layout.open_run_dir(run_id, create=True)
+    lock_fd = driver.take_worker_lock(layout, run_dir_fd)
+    driver.fail_run(runs, run_id, turn_id, "worker_failed", MonotonicClock())
+    systemd = manager.runner
+    refused = _refuse_first_stop(manager)
+
+    def one_pass() -> str:
+        daemon._release_proven_workers(
+            layout, runs, runs.read_daemon_work().held_workers, set()
+        )
+        assert runs.active_counts() == {}
+        return systemd.units[record.unit]
+
+    try:
+        assert one_pass() == "active"
+        assert refused == []
+    finally:
+        os.close(lock_fd)
+        os.close(run_dir_fd)
+
+    assert one_pass() == "active"
+    assert refused == [["systemctl", "stop", record.unit]]
+    assert _row(runs, run_id) == (1, 78, record.generation)
+
+    assert one_pass() == "inactive"
+    assert _row(runs, run_id) == (1, None, None)
+    assert runs.read_daemon_work().held_workers == []
+
+
+@pytest.fixture
+def failed_launch(tmp_path, monkeypatch):
+    """A claimed host run with a screen, and a call that drives it to a launch
+    that fails. The test sets how its drain and its release answer."""
     from test_runs_host_layout import BASE_REF, _seeded_repo
 
     from romper.runs import driver, launcher
@@ -904,13 +991,9 @@ def test_a_turn_that_cannot_prove_its_worker_gone_keeps_its_display(
     monkeypatch.setattr(driver, "display_manager", lambda: fake)
     monkeypatch.setattr(launcher, "check_worker_launch", lambda layout: None)
 
-    def refuse_drain(*args: object) -> str:
-        raise OSError("synthetic drain fault")
-
     def fail_launch(*args: object, **kwargs: object) -> None:
         raise RunError("worker_failed", "synthetic launch failure")
 
-    monkeypatch.setattr(driver, "drain_scope", refuse_drain)
     monkeypatch.setattr(launcher, "host_launch", fail_launch)
     root = _host_root(tmp_path)
     repo, base_sha = _seeded_repo(root)
@@ -939,7 +1022,7 @@ def test_a_turn_that_cannot_prove_its_worker_gone_keeps_its_display(
         claim = runs.claim_run(run_id)
         assert claim is not None
 
-        with pytest.raises(OSError):
+        def drive() -> None:
             driver.drive_claimed_run(
                 layout,
                 RepoConfig(slug="scratch", path=repo, base_ref=BASE_REF),
@@ -947,15 +1030,68 @@ def test_a_turn_that_cannot_prove_its_worker_gone_keeps_its_display(
                 gui=GuiConfig(enabled=True),
             )
 
-        assert runs.active_counts() == {"codex": 1}, "the slot is held"
-        # The display is still running and the row still names exactly it.
-        held = fake.records(display_module.RUN_KIND)
-        assert [session.display for session in held] == [":78"]
-        assert _row(runs, run_id) == (1, 78, held[0].generation)
-        assert ("stop", ":78") not in fake.calls
+        yield layout, runs, run_id, fake, drive
     finally:
         fake.close()
         layout.close()
+
+
+def test_a_turn_that_cannot_prove_its_worker_gone_keeps_its_display(
+    failed_launch, monkeypatch
+) -> None:
+    """A turn's own teardown holds the display by that same rule.
+
+    The teardown released the display on every way out of the turn, including
+    the ways that hold the run's slot because the drain proved nothing. So the
+    one rule is read in one place, `drain.proved`, for the slot and for the
+    screen: the display the turn kept is the display the next start's proof
+    pass releases.
+    """
+    from romper.runs import driver
+
+    _, runs, run_id, fake, drive = failed_launch
+
+    def refuse_drain(*args: object) -> str:
+        raise OSError("synthetic drain fault")
+
+    monkeypatch.setattr(driver, "drain_scope", refuse_drain)
+    with pytest.raises(OSError):
+        drive()
+
+    assert runs.active_counts() == {"codex": 1}, "the slot is held"
+    # The display is still running and the row still names exactly it.
+    held = fake.records(display_module.RUN_KIND)
+    assert [session.display for session in held] == [":78"]
+    assert _row(runs, run_id) == (1, 78, held[0].generation)
+    assert ("stop", ":78") not in fake.calls
+
+
+def test_a_display_release_that_fails_keeps_no_file_of_the_run_open(
+    failed_launch, monkeypatch
+) -> None:
+    """A store that refuses the release leaves the row naming the display, and
+    nothing else of the turn behind. The turn's worker lock was closed only
+    after a release that worked, so one refused write kept that lock in the
+    daemon and every later resume of the run failed as if a worker still held
+    it, until the daemon restarted (3E-T-3)."""
+    from romper.runs import driver
+
+    layout, _, run_id, _, drive = failed_launch
+
+    def refuse_release(*args: object, **kwargs: object) -> bool:
+        raise RunError("store_unavailable", "synthetic store fault")
+
+    monkeypatch.setattr(driver, "drain_scope", lambda *args: None)
+    monkeypatch.setattr(driver, "release_display", refuse_release)
+    with pytest.raises(RunError, match="synthetic store fault"):
+        drive()
+
+    left_open = []
+    for fd in Path("/proc/self/fd").iterdir():
+        with contextlib.suppress(OSError):
+            left_open.append(os.readlink(fd))
+    run_dir = str(layout.run_dir(run_id))
+    assert [name for name in left_open if name.startswith(run_dir)] == []
 
 
 @pytest.mark.parametrize("fault", ["scope", "lock"])
@@ -1014,16 +1150,7 @@ def test_a_display_its_settle_could_not_stop_is_released_at_the_same_start(
     layout, runs, manager, audit_log = host_displays
     run_id = _claimed_gui_run(layout, runs)
     _killed_inside_acquire(layout, runs, run_id, manager, "start_reserved")
-    units = manager.runner
-    refused: list[list[str]] = []
-
-    def first_stop_fails(argv, **kwargs):
-        if argv[:2] == ["systemctl", "stop"] and not refused:
-            refused.append(list(argv))
-            return subprocess.CompletedProcess(argv, 1, "")
-        return units(argv, **kwargs)
-
-    manager.runner = first_stop_fails
+    refused = _refuse_first_stop(manager)
     daemon.recover(layout, runs, RunsAudit(layout))
 
     unit = display_module.display_unit(":78", display_module.RUN_KIND)
