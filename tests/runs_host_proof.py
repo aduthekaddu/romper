@@ -1633,6 +1633,8 @@ def agent_rows_verdict(
 
 # The reason of a handshake that was refused, which `create` never asks for.
 HANDSHAKE_FAILED = "handshake_failed"
+# The reasons a way out that read badly gives, and may not give a second later.
+EGRESS_REASONS = frozenset({"egress_unavailable", "egress_stale"})
 
 
 def _refused_by_create(row: dict[str, object]) -> list[str]:
@@ -3040,12 +3042,14 @@ def digest_with_bearer(
 
 
 def exported_digest(host: Host, run_id: str, name: str) -> str:
-    """The digest of one recording as `run artifacts --out` copies it."""
+    """The digest of one recording as `run artifacts --out` copies it. The copy
+    is private to the run, so it goes when the shell ends, however it ends."""
     return host.sh(
         "3e-artifact-copy",
-        f"work=$(mktemp -d) && {ROMPER} run artifacts {shlex.quote(run_id)} "
-        f'--out "$work" >/dev/null && sha256sum "$work"/{shlex.quote(name)} '
-        '| cut -d" " -f1 && rm -rf "$work"\n',
+        "work=$(mktemp -d)\n"
+        "trap 'rm -rf \"$work\"' EXIT\n"
+        f'{ROMPER} run artifacts {shlex.quote(run_id)} --out "$work" >/dev/null\n'
+        f'sha256sum "$work"/{shlex.quote(name)} | cut -d" " -f1\n',
     ).strip()
 
 
@@ -3446,7 +3450,7 @@ def check_3e_setup(proof: Proof, accounts: dict[str, int]) -> None:
     found = {
         path: info
         for path, info in owners(host, "3e-artifact-dirs", directories).items()
-        if "missing" not in info
+        if info.get("missing") != errno.ENOENT
     }
     proof.check(
         "2: every artifacts directory is root's own at mode 0700",
@@ -3518,7 +3522,7 @@ def check_3e_discovery(proof: Proof, tokens: dict[str, str]) -> object:
         for row in rows
         if isinstance(row, dict)
         and row.get("status") == "not_ready"
-        and _refused_by_create(row)
+        and set(_refused_by_create(row)) - EGRESS_REASONS
     ]
     if not waiting:
         proof.blocked(
@@ -4326,10 +4330,13 @@ for sub in {subcommands}; do
   printf '\\n--- %s %s --help\\n' {command} "$sub"
   {command} "$sub" --help 2>&1 | head -60 || true
 done
-printf '\\n{marker}%s\\n' "$({command} --version 2>&1 | head -1)"
+shown=$({command} --version 2>&1) || shown=
+printf '\\n{marker}%s\\n' "${{shown%%$'\\n'*}}"
 """
 # The line the measurement ends with, which is the one claim this proof reads
-# out of it rather than keeping for a person.
+# out of it rather than keeping for a person. It is empty when the program
+# failed: the shell's own words about a file it cannot run hold that file's
+# path, and a path may hold the version.
 VERSION_MARKER = "romper-measured-version="
 # The prompt a real turn gets. It asks for one small file, so the diff the
 # snapshot store answers with is one a reader can check at a glance.
@@ -4372,25 +4379,26 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
         for name in claims:
             proof.blocked(name, reason or "adapter_absent")
         return
-    pin = catalog_pin(key)
-    measured = host.sh(
-        f"3e-measure-{key}",
-        MEASURE.format(
-            command=shlex.quote(measured_program(key, pin)),
-            subcommands=" ".join(shlex.quote(name) for name in CLI_SUBCOMMANDS),
-            marker=VERSION_MARKER,
-        ),
-    )
-    shown = measured_version(measured)
-    if not shown:
-        for name in claims:
-            proof.blocked(name, "the CLI printed no version: it is not installed")
-        return
     if row.get("version") is None:
         # The row names no version when `[runs.agents]` pins a binary by its
-        # digest, and then a run executes that one and not the one on the PATH.
+        # digest. A run executes that one, and readiness checked no other, so
+        # nothing here runs the one setup installed.
         proof.blocked(claims[0], "the host's config names a binary of its own")
     else:
+        pin = catalog_pin(key)
+        measured = host.sh(
+            f"3e-measure-{key}",
+            MEASURE.format(
+                command=shlex.quote(measured_program(key, pin)),
+                subcommands=" ".join(shlex.quote(name) for name in CLI_SUBCOMMANDS),
+                marker=VERSION_MARKER,
+            ),
+        )
+        shown = measured_version(measured)
+        if not shown:
+            for name in claims:
+                proof.blocked(name, "the CLI printed no version: it did not run")
+            return
         proof.check(claims[0], *version_verdict(shown, pin.get("version", "")))
 
     code, created = create_run(
