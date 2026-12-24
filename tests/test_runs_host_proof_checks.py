@@ -3587,6 +3587,21 @@ def test_a_turn_that_ended_before_its_steer_proves_nothing(
     assert verdicts["4: codex answers a steer or an interrupt"] == verdict
 
 
+@pytest.mark.parametrize(
+    ("reason", "verdict"), [("turn_ended", BLOCKED), ("worker_refused", FAIL)]
+)
+def test_a_steer_the_turn_s_end_rejected_proves_nothing(
+    one_adapter, reason: str, verdict: str
+) -> None:
+    """The same turn, ended after the service took the steer and before the
+    worker got it. A steer the worker itself refused is a failure (3E-V-12)."""
+    rejected = {**steer_row("rejected"), "reason": reason}
+    verdicts = one_adapter(
+        codex_listed("turn"), late="steer_rejected", steers=[rejected]
+    )
+    assert verdicts["4: codex answers a steer or an interrupt"] == verdict
+
+
 def test_the_usage_claim_waits_for_the_outbox(one_adapter) -> None:
     """The daemon delivers a turn's usage after the turn has settled, and later
     still when another writer holds the ledger (3E-V-13)."""
