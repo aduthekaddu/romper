@@ -846,7 +846,8 @@ def recover(
     unit stop, and the row holding it outlives the run that made it, so no run
     state can say whether the stop is still owed. Each run's own settle asks
     again for its own rows, because a shutdown and a dropped thread settle
-    runs with no pass in front of them.
+    runs with no pass in front of them. A recording whose run settled and left
+    it unfinished is failed here, because no settle of a run reads it again.
 
     A stop that arrives during the pass ends the settles, so the stop's own
     budget starts without waiting for runs this daemon will never serve. The
@@ -863,6 +864,7 @@ def recover(
     if live_workers is not None:
         runs.hold_live_workers(live_workers)
     artifacts.release_held_recorders(runs)
+    artifacts.settle_outlived(runs, clock=driver.MonotonicClock())
     for run in runs.active_runs():
         if shutdown is not None and shutdown.requested:
             break

@@ -497,6 +497,31 @@ def settle_recorded(runs: RunStore, run, *, clock) -> None:
         )
 
 
+def settle_outlived(runs: RunStore, *, clock) -> None:
+    """Fail every recording whose run has settled and left it unfinished.
+
+    The recorder's stop, the artifact and the run are three writes. A store
+    that refused only the second leaves a settled run with a row that still
+    says `recording`, and nothing that reads active runs or recorder claims
+    finds it again. A start asks here. The run's log has ended, so the row
+    changes and no event follows the run's last one. A write that is refused
+    again leaves the row for the next start.
+    """
+    for row in runs.outlived_recordings():
+        try:
+            runs.settle_artifact(
+                run_id=row.run_id,
+                artifact_id=row.artifact_id,
+                state=STATE_FAILED,
+                size=None,
+                sha256=None,
+                reason=DAEMON_RESTARTED,
+                finished_at=clock.now(),
+            )
+        except (OSError, RunError, sqlite3.Error):
+            continue
+
+
 def release_held_recorders(runs: RunStore) -> None:
     """Ask again for every recorder stop an artifact row still claims.
 
@@ -650,9 +675,9 @@ def _settle_row(
             ),
         )
     except (OSError, ValueError, RunError, sqlite3.Error):
-        # A store that refused this write leaves the row `recording`, which is
-        # what the next daemon's recovery settles. The turn's own settle must
-        # not fail for it.
+        # A store that refused this write leaves the row `recording`, which the
+        # next start settles, with its run or in `settle_outlived`. The turn's
+        # own settle must not fail for it.
         return
 
 
@@ -686,6 +711,7 @@ __all__ = [
     "recorder_units",
     "release_held_recorders",
     "settle",
+    "settle_outlived",
     "settle_recorded",
     "start",
 ]
