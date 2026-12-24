@@ -564,7 +564,7 @@ def _release_proven_display(
         deadline=deadline,
     ):
         return True
-    if driver.display_record_reads(held.display):
+    if not driver.display_record_broken(held.display):
         return False
     return runs.clear_display(
         run_id=held.run_id,

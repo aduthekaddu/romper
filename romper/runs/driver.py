@@ -5,6 +5,7 @@ snapshot and the settle through their modules, so a test can patch one
 attribute for each.
 """
 
+import errno
 import fcntl
 import os
 import stat
@@ -248,14 +249,17 @@ def _stop_display(
         return False
 
 
-def display_record_reads(number: int) -> bool:
-    """Whether this host can read what this display's record says, which is
-    what any stop of it is decided by. A display with no record reads."""
+def display_record_broken(number: int) -> bool:
+    """Whether what lies at this display's record can never decide a stop: it
+    is a link, or it holds no session. A read that failed for another reason
+    may work the next time, so it says nothing about the record."""
     try:
         display_manager().record(f":{number}")
-    except (OSError, ValueError):
-        return False
-    return True
+    except ValueError:
+        return True
+    except OSError as error:
+        return error.errno == errno.ELOOP
+    return False
 
 
 def _wait_for_display(socket_path: Path, authority: Path) -> None:
