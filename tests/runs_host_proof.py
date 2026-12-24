@@ -60,6 +60,7 @@ without those targets fails the count this file holds.
 """
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -2354,6 +2355,16 @@ rows = conn.execute(
 print(json.dumps([dict(row) for row in rows]))
 """
 
+HELD_RECORDERS = """
+import json, sqlite3
+uri = "file:{db}?mode=ro"
+conn = sqlite3.connect(uri, uri=True)
+rows = conn.execute(
+    "SELECT DISTINCT run_id FROM artifacts WHERE recorder = 'running'"
+).fetchall()
+print(json.dumps(sorted(row[0] for row in rows)))
+"""
+
 STEER_ROWS = """
 import json, sqlite3
 uri = "file:{db}?mode=ro"
@@ -2587,6 +2598,15 @@ def artifact_rows(host: Host, label: str, run_id: str) -> list[dict[str, object]
     )
     assert isinstance(answer, list)
     return [dict(row) for row in answer]
+
+
+def held_recorders(host: Host, label: str, mine: list[str]) -> list[str]:
+    """Which of this proof's own runs have a recorder the host has not seen
+    stop. The claim is on the artifact's row and outlives the run's settle, and
+    that recorder writes into the run's directory."""
+    answer = host.py(label, HELD_RECORDERS.format(db=f"{RUNS_DIR}/runs.sqlite3"))
+    assert isinstance(answer, list)
+    return [run for run in answer if run in mine]
 
 
 def steer_rows(host: Host, label: str, run_id: str) -> list[dict[str, object]]:
@@ -3204,11 +3224,13 @@ def finish_proof_runs(proof: Proof) -> None:
     there is no command that removes a run, and a settled row names no work.
 
     A run that would not stop keeps its directory, and so does a run whose row
-    still holds its worker. Either one can still be writing to that directory,
+    still holds its worker, one a client has resumed since, and one whose
+    recorder nothing proved gone. Each can still be writing to that directory,
     and a worker whose files are pulled out from under it is a second failure
     on top of the stop that did not take. The claim fails and names each
     directory it kept, so the person reading --out knows what is still on the
-    host and which run it belongs to.
+    host and which run it belongs to. A directory counts as removed only when
+    the host says the path is not there.
 
     This runs however the mode ends, so a step that raised leaves no worker
     on the host and no recording on its disk.
@@ -3234,11 +3256,12 @@ def finish_proof_runs(proof: Proof) -> None:
     # the read before the stops cannot show.
     try:
         settled = run_rows(host, "3e-cleanup-held")
+        recorders = held_recorders(host, "3e-cleanup-recorders", mine)
     except HostError as error:
         proof.check(name, False, f"the rows could not be read back: {error}")
         return
     held = held_workers(settled, mine)
-    keep = {*live, *held}
+    keep = {*live, *live_runs(settled, mine), *held, *recorders}
     kept = sorted(f"{RUNS_DIR}/{run}" for run in mine if run in keep)
     paths = [f"{RUNS_DIR}/{run}" for run in mine if run not in keep]
     if paths:
@@ -3249,13 +3272,14 @@ def finish_proof_runs(proof: Proof) -> None:
     left = sorted(
         path
         for path, info in owners(host, "3e-cleanup-left", paths).items()
-        if "missing" not in info
+        if info.get("missing") != errno.ENOENT
     )
     proof.check(
         name,
         not left and not kept,
         f"directories={len(paths)} left={left} kept_live={kept} "
-        f"worker_held={sorted(f'{RUNS_DIR}/{run}' for run in held)}",
+        f"worker_held={sorted(f'{RUNS_DIR}/{run}' for run in held)} "
+        f"recorder_held={recorders}",
     )
 
 
