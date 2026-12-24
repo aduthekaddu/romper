@@ -192,7 +192,7 @@ def test_generic_cli_refuses_a_digest_mismatch(unserved_runs_env):
 @pytest.mark.parametrize(
     ("ended_by", "ending"),
     [
-        ("a stop", ("stopped", None)),
+        ("a stop", ("stopped", "run_stopped")),
         ("the turn timeout", ("failed", "worker_timeout")),
     ],
 )

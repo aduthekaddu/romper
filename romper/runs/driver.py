@@ -302,6 +302,14 @@ def _check_display_owner(
     return socket_fd, authority_fd
 
 
+class LaunchStopped(Exception):
+    """A stop ended the wait for a worker that never took the turn.
+
+    No failure ended the launch, so the run settles as one stopped before its
+    worker was spawned does.
+    """
+
+
 class LaunchFailed(Exception):
     """A launch that failed before its worker accepted the turn's input.
 
@@ -518,8 +526,9 @@ def drive_turn(
     `parent_sha` is the revision this turn builds on: the run's base commit
     for its first turn, and the revision the last verified turn left for a
     later one. A failure before the worker accepts the input raises
-    `LaunchFailed`, because the turn never started; one after it settles the
-    turn `failed` with the checkout the worker left. Returns the state the
+    `LaunchFailed`, because the turn never started, and a stop that ended the
+    wait for it raises `LaunchStopped`; a failure after it settles the turn
+    `failed` with the checkout the worker left. Returns the state the
     settle left the run in: `starting` when another turn is queued behind
     this one.
 
@@ -729,11 +738,12 @@ def drive_turn(
             idle_timeout=None,
             turn_timeout=timeout_seconds,
         )
-        if not started:
-            # A stop or the timeout ended the wait for a worker that never took
-            # the turn. The store holds a launch and no turn to settle.
+        if started:
+            session.verify_exited()
+        elif outcome is not TurnOutcome.INTERRUPTED:
+            # The timeout ended the wait for a worker that never took the turn.
+            # The store holds a launch and no turn to settle.
             raise RunError("worker_timeout", "worker never took the turn")
-        session.verify_exited()
     except RunError as error:
         if not started:
             launch_error = error
@@ -770,6 +780,8 @@ def drive_turn(
         raise ScopeUndrained(undrained)
     if launch_error is not None:
         raise LaunchFailed(launch_error.code) from launch_error
+    if not started:
+        raise LaunchStopped
 
     counts = None if session is None else session.worker_counts()
     previous_revision = parent_sha if turn_seq > 1 else None
@@ -928,33 +940,45 @@ def drive_claimed_run(
                 if spec.requires_pin
                 else None
             )
-            settled = drive_turn(
-                layout,
-                runs,
-                run_dir_fd,
-                run_id=claim.run_id,
-                turn_id=claim.turn_id,
-                turn_seq=claim.turn_seq,
-                delivery=claim.delivery,
-                base_sha=claim.base_sha,
-                parent_sha=claim.revision_sha,
-                thread_id=claim.thread_id,
-                prompt=claim.prompt,
-                prompt_digest=claim.prompt_digest,
-                clock=clock,
-                lock_fd=lock_fd,
-                drain=drain,
-                spec=spec,
-                pin=pin,
-                settings=settings,
-                sandbox=sandbox,
-                egress_watch=egress_watch,
-                stopping=stopping,
-                stop_lock=stop_lock,
-                turn_timeout=turn_timeout,
-                screen=screen,
-                gui=gui,
-            )
+            try:
+                settled = drive_turn(
+                    layout,
+                    runs,
+                    run_dir_fd,
+                    run_id=claim.run_id,
+                    turn_id=claim.turn_id,
+                    turn_seq=claim.turn_seq,
+                    delivery=claim.delivery,
+                    base_sha=claim.base_sha,
+                    parent_sha=claim.revision_sha,
+                    thread_id=claim.thread_id,
+                    prompt=claim.prompt,
+                    prompt_digest=claim.prompt_digest,
+                    clock=clock,
+                    lock_fd=lock_fd,
+                    drain=drain,
+                    spec=spec,
+                    pin=pin,
+                    settings=settings,
+                    sandbox=sandbox,
+                    egress_watch=egress_watch,
+                    stopping=stopping,
+                    stop_lock=stop_lock,
+                    turn_timeout=turn_timeout,
+                    screen=screen,
+                    gui=gui,
+                )
+            except LaunchStopped:
+                abort_launch(
+                    layout,
+                    runs,
+                    run_dir_fd,
+                    claim=claim,
+                    clock=clock,
+                    stopping=stopping,
+                    stop_lock=stop_lock,
+                )
+                return
             if settled != RunState.STARTING:
                 return
             # The turn settled with another queued behind it, which launches
@@ -1108,7 +1132,7 @@ def abort_launch(
     stopping: Callable[[], bool] | None = None,
     stop_lock: AbstractContextManager[bool] | None = None,
 ) -> None:
-    """Settle a launch a stop ended before its worker was spawned, with a
+    """Settle a launch a stop ended before a worker took its turn, with a
     snapshot of the checkout it had marked ready. Like a turn's settle, it
     publishes and commits under the daemon's stop lock."""
     run_dir = layout.run_dir(claim.run_id)
