@@ -752,6 +752,30 @@ def test_a_recorder_whose_cgroup_still_holds_a_process_keeps_its_claim(
     assert _only_row(runs, run_id)["recorder"] == "stopped", "the cgroup emptied"
 
 
+def test_a_recorder_on_a_host_whose_slice_cannot_be_read_keeps_its_claim(
+    gui_store, monkeypatch
+) -> None:
+    """A cgroup that is not there means the recorder is gone only where its
+    slice is. With no cgroup v2 `system.slice` to look in, nothing was read."""
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    monkeypatch.setattr(artifacts, "recorder_units", EndedUnitRecorder)
+    _ready_workspace(layout, runs, env, run_id)
+    recording = _record_one(layout, runs, run_id, _lease(94, Path("/nonexistent")))
+    assert recording is not None
+    _write_playable(recording.path)
+    events = layout.cgroup_root / "system.slice" / "cgroup.events"
+    events.unlink()
+
+    artifacts.settle(runs, run_id=run_id, recording=recording, clock=MonotonicClock())
+
+    assert _only_row(runs, run_id)["recorder"] == "running"
+
+    events.write_text("populated 1\nfrozen 0\n")
+    artifacts.release_held_recorders(runs)
+    assert _only_row(runs, run_id)["recorder"] == "stopped"
+
+
 def test_a_claim_dropped_before_its_artifact_settled_asks_for_no_second_stop(
     recorder, gui_store
 ) -> None:
