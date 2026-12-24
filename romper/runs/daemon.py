@@ -866,11 +866,13 @@ def _settle_dropped(
 
     That thread is the run's only writer, so a run still active after it ends
     has no owner at all. The table that recovers a dead daemon's runs settles
-    it here, rather than leaving it active until this daemon stops (B8).
+    it here, rather than leaving it active until this daemon stops (B8). A
+    queued run was settled by that thread and resumed by a client since, so it
+    waits for its next claim and nothing is settled.
     """
     for run_id in run_ids:
         run = runs.read_active_run(run_id)
-        if run is None:
+        if run is None or run.state == transitions.RunState.QUEUED:
             continue
         _settle_run(
             layout, runs, audit, run, reason=THREAD_GONE_REASON, shutdown=shutdown
@@ -1291,6 +1293,11 @@ def _claim_until_stopped(
         for run_id in work.queued_run_ids if counted else ():
             if shutdown.requested:
                 break
+            if run_id in threads and threads[run_id].is_alive():
+                # Resumed while the thread of its last turn still gives back
+                # the run's display and worker lock, which its next launch
+                # takes again.
+                continue
             claim = runs.claim_run(run_id)
             if claim is None:
                 continue
