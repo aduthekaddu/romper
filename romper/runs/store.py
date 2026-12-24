@@ -607,6 +607,14 @@ def _truncate_wal(database: Path) -> bool:
     return tuple(result) == (0, 0, 0)
 
 
+def busy_left(deadline: float | None) -> float:
+    """How long a store call may wait for a lock when its caller has to be
+    done by this `time.monotonic()`. With no deadline it is the usual wait."""
+    if deadline is None:
+        return BUSY_RETRY_SECONDS
+    return max(0.0, deadline - time.monotonic())
+
+
 def _busy_ms(seconds: float) -> int:
     """A wait in seconds as SQLite's busy timeout, which never goes below 0."""
     return max(0, int(seconds * 1000))
@@ -2692,14 +2700,22 @@ class RunStore:
                 states,
             )
 
-    def clear_display(self, *, run_id: str, display: int, generation: str) -> bool:
+    def clear_display(
+        self,
+        *,
+        run_id: str,
+        display: int,
+        generation: str,
+        busy: float = BUSY_RETRY_SECONDS,
+    ) -> bool:
         """Forget the display this run held, if its row still names that one.
 
         True when this call is the one that cleared it. A release that finds
         the row already clear changes nothing, so a run's display is released
-        once however many times a settle asks.
+        once however many times a settle asks. `busy` bounds the wait for
+        another writer's lock.
         """
-        with self._write_tx() as conn:
+        with self._write_tx(busy=busy) as conn:
             cursor = conn.execute(
                 "UPDATE runs SET display = NULL, display_generation = NULL "
                 "WHERE run_id = ? AND display = ? AND display_generation = ?",

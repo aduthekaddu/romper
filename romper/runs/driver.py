@@ -160,7 +160,12 @@ def check_display_live(screen: launcher.DisplayLease) -> None:
 
 
 def release_display(
-    runs: store.RunStore, *, run_id: str, number: int, generation: str
+    runs: store.RunStore,
+    *,
+    run_id: str,
+    number: int,
+    generation: str,
+    deadline: float | None = None,
 ) -> bool:
     """Release the display this run holds, once.
 
@@ -169,12 +174,20 @@ def release_display(
     this run was given is gone, so a stop that did not take leaves a row that
     still names exactly the display to end, which is what the next start's
     release pass reads. The answer is whether this call released it.
+
+    A caller with a budget passes the `time.monotonic()` it ends at, and the
+    write that clears the row waits no longer than that for the store.
     """
     if not runs.holds_display(run_id=run_id, display=number, generation=generation):
         return False
     if not _stop_display(display_manager(), number=number, generation=generation):
         return False
-    return runs.clear_display(run_id=run_id, display=number, generation=generation)
+    return runs.clear_display(
+        run_id=run_id,
+        display=number,
+        generation=generation,
+        busy=store.busy_left(deadline),
+    )
 
 
 def _stop_display(manager, *, number: int, generation: str) -> bool:
