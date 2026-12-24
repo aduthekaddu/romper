@@ -311,7 +311,8 @@ class StartFailed:
 
 @dataclass(frozen=True)
 class LaunchAborted:
-    """The driver read a stop before it spawned the launching turn's worker.
+    """A stop ended the launch before a worker took the launching turn: the
+    driver read it before it spawned one, or while it waited for one to answer.
 
     `snapshot` is what capturing a ready checkout produced, and `code` why it
     failed; a checkout that was never marked ready is not captured.
@@ -587,9 +588,9 @@ def _kept_status(view: RunView) -> SnapshotStatus:
 
 
 def _abort_launch(view: RunView, event: LaunchAborted) -> Outcome | Refusal:
-    """A stop the driver read after the checkout check and before it spawned
-    a worker: no worker starts, and the run settles stopped with what its
-    checkout holds."""
+    """A stop the driver read after the checkout check and before a worker
+    took the turn: the turn never starts, and the run settles stopped with
+    what its checkout holds."""
     if view.state not in ACTIVE_RUN_STATES:
         return Refusal("store_unavailable", "run settled before its launch ended")
     turn = view.launching_turn

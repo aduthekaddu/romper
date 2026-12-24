@@ -189,13 +189,21 @@ def test_generic_cli_refuses_a_digest_mismatch(unserved_runs_env):
     _refused(unserved_runs_env, "agent_not_ready", "binary_mismatch")
 
 
-@pytest.mark.parametrize("ended_by", ["a stop", "the turn timeout"])
-def test_a_worker_that_never_answers_fails_its_launch_and_keeps_its_work(
-    unserved_runs_env, sandbox_binary, run_daemon, tmp_path, ended_by
+@pytest.mark.parametrize(
+    ("ended_by", "ending"),
+    [
+        ("a stop", ("stopped", "run_stopped")),
+        ("the turn timeout", ("failed", "worker_timeout")),
+    ],
+)
+def test_a_worker_that_never_answers_ends_its_launch_and_keeps_its_work(
+    unserved_runs_env, sandbox_binary, run_daemon, tmp_path, ended_by, ending
 ):
-    """A turn its worker never took is a launch that failed, whatever ended
-    the wait. It settled as a turn the store did not know, so the run failed
-    with `store_unavailable` and lost the checkout (3E-V-4)."""
+    """A turn its worker never took ends as a launch does. It settled as a
+    turn the store did not know, so the run failed with `store_unavailable`
+    and lost the checkout (3E-V-4). A stop that ended the wait is a stop and
+    no timeout, so the run settles stopped, as one stopped before its worker
+    was spawned does (3E-Y-1)."""
     env = unserved_runs_env
     _add_sandbox_config(env, sandbox_binary)
     _configure(env)
@@ -211,14 +219,12 @@ def test_a_worker_that_never_answers_fails_its_launch_and_keeps_its_work(
         assert time.monotonic() < deadline, _shown(env, run_id)
         time.sleep(0.05)
     if ended_by == "a stop":
-        _cli_payload(env, _run_id_args(env, "stop", run_id))
+        stop, _ = _cli_payload(env, _run_id_args(env, "stop", run_id))
+        assert stop.returncode == 0, stop.stdout + stop.stderr
 
     settled = _settled(env, run_id)
 
-    assert (settled["state"], settled["turns"][0]["reason"]) == (
-        "failed",
-        "worker_timeout",
-    ), settled
+    assert (settled["state"], settled["turns"][0]["reason"]) == ending, settled
     assert (settled["snapshot_status"], settled["resumable"]) == ("verified", True)
     root = env.state_dir / "runs" / run_id / "snapshots.git"
     assert _git_store(env, root, "show", "refs/romper/latest:silent.txt") == "SILENT\n"

@@ -3926,7 +3926,7 @@ class RunStore:
         revision: tuple[str, str] | None = None,
         before_commit: Callable[[], None] | None = None,
     ) -> None:
-        """Write a launch a stop ended before its worker was spawned."""
+        """Write a launch a stop ended before a worker took its turn."""
         if revision is not None and not (
             valid_sha40(revision[0]) and valid_sha40(revision[1])
         ):
