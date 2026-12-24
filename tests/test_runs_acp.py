@@ -19,16 +19,21 @@ def _one_turn(
     reason: object,
     on_started: Mock,
     before_the_session: tuple[dict[str, object], ...] = (),
+    after_the_prompt: tuple[dict[str, object], ...] = (),
+    refused: bool = False,
+    on_event: Mock | None = None,
 ):
     """One turn with a 60 s timeout whose peer ends it at `reply_at`. Answers
     how the turn ended, and when."""
     clock = 0.0
+    end = {"error": {"code": -32603}} if refused else {"result": {"stopReason": reason}}
     replies = deque(
         [
             (0, {"id": 1, "result": {"protocolVersion": 1}}),
             *((0, frame) for frame in before_the_session),
             (0, {"id": 2, "result": {"sessionId": "test-session"}}),
-            (reply_at, {"id": 3, "result": {"stopReason": reason}}),
+            *((0, frame) for frame in after_the_prompt),
+            (reply_at, {"id": 3, **end}),
         ]
     )
 
@@ -51,7 +56,7 @@ def _one_turn(
     session.reader = SimpleNamespace(read_frame=read_frame)
     outcome = session.run_turn(
         prompt="Synthetic slow turn",
-        on_event=Mock(),
+        on_event=on_event or Mock(),
         on_started=on_started,
         on_request=Mock(),
         on_usage=Mock(),
@@ -107,14 +112,23 @@ def test_an_acp_stop_reason_the_protocol_does_not_name_fails_the_turn(
     assert refused.value.code == "worker_protocol_error"
 
 
-def _commands_of(session: object) -> dict[str, object]:
+def _update_of(session: object, **update: object) -> dict[str, object]:
     return {
         "method": "session/update",
-        "params": {
-            "sessionId": session,
-            "update": {"sessionUpdate": "available_commands_update"},
-        },
+        "params": {"sessionId": session, "update": update},
     }
+
+
+def _commands_of(session: object) -> dict[str, object]:
+    return _update_of(session, sessionUpdate="available_commands_update")
+
+
+def _text_of(session: object, text: str) -> dict[str, object]:
+    return _update_of(
+        session,
+        sessionUpdate="agent_message_chunk",
+        content={"type": "text", "text": text},
+    )
 
 
 def test_acp_takes_an_update_of_a_session_its_reply_has_not_named_yet(monkeypatch):
@@ -148,3 +162,51 @@ def test_acp_refuses_an_early_update_of_another_session(monkeypatch, named):
         )
 
     assert refused.value.code == "worker_protocol_error"
+
+
+@pytest.mark.parametrize("named", ["test-session", "other-session"])
+def test_acp_records_nothing_a_new_session_says_before_its_prompt(monkeypatch, named):
+    """Text of a session nobody had prompted was stored as the turn's output,
+    before the reply could say whose session it was (3E-PP-1)."""
+    on_event = Mock()
+    try:
+        _one_turn(
+            monkeypatch,
+            reply_at=1,
+            reason="end_turn",
+            on_started=Mock(),
+            before_the_session=(_text_of(named, "early"),),
+            after_the_prompt=(_text_of("test-session", "answer"),),
+            on_event=on_event,
+        )
+    except RunError as error:
+        assert (named, error.code) == ("other-session", "worker_protocol_error")
+    told = [call.args[1]["text"] for call in on_event.call_args_list]
+    assert told == (["answer"] if named == "test-session" else [])
+
+
+@pytest.mark.parametrize(
+    ("update", "taken"),
+    [
+        (_commands_of("test-session"), 0),
+        (_text_of("test-session", "answer"), 1),
+    ],
+    ids=["commands", "answer"],
+)
+def test_acp_a_list_of_commands_is_no_sign_that_the_prompt_was_taken(
+    monkeypatch, update, taken
+):
+    """A command list read after the prompt was sent marked the turn as
+    started, also when the agent then refused the prompt (3E-PP-2)."""
+    on_started = Mock()
+    with pytest.raises(RunError) as failure:
+        _one_turn(
+            monkeypatch,
+            reply_at=1,
+            reason=None,
+            refused=True,
+            on_started=on_started,
+            after_the_prompt=(update,),
+        )
+
+    assert (failure.value.code, on_started.call_count) == ("worker_failed", taken)
