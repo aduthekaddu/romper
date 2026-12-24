@@ -343,7 +343,6 @@ class NdjsonSession:
                             WORKER_PROTOCOL_ERROR, "worker reported an invalid outcome"
                         )
                     outcome = TurnOutcome(normalized)
-                    exit_deadline = None
                     input_open = False
                     write_input()
                 event = event_map.get(kind)

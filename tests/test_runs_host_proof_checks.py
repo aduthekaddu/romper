@@ -13,6 +13,8 @@ import os
 import shlex
 import socket
 import sqlite3
+import subprocess
+import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -54,6 +56,7 @@ from runs_host_proof import (
     SERVICE,
     SYSTEM_CGROUP,
     UNIT_DIR,
+    UNIT_STATES,
     UNREAD,
     USERNS_REFUSED,
     USERNS_TARGET,
@@ -3461,6 +3464,28 @@ def test_the_wait_for_a_timer_s_unit_keeps_the_first_reading_of_the_others(
         "romper-usage.service": "inactive",
         "romper-web.service": "activating",
     }
+
+
+@pytest.mark.parametrize(("code", "expected"), [(0, {"a.service": "active"}), (1, {})])
+def test_units_are_read_from_a_listing_that_ended_well(
+    tmp_path: Path, code: int, expected: dict[str, str]
+) -> None:
+    """A listing cut short names some units and not others, which reads as
+    units that went away (3E-II-2)."""
+    systemctl = tmp_path / "systemctl"
+    systemctl.write_text(f"#!/bin/sh\necho a.service loaded active x\nexit {code}\n")
+    systemctl.chmod(0o755)
+    shown = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            UNIT_STATES.replace("/usr/bin/systemctl", str(systemctl)),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(shown.stdout) == expected
 
 
 def test_a_reading_that_failed_settles_no_unit(
