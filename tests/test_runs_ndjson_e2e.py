@@ -305,7 +305,7 @@ def test_a_steer_answered_as_a_second_turn_is_waited_for(bidi_env, run_daemon):
     to exit, so an answer that took longer failed the run (3E-DD-5)."""
     _start(run_daemon, bidi_env, launcher=_bidi_command())
     run_id = _running_bidi(bidi_env)
-    code, reply = _steer(bidi_env, run_id, "answer this as a second turn")
+    code, reply = _steer(bidi_env, run_id, "second turn")
     assert (code, reply["steer"]["state"]) == (0, "delivered"), reply
 
     settled = _settled(bidi_env, run_id)
@@ -316,6 +316,35 @@ def test_a_steer_answered_as_a_second_turn_is_waited_for(bidi_env, run_daemon):
         for event in _events(bidi_env, run_id)
         if event["type"] == "message.assistant"
     ] == ["steer received", "second answer"]
+
+
+def test_a_second_turn_that_ends_with_no_result_fails(bidi_env, run_daemon):
+    """The result before it was the first turn's. A worker that goes away in the
+    middle of the second one has not answered the steer (3E-EE-1)."""
+    _start(run_daemon, bidi_env, launcher=_bidi_command())
+    run_id = _running_bidi(bidi_env)
+    code, reply = _steer(bidi_env, run_id, "second turn, no result")
+    assert (code, reply["steer"]["state"]) == (0, "delivered"), reply
+
+    settled = _settled(bidi_env, run_id)
+
+    assert (settled["state"], settled["turns"][0]["reason"]) == (
+        "failed",
+        "worker_failed",
+    ), settled
+
+
+def test_a_steer_during_the_second_turn_is_refused_and_costs_nothing(
+    bidi_env, run_daemon
+):
+    """The worker's input closed with its first result, so nothing more can be
+    sent to it, and trying must not end the answer it is giving (3E-EE-1)."""
+    _start(run_daemon, bidi_env, launcher=_bidi_command())
+    run_id = _running_bidi(bidi_env)
+    assert _steer(bidi_env, run_id, "second turn")[0] == 0
+    code, reply = _steer(bidi_env, run_id, "too late")
+    assert (code, reply["error"]) == (1, "steer_rejected"), reply
+    assert _settled(bidi_env, run_id)["state"] == "completed"
 
 
 def test_steer_claimed_commits_before_the_frame_is_written(

@@ -3401,13 +3401,14 @@ class TimerHost(Host):
     """A host whose timer starts a oneshot service. Each reading of the units
     answers the next of these states for it, and the last one from then on."""
 
-    def __init__(self, out: Path, states: list[str]) -> None:
+    def __init__(self, out: Path, states: list[str], *, timer: bool = True) -> None:
         super().__init__(None, out)
         self.states = states
+        self.names = ["romper-usage.service"] + ["romper-usage.timer"] * timer
 
     def _run(self, label: str, interpreter: str, script: str) -> str:
         if not label.endswith("-unit-states"):
-            return json.dumps({"romper-usage.service": "a" * 64})
+            return json.dumps(dict.fromkeys(self.names, "a" * 64))
         state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
         # A unit outside romper's directory is nobody's change here, so its
         # state must not hold the reading up.
@@ -3426,6 +3427,15 @@ def test_a_unit_read_on_its_way_between_two_states_is_read_again(
     before = unit_snapshot(host, "before")
     assert before["unit_states"] == {"romper-usage.service": "inactive"}
     assert preserved_verdict(before, unit_snapshot(host, "after"))[0] is True
+
+
+def test_a_service_no_timer_starts_is_read_once(tmp_path: Path) -> None:
+    """A service that ends and is started again every few seconds is `active`
+    now and then. Waiting for that reading would report it unchanged
+    (3E-EE-3)."""
+    host = TimerHost(tmp_path / "out", ["activating", "active"], timer=False)
+    states = unit_snapshot(host, "after")["unit_states"]
+    assert states == {"romper-usage.service": "activating"}
 
 
 def test_a_unit_that_never_settles_is_read_as_it_is(
