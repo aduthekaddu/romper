@@ -473,6 +473,11 @@ def _release_proven_workers(
     run whose worker is now proven gone. Answers the run id the next pass
     starts at, or None when this one reached the end of the rows.
 
+    A display that will not stop keeps its row and not the slot, which counts
+    the workers that may still spend. The claim loop's next pass reads that row
+    again, and a run a client has resumed is not claimed until its display has
+    gone (entry 43).
+
     A run that failed closed with an undrained scope or a worker lock still
     held keeps its agent's slot, and keeps the screen it may still have been
     drawing on, so this pass is what ends both holds once the worker has left.

@@ -172,8 +172,8 @@ def release_display(
     The row is what says the run still holds it, so a second release finds
     nothing to do and stops nothing. The row is cleared only once the display
     this run was given is gone, so a stop that did not take leaves a row that
-    still names exactly the display to end, which is what the next start's
-    release pass reads. The answer is whether this call released it.
+    still names exactly the display to end, which is what the claim loop's next
+    pass reads. The answer is whether this call released it.
 
     A caller with a budget passes the `time.monotonic()` it ends at, and the
     write that clears the row waits no longer than that for the store.
@@ -976,31 +976,36 @@ def drive_claimed_run(
         )
         raise
     finally:
-        if screen is not None:
-            # No worker of this run can start again under this claim, so the
-            # display goes back now, unless this turn's own drain proved
-            # nothing: a worker that may still be alive may still be drawing,
-            # so it keeps the screen as well as the slot, and the pass that
-            # proves its exit releases both. That is one rule, read in one
-            # place, and `drain.proved` is the place.
-            #
-            # A release the row says has happened already stops nothing. The
-            # lease's own descriptors go either way: no launch of this run can
-            # use them again.
-            try:
-                if drain.proved:
-                    release_display(
-                        runs,
-                        run_id=claim.run_id,
-                        number=screen.display,
-                        generation=screen.generation,
-                    )
-            finally:
-                screen.close()
-        if lock_fd is not None:
-            os.close(lock_fd)
-        if run_dir_fd is not None:
-            os.close(run_dir_fd)
+        # The lock and the run directory go last and always: one left open
+        # reads as a worker that still holds this run, for as long as this
+        # daemon lives.
+        try:
+            if screen is not None:
+                # No worker of this run can start again under this claim, so
+                # the display goes back now, unless this turn's own drain
+                # proved nothing: a worker that may still be alive may still
+                # be drawing, so it keeps the screen as well as the slot, and
+                # the pass that proves its exit releases both. That is one
+                # rule, read in one place, and `drain.proved` is the place.
+                #
+                # A release the row says has happened already stops nothing.
+                # The lease's own descriptors go either way: no launch of this
+                # run can use them again.
+                try:
+                    if drain.proved:
+                        release_display(
+                            runs,
+                            run_id=claim.run_id,
+                            number=screen.display,
+                            generation=screen.generation,
+                        )
+                finally:
+                    screen.close()
+        finally:
+            if lock_fd is not None:
+                os.close(lock_fd)
+            if run_dir_fd is not None:
+                os.close(run_dir_fd)
 
 
 def fail_launch(

@@ -284,6 +284,34 @@ def test_a_claim_records_when_it_took_the_slot(tmp_path: Path) -> None:
         layout.close()
 
 
+def test_a_queued_run_that_still_names_a_display_waits_and_blocks_nobody(
+    tmp_path: Path,
+) -> None:
+    """A run whose last display would not stop is not claimed until it does.
+
+    A run can name one display, so a launch would fail at its acquire and leave
+    the run failed with nothing to resume. It waits instead, and as with a held
+    slot, no run queued behind it waits for it (3E-T-2)."""
+    layout, runs = _store(tmp_path)
+    with closing(layout):
+        _create(runs, layout, "storedisplayleft")
+        _create(runs, layout, "storebehindit")
+        with closing(sqlite3.connect(layout.database)) as conn, conn:
+            conn.execute(
+                "UPDATE runs SET gui = 1, display = 81, display_generation = ? "
+                "WHERE run_id = 'storedisplayleft'",
+                ("a" * 32,),
+            )
+
+        assert runs.claim_run("storedisplayleft") is None
+        assert runs.claim_run("storebehindit") is not None
+
+        assert runs.clear_display(
+            run_id="storedisplayleft", display=81, generation="a" * 32
+        )
+        assert runs.claim_run("storedisplayleft") is not None
+
+
 def test_a_turn_never_ends_before_it_was_claimed(tmp_path: Path) -> None:
     """A clock that steps back while a launch fails writes no end before the
     claim. The claim leaves no event and no start time, so nothing the run held
@@ -308,6 +336,170 @@ def test_a_turn_never_ends_before_it_was_claimed(tmp_path: Path) -> None:
                 "SELECT claimed_at, finished_at FROM turns"
             ).fetchall()
     assert datetime.fromisoformat(finished) >= datetime.fromisoformat(claimed)
+
+
+def test_no_time_of_a_run_goes_back_when_the_clock_does(tmp_path: Path) -> None:
+    """Every time a run's rows hold is no earlier than the ones written before
+    it, whichever writer came last and whatever the clock said (3E-T-1).
+
+    Each late time below is written with no event, so the run's last event
+    does not say how late the run has got. After each one the clock is back at
+    AT, months before the claim, and another writer runs.
+    """
+    layout, runs = _store(tmp_path)
+    run_id = "storetimesorder"
+    times = {
+        "runs": ("created_at", "started_at", "finished_at"),
+        "turns": ("created_at", "claimed_at", "started_at", "finished_at"),
+        "steers": ("created_at", "settled_at"),
+        "artifacts": ("created_at", "finished_at"),
+        "events": ("created_at",),
+    }
+
+    def held() -> dict[tuple[str, int, str], datetime]:
+        with closing(sqlite3.connect(layout.database)) as conn:
+            return {
+                (table, row[0], column): datetime.fromisoformat(value)
+                for table, columns in times.items()
+                for row in conn.execute(
+                    f"SELECT rowid, {', '.join(columns)} FROM {table}"
+                )
+                for column, value in zip(columns, row[1:], strict=True)
+                if value is not None
+            }
+
+    def recording(artifact_id: str, at: str) -> None:
+        runs.insert_artifact(
+            artifact_id=artifact_id,
+            run_id=run_id,
+            turn_id=turn_id,
+            kind="recording",
+            name=f"{artifact_id}.mp4",
+            media_type="video/mp4",
+            unit=f"romper-run-record-{artifact_id}.service",
+            display=81,
+            display_generation="a" * 32,
+            created_at=at,
+        )
+
+    def recorded(artifact_id: str, at: str, event: dict[str, object] | None) -> None:
+        assert runs.settle_artifact(
+            run_id=run_id,
+            artifact_id=artifact_id,
+            state="failed",
+            size=None,
+            sha256=None,
+            reason="recorder_failed",
+            finished_at=at,
+            event=event,
+        )
+
+    def said(at: str) -> None:
+        runs.append_event(
+            run_id=run_id,
+            turn_id=turn_id,
+            event_type="message.assistant",
+            created_at=at,
+            payload={},
+        )
+
+    def message(at: str) -> None:
+        runs.queue_turn(
+            run_id=run_id,
+            action=Action.MESSAGE,
+            prompt=SECOND_PROMPT,
+            prompt_digest=digest_text(SECOND_PROMPT),
+            created_at=at,
+        )
+
+    def steer(at: str) -> None:
+        runs.request_steer(
+            run_id=run_id,
+            prompt=SECOND_PROMPT,
+            prompt_digest=digest_text(SECOND_PROMPT),
+            created_at=at,
+        )
+
+    def used(at: str) -> None:
+        runs.record_turn_usage(
+            run_id=run_id,
+            turn_id=turn_id,
+            state=usage.UsageState.COUNTING,
+            model="synthetic",
+            counts=(1, 1, 1, 1),
+            created_at=at,
+            event={},
+        )
+
+    def refused_steer(at: str) -> None:
+        assert runs.claim_steer(run_id=run_id, seq=1) is not None
+        runs.settle_steer(run_id=run_id, seq=1, code="steer_refused", settled_at=at)
+
+    def settled(at: str) -> None:
+        runs.settle_background_run(
+            run_id=run_id,
+            turn_id=turn_id,
+            revision_sha="1" * 40,
+            tree_sha="2" * 40,
+            finished_at=at,
+        )
+
+    def late(month: int) -> str:
+        return f"2099-{month:02}-01T00:00:00+00:00"
+
+    with closing(layout):
+        turn_id = _create(runs, layout, run_id)
+        with closing(sqlite3.connect(layout.database)) as conn, conn:
+            conn.execute("UPDATE runs SET gui = 1")
+        assert runs.claim_run(run_id) is not None
+        runs.mark_worktree_ready(run_id)
+        steps = (
+            ("an event after the claim", AT, said),
+            ("the turn starts", AT, lambda at: _start(runs, run_id, turn_id, at)),
+            ("a turn is queued", late(1), message),
+            ("an event after the queued turn", AT, said),
+            ("a steer is stored", late(2), steer),
+            ("usage after the steer", AT, used),
+            ("a recording is named", late(3), lambda at: recording("first", at)),
+            ("an event after the recording", AT, said),
+            ("a recording settles", late(4), lambda at: recorded("first", at, None)),
+            ("a recording after it", AT, lambda at: recording("second", at)),
+            ("a steer is refused", late(5), refused_steer),
+            ("a recording's event", AT, lambda at: recorded("second", at, {})),
+            (
+                "a stop ends the queued turn",
+                late(6),
+                lambda at: _stop(runs, run_id, at),
+            ),
+            ("the run settles", AT, settled),
+        )
+        before = held()
+        for name, at, step in steps:
+            step(at)
+            after = held()
+            written = {
+                key: value for key, value in after.items() if before.get(key) != value
+            }
+            assert written, f"{name}: no time was written"
+            assert min(written.values()) >= max(before.values()), name
+            before = after
+
+
+def _start(runs: RunStore, run_id: str, turn_id: int, at: str) -> None:
+    runs.mark_running(
+        run_id=run_id,
+        turn_id=turn_id,
+        turn_seq=1,
+        delivery="initial",
+        started_at=at,
+        base_sha="0" * 40,
+        message_at=at,
+        prompt_digest=digest_text(PROMPT),
+    )
+
+
+def _stop(runs: RunStore, run_id: str, at: str) -> None:
+    assert runs.request_stop(run_id=run_id, requested_at=at).needs_wait
 
 
 def test_each_held_worker_pass_goes_on_from_where_the_last_stopped(
