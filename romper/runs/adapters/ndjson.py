@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import time
@@ -215,6 +216,7 @@ class NdjsonSession:
         # stream is closed once the worker has what was already on its way.
         input_open = writer is not None
         exit_deadline: float | None = None
+        last_words: float | None = None
         usage_mapper = (
             frames.usage_mapper()
             if self.spec.usage is Usage.PROTOCOL and frames.usage_mapper is not None
@@ -247,8 +249,7 @@ class NdjsonSession:
                 _close_stream(stdin)
 
         def control_poll() -> bool:
-            nonlocal cancel_deadline, cancel_outcome, exit_deadline
-            began = time.monotonic()
+            nonlocal cancel_deadline, cancel_outcome, exit_deadline, last_words
             if should_abandon is not None and should_abandon():
                 raise WorkerAbandoned()
             if check_egress is not None:
@@ -256,10 +257,6 @@ class NdjsonSession:
             write_input()
             control, steer_seq = read_control()
             now = time.monotonic()
-            if exit_deadline is not None:
-                # Nothing the worker says is read during this poll, so the time
-                # its checks take is not the worker's.
-                exit_deadline += now - began
             if cancel_deadline is None and (
                 control is not Control.RUN or now >= deadline
             ):
@@ -280,7 +277,16 @@ class NdjsonSession:
                 if exit_deadline is None:
                     exit_deadline = now + SIGNAL_INTERRUPT_GRACE_SECONDS
                 elif now >= exit_deadline:
-                    raise RunError("worker_timeout", "NDJSON worker did not exit")
+                    # Nothing is read during a poll, and one that checks the way
+                    # out can outlast this wait. So what the worker had said by
+                    # now is read first: it may have exited or opened a turn.
+                    if last_words is None:
+                        last_words = self.reader.arrived()
+                    if (
+                        self.reader.gave_all(last_words)
+                        and self.reader.arrived() != math.inf
+                    ):
+                        raise RunError("worker_timeout", "NDJSON worker did not exit")
             if (
                 input_open
                 and steer_seq is not None
@@ -336,6 +342,7 @@ class NdjsonSession:
                     # answer needs a result too. The turn's own deadline bounds it.
                     outcome = None
                     exit_deadline = None
+                    last_words = None
                 if not started:
                     on_started()
                     started = True

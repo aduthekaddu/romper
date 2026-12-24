@@ -1,9 +1,13 @@
 """Bounded reads and process cleanup shared by stdio workers."""
 
+import array
+import fcntl
+import math
 import os
 import selectors
 import signal
 import subprocess
+import termios
 import time
 from collections import deque
 from collections.abc import Callable
@@ -57,6 +61,20 @@ class FrameReader:
         except (KeyError, ValueError):
             pass
         self._selector.close()
+
+    def arrived(self) -> float:
+        """What `bytes_read` will be once all the worker has written by now is
+        read. It has no end once the worker has closed its output, because the
+        reader meets that end itself."""
+        if not self._selector.select(timeout=0):
+            return self.bytes_read
+        waiting = array.array("i", [0])
+        fcntl.ioctl(self._fd, termios.FIONREAD, waiting)
+        return self.bytes_read + waiting[0] if waiting[0] else math.inf
+
+    def gave_all(self, mark: float) -> bool:
+        """Whether each whole line within the first `mark` bytes was given out."""
+        return self.bytes_read >= mark and b"\n" not in self._buf
 
     def read_frame(
         self,
