@@ -141,8 +141,10 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from romper import catalog
 from romper.record import Recorder, Recording
 from romper.runs import AgentConfig, RunsConfig
+from romper.runs.adapters import hermes
 from romper.runs.audit import digest_text
 from romper.runs.layout import WORKTREE, RunsLayout
 from romper.runs.store import RunStore
@@ -3547,6 +3549,50 @@ def test_the_real_adapter_step_interrupts_a_turn_its_worker_has_taken(
     claim = "4: codex answers a steer or an interrupt"
     results = {name: (answer, shown) for name, answer, shown in proof.results}
     assert results[claim] == (PASS, "interrupt_rc=0 state='interrupted'")
+
+
+def test_step_3_measures_the_hermes_a_run_launches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    """The proof runs as root, and the `hermes` on the PATH is the desktop's,
+    a file the desktop account may write. A run launches the root-owned tree
+    setup built, so that is the program step 3 asks for its version, and the
+    other one never runs. The shell here is this machine's own."""
+    pinned = catalog.load()["hermes"]
+    root = tmp_path / "host"
+    root.mkdir(mode=0o700)
+    layout = RunsLayout.local(root)
+    request.addfinalizer(layout.close)
+    built = hermes.runtime(layout, pinned).binary
+    monkeypatch.setattr(
+        "runs_host_proof.HERMES_RUNTIME_PARENT",
+        str(layout.host_path(Path(HERMES_RUNTIME_PARENT))),
+    )
+    ran = tmp_path / "ran"
+    desktop = tmp_path / "bin" / "hermes"
+    for path, version in ((built, pinned.version), (desktop, "0.0.1")):
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            f"#!/bin/sh\necho {path} >> {ran}\necho hermes {version}\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{desktop.parent}:{os.environ['PATH']}")
+    listed = codex_listed("none", version=pinned.version)
+    listed["agents"][0].update(agent="hermes", worker="hermes")
+
+    class Measured(ShellHost):
+        def _run(self, label: str, interpreter: str, script: str) -> str:
+            if label == "3e-measure-hermes":
+                return super()._run(label, interpreter, script)
+            return cli_answer({"error": "daemon_unavailable"}, 1)
+
+    proof = Proof(Measured(None, tmp_path / "out"))
+    check_3e_real_adapter(proof, "hermes", listed)
+
+    results = {name: verdict for name, verdict, _ in proof.results}
+    assert results["3: hermes on this host is the build the catalog pins"] == PASS
+    assert set(ran.read_text(encoding="utf-8").splitlines()) == {str(built)}
 
 
 @pytest.fixture
