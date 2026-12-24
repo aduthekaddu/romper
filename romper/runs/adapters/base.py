@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import signal
 import subprocess
 import time
 from collections.abc import Callable
@@ -157,6 +156,9 @@ class LaunchContext:
     display: launcher.DisplayLease | None
     prompt: str = ""
     settings: AgentConfig | None = None
+    # Told of the worker's process as soon as there is one, so a launch that
+    # fails after that still says which process to prove gone.
+    on_spawn: Callable[[subprocess.Popen[bytes]], None] = lambda proc: None
 
 
 @dataclass(frozen=True)
@@ -194,18 +196,32 @@ def signal_group(proc: subprocess.Popen[bytes], signum: int) -> None:
 GROUP_POLL_SECONDS = 0.05
 
 
-def end_reaped_group(proc: subprocess.Popen[bytes], grace: float) -> bool:
-    """End what is left of a reaped leader's group, and answer whether nothing
-    of it is left.
+def leader_exit(proc: subprocess.Popen[bytes], timeout: float) -> int:
+    """The exit status of a worker's leader, read without reaping it.
 
-    A leader that ended on its own and was collected before the teardown
-    signalled its group leaves its children running in that group, and
-    `signal_group` no longer reaches them. Its group's number is still safe to
-    signal while any member is left: the kernel gives no new process a number
-    that a live process still uses as its group. So each round asks with
-    signal 0 whether a member is left, and sends SIGKILL only on a yes. A
-    member this account may not signal is a process it cannot end, which
-    proves nothing gone.
+    `wait` and `poll` reap the leader, and `signal_group` then reaches nothing
+    the leader left behind. This leaves it for the session's close, which
+    signals the group first. Raises `TimeoutExpired` like `wait`.
+    """
+    deadline = time.monotonic() + timeout
+    while proc.returncode is None:
+        ended = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        if ended is not None:
+            exited = ended.si_code == os.CLD_EXITED
+            return ended.si_status if exited else -ended.si_status
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        time.sleep(GROUP_POLL_SECONDS)
+    return proc.returncode
+
+
+def group_gone(proc: subprocess.Popen[bytes], grace: float) -> bool:
+    """Whether nothing is left of a reaped leader's group within the grace.
+
+    It asks with signal 0 and ends nothing. Once the leader is reaped and its
+    group is empty, the kernel may give the number to a stranger's group, so
+    this must never signal it. A stranger there, like a member that will not
+    end, only makes the answer no.
     """
     if proc.returncode is None:
         return False
@@ -213,7 +229,6 @@ def end_reaped_group(proc: subprocess.Popen[bytes], grace: float) -> bool:
     while True:
         try:
             os.killpg(proc.pid, 0)
-            os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             return True
         except PermissionError:

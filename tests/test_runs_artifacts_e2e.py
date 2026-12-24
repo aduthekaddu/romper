@@ -446,6 +446,40 @@ def test_recorder_unit_is_stopped_by_name_and_an_unrelated_unit_survives(
     assert argv == [["systemctl", "stop", f"{theirs.unit}.service"]]
 
 
+def test_a_recorder_is_started_in_the_slice_its_cgroup_is_read_from(
+    tmp_path: Path,
+) -> None:
+    """A recorder is called gone when no cgroup is left under its name in
+    `system.slice`, so the unit has to run there whatever slice this host gives
+    a transient unit by default."""
+    argv: list[list[str]] = []
+    units = artifacts.RecorderUnits(
+        runner=lambda command, **kwargs: (
+            argv.append(list(command))
+            or subprocess.CompletedProcess(command, 0, b"", b"")
+        )
+    )
+    artifact_id = artifacts.new_artifact_id()
+    units.start(
+        artifacts.Recording(
+            artifact_id=artifact_id,
+            unit=artifacts.recorder_unit(artifact_id),
+            name="turn.mp4",
+            path=tmp_path / "turn.mp4",
+            display=92,
+            generation="g",
+            authority=tmp_path / "authority",
+            screen="1280x800x24",
+            seconds=60,
+            limit_bytes=1 << 20,
+        )
+    )
+    [command] = argv
+    assert command[0] == "systemd-run"
+    assert f"--unit={artifacts.recorder_unit(artifact_id)}" in command
+    assert "--slice=system.slice" in command
+
+
 def test_the_recorder_units_state_is_read_by_name() -> None:
     """The real unit manager asks systemd about one unit it names in full, and
     reads the answer as the file's own question: is anything still writing
@@ -750,6 +784,30 @@ def test_a_recorder_whose_cgroup_still_holds_a_process_keeps_its_claim(
     (cgroup / "cgroup.events").write_text("populated 0\nfrozen 0\n")
     daemon.recover(layout, runs, RunsAudit(layout))
     assert _only_row(runs, run_id)["recorder"] == "stopped", "the cgroup emptied"
+
+
+def test_a_recorder_on_a_host_whose_slice_cannot_be_read_keeps_its_claim(
+    gui_store, monkeypatch
+) -> None:
+    """A cgroup that is not there means the recorder is gone only where its
+    slice is. With no cgroup v2 `system.slice` to look in, nothing was read."""
+    layout, runs, env = gui_store
+    run_id = _gui_run_row(layout, runs, env)
+    monkeypatch.setattr(artifacts, "recorder_units", EndedUnitRecorder)
+    _ready_workspace(layout, runs, env, run_id)
+    recording = _record_one(layout, runs, run_id, _lease(94, Path("/nonexistent")))
+    assert recording is not None
+    _write_playable(recording.path)
+    events = layout.cgroup_root / "system.slice" / "cgroup.events"
+    events.unlink()
+
+    artifacts.settle(runs, run_id=run_id, recording=recording, clock=MonotonicClock())
+
+    assert _only_row(runs, run_id)["recorder"] == "running"
+
+    events.write_text("populated 1\nfrozen 0\n")
+    artifacts.release_held_recorders(runs)
+    assert _only_row(runs, run_id)["recorder"] == "stopped"
 
 
 def test_a_claim_dropped_before_its_artifact_settled_asks_for_no_second_stop(

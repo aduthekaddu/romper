@@ -31,6 +31,7 @@ from romper.runs.adapters.base import (
     ProbeContext,
     ProbeResult,
     WorkerAbandoned,
+    leader_exit,
     signal_group,
 )
 from romper.runs.adapters.stdio import (
@@ -390,6 +391,7 @@ class CodexAdapter:
                 else HANDSHAKE_DEADLINE_SECONDS
             ),
             display=ctx.display,
+            on_spawn=ctx.on_spawn,
         )
 
     def check_available(self, spec: AdapterSpec) -> None:
@@ -443,6 +445,7 @@ class CodexSession:
         pinned: PinnedBinary | None = None,
         layout: RunsLayout | None = None,
         display: launcher.DisplayLease | None = None,
+        on_spawn: Callable[[subprocess.Popen[bytes]], None] = lambda proc: None,
     ) -> CodexSession:
         """Launch the fixture, inside the sandbox when this root has one. The
         launcher owns how the process starts. This session owns the handshake
@@ -486,6 +489,7 @@ class CodexSession:
                     auth_file=auth_file,
                     display=display,
                 )
+                on_spawn(proc)
                 if key is None:
                     handover.close()
                 assert proc.stdout is not None and proc.stdin is not None
@@ -540,7 +544,7 @@ class CodexSession:
     def verify_exited(self) -> None:
         if self.escalated:
             return
-        if not self._verified_exit or self.proc.poll() != 0:
+        if not self._verified_exit:
             raise RunError(
                 "worker_failed",
                 "codex fixture did not exit cleanly before snapshot",
@@ -565,7 +569,7 @@ class CodexSession:
                 pass
         remaining = max(0.2, deadline - time.monotonic())
         try:
-            rc = self.proc.wait(timeout=remaining)
+            rc = leader_exit(self.proc, remaining)
         except subprocess.TimeoutExpired:
             raise RunError(
                 "worker_timeout", "codex fixture did not exit in time"

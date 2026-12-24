@@ -45,7 +45,7 @@ from romper.runs.adapters import (
     WorkerAbandoned,
     WorkerSession,
     adapter_for,
-    end_reaped_group,
+    group_gone,
 )
 from romper.runs.layout import HOME, WORKTREE, RunsLayout, RunsMode
 from romper.runs.transitions import RunState, Snapshot, TurnOutcome
@@ -160,7 +160,12 @@ def check_display_live(screen: launcher.DisplayLease) -> None:
 
 
 def release_display(
-    runs: store.RunStore, *, run_id: str, number: int, generation: str
+    runs: store.RunStore,
+    *,
+    run_id: str,
+    number: int,
+    generation: str,
+    deadline: float | None = None,
 ) -> bool:
     """Release the display this run holds, once.
 
@@ -169,12 +174,20 @@ def release_display(
     this run was given is gone, so a stop that did not take leaves a row that
     still names exactly the display to end, which is what the next start's
     release pass reads. The answer is whether this call released it.
+
+    A caller with a budget passes the `time.monotonic()` it ends at, and the
+    write that clears the row waits no longer than that for the store.
     """
     if not runs.holds_display(run_id=run_id, display=number, generation=generation):
         return False
     if not _stop_display(display_manager(), number=number, generation=generation):
         return False
-    return runs.clear_display(run_id=run_id, display=number, generation=generation)
+    return runs.clear_display(
+        run_id=run_id,
+        display=number,
+        generation=generation,
+        busy=store.busy_left(deadline),
+    )
 
 
 def _stop_display(manager, *, number: int, generation: str) -> bool:
@@ -428,10 +441,10 @@ def drain_scope(
     A local worker runs in a process group and has no scope, so its group is
     the only proof a local root has: a leader the teardown's reap has not
     collected is a process that may still write, and so is anything the
-    leader left in its group. The rest of the group is ended here, because a
-    leader that was collected before the teardown signalled its group left
-    that group unsignalled. A group that will not empty keeps the run's slot,
-    and the release pass frees it by the run's worker lock. A sandboxed local
+    leader left in its group. The session signalled that group while its
+    leader was unreaped, so this only waits for it to empty. A group that does
+    not keeps the run's slot, and the release pass frees it by the run's
+    worker lock. A sandboxed local
     worker's own processes are in bubblewrap's pid namespace, which ends with
     bubblewrap, the leader. A turn that never launched holds no handle and
     proves what it always did.
@@ -441,7 +454,7 @@ def drain_scope(
             return None
         if handle.poll() is None:
             return "the local worker's own process was not reaped"
-        if not end_reaped_group(handle, SCOPE_GRACE_SECONDS):
+        if not group_gone(handle, SCOPE_GRACE_SECONDS):
             return "a process of the local worker's group is still running"
         return None
     result = scopes.stop(
@@ -508,6 +521,12 @@ def drive_turn(
     # teardown can say it is gone again.
     drain.proved = False
     session: WorkerSession | None = None
+    handle: subprocess.Popen[bytes] | None = None
+
+    def record_worker(proc: subprocess.Popen[bytes]) -> None:
+        nonlocal handle
+        handle = proc
+
     recording: artifacts.Recording | None = None
     undrained: str | None = None
     started = False
@@ -554,6 +573,7 @@ def drive_turn(
                 display=screen,
                 prompt=prompt or "",
                 settings=settings,
+                on_spawn=record_worker,
             ),
         )
         if scope is not None:
@@ -700,7 +720,8 @@ def drive_turn(
     finally:
         # Nothing of this turn may still write to the run before it is read,
         # and a launch that never finished its handshake leaves a scope too.
-        handle = None if session is None else session.proc
+        # The process is the one the launch reported, because a handshake that
+        # failed gives back no session and may leave its worker alive.
         try:
             if session is not None:
                 session.close()

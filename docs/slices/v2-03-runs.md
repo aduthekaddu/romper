@@ -370,11 +370,13 @@ vendor install, and it takes the real-adapter steps only for the agent
 `[runs] max_concurrent = 2` and `[runs.gui] enabled = true`; a claim that host
 cannot answer prints `BLOCKED`, and a run with one blocked check and no failure
 exits 2 and calls the verdict inconclusive. The burst's limit claim is counted
-from the store's own timestamps once every run of the burst has settled, and
-it is `BLOCKED` when a worker inside its window has a life the store does not
-bound: a launch that failed before its worker acknowledged has no start, and a
-run that settled `failed` may have kept its slot past `finished_at` and given
-it back at a time the store does not keep. Step 9 restarts the run service,
+from the store's own times once every run of the burst has settled. A claim
+holds its slot from the turn's `claimed_at` to the last `finished_at` of the
+turns it ran, and a resumed run counts once for each claim. The claim is
+`BLOCKED` when a hold inside its window is one the store does not bound: a run
+that settled `failed` after its launch may have kept its slot past
+`finished_at` and given it back at a time the store does not keep, and a turn
+an older version launched has no `claimed_at`. Step 9 restarts the run service,
 which settles every active run on the host whoever created it, so it runs only
 with `--allow-service-restart`. That flag is the operator's word that no other
 client creates runs on this host while the proof runs: a read of the store

@@ -347,7 +347,7 @@ V4_TABLE_STATEMENTS = (
     """,
 )
 
-# v5's two columns. On `runs`, whether this run still holds its agent's slot
+# v5's three columns. On `runs`, whether this run still holds its agent's slot
 # because nothing proved its worker gone. It is written by the settle that
 # could not prove the drain, and cleared only by a pass that proves the worker
 # gone, so the scheduler counts a possibly live worker and starts no second one
@@ -356,6 +356,11 @@ V4_TABLE_STATEMENTS = (
 # anything, and that settle writes the column. A run an earlier version had
 # already settled is terminal and is never revisited, so the upgrade is the
 # last place that can mark it, which `_hold_unproved_workers` is for.
+#
+# On `turns`, when the scheduler claimed the turn and so gave its run a slot.
+# `started_at` is stamped later, when the agent takes the turn, so it cannot say
+# when the slot was taken. A turn another turn's worker carried has no claim of
+# its own, and neither has a turn an older version ran: both stay empty.
 #
 # On `artifacts`, whether this row still claims a stop for the recorder it
 # names. What a client may fetch and whether a recorder is still running are
@@ -366,6 +371,7 @@ V4_TABLE_STATEMENTS = (
 # A v4 row keeps the claim exactly where v4's own recovery would have looked.
 V5_COLUMNS = {
     "runs": (("worker_held", "INTEGER NOT NULL DEFAULT 0"),),
+    "turns": (("claimed_at", "TEXT"),),
     "artifacts": (("recorder", f"TEXT NOT NULL DEFAULT '{RECORDER_STOPPED}'"),),
 }
 V5_BACKFILL = (
@@ -379,9 +385,10 @@ V5_BACKFILL = (
 # event, so this reaches none of them.
 SETTLED_RUNS_QUERY = "SELECT DISTINCT run_id FROM events WHERE type = 'run.finished'"
 
-# The run states that are not active, as the rows spell them: a settled run
-# is one no thread of this daemon owns any more.
-SETTLED_STATE_NAMES = frozenset(str(state) for state in transitions.SETTLED_RUN_STATES)
+# The states no driver owns a run in: settled, or waiting for a claim.
+UNOWNED_STATE_NAMES = frozenset(
+    str(state) for state in (*transitions.SETTLED_RUN_STATES, RunState.QUEUED)
+)
 
 
 @dataclass(frozen=True)
@@ -605,6 +612,14 @@ def _truncate_wal(database: Path) -> bool:
     finally:
         conn.close()
     return tuple(result) == (0, 0, 0)
+
+
+def busy_left(deadline: float | None) -> float:
+    """How long a store call may wait for a lock when its caller has to be
+    done by this `time.monotonic()`. With no deadline it is the usual wait."""
+    if deadline is None:
+        return BUSY_RETRY_SECONDS
+    return max(0.0, deadline - time.monotonic())
 
 
 def _busy_ms(seconds: float) -> int:
@@ -1155,7 +1170,7 @@ HELD_WORKER_QUERY = """
 # A resume enqueues a new turn on an existing run. The turn ID is assigned
 # under the store's write lock, so it orders both fresh runs and resumes.
 QUEUED_RUN_SQL = f"""
-    SELECT runs.run_id, runs.agent, turns.turn_id
+    SELECT runs.run_id, runs.agent, runs.worker_held, turns.turn_id
     FROM runs JOIN turns ON turns.turn_id = ({DRIVEN_TURN_SQL})
     WHERE runs.state = 'queued'
 """
@@ -1178,7 +1193,7 @@ def _queue_status(
                (SELECT COUNT(*) FROM active) AS global_active,
                (SELECT COUNT(*) FROM active WHERE agent = waiting.agent) AS agent_active,
                (SELECT COUNT(*) FROM queued AS earlier
-                WHERE earlier.agent = waiting.agent
+                WHERE earlier.agent = waiting.agent AND earlier.worker_held = 0
                   AND earlier.turn_id < waiting.turn_id) AS position
         FROM queued AS waiting
         WHERE waiting.run_id = ?
@@ -1812,9 +1827,9 @@ def _hold_unproved_workers(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_to_v5(conn: sqlite3.Connection) -> None:
-    """Bring a v4 store to v5: the held-worker column on `runs` and the
-    recorder claim on `artifacts`, then what each one has to say about the
-    rows already there.
+    """Bring a v4 store to v5: the held-worker column on `runs`, the claim
+    time on `turns` and the recorder claim on `artifacts`, then what the first
+    and the last have to say about the rows already there.
 
     The claim is held by every artifact row that was still recording and
     dropped by every row that had settled, which is what v4's own recovery
@@ -2455,15 +2470,17 @@ class RunStore:
                 "store_unavailable", "runs database could not be read"
             ) from None
 
-    def hold_settled_runs(self, run_ids: Iterable[str]) -> list[str]:
+    def hold_live_workers(self, run_ids: Iterable[str]) -> list[str]:
         """Keep the slot of every settled run named here, and answer which
         rows this call is the one to mark.
 
         The caller has proved nothing: it has read that a worker of each of
         these runs may still be alive, which is the one thing that puts a
-        settled row in front of the release pass. A row that already holds its
-        slot is left as it is, and an active run is left to its own settle,
-        which writes the column from its own drain.
+        settled row in front of the release pass. A settled run that a client
+        has resumed since is queued, and the worker its last turn left is as
+        alive as before, so it is held as well. A row that already holds its
+        slot is left as it is, and a run a driver owns is left to its own
+        settle, which writes the column from its own drain.
         """
         marked: list[str] = []
         with self._write_tx() as conn:
@@ -2472,7 +2489,7 @@ class RunStore:
                     "SELECT state FROM runs WHERE run_id = ? AND worker_held = 0",
                     (run_id,),
                 ).fetchone()
-                if row is None or str(row["state"]) not in SETTLED_STATE_NAMES:
+                if row is None or str(row["state"]) not in UNOWNED_STATE_NAMES:
                     continue
                 _hold_worker(conn, run_id)
                 marked.append(run_id)
@@ -2524,12 +2541,26 @@ class RunStore:
         return None if row is None else _active_run(row)
 
     def claim_run(self, run_id: str) -> RunClaim | None:
-        """Move the first eligible run of its agent to starting."""
+        """Move the first eligible run of its agent to starting, and record
+        when its turn took the slot.
+
+        A run whose own earlier worker may still be alive waits for the pass
+        that proves it gone, whatever the limits leave free: two workers of
+        one run would write to one checkout. It keeps no other run waiting.
+
+        The time is read inside the transaction, after the count that allowed
+        the claim, so it is never earlier than the settle that freed the slot.
+        """
         if self._scheduler is None:
             raise RunError("store_unavailable", "claim requires a scheduler config")
         with self._write_tx() as conn:
             queue = _queue_status(conn, run_id, self._scheduler)
             if queue is None or queue["blocked_by"] is not None or queue["position"]:
+                return None
+            held = conn.execute(
+                "SELECT worker_held FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if held["worker_held"]:
                 return None
             view = _read_view(conn, run_id)
             outcome = transitions.apply(view, transitions.RunClaimed())
@@ -2538,7 +2569,15 @@ class RunStore:
             _write_outcome(
                 conn, run_id=run_id, view=view, outcome=outcome, host=self._host
             )
-            return _launch(conn, run_id)
+            launch = _launch(conn, run_id)
+            conn.execute(
+                "UPDATE turns SET claimed_at = ? WHERE turn_id = ?",
+                (
+                    _monotonic_timestamp(conn, run_id, datetime.now(UTC).isoformat()),
+                    launch.turn_id,
+                ),
+            )
+            return launch
 
     def read_launch(self, run_id: str) -> RunClaim | None:
         """The turn the driver launches next under its claim, once the turn
@@ -2563,6 +2602,10 @@ class RunStore:
                 return False
             _write_outcome(
                 conn, run_id=run_id, view=view, outcome=outcome, host=self._host
+            )
+            conn.execute(
+                "UPDATE turns SET claimed_at = NULL WHERE turn_id = ?",
+                (_launch(conn, run_id).turn_id,),
             )
             return True
 
@@ -2692,14 +2735,22 @@ class RunStore:
                 states,
             )
 
-    def clear_display(self, *, run_id: str, display: int, generation: str) -> bool:
+    def clear_display(
+        self,
+        *,
+        run_id: str,
+        display: int,
+        generation: str,
+        busy: float = BUSY_RETRY_SECONDS,
+    ) -> bool:
         """Forget the display this run held, if its row still names that one.
 
         True when this call is the one that cleared it. A release that finds
         the row already clear changes nothing, so a run's display is released
-        once however many times a settle asks.
+        once however many times a settle asks. `busy` bounds the wait for
+        another writer's lock.
         """
-        with self._write_tx() as conn:
+        with self._write_tx(busy=busy) as conn:
             cursor = conn.execute(
                 "UPDATE runs SET display = NULL, display_generation = NULL "
                 "WHERE run_id = ? AND display = ? AND display_generation = ?",

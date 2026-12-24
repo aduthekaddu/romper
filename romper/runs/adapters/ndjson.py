@@ -22,6 +22,7 @@ from romper.runs.adapters.base import (
     Transport,
     Usage,
     WorkerAbandoned,
+    leader_exit,
 )
 from romper.runs.adapters.command import start_command
 from romper.runs.adapters.stdio import (
@@ -309,7 +310,7 @@ class NdjsonSession:
             if outcome is None and (frames.terminal is not None or not started):
                 raise
             try:
-                rc = self.proc.wait(timeout=SIGNAL_INTERRUPT_GRACE_SECONDS)
+                rc = leader_exit(self.proc, SIGNAL_INTERRUPT_GRACE_SECONDS)
             except subprocess.TimeoutExpired:
                 raise RunError(
                     "worker_failed", "worker closed stdout without exiting"

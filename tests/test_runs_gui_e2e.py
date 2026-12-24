@@ -175,6 +175,10 @@ def gui_runs_env(unserved_runs_env: LocalRunsEnv) -> LocalRunsEnv:
     later test a root with no daemon.
     """
     env = unserved_runs_env
+    # The cgroup v2 slice every host has, which a recorder's end is read from.
+    system = RunsLayout.local(env.local_root).cgroup_root / "system.slice"
+    system.mkdir(parents=True)
+    (system / "cgroup.events").write_text("populated 1\nfrozen 0\n")
     base_sha = _run_git(
         env.scratch_repo, "rev-parse", "HEAD", ceiling=env.local_root
     ).stdout.strip()
@@ -866,10 +870,12 @@ def test_a_start_that_cannot_prove_a_worker_gone_keeps_its_display(
     lock_fd = None
     run_dir_fd = layout.open_run_dir(run_id, create=True)
     if fault == "scope":
+        unit = f"romper-run-{run_id}-1.scope"
         runs.mark_worktree_ready(run_id)
-        runs.record_scope_unit(
-            run_id=run_id, turn_id=run.turn_id, unit=f"romper-run-{run_id}-1.scope"
-        )
+        runs.record_scope_unit(run_id=run_id, turn_id=run.turn_id, unit=unit)
+        scope = layout.cgroup_root / "system.slice" / unit
+        scope.mkdir()
+        (scope / "cgroup.events").write_text("populated 1\nfrozen 0\n")
         monkeypatch.setattr(driver, "drain_scope", lambda *args: "still populated")
     else:
         lock_fd = driver.take_worker_lock(layout, run_dir_fd)

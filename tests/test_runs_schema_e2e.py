@@ -325,8 +325,8 @@ SCHEMA_V4_SQL = {
     """,
 }
 
-# v5 adds one column to `runs` and one to `artifacts` and no object of its
-# own, and SQLite writes an added column after the table's last column and
+# v5 adds one column each to `runs`, `turns` and `artifacts` and no object of
+# its own, and SQLite writes an added column after the table's last column and
 # before its table constraints.
 SCHEMA_V5_OBJECTS = SCHEMA_V4_OBJECTS
 SCHEMA_V5_SQL = {
@@ -334,6 +334,10 @@ SCHEMA_V5_SQL = {
     "runs": SCHEMA_V4_SQL["runs"].replace(
         ", display_generation TEXT)",
         ", display_generation TEXT, worker_held INTEGER NOT NULL DEFAULT 0)",
+    ),
+    "turns": SCHEMA_V4_SQL["turns"].replace(
+        "usage_cache_write INTEGER,",
+        "usage_cache_write INTEGER, claimed_at TEXT,",
     ),
     "artifacts": SCHEMA_V4_SQL["artifacts"].replace(
         "finished_at TEXT,",
@@ -363,8 +367,10 @@ V4_RUNS_TABLE_INFO = (
 # every run the daemon that migrates settles itself before it claims anything.
 V5_RUN_COLUMNS = {"worker_held": 0}
 V5_RUNS_TABLE_INFO = (("worker_held", "INTEGER", 1, "0", 0),)
+# When a turn's claim took its slot, which no older version recorded.
+V5_TURNS_TABLE_INFO = (("claimed_at", "TEXT", 0, None, 0),)
 # Every key v5 adds to a row, on any table.
-V5_ADDED_KEYS = {*V5_RUN_COLUMNS, "recorder"}
+V5_ADDED_KEYS = {*V5_RUN_COLUMNS, "claimed_at", "recorder"}
 
 # The two reasons a store before v5 recorded for a run it settled closed
 # without proving its worker gone, and the run each is written on here: one the
@@ -380,6 +386,9 @@ V4_UNPROVED_RUNS = {
 # them: each ALTER lands after the table's last column.
 ADDED_RUN_COLUMNS = {**V4_RUN_COLUMNS, **V5_RUN_COLUMNS}
 ADDED_RUNS_TABLE_INFO = (*V4_RUNS_TABLE_INFO, *V5_RUNS_TABLE_INFO)
+# The columns v4 and v5 add to the tables a v2 or v3 store already has.
+ADDED_TABLE_INFO = {"runs": ADDED_RUNS_TABLE_INFO, "turns": V5_TURNS_TABLE_INFO}
+ADDED_KEYS = {*V4_RUN_COLUMNS, *V5_ADDED_KEYS}
 
 # The order a v2 store is built in: each table before the index over it.
 # `sqlite_sequence` is left out, because SQLite creates it for the AUTOINCREMENT
@@ -1215,7 +1224,7 @@ def test_daemon_migrates_a_v2_store_to_v5_once(
     after = _all_rows(db_path)
     assert {
         table: [
-            {key: value for key, value in row.items() if key not in ADDED_RUN_COLUMNS}
+            {key: value for key, value in row.items() if key not in ADDED_KEYS}
             for row in rows
         ]
         for table, rows in after.items()
@@ -1228,21 +1237,22 @@ def test_daemon_migrates_a_v2_store_to_v5_once(
     assert _query(db_path, "SELECT * FROM webhook_outbox") == []
     assert _query(db_path, "SELECT * FROM webhook_cursor") == []
     assert _query(db_path, "SELECT * FROM artifacts") == []
-    # The migration adds v3's two tables, v4's own table, v4's three columns
-    # on `runs`, and changes no other column of any v2 table.
+    # The migration adds v3's two tables, v4's own table and the columns v4 and
+    # v5 add to `runs` and `turns`, and changes no other column of any v2 table.
     after_tables = _read_table_info(db_path)
     assert {
         name: columns
         for name, columns in after_tables.items()
-        if name in tables_before and name != "runs"
-    } == {name: columns for name, columns in tables_before.items() if name != "runs"}
-    assert after_tables["runs"][: len(tables_before["runs"])] == tables_before["runs"]
-    assert (
-        tuple(
-            column[1:] for column in after_tables["runs"][len(tables_before["runs"]) :]
-        )
-        == ADDED_RUNS_TABLE_INFO
-    )
+        if name in tables_before and name not in ADDED_TABLE_INFO
+    } == {
+        name: columns
+        for name, columns in tables_before.items()
+        if name not in ADDED_TABLE_INFO
+    }
+    for name, added in ADDED_TABLE_INFO.items():
+        kept = len(tables_before[name])
+        assert after_tables[name][:kept] == tables_before[name]
+        assert tuple(column[1:] for column in after_tables[name][kept:]) == added
     assert set(after_tables) - set(tables_before) == {
         "artifacts",
         "webhook_cursor",
@@ -1362,7 +1372,7 @@ def test_daemon_migrates_a_v3_store_to_v5_once(
     after = _rows_of(db_path, V3_ROW_TABLES)
     assert {
         table: [
-            {key: value for key, value in row.items() if key not in ADDED_RUN_COLUMNS}
+            {key: value for key, value in row.items() if key not in ADDED_KEYS}
             for row in rows
         ]
         for table, rows in after.items()
@@ -1374,21 +1384,22 @@ def test_daemon_migrates_a_v3_store_to_v5_once(
     assert _query(db_path, "PRAGMA foreign_key_check") == []
     assert _query(db_path, "SELECT * FROM artifacts") == []
 
-    # The migration adds one table and v4's three columns on `runs`, and
-    # changes no other column of any v3 table.
+    # The migration adds one table and the columns v4 and v5 add to `runs` and
+    # `turns`, and changes no other column of any v3 table.
     after_tables = _read_table_info(db_path)
     assert {
         name: columns
         for name, columns in after_tables.items()
-        if name in tables_before and name != "runs"
-    } == {name: columns for name, columns in tables_before.items() if name != "runs"}
-    assert after_tables["runs"][: len(tables_before["runs"])] == tables_before["runs"]
-    assert (
-        tuple(
-            column[1:] for column in after_tables["runs"][len(tables_before["runs"]) :]
-        )
-        == ADDED_RUNS_TABLE_INFO
-    )
+        if name in tables_before and name not in ADDED_TABLE_INFO
+    } == {
+        name: columns
+        for name, columns in tables_before.items()
+        if name not in ADDED_TABLE_INFO
+    }
+    for name, added in ADDED_TABLE_INFO.items():
+        kept = len(tables_before[name])
+        assert after_tables[name][:kept] == tables_before[name]
+        assert tuple(column[1:] for column in after_tables[name][kept:]) == added
     assert set(after_tables) - set(tables_before) == {"artifacts"}
 
     assert first.stop() == 0, first.output()
@@ -1453,9 +1464,14 @@ def test_daemon_migrates_a_v4_store_to_v5_once(
     )
     assert _query(db_path, "PRAGMA foreign_key_check") == []
 
-    # The step adds one column to `runs` and one to `artifacts`, and touches
-    # nothing else.
-    added = {"runs": V5_RUNS_TABLE_INFO, "artifacts": V5_ARTIFACTS_TABLE_INFO}
+    # The step adds one column to each of these tables, and touches nothing
+    # else.
+    added = {
+        "runs": V5_RUNS_TABLE_INFO,
+        "turns": V5_TURNS_TABLE_INFO,
+        "artifacts": V5_ARTIFACTS_TABLE_INFO,
+    }
+    assert all(row["claimed_at"] is None for row in after["turns"])
     after_tables = _read_table_info(db_path)
     assert set(after_tables) == set(tables_before)
     assert {

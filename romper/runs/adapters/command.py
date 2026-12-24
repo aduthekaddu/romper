@@ -61,7 +61,7 @@ def start_command(
                 opened.callback(os.close, fd)
                 bound_credentials.append((path, fd))
 
-        return launcher.start_worker(
+        proc = launcher.start_worker(
             worktree=ctx.worktree,
             home_dir=ctx.home_dir,
             lock_fd=ctx.lock_fd,
@@ -77,3 +77,5 @@ def start_command(
                 prompt_stdin=prompt_stdin,
             ),
         )
+        ctx.on_spawn(proc)
+        return proc

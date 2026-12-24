@@ -63,6 +63,10 @@ def _host_root(tmp_path: Path) -> Path:
     current.chmod(RUNS_DIR_MODE)
     os.chown(current, TRUSTED_UID, RUN_GID)
     _host_egress(root)
+    # The cgroup v2 slice every host has, which says what still runs.
+    system = root.joinpath("sys", "fs", "cgroup", "system.slice")
+    system.mkdir(parents=True)
+    (system / "cgroup.events").write_text("populated 1\nfrozen 0\n")
     return root
 
 

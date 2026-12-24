@@ -206,6 +206,84 @@ def test_the_write_that_frees_a_slot_waits_no_longer_than_the_pass_has_left(
         layout.close()
 
 
+def test_clearing_a_held_runs_display_waits_no_longer_than_the_pass_has_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run with a screen writes twice: the row forgets the display, then
+    gives back the slot. Both writes get what is left of the pass, and one
+    that cannot finish leaves the row as it was for the next pass."""
+    layout, runs = _store(tmp_path)
+    blocker = None
+    try:
+        turn_id = _running(runs, layout, "storehelddisplay")
+        runs.fail_run(
+            run_id="storehelddisplay",
+            turn_id=turn_id,
+            reason=driver.SCOPE_UNDRAINED,
+            finished_at=AT,
+            worker_held=True,
+        )
+        with sqlite3.connect(layout.database) as conn:
+            conn.execute(
+                "UPDATE runs SET gui = 1, display = 81, display_generation = ?",
+                ("a" * 32,),
+            )
+        monkeypatch.setattr(driver, "display_manager", lambda: None)
+        monkeypatch.setattr(driver, "_stop_display", lambda *_args, **_kwargs: True)
+        held = runs.held_workers()
+        blocker = sqlite3.connect(layout.database, isolation_level=None)
+        blocker.execute("BEGIN IMMEDIATE")
+
+        started = time.monotonic()
+        daemon._release_proven_workers(layout, runs, held, set(), seconds=0.5)
+        took = time.monotonic() - started
+
+        assert took < 3.0, f"the pass ran {took:.1f} s on a 0.5 s budget"
+        blocker.execute("ROLLBACK")
+        assert runs.held_workers() == held, "the row still names its display"
+
+        daemon._release_proven_workers(layout, runs, held, set(), seconds=0.5)
+        assert runs.held_workers() == []
+        assert runs.named_displays() == set()
+    finally:
+        if blocker is not None:
+            if blocker.in_transaction:
+                blocker.execute("ROLLBACK")
+            blocker.close()
+        layout.close()
+
+
+def test_a_claim_records_when_it_took_the_slot(tmp_path: Path) -> None:
+    """A run holds its slot from the claim, well before its worker answers.
+
+    Each claimed turn keeps the time of its own claim, so a later turn of the
+    same run does not write over it, and a claim put back in the queue holds
+    no slot and keeps no time.
+    """
+    layout, runs = _store(tmp_path)
+
+    def claimed() -> list[str | None]:
+        with closing(sqlite3.connect(layout.database)) as conn:
+            rows = conn.execute("SELECT claimed_at FROM turns ORDER BY turn_id")
+            return [row[0] for row in rows]
+
+    try:
+        _create(runs, layout, "storeclaim")
+        assert claimed() == [None]
+        before = datetime.now().astimezone()
+
+        assert runs.claim_run("storeclaim") is not None
+
+        [at] = claimed()
+        assert at is not None
+        assert before <= datetime.fromisoformat(at) <= datetime.now().astimezone()
+
+        assert runs.release_claim("storeclaim")
+        assert claimed() == [None]
+    finally:
+        layout.close()
+
+
 def test_each_held_worker_pass_goes_on_from_where_the_last_stopped(
     tmp_path: Path, monkeypatch
 ) -> None:

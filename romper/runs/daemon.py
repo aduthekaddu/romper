@@ -494,9 +494,10 @@ def _release_proven_workers(
     rows it proved nothing about.
 
     The budget is read before each proof, the scope read inside one is given
-    the time that is left, down to its own one-second floor, and so is the
-    write that frees the slot: a write another writer keeps waiting past the
-    budget gives up with the slot still held, and the next pass writes it.
+    the time that is left, down to its own one-second floor, and so are the
+    writes that clear the display and free the slot: a write another writer
+    keeps waiting past the budget gives up with the slot still held, and the
+    next pass writes it.
     """
     deadline = time.monotonic() + seconds
     for held in _from_cursor(held_workers, start_at):
@@ -505,10 +506,8 @@ def _release_proven_workers(
         try:
             if not _worker_proven_gone(layout, held, live_workers, deadline=deadline):
                 continue
-            _release_proven_display(runs, held)
-            runs.release_held_worker(
-                held.run_id, busy=max(0.0, deadline - time.monotonic())
-            )
+            _release_proven_display(runs, held, deadline)
+            runs.release_held_worker(held.run_id, busy=store.busy_left(deadline))
         except (RunError, OSError):
             continue
     return None
@@ -532,7 +531,9 @@ def _from_cursor(
     return held_workers[first:] + held_workers[:first]
 
 
-def _release_proven_display(runs: store.RunStore, held: store.HeldWorker) -> None:
+def _release_proven_display(
+    runs: store.RunStore, held: store.HeldWorker, deadline: float
+) -> None:
     """Release the display a settled run still names, now that its worker is
     proven gone. A run that asked for no screen, or whose own release took,
     names none, and a stop that does not take leaves the row naming exactly
@@ -544,6 +545,7 @@ def _release_proven_display(runs: store.RunStore, held: store.HeldWorker) -> Non
         run_id=held.run_id,
         number=held.display,
         generation=held.display_generation,
+        deadline=deadline,
     )
 
 
@@ -825,7 +827,7 @@ def recover(
     """
     live_workers = _live_worker_runs(layout)
     if live_workers is not None:
-        runs.hold_settled_runs(live_workers)
+        runs.hold_live_workers(live_workers)
     artifacts.release_held_recorders(runs)
     for run in runs.active_runs():
         if shutdown is not None and shutdown.requested:
@@ -1257,7 +1259,7 @@ def _claim_until_stopped(
             live_workers = _live_worker_runs(layout)
             if live_workers is not None:
                 if not counted:
-                    runs.hold_settled_runs(live_workers)
+                    runs.hold_live_workers(live_workers)
                     counted = True
                 proof_from = _release_proven_workers(
                     layout,
