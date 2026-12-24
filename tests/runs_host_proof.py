@@ -2948,8 +2948,8 @@ def drainage_verdict(answers: dict[str, dict[str, str]]) -> tuple[bool, str]:
 
 
 def catalog_pin(key: str) -> dict[str, str]:
-    """The version, command and pinned commit of one catalog row, read from
-    this checkout. The pin is the claim a measured host is held to, so it comes
+    """The version, command, program and pinned commit of one catalog row, read
+    from this checkout. The pin is the claim a measured host is held to, so it comes
     from the tree being proved and never from the host."""
     name = CATALOG_IDS.get(key)
     if name is None:
@@ -2966,7 +2966,18 @@ def catalog_pin(key: str) -> dict[str, str]:
         "command": str(pinned.get("command") or ""),
         "commit": str(source.get("commit") or ""),
         "checkout": str(source.get("checkout") or "").removeprefix("~/"),
+        "binary": str(source.get("binary") or "").removeprefix("~/"),
     }
+
+
+def measured_program(key: str, pin: dict[str, str]) -> str:
+    """The program step 3 runs, as root, for one CLI. Setup's own launcher on
+    the PATH answers for every CLI but Hermes, whose launcher there starts the
+    desktop's install, a file the desktop account may write. A run launches the
+    root-owned tree setup built beside it, and so does this."""
+    if key == "hermes":
+        return f"{HERMES_RUNTIME_PARENT}/{pin.get('version')}/{pin.get('binary')}"
+    return pin.get("command") or key
 
 
 def signed_curl(token_file: str, path: str, options: str = "") -> str:
@@ -4298,12 +4309,12 @@ def _preserved(host: Host, label: str) -> dict[str, object]:
     }
 
 
-# What step 3 asks each CLI, with `/opt/romper/apps/bin` on PATH as the plan
-# says. Every answer is kept under --out: this is a measurement, and the row it
-# confirms or corrects is read by a person from that file.
+# What step 3 asks each CLI, with `/opt/romper/apps/bin` on PATH, where setup
+# puts the launchers. Every answer is kept under --out: this is a measurement,
+# and the row it confirms or corrects is read by a person from that file.
 MEASURE = """
 export PATH=/opt/romper/apps/bin:$PATH
-command -v -a {command} 2>&1 || true
+type -a {command} 2>&1 || true
 {command} --version 2>&1 | head -5 || true
 {command} --help 2>&1 | head -120 || true
 for sub in {subcommands}; do
@@ -4357,11 +4368,10 @@ def check_3e_real_adapter(proof: Proof, key: str, listed: object) -> None:
             proof.blocked(name, reason or "adapter_absent")
         return
     pin = catalog_pin(key)
-    command = pin.get("command") or key
     measured = host.sh(
         f"3e-measure-{key}",
         MEASURE.format(
-            command=shlex.quote(command),
+            command=shlex.quote(measured_program(key, pin)),
             subcommands=" ".join(shlex.quote(name) for name in CLI_SUBCOMMANDS),
             marker=VERSION_MARKER,
         ),
