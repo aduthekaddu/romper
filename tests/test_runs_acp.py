@@ -22,6 +22,7 @@ def _one_turn(
     after_the_prompt: tuple[dict[str, object], ...] = (),
     refused: bool = False,
     on_event: Mock | None = None,
+    prompt_taken: bool = True,
 ):
     """One turn with a 60 s timeout whose peer ends it at `reply_at`. Answers
     how the turn ended, and when."""
@@ -53,6 +54,12 @@ def _one_turn(
     session = object.__new__(acp.AcpSession)
     session.thread_id = None
     session.writer = Mock()
+
+    def send(data, on_written=None):
+        if on_written is not None and prompt_taken:
+            on_written()
+
+    session.writer.send = send
     session.reader = SimpleNamespace(read_frame=read_frame)
     outcome = session.run_turn(
         prompt="Synthetic slow turn",
@@ -210,3 +217,19 @@ def test_acp_a_list_of_commands_is_no_sign_that_the_prompt_was_taken(
         )
 
     assert (failure.value.code, on_started.call_count) == ("worker_failed", taken)
+
+
+def test_acp_an_answer_to_a_prompt_that_was_never_taken_completes_nothing(monkeypatch):
+    """An agent that ended its turn with part of the prompt still in romper's
+    hands settled as completed (3E-QQ-1)."""
+    on_started = Mock()
+    with pytest.raises(RunError) as failure:
+        _one_turn(
+            monkeypatch,
+            reply_at=1,
+            reason="end_turn",
+            on_started=on_started,
+            prompt_taken=False,
+        )
+
+    assert (failure.value.code, on_started.call_count) == ("worker_failed", 0)
