@@ -606,17 +606,19 @@ def _release_unnamed_displays(
 ) -> None:
     """Release every run display record no active run names.
 
-    A run display belongs to an active run only, so a settled row's display
-    is forgotten first, and every record no row names after that goes. A
-    run's record is its lease, and it is written before the run's row names
-    it (invariant 3), so a daemon killed between the two leaves a number that
-    nothing else would ever release. Only a host daemon reserves run displays,
-    and it runs this after its settle pass and before it claims a run, so no
-    reservation of its own is in flight. A record an active run names is left
-    to that run's settle, which drains the worker first: a stop that ended
-    the settle pass leaves such runs. Each record goes by its own number,
-    generation and kind, and one that cannot be read or stopped stays for the
-    next start, because a refusal here would refuse every start (B9).
+    A run display belongs to a run a driver owns, so the display of a settled
+    row, and of one a client has resumed since, is forgotten first, and every
+    record no row names after that goes. A run's record is its lease, and it is
+    written before the run's row names it (invariant 3), so a daemon killed
+    between the two leaves a number that nothing else would ever release. Only
+    a host daemon reserves run displays, and it runs this after its settle
+    pass, and again at the claim loop's first listing of the scopes, each
+    before it claims a run, so no reservation of its own is in flight. A record
+    an active run names is left to that run's settle, which drains the worker
+    first: a stop that ended the settle pass leaves such runs. Each record goes
+    by its own number, generation and kind, and one that cannot be read or
+    stopped stays for the next start, because a refusal here would refuse every
+    start (B9).
     """
     if layout.mode is not RunsMode.HOST:
         return
@@ -655,6 +657,20 @@ def _settle_run(
     """
     undrained = _drain_recorded_scope(layout, run)
     _settle_recorded_artifacts(runs, run)
+    if run.state == transitions.RunState.QUEUED:
+        # The turn this run waits with never had a worker. One the turn before
+        # it left holds the run's slot and display, and the pass that proves it
+        # gone gives both back (entries 54 and 55), so neither is touched here.
+        _settle(
+            runs,
+            audit,
+            run,
+            shutdown=shutdown,
+            drain=Drain.NOT_NEEDED,
+            snapshot=Snapshot.NOT_NEEDED,
+            reason=reason,
+        )
+        return
     if undrained is not None:
         # A scope that may still hold a process is a worker that may still
         # write, so the run fails closed with the scope as its reason. It may
@@ -850,11 +866,13 @@ def _settle_dropped(
 
     That thread is the run's only writer, so a run still active after it ends
     has no owner at all. The table that recovers a dead daemon's runs settles
-    it here, rather than leaving it active until this daemon stops (B8).
+    it here, rather than leaving it active until this daemon stops (B8). A
+    queued run was settled by that thread and resumed by a client since, so it
+    waits for its next claim and nothing is settled.
     """
     for run_id in run_ids:
         run = runs.read_active_run(run_id)
-        if run is None:
+        if run is None or run.state == transitions.RunState.QUEUED:
             continue
         _settle_run(
             layout, runs, audit, run, reason=THREAD_GONE_REASON, shutdown=shutdown
@@ -1260,6 +1278,10 @@ def _claim_until_stopped(
             if live_workers is not None:
                 if not counted:
                     runs.hold_live_workers(live_workers)
+                    # A start that could not list the scopes released no
+                    # display, and a run whose row names one can be given no
+                    # other.
+                    _release_unnamed_displays(layout, runs, audit)
                     counted = True
                 proof_from = _release_proven_workers(
                     layout,
@@ -1271,6 +1293,11 @@ def _claim_until_stopped(
         for run_id in work.queued_run_ids if counted else ():
             if shutdown.requested:
                 break
+            if run_id in threads and threads[run_id].is_alive():
+                # Resumed while the thread of its last turn still gives back
+                # the run's display and worker lock, which its next launch
+                # takes again.
+                continue
             claim = runs.claim_run(run_id)
             if claim is None:
                 continue

@@ -306,6 +306,10 @@ NO_SURVIVORS = "no-survivors"
 # the run holds the slot now, or it gave the slot back and nothing says when.
 HOLDING = "holding"
 UNBOUNDED = "unbounded"
+# How far the host's clock may move against its monotonic clock during the
+# burst before the step calls it set. A clock being slewed drifts less than this
+# and never goes back; systemd-timesyncd sets one that is 0.4 s off or more.
+CLOCK_STEP_SECONDS = 0.3
 # The states a run holds a slot in, as the scheduler counts them.
 SLOT_STATES = ("starting", "running", "stopping")
 # The states a turn is not finished in, as the transition table names them.
@@ -1611,9 +1615,29 @@ def agent_rows_verdict(
     )
 
 
+def _rows_a_client_gets(answer: object) -> object:
+    """The CLI's own answer as a remote client would get it. Only the CLI on
+    the host may spend an account login on a handshake, so a row signed in that
+    way carries `handshake` there and nowhere else."""
+    if not isinstance(answer, dict) or not isinstance(answer.get("agents"), list):
+        return answer
+    rows = []
+    for row in answer["agents"]:
+        if isinstance(row, dict) and row.get("credential") == "account":
+            verified = row.get("verified")
+            if isinstance(verified, list):
+                kept = [check for check in verified if check != "handshake"]
+                row = {**row, "verified": kept}
+        rows.append(row)
+    return {**answer, "agents": rows}
+
+
 def same_rows_verdict(answers: dict[str, object]) -> tuple[bool, str]:
     """5. The three surfaces answer with the same rows. Each row is compared
-    whole, so a surface that drops a field or a reason fails here."""
+    whole, so a surface that drops a field or a reason fails here. The one
+    difference allowed is the CLI's handshake with an account login."""
+    if "cli" in answers:
+        answers = {**answers, "cli": _rows_a_client_gets(answers["cli"])}
     shaped = {
         surface: answer["agents"]
         for surface, answer in answers.items()
@@ -1952,18 +1976,14 @@ def display_record_verdict(
 
 
 def display_released_verdict(
-    before: list[str], after: list[str], number: int, keep: tuple[int, ...]
+    before: list[str], after: list[str], number: int
 ) -> tuple[bool, str]:
     """7. Stopping the run released exactly its own display: that number's
-    record is gone, and every other record the host had, the desktop's
-    included, is still there."""
+    record is gone, and every other record the host had is still there. The
+    desktop's own display has no record, and is read by `desktop_state`."""
     gone = f"{number}.json" not in after
-    kept = sorted(f"{other}.json" for other in keep if f"{other}.json" in before)
-    survived = all(name in after for name in kept)
     lost = sorted(set(before) - set(after) - {f"{number}.json", f"{number}.env"})
-    return (gone and survived and not lost), (
-        f"released={gone} kept={len(kept)} others_lost={len(lost)}"
-    )
+    return (gone and not lost), f"released={gone} others_lost={len(lost)}"
 
 
 def artifact_file_verdict(
@@ -2360,6 +2380,11 @@ rows = [
 print(json.dumps(rows))
 """
 
+CLOCK_OFFSET = """
+import json, time
+print(json.dumps(time.time() - time.monotonic()))
+"""
+
 DIR_NAMES = """
 import json, os
 try:
@@ -2598,6 +2623,25 @@ def dir_names(host: Host, label: str, path: str) -> list[str]:
     if not isinstance(answer, list):
         raise HostError(f"{path} could not be listed: {answer}")
     return [str(name) for name in answer]
+
+
+def clock_offset(host: Host, label: str) -> float:
+    """How far this host's wall clock is ahead of its monotonic clock, which
+    changes only when somebody sets or slews the wall clock."""
+    return float(str(host.py(label, CLOCK_OFFSET)))
+
+
+def displays_after_release(host: Host, label: str, number: int) -> list[str]:
+    """The display records of this host once this number's is gone. A run
+    settles before its display is released, so the first read after a stop or a
+    restart can still find it. The names are the last ones read, so a display
+    nothing releases is read back as one that is still there."""
+    deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
+    while True:
+        names = dir_names(host, label, DISPLAY_RECORDS)
+        if f"{number}.json" not in names or time.monotonic() >= deadline:
+            return names
+        time.sleep(1)
 
 
 def ledger_lines(host: Host, label: str, path: str) -> list[str]:
@@ -3403,6 +3447,7 @@ def check_3e_concurrency(
     # Every row before the burst creates anything: a run that had given back
     # its slot by then is no part of the window the limit claim is about.
     before = run_rows(host, "3e-burst-before")
+    clock = clock_offset(host, "3e-burst-clock-before")
     try:
         # The runs that fill the limit hold until they are stopped. The one
         # that has to wait for a slot is a run of the scratch repository, so
@@ -3424,6 +3469,11 @@ def check_3e_concurrency(
             "6: three runs at once leave the global limit full and one queued",
             *burst_verdict(states, GLOBAL_CONCURRENCY, waiting),
         )
+        # A run fills its slot from the claim, while its worker has no store
+        # and no scope yet, and a run stopped that early never gets a scope.
+        for index, run in enumerate(held):
+            if states.get(run) in SLOT_STATES:
+                wait_held(host, f"3e-burst-held-{index}", run)
         workspaces = {}
         for run in [run for run, state in states.items() if state in SLOT_STATES]:
             store = owners(
@@ -3464,7 +3514,13 @@ def check_3e_concurrency(
     # it ends its row bounds nothing.
     peak, overlap = slot_overlap(run_rows(host, "3e-burst-spans"), started, before)
     limit_name = "6: no more runs held a slot than the limit allows"
-    if peak is None:
+    # The rows of different runs are in order only on a clock nobody set.
+    stepped = clock_offset(host, "3e-burst-clock-after") - clock
+    if abs(stepped) > CLOCK_STEP_SECONDS:
+        proof.blocked(
+            limit_name, f"the host's clock was set by {stepped:.1f} s in the burst"
+        )
+    elif peak is None:
         proof.blocked(limit_name, overlap)
     elif peak < GLOBAL_CONCURRENCY:
         proof.blocked(
@@ -3588,15 +3644,17 @@ def read_json(host: Host, label: str, path: str) -> object:
 
 
 def desktop_state(host: Host, label: str) -> dict[str, object]:
-    """What the desktop's own display looks like now: its record, its socket
-    and its unit. A run may change none of the three."""
+    """What the desktop's own display looks like now: its socket, its unit's
+    state and which start of that unit it is, so a desktop that was restarted
+    is a change as well. A run may change none of the three. There is no record
+    to read: `romper start` owns display 77, and the allocator that writes the
+    records never hands it out."""
     socket = f"{X11_SOCKETS}/X{DESKTOP_DISPLAY}"
+    unit = "romper-desktop.service"
     return {
-        "record": read_json(
-            host, f"{label}-record", f"{DISPLAY_RECORDS}/{DESKTOP_DISPLAY}.json"
-        ),
         "socket": owners(host, f"{label}-socket", [socket]).get(socket),
-        "unit": unit_state(host, f"{label}-unit", "romper-desktop.service"),
+        "unit": unit_state(host, f"{label}-unit", unit),
+        "invocation": unit_property(host, f"{label}-invocation", unit, "InvocationID"),
     }
 
 
@@ -3700,10 +3758,10 @@ def check_3e_artifacts(
     before = dir_names(host, "3e-displays-before-stop", DISPLAY_RECORDS)
     desktop_before = desktop_state(host, "3e-desktop-before-stop")
     stop_runs(proof, "3e-gui-stop", [run_id], "the GUI run")
-    after = dir_names(host, "3e-displays-after-stop", DISPLAY_RECORDS)
+    after = displays_after_release(host, "3e-displays-after-stop", number)
     proof.check(
         "7: stopping the run releases exactly its own display",
-        *display_released_verdict(before, after, number, (DESKTOP_DISPLAY,)),
+        *display_released_verdict(before, after, number),
     )
     proof.check(
         "7: the desktop's own display is untouched by the run's stop",
@@ -4038,9 +4096,10 @@ def check_3e_recovery(
                     RECOVERY_CLAIMS[2],
                     *display_released_verdict(
                         before_displays,
-                        dir_names(host, "3e-recovery-displays-after", DISPLAY_RECORDS),
+                        displays_after_release(
+                            host, "3e-recovery-displays-after", display
+                        ),
                         display,
-                        (DESKTOP_DISPLAY,),
                     ),
                 )
             else:

@@ -284,6 +284,32 @@ def test_a_claim_records_when_it_took_the_slot(tmp_path: Path) -> None:
         layout.close()
 
 
+def test_a_turn_never_ends_before_it_was_claimed(tmp_path: Path) -> None:
+    """A clock that steps back while a launch fails writes no end before the
+    claim. The claim leaves no event and no start time, so nothing the run held
+    said how late it was, and a slot held from ten to eight is one a count over
+    the rows' own times never sees (3E-S-2)."""
+    layout, runs = _store(tmp_path)
+    with closing(layout):
+        turn_id = _create(runs, layout, "storeclockback")
+        assert runs.claim_run("storeclockback") is not None
+
+        # The run was created at AT and claimed now, months later.
+        runs.fail_run(
+            run_id="storeclockback",
+            turn_id=turn_id,
+            reason="worker_failed",
+            finished_at=AT,
+            worker_held=False,
+        )
+
+        with closing(sqlite3.connect(layout.database)) as conn:
+            [(claimed, finished)] = conn.execute(
+                "SELECT claimed_at, finished_at FROM turns"
+            ).fetchall()
+    assert datetime.fromisoformat(finished) >= datetime.fromisoformat(claimed)
+
+
 def test_each_held_worker_pass_goes_on_from_where_the_last_stopped(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -464,6 +490,44 @@ def test_every_queued_event_names_its_turn(tmp_path: Path) -> None:
     assert [
         payload.get("turn_seq") for payload in _payloads(runs, run_id, "run.queued")
     ] == [1, 2]
+
+
+def test_a_stop_writes_when_it_ended_what_waited(tmp_path: Path) -> None:
+    """A stop of a running run ends the turns queued behind the active one and
+    the steer its worker was never sent, and each keeps the time it ended. A
+    settled row with no time reads as one whose end nobody knows, which is what
+    the count of slots held at once refuses to count (3E-S-3)."""
+    layout, runs = _store(tmp_path)
+    run_id = "storestopstamps"
+
+    with closing(layout):
+        _running(runs, layout, run_id)
+        runs.queue_turn(
+            run_id=run_id,
+            action=Action.MESSAGE,
+            prompt=SECOND_PROMPT,
+            prompt_digest=digest_text(SECOND_PROMPT),
+            created_at=AT,
+        )
+        runs.request_steer(
+            run_id=run_id,
+            prompt=SECOND_PROMPT,
+            prompt_digest=digest_text(SECOND_PROMPT),
+            created_at=AT,
+        )
+
+        assert runs.request_stop(run_id=run_id, requested_at=AT).needs_wait
+
+        with closing(sqlite3.connect(layout.database)) as conn:
+            turns = conn.execute(
+                "SELECT state, finished_at IS NOT NULL FROM turns ORDER BY seq"
+            ).fetchall()
+            steers = conn.execute(
+                "SELECT state, settled_at IS NOT NULL FROM steers"
+            ).fetchall()
+    # The active turn ends when its driver settles it, not here.
+    assert turns == [("running", 0), ("stopped", 1)]
+    assert steers == [("rejected", 1)]
 
 
 def _statements(monkeypatch, call) -> list[str]:

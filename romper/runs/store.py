@@ -976,12 +976,15 @@ def _monotonic_timestamp(
             parsed = _parse_utc_timestamp(raw_ts)
             if parsed is not None and parsed > floor_dt:
                 floor_dt = parsed
-    event_row = conn.execute(
+    # A claim writes its own time and no event, so the last event alone does
+    # not say how late this run has got.
+    for query in (
         "SELECT created_at FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
-        (run_id,),
-    ).fetchone()
-    if event_row is not None:
-        parsed = _parse_utc_timestamp(event_row["created_at"])
+        "SELECT claimed_at FROM turns WHERE run_id = ? "
+        + "AND claimed_at IS NOT NULL ORDER BY seq DESC LIMIT 1",
+    ):
+        row = conn.execute(query, (run_id,)).fetchone()
+        parsed = None if row is None else _parse_utc_timestamp(row[0])
         if parsed is not None and parsed > floor_dt:
             floor_dt = parsed
     return candidate if floor_dt == candidate_dt else floor_dt.isoformat()
@@ -2549,7 +2552,10 @@ class RunStore:
         one run would write to one checkout. It keeps no other run waiting.
 
         The time is read inside the transaction, after the count that allowed
-        the claim, so it is never earlier than the settle that freed the slot.
+        the claim, so it is later than the settle that freed the slot on a
+        host whose clock was not set back in between. Only this run's own times
+        are held in order: a time from a clock that was once set ahead would
+        otherwise be written into every later run.
         """
         if self._scheduler is None:
             raise RunError("store_unavailable", "claim requires a scheduler config")
@@ -2714,9 +2720,10 @@ class RunStore:
         """Forget the display every settled run's row still names, unless that
         run's worker may still be drawing on it.
 
-        A run display belongs to an active run only. A run's own thread
+        A run display belongs to a run a driver owns. A run's own thread
         releases its display after the turn settled the run, so a daemon
-        killed between the two leaves a settled row that still names one.
+        killed between the two leaves a settled row that still names one, and
+        a client may have resumed that run since, which leaves it queued.
 
         A row whose slot is still held is the one exception: nothing proved
         that worker gone, so the screen stays the run's own and the row goes
@@ -2725,13 +2732,12 @@ class RunStore:
         would stop a server a live worker may be drawing on. The pass that
         proves the worker gone releases the display and clears the row.
         """
-        active = ",".join("?" * len(transitions.ACTIVE_RUN_STATES))
-        states = tuple(str(state) for state in sorted(transitions.ACTIVE_RUN_STATES))
+        states = sorted(UNOWNED_STATE_NAMES)
         with self._write_tx() as conn:
             conn.execute(
                 "UPDATE runs SET display = NULL, display_generation = NULL "
                 "WHERE display IS NOT NULL AND worker_held = 0 "
-                f"AND state NOT IN ({active})",
+                f"AND state IN ({','.join('?' * len(states))})",
                 states,
             )
 
@@ -3254,13 +3260,20 @@ class RunStore:
                         settled_run=_serialize_run(row), needs_wait=False
                     )
                 return StopRequestResult(needs_wait=True)
+            finished_at = _monotonic_timestamp(conn, run_id, requested_at)
             if not outcome.settles_run:
+                # The driver ends the turn it has. The turns queued behind it
+                # and the steer it was never sent end here.
                 _write_outcome(
-                    conn, run_id=run_id, view=view, outcome=outcome, host=self._host
+                    conn,
+                    run_id=run_id,
+                    view=view,
+                    outcome=outcome,
+                    at=finished_at,
+                    host=self._host,
                 )
                 return StopRequestResult(needs_wait=True)
             # No daemon thread holds a queued run, so the stop settles it here.
-            finished_at = _monotonic_timestamp(conn, run_id, requested_at)
             _write_outcome(
                 conn,
                 run_id=run_id,

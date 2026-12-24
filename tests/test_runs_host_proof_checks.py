@@ -79,9 +79,11 @@ from runs_host_proof import (
     check_restart_and_crash,
     check_slice3e,
     control_choice,
+    desktop_state,
     digest_with_bearer,
     display_record_verdict,
     display_released_verdict,
+    displays_after_release,
     distinct_workspaces_verdict,
     drain_state,
     egress_verdict,
@@ -755,6 +757,39 @@ def test_same_rows_verdict_fails_surfaces_that_differ(answers: dict) -> None:
     assert same_rows_verdict(answers)[0] is False
 
 
+def handshaken(credential: str, *verified: str) -> dict[str, object]:
+    """One surface's answer for a real CLI signed in this way."""
+    return {
+        "agents": [
+            {
+                **AGENT_ROW,
+                "worker": "codex",
+                "credential": credential,
+                "verified": ["credential", *verified],
+            }
+        ]
+    }
+
+
+def test_same_rows_verdict_expects_the_account_probe_of_the_cli_alone() -> None:
+    """Only the CLI on the host may spend an account login on a handshake, so
+    its row says one more thing than a remote client's, and that is the one
+    difference the claim allows. A remote answer that carries it is the route
+    probing an account, and a missing handshake with an API key is a lost
+    field."""
+    probed = handshaken("account", "handshake")
+    unprobed = handshaken("account")
+    assert same_rows_verdict({"cli": probed, "rest": unprobed})[0] is True
+    assert same_rows_verdict({"cli": probed, "rest": probed})[0] is False
+    assert same_rows_verdict({"cli": unprobed, "rest": probed})[0] is False
+    assert (
+        same_rows_verdict(
+            {"cli": handshaken("api_key", "handshake"), "rest": handshaken("api_key")}
+        )[0]
+        is False
+    )
+
+
 def test_agents_privacy_verdict_passes_an_answer_that_names_neither() -> None:
     assert (
         agents_privacy_verdict(json.dumps(every_row()), (TAILNET_HOST, "HOSTNAME"))[0]
@@ -1039,26 +1074,47 @@ def test_display_record_verdict_fails_what_it_must_not_accept(
 
 
 def test_display_released_verdict_passes_a_release_of_one_number() -> None:
-    before = ["77.json", "77.env", "78.json", "78.env"]
-    after = ["77.json", "77.env"]
-    assert display_released_verdict(before, after, 78, (77,))[0] is True
+    before = ["78.env", "78.json", "79.env", "79.json"]
+    assert display_released_verdict(before, ["79.env", "79.json"], 78)[0] is True
+    # The desktop's own display has no record, so a host with no other display
+    # is left with none.
+    assert display_released_verdict(["78.env", "78.json"], [], 78)[0] is True
 
 
 @pytest.mark.parametrize(
     ("before", "after"),
     [
         # The run's own display is still there.
-        (["77.json", "78.json"], ["77.json", "78.json"]),
-        # The desktop's record went with it.
-        (["77.json", "78.json"], []),
-        # Another run's record went with it.
-        (["77.json", "78.json", "79.json"], ["77.json"]),
+        (["78.json", "79.json"], ["78.json", "79.json"]),
+        # Another display's record went with it.
+        (["78.json", "79.json"], []),
+        (["78.json", "79.json", "80.json"], ["80.json"]),
     ],
 )
 def test_display_released_verdict_fails_a_release_that_took_another(
     before: list[str], after: list[str]
 ) -> None:
-    assert display_released_verdict(before, after, 78, (77,))[0] is False
+    assert display_released_verdict(before, after, 78)[0] is False
+
+
+@pytest.mark.parametrize("released", [True, False])
+def test_the_display_readback_waits_for_the_release_after_the_settle(
+    released: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run settles first and its display goes back after that, so the first
+    read of the records can still name it. The wait has an end: a display
+    nothing releases is read as one that is still there."""
+    monkeypatch.setattr("runs_host_proof.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0.05)
+    reads = [["78.env", "78.json", "79.json"]] * 2 + [["79.json"]] * released
+
+    class ReleasingHost(Host):
+        def _run(self, label: str, interpreter: str, script: str) -> str:
+            return json.dumps(reads.pop(0) if reads[1:] else reads[0])
+
+    after = displays_after_release(ReleasingHost(None, tmp_path / "out"), "after", 78)
+
+    assert ("78.json" in after) is not released
 
 
 DIGEST = "a" * 64
@@ -2127,13 +2183,19 @@ class BurstHost(Host):
         drains: dict[str, str] | None = None,
         spans: dict[str, dict[str, object]] | None = None,
         before: dict[str, dict[str, object]] | None = None,
+        clock_step: float = 0.0,
     ) -> None:
         super().__init__(None, out)
         self.scripts: list[tuple[str, str]] = []
+        self.clock_step = clock_step
         self.scoped = scoped
         self.drains = drains or {}
         self.spans = spans if spans is not None else burst_spans()
         self.before = before or {}
+        # The runs the step has seen holding. Until a worker holds, its run is
+        # `starting`: the row fills a slot, and the snapshot store and the
+        # scope are not there yet.
+        self.holding: set[str] = set()
 
     @property
     def labels(self) -> list[str]:
@@ -2142,8 +2204,14 @@ class BurstHost(Host):
     def _named(self, script: str) -> str:
         return next((run for run in (*BURST_RUNS_IDS, *PAIR_RUNS) if run in script), "")
 
+    def _launched(self, run: str) -> bool:
+        """Whether a worker of this run was started before it was stopped. The
+        run that waited is stopped by nothing, so it always gets its worker."""
+        return run in self.holding or run == BURST_RUNS_IDS[-1]
+
     def _turns(self, run: str) -> str:
-        scope = f"romper-run-{run}-1.scope" if run in self.scoped else None
+        named = run in self.scoped and self._launched(run)
+        scope = f"romper-run-{run}-1.scope" if named else None
         return json.dumps([{"state": "running", "scope_unit": scope}])
 
     def _run(self, label: str, interpreter: str, script: str) -> str:
@@ -2155,6 +2223,9 @@ class BurstHost(Host):
             return cli_answer({"run_id": run, "state": "queued"})
         if label in [f"3e-agent-limit-{index}" for index in range(3)]:
             return cli_answer({"run_id": f"pair-{label[-1]}", "state": "queued"})
+        if label.startswith("3e-burst-held-"):
+            self.holding.add(named)
+            return "held\n"
         if label == "3e-burst-rows":
             return json.dumps(
                 {
@@ -2165,7 +2236,7 @@ class BurstHost(Host):
                         "worktree": f"{RUNS_DIR}/{run}/worktree",
                     }
                     for run, state in zip(
-                        BURST_RUNS_IDS, ("running", "running", "queued"), strict=True
+                        BURST_RUNS_IDS, ("starting", "starting", "queued"), strict=True
                     )
                 }
             )
@@ -2180,6 +2251,10 @@ class BurstHost(Host):
             )
         if label == "3e-burst-before":
             return json.dumps(self.before)
+        if label == "3e-burst-clock-before":
+            return json.dumps(1000.0)
+        if label == "3e-burst-clock-after":
+            return json.dumps(1000.0 + self.clock_step)
         if label == "3e-burst-spans":
             # Until the run that waited has settled, its row names no end, and
             # a count read then is not over every worker of the burst.
@@ -2192,7 +2267,8 @@ class BurstHost(Host):
             return cli_answer({"queue": {"blocked_by": limit if waiting else None}})
         if label.startswith("3e-burst-store-"):
             run = label.removeprefix("3e-burst-store-")
-            return json.dumps({f"{RUNS_DIR}/{run}/snapshots.git": {"uid": 0}})
+            store = {"uid": 0} if self._launched(run) else {"missing": 2}
+            return json.dumps({f"{RUNS_DIR}/{run}/snapshots.git": store})
         if label.startswith(("3e-burst-turns-", "3e-burst-scope-")):
             return self._turns(label.split("-", 3)[3])
         if label.startswith("3e-burst-drain-"):
@@ -2372,6 +2448,10 @@ def test_the_burst_step_drains_the_scope_of_every_run_it_started(
         f"3e-burst-{BURST_AGENTS[0]}"
     )
     assert host.labels.index("3e-burst-spans") > host.labels.index("3e-burst-queued-0")
+    # A slot is full from the claim, before the worker has a scope or a store,
+    # so what each run has of its own is read once its worker holds.
+    own = "6: each run that held a slot had its own scope, worktree and store"
+    assert results[own] == (PASS, "runs=2 named=True distinct=True stores=True")
 
 
 @pytest.mark.parametrize(
@@ -2447,6 +2527,30 @@ def test_the_burst_step_computes_the_peak_it_claims(
 
 
 @pytest.mark.parametrize(
+    ("step", "verdict"),
+    [(-2.0, BLOCKED), (2.0, BLOCKED), (0.01, PASS)],
+)
+def test_the_burst_step_counts_no_slots_across_a_clock_that_stepped(
+    step: float, verdict: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The count orders the claims and ends of different runs by the host's
+    clock. A clock set back between two of them can hide an overlap or make
+    one, so the claim is not proved on a host whose clock was set while the
+    burst ran. A clock being slewed never goes back, and is no reason."""
+    monkeypatch.setattr("runs_host_proof.SETTLE_TIMEOUT_SECONDS", 0)
+    host = BurstHost(tmp_path / "out", clock_step=step)
+    proof = Proof(host)
+
+    check_3e_concurrency(proof, list(BURST_AGENTS), "other.scope")
+
+    results = {name: answer for name, answer, _ in proof.results}
+    assert results[LIMIT_CLAIM] == verdict
+    assert host.labels.index("3e-burst-clock-after") > host.labels.index(
+        "3e-burst-spans"
+    )
+
+
+@pytest.mark.parametrize(
     ("scoped", "drains", "unproven"),
     [
         # The run that waited for a slot ran a turn like the other two, and its
@@ -2504,6 +2608,10 @@ def test_the_drainage_readback_asks_systemd_and_the_cgroup(tmp_path: Path) -> No
 X_SOCKET_PATH = "/tmp/.X11-unix/X77"
 
 
+# The id systemd gave the desktop unit's current start.
+DESKTOP_INVOCATION = "c" * 32
+
+
 # A recorder unit as the artifact row stores it: the bare name `systemd-run
 # --unit=` was given, which systemd runs as a `.service` (romper/runs/artifacts.py).
 RECORDER_UNIT = f"romper-run-record-{'f' * 32}"
@@ -2530,6 +2638,9 @@ class RecoveryHost(Host):
         # interrupt was sent to a turn that had been read running.
         self.reads: dict[str, int] = {}
         self.refused: list[str] = []
+        # What the display directory holds after the restart, one read at a
+        # time: the daemon settles the run before it releases the display.
+        self.displays = [["78.env", "78.json"], []]
 
     def _recorder(self, script: str) -> str:
         """What the drainage readback prints for the GUI run's recorder. systemd
@@ -2567,9 +2678,10 @@ class RecoveryHost(Host):
                 }
             )
         if label == "3e-recovery-displays-after":
-            return json.dumps(["77.json"])
+            left = self.displays
+            return json.dumps(left.pop(0) if left[1:] else left[0])
         if label == "3e-recovery-displays-before":
-            return json.dumps(["77.json", "78.json"])
+            return json.dumps(["78.env", "78.json"])
         if label == "3e-recovery-restart":
             self.restarted = True
             return ""
@@ -2584,8 +2696,8 @@ class RecoveryHost(Host):
         if label.startswith("3e-recovery-recorder"):
             return self._recorder(script)
         if "-desktop-" in label:
-            if label.endswith("-record"):
-                return json.dumps({"display": ":77", "kind": "desktop"})
+            if label.endswith("-invocation"):
+                return f"{DESKTOP_INVOCATION}\n"
             if label.endswith("-socket"):
                 return json.dumps({X_SOCKET_PATH: {"uid": 1000, "link": False}})
             return "active\n"
@@ -2811,15 +2923,42 @@ def preserved(**fields: object) -> dict[str, object]:
         "firewall": {"nftables": [{"table": {"family": "inet", "name": "romper"}}]},
         "endpoints": {"mcp": "404", "runs": "401"},
         "desktop": {
-            "record": {"display": ":77", "kind": "desktop"},
             "socket": {"uid": 1000, "link": False},
             "unit": "active",
+            "invocation": DESKTOP_INVOCATION,
         },
     } | fields
 
 
 def test_preserved_verdict_passes_a_host_nothing_of_the_mode_changed() -> None:
     assert preserved_verdict(preserved(), preserved())[0] is True
+
+
+def test_a_desktop_that_was_restarted_is_a_change(tmp_path: Path) -> None:
+    """What the desktop's own display is read for. A restarted desktop has the
+    same socket and is active again, so only the unit's own invocation says it
+    is another start. No record of display 77 is asked for: no host has one."""
+
+    class DesktopHost(Host):
+        def __init__(self) -> None:
+            super().__init__(None, tmp_path / "out")
+            self.starts = 0
+            self.scripts: list[str] = []
+
+        def _run(self, label: str, interpreter: str, script: str) -> str:
+            self.scripts.append(script)
+            if label.endswith("-socket"):
+                return json.dumps({X_SOCKET_PATH: {"uid": 1000, "link": False}})
+            if label.endswith("-invocation"):
+                return f"{self.starts:032x}\n"
+            return "active\n"
+
+    host = DesktopHost()
+    before = desktop_state(host, "before")
+    assert untouched_verdict(before, desktop_state(host, "after"))[0] is True
+    host.starts += 1
+    assert untouched_verdict(before, desktop_state(host, "after"))[0] is False
+    assert not [script for script in host.scripts if "77.json" in script]
 
 
 def unit_directory(root: Path) -> Path:
@@ -2941,8 +3080,8 @@ def test_the_unit_snapshot_of_a_real_host_leaves_no_field_unread() -> None:
             preserved(serve={"unreadable": 1}),
         ),
         (
-            preserved(desktop={"record": {"unreadable": "FileNotFoundError"}}),
-            preserved(desktop={"record": {"unreadable": "FileNotFoundError"}}),
+            preserved(desktop={"unit": "active", "invocation": ""}),
+            preserved(desktop={"unit": "active", "invocation": ""}),
         ),
         ({}, {}),
     ],
@@ -3074,6 +3213,8 @@ class AdapterHost(Host):
             {"seq": 1, "state": "queued", "scope_unit": "romper-run-real-2-1.scope"},
             {"seq": 1, "state": "running", "scope_unit": "romper-run-real-2-1.scope"},
         ]
+        # The state the step last read, which is all it knows when it steers.
+        self.read = ""
 
     @property
     def labels(self) -> list[str]:
@@ -3104,9 +3245,11 @@ class AdapterHost(Host):
         if label == "3e-real-turn-codex":
             return cli_answer({"run_id": "real-2", "state": "running"})
         if label == "3e-real-taken-codex":
-            return json.dumps([self.turns.pop(0) if self.turns[1:] else self.turns[0]])
+            turn = self.turns.pop(0) if self.turns[1:] else self.turns[0]
+            self.read = str(turn["state"])
+            return json.dumps([turn])
         if label in ("3e-real-steer-codex", "3e-real-interrupt-codex"):
-            if self.turns[0]["state"] != "running":
+            if self.read != "running":
                 return cli_answer({"run_id": "real-2", "error": "no_active_turn"}, 1)
             return cli_answer({"run_id": "real-2", "steer": 1})
         if label == "3e-real-interrupted-codex":
@@ -3436,6 +3579,15 @@ def test_slice3e_runs_every_step(
         ]
     }
     listed["agents"][-1].update(status="not_ready", reasons=["missing"])
+    # A CLI signed in with an account: the route never probes it.
+    remote = json.loads(json.dumps(listed))
+    for answered, verified in (
+        (listed, ["credential", "handshake"]),
+        (remote, ["credential"]),
+    ):
+        codex = next(row for row in answered["agents"] if row["agent"] == "codex")
+        codex.update(credential="account", verified=verified)
+    displays = [["78.env", "78.json"], []]
     tree = f"{HERMES_RUNTIME_PARENT}/1.2.3"
     artifact = {
         "artifact_id": ARTIFACT_ID,
@@ -3466,7 +3618,7 @@ def test_slice3e_runs_every_step(
         "3e-tailnet-name": json.dumps(TAILNET_HOST),
         "3e-hostname": "HOST",
         "3e-agents-401": "401",
-        "3e-agents-rest": json.dumps(listed),
+        "3e-agents-rest": json.dumps(remote),
         "3e-agents-403": "403",
         "3e-create-not-ready": cli_answer(
             {"error": "agent_not_ready", "reasons": ["missing"]}, 1
@@ -3478,10 +3630,9 @@ def test_slice3e_runs_every_step(
         "3e-gui-user": "romper-run",
         "3e-gui-socket": json.dumps({f"/tmp/.X11-unix/X{DISPLAY}": X_SOCKET}),
         "3e-gui-unit": "active",
-        "3e-displays-before-stop": json.dumps(["77.json", "78.json"]),
+        "3e-displays-before-stop": json.dumps(["78.env", "78.json"]),
         "3e-gui-stop-0": cli_answer({"state": "stopping"}),
         "3e-gui-stop-settled-0": cli_answer({"state": "stopped"}),
-        "3e-displays-after-stop": json.dumps(["77.json"]),
         "3e-artifact-rows": json.dumps([artifact]),
         "3e-artifact-as-run": "refused",
         "3e-artifact-as-root": "opened",
@@ -3526,6 +3677,8 @@ def test_slice3e_runs_every_step(
             return burst._run(label, interpreter, script)
         if label.startswith("3e-recovery-") or "-desktop-" in label:
             return recovery._run(label, interpreter, script)
+        if label == "3e-displays-after-stop":
+            return json.dumps(displays.pop(0) if displays[1:] else displays[0])
         if label in {
             "3e-web-0",
             "3e-web-1",
