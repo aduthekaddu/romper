@@ -138,6 +138,8 @@ forget() {
   rm -f "$temp"
 }
 
+# The run credentials are matched by the two names their store writes, not by
+# agent: an operator can name an agent of their own.
 cleanup_etc() {
   local path
   owned "$ETC" || return 0
@@ -146,7 +148,7 @@ cleanup_etc() {
     "$ETC/runs-serve.json" "$ETC/runs-serve.lock" \
     "$ETC/secrets/cloudflare-api-token" "$ETC/secrets/tunnel-token" \
     "$ETC/secrets/tailscale-auth-key" "$ETC/secrets/runs-webhook.key" \
-    "$ETC/secrets/runs/codex.json"
+    "$ETC"/secrets/runs/*.json "$ETC"/secrets/runs/.*.tmp
   rmdir "$ETC/secrets/runs" "$ETC/secrets" "$ETC" 2>/dev/null || true
   if [[ -e $ETC || -L $ETC ]]; then
     log "Kept $ETC"
