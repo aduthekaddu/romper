@@ -1455,6 +1455,13 @@ DATABASE = f"{RUNS_DIR}/runs.sqlite3"
 AUDIT_LOG = "/var/log/romper/runs-audit.jsonl"
 OWNED_LEDGER = "/var/lib/romper/owned"
 PACKAGE_LEDGER = "/var/lib/romper/packages"
+LEDGER_FILES = (OWNED_LEDGER, "/var/lib/romper/accounts", PACKAGE_LEDGER)
+# The services a set-up host runs, and what `systemctl is-active` says of them.
+UNITS = tuple(
+    f"romper-{one}.service"
+    for one in ("desktop", "firewall", "mcp", "runs", "stream", "tunnel", "web")
+)
+ACTIVE = ("active",) * len(UNITS)
 USAGE_DATABASE = "/var/lib/romper/usage/usage.sqlite3"
 RECORDINGS = "/var/lib/romper/recordings"
 ACCOUNTS = ("romper", "romper-tunnel", "romper-run")
@@ -1481,14 +1488,58 @@ def root(*argv: str) -> tuple[str, ...]:
     return ("sudo", "-n", *argv)
 
 
-def mode_of(path: str) -> tuple[str, ...]:
-    """A path's mode and owner, which is nothing at all once it is gone."""
-    return root("stat", "-c", "%a %U:%G", path)
-
-
 def reads(source: str, *args: object) -> tuple[str, ...]:
     """A readback in the host's own python3 and its standard library."""
     return root("python3", "-I", "-c", source, *(str(arg) for arg in args))
+
+
+def mode_of(path: str) -> tuple[str, ...]:
+    """A path's mode and owner, which is nothing at all once it is gone."""
+    return reads(PATH_MODE, path)
+
+
+# Only the kernel's own "no such file" says that a path is gone. Every other
+# refusal ends the program with an error, which `read_back` calls unread.
+PATH_MODE = """
+import grp, os, pwd, stat, sys
+try:
+    info = os.lstat(sys.argv[1])
+except FileNotFoundError:
+    raise SystemExit(0)
+owner = pwd.getpwuid(info.st_uid).pw_name, grp.getgrgid(info.st_gid).gr_name
+print("%o %s:%s" % ((stat.S_IMODE(info.st_mode),) + owner))
+"""
+LINK_TARGET = """
+import os, sys
+try:
+    print(os.readlink(sys.argv[1]))
+except FileNotFoundError:
+    pass
+"""
+# How many lines of a file hold a text. A file that is not there is an error,
+# and no count of nothing.
+LINES_WITH = """
+import sys
+with open(sys.argv[2], encoding="utf-8", errors="replace") as handle:
+    print(sum(sys.argv[1] in line for line in handle))
+"""
+# How many processes hold an account's user ID, in any of the four a process
+# has. The account outlives the uninstall, so one that is not there is an error.
+ACCOUNT_PROCESSES = """
+import os, pwd, sys
+uid = str(pwd.getpwnam(sys.argv[1]).pw_uid)
+held = 0
+for name in os.listdir("/proc"):
+    if not name.isdigit():
+        continue
+    try:
+        with open("/proc/%s/status" % name) as handle:
+            ids = next(line.split()[1:] for line in handle if line[:4] == "Uid:")
+    except (FileNotFoundError, ProcessLookupError):
+        continue
+    held += uid in ids
+print(held)
+"""
 
 
 # Two ways to answer with many things in one line. `digested` stands for the
@@ -1545,7 +1596,9 @@ STORE_SETTLED = (
     _STORE
     + """
 live = rows(
-    sys.argv[1], "SELECT COUNT(*) FROM runs WHERE state IN ('queued', 'running')"
+    sys.argv[1],
+    "SELECT COUNT(*) FROM runs"
+    " WHERE state NOT IN ('completed', 'interrupted', 'stopped', 'failed')",
 )[0][0]
 unverified = rows(
     sys.argv[1],
@@ -1558,13 +1611,15 @@ print("live %d unverified %d" % (live, unverified))
 )
 # A run that completed before the uninstall cannot change afterwards, so its
 # snapshot values and its last seq are what the reinstalled service must
-# still answer with, and its snapshot repository must still hold both refs.
+# still answer with, and its snapshot repository must still hold both refs. A
+# run whose directory was cleaned away before has nothing left to lose, so a
+# host needs at least one whole run for this to say anything.
 COMPLETED_RUNS = (
     _LINES
     + _STORE
     + """
 import subprocess
-lines = []
+lines, whole = [], 0
 for run in rows(
     sys.argv[1],
     "SELECT run_id, revision_sha, tree_sha, snapshot_status FROM runs"
@@ -1582,13 +1637,15 @@ for run in rows(
                 "--git-dir",
                 "%s/%s/snapshots.git" % (sys.argv[2], run_id),
                 "rev-parse",
-                ref,
+                "--verify",
+                ref + "^{commit}",
             ],
             capture_output=True,
             text=True,
             check=False,
         )
         refs.append(git.stdout.strip() if git.returncode == 0 else "absent")
+    whole += "absent" not in refs and refs[1] == run["revision_sha"]
     lines.append(
         " ".join(
             [
@@ -1601,7 +1658,9 @@ for run in rows(
             + refs
         )
     )
-digested("completed runs", lines)
+if not whole:
+    raise SystemExit(1)
+digested("completed runs: %d whole of" % whole, lines)
 """
 )
 # Every run keeps its own directory, its worktree, its snapshot repository
@@ -1632,13 +1691,13 @@ digested("run directories", lines)
 )
 # One line per artifact the store holds: the row's size and digest, and the
 # file's own mode and digest. A file that changed, or a row that lost its
-# digest, moves this line.
+# digest, moves this line. It takes one file that is what its row says.
 ARTIFACT_FILES = (
     _LINES
     + _STORE
     + """
 import os, stat
-lines = []
+lines, whole = [], 0
 for artifact in rows(
     sys.argv[1], "SELECT run_id, name, state, bytes, sha256 FROM artifacts"
 ):
@@ -1656,7 +1715,8 @@ for artifact in rows(
             info.st_size,
             digest,
         )
-    except OSError:
+        whole += digest == artifact["sha256"]
+    except FileNotFoundError:
         held = "absent"
     lines.append(
         " ".join(
@@ -1670,7 +1730,9 @@ for artifact in rows(
             ]
         )
     )
-digested("artifacts", lines)
+if not whole:
+    raise SystemExit(1)
+digested("artifacts: %d whole of" % whole, lines)
 """
 )
 # What the usage ledger holds for every agent on this host. The reinstall
@@ -1680,10 +1742,10 @@ USAGE_TOTALS = (
     + """
 totals = rows(
     sys.argv[1],
-    "SELECT COUNT(*), SUM(input), SUM(output), SUM(cache_read), SUM(cache_write)"
-    " FROM events",
+    "SELECT COUNT(*), TOTAL(input), TOTAL(output), TOTAL(cache_read),"
+    " TOTAL(cache_write) FROM events",
 )[0]
-print("events %s tokens %s %s %s %s" % tuple(str(value) for value in totals))
+print("events %d tokens %d %d %d %d" % tuple(totals))
 """
 )
 # The ownership ledger's lines for the runs service and its state.
@@ -1698,6 +1760,19 @@ with open(sys.argv[1]) as handle:
         if "runs" in line or "romper-run" in line:
             lines.append(line)
 shown("runs lines", lines)
+"""
+)
+# The three lists in which romper records what it made, whole. The uninstall
+# shortens them and the setup writes the same lines again.
+LEDGERS = (
+    _LINES
+    + """
+import os, sys
+lines = []
+for path in sys.argv[1:]:
+    with open(path) as handle:
+        lines += [os.path.basename(path) + " " + line.strip() for line in handle]
+digested("ledger lines", lines)
 """
 )
 # The three accounts romper made, each still in its own group only.
@@ -1776,12 +1851,13 @@ for path in sys.argv[1:]:
 shown("etc", lines)
 """
 )
-# Which HTTPS ports Tailscale Serve holds: romper's own, or every other
-# entry. One readback answers the uninstall in both directions, so romper's
-# entries go and the operator's are untouched. Tailscale not answering is not
-# an answer that an entry is gone.
+# What Tailscale Serve publishes: romper's own ports by number, or everything
+# else as one digest, because the operator's entry has to survive with its
+# target and not only with its port. One readback answers the uninstall in both
+# directions, so romper's entries go and the operator's are untouched.
+# Tailscale not answering is not an answer that an entry is gone.
 SERVE_PORTS = """
-import json, subprocess, sys
+import hashlib, json, subprocess, sys
 asked = subprocess.run(
     ["tailscale", "serve", "status", "--json"],
     capture_output=True,
@@ -1792,54 +1868,92 @@ if asked.returncode != 0:
     raise SystemExit(1)
 config = json.loads(asked.stdout or "{}") or {}
 mine = set(sys.argv[2:])
-kept = [port for port in sorted(config.get("TCP") or {}) if (port in mine) == (
-    sys.argv[1] == "romper"
-)]
-print(len(kept), *kept)
+if sys.argv[1] == "romper":
+    kept = sorted(port for port in config.get("TCP") or {} if port in mine)
+    print(len(kept), *kept)
+    raise SystemExit(0)
+others = {}
+for part, entries in config.items():
+    if isinstance(entries, dict):
+        # A key is a port in one part and `host:port` in the others.
+        entries = {k: v for k, v in entries.items() if k.split(":")[-1] not in mine}
+    if entries:
+        others[part] = entries
+said = json.dumps(others, sort_keys=True)
+print("ports", len(others.get("TCP", ())), hashlib.sha256(said.encode()).hexdigest()[:16])
 """
-# What the firewall table carries. The table itself not being there is no
-# answer at all, which is what the uninstall must leave.
-FIREWALL_TABLE = """
-import subprocess, sys
-asked = subprocess.run(
-    ["nft", "list", "table", "inet", "romper"],
-    capture_output=True,
-    text=True,
-    check=False,
+# Whether the firewall table is there, which nft answers by listing them all.
+_TABLE = """
+import hashlib, json, subprocess, sys
+def nft(*words):
+    return subprocess.run(
+        ["nft", *words], capture_output=True, text=True, check=True
+    ).stdout
+if "table inet romper" not in nft("list", "tables").splitlines():
+    raise SystemExit(0)
+"""
+# What the firewall table names, for the texts the setup must bring back.
+FIREWALL_TABLE = (
+    _TABLE
+    + """
+listed = nft("list", "table", "inet", "romper")
+print(" ".join("%s=%d" % (want, want in listed) for want in sys.argv[1:]))
+"""
 )
-if asked.returncode != 0:
-    raise SystemExit(1)
-print(" ".join("%s=%d" % (want, want in asked.stdout) for want in sys.argv[1:]))
+# Every rule and set of the table, in order. nftables numbers each part again
+# when the table is loaded, and an open display adds its own port, so neither
+# is compared.
+FIREWALL_RULES = (
+    _TABLE
+    + """
+parts = json.loads(nft("-j", "-s", "list", "table", "inet", "romper"))["nftables"]
+kept = []
+for part in parts:
+    for kind, held in part.items():
+        if kind == "metainfo":
+            continue
+        held = {key: value for key, value in held.items() if key != "handle"}
+        if kind == "set" and held["name"] == "display_ports":
+            held.pop("elem", None)
+        kept.append([kind, held])
+rules = sum(kind == "rule" for kind, _ in kept)
+said = json.dumps(kept, sort_keys=True)
+print("rules", rules, hashlib.sha256(said.encode()).hexdigest()[:16])
 """
+)
 # The load-bearing readback of the reinstall: a daemon from a fresh
 # /opt/romper opens the store it did not create and answers from it, so the
-# rows in the file and the runs the service lists agree.
+# rows in the file and the runs the service lists are the same runs.
 STORE_AND_DAEMON = (
     _STORE
     + """
 import json, subprocess
-held = rows(
-    sys.argv[1], "SELECT COUNT(*) FROM (SELECT 1 FROM runs LIMIT 500)"
-)[0][0]
+held = {str(row["run_id"]) for row in rows(sys.argv[1], "SELECT run_id FROM runs")}
 asked = subprocess.run(
     [sys.argv[2], "run", "list", "--json"],
     capture_output=True,
     text=True,
-    check=False,
+    check=True,
 )
-listed = "none"
-if asked.returncode == 0:
-    listed = len(json.loads(asked.stdout)["runs"])
-print("store %s daemon %s" % (held, listed))
+listed = {run["run_id"] for run in json.loads(asked.stdout)["runs"]}
+# The list ends at its 500 newest runs.
+same = listed == held or (len(listed) == 500 and listed < held)
+said = "the same runs" if same else "other runs"
+print("store %d daemon %d %s" % (len(held), len(listed), said))
 """
 )
 
-# A readback found nothing: it printed nothing, or it could not run at all.
+# A readback found nothing: the host answered, and printed nothing.
 ABSENT = "absent"
+# A readback the host did not answer: a lost connection, a refused sudo, a
+# command that hung or failed. It says nothing about what is there, so no
+# entry wants it and every comparison with it fails.
+UNREAD = "unread"
 # The reading this entry had before the uninstall. The digests are these.
 SAME = "<as before the uninstall>"
-# The reading it had after the uninstall, for a thing the uninstall itself
-# moves by settling the run left active. The reinstall may not move it again.
+# The reading it had after the uninstall, for counts the uninstall itself
+# moves by settling the run left active. They may grow there and never shrink,
+# and the reinstall may not move them again.
 STILL = "<as after the uninstall>"
 
 
@@ -1878,13 +1992,13 @@ GONE: tuple[Entry, ...] = (
     Entry("hermes runtime", mode_of(HERMES_RUNTIME), ABSENT),
     Entry("sandbox copy", mode_of(SANDBOX_BINARY), ABSENT),
     Entry("display helper", mode_of(DISPLAY_HELPER), ABSENT),
-    Entry("cli link", root("readlink", LINK), ABSENT),
+    Entry("cli link", reads(LINK_TARGET, LINK), ABSENT),
     Entry("firewall table", reads(FIREWALL_TABLE, RUN_RESERVED_PORT), ABSENT),
     Entry("apparmor profile", mode_of(APPARMOR_PROFILE), ABSENT),
     Entry(
         "apparmor policy",
-        root("grep", "-c", "-F", APPARMOR_NAME, APPARMOR_POLICIES),
-        ABSENT,
+        reads(LINES_WITH, APPARMOR_NAME, APPARMOR_POLICIES),
+        "0",
     ),
     Entry("service environment", mode_of(SERVICE_ENVIRONMENT), ABSENT),
     Entry("firewall ruleset", mode_of(FIREWALL_RULESET), ABSENT),
@@ -1895,7 +2009,7 @@ GONE: tuple[Entry, ...] = (
     # remove the record on its own, runs only with --cloudflare.
     Entry("serve record", mode_of(RUN_SERVE_RECORD), ABSENT),
     Entry("serve entries", reads(SERVE_PORTS, "romper", *ROMPER_SERVE_PORTS), "0"),
-    Entry("run processes", root("pgrep", "-u", RUN_ACCOUNT), ABSENT),
+    Entry("run processes", reads(ACCOUNT_PROCESSES, RUN_ACCOUNT), "0"),
     Entry(
         "run scopes",
         root(
@@ -1930,7 +2044,7 @@ KEPT: tuple[Entry, ...] = (
     Entry("artifacts", reads(ARTIFACT_FILES, DATABASE, RUNS_DIR), SAME),
     Entry("run log", mode_of(AUDIT_LOG), "600 root:root"),
     # The log records a digest of each prompt and never the prompt (3B).
-    Entry("run log prompts", root("grep", "-c", "-F", PROMPT, AUDIT_LOG), ABSENT),
+    Entry("run log prompts", reads(LINES_WITH, PROMPT, AUDIT_LOG), "0"),
     Entry("usage ledger", reads(USAGE_TOTALS, USAGE_DATABASE), STILL),
     Entry("accounts", reads(ACCOUNT_GROUPS, *ACCOUNTS), SAME),
     Entry("packages", reads(PACKAGES, PACKAGE_LEDGER), SAME),
@@ -1960,7 +2074,8 @@ KEPT: tuple[Entry, ...] = (
 # Brought back by `./setup HOST` in the same session.
 RESTORED: tuple[Entry, ...] = (
     Entry("ownership ledger", reads(LEDGER, OWNED_LEDGER), SAME),
-    Entry("runs unit", root("systemctl", "is-active", SERVICE), "active"),
+    Entry("romper ledgers", reads(LEDGERS, *LEDGER_FILES), SAME),
+    Entry("romper units", root("systemctl", "is-active", *UNITS), "\n".join(ACTIVE)),
     Entry(
         "display unit",
         root("systemctl", "show", "-P", "FragmentPath", DISPLAY_INSTANCE),
@@ -1971,27 +2086,32 @@ RESTORED: tuple[Entry, ...] = (
         reads(FIREWALL_TABLE, *FIREWALL_GUARDS),
         " ".join(f"{guard}=1" for guard in FIREWALL_GUARDS),
     ),
+    Entry("firewall rules", reads(FIREWALL_RULES), SAME),
+    Entry("serve entries", reads(SERVE_PORTS, "romper", *ROMPER_SERVE_PORTS), SAME),
     # Loaded is all there is to read: the profile is an unconfined one, which
     # gives the sandbox binary user namespaces and restricts nothing itself.
     Entry(
         "apparmor policy",
-        root("grep", "-c", "-F", APPARMOR_NAME, APPARMOR_POLICIES),
+        reads(LINES_WITH, APPARMOR_NAME, APPARMOR_POLICIES),
         "1",
     ),
     Entry("runtime directory", mode_of(RUN_SERVICE_RUNTIME), "700 root:root"),
     Entry("service socket", mode_of(RUN_SERVICE_SOCKET), "600 root:root"),
-    Entry("cli link", root("readlink", LINK), f"{OPT}/bin/romper"),
+    Entry("cli link", reads(LINK_TARGET, LINK), f"{OPT}/bin/romper"),
     Entry("installed cli", root(ROMPER, "--version"), SAME),
     Entry("store and daemon", reads(STORE_AND_DAEMON, DATABASE, ROMPER), SAME),
 )
 
 
 def read_back(host: Host, entry: Entry) -> str:
-    """What one readback answers now. A readback that printed nothing, or
-    could not run, found nothing."""
-    code, printed = host.attempt(list(entry.argv))
-    text = printed.decode(errors="replace").strip()
-    return ABSENT if code or not text else text
+    """What one readback answers now: `ABSENT` when the host answered with
+    nothing, and `UNREAD` when it did not answer. Neither stops the phase,
+    because a phase that stops here leaves the host without romper."""
+    try:
+        code, printed = host.attempt(list(entry.argv))
+    except (OSError, subprocess.SubprocessError):
+        return UNREAD
+    return UNREAD if code else printed.decode(errors="replace").strip() or ABSENT
 
 
 def readings(host: Host, entries: Iterable[Entry]) -> dict[str, str]:
@@ -2014,7 +2134,8 @@ def _wanted(
 ) -> dict[str, str | None]:
     """What each entry must read now: its own text, its reading before the
     uninstall, or its reading after the uninstall. None means there is
-    nothing to compare against yet, so surviving at all is the whole check.
+    nothing to compare against yet: the uninstall may add to the reading it
+    had before, and may take nothing from it.
     """
     wanted: dict[str, str | None] = {}
     for entry in entries:
@@ -2025,6 +2146,12 @@ def _wanted(
         else:
             wanted[entry.name] = entry.want
     return wanted
+
+
+def _none_lost(before: str, now: str) -> bool:
+    """Whether every count of a reading is at least what it was."""
+    was, held = ([int(n) for n in re.findall(r"\d+", text)] for text in (before, now))
+    return len(was) == len(held) and all(n >= m for n, m in zip(held, was, strict=True))
 
 
 def _judge_kept(
@@ -2043,8 +2170,9 @@ def _judge_kept(
         reading = now[entry.name]
         want = wanted[entry.name]
         if want is None:
-            verdict = Verdict.PASS if reading != ABSENT else Verdict.FAIL
-            detail = f"read {reading}; the reinstall must not change it"
+            kept = _none_lost(before[entry.name], reading)
+            verdict = Verdict.PASS if kept else Verdict.FAIL
+            detail = f"read {reading}, and {before[entry.name]} before the uninstall"
         elif reading == want:
             verdict, detail = Verdict.PASS, f"read {reading}"
         elif entry.want == want and before.get(entry.name, want) != want:
@@ -2105,7 +2233,8 @@ def uninstall_phase(host: Host, before: Mapping[str, str], report: Report) -> No
     blank = sorted(
         entry.name
         for entry in KEPT + RESTORED
-        if entry.want == SAME and before.get(entry.name, ABSENT) == ABSENT
+        if entry.want in (SAME, STILL)
+        and before.get(entry.name, ABSENT) in (ABSENT, UNREAD)
     )
     if blank:
         raise ProofError(

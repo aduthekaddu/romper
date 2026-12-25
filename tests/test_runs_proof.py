@@ -1620,6 +1620,7 @@ def _readback_fixture(tmp_path):
             " 'proof.mp4', 'video/mp4', 'complete', 3, ?, ?)",
             (run_id, digest, AT),
         )
+    layout.run_dir(run_id).mkdir(parents=True, exist_ok=True)
     git = ["git", "--git-dir", str(layout.run_dir(run_id) / "snapshots.git")]
     subprocess.run([*git, "init", "--quiet", "--bare"], check=True)
     empty = subprocess.run(
@@ -1709,8 +1710,8 @@ def test_each_store_readback_answers_one_line_against_a_real_store(tmp_path):
     assert answers["settled runs"] == "live 0 unverified 0"
     assert answers["store rows"] == "turns 1 events 2 artifacts 1"
     assert answers["store"].startswith(f"version {SCHEMA_VERSION} runs 1 ")
-    assert answers["completed runs"].startswith("completed runs, 1 whole 1 ")
-    assert answers["artifacts"].startswith("artifacts, 1 whole 1 ")
+    assert answers["completed runs"].startswith("completed runs: 1 whole of 1 ")
+    assert answers["artifacts"].startswith("artifacts: 1 whole of 1 ")
     assert answers["usage ledger"] == "events 0 tokens 0 0 0 0"
     assert answers["packages"] == "recorded 1 installed 1"
     # The ledger's expected text is the entry's own, so the two cannot drift.
