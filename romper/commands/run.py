@@ -1,4 +1,4 @@
-"""[host] Manage the host's fixture coding runs, or one local root's."""
+"""[host] Manage the host's coding runs, or one local root's."""
 
 import argparse
 import json
@@ -81,9 +81,9 @@ def _add_local_root(parser) -> None:
 def register(subparsers) -> None:
     parser = subparsers.add_parser(
         "run",
-        help="[host] Manage fixture coding runs.",
+        help="[host] Manage coding runs.",
         description=(
-            "[host] Manage fixture coding runs. Every action reads the run "
+            "[host] Manage coding runs. Every action reads the run "
             "store that this root's run daemon builds, so a root whose daemon "
             "has never run is refused and nothing is created."
         ),
@@ -157,8 +157,8 @@ def register(subparsers) -> None:
 
     show = actions.add_parser(
         "show",
-        help="[host] Show a fixture run.",
-        description="[host] Show a fixture run.",
+        help="[host] Show a run.",
+        description="[host] Show a run.",
     )
     show.add_argument("run_id", metavar="RUN_ID", help="run identifier")
     show.add_argument(
@@ -172,8 +172,8 @@ def register(subparsers) -> None:
 
     events = actions.add_parser(
         "events",
-        help="[host] Page through a fixture run's events.",
-        description="[host] Print one page of a fixture run's events in seq order.",
+        help="[host] Page through a run's events.",
+        description="[host] Print one page of a run's events in seq order.",
     )
     events.add_argument("run_id", metavar="RUN_ID", help="run identifier")
     events.add_argument(
@@ -197,8 +197,8 @@ def register(subparsers) -> None:
 
     list_parser = actions.add_parser(
         "list",
-        help="[host] List fixture runs.",
-        description="[host] List fixture runs, newest first.",
+        help="[host] List runs.",
+        description="[host] List runs, newest first.",
     )
     list_parser.add_argument(
         "--repo", metavar="SLUG", help="only runs of this approved repository"
@@ -215,8 +215,8 @@ def register(subparsers) -> None:
 
     stop = actions.add_parser(
         "stop",
-        help="[host] Stop a fixture run.",
-        description="[host] Stop a fixture run.",
+        help="[host] Stop a run.",
+        description="[host] Stop a run.",
     )
     stop.add_argument("run_id", metavar="RUN_ID", help="run identifier")
     _add_local_root(stop)
@@ -225,9 +225,9 @@ def register(subparsers) -> None:
 
     interrupt = actions.add_parser(
         "interrupt",
-        help="[host] End a fixture run's active turn.",
+        help="[host] End a run's active turn.",
         description=(
-            "[host] End the turn a fixture run is running. Waits up to 60 s for "
+            "[host] End the turn a run is running. Waits up to 60 s for "
             "the turn to settle: exits 0 once it is interrupted, with its "
             "reason, and otherwise prints the code that ended it. Turns queued "
             "behind it still run. With no daemon it is refused and nothing is "
@@ -242,18 +242,18 @@ def register(subparsers) -> None:
     for name, summary, what in (
         (
             "resume",
-            "[host] Run one more turn of a fixture run.",
+            "[host] Run one more turn of a run.",
             (
-                "Run one more turn of a settled fixture run, from the "
+                "Run one more turn of a settled run, from the "
                 "snapshot its last verified turn left. A run that settled "
                 "without a verified snapshot cannot be resumed and is refused."
             ),
         ),
         (
             "message",
-            "[host] Send a prompt to a fixture run as one more turn.",
+            "[host] Send a prompt to a run as one more turn.",
             (
-                "Send a prompt to a fixture run as one more turn. An active "
+                "Send a prompt to a run as one more turn. An active "
                 "run queues it behind the turns it already has. A settled "
                 "run resumes from the snapshot its last verified turn left."
             ),
@@ -310,9 +310,9 @@ def register(subparsers) -> None:
 
     diff = actions.add_parser(
         "diff",
-        help="[host] Show a fixture run's patch from its trusted snapshot.",
+        help="[host] Show a run's patch from its trusted snapshot.",
         description=(
-            "[host] Show a settled fixture run's patch from its trusted "
+            "[host] Show a settled run's patch from its trusted "
             "snapshot store, never the worker checkout. A patch over 8 MiB is "
             "refused."
         ),
