@@ -334,7 +334,7 @@ def test_a_credential_outlives_its_agents_table_and_can_still_be_cleared(
 
 
 def _type_credential(
-    root: Path, *args: str, typed: str
+    root: Path, *args: str, typed: str, end: str = "\n"
 ) -> tuple[subprocess.CompletedProcess[str], bytes, bool]:
     """The command at a terminal, with this line typed once its prompt shows.
     Answers its result, what the terminal echoed, and whether the terminal was
@@ -356,7 +356,7 @@ def _type_credential(
                 assert char, f"the command ended before its prompt: {shown}"
                 shown += char
             os.set_blocking(master, False)
-            rest = memoryview(f"{typed}\n".encode())
+            rest = memoryview(f"{typed}{end}".encode())
             deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
             while rest and proc.poll() is None:
                 assert time.monotonic() < deadline, "the prompt stopped reading"
@@ -364,7 +364,11 @@ def _type_credential(
                     rest = rest[os.write(master, rest[:512]) :]
                 except BlockingIOError:
                     time.sleep(0.01)
-            stdout, stderr = proc.communicate(timeout=CLI_TIMEOUT_SECONDS)
+            try:
+                stdout, stderr = proc.communicate(timeout=CLI_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise
         restored = termios.tcgetattr(slave) == found
         try:
             echoed = os.read(master, 65536)
@@ -377,6 +381,15 @@ def _type_credential(
     return result, echoed, restored
 
 
+def _claude_account_root(tmp_path: Path) -> Path:
+    """A host whose Claude worker takes an account file at the prompt."""
+    root = _credential_root(tmp_path)
+    settings = root / "etc" / "romper" / "romper.toml"
+    settings.write_text('[runs.agents.claude]\nworker = "claude"\n', "utf-8")
+    settings.chmod(0o600)
+    return root
+
+
 @pytest.mark.parametrize("size", [100, 20_000])
 def test_an_account_of_any_size_can_be_typed_at_the_prompt(
     tmp_path: Path, size: int
@@ -384,10 +397,7 @@ def test_an_account_of_any_size_can_be_typed_at_the_prompt(
     """A terminal that lets a line be edited keeps 4,095 characters of it and
     drops the rest without a word. Some sign-in files are longer, so the prompt
     that asks for one refused every one of them as no JSON (3E-CC-1)."""
-    root = _credential_root(tmp_path)
-    settings = root / "etc" / "romper" / "romper.toml"
-    settings.write_text('[runs.agents.claude]\nworker = "claude"\n', "utf-8")
-    settings.chmod(0o600)
+    root = _claude_account_root(tmp_path)
     login = {"token": SYNTHETIC_KEY, "padding": "x" * size}
 
     stored, echoed, restored = _type_credential(
@@ -398,6 +408,44 @@ def test_an_account_of_any_size_can_be_typed_at_the_prompt(
     [path] = _secrets_dir(root).glob("claude*")
     assert json.loads(path.read_text("utf-8"))["auth"] == login
     assert SYNTHETIC_KEY.encode() not in echoed
+    assert restored
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        pytest.param('{"token": "rightx\x7f"}', id="backspace"),
+        pytest.param('\x7f{"token": "right"}', id="backspace-with-nothing-typed"),
+        pytest.param('{"token": "wro\x15{"token": "right"}', id="ctrl-u"),
+    ],
+)
+def test_an_account_can_be_corrected_as_it_is_typed(tmp_path: Path, typed: str) -> None:
+    """The prompt that takes a line of any size turns the terminal's own editing
+    off. Backspace then went into the file as a character, inside a quoted value
+    without a refusal, so the stored sign-in was wrong (3E-TT-1)."""
+    root = _claude_account_root(tmp_path)
+
+    stored, _echoed, restored = _type_credential(
+        root, "set", "claude", "--json", typed=typed
+    )
+
+    assert _payload(stored) == {"agent": "claude", "credential": "account"}
+    [path] = _secrets_dir(root).glob("claude*")
+    assert json.loads(path.read_text("utf-8"))["auth"] == {"token": "right"}
+    assert restored
+
+
+def test_ctrl_d_ends_the_account_prompt(tmp_path: Path) -> None:
+    """With the terminal's own editing off, Ctrl-D was one more character and
+    the prompt went on waiting (3E-TT-1)."""
+    root = _claude_account_root(tmp_path)
+
+    refused, _echoed, restored = _type_credential(
+        root, "set", "claude", "--json", typed="", end="\x04"
+    )
+
+    assert _payload(refused)["error"] == "invalid_credential"
+    assert not list(_secrets_dir(root).glob("claude*"))
     assert restored
 
 

@@ -843,7 +843,7 @@ def _run_credential(
             )
         previous = credentials.read_credential(layout, args.agent)
         line = credentials.read_secret_line(
-            f"{args.agent} account JSON (not shown): ", editable=False
+            f"{args.agent} account JSON (not shown): ", any_size=True
         )
         try:
             auth = credentials.parse_login_result(line.encode("utf-8"))
