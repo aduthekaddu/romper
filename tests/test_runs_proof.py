@@ -217,6 +217,29 @@ def test_failure_writes_private_details_and_exits_one(
         assert private not in result + failure.read_text()
 
 
+@pytest.mark.parametrize(
+    ("verdicts", "code"),
+    [
+        (["PASS", "PASS"], 0),
+        (["PASS", "BLOCKED"], 2),
+        (["INCONCLUSIVE", "PASS"], 2),
+        (["BLOCKED", "FAIL", "PASS"], 1),
+        ([], 1),
+    ],
+)
+def test_the_exit_code_tells_a_partial_proof_from_a_failed_one(
+    tmp_path, verdicts, code
+):
+    """The codes are the other host proof's, so one recipe reads both."""
+    import runs_smoke
+
+    report = runs_smoke.Report()
+    for verdict in verdicts:
+        report.add("check", runs_smoke.Verdict[verdict], "said")
+
+    assert report.write(tmp_path) == code
+
+
 @pytest.mark.parametrize("target", [None, "HOST"])
 def test_host_keeps_only_a_failed_commands_stderr_privately(
     tmp_path, monkeypatch, target
