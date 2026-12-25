@@ -19,12 +19,13 @@ import ctypes
 import fcntl
 import json
 import os
+import re
 import resource
 import secrets
 import stat
 import sys
 import termios
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -48,9 +49,10 @@ __all__ = [
     "parse_credential_line",
     "parse_login_result",
     "read_credential",
-    "read_secret_line",
+    "read_secret",
     "set_account",
     "set_api_key",
+    "whole_account",
 ]
 # A stored credential is small: an API key, or the object Codex wrote. The
 # record holds the kind and the generation beside it, so a write that would
@@ -117,41 +119,64 @@ def check_agent(agent: str) -> str:
     return agent
 
 
-def _read_edited_line(terminal: list[bytes]) -> str:
-    """One line from a terminal that no longer edits it: its erase key takes the
-    last character back, its kill key the whole line, and its end key ends an
-    empty line and does nothing to any other."""
-    erase, kill, end = (
-        terminal[key].decode("latin-1")
-        for key in (termios.VERASE, termios.VKILL, termios.VEOF)
-    )
-    line: list[str] = []
+def _first_line(typed: str) -> bool:
+    return True
+
+
+def whole_account(typed: str) -> bool:
+    """Whether the lines of an account file typed so far are all of it: they
+    close the object the first one opens, or open none."""
+    if not typed.lstrip().startswith("{"):
+        return True
+    try:
+        json.loads(typed)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _read_typed(keys: Sequence[str], whole: Callable[[str], bool]) -> str:
+    """What is typed, up to the line that makes it whole. The keys are the ones
+    a terminal that does the editing itself takes on the line being typed: erase
+    takes a character back, word erase a word, and kill the line. End ends the
+    input on an empty line and does nothing on any other."""
+    erase, word_erase, kill, end = keys
+    typed = line = ""
     while char := sys.stdin.read(1):
         if char == end:
             if not line:
                 break
         elif char == erase:
-            del line[-1:]
+            line = line[:-1]
+        elif char == word_erase:
+            line = re.sub(r"\w*\W*\Z", "", line, count=1, flags=re.ASCII)
         elif char == kill:
-            line.clear()
+            line = ""
         else:
-            line.append(char)
+            line += char
             if char == "\n":
-                break
-    return "".join(line)
+                typed, line = typed + line, ""
+                if whole(typed):
+                    break
+    return typed + line
 
 
-def read_secret_line(prompt: str) -> str:
-    """One line typed at the prompt with no echo. When stdin is not a terminal
-    it is read as it comes.
+def read_secret(prompt: str, *, whole: Callable[[str], bool] = _first_line) -> str:
+    """What is typed at the prompt with no echo: one line, or as many as `whole`
+    asks for. When stdin is not a terminal it is read as it comes.
 
     A terminal keeps at most 4,095 characters of a line it edits and drops the
-    rest without a word, so romper does the editing itself.
+    rest without a word, so romper does the editing itself. A paste that the
+    prompt leaves unread goes to the operator's shell, which shows it.
     """
     if not sys.stdin.isatty():
-        return sys.stdin.readline()
+        return _read_typed(("", "", "", ""), whole)
     fd = sys.stdin.fileno()
     previous = termios.tcgetattr(fd)
+    keys = [
+        previous[6][key].decode("latin-1")
+        for key in (termios.VERASE, termios.VWERASE, termios.VKILL, termios.VEOF)
+    ]
     quiet = [*previous]
     quiet[3] &= ~(termios.ECHO | termios.ICANON)
     quiet[6] = [*previous[6]]
@@ -161,7 +186,7 @@ def read_secret_line(prompt: str) -> str:
         termios.tcsetattr(fd, termios.TCSADRAIN, quiet)
         sys.stderr.write(prompt)
         sys.stderr.flush()
-        return _read_edited_line(previous[6])
+        return _read_typed(keys, whole)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, previous)
         sys.stderr.write("\n")
