@@ -22,6 +22,7 @@ import os
 import re
 import resource
 import secrets
+import select
 import stat
 import sys
 import termios
@@ -59,6 +60,8 @@ __all__ = [
 # pass this bound is refused rather than stored where no reader takes it.
 MAX_CREDENTIAL_BYTES = 64 * 1024
 MAX_KEY_LENGTH = 4096
+# How long a terminal is silent before a paste is over.
+PASTE_QUIET_SECONDS = 0.5
 # The largest account file a login may hand back, and the most of a login's
 # own output the operator is shown. Both are the same bound the wrapper
 # inside the sandbox holds itself to.
@@ -126,9 +129,9 @@ def _first_line(typed: str) -> bool:
 def whole_account(typed: str) -> bool:
     """Whether the lines of an account file typed so far are all of it: every
     object and list they open is closed. Blank lines alone are not yet a file."""
-    bare = re.sub(r'"(?:[^"\\]|\\.)*"', "", typed).strip()
+    bare = re.sub(r'"(?:[^"\\]|\\.)*"', "", typed)
     opened = bare.count("{") + bare.count("[")
-    return bool(bare) and opened <= bare.count("}") + bare.count("]")
+    return bool(typed.strip()) and opened <= bare.count("}") + bare.count("]")
 
 
 def _read_typed(keys: Sequence[str], whole: Callable[[str], bool]) -> str:
@@ -157,13 +160,20 @@ def _read_typed(keys: Sequence[str], whole: Callable[[str], bool]) -> str:
     return typed + line
 
 
+def _discard_rest_of_paste(fd: int) -> None:
+    """Read what still arrives until the terminal has been quiet for a moment.
+    Whatever the prompt left would go to the operator's shell, which shows it."""
+    while select.select([fd], [], [], PASTE_QUIET_SECONDS)[0]:
+        if not os.read(fd, 65536):
+            return
+
+
 def read_secret(prompt: str, *, whole: Callable[[str], bool] = _first_line) -> str:
     """What is typed at the prompt with no echo: one line, or as many as `whole`
     asks for. When stdin is not a terminal it is read as it comes.
 
     A terminal keeps at most 4,095 characters of a line it edits and drops the
-    rest without a word, so romper does the editing itself. A paste that the
-    prompt leaves unread goes to the operator's shell, which shows it.
+    rest without a word, so romper does the editing itself.
     """
     if not sys.stdin.isatty():
         return _read_typed(("", "", "", ""), whole)
@@ -182,7 +192,10 @@ def read_secret(prompt: str, *, whole: Callable[[str], bool] = _first_line) -> s
         termios.tcsetattr(fd, termios.TCSADRAIN, quiet)
         sys.stderr.write(prompt)
         sys.stderr.flush()
-        return _read_typed(keys, whole)
+        try:
+            return _read_typed(keys, whole)
+        finally:
+            _discard_rest_of_paste(fd)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, previous)
         sys.stderr.write("\n")
