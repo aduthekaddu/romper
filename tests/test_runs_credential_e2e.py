@@ -545,6 +545,27 @@ def test_an_account_piped_on_several_lines_is_read_to_its_end(tmp_path: Path) ->
     assert json.loads(path.read_text("utf-8"))["auth"] == login
 
 
+def test_a_pipe_that_never_ends_is_refused(tmp_path: Path) -> None:
+    """Every line that is no account was kept while the next was awaited, so an
+    endless pipe filled the memory (3E-TT-12)."""
+    root = _claude_account_root(tmp_path)
+
+    with subprocess.Popen(["yes"], stdout=subprocess.PIPE) as endless:
+        try:
+            refused = subprocess.run(
+                _credential_command(root, "set", "claude", "--json"),
+                stdin=endless.stdout,
+                capture_output=True,
+                text=True,
+                timeout=CLI_TIMEOUT_SECONDS,
+                check=False,
+            )
+        finally:
+            endless.kill()
+
+    assert _payload(refused)["error"] == "invalid_credential"
+
+
 @pytest.mark.parametrize(
     ("agent", "pause", "end"),
     [
