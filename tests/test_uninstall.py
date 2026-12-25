@@ -315,7 +315,7 @@ RunStore(RunsLayout.local(Path(sys.argv[1]))).prepare_store()
 """
 
 
-def test_a_reinstall_over_a_surviving_v4_store_runs_no_migration(tmp_path):
+def test_a_reinstall_over_a_surviving_store_runs_no_migration(tmp_path):
     """A plain uninstall keeps the store, so the daemon that comes back with
     the reinstall opens one it did not create. It is already at this
     version, so no step runs: the v2 backfill would copy a run's snapshot
