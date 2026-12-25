@@ -847,7 +847,7 @@ def _run_credential(
             whole=credentials.whole_account,
         )
         try:
-            auth = credentials.parse_login_result(typed.encode("utf-8"))
+            auth = credentials.parse_login_result(typed)
         except RunError:
             raise RunError("invalid_credential", "enter one JSON object") from None
         credentials.bound_files(

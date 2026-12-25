@@ -62,6 +62,9 @@ MAX_CREDENTIAL_BYTES = 64 * 1024
 MAX_KEY_LENGTH = 4096
 # How long a terminal is silent before a paste is over.
 PASTE_QUIET_SECONDS = 0.5
+# Bracketed paste: what asks a terminal to mark each paste, and the marks.
+MARK_PASTES, MARK_NO_PASTES = "\x1b[?2004h", "\x1b[?2004l"
+PASTE_BEGINS, PASTE_ENDS = b"\x1b[200~", b"\x1b[201~"
 # The largest account file a login may hand back, and the most of a login's
 # own output the operator is shown. Both are the same bound the wrapper
 # inside the sandbox holds itself to.
@@ -122,65 +125,74 @@ def check_agent(agent: str) -> str:
     return agent
 
 
-def _first_line(typed: str) -> bool:
+def _first_line(typed: bytes) -> bool:
     return True
 
 
-def whole_account(typed: str) -> bool:
+def whole_account(typed: bytes) -> bool:
     """Whether the lines of an account file typed so far are all of it: every
     object and list they open is closed. Blank lines alone are not yet a file."""
-    bare = re.sub(r'"(?:[^"\\]|\\.)*"', "", typed)
-    opened = bare.count("{") + bare.count("[")
-    return bool(typed.strip()) and opened <= bare.count("}") + bare.count("]")
+    bare = re.sub(rb'"(?:[^"\\]|\\.)*"', b"", typed)
+    opened = bare.count(b"{") + bare.count(b"[")
+    return bool(typed.strip()) and opened <= bare.count(b"}") + bare.count(b"]")
 
 
-def _read_typed(keys: Sequence[str], whole: Callable[[str], bool]) -> str:
-    """What is typed, up to the line that makes it whole. The keys are the ones
-    a terminal that does the editing itself takes on the line being typed: erase
-    takes a character back, word erase a word, and kill the line. End ends the
-    input on an empty line and does nothing on any other."""
+def _read_typed(
+    fd: int, keys: Sequence[bytes], whole: Callable[[bytes], bool]
+) -> bytes:
+    """What is typed, up to the line that makes it whole, where a paste the
+    terminal marks counts as one line. The keys are the ones a terminal that
+    does the editing itself takes on the line being typed: erase takes a
+    character back, word erase a word, and kill the line. End ends the input on
+    an empty line and does nothing on any other."""
     erase, word_erase, kill, end = keys
-    typed = line = ""
-    while char := sys.stdin.read(1):
-        if char == end:
-            if not line:
-                break
+    typed = line = b""
+    pasting = False
+    while char := os.read(fd, 1):
+        if pasting or char not in keys:
+            line += char
+            if line.endswith(PASTE_BEGINS):
+                line, pasting = line.removesuffix(PASTE_BEGINS), True
+            elif line.endswith(PASTE_ENDS):
+                line, pasting = line.removesuffix(PASTE_ENDS), False
+            if line.endswith(b"\n") and not pasting:
+                typed, line = typed + line, b""
+                if whole(typed):
+                    break
         elif char == erase:
             line = line[:-1]
         elif char == word_erase:
-            line = re.sub(r"\w*\W*\Z", "", line, count=1, flags=re.ASCII)
+            line = re.sub(rb"\w*\W*\Z", b"", line, count=1)
         elif char == kill:
-            line = ""
-        else:
-            line += char
-            if char == "\n":
-                typed, line = typed + line, ""
-                if whole(typed):
-                    break
+            line = b""
+        elif char == end and not line:
+            break
     return typed + line
 
 
-def _discard_rest_of_paste(fd: int) -> None:
-    """Read what still arrives until the terminal has been quiet for a moment.
-    Whatever the prompt left would go to the operator's shell, which shows it."""
+def _rest_of_paste(fd: int) -> bytes:
+    """What still arrives until the terminal has been quiet for a moment. Left
+    unread, it would go to the operator's shell, which shows it."""
+    rest = b""
     while select.select([fd], [], [], PASTE_QUIET_SECONDS)[0]:
-        if not os.read(fd, 65536):
-            return
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        rest += chunk
+    return rest
 
 
-def read_secret(prompt: str, *, whole: Callable[[str], bool] = _first_line) -> str:
-    """What is typed at the prompt with no echo: one line, or as many as `whole`
-    asks for. When stdin is not a terminal it is read as it comes.
+def _read_terminal(fd: int, prompt: str, whole: Callable[[bytes], bool]) -> bytes:
+    """What is typed at the prompt with no echo.
 
     A terminal keeps at most 4,095 characters of a line it edits and drops the
-    rest without a word, so romper does the editing itself.
+    rest without a word, so romper does the editing itself. Text that follows
+    the last line is part of the same paste, so it is kept for the parser to
+    refuse.
     """
-    if not sys.stdin.isatty():
-        return _read_typed(("", "", "", ""), whole)
-    fd = sys.stdin.fileno()
     previous = termios.tcgetattr(fd)
     keys = [
-        previous[6][key].decode("latin-1")
+        previous[6][key]
         for key in (termios.VERASE, termios.VWERASE, termios.VKILL, termios.VEOF)
     ]
     quiet = [*previous]
@@ -190,31 +202,45 @@ def read_secret(prompt: str, *, whole: Callable[[str], bool] = _first_line) -> s
     try:
         # Echo is off first, so nothing typed ahead of the prompt is shown.
         termios.tcsetattr(fd, termios.TCSADRAIN, quiet)
-        sys.stderr.write(prompt)
+        sys.stderr.write(f"{MARK_PASTES}{prompt}")
         sys.stderr.flush()
         try:
-            return _read_typed(keys, whole)
+            typed = _read_typed(fd, keys, whole)
         finally:
-            _discard_rest_of_paste(fd)
+            rest = _rest_of_paste(fd)
+        return typed + rest if rest.strip() else typed
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, previous)
-        sys.stderr.write("\n")
+        sys.stderr.write(f"{MARK_NO_PASTES}\n")
         sys.stderr.flush()
 
 
-def parse_credential_line(line: str) -> str:
+def read_secret(prompt: str, *, whole: Callable[[bytes], bool] = _first_line) -> bytes:
+    """What is typed at the prompt: one line, or as many as `whole` asks for.
+    When stdin is not a terminal it is read as it comes, with no prompt."""
+    if sys.stdin.isatty():
+        return _read_terminal(sys.stdin.fileno(), prompt, whole)
+    typed = b""
+    while line := sys.stdin.buffer.readline():
+        typed += line
+        if whole(typed):
+            break
+    return typed
+
+
+def parse_credential_line(line: bytes) -> str:
     """The typed value, as one line of printable ASCII. A refusal says what
     the value must look like and never repeats what was typed."""
-    key = line.removesuffix("\n").removesuffix("\r")
+    key = line.removesuffix(b"\n").removesuffix(b"\r")
     if not 1 <= len(key) <= MAX_KEY_LENGTH or not all(
-        33 <= ord(char) <= 126 for char in key
+        33 <= char <= 126 for char in key
     ):
         raise RunError(
             "invalid_credential",
             f"a run credential must be one line of 1 to {MAX_KEY_LENGTH} "
             "printable ASCII characters with no space",
         )
-    return key
+    return key.decode("ascii")
 
 
 def credential_file(agent: str) -> str:
