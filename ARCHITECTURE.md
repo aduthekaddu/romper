@@ -2,7 +2,7 @@
 
 romper is one Python package and a bash installer. `[mac] ./setup HOST` reads `romper.toml`, builds a wheel, copies it to the host over SSH, and runs `remote/install.sh` as root. That script installs the wheel under `/opt/romper` and runs `remote/install.d/*.sh` in order. Later features add a numbered script, a systemd unit, and a command module. They do not register themselves in `romper/cli.py`. The loader imports every module in `romper/commands/`.
 
-The host is Ubuntu 24.04 x86_64. The desktop user is `romper`. The tunnel user is `romper-tunnel`. Root runs install, the firewall, MCP, the notify relay, usage refresh, backup, and the monthly restore check. `agent_root` defaults to false. When it is true, setup writes passwordless sudo and a polkit rule for `romper`.
+The host is Ubuntu 24.04 x86_64. The desktop user is `romper`. The tunnel user is `romper-tunnel`. The workers of coding runs are `romper-run`. Root runs install, the firewall, MCP, the run service, the notify relay, usage refresh, backup, and the monthly restore check. `agent_root` defaults to false. When it is true, setup writes passwordless sudo and a polkit rule for `romper`.
 
 ## How a browser reaches the desktop
 
@@ -30,6 +30,18 @@ Desktop and accessibility calls accept a `display` argument that defaults to `:7
 
 The same Tailscale port accepts usage sync on `/usage-sync` with a `usage-sync` token. That route does not call the desktop tools.
 
+## How an agent drives a coding run
+
+A coding run gives one coding agent a copy of one approved repository and a prompt. [Run a coding agent on a repository](docs/runs.md) is the user's page. `romper-runs` is a root service, apart from desktop MCP. It keeps every run, turn and event in one SQLite database in WAL mode under `/var/lib/romper/runs`, and it starts queued runs in order as slots come free.
+
+A client has three ways in, and all three call the same code. `[host] sudo romper run` works on the host as root. REST with server-sent events under `/v1`, and MCP at `/mcp`, share one root-private Unix socket, `/run/romper-runs/http.sock`. Tailscale Serve publishes that socket at `https://TAILNET_HOST:8445`, with an ownership record of its own. The service is not on the Cloudflare tunnel. A run token names some of five scopes, `runs:read`, `runs:create`, `runs:steer`, `runs:stop` and `runs:publish`, and the repositories it may reach. One table says which scope each action needs. A run token drives no desktop tool, and a desktop token reaches no run. With `[runs.webhooks]` set, romper also sends signed run events to one receiver.
+
+The worker is the agent's own CLI, or a program the operator pins. It runs as `romper-run` in a bubblewrap sandbox with its own network namespace, inside a systemd scope of its own. The sandbox mounts the run's checkout and a private home, and nothing of the desktop account. A helper carries the worker's traffic out as `romper-run`, and the `inet romper` table lets that account reach the public internet and no address of the host, its local networks or the tailnet. An adapter for each agent turns what its CLI prints into the run's twelve event types.
+
+romper does not trust the worker's checkout. When a turn ends, it copies the files into `snapshots.git`, a Git store of that run that only root can enter. The patch is read from that store. A resumed run goes on in its checkout only while the checkout still matches the last snapshot.
+
+A run started with `--gui` gets a private Xvfb that runs as `romper-run`, with no desktop session on it. Each of its turns leaves a recording in the run's own `artifacts/` directory, which only root can read. Every request that changes a run is written to `/var/log/romper/runs-audit.jsonl` before it acts.
+
 ## Isolated displays and recordings
 
 `romper/display.py` manages additional Xvfb and Xfce sessions through systemd. `[host] sudo romper display start` creates a session. The `list`, `status`, and `stop` commands inspect and stop those sessions. MCP exposes the same lifecycle through `display_create`, `display_list`, and `display_stop`. The primary browser desktop stays on `:77`. Stopping an extra display must preserve the primary session. An optional Selkies port streams the extra display without publishing a new Cloudflare or Tailscale route.
@@ -46,6 +58,8 @@ When backup is configured, restic 0.19.1 sends the configured paths under `/home
 
 `romper-notify` runs as root and listens on `/run/romper-notify/notify.sock`. It accepts only root and `romper`. It reads the ntfy topic from the secrets directory and posts to the configured server, `https://ntfy.sh` unless `[notify]` says otherwise.
 
+Runs, their snapshots and their recordings stay under `/var/lib/romper/runs` until someone removes them. The credentials that runs use are in `/etc/romper/secrets/runs/`, one file for each agent.
+
 ## Request map
 
 This map shows the request paths above.
@@ -60,6 +74,8 @@ flowchart LR
   agent[Mac agent] --> tailscale[Tailscale]
   tailscale --> mcp[MCP]
   tailscale --> fast[Selkies WebRTC]
+  tailscale --> runs[Run service]
+  runs --> worker[Coding agent in a sandbox]
   fast --> desktop
   mcp --> desktop
 ```
@@ -153,6 +169,6 @@ TLC checks the rules. It does not draw the chart. `docs/models/view.mjs` names t
 
 The dark rendering is [docs/images/stack-dark.png](docs/images/stack-dark.png). The HTML source is [docs/diagrams/stack.html](docs/diagrams/stack.html). Selkies uses a generic cast mark because the diagram has no square Selkies logo. The Cloudflare mark on the tiles is the wide cloud logo, scaled down.
 
-MCP on the picture is the root service. The desktop tools still run as `romper`. The relay is `romper-notify` on the host. The push leaves the host for the ntfy server, then the phone. The nftables arrow is drawn to the web page. The same table also covers the stream port and the MCP port.
+MCP on the picture is the root service. The desktop tools still run as `romper`. The relay is `romper-notify` on the host. The push leaves the host for the ntfy server, then the phone. The picture is older than the fast lane and the run service and shows neither ([#114](https://github.com/aduthekaddu/romper/issues/114)). The nftables arrow is drawn to the web page. The same table also covers the stream port and the MCP port.
 
 systemd starts the units. The services and the pages are Python 3.12. uv installs the package on the host and runs the CLI on the Mac. The picture leaves out exact versions, CLI flags, and the catalog pins. Those live in `remote/versions.env`, `catalog/`, and `romper --help`.

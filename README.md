@@ -5,6 +5,7 @@ romper turns one Ubuntu machine into a browser desktop for you and your agents.
 - Stream an Xfce desktop to a browser behind Cloudflare Access.
 - Install pinned agent apps and CLIs, and leave their own updaters off.
 - Let an agent on another machine drive that desktop with a revocable token over Tailscale.
+- Run coding agents on your repositories in a sandbox, and follow, steer or stop each run from the host or over Tailscale.
 - Keep encrypted restic backups when you configure a repository.
 - Show token use and API-equivalent cost, plus a one-machine wall.
 - Send a phone push when Claude Code or Codex on the host is waiting, when you configure ntfy.
@@ -56,6 +57,6 @@ Development tools are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 With `agent_root = true` in `romper.toml`, the `romper` account gets passwordless sudo and polkit approval. Anyone who passes Access, holds an MCP token, or controls that account then has root on the host. The setting is off by default.
 
-Next, read [the guide index](docs/README.md), [what the host change includes](docs/host.md), [how an agent connects](docs/mcp.md), and [how the pieces fit](ARCHITECTURE.md).
+Next, read [the guide index](docs/README.md), [what the host change includes](docs/host.md), [how an agent connects](docs/mcp.md), [how to run a coding agent on a repository](docs/runs.md), and [how the pieces fit](ARCHITECTURE.md).
 
 The license is MIT. See [LICENSE](LICENSE).
