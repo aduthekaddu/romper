@@ -6,6 +6,7 @@ what the code serves, so a tool, route, command or event type added later
 fails here until the driver names a step for it.
 """
 
+import copy
 import os
 import shutil
 import subprocess
@@ -454,6 +455,14 @@ class FakeLimitedService:
         self.blocked_by = blocked_by
         self.runs = []
         self.stopped = []
+        self.command_line = False
+
+    def by_command(self):
+        """The same service as `run show` answers for it, which alone says
+        what a queued run waits for."""
+        view = copy.copy(self)
+        view.command_line = True
+        return view
 
     def call(self, step, fields):
         import runs_smoke
@@ -472,10 +481,11 @@ class FakeLimitedService:
         }
         if index >= self.limit:
             run |= {"state": "queued", "worktree": None}
-            run["queue"] = {
-                "position": index - self.limit,
-                "blocked_by": self.blocked_by,
-            }
+            if self.command_line:
+                run["queue"] = {
+                    "position": index - self.limit,
+                    "blocked_by": self.blocked_by,
+                }
         return runs_smoke.Answer(200, run)
 
 
@@ -496,7 +506,7 @@ class FakeHost:
 
 @pytest.mark.parametrize(
     ("configured", "agent", "burst", "blocked_by"),
-    [(1, 8, 2, "global_limit"), (3, 8, 4, "global_limit"), (4, 2, 3, "agent_limit")],
+    [(2, 8, 3, "global_limit"), (3, 8, 4, "global_limit"), (4, 2, 3, "agent_limit")],
 )
 def test_concurrency_phase_reads_the_limit_from_the_host_config_not_a_constant(
     configured, agent, burst, blocked_by
@@ -507,11 +517,31 @@ def test_concurrency_phase_reads_the_limit_from_the_host_config_not_a_constant(
     host = FakeHost({"max_concurrent": configured, "agent_max_concurrent": agent})
     report = runs_smoke.Report()
 
-    runs_smoke.concurrency_phase(service, host, report)
+    runs_smoke.concurrency_phase(service, service.by_command(), host, report)
 
     assert len(service.runs) == burst
     assert sorted(service.stopped) == sorted(service.runs)
     assert report.checks and report.passed(), report.text()
+
+
+@pytest.mark.parametrize("phase", ["concurrency", "restart"])
+def test_a_host_that_runs_one_at_a_time_proves_nothing_about_two(phase):
+    """Both phases need two runs side by side. The default is one per agent,
+    so a host left at it lacks something the proof needs."""
+    import runs_smoke
+
+    service = FakeLimitedService(1, "agent_limit")
+    host = FakeHost({"max_concurrent": 2, "agent_max_concurrent": 1})
+    report = runs_smoke.Report()
+
+    if phase == "concurrency":
+        runs_smoke.concurrency_phase(service, service.by_command(), host, report)
+    else:
+        runs_smoke.restart_phase(service, host, report)
+
+    assert [c.verdict for c in report.checks] == [runs_smoke.Verdict.BLOCKED]
+    assert "1 at once" in report.text()
+    assert service.runs == [] and host.commands == []
 
 
 class Answering:
@@ -646,6 +676,7 @@ def test_the_command_transport_answers_in_the_shape_of_the_other_two():
         runs_smoke.Answer(200, {"run_id": "r1"})
     )
     assert cli.call("events", {"run_id": "r1", "after_seq": 3, "limit": 2}).ok
+    assert cli.call("create", {"repo": "gate", "gui": True}).ok
     refused = cli.call("steer", {"run_id": "r1", "prompt": "p"})
     assert runs_smoke._said(refused) == "409 steer_unavailable"
 
@@ -654,6 +685,7 @@ def test_the_command_transport_answers_in_the_shape_of_the_other_two():
         [*run, "create", "--repo", "gate", "--agent", "codex"]
         + ["--prompt", "a b", "--json"],
         [*run, "events", "r1", "--after-seq", "3", "--limit", "2", "--json"],
+        [*run, "create", "--repo", "gate", "--gui", "--json"],
         [*run, "steer", "r1", "--prompt", "p", "--json"],
     ]
 
@@ -868,6 +900,7 @@ def test_the_recording_phase_fetches_the_file_a_gui_run_left(
     import runs_smoke
 
     monkeypatch.setattr(runs_smoke.time, "sleep", lambda seconds: None)
+    cli = FakeGuiService(**service)
     rest = FakeGuiService(**service)
     fetchers = {"owner": rest, "other repo": Answering(403), "no token": Answering(401)}
 
@@ -880,9 +913,11 @@ def test_the_recording_phase_fetches_the_file_a_gui_run_left(
     host.command = lambda argv: host.attempts.append(argv) or b""
     report = runs_smoke.Report()
 
-    runs_smoke.recording_phase(fetchers, host, report)
+    runs_smoke.recording_phase(cli, fetchers, host, report)
 
-    assert rest.gui is True
+    # Only `run create` takes a screen: the routes and the tools have no field
+    # for it.
+    assert cli.gui is True and "create" not in rest.calls
     verdicts = {check.name: check.verdict.value for check in report.checks}
     assert verdicts["recording"] == verdict
     assert ("artifact owner" in verdicts) is (verdict == "PASS")
@@ -902,15 +937,22 @@ class FakeRestartHost:
     survives, and whose run scopes are gone after the restart."""
 
     def __init__(self, *, started, survives):
+        self.calls = set()
         self.started = started
         self.survives = survives
         self.unrelated = False
         self.restarted = False
         self.attempts = []
 
+    def python(self, source, *args):
+        return b'{"max_concurrent": 2, "agent_max_concurrent": 2}'
+
     def attempt(self, argv):
         self.attempts.append(argv)
-        if "systemd-run" in argv:
+        if "systemd-run" in argv[-1]:
+            # The scope outlives the command that starts it, so one holding
+            # this command's output open would never let it return.
+            assert argv[-1].endswith(" </dev/null >/dev/null 2>&1")
             self.unrelated = self.started
         elif "restart" in argv:
             self.restarted = True
