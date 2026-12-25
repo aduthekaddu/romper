@@ -12,7 +12,7 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
 ## Preconditions
 
-- The [host session](../references/host-session.md) is open in this shell: doctor, before snapshot and the `finish` trap. A host that verifies itself has no SSH to itself. There, run each `ssh "$HOST" sudo -n ...` step as `sudo -n ...`, run the driver with `--local` in place of `"$HOST"`, and state that transport in the proof.
+- The [host session](../references/host-session.md) is open in this shell: doctor, before snapshot and the `finish` trap. A host that verifies itself has no SSH to itself. There, run each `ssh "$HOST" sudo -n ...` step as `sudo -n ...`, run the driver with `--local` in place of `"$HOST"`, run `uv run --locked python tests/runs_smoke.py --local --setup --out "$proof/setup"` in place of `./setup "$HOST"`, and state that transport in the proof.
 - The `romper.toml` this checkout deploys carries the settings below, beside the operator's own. Step 2 makes the mirror all four slugs read. Both host proofs drive the `codex` agent on `fixture`, romper's own test worker, so it stays there until step 5.
 
   ```toml
@@ -43,6 +43,7 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
   base_ref = "refs/heads/gate"
   ```
 
+- `[ports]` in the host's `romper.toml` leaves `runs_https` at 8445. The Serve comparison and `tests/runs_host_proof.py` name that port.
 - No run is active on the host when the proof starts, and no other client creates one while it runs. The deploy stops the run service and both proofs restart it, which interrupts every active run on the host. Step 2 checks the first of these.
 - `runs.webhooks` needs `[runs.webhooks]` with a receiver the operator runs, and a key from `[host] sudo romper run webhook key rotate`. Without both the row is BLOCKED.
 - The operator agreed to the uninstall window. It stops the desktop, the stream and the tunnel for minutes. Without that consent the `runs.uninstall` row is BLOCKED.
@@ -67,7 +68,10 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    # [mac]
    ssh "$HOST" sudo -n bash -s <<'SH'
    set -euo pipefail
-   systemctl is-active --quiet romper-runs.service || exit 0
+   systemctl is-active --quiet romper-runs.service || case $? in
+     3 | 4) exit 0 ;; # not active, or no such unit
+     *) echo 'systemd did not say whether the run service is active' >&2; exit 1 ;;
+   esac
    for state in queued starting running stopping; do
      romper run list --state "$state" --json |
        python3 -c 'import json, sys; sys.exit(bool(json.load(sys.stdin)["runs"]))' ||
@@ -109,25 +113,32 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    SH
    ```
 
-4. Run the two host proofs. `tests/runs_host_proof.py` proves what happens on the host: the worker, its sandbox, its way out and its screen, the scheduler, and a restart and a crash. It reads three run tokens from root-only files, because `run token add` shows a bearer once, in a terminal. First make sure that they are revoked however this session ends, then make them.
+4. Run the two host proofs. `tests/runs_host_proof.py` proves what happens on the host: the worker, its sandbox, its way out and its screen, the scheduler, and a restart and a crash. It reads three run tokens from root-only files, because `run token add` shows a bearer once, in a terminal. First make sure that nothing by their names is there and that they are revoked however this session ends. Then make them.
 
    ```bash
    # [mac]
    unrelated=romper-proof-unrelated.scope
+   no_proof_tokens() {
+     ssh "$HOST" sudo -n test ! -e /root/romper-proof &&
+       ssh "$HOST" sudo -n romper run token list --json |
+       python3 -c 'import json, sys; sys.exit(any(t["name"].startswith("proof-") for t in json.load(sys.stdin)["tokens"]))'
+   }
+   no_proof_tokens
    clean_proof() {
      local name
      for name in read poor other; do
-       ssh "$HOST" sudo -n romper run token revoke "proof-$name" || echo "proof-$name was not revoked"
+       ssh "$HOST" sudo -n romper run token revoke "proof-$name" || true
      done
      ssh "$HOST" sudo -n systemctl stop "$unrelated" || true
-     ssh "$HOST" sudo -n rm -rf /root/romper-proof || echo 'the token files are still there'
+     ssh "$HOST" sudo -n rm -rf /root/romper-proof || true
+     no_proof_tokens || { echo 'FAIL cleanup: a proof token or its file is still on the host'; return 1; }
    }
-   trap 'rc=$?; set +e; clean_proof; (exit "$rc"); finish' EXIT
+   trap 'rc=$?; set +e; clean_proof || rc=$((rc ? rc : 1)); (exit "$rc"); finish' EXIT
    ```
 
    ```bash
    # [host], in a private terminal. Paste each bearer at the empty prompt after it.
-   sudo install -d -m 700 /root/romper-proof
+   sudo mkdir -m 700 /root/romper-proof
    while read -r name scope repos <&3; do
      sudo romper run token add "proof-$name" --scope "$scope" --repo "$repos"
      sudo bash -c 'umask 077; IFS= read -rs bearer; printf "%s\n" "$bearer" >"$1"' - "/root/romper-proof/$name"
@@ -261,14 +272,18 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
    From the first uninstall on, every failure is followed by the setup. If the driver itself is cut off, romper may be off the host: run `[mac] ./setup HOST` and revoke the token whose name starts with `proof-`. The driver prints both before it changes anything. On a host that verifies itself, the first is `[host] uv run --locked python tests/runs_smoke.py --local --setup --out NEW_DIR`.
 
-   A setup on a host without romper downloads uv and every app again, and the first setup does not prove that those servers answer. The block below stops when one does not.
+   A setup on a host without romper downloads uv and every app again, and the first setup does not prove that those files are still there. The block below asks for each by its address, and stops when one is missing. Packages stay through an uninstall, so it asks for no `.deb`.
 
    ```bash
    # [mac]
-   no_answer=$({ printf 'https://%s/\n' pypi.org files.pythonhosted.org; grep -rhoE 'https://[a-z][^"[:space:]]+' remote catalog; } | cut -d/ -f3 | sort -u |
-     while read -r server; do timeout 30 ssh "$HOST" curl -sS -o /dev/null "https://$server/" </dev/null || echo "$server"; done)
-   echo "servers that do not answer: ${no_answer:-none}"
-   test -z "$no_answer"
+   files=$(. remote/versions.env
+     echo https://pypi.org/simple/
+     grep -oE 'https://files.pythonhosted.org/[^"]+[.]whl' uv.lock | head -n 1
+     grep -rhoE '(fetch |^url = )"https://[^"]+"' remote catalog | cut -d'"' -f2 | grep -v deb |
+       while read -r url; do eval "echo \"$url\""; done)
+   missing=$(for url in $files; do timeout 30 ssh "$HOST" curl -fsSIL -o /dev/null "$url" </dev/null || echo "$url"; done)
+   echo "files a setup could not download: ${missing:-none}"
+   test -z "$missing"
    ssh "$HOST" sudo -n bash -s < remote/host-diff.sh >"$proof/before-uninstall.private"
    uninstall_rc=0
    uv run --locked python tests/runs_smoke.py "$HOST" --uninstall-reinstall --out "$proof/uninstall" || uninstall_rc=$?
@@ -280,11 +295,12 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
    The driver's list of what must be gone holds the Serve check in the other direction: after the uninstall, the `:8445` and `:8443` entries are absent and every unrelated entry is unchanged. Never pass `--cloudflare`. A plain uninstall keeps `/etc/romper`, its run token and credential directories and the webhook key, the run data, the accounts, the packages, Tailscale and the Cloudflare objects.
 
-8. Clean up and finish. Stop every proof run and remove its run directory after its readbacks. Take the proof settings out of the host's `romper.toml` and restart `romper-runs.service`, then remove the mirror they named. The end of the shell revokes `proof-read`, `proof-poor` and `proof-other`, stops the unrelated scope and removes `/root/romper-proof`. If the shell itself was killed, run the lines of `clean_proof` by hand. Restore the desktop state recorded in step 1 only as far as the operator asked. Confirm each removal, and keep anything you cannot verify and say so. Then end the shell, which runs `finish` and the last comparison with the saved expected file.
+8. Clean up and finish. Stop every proof run and remove its run directory after its readbacks. Take the proof settings out of the host's `romper.toml` and restart `romper-runs.service`, then remove the mirror they named and nothing beside it. The end of the shell revokes `proof-read`, `proof-poor` and `proof-other`, stops the unrelated scope and removes `/root/romper-proof`. If the shell itself was killed, run the lines of `clean_proof` by hand. Restore the desktop state recorded in step 1 only as far as the operator asked. Confirm each removal, and keep anything you cannot verify and say so. Then end the shell, which runs `finish` and the last comparison with the saved expected file.
 
    ```bash
    # [mac]
-   ssh "$HOST" sudo -n rm -rf /srv/romper-proof
+   ssh "$HOST" sudo -n rm -rf /srv/romper-proof/scratch.git /srv/romper-proof/.made-by-runs-probe-marker
+   ssh "$HOST" sudo -n rmdir /srv/romper-proof
    test "$proof_rc" -eq 0
    test "$serve_rc" -eq 0
    # 2 is a drive with a BLOCKED or INCONCLUSIVE row and no failed one.

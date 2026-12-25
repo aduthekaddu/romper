@@ -785,7 +785,7 @@ def comparable(value: object) -> object:
 
 
 # The file that lets a held turn complete. The fixture looks for it in its own
-# checkout and gives the turn up after 45 seconds without it.
+# checkout and gives the turn up after three minutes without it.
 GATE_RELEASE = "fixture-release.txt"
 
 
@@ -2616,8 +2616,6 @@ def cli_phase(cli: Remote, rest: Remote, report: Report) -> None:
         fields = {} if name in WHOLE_HOST else {"run_id": run_id}
         command = _body(cli.call(name, {"repo": REPO} if name == "list" else fields))
         route = _body(rest.call(name, fields))
-        if name == "list":
-            command, route = command["runs"], route["runs"]
         report.add(
             f"cli {name}",
             Verdict.PASS if command == route else Verdict.FAIL,
@@ -2697,8 +2695,9 @@ def isolation_phase(host: Host, report: Report) -> None:
     )
 
 
-# The newest run's row, how many events of the types a receiver asked for the
-# runs after one row have, and how the deliveries of those stand.
+# The newest run's row, and of the runs after one row: how many have not
+# settled, how many events they have of the types a receiver asked for, and how
+# the deliveries of those stand.
 DELIVERIES = """
 import json, sqlite3, sys
 conn = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
@@ -2714,14 +2713,20 @@ asked = conn.execute(
     (int(sys.argv[2]),),
 ).fetchall()
 due = sum(kind in sys.argv[3:] for [kind] in asked)
-print(json.dumps({"last": last, "sent": dict(sent), "due": due}))
+[live] = conn.execute(
+    "SELECT COUNT(*) FROM runs WHERE rowid > ?"
+    " AND state NOT IN ('completed', 'interrupted', 'stopped', 'failed')",
+    (int(sys.argv[2]),),
+).fetchone()
+print(json.dumps({"last": last, "live": live, "sent": dict(sent), "due": due}))
 """
 
 
 def webhook_phase(host: Host, last_run: int, report: Report) -> None:
     """How the deliveries of the drive's own runs stand, which are the runs
-    after `last_run`: every event the receiver asked for, each delivered. The
-    last ones are queued after the run they end, so the check waits for them.
+    after `last_run`: every event the receiver asked for, each delivered. A stop
+    is answered before its run settles, and an event is queued after it is
+    written, so the check waits for both.
     With no receiver or no key nothing can be delivered: the host lacks it, and
     the check is BLOCKED."""
     now = host.cli("run", "webhook", "status")
@@ -2736,16 +2741,19 @@ def webhook_phase(host: Host, last_run: int, report: Report) -> None:
     stand = _until(
         lambda: json.loads(host.python(*ours)),
         lambda stand: (
-            sum(stand["sent"].values()) >= stand["due"]
+            not stand["live"]
+            and sum(stand["sent"].values()) >= stand["due"]
             and not stand["sent"].get("pending")
         ),
     )
     sent, due = stand["sent"], stand["due"]
+    whole = due and not stand["live"] and sent == {"delivered": due}
     report.add(
         "webhooks",
-        Verdict.PASS if due and sent == {"delivered": due} else Verdict.FAIL,
+        Verdict.PASS if whole else Verdict.FAIL,
         f"of {due} events of the drive's own runs {sent.get('delivered', 0)} "
-        f"delivered, {sent.get('failed', 0)} failed, {sent.get('pending', 0)} waiting",
+        f"delivered, {sent.get('failed', 0)} failed, {sent.get('pending', 0)} waiting, "
+        f"{stand['live']} runs not settled",
     )
 
 
@@ -2946,7 +2954,7 @@ def uninstall_drive(host: Host, out: Path, report: Report) -> None:
                 told = history(remote, recording)
                 before = pre_uninstall(host)
                 only_ours(host, [run_id])
-                # The fixture gives a held turn up after 45 seconds.
+                # The fixture gives a held turn up after three minutes.
                 now = _body(remote.call("get", {"run_id": run_id}))["state"]
                 if now != "running":
                     raise ProofError(

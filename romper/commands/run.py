@@ -1115,7 +1115,7 @@ def run(args: argparse.Namespace) -> int:
                     raise RunError("repo_not_allowed", "repository is not allowed")
             page = RunStore(layout).list_runs(repo=args.repo, state=args.state)
             if args.json:
-                print(json.dumps({"runs": page.runs}))
+                print(json.dumps({"runs": page.runs, "has_more": page.has_more}))
             else:
                 for listed in page.runs:
                     print(_summary(listed))

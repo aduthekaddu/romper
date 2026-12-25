@@ -823,7 +823,7 @@ def test_the_drive_names_each_surface_it_declared_and_never_called():
     assert "run steer" in report.text()
 
 
-@pytest.mark.parametrize("odd", [None, "steer", "diff", "list", "list"])
+@pytest.mark.parametrize("odd", [None, "steer", "diff", "list"])
 def test_the_cli_phase_makes_every_write_and_compares_every_read(odd):
     import runs_smoke
 
