@@ -152,8 +152,9 @@ cleanup_etc() {
       "$ETC/secrets/tailscale-auth-key" "$ETC/secrets/runs-webhook.key"
     [[ -L $ETC/secrets/runs ]] ||
       rm -f "$ETC"/secrets/runs/*.json "$ETC"/secrets/runs/.*.tmp
+    rmdir "$ETC/secrets/runs" 2>/dev/null || true
   fi
-  rmdir "$ETC/secrets/runs" "$ETC/secrets" "$ETC" 2>/dev/null || true
+  rmdir "$ETC/secrets" "$ETC" 2>/dev/null || true
   if [[ -e $ETC || -L $ETC ]]; then
     log "Kept $ETC"
     while IFS= read -r path; do log "Kept $path"; done < <(find "$ETC" -mindepth 1 -print)

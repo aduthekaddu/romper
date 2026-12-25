@@ -78,7 +78,12 @@ from romper.runs import (
 )
 from romper.runs.authz import RunAction
 from romper.runs.errors import error_status
-from romper.runs.transitions import SETTLED_RUN_STATES, STEER_DELIVERY, Action
+from romper.runs.transitions import (
+    SETTLED_RUN_STATES,
+    STEER_DELIVERY,
+    Action,
+    RunState,
+)
 
 ROMPER = "/opt/romper/bin/romper"
 # This checkout, which `./setup` and `romper uninstall` run from.
@@ -450,6 +455,9 @@ class Host:
     def __init__(self, target: str | None, *, evidence: Path):
         self.remote = None if target is None else ssh.Remote(target)
         self.evidence = evidence
+        # The wheel every setup of this drive installs. It is built once, so
+        # the one that brings romper back needs nothing the first did not.
+        self.wheel: Path | None = None
         # What this drive called, by the names `STEPS` gives them. The
         # transports and the phases that read events add to it as well.
         self.calls: set[str] = set()
@@ -526,7 +534,7 @@ class Host:
         with tempfile.TemporaryDirectory(prefix="romper-stage-") as stage:
             files = {}
             if script == "install.sh":
-                wheel = ssh.build_wheel(CHECKOUT, Path(stage))
+                wheel = self._built()
                 files = {
                     wheel.name: wheel,
                     "romper.toml": CHECKOUT / "romper.toml",
@@ -540,6 +548,14 @@ class Host:
             return self._checkout_command(
                 ["sudo", "-n", "bash", str(tree / "remote" / script), str(tree)]
             )
+
+    def _built(self) -> Path:
+        if self.wheel is None:
+            try:
+                self.wheel = ssh.build_wheel(CHECKOUT, self.evidence)
+            except ssh.RemoteError as error:
+                raise ProofError("the wheel of this checkout did not build") from error
+        return self.wheel
 
     def _checkout_command(self, argv: list[str]) -> str:
         """Run one command in the checkout and answer it as it was run.
@@ -799,10 +815,13 @@ def only_ours(host: Host, mine: Iterable[str] = ()) -> None:
     """Refuse to stop the run service while it has a run this drive did not
     start: that interrupts every run it has. A client can still start one
     after this read, which only the operator can prevent (#105)."""
+    # A list ends at its 500 newest runs, so each state is asked for by name.
     theirs = [
         run
-        for run in host.cli("run", "list")["runs"]
-        if run["state"] not in SETTLED_RUN_STATES and run["run_id"] not in set(mine)
+        for state in RunState
+        if state not in SETTLED_RUN_STATES
+        for run in host.cli("run", "list", "--state", state.value)["runs"]
+        if run["run_id"] not in set(mine)
     ]
     if theirs:
         raise ProofError(
@@ -829,7 +848,7 @@ def lifecycle(remote: Remote) -> tuple[str, dict[str, Answer]]:
 
 def _parity(report: Report, name: str, rest: Answer, mcp: Answer, same: bool) -> None:
     if same:
-        agree = rest == mcp
+        agree = rest.ok and rest == mcp
     else:
         agree = rest.ok and mcp.ok and comparable(rest.body) == comparable(mcp.body)
     report.add(
@@ -1383,6 +1402,15 @@ DESKTOP_DISPLAY_SOCKET = "/tmp/.X11-unix/X77"
 RESTART_RUNS = 2
 
 
+def unit_active(host: Host, unit: str) -> bool:
+    """What systemd says of one unit: 3 is a unit that is not active and 4 one
+    it does not know. Any other code is a question it did not answer."""
+    code, _ = host.attempt(["systemctl", "is-active", unit])
+    if code not in (0, 3, 4):
+        raise ProofError(f"systemd did not answer for {unit}")
+    return code == 0
+
+
 def _survived(what: str, before: bool, after: bool) -> tuple[Verdict, str]:
     if not before:
         return Verdict.INCONCLUSIVE, f"{what} was not there before the restart"
@@ -1416,7 +1444,7 @@ def restart_phase(rest: Remote, host: Host, report: Report) -> None:
     unrelated = f"romper-proof-unrelated-{uuid.uuid4().hex[:12]}.scope"
 
     def active(unit: str) -> bool:
-        return host.attempt(["systemctl", "is-active", unit])[0] == 0
+        return unit_active(host, unit)
 
     def display() -> bool:
         return host.attempt(["test", "-S", DESKTOP_DISPLAY_SOCKET])[0] == 0
@@ -1493,6 +1521,7 @@ WEBHOOK_KEY = f"{SECRETS}/runs-webhook.key"
 SERVICE_ENVIRONMENT = f"{ETC}/romper.env"
 FIREWALL_RULESET = f"{ETC}/nftables.nft"
 CLOUDFLARE_RECORD = f"{ETC}/cloudflare.json"
+MCP_SERVE_RECORD = f"{ETC}/mcp-serve.json"
 APP_PROFILE = "/etc/profile.d/romper-apps.sh"
 APPARMOR_PROFILE = "/etc/apparmor.d/romper-run-bwrap"
 APPARMOR_POLICIES = "/sys/kernel/security/apparmor/profiles"
@@ -1967,10 +1996,10 @@ said = json.dumps(kept, sort_keys=True)
 print("rules", rules, hashlib.sha256(said.encode()).hexdigest()[:16])
 """
 )
-# The load-bearing readback of the reinstall: a daemon from a fresh
-# /opt/romper opens the store it did not create and answers from it, so the
-# rows in the file and the runs the service lists are the same runs.
-STORE_AND_DAEMON = (
+# A romper from a fresh /opt/romper opens the store it did not create: `run
+# list` names the runs the file holds. The command reads the store itself, so
+# what the daemon answers from it is `history`, over the tailnet.
+STORE_AND_LIST = (
     _STORE
     + """
 import json, subprocess
@@ -1983,9 +2012,9 @@ asked = subprocess.run(
 )
 listed = {run["run_id"] for run in json.loads(asked.stdout)["runs"]}
 # The list ends at its 500 newest runs.
-same = listed == held or (len(listed) == 500 and listed < held)
-said = "the same runs" if same else "other runs"
-print("store %d daemon %d %s" % (len(held), len(listed), said))
+if listed != held and not (len(listed) == 500 and listed < held):
+    raise SystemExit(1)
+print("store %d listed %d" % (len(held), len(listed)))
 """
 )
 
@@ -2054,6 +2083,7 @@ GONE: tuple[Entry, ...] = (
     # there, which takes the entry and its record. cleanup_etc, which would
     # remove the record on its own, runs only with --cloudflare.
     Entry("serve record", mode_of(RUN_SERVE_RECORD), ABSENT),
+    Entry("mcp serve record", mode_of(MCP_SERVE_RECORD), ABSENT),
     Entry("serve entries", reads(SERVE_PORTS, "romper", *ROMPER_SERVE_PORTS), "0"),
     Entry("run processes", reads(ACCOUNT_PROCESSES, RUN_ACCOUNT), "0"),
     Entry(
@@ -2145,7 +2175,7 @@ RESTORED: tuple[Entry, ...] = (
     Entry("service socket", mode_of(RUN_SERVICE_SOCKET), "600 root:root"),
     Entry("cli link", reads(LINK_TARGET, LINK), f"{OPT}/bin/romper"),
     Entry("installed cli", root(ROMPER, "--version"), SAME),
-    Entry("store and daemon", reads(STORE_AND_DAEMON, DATABASE, ROMPER), SAME),
+    Entry("store and list", reads(STORE_AND_LIST, DATABASE, ROMPER), SAME),
 )
 
 
@@ -2219,6 +2249,13 @@ def _judge_kept(
             kept = _none_lost(before[entry.name], reading)
             verdict = Verdict.PASS if kept else Verdict.FAIL
             detail = f"read {reading}, and {before[entry.name]} before the uninstall"
+        elif (
+            entry.want == STILL
+            and reading == want
+            and not any(int(n) for n in re.findall(r"\d+", reading))
+        ):
+            verdict = Verdict.INCONCLUSIVE
+            detail = f"read {reading}: with nothing there, nothing can count twice"
         elif reading == want:
             verdict, detail = Verdict.PASS, f"read {reading}"
         elif entry.want == want and before.get(entry.name, want) != want:
@@ -2328,7 +2365,7 @@ def uninstall_phase(host: Host, before: Mapping[str, str], report: Report) -> No
             f"the setup failed ({_reason(error)}), and romper may be off this "
             f"host: {host.way_back}"
         ) from error
-    if str(MCP_PUBLISHED_PORT) in before["serve entries"].split():
+    if before["mcp serve record"] != ABSENT:
         # Setup publishes the run service and leaves this one to its command.
         code, _ = host.attempt(list(root(ROMPER, "mcp", "publish")))
         report.add(
@@ -2384,10 +2421,13 @@ def finished_recording(remote: Remote) -> Mapping[str, object]:
     )
 
 
-def history(remote: Rest, recording: Mapping[str, object]) -> dict[str, str]:
-    """What the service says of one completed run: its revision, tree and
-    state, its events, its diff, and the bytes of its recording. A digest of
-    each, so no content reaches the report."""
+def history(
+    remote: Rest, recording: Mapping[str, object], started: str | None = None
+) -> dict[str, str]:
+    """What the service says of the runs it has, but for the one this drive
+    `started` since, and of one completed run: its revision, tree and state,
+    its events, its diff, and the bytes of its recording. A digest of each, so
+    no content reaches the report."""
     fields = {"run_id": recording["run_id"]}
     run = _body(remote.call("get", fields))
     named = {**fields, "artifact_id": recording["artifact_id"]}
@@ -2395,7 +2435,11 @@ def history(remote: Rest, recording: Mapping[str, object]) -> dict[str, str]:
     if fetched != recording["sha256"]:
         raise ProofError("a recording's bytes are not the ones its listing names")
     page = _body(remote.call("events", {**fields, "after_seq": 0, "limit": 1000}))
+    if not page["events"] or page["has_more"]:
+        raise ProofError("a completed run's events did not come back whole")
+    runs = _body(remote.call("list", {}))["runs"]
     said = {
+        "list": sorted(one["run_id"] for one in runs if one["run_id"] != started),
         "run": [run["state"], run["revision_sha"], run["tree_sha"]],
         "events": page["events"],
         "diff": _body(remote.call("diff", fields)),
@@ -2412,17 +2456,19 @@ def surviving_history(
     recording: Mapping[str, object],
     before: Mapping[str, str],
     report: Report,
+    started: str | None = None,
 ) -> None:
-    now = history(remote, recording)
+    now = history(remote, recording, started)
     moved = sorted(name for name in before if now[name] != before[name])
     report.add(
         "surviving history",
         Verdict.FAIL if moved else Verdict.PASS,
-        f"a run completed before the uninstall reads differently: {', '.join(moved)}"
-        if moved
-        else "the reinstalled service answers the same "
-        + ", ".join(before)
-        + " for a run completed before the uninstall",
+        "of the runs from before the uninstall, "
+        + (
+            f"the reinstalled service answers another {', '.join(moved)}"
+            if moved
+            else f"it answers the same {', '.join(before)}"
+        ),
     )
 
 
@@ -2635,10 +2681,25 @@ def isolation_phase(host: Host, report: Report) -> None:
     )
 
 
-def webhook_phase(host: Host, now: Mapping, before: Mapping, report: Report) -> None:
-    """What the drive's own runs did to the delivery counts. With no receiver
-    or no key nothing can be delivered: the host lacks it, and the check is
-    BLOCKED. `now` is the status read when the drive's runs were done."""
+# The newest run's row, and how the deliveries of the runs after one row stand.
+DELIVERIES = """
+import json, sqlite3, sys
+conn = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
+[last] = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM runs").fetchone()
+sent = conn.execute(
+    "SELECT o.state, COUNT(*) FROM webhook_outbox o"
+    " JOIN runs r ON r.run_id = o.run_id WHERE r.rowid > ? GROUP BY o.state",
+    (int(sys.argv[2]),),
+).fetchall()
+print(json.dumps({"last": last, "sent": dict(sent)}))
+"""
+
+
+def webhook_phase(host: Host, last_run: int, report: Report) -> None:
+    """How the deliveries of the drive's own runs stand, which are the runs
+    after `last_run`. With no receiver or no key nothing can be delivered: the
+    host lacks it, and the check is BLOCKED."""
+    now = host.cli("run", "webhook", "status")
     if not (now["configured"] and now["signed"]):
         report.add(
             "webhooks",
@@ -2646,24 +2707,15 @@ def webhook_phase(host: Host, now: Mapping, before: Mapping, report: Report) -> 
             f"receiver configured {now['configured']}, signing key {now['signed']}",
         )
         return
-    if before["pending"]:
-        # One of them arriving would count as a delivery of the drive's own.
-        report.add(
-            "webhooks",
-            Verdict.INCONCLUSIVE,
-            f"{before['pending']} deliveries waited already when the drive began",
-        )
-        return
-    now = _until(
-        lambda: host.cli("run", "webhook", "status"),
-        lambda read: read["delivered"] > before["delivered"],
+    sent = _until(
+        lambda: json.loads(host.python(DELIVERIES, DATABASE, str(last_run)))["sent"],
+        lambda sent: sent.get("delivered") and not sent.get("pending"),
     )
-    sent = now["delivered"] - before["delivered"]
-    failed = now["failed"] - before["failed"]
     report.add(
         "webhooks",
-        Verdict.PASS if sent > 0 and failed == 0 else Verdict.FAIL,
-        f"{sent} delivered and {failed} failed during the drive",
+        Verdict.PASS if set(sent) == {"delivered"} else Verdict.FAIL,
+        f"of the drive's own runs {sent.get('delivered', 0)} delivered, "
+        f"{sent.get('failed', 0)} failed, {sent.get('pending', 0)} waiting",
     )
 
 
@@ -2684,10 +2736,11 @@ def idempotency_phase(rest: Remote, report: Report) -> None:
     refused with 409."""
     key = f"proof-{uuid.uuid4().hex}"
     fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT, "idempotency_key": key}
-    first, again = rest.call("create", fields), rest.call("create", fields)
-    changed = rest.call("create", {**fields, "prompt": PROMPT + " changed"})
+    first = rest.call("create", fields)
     run_id = _body(first)["run_id"]
     try:
+        again = rest.call("create", fields)
+        changed = rest.call("create", {**fields, "prompt": PROMPT + " changed"})
         # The run goes on between the two, so its state is not compared.
         replayed = again.ok and again.body["replayed"] is True
         replayed = replayed and again.body["run_id"] == run_id
@@ -2704,7 +2757,7 @@ def idempotency_phase(rest: Remote, report: Report) -> None:
             f"changed prompt answered {_said(changed)}",
         )
     finally:
-        rest.call("stop", {"run_id": run_id})
+        stop_all(rest, [run_id])
 
 
 def _phase(report: Report, name: str, work: Callable[[], object]) -> None:
@@ -2744,7 +2797,7 @@ def drive(host: Host, out: Path, report: Report) -> None:
             f"{len(bearers)} proof tokens minted in a host terminal; the list "
             f"{'holds' if good else 'does not hold'} each run token but the revoked",
         )
-        webhooks = host.cli("run", "webhook", "status")
+        last_run = json.loads(host.python(DELIVERIES, DATABASE, "0"))["last"]
         url = json.loads(host.python(URL))["url"]
         _phase(report, "service", lambda: service_phase(host, url, report))
         with httpx.Client(base_url=url, timeout=60, trust_env=False) as http:
@@ -2813,9 +2866,7 @@ def drive(host: Host, out: Path, report: Report) -> None:
             _phase(
                 report,
                 "webhooks",
-                lambda: webhook_phase(
-                    host, host.cli("run", "webhook", "status"), webhooks, report
-                ),
+                lambda: webhook_phase(host, last_run, report),
             )
     finally:
         bearers.clear()
@@ -2844,6 +2895,8 @@ def uninstall_drive(host: Host, out: Path, report: Report) -> None:
         )
     only_ours(host)
     report.add("setup before the uninstall", Verdict.PASS, host.setup())
+    # It installed the checkout's settings, which may name another worker.
+    needs_fixture(host)
     name = f"proof-{uuid.uuid4().hex[:8]}-survivor"
     revoke = ["sudo", "-n", ROMPER, "run", "token", "revoke", name]
     try:
@@ -2867,7 +2920,7 @@ def uninstall_drive(host: Host, out: Path, report: Report) -> None:
                 _phase(
                     report,
                     "surviving history",
-                    lambda: surviving_history(remote, recording, told, report),
+                    lambda: surviving_history(remote, recording, told, report, run_id),
                 )
                 _phase(
                     report,

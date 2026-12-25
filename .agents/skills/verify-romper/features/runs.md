@@ -164,7 +164,7 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
      run_id=$(ssh "$HOST" sudo -n romper run create --repo scratch --agent "$agent" --prompt "'Add a line to NOTES.md.'" --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["run_id"])')
      ssh "$HOST" sudo -n romper run steer "$run_id" --prompt "'Also add a second line.'" --json >"$proof/adapter-$agent-steer.private" 2>&1 || true
      for ((tries = 120; tries > 0; tries--)); do
-       ssh "$HOST" sudo -n romper run show "$run_id" --json | python3 -c "$settled" && break
+       timeout 60 ssh "$HOST" sudo -n romper run show "$run_id" --json | python3 -c "$settled" && break
        sleep 5
      done
      if [ "$tries" -eq 0 ]; then
@@ -177,6 +177,16 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    ```
 
    A `PASS` row needs the run `completed`, the changed file in its diff, and the steer recorded in its events. For an agent whose capabilities say `steer` is `none`, it needs the refusal `steer_unsupported` in place of the recorded steer. If the turn ended before the steer landed, rerun it with an interrupt only within the budget.
+
+   Then give one agent that passed a screen of its own. The fixture cannot look at a display, so the host proof leaves that row BLOCKED and this run answers it. It spends one more turn.
+
+   ```bash
+   # [mac]
+   gui_agent=claude
+   ssh "$HOST" sudo -n romper run create --repo scratch --agent "$gui_agent" --gui --prompt "'Write the output of these two commands to SCREEN.md: xdpyinfo -display \$DISPLAY, and ls /tmp/.X11-unix.'" --json >"$proof/adapter-gui.private"
+   ```
+
+   Wait for it and read its diff as above. It is a `PASS` when `xdpyinfo` answered for the run's own display and the folder holds that display's socket and no other, the desktop's `X77` included.
 
 6. Take the first comparator pass with the run service published. The Serve check needs the exact runs entry and leaves every other entry alone.
 
@@ -226,8 +236,13 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
    From the first uninstall on, every failure is followed by the setup. If the driver itself is cut off, romper may be off the host: run `[mac] ./setup HOST`, then `[host] sudo romper mcp publish`, and revoke the token whose name starts with `proof-`.
 
+   A setup on a host without romper downloads uv and every app again, and the first setup does not prove that those servers answer. Check that before, or the reinstall waits for them.
+
    ```bash
    # [mac]
+   { printf 'https://%s/
+' pypi.org files.pythonhosted.org; grep -rhoE 'https://[a-z][^"[:space:]]+' remote catalog; } | cut -d/ -f3 | sort -u |
+     while read -r server; do timeout 30 ssh "$HOST" curl -sS -o /dev/null "https://$server/" </dev/null || echo "no answer from $server"; done
    ssh "$HOST" sudo -n bash -s < remote/host-diff.sh >"$proof/before-uninstall.private"
    uninstall_rc=0
    uv run --locked python tests/runs_smoke.py "$HOST" --uninstall-reinstall --out "$proof/uninstall" || uninstall_rc=$?
