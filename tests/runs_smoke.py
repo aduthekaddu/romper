@@ -180,7 +180,12 @@ STEPS: tuple[Step, ...] = (
         routes=(f"POST {RUN}/stop",),
         commands=("run stop",),
     ),
-    Step("agents", commands=("run agents", "run credential status")),
+    Step(
+        "agents",
+        tools=("agents_list",),
+        routes=(f"GET {server.BASE_PATH}/agents",),
+        commands=("run agents", "run credential status"),
+    ),
     Step("webhooks", commands=("run webhook status",)),
     # The in-sandbox probes are judged against the plan the firewall enforces.
     Step("isolation", commands=("run egress-plan",)),
@@ -645,7 +650,9 @@ LIFECYCLE: tuple[Move, ...] = (
     Move("stop", until={"stopped"}),
 )
 # The reads, made over both transports on one settled run.
-READS: tuple[str, ...] = ("list", "get", "events", "diff", "artifacts")
+READS: tuple[str, ...] = ("list", "agents", "get", "events", "diff", "artifacts")
+# The reads that name no run.
+WHOLE_HOST = frozenset({"list", "agents"})
 # Values that name one run or one moment: two runs made by the same moves
 # differ in these by design, and agree in everything else.
 IDENTITY = frozenset(
@@ -726,7 +733,7 @@ def dual_drive(rest: Remote, mcp: Remote, report: Report) -> str:
     for move in LIFECYCLE:
         _parity(report, move.step, by_rest[move.step], by_mcp[move.step], False)
     for name in READS:
-        fields = {} if name == "list" else {"run_id": run_id}
+        fields = {} if name in WHOLE_HOST else {"run_id": run_id}
         _parity(report, name, rest.call(name, fields), mcp.call(name, fields), True)
     return run_id
 
@@ -1090,12 +1097,13 @@ class Token:
     mcp: Remote
 
 
-def expected_refusal(token: Token, action: RunAction, repo: str) -> str | None:
+def expected_refusal(token: Token, action: RunAction, repo: str | None) -> str | None:
     """The code the scope matrix answers this token for this action, from
-    `authz.ACTIONS`: the scope first, then the repository."""
+    `authz.ACTIONS`: the scope first, then the repository. `repo` is None for
+    a request that names none."""
     if not any(wanted <= token.scopes for wanted in authz.ACTIONS[action]):
         return "insufficient_scope"
-    if repo not in token.repos:
+    if repo is not None and repo not in token.repos:
         return "repo_not_allowed"
     return None
 
@@ -1114,7 +1122,9 @@ def scope_probes(tokens: Mapping[str, Token], run: Mapping[str, object]) -> list
                 action = authz.turn_action(
                     Action.MESSAGE, settled=authz.settled_state(run.get("state"))
                 )
-            code = expected_refusal(token, action, str(run["repo"]))
+            names_repo = {"run_id", "repo"} & tool.arguments.model_fields.keys()
+            repo = str(run["repo"]) if names_repo else None
+            code = expected_refusal(token, action, repo)
             if code is None and paired.name != "get":
                 continue
             fields = {

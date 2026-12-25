@@ -60,7 +60,7 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    test "$(stat -c '%a %U:%G' /run/romper-runs)" = '700 root:root'
    test "$(stat -c '%a %U:%G' /run/romper-runs/http.sock)" = '600 root:root'
    test "$(stat -c '%a %U:%G' /var/log/romper/runs-audit.jsonl)" = '600 root:root'
-   /opt/romper/tools/romper/bin/python -c 'import sqlite3; db = sqlite3.connect("file:/var/lib/romper/runs/runs.sqlite3?mode=ro", uri=True); assert db.execute("PRAGMA user_version").fetchone()[0] == 4'
+   /opt/romper/tools/romper/bin/python -c 'import sqlite3; from romper.runs.store import SCHEMA_VERSION; db = sqlite3.connect("file:/var/lib/romper/runs/runs.sqlite3?mode=ro", uri=True); assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION'
    nft list table inet romper | grep -q 8786
    aa-status | grep -q romper-run-bwrap
    grep -q romper-runs.service /var/lib/romper/owned
@@ -68,7 +68,7 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    SH
    ```
 
-4. Run the one driver. It mints its two proof tokens through `run token add` in a host terminal, so each bearer reaches client memory and never a file. It drives the twelve MCP tools and every REST and SSE route, compares equivalent answers, runs the concurrency burst, the SSE catch-up, disconnect and `Last-Event-ID` reconnect, the refusal matrices, the isolation probes, the GUI and artifact checks, the restart recovery and the idempotency replay, and revokes both tokens.
+4. Run the one driver. It mints its proof tokens through `run token add` in a host terminal, so each bearer reaches client memory and never a file. It drives the twelve MCP tools and every REST and SSE route, compares equivalent answers, runs the concurrency burst, the SSE catch-up, disconnect and `Last-Event-ID` reconnect, the refusal matrices, the isolation probes, the GUI and artifact checks, the restart recovery and the idempotency replay, and revokes every token it made.
 
    ```bash
    # [mac]
@@ -78,17 +78,17 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
    `result.txt` holds one sanitized verdict line per check. The raw readbacks and `failure-details.json` stay in `$proof/runs`.
 
-5. Run the per-adapter matrix: one row each for `codex`, `claude`, `grok`, `agy`, `cursor-agent`, `opencode`, `hermes`, the generic `acp` and the generic `cli`. An agent that `run agents --json` does not list as `ready` is BLOCKED, with the reasons it prints, and spends no turn. A ready agent gets one real turn that changes a file, steered while it runs.
+5. Run the per-adapter matrix: one row each for `codex`, `claude`, `grok`, `agy`, `cursor-agent`, `opencode`, `hermes`, the generic `acp` and the generic `cli`. Each needs its real worker in `[runs.agents.<agent>]`. The default worker is `fixture`, romper's own test program, which is always `ready` and proves nothing about the agent. An agent that `run agents --json` lists with the fixture, or not as `ready`, is BLOCKED, with the reasons it prints, and spends no turn. Any other agent gets one real turn that changes a file, steered while it runs.
 
    ```bash
    # [mac]
    ssh "$HOST" sudo -n romper run agents --json >"$proof/agents.private"
-   ready=$(python3 -c 'import json, sys; print(" ".join(a["agent"] for a in json.load(open(sys.argv[1]))["agents"] if a["status"] == "ready"))' "$proof/agents.private")
+   ready=$(python3 -c 'import json, sys; print(" ".join(a["agent"] for a in json.load(open(sys.argv[1]))["agents"] if a["status"] == "ready" and a["worker"] != "fixture"))' "$proof/agents.private")
    settled='import json, sys; sys.exit(json.load(sys.stdin)["state"] not in ("completed", "interrupted", "stopped", "failed"))'
    for agent in codex claude grok agy cursor-agent opencode hermes acp cli; do
      case " $ready " in
        *" $agent "*) ;;
-       *) echo "BLOCKED runs.adapters $agent: not ready on this host"; continue ;;
+       *) echo "BLOCKED runs.adapters $agent: no ready worker of its own on this host"; continue ;;
      esac
      run_id=$(ssh "$HOST" sudo -n romper run create --repo scratch --agent "$agent" --prompt 'Add a line to NOTES.md.' --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["run_id"])')
      ssh "$HOST" sudo -n romper run steer "$run_id" --prompt 'Also add a second line.' --json >"$proof/adapter-$agent-steer.private" 2>&1 || true
@@ -98,7 +98,7 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    done
    ```
 
-   A `PASS` row needs the run `completed`, the changed file in its diff, and the steer recorded in its events. If the turn ended before the steer landed, rerun it with an interrupt only within the budget.
+   A `PASS` row needs the run `completed`, the changed file in its diff, and the steer recorded in its events. For an agent whose capabilities say `steer` is `none`, it needs the refusal `steer_unsupported` in place of the recorded steer. If the turn ended before the steer landed, rerun it with an interrupt only within the budget.
 
 6. Take the first comparator pass with the run service published. The Serve check needs the exact runs entry and leaves every other entry alone.
 
