@@ -1436,6 +1436,7 @@ HERMES_RUNTIME = f"{OPT}/apps/hermes-run"
 DISPLAY_HELPER = f"{OPT}/libexec/romper-run-xauth"
 LINK = "/usr/local/bin/romper"
 ETC = "/etc/romper"
+SETTINGS = f"{ETC}/romper.toml"
 SECRETS = f"{ETC}/secrets"
 RUNS_CREDENTIALS = f"{SECRETS}/runs"
 WEBHOOK_KEY = f"{SECRETS}/runs-webhook.key"
@@ -1738,9 +1739,11 @@ for package in recorded:
     installed += asked.stdout.strip() == "installed"
 print("recorded %d installed %d" % (len(recorded), installed))
 """
-# /etc/romper, its secret stores and the webhook key, by mode and owner. A
-# directory also answers how many files it holds and the modes they have,
-# never a name under the token or credential store and never any content.
+# /etc/romper, the settings, the secret stores and the webhook key, by mode and
+# owner. A secret store also answers how many files it holds and the modes
+# they have, never a name in it and never any content. /etc/romper itself, the
+# first path, is not counted: a plain uninstall takes the service environment,
+# the ruleset and the Serve records out of it, and each has its own entry.
 ETC_MODES = (
     _LINES
     + """
@@ -1758,7 +1761,7 @@ for path in sys.argv[1:]:
         info.st_uid,
         info.st_gid,
     )
-    if stat.S_ISDIR(info.st_mode):
+    if stat.S_ISDIR(info.st_mode) and path != sys.argv[1]:
         modes = set()
         names = os.listdir(path)
         for name in names:
@@ -1853,7 +1856,7 @@ class Entry:
     want: str
 
 
-# Gone after `romper uninstall HOST`, with no --cloudflare.
+# Gone, or cut down, after `romper uninstall HOST`, with no --cloudflare.
 GONE: tuple[Entry, ...] = (
     Entry(
         "runs unit load",
@@ -1902,6 +1905,12 @@ GONE: tuple[Entry, ...] = (
         ABSENT,
     ),
     Entry("settled runs", reads(STORE_SETTLED, DATABASE), "live 0 unverified 0"),
+    # The lines for the units and the profile go with them. The rest stay.
+    Entry(
+        "ownership ledger",
+        reads(LEDGER, OWNED_LEDGER),
+        f"runs lines {len(LEDGER_LINES)} " + "; ".join(sorted(LEDGER_LINES)),
+    ),
 )
 
 # Kept by the same uninstall, read back after it and again after the
@@ -1919,17 +1928,20 @@ KEPT: tuple[Entry, ...] = (
     # The log records a digest of each prompt and never the prompt (3B).
     Entry("run log prompts", root("grep", "-c", "-F", PROMPT, AUDIT_LOG), ABSENT),
     Entry("usage ledger", reads(USAGE_TOTALS, USAGE_DATABASE), STILL),
-    Entry(
-        "ownership ledger",
-        reads(LEDGER, OWNED_LEDGER),
-        f"runs lines {len(LEDGER_LINES)} " + "; ".join(sorted(LEDGER_LINES)),
-    ),
     Entry("accounts", reads(ACCOUNT_GROUPS, *ACCOUNTS), SAME),
     Entry("packages", reads(PACKAGES, PACKAGE_LEDGER), SAME),
     Entry("recordings", mode_of(RECORDINGS), SAME),
     Entry(
         "etc",
-        reads(ETC_MODES, ETC, SECRETS, RUN_TOKENS_DIR, RUNS_CREDENTIALS, WEBHOOK_KEY),
+        reads(
+            ETC_MODES,
+            ETC,
+            SETTINGS,
+            SECRETS,
+            RUN_TOKENS_DIR,
+            RUNS_CREDENTIALS,
+            WEBHOOK_KEY,
+        ),
         SAME,
     ),
     Entry("tailscale", root("systemctl", "is-active", "tailscaled"), "active"),
@@ -1943,6 +1955,7 @@ KEPT: tuple[Entry, ...] = (
 
 # Brought back by `./setup HOST` in the same session.
 RESTORED: tuple[Entry, ...] = (
+    Entry("ownership ledger", reads(LEDGER, OWNED_LEDGER), SAME),
     Entry("runs unit", root("systemctl", "is-active", SERVICE), "active"),
     Entry(
         "display unit",
@@ -2140,7 +2153,7 @@ def surviving_token(remote: Remote, report: Report) -> None:
     report.add(
         "surviving token",
         Verdict.PASS if answer.ok else Verdict.FAIL,
-        f"the bearer minted before the uninstall read the runs: {_said(answer)}",
+        f"the token minted before the uninstall read the runs: {_said(answer)}",
     )
 
 
