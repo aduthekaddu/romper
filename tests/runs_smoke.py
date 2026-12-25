@@ -2318,7 +2318,7 @@ def uninstall_phase(host: Host, before: Mapping[str, str], report: Report) -> No
         report.add("second uninstall command", Verdict.PASS, host.uninstall())
         again = readings(host, GONE + KEPT)
         _unchanged(report, "second uninstall", GONE + KEPT, settled, again)
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - whatever it is, the setup must run
         said = f"stopped: {_reason(error)}; the setup ran next"
         report.add("uninstall", Verdict.FAIL, said)
     try:

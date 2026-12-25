@@ -184,6 +184,43 @@ def test_runs_recipe_spends_a_turn_only_on_a_ready_agent_with_a_real_worker():
     assert done.stdout.split() == ["claude"]
 
 
+def test_runs_recipe_prompts_reach_the_host_as_one_argument(tmp_path):
+    """ssh joins its words with spaces and a shell on the host splits them
+    again, so a prompt quoted once arrives as many arguments."""
+    script = runs_recipe()
+    commands = re.findall(
+        r"ssh \"\$HOST\" (sudo -n romper run (?:create|steer) .*?--json)", script
+    )
+    assert len(commands) == 2
+    for command in commands:
+        split = f'joined="$(echo {command})"; eval "set -- $joined"; '
+        argv = subprocess.run(
+            ["bash", "-c", split + 'printf "%s\\n" "$@"'],
+            capture_output=True,
+            text=True,
+            check=True,
+            env={"PATH": os.environ["PATH"], "agent": "claude", "run_id": "r1"},
+        ).stdout.splitlines()
+        prompt = argv.index("--prompt") + 1
+        assert " " in argv[prompt] and argv[prompt + 1] == "--json", argv
+
+
+def test_runs_recipe_waits_for_an_agent_only_so_long():
+    """An agent that never settles must not hold the host session open."""
+    script = runs_recipe()
+
+    assert "until ssh" not in script
+    assert re.search(r"for \(\(.*\)\); do\n[^\n]*run show", script)
+
+
+def test_runs_recipe_publishes_the_desktop_mcp_service_again():
+    """The uninstall takes its Serve entry and setup does not bring it back.
+    The driver does, and a session the driver could not finish must."""
+    text = (FEATURES / "runs.md").read_text()
+
+    assert "romper mcp publish" in text
+
+
 def test_runs_recipe_settings_are_the_ones_both_host_proofs_need():
     """A slug, a branch or a limit missing here is a phase that stops on the
     host, after its snapshot and its deploy."""

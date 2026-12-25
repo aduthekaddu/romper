@@ -306,6 +306,25 @@ def test_the_cloudflare_uninstall_removes_the_run_serve_record_and_the_secrets(
     assert str(etc / "secrets/runs-tokens") in result.stdout
 
 
+@pytest.mark.parametrize("linked", ["secrets/runs", "secrets"])
+def test_the_cloudflare_uninstall_never_follows_a_link_out_of_etc(tmp_path, linked):
+    """It removes credentials by pattern, so a folder that leads elsewhere
+    would lose files romper never wrote."""
+    from test_install_lib import run as run_lib
+
+    etc = _etc_with_run_secrets(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    (etc / linked).rename(elsewhere)
+    (etc / linked).symlink_to(elsewhere)
+    kept = {path for path in elsewhere.rglob("*") if path.is_file()}
+
+    result = run_lib(tmp_path, 'own "$ETC" && cleanup_etc')
+
+    assert result.returncode == 0, result.stderr
+    assert {path for path in elsewhere.rglob("*") if path.is_file()} == kept
+    assert f"Kept {etc / linked}" in result.stdout
+
+
 SECOND_DAEMON = """
 import sys
 from pathlib import Path

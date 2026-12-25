@@ -194,3 +194,40 @@ def test_the_driver_releases_a_turn_by_the_name_the_fixture_looks_for() -> None:
     from romper.runs import _codex_fixture as fixture
 
     assert runs_smoke.GATE_RELEASE == fixture.GATE_RELEASE_FILE
+
+
+@pytest.mark.parametrize("held", ["a repository", "a link", "a linked folder"])
+def test_the_mirror_never_takes_the_place_of_something_it_did_not_make(
+    held: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It runs as root and replaces every branch, so a repository that is
+    already there has to be one it made."""
+    theirs = tmp_path / "theirs" / "scratch.git"
+    theirs.mkdir(parents=True)
+    _git(theirs, "init", "--quiet", "--bare")
+    before = sorted(str(path) for path in theirs.rglob("*"))
+    folder = tmp_path / "romper-proof"
+    if held == "a linked folder":
+        folder.symlink_to(theirs.parent)
+    else:
+        folder.mkdir()
+        if held == "a link":
+            (folder / "scratch.git").symlink_to(theirs)
+        else:
+            theirs.rename(folder / "scratch.git")
+            theirs = folder / "scratch.git"
+            before = sorted(str(path) for path in theirs.rglob("*"))
+
+    with pytest.raises(SystemExit, match="did not make"):
+        _make_mirror("matrix", tmp_path, monkeypatch)
+
+    assert sorted(str(path) for path in theirs.rglob("*")) == before
+
+
+def test_the_mirror_made_before_is_brought_up_to_date(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_mirror("matrix", tmp_path, monkeypatch)
+    mirror, _ = _make_mirror("egress", tmp_path, monkeypatch)
+    probe = json.loads(_git(mirror, "show", "probe:fixture-probe.json"))
+    assert len(probe["targets"]) == len(runs_probe_marker.SHAPES["egress"])

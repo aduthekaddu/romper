@@ -161,9 +161,16 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
        *" $agent "*) ;;
        *) echo "BLOCKED runs.adapters $agent: no ready worker of its own on this host"; continue ;;
      esac
-     run_id=$(ssh "$HOST" sudo -n romper run create --repo scratch --agent "$agent" --prompt 'Add a line to NOTES.md.' --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["run_id"])')
-     ssh "$HOST" sudo -n romper run steer "$run_id" --prompt 'Also add a second line.' --json >"$proof/adapter-$agent-steer.private" 2>&1 || true
-     until ssh "$HOST" sudo -n romper run show "$run_id" --json | python3 -c "$settled"; do sleep 5; done
+     run_id=$(ssh "$HOST" sudo -n romper run create --repo scratch --agent "$agent" --prompt "'Add a line to NOTES.md.'" --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["run_id"])')
+     ssh "$HOST" sudo -n romper run steer "$run_id" --prompt "'Also add a second line.'" --json >"$proof/adapter-$agent-steer.private" 2>&1 || true
+     for ((tries = 120; tries > 0; tries--)); do
+       ssh "$HOST" sudo -n romper run show "$run_id" --json | python3 -c "$settled" && break
+       sleep 5
+     done
+     if [ "$tries" -eq 0 ]; then
+       echo "FAIL runs.adapters $agent: not settled in ten minutes"
+       ssh "$HOST" sudo -n romper run stop "$run_id" --json >/dev/null
+     fi
      ssh "$HOST" sudo -n romper run diff "$run_id" --json >"$proof/adapter-$agent-diff.private"
      ssh "$HOST" sudo -n romper run events "$run_id" --json >"$proof/adapter-$agent-events.private"
    done
@@ -213,7 +220,11 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
    The raw comparison fails on the changed `tailscale-serve` line by design. Keep that failure and report it. The filtered comparison must pass.
 
-7. Uninstall and reinstall, after every other step has left its state behind. Snapshot first. The driver's `--uninstall-reinstall` phase starts one run and leaves it active on purpose, takes the pre-uninstall digests, runs `[mac] uv run --locked romper uninstall HOST` twice, reads back what must be gone and what must survive, runs `[mac] ./setup HOST` twice, and reads back what must be restored: the surviving store, the pre-uninstall `revision_sha`, `tree_sha` and `seq` values, the surviving token, the artifact digest, the usage totals unchanged, and a clean `resume` of the run it left active.
+7. Uninstall and reinstall, after every other step has left its state behind. Snapshot first. Before that, make sure no other client starts runs: the driver refuses while one has a run going, and it cannot see one that starts a moment later ([#105](https://github.com/aduthekaddu/romper/issues/105)).
+
+   The driver's `--uninstall-reinstall` phase runs `[mac] ./setup HOST` first, because that is the way back and has to work before anything is taken away. It starts one run and leaves it active on purpose, takes the pre-uninstall digests, runs `[mac] uv run --locked romper uninstall HOST` twice, and reads back what must be gone and what must survive. Then it runs the setup twice and reads back what must be restored: every unit, the firewall rules, romper's own ledgers, the surviving store, one completed run's `revision_sha`, `tree_sha`, events, diff and recording as the service answers them, the surviving token, the usage totals unchanged, and a resumed turn of the run it left active that completes. Setup publishes the run service and not the desktop's MCP service, so the driver runs `[host] sudo romper mcp publish` when that entry was there before.
+
+   From the first uninstall on, every failure is followed by the setup. If the driver itself is cut off, romper may be off the host: run `[mac] ./setup HOST`, then `[host] sudo romper mcp publish`, and revoke the token whose name starts with `proof-`.
 
    ```bash
    # [mac]

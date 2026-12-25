@@ -139,16 +139,20 @@ forget() {
 }
 
 # The run credentials are matched by the two names their store writes, not by
-# agent: an operator can name an agent of their own.
+# agent: an operator can name an agent of their own. A folder that is a link
+# leads to files romper may never have written, so nothing in it is removed.
 cleanup_etc() {
   local path
   owned "$ETC" || return 0
   rm -f "$ETC/romper.toml" "$ETC/romper.env" "$ETC/nftables.nft" \
     "$ETC/cloudflare.json" "$ETC/tailscale.json" \
-    "$ETC/runs-serve.json" "$ETC/runs-serve.lock" \
-    "$ETC/secrets/cloudflare-api-token" "$ETC/secrets/tunnel-token" \
-    "$ETC/secrets/tailscale-auth-key" "$ETC/secrets/runs-webhook.key" \
-    "$ETC"/secrets/runs/*.json "$ETC"/secrets/runs/.*.tmp
+    "$ETC/runs-serve.json" "$ETC/runs-serve.lock"
+  if [[ ! -L $ETC/secrets ]]; then
+    rm -f "$ETC/secrets/cloudflare-api-token" "$ETC/secrets/tunnel-token" \
+      "$ETC/secrets/tailscale-auth-key" "$ETC/secrets/runs-webhook.key"
+    [[ -L $ETC/secrets/runs ]] ||
+      rm -f "$ETC"/secrets/runs/*.json "$ETC"/secrets/runs/.*.tmp
+  fi
   rmdir "$ETC/secrets/runs" "$ETC/secrets" "$ETC" 2>/dev/null || true
   if [[ -e $ETC || -L $ETC ]]; then
     log "Kept $ETC"
