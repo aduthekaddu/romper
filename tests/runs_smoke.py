@@ -2771,9 +2771,33 @@ def coverage(calls: Iterable[str], report: Report) -> None:
     )
 
 
-def idempotency_phase(rest: Remote, report: Report) -> None:
-    """One key replayed names one run; the same key with a changed prompt is
-    refused with 409."""
+def run_scopes(host: Host) -> set[str]:
+    """The scope of every worker that is active now."""
+    listing = ["systemctl", "list-units", "--plain", "--no-legend", "--state=active"]
+    code, said = host.attempt([*listing, "romper-run-*.scope"])
+    if code:
+        raise ProofError("systemd did not list the run scopes")
+    return {line.split()[0] for line in said.decode().splitlines() if line.strip()}
+
+
+def one_worker(
+    rest: Remote, host: Host, run_id: str, earlier: set[str], report: Report
+) -> None:
+    """Of the workers active now, the replayed run's own first turn is the only
+    one that was not there before the key was used."""
+    wait_for(rest, run_id, frozenset({"running"}))
+    started = run_scopes(host) - earlier
+    report.add(
+        "idempotency worker",
+        Verdict.PASS if started == {scopes.unit_name(run_id, 1)} else Verdict.FAIL,
+        f"{len(started)} workers started for one key used twice",
+    )
+
+
+def idempotency_phase(rest: Remote, host: Host, report: Report) -> None:
+    """One key replayed names one run and starts one worker; the same key with
+    a changed prompt is refused with 409."""
+    earlier = run_scopes(host)
     key = f"proof-{uuid.uuid4().hex}"
     fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT, "idempotency_key": key}
     first = rest.call("create", fields)
@@ -2796,6 +2820,7 @@ def idempotency_phase(rest: Remote, report: Report) -> None:
             Verdict.PASS if conflict else Verdict.FAIL,
             f"changed prompt answered {_said(changed)}",
         )
+        one_worker(rest, host, str(run_id), earlier, report)
     finally:
         stop_all(rest, [run_id])
 
@@ -2896,7 +2921,9 @@ def drive(host: Host, out: Path, report: Report) -> None:
                 report, "credential", lambda: credential_phase(host, owner[0], report)
             )
             _phase(report, "isolation", lambda: isolation_phase(host, report))
-            _phase(report, "idempotency", lambda: idempotency_phase(owner[0], report))
+            _phase(
+                report, "idempotency", lambda: idempotency_phase(owner[0], host, report)
+            )
             _phase(
                 report,
                 "concurrency",
@@ -2924,8 +2951,11 @@ def pinned_files() -> dict[str, str]:
         for line in (CHECKOUT / "remote/versions.env").read_text().splitlines()
         if "=" in line and not line.startswith("#")
     )
+    settings = config.load(CHECKOUT / "romper.toml")
     files: dict[str, str] = {}
     for script in sorted((CHECKOUT / "remote").rglob("*.sh")):
+        if script.name == "70-backup.sh" and settings.backup is None:
+            continue
         for url, digest in re.findall(
             r'fetch "(https://[^"]+)" \\\n\s+"\$(\w+)"', script.read_text()
         ):
@@ -2933,8 +2963,8 @@ def pinned_files() -> dict[str, str]:
                 url = re.sub(r"\$\{?(\w+)\}?", lambda name: versions[name[1]], url)
                 files[url] = versions[digest]
     recipes = catalog.load(CHECKOUT / "catalog")
-    apps = config.load(CHECKOUT / "romper.toml").apps
-    for name in {"hermes", *(recipes if apps is None else apps)}:
+    apps = recipes if settings.apps is None else settings.apps
+    for name in {"hermes", *apps}:
         recipe = recipes[name]
         for one in (recipe.source.download, *(e.download for e in recipe.extras)):
             if one and one.url and one.sha256 and not one.url.endswith(".deb"):

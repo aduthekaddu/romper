@@ -12,7 +12,24 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
 ## Preconditions
 
-- The [host session](../references/host-session.md) is open in this shell: doctor, before snapshot and the `finish` trap. A host that verifies itself has no SSH to itself. There, run what follows `ssh "$HOST"` in each step on this machine, run the driver with `--local` in place of `"$HOST"`, run `uv run --locked python tests/runs_smoke.py --local --setup --out "$proof/setup"` in place of `./setup "$HOST"`, and state that transport in the proof.
+- The [host session](../references/host-session.md) is open in this shell: doctor, before snapshot and the `finish` trap. A host that verifies itself has no SSH to itself. There, put the stand-in below first on the `PATH`, run both proofs with `--local` in place of `"$HOST"`, run `uv run --locked python tests/runs_smoke.py --local --setup --out "$proof/setup"` in place of `./setup "$HOST"`, and state that transport in the proof.
+
+  ```bash
+  # [host] runs on this machine what `ssh` would run on the other one
+  mkdir "$proof/bin"
+  cat >"$proof/bin/ssh" <<'SSH'
+  #!/bin/bash
+  while [[ $1 == -* ]]; do
+    [[ $1 == -[oilpF] ]] && shift
+    shift
+  done
+  shift
+  exec bash -c "$*"
+  SSH
+  chmod 700 "$proof/bin/ssh"
+  PATH=$proof/bin:$PATH
+  ```
+
 - The `romper.toml` this checkout deploys carries the settings below, beside the operator's own. Step 2 makes the mirror all four slugs read. Both host proofs drive the `codex` agent on `fixture`, romper's own test worker, so it stays there until step 5.
 
   ```toml
@@ -204,10 +221,18 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
        *" $agent "*) ;;
        *) echo "BLOCKED runs.adapters $agent: no ready worker of its own on this host"; continue ;;
      esac
-     run_id=$(timeout 60 ssh "$HOST" sudo -n romper run create --repo scratch --agent "$agent" --prompt "'Add a line to NOTES.md.'" --json | run_id_of) ||
+     run_id=$(timeout 60 ssh "$HOST" sudo -n romper run create --repo scratch --agent "$agent" --prompt "'Add a line to the end of NOTES.md. Then run the shell command sleep 90, and stop.'" --json | run_id_of) ||
        { echo "FAIL runs.adapters $agent: the run was not created"; continue; }
-     within 120 "$run_id" running "${settled[@]}" || true
+     if ! within 120 "$run_id" running "${settled[@]}"; then
+       echo "FAIL runs.adapters $agent: its turn did not start in two minutes"
+       timeout 60 ssh "$HOST" sudo -n romper run stop "$run_id" --json >/dev/null
+       continue
+     fi
      timeout 60 ssh "$HOST" sudo -n romper run steer "$run_id" --prompt "'Also add a second line.'" --json >"$proof/adapter-$agent-steer.private" 2>&1 || true
+     if grep -q steer_unsupported "$proof/adapter-$agent-steer.private"; then
+       sleep 45 # its line is in the file by then, and its turn still runs
+       timeout 60 ssh "$HOST" sudo -n romper run interrupt "$run_id" --json >"$proof/adapter-$agent-interrupt.private" 2>&1 || true
+     fi
      if ! within 600 "$run_id" "${settled[@]}"; then
        echo "FAIL runs.adapters $agent: not settled in ten minutes"
        timeout 60 ssh "$HOST" sudo -n romper run stop "$run_id" --json >/dev/null
@@ -217,7 +242,7 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    done
    ```
 
-   A `PASS` row needs the run `completed`, the changed file in its diff, and the steer recorded in its events. For an agent whose capabilities say `steer` is `none`, it needs the refusal `steer_unsupported` in place of the recorded steer. If the turn ended before the steer landed, rerun it with an interrupt only within the budget.
+   A `PASS` row needs the run `completed`, the changed file in its diff, and the steer recorded in its events. For an agent whose capabilities say `steer` is `none`, it needs the refusal `steer_unsupported`, the run `interrupted` by the interrupt that followed, and the changed file in its diff. If the turn ended before either landed, rerun it only within the budget.
 
    Then give one agent that passed a screen of its own. The fixture cannot look at a display, so the host proof leaves that row BLOCKED and this run answers it. It spends one more turn. A fixture run holds a second screen beside it for up to three minutes, and spends none.
 
