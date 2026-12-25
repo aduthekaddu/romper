@@ -13,7 +13,14 @@ this machine, for a host that verifies itself and has no SSH to itself.
 The steps are a table. Each one names the tools, routes, commands and event
 types it drives, and those names are checked against what the code serves, so
 a surface added later fails `tests/test_runs_proof.py` until a step drives it
-or, for a command, `COMMAND_SKIPS` says why the drive leaves it alone.
+or, for a command, `COMMAND_SKIPS` says why the drive leaves it alone. The
+drive counts what it calls, and a name in the table that it never called
+leaves the proof partial.
+
+Its runs use the `gate` slug, whose turns hold until this drive lets them go.
+`tests/runs_probe_marker.py` makes the mirror behind it. What a worker can
+reach from inside its sandbox and its display is the other proof's work,
+`tests/runs_host_proof.py`, and is not repeated here.
 
 Raw readbacks stay in --out, mode 0700. `result.txt` and the printed report
 carry one verdict line per check, with every tailnet name, address, bearer,
@@ -21,6 +28,7 @@ email and home path replaced by a placeholder, so they can be published.
 """
 
 import argparse
+import contextlib
 import hashlib
 import io
 import ipaddress
@@ -43,9 +51,7 @@ from typing import Protocol
 import httpx
 from mcp_smoke import PYTHON, ProofError, create_token, failure_details
 from runs_host_proof import (
-    EGRESS_REACHED,
-    PROBE_REACHED,
-    PROBE_REFUSALS,
+    GUI_DISABLED,
     RUN_PUBLISHED_PORT,
     RUN_RESERVED_PORT,
     RUN_SERVE_RECORD,
@@ -59,7 +65,16 @@ from runs_host_proof import (
 from romper import cli
 from romper.mcp import tokens as desktop_tokens
 from romper.provision import ssh
-from romper.runs import authz, layout, mcp_tools, scopes, server, sse, store
+from romper.runs import (
+    artifacts,
+    authz,
+    layout,
+    mcp_tools,
+    scopes,
+    server,
+    sse,
+    store,
+)
 from romper.runs.authz import RunAction
 from romper.runs.errors import error_status
 from romper.runs.transitions import SETTLED_RUN_STATES, STEER_DELIVERY, Action
@@ -102,8 +117,7 @@ class Step:
 RUN = server.BASE_PATH + "/runs/{run_id}"
 
 STEPS: tuple[Step, ...] = (
-    # `run daemon` is the unit's ExecStart, so every other step talks to it.
-    Step("service", commands=("run daemon", "run serve status")),
+    Step("service", commands=("run serve status",)),
     # The drive's own bearers come from `run token add` in a host terminal,
     # and a revoked one must get 401 on its next request.
     Step("tokens", commands=("run token add", "run token list", "run token revoke")),
@@ -187,14 +201,20 @@ STEPS: tuple[Step, ...] = (
         commands=("run agents", "run credential status"),
     ),
     Step("webhooks", commands=("run webhook status",)),
-    # The in-sandbox probes are judged against the plan the firewall enforces.
+    # The plan a worker's way out follows is the one the firewall enforces.
     Step("isolation", commands=("run egress-plan",)),
-    # `romper uninstall` runs `run serve disable` before it removes the unit.
-    Step("uninstall", commands=("run serve disable",)),
 )
 
 # The `romper run` leaves the drive does not run, each with its reason.
 COMMAND_SKIPS: dict[str, str] = {
+    "run daemon": (
+        "it is the unit's ExecStart, so every step talks to it, and the service "
+        "step reads that unit back as active"
+    ),
+    "run serve disable": (
+        "`romper uninstall` runs it before it removes the unit, and the "
+        "uninstall phase reads the entry and its record back as gone"
+    ),
     "run serve enable": (
         "the recipe publishes the entry before the drive, and every REST and "
         "MCP step reaches the service through it"
@@ -295,6 +315,20 @@ def command_gaps() -> list[str]:
         (c for s in STEPS for c in s.commands),
         COMMAND_SKIPS,
     )
+
+
+def _commands_in(argv: list[str]) -> set[str]:
+    """The step's command that one host command runs, or nothing."""
+    words = argv[3:] if argv[:3] == ["sudo", "-n", ROMPER] else []
+    named = {command: command.split() for s in STEPS for command in s.commands}
+    return {name for name, path in named.items() if words[: len(path)] == path}
+
+
+def uncalled(calls: Iterable[str]) -> list[str]:
+    """Every tool, route, command and event type a step names that is not
+    among `calls`."""
+    named = {n for s in STEPS for n in (*s.tools, *s.routes, *s.commands, *s.events)}
+    return sorted(named - set(calls))
 
 
 class Verdict(StrEnum):
@@ -411,10 +445,14 @@ class Host:
     def __init__(self, target: str | None, *, evidence: Path):
         self.remote = None if target is None else ssh.Remote(target)
         self.evidence = evidence
+        # What this drive called, by the names `STEPS` gives them. The
+        # transports and the phases that read events add to it as well.
+        self.calls: set[str] = set()
 
     def command(self, argv: list[str]) -> bytes:
         """Run one command and answer its stdout. Stdout can carry a bearer, so
         only a failed command's stderr is kept, privately."""
+        self.calls |= _commands_in(argv)
         result = subprocess.run(
             argv if self.remote is None else self.remote.argv(argv),
             capture_output=True,
@@ -434,6 +472,7 @@ class Host:
     def attempt(self, argv: list[str]) -> tuple[int, bytes]:
         """Run one probe and answer its exit code and stdout. A refusal is
         the expected answer, so a failed probe is kept as a result."""
+        self.calls |= _commands_in(argv)
         result = subprocess.run(
             argv if self.remote is None else self.remote.argv(argv),
             capture_output=True,
@@ -537,8 +576,10 @@ class Remote(Protocol):
     def call(self, step: str, fields: Mapping[str, object]) -> Answer: ...
 
 
-REPO = "scratch"
-OTHER_REPO = "other"
+# The slug whose turns hold at the fixture's gate, and one whose tokens must
+# not reach it.
+REPO = "gate"
+OTHER_REPO = "scratch"
 AGENT = "codex"
 # What REST sends that the step's tool does not take: a steer is a message
 # with the steer delivery.
@@ -548,14 +589,16 @@ REST_FIELDS: dict[str, dict[str, object]] = {"steer": {"delivery": STEER_DELIVER
 class Rest:
     """The REST routes, as a tailnet client calls them."""
 
-    def __init__(self, http: httpx.Client, authorization: str | None):
+    def __init__(self, http: httpx.Client, authorization: str | None, calls: set[str]):
         self.http = http
         self.headers = {} if authorization is None else {"Authorization": authorization}
+        self.calls = calls
 
     def call(self, name: str, fields: Mapping[str, object]) -> Answer:
         return self.route(step(name).routes[0], {**REST_FIELDS.get(name, {}), **fields})
 
     def route(self, route: str, fields: Mapping[str, object]) -> Answer:
+        self.calls.add(route)
         method, template = route.split(" ", 1)
         names = re.findall(r"{(\w+)}", template)
         path = template.format(**{name: fields[name] for name in names})
@@ -595,9 +638,10 @@ class Mcp:
 
     ACCEPT = "application/json, text/event-stream"
 
-    def __init__(self, http: httpx.Client, authorization: str | None):
+    def __init__(self, http: httpx.Client, authorization: str | None, calls: set[str]):
         self.http = http
         self.headers = {"Accept": self.ACCEPT}
+        self.calls = calls
         if authorization is not None:
             self.headers["Authorization"] = authorization
 
@@ -618,14 +662,35 @@ class Mcp:
         return Answer(200, payload["result"])
 
     def tool(self, name: str, arguments: Mapping[str, object]) -> Answer:
+        self.calls.add(name)
         answer = self.rpc("tools/call", {"name": name, "arguments": dict(arguments)})
         if not answer.ok:
             return answer
         [content] = answer.body["content"]
         body = json.loads(content["text"])
         if answer.body.get("isError"):
-            return Answer(error_status(body["code"]), body)
+            return Answer(error_status(body["error"]), body)
         return Answer(200, body)
+
+
+class Cli:
+    """The `romper run` commands on the host, in the shape the two transports
+    answer. A command has no status line either, so a refusal carries the
+    status the error table gives its code, as a tool's does."""
+
+    def __init__(self, host: Host):
+        self.host = host
+
+    def call(self, name: str, fields: Mapping[str, object]) -> Answer:
+        argv = ["sudo", "-n", ROMPER, *step(name).commands[0].split()]
+        if "run_id" in fields:
+            argv.append(str(fields["run_id"]))
+        for key, value in fields.items():
+            if key != "run_id":
+                argv += [f"--{key.replace('_', '-')}", str(value)]
+        code, printed = self.host.attempt([*argv, "--json"])
+        body = json.loads(printed)
+        return Answer(error_status(body["error"]) if code else 200, body)
 
 
 @dataclass(frozen=True)
@@ -680,6 +745,18 @@ def comparable(value: object) -> object:
     if isinstance(value, list):
         return [comparable(item) for item in value]
     return value
+
+
+# The file that lets a held turn complete. The fixture looks for it in its own
+# checkout and gives the turn up after 45 seconds without it.
+GATE_RELEASE = "fixture-release.txt"
+
+
+def release(host: Host, run_id: str) -> None:
+    """Let the turn this run holds at the gate complete. The run account
+    writes the file: the worktree is its own."""
+    path = f"{RUNS_DIR}/{run_id}/worktree/{GATE_RELEASE}"
+    host.command(["sudo", "-n", "runuser", "-u", RUN_ACCOUNT, "--", "touch", path])
 
 
 def wait_for(remote: Remote, run_id: str, states: frozenset[str]) -> object:
@@ -851,7 +928,9 @@ def _body(answer: Answer) -> object:
 def event_phase(rest: Rest, mcp: Remote, host: Host, report: Report) -> None:
     """One new run read four ways: the REST and MCP pages by cursor, the
     stream across a disconnect and a `Last-Event-ID` reconnect, and
-    `run events` over SSH. All four must join to one seq order."""
+    `run events` on the host. All four must join to one seq order. The turn
+    holds until the client has hung up, so the disconnect is always made
+    while the run is active."""
     run_id = str(
         _body(rest.call("create", {"repo": REPO, "agent": AGENT, "prompt": PROMPT}))[
             "run_id"
@@ -861,6 +940,7 @@ def event_phase(rest: Rest, mcp: Remote, host: Host, report: Report) -> None:
     mid_run = _body(rest.call("get", {"run_id": run_id}))["state"] not in (
         SETTLED_RUN_STATES
     )
+    release(host, run_id)
     second: list[dict] = []
     if end is None:
         second, end = read_stream(rest, run_id, last_event_id=first[-1]["seq"])
@@ -872,22 +952,12 @@ def event_phase(rest: Rest, mcp: Remote, host: Host, report: Report) -> None:
             )
         )
 
-    def by_cli(after: int, limit: int) -> Mapping:
-        return host.cli(
-            *step("events").commands[0].split(),
-            run_id,
-            "--after-seq",
-            str(after),
-            "--limit",
-            str(limit),
-        )
-
     joined = join_events(
         {
             "rest page": page_events(paged(rest)),
             "mcp page": page_events(paged(mcp)),
             "stream": first + second,
-            "cli": page_events(by_cli),
+            "cli": page_events(paged(Cli(host))),
         }
     )
     report.add(
@@ -908,6 +978,7 @@ def event_phase(rest: Rest, mcp: Remote, host: Host, report: Report) -> None:
         + ("while the run was active" if mid_run else "after the run had settled"),
     )
     seen = {event["type"] for event in joined}
+    host.calls |= seen
     wanted = set(step("create").events) | set(step("events").events)
     unknown = seen - store.CANONICAL_EVENT_TYPES
     missing = wanted - seen
@@ -1043,7 +1114,9 @@ def judge(report: Report, family: str, probes: list[Probe]) -> Verdict:
 
 
 def _said(answer: Answer) -> str:
-    code = answer.body.get("code") if isinstance(answer.body, dict) else None
+    code = None
+    if not answer.ok and isinstance(answer.body, dict):
+        code = answer.body.get("error")
     return f"{answer.status}" if code is None else f"{answer.status} {code}"
 
 
@@ -1147,53 +1220,6 @@ def scope_probes(tokens: Mapping[str, Token], run: Mapping[str, object]) -> list
     return probes
 
 
-def _outcome_probes(
-    family: str,
-    outcomes: Mapping[str, str],
-    targets: list[dict],
-    controls: Mapping[str, str],
-) -> list[Probe]:
-    """What a worker answered for each target its run's marker named. A
-    control must answer what reaching it looks like; any other target must
-    answer one of the refusals the 3B proof accepts, and an answer that is
-    neither is no proof of a refusal."""
-    probes = []
-    for target in targets:
-        name = str(target["name"])
-        answer = str(outcomes.get(name, "absent"))
-        command = " ".join(f"{k}={v}" for k, v in sorted(target.items()))
-        if name in controls:
-            reached = answer == controls[name]
-            probes.append(Probe(family, name, command, answer, reached, True, True))
-        else:
-            probes.append(
-                Probe(
-                    family,
-                    name,
-                    command,
-                    answer,
-                    answer in PROBE_REACHED,
-                    answer in PROBE_REFUSALS,
-                )
-            )
-    return probes
-
-
-def sandbox_probes(outcomes: Mapping[str, str], targets: list[dict]) -> list[Probe]:
-    """The in-sandbox denial matrix. The control is the public name and
-    handshake the worker's one way out must reach."""
-    return _outcome_probes("sandbox", outcomes, targets, EGRESS_REACHED)
-
-
-OWN_DISPLAY = "own-display"
-
-
-def display_probes(outcomes: Mapping[str, str], targets: list[dict]) -> list[Probe]:
-    """A GUI worker's X client against `:77` and a sibling run's display, by
-    path and by abstract address. The control is its own display."""
-    return _outcome_probes("display", outcomes, targets, {OWN_DISPLAY: "connected"})
-
-
 ARTIFACT_ROUTE = f"GET {RUN}/artifacts/{{artifact_id}}"
 
 
@@ -1254,80 +1280,43 @@ def artifact_probes(
 
 
 RUN_ACCOUNT = "romper-run"
-WEB_PAGES = {"listing": "/romper/recordings", "api listing": "/romper/api/recordings"}
 
 
-def web_probes(
-    web_get: Callable[[str], tuple[int, str]], artifact_id: str, desktop_id: str
-) -> list[Probe]:
-    """romper-web's recordings pages and video route show a desktop recording
-    made in the same session, the control, and nothing of the run's own."""
-    probes = []
-    for name, path in WEB_PAGES.items():
-        status, text = web_get(path)
-        listed = bool(desktop_id) and desktop_id in text
-        probes.append(
-            Probe(
-                "web",
-                f"control {name}",
-                f"GET {path}",
-                f"{status}, desktop recording {'listed' if listed else 'absent'}",
-                status == 200 and listed,
-                True,
-                True,
-            )
+def recording_phase(fetchers: Mapping[str, Rest], host: Host, report: Report) -> None:
+    """One run with a screen of its own. Its turn leaves a recording, the
+    event that says so, and bytes only the owner's token reads. A host with
+    no `[runs.gui]` refuses the run, which is something the host lacks."""
+    rest = fetchers["owner"]
+    fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT, "gui": True}
+    created = rest.call("create", fields)
+    if not created.ok:
+        off = isinstance(created.body, dict) and created.body["error"] == GUI_DISABLED
+        report.add(
+            "recording",
+            Verdict.BLOCKED if off else Verdict.FAIL,
+            f"a run with a screen answered {_said(created)}",
         )
-        probes.append(
-            Probe(
-                "web",
-                name,
-                f"GET {path}",
-                f"{status}, run artifact {'listed' if artifact_id in text else 'absent'}",
-                artifact_id in text,
-                status == 200,
-            )
-        )
-    for name, recording, control in (
-        ("control video", desktop_id, True),
-        ("video", artifact_id, False),
-    ):
-        path = f"/romper/recordings/{recording}.mp4"
-        if not recording:
-            probes.append(
-                Probe("web", name, "none", "no desktop recording", False, True, True)
-            )
-            continue
-        status, _ = web_get(path)
-        probes.append(
-            Probe(
-                "web",
-                name,
-                f"GET {path}",
-                str(status),
-                status == 200,
-                status == 404,
-                control,
-            )
-        )
-    return probes
-
-
-def web_phase(
-    web_get: Callable[[str], tuple[int, str]], artifact_id: str, report: Report
-) -> Verdict:
-    """romper-web against one run's recording. The control is a
-    complete desktop recording the API lists. Without one, an absent run
-    recording proves nothing, and the phase is INCONCLUSIVE."""
-    status, text = web_get(WEB_PAGES["api listing"])
-    records = json.loads(text) if status == 200 else []
-    desktop = [
-        str(record["id"])
-        for record in records
-        if record.get("state") == "complete" and record["id"] != artifact_id
-    ]
-    return judge(
-        report, "web", web_probes(web_get, artifact_id, desktop[-1] if desktop else "")
+        return
+    run_id = str(created.body["run_id"])
+    try:
+        wait_for(rest, run_id, frozenset({"running"}))
+        release(host, run_id)
+        state = wait_for(rest, run_id, SETTLED_RUN_STATES)["state"]
+    finally:
+        rest.call("stop", {"run_id": run_id})
+    seen = {e["type"] for e in _body(rest.call("events", {"run_id": run_id}))["events"]}
+    host.calls |= seen
+    held = _body(rest.call("artifacts", {"run_id": run_id}))["artifacts"]
+    done = [one for one in held if one["state"] == artifacts.STATE_COMPLETE]
+    good = state == "completed" and len(done) == 1 and "artifact.created" in seen
+    report.add(
+        "recording",
+        Verdict.PASS if good else Verdict.FAIL,
+        f"the run settled {state} with {len(done)} of {len(held)} artifacts "
+        f"complete, artifact.created {'seen' if 'artifact.created' in seen else 'missing'}",
     )
+    if good:
+        judge(report, "artifact", artifact_probes(fetchers, host, done[0]))
 
 
 SERVICE = "romper-runs.service"
@@ -1374,12 +1363,7 @@ def restart_phase(rest: Remote, host: Host, report: Report) -> None:
         runs = [wait_for(rest, run_id, SETTLED_RUN_STATES) for run_id in run_ids]
         left = [r for r in run_ids if active(scopes.unit_name(r, 1))]
         after = active(unrelated), display()
-        settled = all(
-            run["state"] == "interrupted"
-            and run.get("resumable") is True
-            and run.get("snapshot_status") == "verified"
-            for run in runs
-        )
+        settled = all(_left_resumable(run) for run in runs)
         report.add(
             "restart settles",
             Verdict.PASS if settled else Verdict.FAIL,
@@ -1419,6 +1403,9 @@ def restart_phase(rest: Remote, host: Host, report: Report) -> None:
 # in coreutils, never in the installed interpreter.
 UNIT_FILES = "/etc/systemd/system"
 DISPLAY_SERVICE = "romper-run-display@.service"
+# `systemctl show` takes an instance and never the template itself. No run
+# gets this one, and nothing starts it.
+DISPLAY_INSTANCE = "romper-run-display@proof.service"
 OPT = "/opt/romper"
 HERMES_RUNTIME = f"{OPT}/apps/hermes-run"
 # The Xvfb cookie helper, which is what sits in libexec beside the sandbox
@@ -1852,7 +1839,7 @@ GONE: tuple[Entry, ...] = (
     Entry("runs unit file", mode_of(f"{UNIT_FILES}/{SERVICE}"), ABSENT),
     Entry(
         "display unit load",
-        root("systemctl", "show", "-P", "LoadState", DISPLAY_SERVICE),
+        root("systemctl", "show", "-P", "LoadState", DISPLAY_INSTANCE),
         "not-found",
     ),
     Entry("display unit file", mode_of(f"{UNIT_FILES}/{DISPLAY_SERVICE}"), ABSENT),
@@ -1935,7 +1922,7 @@ RESTORED: tuple[Entry, ...] = (
     Entry("runs unit", root("systemctl", "is-active", SERVICE), "active"),
     Entry(
         "display unit",
-        root("systemctl", "show", "-P", "FragmentPath", DISPLAY_SERVICE),
+        root("systemctl", "show", "-P", "FragmentPath", DISPLAY_INSTANCE),
         f"{UNIT_FILES}/{DISPLAY_SERVICE}",
     ),
     Entry(
@@ -1943,9 +1930,11 @@ RESTORED: tuple[Entry, ...] = (
         reads(FIREWALL_TABLE, *FIREWALL_GUARDS),
         " ".join(f"{guard}=1" for guard in FIREWALL_GUARDS),
     ),
+    # Loaded is all there is to read: the profile is an unconfined one, which
+    # gives the sandbox binary user namespaces and restricts nothing itself.
     Entry(
-        "apparmor policy enforced",
-        root("grep", "-c", "-F", f"{APPARMOR_NAME} (enforce)", APPARMOR_POLICIES),
+        "apparmor policy",
+        root("grep", "-c", "-F", APPARMOR_NAME, APPARMOR_POLICIES),
         "1",
     ),
     Entry("runtime directory", mode_of(RUN_SERVICE_RUNTIME), "700 root:root"),
@@ -2068,7 +2057,9 @@ def uninstall_phase(host: Host, before: Mapping[str, str], report: Report) -> No
 
     `before` is `pre_uninstall`'s digest set. Without a reading for every
     entry it compares, each comparison afterwards would pass on nothing, so
-    the phase refuses before it changes the host.
+    the phase refuses before it changes the host. It refuses as well when a
+    thing the reinstall must bring back does not read right now, with romper
+    installed: that readback could never pass.
     """
     blank = sorted(
         entry.name
@@ -2078,6 +2069,15 @@ def uninstall_phase(host: Host, before: Mapping[str, str], report: Report) -> No
     if blank:
         raise ProofError(
             "nothing was read before the uninstall for: " + ", ".join(blank)
+        )
+    unread = sorted(
+        entry.name
+        for entry in RESTORED
+        if entry.want != SAME and before.get(entry.name, ABSENT) != entry.want
+    )
+    if unread:
+        raise ProofError(
+            "installed, and yet it does not read as installed: " + ", ".join(unread)
         )
     # `romper apps expected` needs the installed CLI, which this phase takes
     # away, so the session must already hold the saved file (section 4).
@@ -2120,37 +2120,29 @@ def surviving_token(remote: Remote, report: Report) -> None:
     )
 
 
-def _runs_of(answer: Answer) -> list[dict]:
-    body = _body(answer)
-    held = body["runs"] if isinstance(body, dict) else body
-    return [run for run in held if isinstance(run, dict)]
+def _left_resumable(run: Mapping[str, object]) -> bool:
+    """What stopping the daemon must leave of a run that was active."""
+    return (
+        run.get("state") == "interrupted"
+        and run.get("resumable") is True
+        and run.get("snapshot_status") == "verified"
+    )
 
 
-def resumes_after_reinstall(remote: Remote, report: Report) -> None:
-    """The run interrupted before the uninstall resumes on the worktree and
-    the snapshot that survived it."""
-    waiting = [
-        run
-        for run in _runs_of(remote.call("list", {}))
-        if run.get("state") == "interrupted" and run.get("resumable") is True
-    ]
-    if not waiting:
-        report.add(
-            "surviving resume",
-            Verdict.INCONCLUSIVE,
-            "no run was left interrupted and resumable before the uninstall",
-        )
+def resumes_after_reinstall(remote: Remote, run_id: str, report: Report) -> None:
+    """The run the uninstall found active settled interrupted, and resumes on
+    the worktree and the snapshot that survived it."""
+    run = _body(remote.call("get", {"run_id": run_id}))
+    said = f"the run active before the uninstall settled {run.get('state')}"
+    if not _left_resumable(run):
+        report.add("surviving resume", Verdict.FAIL, said)
         return
-    run_id = str(waiting[0]["run_id"])
     answer = remote.call("resume", {"run_id": run_id, "prompt": PROMPT})
-    try:
-        report.add(
-            "surviving resume",
-            Verdict.PASS if answer.ok else Verdict.FAIL,
-            f"the run interrupted before the uninstall answered {_said(answer)}",
-        )
-    finally:
-        remote.call("stop", {"run_id": run_id})
+    report.add(
+        "surviving resume",
+        Verdict.PASS if answer.ok else Verdict.FAIL,
+        f"{said}, and its resume answered {_said(answer)}",
+    )
 
 
 # Mint one run token in a host terminal and print its bearer only once the
@@ -2209,24 +2201,134 @@ RUN_TOKENS: dict[str, tuple[frozenset[str], str]] = {
 # Desktop tokens the run gate must refuse: one per scope `romper token add`
 # takes, labelled by its last scope ("mcp,mcp:exec" is the exec token).
 DESKTOP_SCOPES = {scope.rsplit(",", 1)[-1]: scope for scope in desktop_tokens.SCOPES}
-# The steps a phase calls today. The rest wait for the phases 3E and F4
-# bring, and say so.
-DRIVEN = frozenset({"tokens", *(s.name for s in STEPS if s.tools)})
 
 
-def cli_readbacks(host: Host, rest: Remote, run_id: str, report: Report) -> None:
-    """`run show`, `events`, `diff` and `artifacts` over SSH answer what the
-    routes answer for the same settled run."""
-    for name in ("get", "events", "diff", "artifacts"):
-        same = host.cli(*step(name).commands[0].split(), run_id) == _body(
-            rest.call(name, {"run_id": run_id})
+def mint(host: Host, name: str, scopes_: frozenset[str], repo: str) -> str:
+    """One run token's bearer, from `run token add` in a host terminal."""
+    host.calls.add("run token add")
+    return host.python(MINT, name, ",".join(sorted(scopes_)), repo).decode()
+
+
+def service_phase(host: Host, url: str, report: Report) -> None:
+    """The unit is active, and the endpoint `run serve status` says romper
+    published is the address this drive calls."""
+    code, _ = host.attempt(["systemctl", "is-active", SERVICE])
+    report.add(
+        "service unit",
+        Verdict.FAIL if code else Verdict.PASS,
+        f"{SERVICE} {'is not active' if code else 'is active'}",
+    )
+    served = host.cli("run", "serve", "status")
+    same = served["published"] is True and served["endpoint"].rstrip("/") == url
+    report.add(
+        "service endpoint",
+        Verdict.PASS if same else Verdict.FAIL,
+        f"published {served['published']}, "
+        + ("at" if same else "not at")
+        + " the address this drive calls",
+    )
+
+
+def cli_phase(cli: Remote, rest: Remote, report: Report) -> None:
+    """The lifecycle through the `romper run` commands on a run of its own,
+    then every read of that settled run by command and by route: one run, one
+    answer. The host's own list holds every repository, so it is asked for
+    the one the token reaches."""
+    run_id, answers = lifecycle(cli)
+    for move in LIFECYCLE:
+        answer = answers[move.step]
+        report.add(
+            f"cli {move.step}",
+            Verdict.PASS if answer.ok else Verdict.FAIL,
+            f"{step(move.step).commands[0]} answered {_said(answer)}",
         )
+    for name in READS:
+        fields = {} if name in WHOLE_HOST else {"run_id": run_id}
+        command = _body(cli.call(name, {"repo": REPO} if name == "list" else fields))
+        route = _body(rest.call(name, fields))
+        if name == "list":
+            command, route = command["runs"], route["runs"]
         report.add(
             f"cli {name}",
-            Verdict.PASS if same else Verdict.FAIL,
+            Verdict.PASS if command == route else Verdict.FAIL,
             f"{step(name).commands[0]} and the route "
-            + ("agree" if same else "differ"),
+            + ("agree" if command == route else "differ"),
         )
+
+
+def credential_phase(host: Host, rest: Remote, report: Report) -> None:
+    """`run credential status` and the agent list say one thing of the
+    credential the drive's agent has. Neither says what it is."""
+    said = host.cli("run", "credential", "status", AGENT)
+    [listed] = [
+        one for one in _body(rest.call("agents", {}))["agents"] if one["agent"] == AGENT
+    ]
+    same = said == {"agent": AGENT, "credential": listed["credential"]}
+    report.add(
+        "credential status",
+        Verdict.PASS if same else Verdict.FAIL,
+        f"the command says {said['credential']}, the agent list {listed['credential']}",
+    )
+
+
+# How romper's firewall table names the egress plan it was made from.
+PLAN_COMMENT = "romper-egress-plan sha256:"
+
+
+def isolation_phase(host: Host, report: Report) -> None:
+    """The way out this host's settings plan for a worker is the one the
+    kernel enforces: the loaded table names the plan's own digest."""
+    plan = json.loads(host.command(["sudo", "-n", ROMPER, "run", "egress-plan"]))
+    table = ["sudo", "-n", "nft", "-j", "list", "table", "inet", "romper"]
+    loaded = [
+        one["table"].get("comment")
+        for one in json.loads(host.command(table))["nftables"]
+        if "table" in one
+    ]
+    same = loaded == [f"{PLAN_COMMENT}{plan['digest']}"]
+    report.add(
+        "isolation plan",
+        Verdict.PASS if same else Verdict.FAIL,
+        "the loaded firewall "
+        + ("enforces" if same else "does not enforce")
+        + " the plan `run egress-plan` prints",
+    )
+
+
+def webhook_phase(host: Host, now: Mapping, before: Mapping, report: Report) -> None:
+    """What the drive's own runs did to the delivery counts. With no receiver
+    or no key nothing can be delivered: the host lacks it, and the check is
+    BLOCKED. `now` is the status read when the drive's runs were done."""
+    if not (now["configured"] and now["signed"]):
+        report.add(
+            "webhooks",
+            Verdict.BLOCKED,
+            f"receiver configured {now['configured']}, signing key {now['signed']}",
+        )
+        return
+    now = _until(
+        lambda: host.cli("run", "webhook", "status"),
+        lambda read: read["delivered"] > before["delivered"],
+    )
+    sent = now["delivered"] - before["delivered"]
+    failed = now["failed"] - before["failed"]
+    report.add(
+        "webhooks",
+        Verdict.PASS if sent > 0 and failed == 0 else Verdict.FAIL,
+        f"{sent} delivered and {failed} failed during the drive",
+    )
+
+
+def coverage(calls: Iterable[str], report: Report) -> None:
+    """The table's own claim, held: every surface a step names was called."""
+    missing = uncalled(calls)
+    report.add(
+        "every step called",
+        Verdict.INCONCLUSIVE if missing else Verdict.PASS,
+        f"never called: {', '.join(missing)}"
+        if missing
+        else "each tool, route, command and event type of the table was reached",
+    )
 
 
 def idempotency_phase(rest: Remote, report: Report) -> None:
@@ -2266,8 +2368,8 @@ def _phase(report: Report, name: str, work: Callable[[], object]) -> None:
 
 def drive(host: Host, out: Path, report: Report) -> None:
     """Mint the proof tokens, run each phase over the tailnet, and revoke
-    every token the drive made. A step no phase calls yet is INCONCLUSIVE,
-    never PASS."""
+    every token the drive made. A surface the table names and no phase
+    reached leaves the proof INCONCLUSIVE, never PASS."""
     prefix = f"proof-{uuid.uuid4().hex[:8]}"
     minted: list[list[str]] = []
     bearers: dict[str, str] = {}
@@ -2275,9 +2377,7 @@ def drive(host: Host, out: Path, report: Report) -> None:
         for label, (scopes_, repo) in RUN_TOKENS.items():
             name = f"{prefix}-{label}"
             minted.append(["sudo", "-n", ROMPER, "run", "token", "revoke", name])
-            bearers[label] = host.python(
-                MINT, name, ",".join(sorted(scopes_)), repo
-            ).decode()
+            bearers[label] = mint(host, name, scopes_, repo)
         for label, scope in DESKTOP_SCOPES.items():
             name = f"{prefix}-{label.replace(':', '-')}"
             minted.append(["sudo", "-n", ROMPER, "token", "revoke", name])
@@ -2285,16 +2385,25 @@ def drive(host: Host, out: Path, report: Report) -> None:
         for bearer in bearers.values():
             report.withhold(bearer)
         host.command(minted[list(RUN_TOKENS).index("revoked")])
+        names = {one["name"] for one in host.cli("run", "token", "list")["tokens"]}
+        listed = {name for name in names if name.startswith(prefix)}
+        good = listed == {f"{prefix}-{one}" for one in RUN_TOKENS if one != "revoked"}
         report.add(
             "tokens",
-            Verdict.PASS,
-            f"{len(bearers)} proof tokens minted in a host terminal",
+            Verdict.PASS if good else Verdict.FAIL,
+            f"{len(bearers)} proof tokens minted in a host terminal; the list "
+            f"{'holds' if good else 'does not hold'} each run token but the revoked",
         )
+        webhooks = host.cli("run", "webhook", "status")
         url = json.loads(host.python(URL))["url"]
+        _phase(report, "service", lambda: service_phase(host, url, report))
         with httpx.Client(base_url=url, timeout=60, trust_env=False) as http:
 
             def pair(authorization: str | None) -> tuple[Remote, Remote]:
-                return Rest(http, authorization), Mcp(http, authorization)
+                return (
+                    Rest(http, authorization, host.calls),
+                    Mcp(http, authorization, host.calls),
+                )
 
             owner = pair(f"Bearer {bearers['owner']}")
             tokens = {
@@ -2310,15 +2419,13 @@ def drive(host: Host, out: Path, report: Report) -> None:
                 "revoked": pair(f"Bearer {bearers['revoked']}"),
                 **{s: pair(f"Bearer {bearers[s]}") for s in DESKTOP_SCOPES},
             }
+            _phase(report, "cli", lambda: cli_phase(Cli(host), owner[0], report))
             settled: dict[str, str] = {}
             _phase(
                 report, "parity", lambda: settled.update(run=dual_drive(*owner, report))
             )
             if run_id := settled.get("run"):
                 run = _body(owner[0].call("get", {"run_id": run_id}))
-                _phase(
-                    report, "cli", lambda: cli_readbacks(host, owner[0], run_id, report)
-                )
                 _phase(
                     report,
                     "auth",
@@ -2332,11 +2439,28 @@ def drive(host: Host, out: Path, report: Report) -> None:
             _phase(
                 report, "events", lambda: event_phase(owner[0], owner[1], host, report)
             )
+            fetchers = {
+                "owner": owner[0],
+                "other repo": tokens["other"].rest,
+                "no token": bad["missing"][0],
+            }
+            _phase(report, "recording", lambda: recording_phase(fetchers, host, report))
+            _phase(
+                report, "credential", lambda: credential_phase(host, owner[0], report)
+            )
+            _phase(report, "isolation", lambda: isolation_phase(host, report))
             _phase(report, "idempotency", lambda: idempotency_phase(owner[0], report))
             _phase(
                 report, "concurrency", lambda: concurrency_phase(owner[0], host, report)
             )
             _phase(report, "restart", lambda: restart_phase(owner[0], host, report))
+            _phase(
+                report,
+                "webhooks",
+                lambda: webhook_phase(
+                    host, host.cli("run", "webhook", "status"), webhooks, report
+                ),
+            )
     finally:
         bearers.clear()
         # The revoked token is already gone, so only its revoke may fail.
@@ -2350,35 +2474,44 @@ def drive(host: Host, out: Path, report: Report) -> None:
             Verdict.FAIL if left else Verdict.PASS,
             f"{len(minted) - len(left)} of {len(minted)} proof tokens revoked",
         )
-    for left in STEPS:
-        if left.name not in DRIVEN:
-            report.add(left.name, Verdict.INCONCLUSIVE, "no calls yet")
+    coverage(host.calls, report)
 
 
 def uninstall_drive(host: Host, out: Path, report: Report) -> None:
-    """Section 4's phase, and the two readbacks that need a bearer from
-    before the uninstall.
+    """Section 4's phase, and the two readbacks that need a bearer and a run
+    from before the uninstall.
 
     The bearer is minted first, so what reads the runs after the reinstall is
     a token the uninstall could have taken and did not, and it is revoked
-    however the phase ends.
+    however the phase ends. The run is running when the phase starts: the
+    uninstall stops the daemon under it, which must settle it resumable and
+    leave no worker behind.
     """
     name = f"proof-{uuid.uuid4().hex[:8]}-survivor"
     revoke = ["sudo", "-n", ROMPER, "run", "token", "revoke", name]
-    scopes_, repo = RUN_TOKENS["owner"]
     try:
-        bearer = host.python(MINT, name, ",".join(sorted(scopes_)), repo).decode()
+        bearer = mint(host, name, *RUN_TOKENS["owner"])
         report.withhold(bearer)
-        uninstall_phase(host, pre_uninstall(host), report)
         url = json.loads(host.python(URL))["url"]
         with httpx.Client(base_url=url, timeout=60, trust_env=False) as http:
-            remote = Rest(http, f"Bearer {bearer}")
-            _phase(report, "surviving token", lambda: surviving_token(remote, report))
-            _phase(
-                report,
-                "surviving resume",
-                lambda: resumes_after_reinstall(remote, report),
-            )
+            remote = Rest(http, f"Bearer {bearer}", host.calls)
+            fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT}
+            run_id = str(_body(remote.call("create", fields))["run_id"])
+            try:
+                wait_for(remote, run_id, frozenset({"running"}))
+                uninstall_phase(host, pre_uninstall(host), report)
+                _phase(
+                    report, "surviving token", lambda: surviving_token(remote, report)
+                )
+                _phase(
+                    report,
+                    "surviving resume",
+                    lambda: resumes_after_reinstall(remote, run_id, report),
+                )
+            finally:
+                # Best effort: with romper gone there is nothing to stop.
+                with contextlib.suppress(httpx.HTTPError):
+                    remote.call("stop", {"run_id": run_id})
     finally:
         left = host.attempt(revoke)[0]
         report.add(
