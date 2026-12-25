@@ -823,7 +823,7 @@ def test_the_drive_names_each_surface_it_declared_and_never_called():
     assert "run steer" in report.text()
 
 
-@pytest.mark.parametrize("odd", [None, "steer", "diff", "list"])
+@pytest.mark.parametrize("odd", [None, "steer", "diff", "list", "list"])
 def test_the_cli_phase_makes_every_write_and_compares_every_read(odd):
     import runs_smoke
 
@@ -831,7 +831,10 @@ def test_the_cli_phase_makes_every_write_and_compares_every_read(odd):
         def call(self, step, fields):
             answer = super().call(step, fields)
             if step == "list":
-                return runs_smoke.Answer(200, {"runs": [answer.body]})
+                cut = step == self.odd and self.name == "cli"
+                runs = [{"run_id": answer.body["run_id"]}]
+                said = {"runs": runs, "has_more": cut}
+                return runs_smoke.Answer(200, said)
             if step == self.odd == "steer":
                 return runs_smoke.Answer(409, {"error": "steer_rejected"})
             return answer
@@ -949,13 +952,35 @@ def test_the_webhook_phase_needs_a_receiver_and_then_a_delivery(
             | status
         }
     )
-    said = {"last": 9, "sent": sent, "due": 3}
+    said = {"last": 9, "live": 0, "sent": sent, "due": 3}
     host.python = lambda source, *args: json.dumps(said).encode()
     report = runs_smoke.Report()
 
     runs_smoke.webhook_phase(host, 7, report)
 
     assert [check.verdict.value for check in report.checks] == [verdict]
+
+
+def test_the_webhook_phase_waits_for_the_events_a_live_run_still_owes(monkeypatch):
+    """A stop is answered before the run settles, so what is due grows."""
+    import runs_smoke
+
+    monkeypatch.setattr(runs_smoke.time, "sleep", lambda seconds: None)
+    host = CommandHost(
+        {"run webhook status": {"configured": True, "signed": True, "events": []}}
+    )
+    stands = [
+        {"last": 9, "live": 1, "sent": {"delivered": 2}, "due": 2},
+        {"last": 9, "live": 0, "sent": {"delivered": 2}, "due": 3},
+        {"last": 9, "live": 0, "sent": {"delivered": 2, "failed": 1}, "due": 3},
+    ]
+    host.python = lambda source, *args: json.dumps(stands.pop(0)).encode()
+    report = runs_smoke.Report()
+
+    runs_smoke.webhook_phase(host, 7, report)
+
+    assert [check.verdict.value for check in report.checks] == ["FAIL"]
+    assert stands == []
 
 
 def test_only_deliveries_of_the_drives_own_runs_are_counted(tmp_path):
@@ -980,14 +1005,18 @@ def test_only_deliveries_of_the_drives_own_runs_are_counted(tmp_path):
         assert done.returncode == 0, done.stderr
         return json.loads(done.stdout)
 
-    assert read(0) == {"last": 0, "sent": {}, "due": 0}
+    assert read(0) == {"last": 0, "live": 0, "sent": {}, "due": 0}
     _create(runs, layout, "older")
     start = read(0)["last"]
     deliver("older", "delivered")
-    assert read(start) == {"last": start, "sent": {}, "due": 0}
+    assert read(start) == {"last": start, "live": 0, "sent": {}, "due": 0}
     _create(runs, layout, "ours")
     deliver("ours", "delivered")
-    assert read(start) == {"last": start + 1, "sent": {"delivered": 1}, "due": 1}
+    ours = {"last": start + 1, "live": 1, "sent": {"delivered": 1}, "due": 1}
+    assert read(start) == ours
+    with sqlite3.connect(layout.database) as conn:
+        conn.execute("UPDATE runs SET state = 'stopped'")
+    assert read(start) == ours | {"live": 0}
 
 
 @pytest.mark.parametrize(

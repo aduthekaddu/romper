@@ -3875,8 +3875,9 @@ def test_list_reports_runs_newest_first_with_filters_and_writes_nothing(
     run_daemon,
 ) -> None:
     runs_env = unserved_runs_env
-    # Contract: `list --json` prints {"runs": [...]}, newest created_at first
-    # (run_id breaks ties). Each entry has show's fields without "events".
+    # Contract: `list --json` prints {"runs": [...], "has_more": ...}, newest
+    # created_at first (run_id breaks ties), and `has_more` says whether older
+    # runs were left out (Decision 39). Each entry has show's fields without "events".
     # --state and --repo filter exactly. Like show, list reads one read-only
     # SQLite snapshot. That may leave SQLite's -shm index and an empty -wal
     # beside the database, but list changes no other file, including the
@@ -3924,10 +3925,11 @@ def test_list_reports_runs_newest_first_with_filters_and_writes_nothing(
     expected = [_shown_run_row(runs_env, run_id) for run_id in (second_id, first_id)]
     assert expected[0]["created_at"] > expected[1]["created_at"]
 
-    assert json.loads(listed.stdout) == {"runs": expected}
-    assert json.loads(by_state.stdout) == {"runs": expected}
-    assert json.loads(other_state.stdout) == {"runs": []}
-    assert json.loads(by_repo.stdout) == {"runs": expected}
+    whole = {"runs": expected, "has_more": False}
+    assert json.loads(listed.stdout) == whole
+    assert json.loads(by_state.stdout) == whole
+    assert json.loads(other_state.stdout) == {"runs": [], "has_more": False}
+    assert json.loads(by_repo.stdout) == whole
     assert as_text.stdout.splitlines() == [
         f"{second_id} completed (snapshot=verified)",
         f"{first_id} completed (snapshot=verified)",

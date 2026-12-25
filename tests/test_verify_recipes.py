@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -288,6 +289,12 @@ def test_runs_recipe_deploys_only_on_a_host_with_no_active_run(tmp_path, active)
         for state in states
     }
     done, asked = _in_the_session(tmp_path, checks[0][1], romper=lists)
+    # systemd saying "not active" and "no such unit" is no run at all. Its not
+    # answering is not.
+    for code, may in ((3, True), (4, True), (1, False)):
+        unit = {"is-active": (code, "")}
+        said, _ = _in_the_session(tmp_path, checks[0][1], romper=lists, systemctl=unit)
+        assert (said.returncode == 0) is may, code
 
     assert (done.returncode == 0) is (active is None), done.stderr
     assert active is None or active in done.stderr
@@ -295,24 +302,27 @@ def test_runs_recipe_deploys_only_on_a_host_with_no_active_run(tmp_path, active)
         assert [line.split("--state ")[1].split()[0] for line in asked[1:]] == [*states]
 
 
-@pytest.mark.parametrize("silent", [None, "pypi.org"])
-def test_runs_recipe_uninstalls_only_when_every_download_server_answers(
+@pytest.mark.parametrize(
+    "silent", [None, "//pypi.org/", "/uv/releases/download/", "//x.ai/cli/"]
+)
+def test_runs_recipe_uninstalls_only_when_every_file_it_needs_is_there(
     tmp_path, silent
 ):
-    """The setup that brings romper back downloads from each of them."""
+    """The setup that brings romper back downloads each of them again. A
+    server that answers may still have dropped the file."""
     script = runs_recipe()
-    check = re.search(r"^ *no_answer=(?:.*\n)*? *test -z .*\n", script, re.MULTILINE)
+    check = re.search(r"^ *files=(?:.*\n)*? *test -z .*\n", script, re.MULTILINE)
     assert check is not None and check.end() < script.index(RUNS_UNINSTALL)
 
-    refused = {f"//{silent}/": (7, "")} if silent else {}
+    refused = {silent: (22, "")} if silent else {}
     done, asked = _in_the_session(tmp_path, check[0], ssh=refused)
 
     assert (done.returncode == 0) is (silent is None), done.stderr
-    assert len(asked) > 5
+    assert len(asked) > 5 and not any("$" in one for one in asked), asked
     assert silent is None or silent in done.stdout + done.stderr
 
 
-@pytest.mark.parametrize("ends", ["true", "false", "exit 7"])
+@pytest.mark.parametrize("ends", ["true", "false", "exit 7", "host gone"])
 def test_runs_recipe_revokes_its_tokens_however_the_session_ends(tmp_path, ends):
     """`finish` only compares. A token left behind still opens the service."""
     script = runs_recipe()
@@ -324,16 +334,28 @@ def test_runs_recipe_revokes_its_tokens_however_the_session_ends(tmp_path, ends)
     assert cleanup.end() < made.start()
 
     finish = 'finish() { echo "finish $?"; }\n'
+    # With the host out of reach nothing is revoked, and the session says so.
+    gone = f"cp {shutil.which('false')} {tmp_path / 'ssh'}"
     done, asked = _in_the_session(
-        tmp_path, finish + cleanup[0] + ends + "\n", ssh={"token revoke": (1, "")}
+        tmp_path,
+        finish + cleanup[0] + (gone if ends == "host gone" else ends) + "\n",
+        ssh={"token revoke": (1, ""), "token list": (0, '{"tokens": []}')},
     )
 
-    code = {"true": 0, "false": 1, "exit 7": 7}[ends]
+    code = {"true": 0, "false": 1, "exit 7": 7, "host gone": 1}[ends]
     assert done.stdout.splitlines()[-1] == f"finish {code}"
+    if ends == "host gone":
+        return
     for line in made[1].splitlines():
         name = line.split()[0]
         assert any(f"run token revoke proof-{name}" in one for one in asked), name
     assert any("rm -rf /root/romper-proof" in one for one in asked)
+
+    # What is there before the session is somebody else's.
+    theirs = {"token list": (0, '{"tokens": [{"name": "proof-read"}]}')}
+    done, asked = _in_the_session(tmp_path, finish + cleanup[0], ssh=theirs)
+    assert done.returncode != 0
+    assert not any("revoke" in one or "rm -rf" in one for one in asked)
 
 
 def test_runs_recipe_settings_are_the_ones_both_host_proofs_need():
