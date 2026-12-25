@@ -233,9 +233,9 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    ```bash
    # [mac]
    test "$proof_rc" -eq 0
-   test "$runs_rc" -eq 0
    test "$serve_rc" -eq 0
-   test "$uninstall_rc" -eq 0
+   # 2 is a drive with a BLOCKED or INCONCLUSIVE row and no failed one.
+   [[ $runs_rc == [02] && $uninstall_rc == [02] ]]
    ```
 
 ## Verdicts

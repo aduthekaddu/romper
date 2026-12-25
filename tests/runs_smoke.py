@@ -429,14 +429,18 @@ class Report:
         return bool(self.checks) and all(c.verdict is Verdict.PASS for c in self.checks)
 
     def write(self, out: Path) -> int:
-        """Write `result.txt`, print it, and answer the exit code: 0 only when
-        every check passed."""
+        """Write `result.txt`, print it, and answer the exit code: 0 when every
+        check passed, 1 when one failed or none was made, and 2 for a proof
+        that is only partial. `tests/runs_host_proof.py` answers the same."""
         text = self.text()
         result = out / "result.txt"
         result.write_text(text)
         result.chmod(0o600)
         print(text, end="")
-        return 0 if self.passed() else 1
+        if self.passed():
+            return 0
+        failed = any(check.verdict is Verdict.FAIL for check in self.checks)
+        return 1 if failed or not self.checks else 2
 
 
 class Host:
