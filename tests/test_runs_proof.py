@@ -1114,22 +1114,20 @@ class FakeUninstallHost:
         self.installed = True
         self.uninstalls = 0
         self.setups = 0
-        self.entries = {
-            entry.argv: (group, entry)
-            for group, entries in (
-                ("gone", runs_smoke.GONE),
-                ("kept", runs_smoke.KEPT),
-                ("restored", runs_smoke.RESTORED),
-            )
-            for entry in entries
-        }
+        self.entries = {}
+        for group in ("GONE", "KEPT", "RESTORED"):
+            for entry in getattr(runs_smoke, group):
+                self.entries.setdefault(entry.argv, {})[group] = entry
 
-    def _reading(self, group, entry):
+    def _reading(self, groups):
         import runs_smoke
 
-        if group == "gone":
-            return "present" if self.installed else entry.want
-        if group == "restored" and not self.installed:
+        if not self.installed and "GONE" in groups:
+            return groups["GONE"].want
+        entry = groups.get("KEPT") or groups.get("RESTORED")
+        if entry is None:
+            return "present"
+        if "KEPT" not in groups and not self.installed:
             return runs_smoke.ABSENT
         if entry.want not in (runs_smoke.SAME, runs_smoke.STILL):
             return "another reading" if entry.name in self.wrong else entry.want
@@ -1145,7 +1143,7 @@ class FakeUninstallHost:
     def attempt(self, argv):
         import runs_smoke
 
-        reading = self._reading(*self.entries[tuple(argv)])
+        reading = self._reading(self.entries[tuple(argv)])
         if reading == runs_smoke.ABSENT:
             return 1, b""
         return 0, f"{reading}\n".encode()
@@ -1256,7 +1254,8 @@ def test_every_host_readback_compiles():
 def test_two_entries_share_a_readback_only_to_go_and_come_back():
     """One name is one question, so two entries that share a name share
     their readback. The fake host answers such a readback from the state it
-    is in, which holds only while what the uninstall leaves is nothing."""
+    is in, so one of the two is what the uninstall leaves, and the other what
+    the reinstall brings back."""
     import runs_smoke
 
     names: dict[str, set] = {}
@@ -1267,9 +1266,25 @@ def test_two_entries_share_a_readback_only_to_go_and_come_back():
 
     assert all(len(argvs) == 1 for argvs in names.values()), names
     for entries in commands.values():
-        gone = [entry for entry in entries if entry in runs_smoke.GONE]
         if len(entries) > 1:
-            assert [entry.want for entry in gone] == [runs_smoke.ABSENT], entries
+            gone, back = entries
+            assert gone in runs_smoke.GONE and back in runs_smoke.RESTORED, entries
+            assert gone.want != back.want, entries
+
+
+def test_the_ledger_shrinks_with_the_uninstall_and_is_whole_after_the_reinstall():
+    """A plain uninstall forgets what it removed and keeps the lines of what
+    it left. Setup records its units again, so the short list after the
+    uninstall is right and the same list after the reinstall is not."""
+    import runs_smoke
+
+    def wanted(entries):
+        return [entry.want for entry in entries if entry.name == "ownership ledger"]
+
+    [short] = wanted(runs_smoke.GONE)
+    assert short.startswith(f"runs lines {len(runs_smoke.LEDGER_LINES)} ")
+    assert wanted(runs_smoke.RESTORED) == [runs_smoke.SAME]
+    assert wanted(runs_smoke.KEPT) == []
 
 
 def test_the_uninstall_phase_runs_only_when_it_is_asked_for(tmp_path, monkeypatch):
@@ -1651,8 +1666,48 @@ def test_each_store_readback_answers_one_line_against_a_real_store(tmp_path):
     assert answers["usage ledger"] == "events 0 tokens None None None None"
     assert answers["packages"] == "recorded 1 installed 1"
     # The ledger's expected text is the entry's own, so the two cannot drift.
-    kept = {entry.name: entry.want for entry in runs_smoke.KEPT}
-    assert answers["ownership ledger"] == kept["ownership ledger"]
+    gone = {entry.name: entry.want for entry in runs_smoke.GONE}
+    assert answers["ownership ledger"] == gone["ownership ledger"]
+
+
+def test_the_secrets_are_counted_and_the_files_the_uninstall_takes_are_not(tmp_path):
+    """A plain uninstall removes romper.env, the ruleset and the Serve
+    records from /etc/romper and keeps every secret. So a file fewer there is
+    no change, and a file fewer in a secret store is one."""
+    import runs_smoke
+
+    etc = tmp_path / "etc"
+    secrets = etc / "secrets"
+    secrets.mkdir(parents=True)
+    settings = etc / "romper.toml"
+    taken, token = etc / "romper.env", secrets / "token"
+    for path in (settings, taken, token):
+        path.write_text("x\n")
+
+    def reading():
+        return subprocess.run(
+            [sys.executable, "-I", "-c", runs_smoke.ETC_MODES]
+            + [str(path) for path in (etc, settings, secrets)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+
+    before = reading()
+    taken.unlink()
+    assert reading() == before
+    token.unlink()
+    assert reading() != before
+
+    [entry] = [e for e in runs_smoke.KEPT if e.name == "etc"]
+    assert entry.argv[-6:] == (
+        runs_smoke.ETC,
+        runs_smoke.SETTINGS,
+        runs_smoke.SECRETS,
+        runs_smoke.RUN_TOKENS_DIR,
+        runs_smoke.RUNS_CREDENTIALS,
+        runs_smoke.WEBHOOK_KEY,
+    )
 
 
 @pytest.mark.parametrize(
