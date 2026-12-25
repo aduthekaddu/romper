@@ -472,6 +472,7 @@ def test_an_account_of_any_size_can_be_typed_at_the_prompt(
         pytest.param('{"token": "rightx\x7f"}', id="backspace"),
         pytest.param('\x7f{"token": "right"}', id="backspace-with-nothing-typed"),
         pytest.param('{"token": "wro\x15{"token": "right"}', id="ctrl-u"),
+        pytest.param('{"token": "not_this\x17right"}', id="ctrl-w"),
     ],
 )
 def test_an_account_can_be_corrected_as_it_is_typed(tmp_path: Path, typed: str) -> None:
@@ -490,13 +491,44 @@ def test_an_account_can_be_corrected_as_it_is_typed(tmp_path: Path, typed: str) 
     assert restored
 
 
-def test_ctrl_d_ends_the_account_prompt(tmp_path: Path) -> None:
+def test_an_account_pasted_on_several_lines_is_read_to_its_end(tmp_path: Path) -> None:
+    """The prompt ended at the first line. The rest of a sign-in file laid out
+    on several, its tokens with it, went to the shell and the screen (3E-TT-5)."""
+    root = _claude_account_root(tmp_path)
+    login = {"oauth": {"token": SYNTHETIC_KEY, "padding": "x" * 5000}, "scopes": ["a"]}
+
+    stored, echoed, restored = _type_credential(
+        root, "set", "claude", "--json", typed=json.dumps(login, indent=2)
+    )
+
+    assert SYNTHETIC_KEY.encode() not in echoed
+    assert _payload(stored) == {"agent": "claude", "credential": "account"}
+    [path] = _secrets_dir(root).glob("claude*")
+    assert json.loads(path.read_text("utf-8"))["auth"] == login
+    assert restored
+
+
+def test_an_account_piped_on_several_lines_is_read_to_its_end(tmp_path: Path) -> None:
+    root = _claude_account_root(tmp_path)
+    login = {"token": SYNTHETIC_KEY}
+
+    stored = _run_credential(
+        root, "set", "claude", "--json", stdin=json.dumps(login, indent=2)
+    )
+
+    assert _payload(stored) == {"agent": "claude", "credential": "account"}
+    [path] = _secrets_dir(root).glob("claude*")
+    assert json.loads(path.read_text("utf-8"))["auth"] == login
+
+
+@pytest.mark.parametrize("typed", ["", '{"token": "unfinished",\n'])
+def test_ctrl_d_ends_the_account_prompt(tmp_path: Path, typed: str) -> None:
     """With the terminal's own editing off, Ctrl-D was one more character and
     the prompt went on waiting (3E-TT-1)."""
     root = _claude_account_root(tmp_path)
 
     refused, _echoed, restored = _type_credential(
-        root, "set", "claude", "--json", typed="", end="\x04"
+        root, "set", "claude", "--json", typed=typed, end="\x04"
     )
 
     assert _payload(refused)["error"] == "invalid_credential"
