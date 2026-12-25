@@ -13,7 +13,38 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 ## Preconditions
 
 - The [host session](../references/host-session.md) is open in this shell: doctor, before snapshot and the `finish` trap. A host that verifies itself has no SSH to itself. There, run each `ssh "$HOST" sudo -n ...` step as `sudo -n ...`, run the driver with `--local` in place of `"$HOST"`, and state that transport in the proof.
-- The host's `romper.toml` names two scratch mirrors the operator created and root owns: `[runs.repos.scratch]` and `[runs.repos.other]`, with `[runs] max_concurrent = 2`.
+- The `romper.toml` this checkout deploys carries the settings below, beside the operator's own. Step 2 makes the mirror all four slugs read. Both host proofs drive the `codex` agent on `fixture`, romper's own test worker, so it stays there until step 5.
+
+  ```toml
+  [runs]
+  max_concurrent = 2
+
+  [runs.gui]
+  enabled = true
+
+  [runs.agents.codex]
+  worker = "fixture"
+  max_concurrent = 2
+
+  [runs.repos.scratch]
+  path = "/srv/romper-proof/scratch.git"
+  base_ref = "refs/heads/main"
+
+  [runs.repos.hold]
+  path = "/srv/romper-proof/scratch.git"
+  base_ref = "refs/heads/hold"
+
+  [runs.repos.probe]
+  path = "/srv/romper-proof/scratch.git"
+  base_ref = "refs/heads/probe"
+
+  [runs.repos.gate]
+  path = "/srv/romper-proof/scratch.git"
+  base_ref = "refs/heads/gate"
+  ```
+
+- No other client creates runs on the host while the proof runs. Both proofs restart the run service, which interrupts every active run on the host.
+- `runs.webhooks` needs `[runs.webhooks]` with a receiver the operator runs, and a key from `[host] sudo romper run webhook key rotate`. Without both the row is BLOCKED.
 - The operator agreed to the uninstall window. It stops the desktop, the stream and the tunnel for minutes. Without that consent the `runs.uninstall` row is BLOCKED.
 - The real-turn budget is 12: one create for each of the nine agents, and three for the dual-transport, GUI and uninstall-survival runs. A rerun past it goes back to the operator.
 - Level 1 skips the bubblewrap suites unless `ROMPER_TEST_BWRAP` names a usable binary. See `CONTRIBUTING.md`. Report each skip.
@@ -30,12 +61,13 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    ssh "$HOST" sudo -n romper record list --json >"$proof/recordings-before.private"
    ```
 
-2. Deploy this checkout, keep the expected-changes file for the whole session, publish the run service, and compare the installed run code with the checkout.
+2. Deploy this checkout, make the proof mirror, keep the expected-changes file for the whole session, publish the run service, and compare the installed run code with the checkout.
 
    ```bash
    # [mac]
    git rev-parse HEAD >"$proof/head.private"
    ./setup "$HOST"
+   ssh "$HOST" sudo -n python3 -I - mirror matrix <tests/runs_probe_marker.py
    ssh "$HOST" sudo -n romper apps expected >"$proof/expected.private"
    export reuse_expected=1
    ssh "$HOST" sudo -n romper run serve enable --json >"$proof/serve-enable.private"
@@ -68,7 +100,42 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    SH
    ```
 
-4. Run the one driver. It mints its proof tokens through `run token add` in a host terminal, so each bearer reaches client memory and never a file. It drives the twelve MCP tools and every REST and SSE route, compares equivalent answers, runs the concurrency burst, the SSE catch-up, disconnect and `Last-Event-ID` reconnect, the refusal matrices, the isolation probes, the GUI and artifact checks, the restart recovery and the idempotency replay, and revokes every token it made.
+4. Run the two host proofs. `tests/runs_host_proof.py` proves what happens on the host: the worker, its sandbox, its way out and its screen, the scheduler, and a restart and a crash. It reads three run tokens from root-only files, because `run token add` shows a bearer once, in a terminal. Make them there first.
+
+   ```bash
+   # [host], in a private terminal. Paste each bearer at the empty prompt after it.
+   sudo install -d -m 700 /root/romper-proof
+   while read -r name scope repos <&3; do
+     sudo romper run token add "proof-$name" --scope "$scope" --repo "$repos"
+     sudo bash -c 'umask 077; IFS= read -rs bearer; printf "%s\n" "$bearer" >"$1"' - "/root/romper-proof/$name"
+   done 3<<'TOKENS'
+   read runs:read scratch,hold
+   poor runs:stop scratch,hold
+   other runs:read probe
+   TOKENS
+   ```
+
+   ```bash
+   # [mac]
+   proof_rc=0
+   host_proof() {
+     local name=$1
+     shift
+     uv run --locked --no-dev python tests/runs_host_proof.py "$HOST" --out "$proof/$name" "$@" || proof_rc=$?
+   }
+   unrelated=romper-proof-unrelated.scope
+   ssh "$HOST" "sudo -n sh -c 'setsid -f systemd-run --scope --quiet --unit=$unrelated sleep 3600 </dev/null >/dev/null 2>&1'"
+   host_proof gate --unrelated-scope "$unrelated" --allow-service-restart
+   host_proof service --service
+   host_proof slice3e --slice3e --unrelated-scope "$unrelated" --allow-service-restart \
+     --token-file /root/romper-proof/read --scope-poor-token-file /root/romper-proof/poor \
+     --other-repo-token-file /root/romper-proof/other
+   ssh "$HOST" sudo -n python3 -I - mirror egress <tests/runs_probe_marker.py
+   host_proof egress --egress
+   ssh "$HOST" sudo -n python3 -I - mirror matrix <tests/runs_probe_marker.py
+   ```
+
+   `tests/runs_smoke.py` proves what a client sees. It mints its proof tokens through `run token add` in a host terminal, so each bearer reaches client memory and never a file, and revokes every token it made. It drives each MCP tool, each REST and SSE route and the `romper run` commands, and compares their answers. It then runs the event catch-up across a disconnect and a `Last-Event-ID` reconnect, the token refusals, a recording, the idempotency replay, the concurrency burst and a service restart. The last line names whatever its table lists and the drive never called.
 
    ```bash
    # [mac]
@@ -76,16 +143,16 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    uv run --locked python tests/runs_smoke.py "$HOST" --out "$proof/runs" || runs_rc=$?
    ```
 
-   `result.txt` holds one sanitized verdict line per check. The raw readbacks and `failure-details.json` stay in `$proof/runs`.
+   Each prints one sanitized verdict line per check. The raw readbacks stay under `$proof`.
 
-5. Run the per-adapter matrix: one row each for `codex`, `claude`, `grok`, `agy`, `cursor-agent`, `opencode`, `hermes`, the generic `acp` and the generic `cli`. Each needs its real worker in `[runs.agents.<agent>]`. The default worker is `fixture`, romper's own test program, which is always `ready` and proves nothing about the agent. An agent that `run agents --json` lists with the fixture, or not as `ready`, is BLOCKED, with the reasons it prints, and spends no turn. Any other agent gets one real turn that changes a file, steered while it runs.
+5. Run the per-adapter matrix: one row each for `codex`, `claude`, `grok`, `agy`, `cursor-agent`, `opencode`, `hermes`, the generic `acp` and the generic `cli`. Each needs its real worker in `[runs.agents.<agent>]`. The default worker is `fixture`, romper's own test program, which is always `ready` and proves nothing about the agent. An agent that `run agents --json` lists with the fixture, or not as `ready`, is BLOCKED, with the reasons it prints, and spends no turn. Any other agent gets one real turn that changes a file, steered while it runs. Take `codex` last: set its worker to `codex` in the host's settings, restart `romper-runs.service`, run the block again with `adapters=codex`, then put `fixture` back and restart. Step 7 needs it there.
 
    ```bash
    # [mac]
    ssh "$HOST" sudo -n romper run agents --json >"$proof/agents.private"
    ready=$(python3 -c 'import json, sys; print(" ".join(a["agent"] for a in json.load(open(sys.argv[1]))["agents"] if a["status"] == "ready" and a["worker"] != "fixture"))' "$proof/agents.private")
    settled='import json, sys; sys.exit(json.load(sys.stdin)["state"] not in ("completed", "interrupted", "stopped", "failed"))'
-   for agent in codex claude grok agy cursor-agent opencode hermes acp cli; do
+   for agent in ${adapters:-claude grok agy cursor-agent opencode hermes acp cli}; do
      case " $ready " in
        *" $agent "*) ;;
        *) echo "BLOCKED runs.adapters $agent: no ready worker of its own on this host"; continue ;;
@@ -142,7 +209,7 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
    The raw comparison fails on the changed `tailscale-serve` line by design. Keep that failure and report it. The filtered comparison must pass.
 
-7. Uninstall and reinstall, after every other step has left its state behind. Snapshot first. The driver's `--uninstall-reinstall` phase takes the pre-uninstall digests and leaves one run active on purpose, runs `[mac] uv run --locked romper uninstall HOST` twice, reads back what must be gone and what must survive, runs `[mac] ./setup HOST` twice, and reads back what must be restored: the surviving store, the pre-uninstall `revision_sha`, `tree_sha` and `seq` values, the surviving token, the artifact digest, the usage totals unchanged, and a clean `resume`.
+7. Uninstall and reinstall, after every other step has left its state behind. Snapshot first. The driver's `--uninstall-reinstall` phase starts one run and leaves it active on purpose, takes the pre-uninstall digests, runs `[mac] uv run --locked romper uninstall HOST` twice, reads back what must be gone and what must survive, runs `[mac] ./setup HOST` twice, and reads back what must be restored: the surviving store, the pre-uninstall `revision_sha`, `tree_sha` and `seq` values, the surviving token, the artifact digest, the usage totals unchanged, and a clean `resume` of the run it left active.
 
    ```bash
    # [mac]
@@ -157,10 +224,11 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
    The driver's list of what must be gone holds the Serve check in the other direction: after the uninstall, the `:8445` and `:8443` entries are absent and every unrelated entry is unchanged. Never pass `--cloudflare`. A plain uninstall keeps `/etc/romper`, its run token and credential directories and the webhook key, the run data, the accounts, the packages, Tailscale and the Cloudflare objects.
 
-8. Clean up and finish. Stop every proof run and remove its run directory after its readbacks. Remove the scratch mirrors. Restore the desktop state recorded in step 1 only as far as the operator asked. Confirm each removal, and keep anything you cannot verify and say so. Then end the shell, which runs `finish` and the last comparison with the saved expected file.
+8. Clean up and finish. Stop every proof run and remove its run directory after its readbacks. Revoke `proof-read`, `proof-poor` and `proof-other`, stop the unrelated scope, remove `/root/romper-proof` and `/srv/romper-proof`, and take the proof settings out of the host's `romper.toml`. Restore the desktop state recorded in step 1 only as far as the operator asked. Confirm each removal, and keep anything you cannot verify and say so. Then end the shell, which runs `finish` and the last comparison with the saved expected file.
 
    ```bash
    # [mac]
+   test "$proof_rc" -eq 0
    test "$runs_rc" -eq 0
    test "$serve_rc" -eq 0
    test "$uninstall_rc" -eq 0

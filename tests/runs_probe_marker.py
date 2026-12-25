@@ -266,7 +266,7 @@ def make_mirror(probe: str) -> None:
     os.umask(0o022)
     mirror = Path(MIRROR)
     mirror.mkdir(parents=True, exist_ok=True)
-    git(mirror, "init", "--quiet", "--bare", "--initial-branch=main")
+    git(mirror, "-c", "init.defaultBranch=main", "init", "--quiet", "--bare")
     with tempfile.TemporaryDirectory(prefix="romper-proof-") as made:
         seed = Path(made)
         git(seed, "init", "--quiet", "--initial-branch=main")
