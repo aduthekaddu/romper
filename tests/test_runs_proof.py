@@ -541,6 +541,26 @@ def _scope_case(runs_smoke):
     return probes, "publisher rest get"
 
 
+def test_scope_matrix_names_a_repository_only_where_the_request_does():
+    """Which agents the host has is no fact about a repository, so a token
+    for another one may read it. The matrix refuses that token a run of this
+    repository, and must not expect the same refusal of `agents_list`."""
+    import runs_smoke
+
+    remote = Answering(200)
+    reader = runs_smoke.Token(
+        frozenset({"runs:read"}), frozenset({"other"}), remote, remote
+    )
+
+    probes = runs_smoke.scope_probes(
+        {"other": reader}, {"run_id": "r1", "repo": "scratch"}
+    )
+
+    asked = {probe.name for probe in probes}
+    assert "other rest get" in asked and "other rest list" in asked
+    assert not any(name.endswith(" agents") for name in asked)
+
+
 def _sandbox_case(runs_smoke):
     names = ("etc-secrets", "public-name", "public-tls")
     targets = [{"name": n, "kind": "read"} for n in names]
@@ -1145,6 +1165,8 @@ def test_each_store_readback_answers_one_line_against_a_real_store(tmp_path):
     """
     import runs_smoke
 
+    from romper.runs.store import SCHEMA_VERSION
+
     paths = _readback_fixture(tmp_path)
     cases = {
         "store": (runs_smoke.STORE_RUNS, [paths["database"]]),
@@ -1178,7 +1200,7 @@ def test_each_store_readback_answers_one_line_against_a_real_store(tmp_path):
 
     assert answers["settled runs"] == "live 0 unverified 0"
     assert answers["store rows"] == "turns 1 events 2 artifacts 1"
-    assert answers["store"].startswith("version 4 runs 1 ")
+    assert answers["store"].startswith(f"version {SCHEMA_VERSION} runs 1 ")
     assert answers["completed runs"].startswith("completed runs 1 ")
     assert answers["usage ledger"] == "events 0 tokens None None None None"
     assert answers["packages"] == "recorded 1 installed 1"

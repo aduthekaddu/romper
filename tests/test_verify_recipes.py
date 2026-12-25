@@ -1,6 +1,9 @@
+import json
 import os
 import re
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -143,6 +146,38 @@ def test_runs_recipe_names_the_runs_serve_target():
     )
     assert re.search(rf"without_serve_sockets\([^)]*\b{RUNS_HTTPS_PORT}\)", script)
     assert "romper-mcp/http.sock" not in script
+
+
+def test_runs_recipe_reads_the_store_version_from_the_installed_code():
+    """A number typed here goes stale with the next migration."""
+    script = runs_recipe()
+
+    assert "from romper.runs.store import SCHEMA_VERSION" in script
+    assert not re.search(r"user_version[^\n]*== *\d", script)
+
+
+def test_runs_recipe_spends_a_turn_only_on_a_ready_agent_with_a_real_worker():
+    """romper's own fixture is every agent's default worker, and it is always
+    ready. A row it answered says nothing about the agent it is named for."""
+    script = runs_recipe()
+    source = re.search(r"ready=\$\(python3 -c '([^']+)'", script)
+    assert source is not None
+    rows = [
+        {"agent": "codex", "worker": "fixture", "status": "ready"},
+        {"agent": "claude", "worker": "claude", "status": "ready"},
+        {"agent": "grok", "worker": "grok", "status": "not_ready"},
+    ]
+    with tempfile.NamedTemporaryFile("w", suffix=".json") as answer:
+        json.dump({"agents": rows}, answer)
+        answer.flush()
+        done = subprocess.run(
+            [sys.executable, "-c", source[1], answer.name],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    assert done.stdout.split() == ["claude"]
 
 
 def test_feature_map_row_names_the_runs_recipe():
