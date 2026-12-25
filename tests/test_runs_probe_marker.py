@@ -231,3 +231,21 @@ def test_the_mirror_made_before_is_brought_up_to_date(
     mirror, _ = _make_mirror("egress", tmp_path, monkeypatch)
     probe = json.loads(_git(mirror, "show", "probe:fixture-probe.json"))
     assert len(probe["targets"]) == len(runs_probe_marker.SHAPES["egress"])
+
+
+def test_the_run_service_takes_the_mirror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The service refuses a repository whose settings it does not know, so
+    nothing of this script's own may sit in there."""
+    from romper.runs.layout import RunsLayout
+    from romper.runs.worktree import resolve_source_repo
+
+    tmp_path.chmod(0o700)
+    mirror, _ = _make_mirror("matrix", tmp_path, monkeypatch)
+
+    _, revision = resolve_source_repo(
+        RunsLayout.local(tmp_path), mirror, "refs/heads/gate"
+    )
+
+    assert revision == _git(mirror, "rev-parse", "gate").strip()

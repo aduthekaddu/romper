@@ -253,22 +253,15 @@ def git(repository: Path, *arguments: str) -> None:
     )
 
 
-# What this script writes into the mirror's own settings, so a later run can
-# tell the repository it made from one somebody else put there.
-MADE_HERE = "romper.proofmirror"
+# The empty file this script leaves beside the mirror, so a later run can tell
+# the repository it made from one somebody else put there. It sits beside it
+# because the run service refuses a repository with settings it does not know.
+MADE_HERE = ".made-by-runs-probe-marker"
 
 
 def _made_here(mirror: Path) -> bool:
     """Whether the repository that is there is this script's own."""
-    if mirror.parent.is_symlink() or mirror.is_symlink():
-        return False
-    asked = subprocess.run(
-        ["git", "config", "--file", str(mirror / "config"), "--get", MADE_HERE],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return asked.stdout.strip() == "true"
+    return not mirror.is_symlink() and (mirror.parent / MADE_HERE).is_file()
 
 
 def make_mirror(probe: str) -> None:
@@ -284,11 +277,12 @@ def make_mirror(probe: str) -> None:
     }
     os.umask(0o022)
     mirror = Path(MIRROR)
-    if mirror.parent.is_symlink() or os.path.lexists(mirror) and not _made_here(mirror):
+    linked = mirror.parent.is_symlink()
+    if linked or (os.path.lexists(mirror) and not _made_here(mirror)):
         raise SystemExit(f"{mirror} is there and this script did not make it")
     mirror.mkdir(parents=True, exist_ok=True)
+    (mirror.parent / MADE_HERE).touch()
     git(mirror, "-c", "init.defaultBranch=main", "init", "--quiet", "--bare")
-    git(mirror, "config", MADE_HERE, "true")
     with tempfile.TemporaryDirectory(prefix="romper-proof-") as made:
         seed = Path(made)
         git(seed, "init", "--quiet", "--initial-branch=main")
