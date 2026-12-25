@@ -842,9 +842,7 @@ def _run_credential(
                 "credential_channel_absent", "this adapter declares no credential file"
             )
         previous = credentials.read_credential(layout, args.agent)
-        line = credentials.read_secret_line(
-            f"{args.agent} account JSON (not shown): ", any_size=True
-        )
+        line = credentials.read_secret_line(f"{args.agent} account JSON (not shown): ")
         try:
             auth = credentials.parse_login_result(line.encode("utf-8"))
         except RunError:
