@@ -335,7 +335,7 @@ try:
  if p.wait(timeout=2): raise SystemExit(1)
  for candidate in re.findall(rb'[A-Za-z0-9_-]{43,}', raw):
   bearer = candidate.decode()
-  if Tokens().authenticate(bearer) == sys.argv[1]:
+  if Tokens().authenticate(bearer, sys.argv[2].split(',')[0]) == sys.argv[1]:
    sys.stdout.write(bearer)
    break
  else: raise SystemExit(1)

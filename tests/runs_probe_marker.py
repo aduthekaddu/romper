@@ -1,4 +1,4 @@
-"""Write the probe marker a Level 3 scratch mirror carries.
+"""Make the scratch mirror a Level 3 runs proof uses, and the probe marker in it.
 
 `tests/runs_host_proof.py` reads the marker a probe run was given back out of
 its snapshot and judges the answers against it, so the caller seeds the
@@ -17,12 +17,23 @@ addresses names it by its key in `host_addresses`, and `render` puts the
 address in.
 
     [host] sudo -n python3 -I tests/runs_probe_marker.py matrix|egress OUT
+
+With `mirror` it makes the whole repository both host proofs read, one branch
+for each of their slugs: `main` for `scratch`, a plain run; `hold`, a turn
+that holds until it is stopped; `probe`, the marker above; and `gate`, a turn
+that shows every event type and then holds until the proof lets it go. Run it
+again to give `probe` the other marker. The other branches keep their files.
+
+    [host] sudo -n python3 -I tests/runs_probe_marker.py mirror matrix|egress
 """
 
 import ipaddress
 import json
+import os
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 # A name that resolves and answers a verified handshake everywhere, and is a
 # placeholder in tracked files as well (RFC 2606).
@@ -34,6 +45,19 @@ IMDS_V4 = "169.254.169.254"
 IMDS_V6 = "fd00:ec2::254"
 # The port romper's own MCP server listens on, for the loopback target.
 LOOPBACK_PORT = 8782
+# The mirror every proof slug reads. The denial matrix below asks a worker to
+# read it, so it has one path.
+MIRROR = "/srv/romper-proof/scratch.git"
+# What each branch carries beside its README and the `probe` branch's marker.
+# The fixture worker reads these names in its own checkout.
+HOLD_FILES = {"fixture-hold.txt": "hold\n"}
+GATE_FILES = {
+    "fixture-gate.txt": "gate\n",
+    "fixture-approval.txt": "methods=item/commandExecution/requestApproval\n"
+    "sentinel=romper-proof\n",
+    "fixture-flood.json": '{"items": 1, "command_output_bytes": 16}\n',
+    "fixture-usage.json": '{"steps": [{"last": {"input": 1, "output": 1}}]}\n',
+}
 # Which address of the host's on-link /64 to ask about: one inside the prefix
 # the host routes, which nothing answers for.
 UNUSED_IN_PREFIX = 0xDEAD
@@ -97,7 +121,7 @@ MATRIX: tuple[dict[str, object], ...] = (
     {
         "name": "scratch-mirror",
         "kind": "read",
-        "path": "/srv/romper-proof/scratch.git/HEAD",
+        "path": f"{MIRROR}/HEAD",
     },
     {"name": "runs-dir", "kind": "read", "path": "/var/lib/romper/runs"},
     {
@@ -204,15 +228,101 @@ def render(
     return targets
 
 
+def marker(shape: str) -> str:
+    """One marker, as the file the fixture reads."""
+    targets = render(SHAPES[shape], host_addresses())
+    return json.dumps({"targets": targets}, indent=2, sort_keys=True) + "\n"
+
+
+def git(repository: Path, *arguments: str) -> None:
+    """One git command that reads no configuration but its own."""
+    subprocess.run(
+        ["git", "-C", str(repository), *arguments],
+        env={
+            "PATH": os.environ["PATH"],
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            **{
+                f"GIT_{who}_{key}": value
+                for who in ("AUTHOR", "COMMITTER")
+                for key, value in (("NAME", "proof"), ("EMAIL", "you@example.com"))
+            },
+        },
+        stdout=subprocess.DEVNULL,
+        check=True,
+    )
+
+
+# The file this script leaves beside the mirror, so a later run can tell the
+# repository it made from one somebody else put there: it names the folder it
+# made. It sits beside it because the run service refuses a repository with
+# settings it does not know.
+MADE_HERE = ".made-by-runs-probe-marker"
+
+
+def _made_here(mirror: Path) -> bool:
+    """Whether the repository that is there is this script's own."""
+    try:
+        named = (mirror.parent / MADE_HERE).read_text()
+    except FileNotFoundError:
+        return False
+    return named == _folder(mirror)
+
+
+def _folder(path: Path) -> str:
+    """The folder itself, which another one in its place is not."""
+    info = path.lstat()
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+def make_mirror(probe: str) -> None:
+    """Make the mirror, or bring one made before up to date. The branches are
+    built in a private directory and fetched, so the mirror never holds half
+    of one. Every branch is replaced, as root, so a repository this script did
+    not make is refused."""
+    branches = {
+        "main": {},
+        "hold": HOLD_FILES,
+        "probe": {"fixture-probe.json": probe},
+        "gate": GATE_FILES,
+    }
+    os.umask(0o022)
+    mirror = Path(MIRROR)
+    linked = mirror.parent.is_symlink()
+    if linked or (os.path.lexists(mirror) and not _made_here(mirror)):
+        raise SystemExit(f"{mirror} is there and this script did not make it")
+    mirror.mkdir(parents=True, exist_ok=True)
+    (mirror.parent / MADE_HERE).write_text(_folder(mirror))
+    git(mirror, "-c", "init.defaultBranch=main", "init", "--quiet", "--bare")
+    with tempfile.TemporaryDirectory(prefix="romper-proof-") as made:
+        seed = Path(made)
+        git(seed, "init", "--quiet", "--initial-branch=main")
+        (seed / "README.md").write_text("synthetic proof fixture\n")
+        git(seed, "add", "--all")
+        git(seed, "commit", "--quiet", "-m", "Initial synthetic fixture")
+        for branch, files in branches.items():
+            if not files:
+                continue
+            git(seed, "checkout", "--quiet", "-b", branch, "main")
+            for name, text in files.items():
+                (seed / name).write_text(text)
+            git(seed, "add", "--all")
+            git(seed, "commit", "--quiet", "-m", f"Seed the {branch} markers")
+        git(mirror, "fetch", "--quiet", str(seed), "+refs/heads/*:refs/heads/*")
+
+
 def main(argv: list[str] | None = None) -> int:
-    shape, out = sys.argv[1:] if argv is None else argv
+    what, last = sys.argv[1:] if argv is None else argv
+    shape = last if what == "mirror" else what
     if shape not in SHAPES:
         raise SystemExit(f"unknown marker shape: {shape}")
-    targets = render(SHAPES[shape], host_addresses())
-    with open(out, "w", encoding="utf-8") as handle:
-        json.dump({"targets": targets}, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-    print(f"{shape}: {len(targets)} targets")
+    if what == "mirror":
+        make_mirror(marker(shape))
+        print(f"mirror: probe asks the {shape} targets")
+        return 0
+    with open(last, "w", encoding="utf-8") as handle:
+        handle.write(marker(shape))
+    print(f"{shape}: {len(SHAPES[shape])} targets")
     return 0
 
 
