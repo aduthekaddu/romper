@@ -1275,6 +1275,7 @@ class FakeUninstallHost:
         self.setups = 0
         self.published = 0
         self.fails = set(fails)
+        self.way_back = "run ./setup HOST"
         self.entries = {}
         for group in ("GONE", "KEPT", "RESTORED"):
             for entry in getattr(runs_smoke, group):
@@ -1756,12 +1757,17 @@ def test_the_uninstall_drive_needs_the_saved_expected_file(
     assert "reuse_expected=1" in stopped and host.order == []
 
 
-@pytest.mark.parametrize("fails", ["uninstall", "second uninstall"])
-def test_a_failed_uninstall_is_still_followed_by_the_setup(uninstall_drive, fails):
+@pytest.mark.parametrize("fails", ["uninstall", "second uninstall", "a fault"])
+def test_a_failed_uninstall_is_still_followed_by_the_setup(
+    uninstall_drive, monkeypatch, fails
+):
     """The host is somebody's desktop. Whatever stops the phase after the
-    first uninstall began, the setup runs and its readings are taken."""
+    first uninstall began, a fault of this driver included, the setup runs and
+    its readings are taken."""
     import runs_smoke
 
+    if fails == "a fault":
+        monkeypatch.setattr(runs_smoke, "_judge_gone", lambda *args: {}["no such key"])
     host = FakeUninstallDrive(fails={fails})
 
     report, stopped = uninstall_drive(host)

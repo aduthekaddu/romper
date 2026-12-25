@@ -37,6 +37,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -489,6 +490,15 @@ class Host:
         """Run Python as root with the installed romper importable."""
         return self.command(["sudo", "-n", PYTHON, "-c", dedent(source), *args])
 
+    @property
+    def way_back(self) -> str:
+        """What the operator runs to bring romper back, then or later."""
+        return (
+            f"run ./setup {self.remote.host if self.remote else 'HOST'} from this "
+            "checkout, then `sudo romper mcp publish` on the host, and revoke the "
+            "token whose name starts with proof-"
+        )
+
     def uninstall(self) -> str:
         """Take romper off the host and answer the command that did it.
 
@@ -775,6 +785,30 @@ def wait_for(remote: Remote, run_id: str, states: frozenset[str]) -> object:
         if time.monotonic() > deadline:
             raise ProofError(f"Run did not reach {sorted(states)}")
         time.sleep(1)
+
+
+def stop_all(remote: Remote, run_ids: Iterable[str]) -> None:
+    """Stop each run as far as the service still answers, so one request that
+    fails keeps no run after it alive and hides no verdict."""
+    for run_id in run_ids:
+        with contextlib.suppress(httpx.HTTPError):
+            remote.call("stop", {"run_id": run_id})
+
+
+def only_ours(host: Host, mine: Iterable[str] = ()) -> None:
+    """Refuse to stop the run service while it has a run this drive did not
+    start: that interrupts every run it has. A client can still start one
+    after this read, which only the operator can prevent (#105)."""
+    theirs = [
+        run
+        for run in host.cli("run", "list")["runs"]
+        if run["state"] not in SETTLED_RUN_STATES and run["run_id"] not in set(mine)
+    ]
+    if theirs:
+        raise ProofError(
+            f"{len(theirs)} active runs of another client would be interrupted; "
+            "let them finish first"
+        )
 
 
 def lifecycle(remote: Remote) -> tuple[str, dict[str, Answer]]:
@@ -1085,8 +1119,7 @@ def concurrency_phase(rest: Remote, cli: Remote, host: Host, report: Report) -> 
             f"{len(units)} scopes active",
         )
     finally:
-        for run_id in run_ids:
-            rest.call("stop", {"run_id": run_id})
+        stop_all(rest, run_ids)
 
 
 @dataclass(frozen=True)
@@ -1358,6 +1391,22 @@ def _survived(what: str, before: bool, after: bool) -> tuple[Verdict, str]:
     return Verdict.PASS, f"{what} is still there after the restart"
 
 
+def resumes(remote: Remote, host: Host, run_id: str) -> tuple[bool, str]:
+    """Whether an interrupted run takes one more turn and completes it. The
+    service answers a resume before it checks the worktree, so its answer
+    alone says only that the turn was queued."""
+    answer = remote.call("resume", {"run_id": run_id, "prompt": PROMPT})
+    if not answer.ok:
+        return False, f"its resume answered {_said(answer)}"
+    run = wait_for(remote, run_id, SETTLED_RUN_STATES | {"running"})
+    if run["state"] == "running":
+        release(host, run_id)
+        run = wait_for(remote, run_id, SETTLED_RUN_STATES)
+    whole = run["state"] == "completed" and run.get("snapshot_status") == "verified"
+    said = f"its resumed turn settled {run['state']} {run.get('snapshot_status')}"
+    return whole, said
+
+
 def restart_phase(rest: Remote, host: Host, report: Report) -> None:
     """A service restart with two runs active. Both settle interrupted and
     resumable on a verified snapshot, no run scope is left, a scope romper
@@ -1383,6 +1432,7 @@ def restart_phase(rest: Remote, host: Host, report: Report) -> None:
         for run_id in run_ids:
             wait_for(rest, run_id, frozenset({"running"}))
         before = active(unrelated), display()
+        only_ours(host, run_ids)
         if host.attempt(["sudo", "-n", "systemctl", "restart", SERVICE])[0]:
             raise ProofError("The service restart failed")
         _until(lambda: active(SERVICE), bool)
@@ -1405,18 +1455,14 @@ def restart_phase(rest: Remote, host: Host, report: Report) -> None:
             *_survived("a scope romper never recorded", before[0], after[0]),
         )
         report.add("restart desktop display", *_survived(":77", before[1], after[1]))
-        resumed = [
-            rest.call("resume", {"run_id": run_id, "prompt": PROMPT}).ok
-            for run_id in run_ids
-        ]
+        resumed = [resumes(rest, host, run_id)[0] for run_id in run_ids]
         report.add(
             "restart resume",
             Verdict.PASS if all(resumed) else Verdict.FAIL,
-            f"{sum(resumed)} of {len(run_ids)} resumed",
+            f"{sum(resumed)} of {len(run_ids)} completed a resumed turn",
         )
     finally:
-        for run_id in run_ids:
-            rest.call("stop", {"run_id": run_id})
+        stop_all(rest, run_ids)
         host.attempt(["sudo", "-n", "systemctl", "stop", unrelated])
 
 
@@ -2210,12 +2256,20 @@ def _unchanged(
     before: Mapping[str, str],
     now: Mapping[str, str],
 ) -> None:
-    moved = sorted(e.name for e in entries if now[e.name] != before[e.name])
+    moved = sorted(
+        entry.name
+        for entry in entries
+        if now[entry.name] == UNREAD or now[entry.name] != before[entry.name]
+    )
     report.add(
         name,
         Verdict.FAIL if moved else Verdict.PASS,
         f"{len(moved)} readings moved" + (f": {', '.join(moved)}" if moved else ""),
     )
+
+
+def _reason(error: BaseException) -> str:
+    return str(error) if isinstance(error, ProofError) else type(error).__name__
 
 
 def uninstall_phase(host: Host, before: Mapping[str, str], report: Report) -> None:
@@ -2229,12 +2283,15 @@ def uninstall_phase(host: Host, before: Mapping[str, str], report: Report) -> No
     the phase refuses before it changes the host. It refuses as well when a
     thing the reinstall must bring back does not read right now, with romper
     installed: that readback could never pass.
+
+    From the first uninstall on, whatever goes wrong is followed by the setup:
+    the host is somebody's desktop, and a missing verdict costs less than it.
     """
     blank = sorted(
         entry.name
-        for entry in KEPT + RESTORED
-        if entry.want in (SAME, STILL)
-        and before.get(entry.name, ABSENT) in (ABSENT, UNREAD)
+        for entry in GONE + KEPT + RESTORED
+        if before.get(entry.name, UNREAD) == UNREAD
+        or (entry.want in (SAME, STILL) and before[entry.name] == ABSENT)
     )
     if blank:
         raise ProofError(
@@ -2243,27 +2300,40 @@ def uninstall_phase(host: Host, before: Mapping[str, str], report: Report) -> No
     unread = sorted(
         entry.name
         for entry in RESTORED
-        if entry.want != SAME and before.get(entry.name, ABSENT) != entry.want
+        if entry.want != SAME and before[entry.name] != entry.want
     )
     if unread:
         raise ProofError(
             "installed, and yet it does not read as installed: " + ", ".join(unread)
         )
-    # `romper apps expected` needs the installed CLI, which this phase takes
-    # away, so the session must already hold the saved file (section 4).
-    if os.environ.get("reuse_expected") != "1":
-        raise ProofError(
-            "the host session must set reuse_expected=1 before the uninstall"
+    print(f"The uninstall starts. If this stops: {host.way_back}", file=sys.stderr)
+    settled: dict[str, str] = {}
+    try:
+        report.add("uninstall command", Verdict.PASS, host.uninstall())
+        settled = readings(host, GONE + KEPT)
+        _judge_gone(report, "uninstall", before, settled)
+        _judge_kept(
+            report, "uninstall", KEPT, _wanted(KEPT, before, {}), settled, before
         )
-    report.add("uninstall command", Verdict.PASS, host.uninstall())
-    settled = readings(host, GONE + KEPT)
-    _judge_gone(report, "uninstall", before, settled)
-    _judge_kept(report, "uninstall", KEPT, _wanted(KEPT, before, {}), settled, before)
-    report.add("second uninstall command", Verdict.PASS, host.uninstall())
-    _unchanged(
-        report, "second uninstall", GONE + KEPT, settled, readings(host, GONE + KEPT)
-    )
-    report.add("setup command", Verdict.PASS, host.setup())
+        report.add("second uninstall command", Verdict.PASS, host.uninstall())
+        again = readings(host, GONE + KEPT)
+        _unchanged(report, "second uninstall", GONE + KEPT, settled, again)
+    except Exception as error:
+        said = f"stopped: {_reason(error)}; the setup ran next"
+        report.add("uninstall", Verdict.FAIL, said)
+    try:
+        report.add("setup command", Verdict.PASS, host.setup())
+    except FAILURES as error:
+        raise ProofError(
+            f"the setup failed ({_reason(error)}), and romper may be off this "
+            f"host: {host.way_back}"
+        ) from error
+    if str(MCP_PUBLISHED_PORT) in before["serve entries"].split():
+        # Setup publishes the run service and leaves this one to its command.
+        code, _ = host.attempt(list(root(ROMPER, "mcp", "publish")))
+        report.add(
+            "mcp publish", Verdict.FAIL if code else Verdict.PASS, f"exit {code}"
+        )
     back = readings(host, KEPT + RESTORED)
     _judge_kept(
         report,
@@ -2299,7 +2369,66 @@ def _left_resumable(run: Mapping[str, object]) -> bool:
     )
 
 
-def resumes_after_reinstall(remote: Remote, run_id: str, report: Report) -> None:
+def finished_recording(remote: Remote) -> Mapping[str, object]:
+    """The newest finished recording a completed run left. Its run is the one
+    whose history is read through the service on both sides."""
+    for run in _body(remote.call("list", {}))["runs"]:
+        if run["state"] == "completed":
+            fields = {"run_id": run["run_id"]}
+            for held in _body(remote.call("artifacts", fields))["artifacts"]:
+                if held["state"] == artifacts.STATE_COMPLETE:
+                    return held
+    raise ProofError(
+        f"no completed run of {REPO} has a finished recording: run this drive "
+        "without --uninstall-reinstall first"
+    )
+
+
+def history(remote: Rest, recording: Mapping[str, object]) -> dict[str, str]:
+    """What the service says of one completed run: its revision, tree and
+    state, its events, its diff, and the bytes of its recording. A digest of
+    each, so no content reaches the report."""
+    fields = {"run_id": recording["run_id"]}
+    run = _body(remote.call("get", fields))
+    named = {**fields, "artifact_id": recording["artifact_id"]}
+    fetched = _body(remote.route(ARTIFACT_ROUTE, named))["sha256"]
+    if fetched != recording["sha256"]:
+        raise ProofError("a recording's bytes are not the ones its listing names")
+    page = _body(remote.call("events", {**fields, "after_seq": 0, "limit": 1000}))
+    said = {
+        "run": [run["state"], run["revision_sha"], run["tree_sha"]],
+        "events": page["events"],
+        "diff": _body(remote.call("diff", fields)),
+        "recording": fetched,
+    }
+    return {
+        name: hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+        for name, value in said.items()
+    }
+
+
+def surviving_history(
+    remote: Rest,
+    recording: Mapping[str, object],
+    before: Mapping[str, str],
+    report: Report,
+) -> None:
+    now = history(remote, recording)
+    moved = sorted(name for name in before if now[name] != before[name])
+    report.add(
+        "surviving history",
+        Verdict.FAIL if moved else Verdict.PASS,
+        f"a run completed before the uninstall reads differently: {', '.join(moved)}"
+        if moved
+        else "the reinstalled service answers the same "
+        + ", ".join(before)
+        + " for a run completed before the uninstall",
+    )
+
+
+def resumes_after_reinstall(
+    remote: Remote, host: Host, run_id: str, report: Report
+) -> None:
     """The run the uninstall found active settled interrupted, and resumes on
     the worktree and the snapshot that survived it."""
     run = _body(remote.call("get", {"run_id": run_id}))
@@ -2307,11 +2436,11 @@ def resumes_after_reinstall(remote: Remote, run_id: str, report: Report) -> None
     if not _left_resumable(run):
         report.add("surviving resume", Verdict.FAIL, said)
         return
-    answer = remote.call("resume", {"run_id": run_id, "prompt": PROMPT})
+    whole, then = resumes(remote, host, run_id)
     report.add(
         "surviving resume",
-        Verdict.PASS if answer.ok else Verdict.FAIL,
-        f"{said}, and its resume answered {_said(answer)}",
+        Verdict.PASS if whole else Verdict.FAIL,
+        f"{said}, and {then}",
     )
 
 
@@ -2450,13 +2579,45 @@ def credential_phase(host: Host, rest: Remote, report: Report) -> None:
     )
 
 
+# The tokens the host still accepts whose name starts with one text, out of
+# both of its stores.
+LIVE_TOKENS = """
+import json, sys
+from romper.mcp.tokens import Tokens
+from romper.runs.layout import RunsLayout
+from romper.runs.tokens import RunsTokens
+names = [grant.name for grant in RunsTokens(RunsLayout.host().tokens_dir).grants()]
+names += Tokens().names()
+print(json.dumps(sorted(name for name in names if name.startswith(sys.argv[1]))))
+"""
+
+
+def revoke_all(host: Host, revokes: list[list[str]], prefix: str, report: Report):
+    """Make each revoke on its own, so one that hangs keeps no other token
+    live, and hold the result to what the host's own records still accept."""
+    for argv in revokes:
+        with contextlib.suppress(*FAILURES):
+            host.attempt(argv)
+    try:
+        live = json.loads(host.python(LIVE_TOKENS, prefix))
+    except FAILURES:
+        verdict = Verdict.FAIL
+        said = f"the host did not say which tokens named {prefix} it still accepts"
+    else:
+        verdict = Verdict.FAIL if live else Verdict.PASS
+        said = f"{len(revokes) - len(live)} of {len(revokes)} proof tokens revoked"
+        said += f", still accepted: {', '.join(live)}" if live else ""
+    report.add("cleanup tokens", verdict, said)
+
+
 # How romper's firewall table names the egress plan it was made from.
 PLAN_COMMENT = "romper-egress-plan sha256:"
 
 
 def isolation_phase(host: Host, report: Report) -> None:
-    """The way out this host's settings plan for a worker is the one the
-    kernel enforces: the loaded table names the plan's own digest."""
+    """The firewall table the kernel holds was made from the way out this
+    host's settings plan for a worker: it names the plan's own digest. What
+    the rules stop and let through is `tests/runs_host_proof.py --egress`."""
     plan = json.loads(host.command(["sudo", "-n", ROMPER, "run", "egress-plan"]))
     table = ["sudo", "-n", "nft", "-j", "list", "table", "inet", "romper"]
     loaded = [
@@ -2468,9 +2629,9 @@ def isolation_phase(host: Host, report: Report) -> None:
     report.add(
         "isolation plan",
         Verdict.PASS if same else Verdict.FAIL,
-        "the loaded firewall "
-        + ("enforces" if same else "does not enforce")
-        + " the plan `run egress-plan` prints",
+        "the loaded firewall table names "
+        + ("the plan" if same else "a plan other than the one")
+        + " `run egress-plan` prints",
     )
 
 
@@ -2483,6 +2644,14 @@ def webhook_phase(host: Host, now: Mapping, before: Mapping, report: Report) -> 
             "webhooks",
             Verdict.BLOCKED,
             f"receiver configured {now['configured']}, signing key {now['signed']}",
+        )
+        return
+    if before["pending"]:
+        # One of them arriving would count as a delivery of the drive's own.
+        report.add(
+            "webhooks",
+            Verdict.INCONCLUSIVE,
+            f"{before['pending']} deliveries waited already when the drive began",
         )
         return
     now = _until(
@@ -2519,7 +2688,9 @@ def idempotency_phase(rest: Remote, report: Report) -> None:
     changed = rest.call("create", {**fields, "prompt": PROMPT + " changed"})
     run_id = _body(first)["run_id"]
     try:
-        replayed = again.ok and again.body == {**first.body, "replayed": True}
+        # The run goes on between the two, so its state is not compared.
+        replayed = again.ok and again.body["replayed"] is True
+        replayed = replayed and again.body["run_id"] == run_id
         report.add(
             "idempotency replay",
             Verdict.PASS if replayed and not first.body["replayed"] else Verdict.FAIL,
@@ -2541,8 +2712,7 @@ def _phase(report: Report, name: str, work: Callable[[], object]) -> None:
     try:
         work()
     except FAILURES as error:
-        reason = str(error) if isinstance(error, ProofError) else type(error).__name__
-        report.add(name, Verdict.FAIL, f"stopped: {reason}")
+        report.add(name, Verdict.FAIL, f"stopped: {_reason(error)}")
 
 
 def drive(host: Host, out: Path, report: Report) -> None:
@@ -2649,31 +2819,31 @@ def drive(host: Host, out: Path, report: Report) -> None:
             )
     finally:
         bearers.clear()
-        # The revoked token is already gone, so only its revoke may fail.
-        left = [
-            argv[-1]
-            for argv in minted
-            if host.attempt(argv)[0] and not argv[-1].endswith("-revoked")
-        ]
-        report.add(
-            "cleanup tokens",
-            Verdict.FAIL if left else Verdict.PASS,
-            f"{len(minted) - len(left)} of {len(minted)} proof tokens revoked",
-        )
+        revoke_all(host, minted, prefix, report)
     coverage(host.calls, report)
 
 
 def uninstall_drive(host: Host, out: Path, report: Report) -> None:
-    """Section 4's phase, and the two readbacks that need a bearer and a run
-    from before the uninstall.
+    """Section 4's phase, and the readbacks that need a bearer and a run from
+    before the uninstall.
 
-    The bearer is minted first, so what reads the runs after the reinstall is
-    a token the uninstall could have taken and did not, and it is revoked
-    however the phase ends. The run is running when the phase starts: the
+    Everything that can refuse does so first. The setup is one of those: it is
+    the way back, so it has to work on this host, from this checkout, today.
+    Then the bearer is minted, so what reads the runs after the reinstall is a
+    token the uninstall could have taken and did not, and it is revoked
+    however the phase ends. One run is running when the phase starts: the
     uninstall stops the daemon under it, which must settle it resumable and
     leave no worker behind.
     """
     needs_fixture(host)
+    # `romper apps expected` needs the installed CLI, which this phase takes
+    # away, so the session must already hold the saved file (section 4).
+    if os.environ.get("reuse_expected") != "1":
+        raise ProofError(
+            "the host session must set reuse_expected=1 before the uninstall"
+        )
+    only_ours(host)
+    report.add("setup before the uninstall", Verdict.PASS, host.setup())
     name = f"proof-{uuid.uuid4().hex[:8]}-survivor"
     revoke = ["sudo", "-n", ROMPER, "run", "token", "revoke", name]
     try:
@@ -2682,30 +2852,32 @@ def uninstall_drive(host: Host, out: Path, report: Report) -> None:
         url = json.loads(host.python(URL))["url"]
         with httpx.Client(base_url=url, timeout=60, trust_env=False) as http:
             remote = Rest(http, f"Bearer {bearer}", host.calls)
+            recording = finished_recording(remote)
+            told = history(remote, recording)
             fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT}
             run_id = str(_body(remote.call("create", fields))["run_id"])
             try:
                 wait_for(remote, run_id, frozenset({"running"}))
-                uninstall_phase(host, pre_uninstall(host), report)
+                before = pre_uninstall(host)
+                only_ours(host, [run_id])
+                uninstall_phase(host, before, report)
                 _phase(
                     report, "surviving token", lambda: surviving_token(remote, report)
                 )
                 _phase(
                     report,
+                    "surviving history",
+                    lambda: surviving_history(remote, recording, told, report),
+                )
+                _phase(
+                    report,
                     "surviving resume",
-                    lambda: resumes_after_reinstall(remote, run_id, report),
+                    lambda: resumes_after_reinstall(remote, host, run_id, report),
                 )
             finally:
-                # Best effort: with romper gone there is nothing to stop.
-                with contextlib.suppress(httpx.HTTPError):
-                    remote.call("stop", {"run_id": run_id})
+                stop_all(remote, [run_id])
     finally:
-        left = host.attempt(revoke)[0]
-        report.add(
-            "cleanup tokens",
-            Verdict.FAIL if left else Verdict.PASS,
-            f"the proof token minted before the uninstall {'stayed' if left else 'was revoked'}",
-        )
+        revoke_all(host, [revoke], name, report)
 
 
 def main() -> int:
@@ -2724,14 +2896,16 @@ def main() -> int:
         "the desktop for minutes, so the operator asks for it by name.",
     )
     parser.add_argument(
-        "--out", type=Path, required=True, help="private evidence directory"
+        "--out", type=Path, required=True, help="new private evidence directory"
     )
     args = parser.parse_args()
     if args.local == (args.host is not None):
         parser.error("name a host or pass --local, not both")
     os.umask(0o077)
-    args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
-    args.out.chmod(0o700)
+    try:
+        args.out.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        parser.error("--out names a directory that exists: every drive takes a new one")
     report = Report()
     phase = uninstall_drive if args.uninstall_reinstall else drive
     try:
@@ -2745,9 +2919,10 @@ def main() -> int:
         details = args.out / "failure-details.json"
         details.write_text(json.dumps(failure_details(error)))
         details.chmod(0o600)
-        reason = str(error) if isinstance(error, ProofError) else type(error).__name__
         report.add(
-            "drive", Verdict.FAIL, f"stopped: {reason}; live runs proof incomplete"
+            "drive",
+            Verdict.FAIL,
+            f"stopped: {_reason(error)}; live runs proof incomplete",
         )
     return report.write(args.out)
 
