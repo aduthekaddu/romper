@@ -491,14 +491,18 @@ def test_an_account_can_be_corrected_as_it_is_typed(tmp_path: Path, typed: str) 
     assert restored
 
 
-def test_an_account_pasted_on_several_lines_is_read_to_its_end(tmp_path: Path) -> None:
+@pytest.mark.parametrize("before", ["", "\n  \n"])
+def test_an_account_pasted_on_several_lines_is_read_to_its_end(
+    tmp_path: Path, before: str
+) -> None:
     """The prompt ended at the first line. The rest of a sign-in file laid out
     on several, its tokens with it, went to the shell and the screen (3E-TT-5)."""
     root = _claude_account_root(tmp_path)
-    login = {"oauth": {"token": SYNTHETIC_KEY, "padding": "x" * 5000}, "scopes": ["a"]}
+    oauth = {"token": SYNTHETIC_KEY, "padding": "x" * 5000}
+    login = {"note": '}] is "closed\\', "oauth": oauth, "scopes": ["a"]}
 
     stored, echoed, restored = _type_credential(
-        root, "set", "claude", "--json", typed=json.dumps(login, indent=2)
+        root, "set", "claude", "--json", typed=before + json.dumps(login, indent=2)
     )
 
     assert SYNTHETIC_KEY.encode() not in echoed
@@ -519,6 +523,21 @@ def test_an_account_piped_on_several_lines_is_read_to_its_end(tmp_path: Path) ->
     assert _payload(stored) == {"agent": "claude", "credential": "account"}
     [path] = _secrets_dir(root).glob("claude*")
     assert json.loads(path.read_text("utf-8"))["auth"] == login
+
+
+@pytest.mark.parametrize("typed", ['{"token": "right",}', "no object"])
+def test_an_account_no_further_line_can_repair_is_refused_at_once(
+    tmp_path: Path, typed: str
+) -> None:
+    root = _claude_account_root(tmp_path)
+
+    refused, _echoed, restored = _type_credential(
+        root, "set", "claude", "--json", typed=typed
+    )
+
+    assert _payload(refused)["error"] == "invalid_credential"
+    assert not list(_secrets_dir(root).glob("claude*"))
+    assert restored
 
 
 @pytest.mark.parametrize("typed", ["", '{"token": "unfinished",\n'])
