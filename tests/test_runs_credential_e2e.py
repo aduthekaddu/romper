@@ -370,15 +370,14 @@ def _type_credential(
                 assert char, f"the command ended before its prompt: {shown}"
                 shown += char
             os.set_blocking(master, False)
-            rest = memoryview(f"{typed}{end}".encode())
-            while rest and proc.poll() is None:
-                try:
-                    rest = rest[os.write(master, rest[:512]) :]
-                except BlockingIOError:
-                    time.sleep(0.01)
-            if later:
-                time.sleep(pause)
-                os.write(master, later.encode())
+            for wait, text in ((0, f"{typed}{end}"), (pause, later)):
+                time.sleep(wait if text else 0)
+                rest = memoryview(text.encode())
+                while rest and proc.poll() is None:
+                    try:
+                        rest = rest[os.write(master, rest[:512]) :]
+                    except BlockingIOError:
+                        time.sleep(0.01)
             stdout, stderr = proc.communicate()
             watchdog.cancel()
         restored = termios.tcgetattr(slave) == found
@@ -514,8 +513,15 @@ def test_an_account_pasted_on_several_lines_is_read_to_its_end(
     oauth = {"token": SYNTHETIC_KEY, "padding": "x" * 5000}
     login = {"note": '}] is "closed\\', "oauth": oauth, "scopes": ["a"]}
 
+    first, mark, rest = json.dumps(login, indent=2).partition('"oauth"')
+
     stored, echoed, restored = _type_credential(
-        root, "set", "claude", "--json", typed=before + json.dumps(login, indent=2)
+        root,
+        *("set", "claude", "--json"),
+        typed=before + first,
+        end="",
+        later=f"{mark}{rest}\n",
+        pause=1.0,
     )
 
     assert SYNTHETIC_KEY.encode() not in echoed
@@ -645,6 +651,20 @@ def test_ctrl_d_ends_the_account_prompt(tmp_path: Path, typed: str) -> None:
 
     assert _payload(refused)["error"] == "invalid_credential"
     assert not list(_secrets_dir(root).glob("claude*"))
+    assert restored
+
+
+def test_a_command_typed_after_ctrl_d_is_not_the_credential(tmp_path: Path) -> None:
+    """What followed the end of the input was taken for the rest of a paste, so
+    the operator's next command took the place of the stored key (3E-TT-11)."""
+    root = _credential_root(tmp_path)
+
+    refused, _echoed, restored = _type_credential(
+        root, "set", "codex", "--json", typed="", end="\x04", later="ls\n"
+    )
+
+    assert _payload(refused)["error"] == "invalid_credential"
+    assert not list(_secrets_dir(root).glob("codex*"))
     assert restored
 
 
