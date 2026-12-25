@@ -1534,7 +1534,8 @@ print("turns %d events %d artifacts %d" % tuple(counts))
 )
 # The run left active on purpose. Stopping the daemon is the only shutdown
 # path 3B's invariant 5 has never been proven against, so after the uninstall
-# no run is still live and every run it settled carries a verified snapshot.
+# no run is still live and every run it settled carries a verified snapshot. A
+# run stopped while it was queued never started, so it has none to verify.
 STORE_SETTLED = (
     _STORE
     + """
@@ -1544,6 +1545,7 @@ live = rows(
 unverified = rows(
     sys.argv[1],
     "SELECT COUNT(*) FROM runs WHERE state IN ('interrupted', 'stopped')"
+    " AND started_at IS NOT NULL"
     " AND (snapshot_status IS NULL OR snapshot_status != 'verified')",
 )[0][0]
 print("live %d unverified %d" % (live, unverified))
@@ -2231,6 +2233,15 @@ def mint(host: Host, name: str, scopes_: frozenset[str], repo: str) -> str:
     return host.python(MINT, name, ",".join(sorted(scopes_)), repo).decode()
 
 
+def needs_fixture(host: Host) -> None:
+    """Refuse a host where the drive's agent has its own worker. Every run
+    here is meant for romper's fixture: a real agent would neither hold at the
+    gate nor work for free."""
+    [listed] = [a for a in host.cli("run", "agents")["agents"] if a["agent"] == AGENT]
+    if listed["worker"] != "fixture":
+        raise ProofError(f"{AGENT} runs its own worker here; put it on the fixture")
+
+
 def service_phase(host: Host, url: str, report: Report) -> None:
     """The unit is active, and the endpoint `run serve status` says romper
     published is the address this drive calls."""
@@ -2392,6 +2403,7 @@ def drive(host: Host, out: Path, report: Report) -> None:
     """Mint the proof tokens, run each phase over the tailnet, and revoke
     every token the drive made. A surface the table names and no phase
     reached leaves the proof INCONCLUSIVE, never PASS."""
+    needs_fixture(host)
     prefix = f"proof-{uuid.uuid4().hex[:8]}"
     minted: list[list[str]] = []
     bearers: dict[str, str] = {}
@@ -2515,6 +2527,7 @@ def uninstall_drive(host: Host, out: Path, report: Report) -> None:
     uninstall stops the daemon under it, which must settle it resumable and
     leave no worker behind.
     """
+    needs_fixture(host)
     name = f"proof-{uuid.uuid4().hex[:8]}-survivor"
     revoke = ["sudo", "-n", ROMPER, "run", "token", "revoke", name]
     try:
