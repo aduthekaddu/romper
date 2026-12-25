@@ -15,12 +15,15 @@ import stat
 import subprocess
 import sys
 import termios
+import threading
 import time
 from pathlib import Path
 
 import pytest
 from test_runs_core_e2e import _romper_executable
 from test_runs_host_layout import _host_root, _mkdir
+
+from romper.runs.credentials import MAX_KEY_LENGTH
 
 CLI_TIMEOUT_SECONDS = 30
 HARDEN_TIMEOUT_SECONDS = 20
@@ -349,6 +352,9 @@ def _type_credential(
             stderr=subprocess.PIPE,
             text=True,
         ) as proc:
+            # Whatever the command does, the test ends.
+            watchdog = threading.Timer(CLI_TIMEOUT_SECONDS, proc.kill)
+            watchdog.start()
             assert proc.stderr is not None
             shown = ""
             while not shown.endswith("(not shown): "):
@@ -357,18 +363,13 @@ def _type_credential(
                 shown += char
             os.set_blocking(master, False)
             rest = memoryview(f"{typed}{end}".encode())
-            deadline = time.monotonic() + CLI_TIMEOUT_SECONDS
             while rest and proc.poll() is None:
-                assert time.monotonic() < deadline, "the prompt stopped reading"
                 try:
                     rest = rest[os.write(master, rest[:512]) :]
                 except BlockingIOError:
                     time.sleep(0.01)
-            try:
-                stdout, stderr = proc.communicate(timeout=CLI_TIMEOUT_SECONDS)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                raise
+            stdout, stderr = proc.communicate()
+            watchdog.cancel()
         restored = termios.tcgetattr(slave) == found
         try:
             echoed = os.read(master, 65536)
@@ -379,6 +380,60 @@ def _type_credential(
         os.close(slave)
     result = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
     return result, echoed, restored
+
+
+def test_an_api_key_as_long_as_the_limit_is_stored_whole(tmp_path: Path) -> None:
+    """The limit is 4,096 characters, and the terminal kept 4,095 of them and
+    dropped the last without a word (3E-TT-3)."""
+    root = _credential_root(tmp_path)
+    key = SYNTHETIC_KEY.ljust(MAX_KEY_LENGTH, "x")
+
+    stored, echoed, restored = _type_credential(
+        root, "set", "codex", "--json", typed=key
+    )
+
+    assert _payload(stored) == {"agent": "codex", "credential": "api_key"}
+    [path] = _secrets_dir(root).glob("codex*")
+    assert json.loads(path.read_text("utf-8"))["key"] == key
+    assert SYNTHETIC_KEY.encode() not in echoed
+    assert restored
+
+
+def test_an_api_key_past_the_limit_is_refused_and_not_cut(tmp_path: Path) -> None:
+    root = _credential_root(tmp_path)
+
+    refused, _echoed, restored = _type_credential(
+        root, "set", "codex", "--json", typed="x" * (MAX_KEY_LENGTH + 1)
+    )
+
+    assert _payload(refused)["error"] == "invalid_credential"
+    assert not list(_secrets_dir(root).glob("codex*"))
+    assert restored
+
+
+def test_a_prompt_that_cannot_be_shown_leaves_the_terminal_as_it_was(
+    tmp_path: Path,
+) -> None:
+    """The terminal was made quiet before the prompt was written, and a prompt
+    that could not be written left it so (3E-TT-2)."""
+    root = _credential_root(tmp_path)
+    master, slave = pty.openpty()
+    try:
+        found = termios.tcgetattr(slave)
+        with open("/dev/full", "w") as full:
+            result = subprocess.run(
+                _credential_command(root, "set", "codex"),
+                stdin=slave,
+                stdout=subprocess.PIPE,
+                stderr=full,
+                timeout=CLI_TIMEOUT_SECONDS,
+                check=False,
+            )
+        assert result.returncode != 0
+        assert termios.tcgetattr(slave) == found
+    finally:
+        os.close(master)
+        os.close(slave)
 
 
 def _claude_account_root(tmp_path: Path) -> Path:
