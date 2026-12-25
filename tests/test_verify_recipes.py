@@ -248,6 +248,47 @@ def test_runs_recipe_steers_an_agent_only_once_its_turn_runs(tmp_path):
     assert "'Also add a second line.'" in asked[steered]
 
 
+def test_runs_recipe_interrupts_an_agent_that_takes_no_steer(tmp_path):
+    """Its row needs one or the other, and one turn answers both that and
+    the changed file."""
+    refused = {"run steer": (1, '{"error": "steer_unsupported"}')}
+    done, asked = _adapters(tmp_path, "completed", **refused)
+
+    assert done.returncode == 0, done.stderr
+    words = [line.split("romper run ")[1].split()[0] for line in asked[1:]]
+    assert words.index("steer") < words.index("interrupt") < words.index("diff")
+    assert not any(
+        "run interrupt" in line for line in _adapters(tmp_path, "completed")[1]
+    )
+
+
+def test_runs_recipe_steers_no_run_that_never_ran(tmp_path):
+    done, asked = _adapters(tmp_path, "queued")
+
+    assert done.returncode == 0 and "FAIL runs.adapters claude" in done.stdout
+    assert not any("run steer" in line for line in asked)
+    assert "run stop r1" in asked[-1]
+
+
+def test_runs_recipe_works_on_a_host_without_ssh_to_itself(tmp_path):
+    """Its `ssh` stands in for the real one: the words joined by spaces, one
+    more shell, and the options skipped."""
+    [stand_in] = re.findall(
+        r"<<'SSH'\n(.*?)^ *SSH\n", runs_recipe(), re.DOTALL | re.MULTILINE
+    )
+    local = tmp_path / "ssh"
+    local.write_text(textwrap.dedent(stand_in))
+    local.chmod(0o700)
+
+    def said(*words):
+        return subprocess.run(
+            [local, *words], input="in", capture_output=True, text=True, check=True
+        ).stdout
+
+    assert said("HOST", "printf", "'%s|'", "'a b'", "c") == "a b|c|"
+    assert said("-o", "BatchMode=yes", "-T", "HOST", "echo 'x  y'; cat") == "x  y\nin"
+
+
 def test_runs_recipe_waits_for_an_agent_only_so_long(tmp_path):
     """An agent that never settles must not hold the host session open. One
     deadline holds for all the questions together, and each ends on its own."""

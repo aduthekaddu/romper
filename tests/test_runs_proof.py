@@ -1027,10 +1027,13 @@ def test_only_deliveries_of_the_drives_own_runs_are_counted(tmp_path):
         ({"run_id": "r2", "state": "queued", "replayed": True}, "FAIL"),
     ],
 )
-def test_a_replay_names_the_first_run_wherever_that_run_has_got_to(replay, verdict):
+def test_a_replay_names_the_first_run_wherever_that_run_has_got_to(
+    monkeypatch, replay, verdict
+):
     """The run goes on between the two requests, so its state may differ."""
     import runs_smoke
 
+    monkeypatch.setattr(runs_smoke, "one_worker", lambda *args: None)
     first = {"run_id": "r1", "state": "queued", "replayed": False}
     answers = [
         runs_smoke.Answer(201, first),
@@ -1044,9 +1047,44 @@ def test_a_replay_names_the_first_run_wherever_that_run_has_got_to(replay, verdi
             return answers.pop(0)
 
     report = runs_smoke.Report()
-    runs_smoke.idempotency_phase(Service(), report)
+    runs_smoke.idempotency_phase(Service(), CommandHost(), report)
 
     assert [check.verdict.value for check in report.checks] == [verdict, "PASS"]
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "verdict"),
+    [
+        ((), ("r1-1",), "PASS"),
+        # Another client's worker was there all the time.
+        (("old-1",), ("old-1", "r1-1"), "PASS"),
+        ((), ("r1-1", "r2-1"), "FAIL"),
+        ((), (), "FAIL"),
+    ],
+)
+def test_a_replayed_key_starts_one_worker(before, after, verdict):
+    """Two answers that name one run say nothing of what was started."""
+    import runs_smoke
+
+    class Host:
+        def attempt(self, argv):
+            assert argv[-1] == "romper-run-*.scope"
+            listed = "".join(
+                f"romper-run-{one}.scope loaded active x\n" for one in after
+            )
+            return 0, listed.encode()
+
+    class Service:
+        def call(self, step, fields):
+            assert (step, fields) == ("get", {"run_id": "r1"})
+            return runs_smoke.Answer(200, {"run_id": "r1", "state": "running"})
+
+    report = runs_smoke.Report()
+    earlier = {f"romper-run-{one}.scope" for one in before}
+
+    runs_smoke.one_worker(Service(), Host(), "r1", earlier, report)
+
+    assert [check.verdict.value for check in report.checks] == [verdict]
 
 
 def test_a_replay_that_gets_no_answer_leaves_no_run_behind():
@@ -1064,7 +1102,7 @@ def test_a_replay_that_gets_no_answer_leaves_no_run_behind():
             return runs_smoke.Answer(201, first)
 
     with pytest.raises(httpx.ReadTimeout):
-        runs_smoke.idempotency_phase(Service(), runs_smoke.Report())
+        runs_smoke.idempotency_phase(Service(), CommandHost(), runs_smoke.Report())
 
     assert asked == ["create", "create", "stop"]
 
@@ -1993,6 +2031,13 @@ def test_the_uninstall_drive_takes_nothing_away_when_it_cannot_put_it_back(
         assert "./setup" in capsys.readouterr().err
 
 
+BACKUP = """
+[backup]
+repository = "/mnt/backup"
+includes = ["projects"]
+"""
+
+
 def test_every_file_a_setup_from_nothing_downloads_is_asked_for(tmp_path, monkeypatch):
     """The installer's own lines and the settings say which, so a download
     added later is asked for too, and one this host never makes is not."""
@@ -2016,7 +2061,11 @@ def test_every_file_a_setup_from_nothing_downloads_is_asked_for(tmp_path, monkey
     scripts = "".join(p.read_text() for p in (checkout / "remote").rglob("*.sh"))
     # Selkies is a package, which an uninstall leaves.
     fetched = scripts.count('fetch "https://') - 1
-    assert fetched >= 4 and said.count("https://github.com/") == fetched
+    assert fetched >= 4 and said.count("https://github.com/") == fetched - 1
+    # The example leaves backups off, and setup then installs no restic.
+    assert "restic" not in said
+    (tmp_path / "romper.toml").write_text(settings + BACKUP)
+    assert "restic" in " ".join(runs_smoke.pinned_files())
 
 
 def test_a_file_is_the_pinned_one_only_by_its_digest(tmp_path):
