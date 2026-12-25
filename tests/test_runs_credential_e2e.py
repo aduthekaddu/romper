@@ -8,6 +8,7 @@ without that bootstrap, against the installed CLI, in
 `test_credential_requires_root_and_touches_no_host_path`.
 """
 
+import fcntl
 import json
 import os
 import pty
@@ -337,11 +338,11 @@ def test_a_credential_outlives_its_agents_table_and_can_still_be_cleared(
 
 
 def _type_credential(
-    root: Path, *args: str, typed: str, end: str = "\n"
+    root: Path, *args: str, typed: str, end: str = "\n", later: str = ""
 ) -> tuple[subprocess.CompletedProcess[str], bytes, bool]:
-    """The command at a terminal, with this line typed once its prompt shows.
-    Answers its result, what the terminal echoed, and whether the terminal was
-    left as it was found."""
+    """The command at a terminal, with this line typed once its prompt shows,
+    and the rest of a paste a moment later. Answers its result, what the
+    terminal echoed, and whether the terminal was left as it was found."""
     master, slave = pty.openpty()
     try:
         found = termios.tcgetattr(slave)
@@ -368,9 +369,14 @@ def _type_credential(
                     rest = rest[os.write(master, rest[:512]) :]
                 except BlockingIOError:
                     time.sleep(0.01)
+            if later:
+                time.sleep(0.05)
+                os.write(master, later.encode())
             stdout, stderr = proc.communicate()
             watchdog.cancel()
         restored = termios.tcgetattr(slave) == found
+        unread = fcntl.ioctl(slave, termios.FIONREAD, bytes(4))
+        assert unread == bytes(4), "a part of the paste was left for the shell"
         try:
             echoed = os.read(master, 65536)
         except BlockingIOError:
@@ -525,7 +531,27 @@ def test_an_account_piped_on_several_lines_is_read_to_its_end(tmp_path: Path) ->
     assert json.loads(path.read_text("utf-8"))["auth"] == login
 
 
-@pytest.mark.parametrize("typed", ['{"token": "right",}', "no object"])
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_the_rest_of_a_refused_paste_never_reaches_the_shell(
+    tmp_path: Path, agent: str
+) -> None:
+    """A paste the prompt refuses at its first line, here one that lost its
+    opening brace, went on arriving after echo was back (3E-TT-8)."""
+    root = _claude_account_root(tmp_path)
+
+    refused, echoed, restored = _type_credential(
+        root,
+        *("set", agent, "--json"),
+        typed='"name": "example",',
+        later=f'"token": "{SYNTHETIC_KEY}"\n}}\n',
+    )
+
+    assert _payload(refused)["error"] == "invalid_credential"
+    assert SYNTHETIC_KEY.encode() not in echoed
+    assert restored
+
+
+@pytest.mark.parametrize("typed", ['{"token": "right",}', "no object", '"quoted"'])
 def test_an_account_no_further_line_can_repair_is_refused_at_once(
     tmp_path: Path, typed: str
 ) -> None:
