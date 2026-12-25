@@ -117,12 +117,32 @@ def check_agent(agent: str) -> str:
     return agent
 
 
-def read_secret_line(prompt: str, *, editable: bool = True) -> str:
+def _read_edited_line(terminal: list[bytes]) -> str:
+    """One line from a terminal that no longer edits it: its erase key takes the
+    last character back, its kill key the whole line, and its end key ends it."""
+    erase, kill, end = (
+        terminal[key].decode("latin-1")
+        for key in (termios.VERASE, termios.VKILL, termios.VEOF)
+    )
+    line: list[str] = []
+    while (char := sys.stdin.read(1)) not in ("", end):
+        if char == erase:
+            del line[-1:]
+        elif char == kill:
+            line.clear()
+        else:
+            line.append(char)
+            if char == "\n":
+                break
+    return "".join(line)
+
+
+def read_secret_line(prompt: str, *, any_size: bool = False) -> str:
     """One line typed at the prompt with no echo. When stdin is not a terminal
     it is read as it comes.
 
-    A terminal keeps at most 4,095 characters of a line that can be edited and
-    drops the rest, so a caller whose value may be longer gives the editing up.
+    A terminal keeps at most 4,095 characters of a line it edits and drops the
+    rest, so for a value that may be longer romper does the editing itself.
     """
     if not sys.stdin.isatty():
         return sys.stdin.readline()
@@ -130,7 +150,7 @@ def read_secret_line(prompt: str, *, editable: bool = True) -> str:
     previous = termios.tcgetattr(fd)
     quiet = list(previous)
     quiet[3] &= ~termios.ECHO
-    if not editable:
+    if any_size:
         quiet[3] &= ~termios.ICANON
         quiet[6] = [*previous[6]]
         quiet[6][termios.VMIN], quiet[6][termios.VTIME] = 1, 0
@@ -139,7 +159,7 @@ def read_secret_line(prompt: str, *, editable: bool = True) -> str:
     sys.stderr.write(prompt)
     sys.stderr.flush()
     try:
-        return sys.stdin.readline()
+        return _read_edited_line(previous[6]) if any_size else sys.stdin.readline()
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, previous)
         sys.stderr.write("\n")
