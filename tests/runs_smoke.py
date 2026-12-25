@@ -6,9 +6,11 @@ Slice 3F's one driver: the twelve MCP tools and every REST and SSE route of
 
     [mac]  uv run --locked python tests/runs_smoke.py HOST --out DIR
     [host] uv run --locked python tests/runs_smoke.py --local --out DIR
+    [host] uv run --locked python tests/runs_smoke.py --local --setup --out DIR
 
 With HOST every host command runs through `ssh HOST`; with --local it runs on
-this machine, for a host that verifies itself and has no SSH to itself.
+this machine, for a host that verifies itself and has no SSH to itself. Such a
+host has no `./setup HOST` either, so --setup installs this checkout and stops.
 
 The steps are a table. Each one names the tools, routes, commands and event
 types it drives, and those names are checked against what the code serves, so
@@ -53,7 +55,6 @@ import httpx
 from mcp_smoke import PYTHON, ProofError, create_token, failure_details
 from runs_host_proof import (
     GUI_DISABLED,
-    RUN_PUBLISHED_PORT,
     RUN_RESERVED_PORT,
     RUN_SERVE_RECORD,
     RUN_SERVICE_RUNTIME,
@@ -501,10 +502,14 @@ class Host:
     @property
     def way_back(self) -> str:
         """What the operator runs to bring romper back, then or later."""
+        command = (
+            "uv run --locked python tests/runs_smoke.py --local --setup --out NEW_DIR"
+            if self.remote is None
+            else f"./setup {self.remote.host}"
+        )
         return (
-            f"run ./setup {self.remote.host if self.remote else 'HOST'} from this "
-            "checkout, then `sudo romper mcp publish` on the host, and revoke the "
-            "token whose name starts with proof-"
+            f"run `{command}` from this checkout, and revoke the token whose name "
+            "starts with proof-"
         )
 
     def uninstall(self) -> str:
@@ -1132,7 +1137,10 @@ def concurrency_phase(rest: Remote, cli: Remote, host: Host, report: Report) -> 
         report.add(
             "concurrency isolation",
             Verdict.PASS
-            if len(worktrees) == len(running) and None not in worktrees and all(active)
+            if len(running) == limit
+            and len(worktrees) == limit
+            and None not in worktrees
+            and all(active)
             else Verdict.FAIL,
             f"{len(worktrees)} distinct worktrees, {sum(active)} of "
             f"{len(units)} scopes active",
@@ -1540,10 +1548,6 @@ ACTIVE = ("active",) * len(UNITS)
 USAGE_DATABASE = "/var/lib/romper/usage/usage.sqlite3"
 RECORDINGS = "/var/lib/romper/recordings"
 ACCOUNTS = ("romper", "romper-tunnel", "romper-run")
-# The HTTPS ports romper's own two Serve entries hold. The MCP one is written
-# out for the same reason as the paths above.
-MCP_PUBLISHED_PORT = 8443
-ROMPER_SERVE_PORTS = (str(MCP_PUBLISHED_PORT), str(RUN_PUBLISHED_PORT))
 # What the firewall table must carry again after the reinstall: the reserved
 # run port and the addresses the uid-997 guards keep a worker away from.
 FIREWALL_GUARDS = (
@@ -1823,6 +1827,23 @@ totals = rows(
 print("events %d tokens %d %d %d %d" % tuple(totals))
 """
 )
+# What that ledger holds of the turns the run service delivered to it. The
+# desktop's own usage is in there too, and says nothing about a run.
+RUN_USAGE = (
+    _STORE
+    + """
+query = "SELECT event_id FROM usage_outbox WHERE state = 'delivered'"
+delivered = {row["event_id"] for row in rows(sys.argv[1], query)}
+kinds = ("input", "output", "cache_read", "cache_write")
+held = [
+    row
+    for row in rows(sys.argv[2], "SELECT * FROM events")
+    if row["event_id"] in delivered
+]
+totals = [sum(row[kind] for row in held) for kind in kinds]
+print("run turns %d tokens %d %d %d %d" % (len(held), *totals))
+"""
+)
 # The ownership ledger's lines for the runs service and its state.
 LEDGER = (
     _LINES
@@ -1929,10 +1950,14 @@ shown("etc", lines)
 # What Tailscale Serve publishes: romper's own ports by number, or everything
 # else as one digest, because the operator's entry has to survive with its
 # target and not only with its port. One readback answers the uninstall in both
-# directions, so romper's entries go and the operator's are untouched.
-# Tailscale not answering is not an answer that an entry is gone.
+# directions, so romper's entries go and the operator's are untouched. Which
+# ports are romper's the host's own settings say, and a plain uninstall keeps
+# those. Tailscale not answering is not an answer that an entry is gone.
 SERVE_PORTS = """
-import hashlib, json, subprocess, sys
+import hashlib, json, subprocess, sys, tomllib
+with open(sys.argv[2], "rb") as handle:
+    ports = tomllib.load(handle).get("ports", {})
+mine = {str(ports.get("mcp_https", 8443)), str(ports.get("runs_https", 8445))}
 asked = subprocess.run(
     ["tailscale", "serve", "status", "--json"],
     capture_output=True,
@@ -1942,7 +1967,6 @@ asked = subprocess.run(
 if asked.returncode != 0:
     raise SystemExit(1)
 config = json.loads(asked.stdout or "{}") or {}
-mine = set(sys.argv[2:])
 if sys.argv[1] == "romper":
     kept = sorted(port for port in config.get("TCP") or {} if port in mine)
     print(len(kept), *kept)
@@ -2084,7 +2108,7 @@ GONE: tuple[Entry, ...] = (
     # remove the record on its own, runs only with --cloudflare.
     Entry("serve record", mode_of(RUN_SERVE_RECORD), ABSENT),
     Entry("mcp serve record", mode_of(MCP_SERVE_RECORD), ABSENT),
-    Entry("serve entries", reads(SERVE_PORTS, "romper", *ROMPER_SERVE_PORTS), "0"),
+    Entry("serve entries", reads(SERVE_PORTS, "romper", SETTINGS), "0"),
     Entry("run processes", reads(ACCOUNT_PROCESSES, RUN_ACCOUNT), "0"),
     Entry(
         "run scopes",
@@ -2122,6 +2146,7 @@ KEPT: tuple[Entry, ...] = (
     # The log records a digest of each prompt and never the prompt (3B).
     Entry("run log prompts", reads(LINES_WITH, PROMPT, AUDIT_LOG), "0"),
     Entry("usage ledger", reads(USAGE_TOTALS, USAGE_DATABASE), STILL),
+    Entry("run usage", reads(RUN_USAGE, DATABASE, USAGE_DATABASE), STILL),
     Entry("accounts", reads(ACCOUNT_GROUPS, *ACCOUNTS), SAME),
     Entry("packages", reads(PACKAGES, PACKAGE_LEDGER), SAME),
     Entry("recordings", mode_of(RECORDINGS), SAME),
@@ -2141,7 +2166,7 @@ KEPT: tuple[Entry, ...] = (
     Entry("tailscale", root("systemctl", "is-active", "tailscaled"), "active"),
     Entry(
         "unrelated serve entries",
-        reads(SERVE_PORTS, "other", *ROMPER_SERVE_PORTS),
+        reads(SERVE_PORTS, "other", SETTINGS),
         SAME,
     ),
     Entry("cloudflare record", mode_of(CLOUDFLARE_RECORD), SAME),
@@ -2163,7 +2188,7 @@ RESTORED: tuple[Entry, ...] = (
         " ".join(f"{guard}=1" for guard in FIREWALL_GUARDS),
     ),
     Entry("firewall rules", reads(FIREWALL_RULES), SAME),
-    Entry("serve entries", reads(SERVE_PORTS, "romper", *ROMPER_SERVE_PORTS), SAME),
+    Entry("serve entries", reads(SERVE_PORTS, "romper", SETTINGS), SAME),
     # Loaded is all there is to read: the profile is an unconfined one, which
     # gives the sandbox binary user namespaces and restricts nothing itself.
     Entry(
@@ -2343,7 +2368,6 @@ def uninstall_phase(host: Host, before: Mapping[str, str], report: Report) -> No
         raise ProofError(
             "installed, and yet it does not read as installed: " + ", ".join(unread)
         )
-    print(f"The uninstall starts. If this stops: {host.way_back}", file=sys.stderr)
     settled: dict[str, str] = {}
     try:
         report.add("uninstall command", Verdict.PASS, host.uninstall())
@@ -2365,12 +2389,6 @@ def uninstall_phase(host: Host, before: Mapping[str, str], report: Report) -> No
             f"the setup failed ({_reason(error)}), and romper may be off this "
             f"host: {host.way_back}"
         ) from error
-    if before["mcp serve record"] != ABSENT:
-        # Setup publishes the run service and leaves this one to its command.
-        code, _ = host.attempt(list(root(ROMPER, "mcp", "publish")))
-        report.add(
-            "mcp publish", Verdict.FAIL if code else Verdict.PASS, f"exit {code}"
-        )
     back = readings(host, KEPT + RESTORED)
     _judge_kept(
         report,
@@ -2421,13 +2439,11 @@ def finished_recording(remote: Remote) -> Mapping[str, object]:
     )
 
 
-def history(
-    remote: Rest, recording: Mapping[str, object], started: str | None = None
-) -> dict[str, str]:
-    """What the service says of the runs it has, but for the one this drive
-    `started` since, and of one completed run: its revision, tree and state,
-    its events, its diff, and the bytes of its recording. A digest of each, so
-    no content reaches the report."""
+def history(remote: Rest, recording: Mapping[str, object]) -> dict[str, str]:
+    """What the service says of the runs it has, and of one completed run: its
+    revision, tree and state, its events, its diff, and the bytes of its
+    recording. A digest of each, so no content reaches the report. A list ends
+    at its 500 newest runs, so the drive makes its own run before it asks."""
     fields = {"run_id": recording["run_id"]}
     run = _body(remote.call("get", fields))
     named = {**fields, "artifact_id": recording["artifact_id"]}
@@ -2439,7 +2455,7 @@ def history(
         raise ProofError("a completed run's events did not come back whole")
     runs = _body(remote.call("list", {}))["runs"]
     said = {
-        "list": sorted(one["run_id"] for one in runs if one["run_id"] != started),
+        "list": sorted(one["run_id"] for one in runs),
         "run": [run["state"], run["revision_sha"], run["tree_sha"]],
         "events": page["events"],
         "diff": _body(remote.call("diff", fields)),
@@ -2456,9 +2472,8 @@ def surviving_history(
     recording: Mapping[str, object],
     before: Mapping[str, str],
     report: Report,
-    started: str | None = None,
 ) -> None:
-    now = history(remote, recording, started)
+    now = history(remote, recording)
     moved = sorted(name for name in before if now[name] != before[name])
     report.add(
         "surviving history",
@@ -2529,9 +2544,10 @@ finally:
 URL = """
 import json, subprocess
 from romper import config
-from romper.provision import tailscale
+from romper.provision import host, tailscale
 name = tailscale.tailnet_name(tailscale.status(subprocess.run))
-print(json.dumps({"url": f"https://{name}:{config.RUNS_HTTPS_PORT}"}))
+port = config.load(host.SETTINGS).runs_https_port
+print(json.dumps({"url": f"https://{name}:{port}"}))
 """
 # The drive's run tokens: what each record grants, and the one repository.
 RUN_TOKENS: dict[str, tuple[frozenset[str], str]] = {
@@ -2681,7 +2697,8 @@ def isolation_phase(host: Host, report: Report) -> None:
     )
 
 
-# The newest run's row, and how the deliveries of the runs after one row stand.
+# The newest run's row, how many events of the types a receiver asked for the
+# runs after one row have, and how the deliveries of those stand.
 DELIVERIES = """
 import json, sqlite3, sys
 conn = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
@@ -2691,14 +2708,22 @@ sent = conn.execute(
     " JOIN runs r ON r.run_id = o.run_id WHERE r.rowid > ? GROUP BY o.state",
     (int(sys.argv[2]),),
 ).fetchall()
-print(json.dumps({"last": last, "sent": dict(sent)}))
+asked = conn.execute(
+    "SELECT e.type FROM events e JOIN runs r ON r.run_id = e.run_id"
+    " WHERE r.rowid > ?",
+    (int(sys.argv[2]),),
+).fetchall()
+due = sum(kind in sys.argv[3:] for [kind] in asked)
+print(json.dumps({"last": last, "sent": dict(sent), "due": due}))
 """
 
 
 def webhook_phase(host: Host, last_run: int, report: Report) -> None:
     """How the deliveries of the drive's own runs stand, which are the runs
-    after `last_run`. With no receiver or no key nothing can be delivered: the
-    host lacks it, and the check is BLOCKED."""
+    after `last_run`: every event the receiver asked for, each delivered. The
+    last ones are queued after the run they end, so the check waits for them.
+    With no receiver or no key nothing can be delivered: the host lacks it, and
+    the check is BLOCKED."""
     now = host.cli("run", "webhook", "status")
     if not (now["configured"] and now["signed"]):
         report.add(
@@ -2707,15 +2732,20 @@ def webhook_phase(host: Host, last_run: int, report: Report) -> None:
             f"receiver configured {now['configured']}, signing key {now['signed']}",
         )
         return
-    sent = _until(
-        lambda: json.loads(host.python(DELIVERIES, DATABASE, str(last_run)))["sent"],
-        lambda sent: sent.get("delivered") and not sent.get("pending"),
+    ours = (DELIVERIES, DATABASE, str(last_run), *now["events"])
+    stand = _until(
+        lambda: json.loads(host.python(*ours)),
+        lambda stand: (
+            sum(stand["sent"].values()) >= stand["due"]
+            and not stand["sent"].get("pending")
+        ),
     )
+    sent, due = stand["sent"], stand["due"]
     report.add(
         "webhooks",
-        Verdict.PASS if set(sent) == {"delivered"} else Verdict.FAIL,
-        f"of the drive's own runs {sent.get('delivered', 0)} delivered, "
-        f"{sent.get('failed', 0)} failed, {sent.get('pending', 0)} waiting",
+        Verdict.PASS if due and sent == {"delivered": due} else Verdict.FAIL,
+        f"of {due} events of the drive's own runs {sent.get('delivered', 0)} "
+        f"delivered, {sent.get('failed', 0)} failed, {sent.get('pending', 0)} waiting",
     )
 
 
@@ -2894,6 +2924,9 @@ def uninstall_drive(host: Host, out: Path, report: Report) -> None:
             "the host session must set reuse_expected=1 before the uninstall"
         )
     only_ours(host)
+    # The setup stops the run service before it downloads anything, so from
+    # here on the operator may need this, and the host may not answer.
+    print(f"The setup starts. If this stops: {host.way_back}", file=sys.stderr)
     report.add("setup before the uninstall", Verdict.PASS, host.setup())
     # It installed the checkout's settings, which may name another worker.
     needs_fixture(host)
@@ -2906,13 +2939,20 @@ def uninstall_drive(host: Host, out: Path, report: Report) -> None:
         with httpx.Client(base_url=url, timeout=60, trust_env=False) as http:
             remote = Rest(http, f"Bearer {bearer}", host.calls)
             recording = finished_recording(remote)
-            told = history(remote, recording)
             fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT}
             run_id = str(_body(remote.call("create", fields))["run_id"])
             try:
                 wait_for(remote, run_id, frozenset({"running"}))
+                told = history(remote, recording)
                 before = pre_uninstall(host)
                 only_ours(host, [run_id])
+                # The fixture gives a held turn up after 45 seconds.
+                now = _body(remote.call("get", {"run_id": run_id}))["state"]
+                if now != "running":
+                    raise ProofError(
+                        "the run left active is not running any more: the readings "
+                        "took longer than its turn"
+                    )
                 uninstall_phase(host, before, report)
                 _phase(
                     report, "surviving token", lambda: surviving_token(remote, report)
@@ -2920,7 +2960,7 @@ def uninstall_drive(host: Host, out: Path, report: Report) -> None:
                 _phase(
                     report,
                     "surviving history",
-                    lambda: surviving_history(remote, recording, told, report, run_id),
+                    lambda: surviving_history(remote, recording, told, report),
                 )
                 _phase(
                     report,
@@ -2933,6 +2973,11 @@ def uninstall_drive(host: Host, out: Path, report: Report) -> None:
         revoke_all(host, [revoke], name, report)
 
 
+def setup_drive(host: Host, out: Path, report: Report) -> None:
+    """The way back of a host that has no SSH to itself: the setup alone."""
+    report.add("setup command", Verdict.PASS, host.setup())
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -2941,7 +2986,14 @@ def main() -> int:
     parser.add_argument(
         "--local", action="store_true", help="drive this machine without SSH"
     )
-    parser.add_argument(
+    only = parser.add_mutually_exclusive_group()
+    only.add_argument(
+        "--setup",
+        action="store_true",
+        help="install this checkout and stop, which brings romper back after an "
+        "uninstall that was cut off",
+    )
+    only.add_argument(
         "--uninstall-reinstall",
         action="store_true",
         help="uninstall romper and install it again, and read back what "
@@ -2960,7 +3012,11 @@ def main() -> int:
     except FileExistsError:
         parser.error("--out names a directory that exists: every drive takes a new one")
     report = Report()
-    phase = uninstall_drive if args.uninstall_reinstall else drive
+    phase = drive
+    if args.setup:
+        phase = setup_drive
+    elif args.uninstall_reinstall:
+        phase = uninstall_drive
     try:
         phase(
             Host(None if args.local else args.host, evidence=args.out),

@@ -43,7 +43,7 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
   base_ref = "refs/heads/gate"
   ```
 
-- No other client creates runs on the host while the proof runs. Both proofs restart the run service, which interrupts every active run on the host.
+- No run is active on the host when the proof starts, and no other client creates one while it runs. The deploy stops the run service and both proofs restart it, which interrupts every active run on the host. Step 2 checks the first of these.
 - `runs.webhooks` needs `[runs.webhooks]` with a receiver the operator runs, and a key from `[host] sudo romper run webhook key rotate`. Without both the row is BLOCKED.
 - The operator agreed to the uninstall window. It stops the desktop, the stream and the tunnel for minutes. Without that consent the `runs.uninstall` row is BLOCKED.
 - The real-turn budget is 12: one create for each of the nine agents, and three for the dual-transport, GUI and uninstall-survival runs. A rerun past it goes back to the operator.
@@ -65,6 +65,15 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
    ```bash
    # [mac]
+   ssh "$HOST" sudo -n bash -s <<'SH'
+   set -euo pipefail
+   systemctl is-active --quiet romper-runs.service || exit 0
+   for state in queued starting running stopping; do
+     romper run list --state "$state" --json |
+       python3 -c 'import json, sys; sys.exit(bool(json.load(sys.stdin)["runs"]))' ||
+       { echo "a run is $state, and the deploy would interrupt it: let it finish first" >&2; exit 1; }
+   done
+   SH
    git rev-parse HEAD >"$proof/head.private"
    ./setup "$HOST"
    ssh "$HOST" sudo -n python3 -I - mirror matrix <tests/runs_probe_marker.py
@@ -100,7 +109,21 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    SH
    ```
 
-4. Run the two host proofs. `tests/runs_host_proof.py` proves what happens on the host: the worker, its sandbox, its way out and its screen, the scheduler, and a restart and a crash. It reads three run tokens from root-only files, because `run token add` shows a bearer once, in a terminal. Make them there first.
+4. Run the two host proofs. `tests/runs_host_proof.py` proves what happens on the host: the worker, its sandbox, its way out and its screen, the scheduler, and a restart and a crash. It reads three run tokens from root-only files, because `run token add` shows a bearer once, in a terminal. First make sure that they are revoked however this session ends, then make them.
+
+   ```bash
+   # [mac]
+   unrelated=romper-proof-unrelated.scope
+   clean_proof() {
+     local name
+     for name in read poor other; do
+       ssh "$HOST" sudo -n romper run token revoke "proof-$name" || echo "proof-$name was not revoked"
+     done
+     ssh "$HOST" sudo -n systemctl stop "$unrelated" || true
+     ssh "$HOST" sudo -n rm -rf /root/romper-proof || echo 'the token files are still there'
+   }
+   trap 'rc=$?; set +e; clean_proof; (exit "$rc"); finish' EXIT
+   ```
 
    ```bash
    # [host], in a private terminal. Paste each bearer at the empty prompt after it.
@@ -125,7 +148,6 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
      # 2 is a proof with a BLOCKED check and no failed one.
      case $rc in 0 | 2) ;; *) proof_rc=$rc ;; esac
    }
-   unrelated=romper-proof-unrelated.scope
    ssh "$HOST" "sudo -n sh -c 'setsid -f systemd-run --scope --quiet --unit=$unrelated sleep 3600 </dev/null >/dev/null 2>&1'"
    host_proof gate --unrelated-scope "$unrelated" --allow-service-restart
    host_proof service --service
@@ -161,18 +183,20 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
        *" $agent "*) ;;
        *) echo "BLOCKED runs.adapters $agent: no ready worker of its own on this host"; continue ;;
      esac
-     run_id=$(ssh "$HOST" sudo -n romper run create --repo scratch --agent "$agent" --prompt "'Add a line to NOTES.md.'" --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["run_id"])')
-     ssh "$HOST" sudo -n romper run steer "$run_id" --prompt "'Also add a second line.'" --json >"$proof/adapter-$agent-steer.private" 2>&1 || true
-     for ((tries = 120; tries > 0; tries--)); do
-       timeout 60 ssh "$HOST" sudo -n romper run show "$run_id" --json | python3 -c "$settled" && break
+     run_id=$(timeout 60 ssh "$HOST" sudo -n romper run create --repo scratch --agent "$agent" --prompt "'Add a line to NOTES.md.'" --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["run_id"])') ||
+       { echo "FAIL runs.adapters $agent: the run was not created"; continue; }
+     timeout 60 ssh "$HOST" sudo -n romper run steer "$run_id" --prompt "'Also add a second line.'" --json >"$proof/adapter-$agent-steer.private" 2>&1 || true
+     ended=no deadline=$((SECONDS + 600))
+     while [ "$SECONDS" -lt "$deadline" ]; do
+       timeout 60 ssh "$HOST" sudo -n romper run show "$run_id" --json | python3 -c "$settled" && { ended=yes; break; }
        sleep 5
      done
-     if [ "$tries" -eq 0 ]; then
+     if [ "$ended" = no ]; then
        echo "FAIL runs.adapters $agent: not settled in ten minutes"
-       ssh "$HOST" sudo -n romper run stop "$run_id" --json >/dev/null
+       timeout 60 ssh "$HOST" sudo -n romper run stop "$run_id" --json >/dev/null
      fi
-     ssh "$HOST" sudo -n romper run diff "$run_id" --json >"$proof/adapter-$agent-diff.private"
-     ssh "$HOST" sudo -n romper run events "$run_id" --json >"$proof/adapter-$agent-events.private"
+     timeout 60 ssh "$HOST" sudo -n romper run diff "$run_id" --json >"$proof/adapter-$agent-diff.private"
+     timeout 60 ssh "$HOST" sudo -n romper run events "$run_id" --json >"$proof/adapter-$agent-events.private"
    done
    ```
 
@@ -183,10 +207,11 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    ```bash
    # [mac]
    gui_agent=claude
-   ssh "$HOST" sudo -n romper run create --repo scratch --agent "$gui_agent" --gui --prompt "'Write the output of these two commands to SCREEN.md: xdpyinfo -display \$DISPLAY, and ls /tmp/.X11-unix.'" --json >"$proof/adapter-gui.private"
+   ssh "$HOST" sudo -n test -S /tmp/.X11-unix/X77
+   ssh "$HOST" sudo -n romper run create --repo scratch --agent "$gui_agent" --gui --prompt "'Write the output of these three commands to SCREEN.md: xdpyinfo -display \$DISPLAY, xdpyinfo -display :77, and ls /tmp/.X11-unix.'" --json >"$proof/adapter-gui.private"
    ```
 
-   Wait for it and read its diff as above. It is a `PASS` when `xdpyinfo` answered for the run's own display and the folder holds that display's socket and no other, the desktop's `X77` included.
+   Wait for it and read its diff as above. The desktop's display `:77` is running beside it, which the first line checks. It is a `PASS` when `xdpyinfo` answered for the run's own display, could not open `:77`, and the folder holds the run's own socket and no other.
 
 6. Take the first comparator pass with the run service published. The Serve check needs the exact runs entry and leaves every other entry alone.
 
@@ -232,16 +257,18 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
 7. Uninstall and reinstall, after every other step has left its state behind. Snapshot first. Before that, make sure no other client starts runs: the driver refuses while one has a run going, and it cannot see one that starts a moment later ([#105](https://github.com/aduthekaddu/romper/issues/105)).
 
-   The driver's `--uninstall-reinstall` phase runs `[mac] ./setup HOST` first, because that is the way back and has to work before anything is taken away. It starts one run and leaves it active on purpose, takes the pre-uninstall digests, runs `[mac] uv run --locked romper uninstall HOST` twice, and reads back what must be gone and what must survive. Then it runs the setup twice and reads back what must be restored: every unit, the firewall rules, romper's own ledgers, the surviving store, one completed run's `revision_sha`, `tree_sha`, events, diff and recording as the service answers them, the surviving token, the usage totals unchanged, and a resumed turn of the run it left active that completes. Setup publishes the run service and not the desktop's MCP service, so the driver runs `[host] sudo romper mcp publish` when that entry was there before.
+   The driver's `--uninstall-reinstall` phase runs `[mac] ./setup HOST` first, because that is the way back and has to work before anything is taken away. It starts one run and leaves it active on purpose, takes the pre-uninstall digests, runs `[mac] uv run --locked romper uninstall HOST` twice, and reads back what must be gone and what must survive. Then it runs the setup twice and reads back what must be restored: every unit, the firewall rules, romper's own ledgers, the surviving store, one completed run's `revision_sha`, `tree_sha`, events, diff and recording as the service answers them, the surviving token, the usage totals unchanged, and a resumed turn of the run it left active that completes.
 
-   From the first uninstall on, every failure is followed by the setup. If the driver itself is cut off, romper may be off the host: run `[mac] ./setup HOST`, then `[host] sudo romper mcp publish`, and revoke the token whose name starts with `proof-`.
+   From the first uninstall on, every failure is followed by the setup. If the driver itself is cut off, romper may be off the host: run `[mac] ./setup HOST` and revoke the token whose name starts with `proof-`. The driver prints both before it changes anything. On a host that verifies itself, the first is `[host] uv run --locked python tests/runs_smoke.py --local --setup --out NEW_DIR`.
 
-   A setup on a host without romper downloads uv and every app again, and the first setup does not prove that those servers answer. Check that before, or the reinstall waits for them.
+   A setup on a host without romper downloads uv and every app again, and the first setup does not prove that those servers answer. The block below stops when one does not.
 
    ```bash
    # [mac]
-   { printf 'https://%s/\n' pypi.org files.pythonhosted.org; grep -rhoE 'https://[a-z][^"[:space:]]+' remote catalog; } | cut -d/ -f3 | sort -u |
-     while read -r server; do timeout 30 ssh "$HOST" curl -sS -o /dev/null "https://$server/" </dev/null || echo "no answer from $server"; done
+   no_answer=$({ printf 'https://%s/\n' pypi.org files.pythonhosted.org; grep -rhoE 'https://[a-z][^"[:space:]]+' remote catalog; } | cut -d/ -f3 | sort -u |
+     while read -r server; do timeout 30 ssh "$HOST" curl -sS -o /dev/null "https://$server/" </dev/null || echo "$server"; done)
+   echo "servers that do not answer: ${no_answer:-none}"
+   test -z "$no_answer"
    ssh "$HOST" sudo -n bash -s < remote/host-diff.sh >"$proof/before-uninstall.private"
    uninstall_rc=0
    uv run --locked python tests/runs_smoke.py "$HOST" --uninstall-reinstall --out "$proof/uninstall" || uninstall_rc=$?
@@ -253,10 +280,11 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
    The driver's list of what must be gone holds the Serve check in the other direction: after the uninstall, the `:8445` and `:8443` entries are absent and every unrelated entry is unchanged. Never pass `--cloudflare`. A plain uninstall keeps `/etc/romper`, its run token and credential directories and the webhook key, the run data, the accounts, the packages, Tailscale and the Cloudflare objects.
 
-8. Clean up and finish. Stop every proof run and remove its run directory after its readbacks. Revoke `proof-read`, `proof-poor` and `proof-other`, stop the unrelated scope, remove `/root/romper-proof` and `/srv/romper-proof`, and take the proof settings out of the host's `romper.toml`. Restore the desktop state recorded in step 1 only as far as the operator asked. Confirm each removal, and keep anything you cannot verify and say so. Then end the shell, which runs `finish` and the last comparison with the saved expected file.
+8. Clean up and finish. Stop every proof run and remove its run directory after its readbacks. Take the proof settings out of the host's `romper.toml` and restart `romper-runs.service`, then remove the mirror they named. The end of the shell revokes `proof-read`, `proof-poor` and `proof-other`, stops the unrelated scope and removes `/root/romper-proof`. If the shell itself was killed, run the lines of `clean_proof` by hand. Restore the desktop state recorded in step 1 only as far as the operator asked. Confirm each removal, and keep anything you cannot verify and say so. Then end the shell, which runs `finish` and the last comparison with the saved expected file.
 
    ```bash
    # [mac]
+   ssh "$HOST" sudo -n rm -rf /srv/romper-proof
    test "$proof_rc" -eq 0
    test "$serve_rc" -eq 0
    # 2 is a drive with a BLOCKED or INCONCLUSIVE row and no failed one.
