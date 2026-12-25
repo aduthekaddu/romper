@@ -130,11 +130,14 @@ def _first_line(typed: bytes) -> bool:
 
 
 def whole_account(typed: bytes) -> bool:
-    """Whether the lines of an account file typed so far are all of it: every
-    object and list they open is closed. Blank lines alone are not yet a file."""
-    bare = re.sub(rb'"(?:[^"\\]|\\.)*"', b"", typed)
-    opened = bare.count(b"{") + bare.count(b"[")
-    return bool(typed.strip()) and opened <= bare.count(b"}") + bare.count(b"]")
+    """Whether the lines typed so far are an account romper takes. Nothing else
+    but the end key ends that prompt: a refusal at the first bad line would
+    leave the rest of a paste to the operator's shell, which shows it."""
+    try:
+        parse_login_result(typed)
+    except RunError:
+        return False
+    return True
 
 
 def _read_typed(
