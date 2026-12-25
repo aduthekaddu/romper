@@ -843,7 +843,8 @@ def _run_credential(
             )
         previous = credentials.read_credential(layout, args.agent)
         typed = credentials.read_secret(
-            f"{args.agent} account JSON (not shown): ", whole=credentials.whole_account
+            f"{args.agent} account JSON, or Ctrl-D to stop (not shown): ",
+            whole=credentials.whole_account,
         )
         try:
             auth = credentials.parse_login_result(typed.encode("utf-8"))

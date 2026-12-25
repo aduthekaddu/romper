@@ -124,15 +124,11 @@ def _first_line(typed: str) -> bool:
 
 
 def whole_account(typed: str) -> bool:
-    """Whether the lines of an account file typed so far are all of it: they
-    close the object the first one opens, or open none."""
-    if not typed.lstrip().startswith("{"):
-        return True
-    try:
-        json.loads(typed)
-    except (ValueError, RecursionError):
-        return False
-    return True
+    """Whether the lines of an account file typed so far are all of it: every
+    object and list they open is closed. Blank lines alone are not yet a file."""
+    bare = re.sub(r'"(?:[^"\\]|\\.)*"', "", typed).strip()
+    opened = bare.count("{") + bare.count("[")
+    return bool(bare) and opened <= bare.count("}") + bare.count("]")
 
 
 def _read_typed(keys: Sequence[str], whole: Callable[[str], bool]) -> str:
