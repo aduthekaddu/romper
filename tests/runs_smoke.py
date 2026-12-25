@@ -687,7 +687,9 @@ class Cli:
             argv.append(str(fields["run_id"]))
         for key, value in fields.items():
             if key != "run_id":
-                argv += [f"--{key.replace('_', '-')}", str(value)]
+                argv.append(f"--{key.replace('_', '-')}")
+                if value is not True:
+                    argv.append(str(value))
         code, printed = self.host.attempt([*argv, "--json"])
         body = json.loads(printed)
         return Answer(error_status(body["error"]) if code else 200, body)
@@ -1023,17 +1025,33 @@ def _until(read: Callable[[], object], done: Callable[[object], bool]) -> object
     return value
 
 
-def concurrency_phase(rest: Remote, host: Host, report: Report) -> None:
+def _one_at_a_time(name: str, limit: int, report: Report) -> bool:
+    """Whether this host runs too few at once for a phase that needs two side
+    by side, which is said as a thing the host lacks."""
+    if limit >= 2:
+        return False
+    report.add(
+        name,
+        Verdict.BLOCKED,
+        f"the host's limits let {AGENT} run {limit} at once, and this needs 2",
+    )
+    return True
+
+
+def concurrency_phase(rest: Remote, cli: Remote, host: Host, report: Report) -> None:
     """One run more than the host allows at once: the limit run with a scope
-    and a worktree each, and the last one queued behind the limit."""
+    and a worktree each, and the last one queued behind the limit. Only `run
+    show` says what a queued run waits for, so the runs are read by command."""
     limit, blocked_by = concurrency_limit(host)
+    if _one_at_a_time("concurrency", limit, report):
+        return
     fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT}
     run_ids: list[str] = []
     try:
         for _ in range(limit + 1):
             run_ids.append(str(_body(rest.call("create", fields))["run_id"]))
         runs = _until(
-            lambda: [_body(rest.call("get", {"run_id": r})) for r in run_ids],
+            lambda: [_body(cli.call("get", {"run_id": r})) for r in run_ids],
             lambda runs: sum(run["state"] == "running" for run in runs) == limit,
         )
         running = [run for run in runs if run["state"] == "running"]
@@ -1282,13 +1300,16 @@ def artifact_probes(
 RUN_ACCOUNT = "romper-run"
 
 
-def recording_phase(fetchers: Mapping[str, Rest], host: Host, report: Report) -> None:
-    """One run with a screen of its own. Its turn leaves a recording, the
-    event that says so, and bytes only the owner's token reads. A host with
-    no `[runs.gui]` refuses the run, which is something the host lacks."""
+def recording_phase(
+    cli: Remote, fetchers: Mapping[str, Rest], host: Host, report: Report
+) -> None:
+    """One run with a screen of its own, which only `run create` can ask for.
+    Its turn leaves a recording, the event that says so, and bytes only the
+    owner's token reads. A host with no `[runs.gui]` refuses the run, which is
+    something the host lacks."""
     rest = fetchers["owner"]
     fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT, "gui": True}
-    created = rest.call("create", fields)
+    created = cli.call("create", fields)
     if not created.ok:
         off = isinstance(created.body, dict) and created.body["error"] == GUI_DISABLED
         report.add(
@@ -1337,6 +1358,8 @@ def restart_phase(rest: Remote, host: Host, report: Report) -> None:
     """A service restart with two runs active. Both settle interrupted and
     resumable on a verified snapshot, no run scope is left, a scope romper
     never recorded and the desktop's display survive, and both resume."""
+    if _one_at_a_time("restart", concurrency_limit(host)[0], report):
+        return
     unrelated = f"romper-proof-unrelated-{uuid.uuid4().hex[:12]}.scope"
 
     def active(unit: str) -> bool:
@@ -1345,13 +1368,12 @@ def restart_phase(rest: Remote, host: Host, report: Report) -> None:
     def display() -> bool:
         return host.attempt(["test", "-S", DESKTOP_DISPLAY_SOCKET])[0] == 0
 
-    host.attempt(
-        ["sudo", "-n", "setsid", "-f", "systemd-run", "--scope", "--quiet"]
-        + [f"--unit={unrelated}", "sleep", "900"]
-    )
     run_ids: list[str] = []
     fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT}
     try:
+        # The scope outlives this command, so it may not hold its output.
+        scope = f"setsid -f systemd-run --scope --quiet --unit={unrelated} sleep 900"
+        host.attempt(["sudo", "-n", "sh", "-c", f"{scope} </dev/null >/dev/null 2>&1"])
         for _ in range(RESTART_RUNS):
             run_ids.append(str(_body(rest.call("create", fields))["run_id"]))
         for run_id in run_ids:
@@ -2444,14 +2466,20 @@ def drive(host: Host, out: Path, report: Report) -> None:
                 "other repo": tokens["other"].rest,
                 "no token": bad["missing"][0],
             }
-            _phase(report, "recording", lambda: recording_phase(fetchers, host, report))
+            _phase(
+                report,
+                "recording",
+                lambda: recording_phase(Cli(host), fetchers, host, report),
+            )
             _phase(
                 report, "credential", lambda: credential_phase(host, owner[0], report)
             )
             _phase(report, "isolation", lambda: isolation_phase(host, report))
             _phase(report, "idempotency", lambda: idempotency_phase(owner[0], report))
             _phase(
-                report, "concurrency", lambda: concurrency_phase(owner[0], host, report)
+                report,
+                "concurrency",
+                lambda: concurrency_phase(owner[0], Cli(host), host, report),
             )
             _phase(report, "restart", lambda: restart_phase(owner[0], host, report))
             _phase(
