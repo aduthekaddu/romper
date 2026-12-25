@@ -126,7 +126,7 @@ def check_agent(agent: str) -> str:
 
 
 def _first_line(typed: bytes) -> bool:
-    return True
+    return bool(typed)
 
 
 def whole_account(typed: bytes) -> bool:
@@ -187,8 +187,8 @@ def _read_terminal(fd: int, prompt: str, whole: Callable[[bytes], bool]) -> byte
 
     A terminal keeps at most 4,095 characters of a line it edits and drops the
     rest without a word, so romper does the editing itself. Text that follows
-    the last line is part of the same paste, so it is kept for the parser to
-    refuse.
+    a whole input at once is part of the same paste, so it is kept for the
+    parser to refuse. Text that follows the end key is not.
     """
     previous = termios.tcgetattr(fd)
     keys = [
@@ -208,7 +208,7 @@ def _read_terminal(fd: int, prompt: str, whole: Callable[[bytes], bool]) -> byte
             typed = _read_typed(fd, keys, whole)
         finally:
             rest = _rest_of_paste(fd)
-        return typed + rest if rest.strip() else typed
+        return typed + rest if whole(typed) and rest.strip() else typed
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, previous)
         sys.stderr.write(f"{MARK_NO_PASTES}\n")
