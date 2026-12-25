@@ -37,6 +37,13 @@ FRAME_RATE = "15"
 # How long the capture waits for ffmpeg past its own duration cap before it
 # kills the process group.
 EXIT_GRACE_SECONDS = 30
+# How long it then waits for the group it killed to go. SIGKILL cannot be
+# caught, so this is the moment a process already on its way out needs, not a
+# chance to finish: a process stuck in the kernel is one nothing can reap, and
+# a wait with no bound there would hold this unit active for as long as that
+# lasts, with the turn's settle waiting on the unit. `romper/record.py` holds
+# the same bound for the desktop recorder.
+KILL_REAP_SECONDS = 30
 # What the environment entries are called. Each one is read once, here.
 PATH_KEY = "ROMPER_RUN_ARTIFACT"
 DISPLAY_KEY = "ROMPER_RUN_DISPLAY"
@@ -191,6 +198,29 @@ def capture_argv(request: CaptureRequest) -> list[str]:
     )
 
 
+def interrupt_group(pid: int, number: int) -> None:
+    """Pass a signal to ffmpeg's own process group, and read a group that has
+    gone as ffmpeg having stopped itself.
+
+    ffmpeg can finish between the moment this module reads whether it is
+    running and the moment it passes the signal on, and the group of a process
+    the kernel has reaped no longer exists: the kernel answers that there is
+    no such process. The signal was for ffmpeg, which has stopped, so nothing
+    is left to signal and nothing has failed. Letting the refusal out instead
+    ends this program non-zero, which systemd records as a failed unit and the
+    settle reads as a failed artifact.
+
+    `romper/record.py` holds the same four lines for the desktop recorder.
+    They stay apart because this module imports nothing of romper's: it is the
+    program a root-owned unit runs, and the desktop recorder's module reaches
+    the desktop, the display manager and the host (4.7, Q11).
+    """
+    try:
+        os.killpg(pid, number)
+    except ProcessLookupError:
+        pass
+
+
 def capture(request: CaptureRequest) -> None:
     """Record one turn's screen into the artifact file.
 
@@ -213,7 +243,7 @@ def capture(request: CaptureRequest) -> None:
         nonlocal stopping
         stopping = True
         if process is not None and process.poll() is None:
-            os.killpg(process.pid, signal.SIGINT)
+            interrupt_group(process.pid, signal.SIGINT)
 
     signal.signal(signal.SIGINT, interrupt)
     signal.signal(signal.SIGTERM, interrupt)
@@ -237,12 +267,20 @@ def capture(request: CaptureRequest) -> None:
         if stopping:
             # The stop arrived while ffmpeg was being started, so the handler
             # had no process to pass it to.
-            os.killpg(process.pid, signal.SIGINT)
+            interrupt_group(process.pid, signal.SIGINT)
         process.wait(timeout=request.seconds + EXIT_GRACE_SECONDS)
     except BaseException:
         if process is not None and process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            interrupt_group(process.pid, signal.SIGKILL)
+            try:
+                process.wait(timeout=KILL_REAP_SECONDS)
+            except subprocess.TimeoutExpired:
+                print(
+                    f"romper: ffmpeg {process.pid} did not end within "
+                    f"{KILL_REAP_SECONDS}s of the kill, so this recorder is "
+                    "ending and leaving it to the host",
+                    file=sys.stderr,
+                )
         raise
     finally:
         os.close(fd)

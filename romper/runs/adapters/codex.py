@@ -1,40 +1,58 @@
-"""Fixed bundled synthetic Codex-shaped JSON-RPC stdio runner.
+"""Codex app-server sessions and their sandboxed readiness probe."""
 
-Runs only the bundled same-user test fixture in a short-lived, timeout-bounded,
-reaped child process. Provides no configurable program or production sandbox.
-"""
+from __future__ import annotations
 
 import json
-import os
 import posixpath
-import selectors
 import signal
-import string
 import subprocess
 import time
-from collections import deque
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 from romper.runs import (
     THREAD_MISSING,
     RunError,
     credentials,
+    egress,
     launcher,
     usage,
     valid_thread_id,
 )
-from romper.runs.audit import digest_text
+from romper.runs.adapters.approval import recorded_method, request_digest
+from romper.runs.adapters.base import (
+    SIGNAL_INTERRUPT_GRACE_SECONDS,
+    AdapterSpec,
+    Interrupt,
+    LaunchContext,
+    ProbeContext,
+    ProbeResult,
+    WorkerAbandoned,
+    leader_exit,
+    signal_group,
+)
+from romper.runs.adapters.stdio import (
+    MAX_TURN_OUTPUT_BYTES,
+    WORKER_OUTPUT_LIMIT,
+    WORKER_PROTOCOL_ERROR,
+    FrameReader,
+    _close_stream,
+    _reap_process_group,
+)
+from romper.runs.adapters.stdio import FrameWriter as _FrameWriter
+from romper.runs.adapters.stdio import (
+    WorkerExited as _WorkerExited,
+)
 from romper.runs.layout import WORKTREE_MOUNT, RunsLayout
 from romper.runs.transitions import WORKER_REJECTED, Control, TurnOutcome
 
 if TYPE_CHECKING:
-    from romper.runs.readiness import PinnedBinary
+    from romper.runs.readiness import PinnedBinary, Reason
 
-_FIXTURE_SCRIPT = Path(__file__).resolve().with_name("_codex_fixture.py")
+_FIXTURE_SCRIPT = Path(__file__).resolve().parent.parent / "_codex_fixture.py"
 FIXTURE_TIMEOUT_SECONDS = 10.0
 # How long a background turn's worker may say nothing before romper fails the
 # turn. It bounds one read, never the turn: `[runs] turn_timeout` is the turn's
@@ -44,20 +62,6 @@ BACKGROUND_FIXTURE_TIMEOUT_SECONDS = 50.0
 # end the turn, before it stops the worker itself.
 CANCEL_GRACE_SECONDS = 10.0
 EXIT_GRACE_SECONDS = 10.0
-GROUP_TERM_GRACE_SECONDS = 2.0
-GROUP_REAP_TIMEOUT_SECONDS = 3.0
-STOP_POLL_INTERVAL_SECONDS = 0.05
-# What one turn's worker may send, and what it may be sent (C19). Each bound
-# is a module attribute, so the fault driver scales it down and no test waits
-# for a real one. There is no bound on how many frames a turn may send: the
-# bytes, the items and the stored events are what cost anything.
-#
-# How much of its stdout romper reads at once, and the longest line it reads
-# at all. A line over the limit is refused whichever chunk carries its end.
-READ_CHUNK_BYTES = 64 * 1024
-MAX_FRAME_BYTES = 1024 * 1024
-# Everything one turn may read from its worker's stdout.
-MAX_TURN_OUTPUT_BYTES = 256 * 1024 * 1024
 # How many items a worker may have started and not finished at one time.
 MAX_OPEN_ITEMS = 64
 # How much of one item's output romper keeps. The rest is counted, not kept.
@@ -66,10 +70,6 @@ MAX_ITEM_OUTPUT_BYTES = 16 * 1024
 # ledger accepts, so a name past its own limit is still read and refused where
 # the counts are recorded, not where the thread opened.
 MAX_MODEL_LENGTH = 1024
-# How long one frame may wait for the worker to accept it. Writes are
-# non-blocking and queued, so a worker that stops reading its stdin stops
-# nothing else; one that never reads fails its turn here.
-WRITE_DEADLINE_SECONDS = 5.0
 # JSON-RPC ids this client uses, one per request it sends.
 INITIALIZE_ID = 1
 THREAD_OPEN_ID = 2
@@ -77,6 +77,19 @@ TURN_START_ID = 3
 TURN_INTERRUPT_ID = 4
 LOGIN_ID = 5
 HANDSHAKE_DEADLINE_SECONDS = 30.0
+PROBE_EXIT_GRACE_SECONDS = 2.0
+PROBE_LOGIN_ID = 2
+ACCOUNT_READ_ID = 3
+MAX_ERROR_CODE = 2**31
+# What `account/read` names when the agent has read a stored account login:
+# which account it is, and where that account's turns are routed. Both came
+# back from the pinned 0.163.0 on HOST (C18 Tier 2A, 2026-12-12), and
+# `chatgptAccountId` is the field the pin's own token refresh marks required.
+# An account the agent cannot name, or cannot route to, is a login this root
+# cannot run a turn with, so readiness says so instead of reading as ready.
+# The plan type is left out on purpose: the pin marks its own plan field
+# nullable.
+ACCOUNT_READ_REQUIRED = (("account", "type"), ("workspaceRouting", "chatgptAccountId"))
 CLIENT_INFO = {"name": "romper", "version": "0.1.0"}
 # A steer's request id is this plus its seq, so its reply names the steer.
 STEER_ID_BASE = 1000
@@ -118,11 +131,6 @@ MAX_REPORTED_PATH_BYTES = 4096
 # the protocol's own words, and when it asked past the limit below.
 APPROVAL_REFUSED = "approval_refused"
 APPROVAL_LIMIT = "approval_limit"
-# Why a turn ends when its worker sent more than one turn reads, sent what no
-# frame can be read from, or would not take what romper sent it (C19).
-WORKER_OUTPUT_LIMIT = "worker_output_limit"
-WORKER_PROTOCOL_ERROR = "worker_protocol_error"
-WORKER_UNRESPONSIVE = "worker_unresponsive"
 # How many server requests romper records and answers in one turn, and in one
 # launch. The last of them is refused and fails it, whatever it asked for, so
 # a worker can neither keep a run waiting nor fill its event log.
@@ -182,42 +190,6 @@ DENIALS: dict[str, Denial] = {
 # (`item/tool/requestUserInput`, `item/tool/call`, `attestation/generate`),
 # the token refresh romper never answers, and anything romper has not seen.
 NO_DENIAL = Denial("other", None, None)
-# What a record keeps of a request's method: a name of this shape and length,
-# or `UNNAMED_METHOD`. Every method the protocol defines is shorter and holds
-# only these characters.
-MAX_METHOD_LENGTH = 64
-METHOD_CHARS = frozenset(string.ascii_letters + string.digits + "/._-")
-UNNAMED_METHOD = "unknown"
-
-
-def request_digest(params: object) -> dict[str, int | str]:
-    """What romper keeps of a server request: its length and its digest. The
-    request's own text is never stored, logged or reported (O8)."""
-    return digest_text(json.dumps(params, sort_keys=True, separators=(",", ":")))
-
-
-def recorded_method(method: str) -> str:
-    """What a record keeps of the method a worker named: a method-shaped name,
-    or a fixed word.
-
-    The worker writes this string, and a frame holds up to a mebibyte of it.
-    Without this the record is a place for a worker to store its own text
-    (3C-B-3). A record whose name romper drops still says what kind of request
-    it was and carries the request's digest, so a reader loses nothing it could
-    act on.
-    """
-    if 0 < len(method) <= MAX_METHOD_LENGTH and set(method) <= METHOD_CHARS:
-        return method
-    return UNNAMED_METHOD
-
-
-class WorkerAbandoned(Exception):
-    """The daemon is shutting down, so this turn is left where it is.
-
-    The session's own cleanup terminates and reaps the worker group, and the
-    daemon then settles the run with the recovery table, as a restart after a
-    crash would. Nothing about the run is written on this path.
-    """
 
 
 def turn_timed_out(started: float, limit: float | None) -> bool:
@@ -258,126 +230,9 @@ def _parse_frame(raw_line: bytes) -> dict[str, object]:
     return frame
 
 
-class _FrameReader:
+class _FrameReader(FrameReader):
     def __init__(self, stdout_fd: int) -> None:
-        self._fd = stdout_fd
-        self._buf = bytearray()
-        # Everything this reader has taken from the worker, against the bound
-        # on what one turn may read.
-        self.bytes_read = 0
-        self.frames_read = 0
-        self._selector = selectors.DefaultSelector()
-        self._selector.register(stdout_fd, selectors.EVENT_READ)
-
-    def close(self) -> None:
-        try:
-            self._selector.unregister(self._fd)
-        except (KeyError, ValueError):
-            pass
-        self._selector.close()
-
-    def read_frame(
-        self,
-        deadline: float,
-        *,
-        on_poll: Callable[[], bool] | None = None,
-        poll_interval: float = STOP_POLL_INTERVAL_SECONDS,
-    ) -> dict[str, object] | None:
-        while True:
-            # The line's own length decides, so where its end falls inside a
-            # chunk changes nothing: a line romper has read past the limit is
-            # refused whether its newline has arrived or not.
-            newline = self._buf.find(b"\n")
-            if newline != -1:
-                if newline > MAX_FRAME_BYTES:
-                    raise RunError(
-                        WORKER_PROTOCOL_ERROR,
-                        "codex fixture sent a line past the limit",
-                    )
-                raw_line = bytes(self._buf[:newline])
-                del self._buf[: newline + 1]
-                self.frames_read += 1
-                return _parse_frame(raw_line)
-            if len(self._buf) > MAX_FRAME_BYTES:
-                raise RunError(
-                    WORKER_PROTOCOL_ERROR, "codex fixture sent a line past the limit"
-                )
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RunError("worker_timeout", "codex fixture timed out")
-            wait_seconds = min(remaining, poll_interval) if on_poll else remaining
-            events = self._selector.select(timeout=wait_seconds)
-            if not events:
-                if on_poll is not None and on_poll():
-                    return None
-                continue
-            try:
-                chunk = os.read(self._fd, READ_CHUNK_BYTES)
-            except OSError:
-                raise RunError(
-                    "worker_failed", "failed reading from codex fixture"
-                ) from None
-            if not chunk:
-                raise RunError("worker_failed", "codex fixture exited unexpectedly")
-            self.bytes_read += len(chunk)
-            if self.bytes_read > MAX_TURN_OUTPUT_BYTES:
-                raise RunError(
-                    WORKER_OUTPUT_LIMIT, "codex fixture sent more than one turn reads"
-                )
-            self._buf.extend(chunk)
-
-
-class _FrameWriter:
-    """Every frame romper sends its worker, written as its stdin accepts it.
-
-    The worker's stdin is non-blocking and the frames wait in this queue, so a
-    worker that stops reading can never stop the driver from reading frames or
-    from reading what the operator asked for. A frame the worker has not taken
-    within `WRITE_DEADLINE_SECONDS` fails the turn: nothing romper does from
-    then on could reach that worker (C19).
-    """
-
-    def __init__(self, stdin: IO[bytes]) -> None:
-        self._stdin = stdin
-        self._fd = stdin.fileno()
-        os.set_blocking(self._fd, False)
-        # Each frame with the time by which the worker must have taken it. The
-        # frame at the front is the one being written.
-        self._queue: deque[tuple[bytes, float]] = deque()
-        self._written = 0
-
-    @property
-    def pending_bytes(self) -> int:
-        """What romper has handed this writer and the worker has not taken."""
-        return sum(len(data) for data, _ in self._queue) - self._written
-
-    def send(self, data: bytes) -> None:
-        self._queue.append((data, time.monotonic() + WRITE_DEADLINE_SECONDS))
-        self.pump()
-
-    def pump(self) -> bool:
-        """Write what the worker will take now. Always False: a frame still
-        waiting is no reason for a reader to stop waiting for its own."""
-        while self._queue:
-            data, deadline = self._queue[0]
-            try:
-                self._written += os.write(self._fd, memoryview(data)[self._written :])
-            except BlockingIOError:
-                pass
-            except OSError:
-                raise RunError(
-                    "worker_failed", "failed writing to codex fixture"
-                ) from None
-            if self._written < len(data):
-                if time.monotonic() >= deadline:
-                    raise RunError(
-                        WORKER_UNRESPONSIVE,
-                        f"codex fixture left {self.pending_bytes} bytes unread",
-                    )
-                return False
-            self._queue.popleft()
-            self._written = 0
-        return False
+        super().__init__(stdout_fd, _parse_frame, MAX_TURN_OUTPUT_BYTES)
 
 
 def _send_frame(writer: _FrameWriter, payload: dict[str, object]) -> None:
@@ -415,57 +270,6 @@ def _initialize(writer: _FrameWriter, reader: _FrameReader, deadline: float) -> 
     if not isinstance(reply.get("result"), dict) or "error" in reply:
         raise RunError("worker_failed", "Codex initialize failed")
     _send_frame(writer, {"jsonrpc": "2.0", "method": "initialized"})
-
-
-def _close_stream(stream: IO[bytes] | None) -> None:
-    if stream is not None:
-        try:
-            stream.close()
-        except OSError:
-            pass
-
-
-def _signal_group(proc: subprocess.Popen[bytes], signum: int) -> None:
-    # Popen sets returncode only when it reaps the leader. An unreaped leader
-    # keeps its PID, and so the group ID, from reuse by another process.
-    if proc.returncode is not None:
-        return
-    try:
-        os.killpg(proc.pid, signum)
-    except (ProcessLookupError, PermissionError):
-        pass
-
-
-def _await_leader_exit(proc: subprocess.Popen[bytes], timeout: float) -> None:
-    # The fixture's stdout pipe is open only in the fixture itself, so EOF
-    # marks its exit without reaping it.
-    if proc.stdout is None or proc.stdout.closed:
-        return
-    fd = proc.stdout.fileno()
-    deadline = time.monotonic() + timeout
-    with selectors.DefaultSelector() as selector:
-        selector.register(fd, selectors.EVENT_READ)
-        while (remaining := deadline - time.monotonic()) > 0:
-            if selector.select(timeout=remaining):
-                try:
-                    if not os.read(fd, 4096):
-                        return
-                except OSError:
-                    return
-
-
-def _reap_process_group(proc: subprocess.Popen[bytes]) -> None:
-    _close_stream(proc.stdin)
-    _signal_group(proc, signal.SIGTERM)
-    if proc.returncode is None:
-        _await_leader_exit(proc, GROUP_TERM_GRACE_SECONDS)
-    _signal_group(proc, signal.SIGKILL)
-    _close_stream(proc.stdout)
-    _close_stream(proc.stderr)
-    try:
-        proc.wait(timeout=GROUP_REAP_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 def _valid_reported_path(value: str) -> bool:
@@ -548,6 +352,53 @@ def _open_thread(
     return str(opened), model[:MAX_MODEL_LENGTH] if model is not None else None
 
 
+class CodexAdapter:
+    # The app-server can read a credential without starting a turn. An
+    # account login requires egress and is probed only by the local CLI.
+    has_handshake = True
+
+    def readiness(self, spec: AdapterSpec, probe: ProbeContext) -> Reason | ProbeResult:
+        from romper.runs.readiness import Reason
+
+        try:
+            return _run_handshake(
+                probe.layout,
+                probe.sandbox,
+                probe.pinned,
+                spec.key,
+                way_out=probe.egress,
+                allow_account_probe=probe.allow_account_probe,
+            )
+        except RunError as error:
+            return Reason(
+                "handshake_failed",
+                f"the pinned {spec.key} binary did not take the stored credential: "
+                f"{error.message}",
+            )
+
+    def session(self, spec: AdapterSpec, ctx: LaunchContext) -> CodexSession:
+        return CodexSession.start(
+            worktree=ctx.worktree,
+            home_dir=ctx.home_dir,
+            lock_fd=ctx.lock_fd,
+            sandbox=ctx.sandbox,
+            thread_id=ctx.thread_id,
+            pinned=ctx.pinned,
+            layout=ctx.layout,
+            startup_timeout=(
+                FIXTURE_TIMEOUT_SECONDS
+                if ctx.pinned is None
+                else HANDSHAKE_DEADLINE_SECONDS
+            ),
+            display=ctx.display,
+            on_spawn=ctx.on_spawn,
+        )
+
+    def check_available(self, spec: AdapterSpec) -> None:
+        if spec.catalog_id is None:
+            ensure_codex_fixture_available()
+
+
 class CodexSession:
     def __init__(
         self,
@@ -591,10 +442,11 @@ class CodexSession:
         sandbox: launcher.WorkerLaunch | None = None,
         startup_timeout: float = FIXTURE_TIMEOUT_SECONDS,
         thread_id: str | None = None,
-        pinned: "PinnedBinary | None" = None,
+        pinned: PinnedBinary | None = None,
         layout: RunsLayout | None = None,
         display: launcher.DisplayLease | None = None,
-    ) -> "CodexSession":
+        on_spawn: Callable[[subprocess.Popen[bytes]], None] = lambda proc: None,
+    ) -> CodexSession:
         """Launch the fixture, inside the sandbox when this root has one. The
         launcher owns how the process starts. This session owns the handshake
         and the turn, which read the same way either way.
@@ -637,6 +489,7 @@ class CodexSession:
                     auth_file=auth_file,
                     display=display,
                 )
+                on_spawn(proc)
                 if key is None:
                     handover.close()
                 assert proc.stdout is not None and proc.stdin is not None
@@ -689,11 +542,24 @@ class CodexSession:
         self._closed = True
 
     def verify_exited(self) -> None:
-        if not self._verified_exit or self.proc.poll() != 0:
+        if self.escalated:
+            return
+        if not self._verified_exit:
             raise RunError(
                 "worker_failed",
                 "codex fixture did not exit cleanly before snapshot",
             )
+
+    def worker_counts(self) -> dict[str, int] | None:
+        if not self.sandboxed_codex:
+            return None
+        return {
+            "frames": self.reader.frames_read,
+            "bytes": self.reader.bytes_read,
+            "items_started": self.items_started,
+            "peak_open_items": self.peak_open_items,
+            "paths_skipped": self.paths_skipped,
+        }
 
     def _finish_process(self, deadline: float) -> None:
         if self.proc.stdin is not None:
@@ -703,7 +569,7 @@ class CodexSession:
                 pass
         remaining = max(0.2, deadline - time.monotonic())
         try:
-            rc = self.proc.wait(timeout=remaining)
+            rc = leader_exit(self.proc, remaining)
         except subprocess.TimeoutExpired:
             raise RunError(
                 "worker_timeout", "codex fixture did not exit in time"
@@ -718,14 +584,16 @@ class CodexSession:
         prompt: str,
         on_event: Callable[[str, dict[str, object]], None],
         on_started: Callable[[], None] | None = None,
+        on_thread_id: Callable[[str], None] | None = None,
         on_request: Callable[[dict[str, object]], None] | None = None,
         on_usage: Callable[[usage.Advance | usage.Fault], None] | None = None,
-        read_control: Callable[[], Control] | None = None,
+        read_control: Callable[[], tuple[Control, int | None]] | None = None,
         check_egress: Callable[[], None] | None = None,
         should_abandon: Callable[[], bool] | None = None,
-        claim_steer: Callable[[], tuple[int, str] | None] | None = None,
+        claim_steer: Callable[[int], str | None] | None = None,
         on_steer: Callable[[int, str | None], None] | None = None,
-        idle_timeout: float = FIXTURE_TIMEOUT_SECONDS,
+        interrupt: Interrupt = Interrupt.PROTOCOL,
+        idle_timeout: float | None = FIXTURE_TIMEOUT_SECONDS,
         turn_timeout: float | None = None,
     ) -> TurnOutcome:
         """Send the turn's input and read the turn to its end.
@@ -743,10 +611,9 @@ class CodexSession:
         the baseline live in the `TurnUsage` built here, so they last exactly
         as long as the turn does.
 
-        While the turn runs and no cancel is wanted, each idle poll asks
-        `claim_steer` for a steer the store has already marked sent and
-        writes it as `turn/steer`; `on_steer` gets each reply, with None for
-        delivered or the code it was rejected with.
+        When the control read finds a pending steer, `claim_steer` marks it
+        sent and returns its prompt. The driver writes it as `turn/steer`;
+        `on_steer` gets each reply, with None for delivered or the rejection code.
 
         Each poll asks `check_egress` whether the rules this worker's traffic
         is judged by are still the ones romper wrote. It raises when they are
@@ -754,16 +621,25 @@ class CodexSession:
         romper did not write is not given a grace to finish in.
 
         Each poll reads `read_control` once. A stop or an interrupt, or a turn
-        past `turn_timeout` seconds, sends `turn/interrupt` once; a worker
+        past `turn_timeout` seconds, asks the worker to interrupt once. A worker
         that does not end the turn within the grace is left for the caller to
         stop, with `escalated` set. Returns how the turn ended: the timeout
         when the driver decided it, else the worker's own report.
+        During cancellation, a `store_unavailable` control read waits for the
+        next poll. The settle reads the stored control state again.
 
         `idle_timeout` is how long the worker may say nothing before its turn
         fails `worker_timeout`. It bounds one read, not the whole turn:
         `turn_timeout` is the turn's own bound, and a worker that keeps
         reporting runs until it (3C-B-8).
         """
+        if idle_timeout is None:
+            idle_timeout = (
+                (turn_timeout or 0) + CANCEL_GRACE_SECONDS
+                if self.sandboxed_codex
+                else BACKGROUND_FIXTURE_TIMEOUT_SECONDS
+            )
+        read_timeout = idle_timeout
         steers_sent: dict[int, int] = {}
         turn_usage = usage.TurnUsage(self.model)
 
@@ -775,15 +651,14 @@ class CodexSession:
                 raise WorkerAbandoned("the run daemon is shutting down")
             return False
 
-        def send_steers() -> None:
+        def send_steer(seq: int) -> None:
             """D5: the claim commits first, then the frame goes out, so a
             steer is written at most once."""
             if claim_steer is None or self.turn_id is None:
                 return
-            claimed = claim_steer()
-            if claimed is None:
+            text = claim_steer(seq)
+            if text is None:
                 return
-            seq, text = claimed
             steers_sent[STEER_ID_BASE + seq] = seq
             _send_frame(
                 self.writer,
@@ -799,24 +674,6 @@ class CodexSession:
                 },
             )
 
-        timed_out = False
-        next_control_read = 0.0
-
-        def cancel_asked() -> bool:
-            """The driver's own decisions, then at most one control read per
-            poll interval, so a worker that floods frames is read between
-            them without a store read per frame."""
-            nonlocal timed_out, next_control_read
-            if not timed_out and turn_timed_out(started, turn_timeout):
-                timed_out = True
-            if timed_out:
-                return True
-            now = time.monotonic()
-            if read_control is None or now < next_control_read:
-                return False
-            next_control_read = now + STOP_POLL_INTERVAL_SECONDS
-            return read_control() is not Control.RUN
-
         def egress_poll() -> None:
             """The one place the egress check is asked from. The caller bounds
             how often it reads the kernel, so this asks on every frame and
@@ -826,26 +683,30 @@ class CodexSession:
             if check_egress is not None:
                 check_egress()
 
+        operator_control = Control.RUN
+        timed_out = False
+
         def control_poll() -> bool:
+            nonlocal operator_control, timed_out
             abandon_poll()
             self.writer.pump()
             egress_poll()
-            if cancel_asked():
+            steer_seq = None
+            if read_control is not None and operator_control is not Control.STOP:
+                try:
+                    operator_control, steer_seq = read_control()
+                except RunError as error:
+                    if not cancel_wanted or error.code != "store_unavailable":
+                        raise
+            if cancel_wanted:
+                return False
+            timed_out = turn_timed_out(started, turn_timeout)
+            if timed_out or operator_control is not Control.RUN:
                 return True
-            send_steers()
+            if steer_seq is not None:
+                send_steer(steer_seq)
             return False
 
-        def cancelled_poll() -> bool:
-            abandon_poll()
-            self.writer.pump()
-            egress_poll()
-            return False
-
-        # While the turn runs, a poll watches for a stop, an interrupt, the
-        # timeout, a shutdown, frames still to go out and steers to send.
-        # After a cancel, the shutdown and the frames still to go out are
-        # left: the interrupt is one of them.
-        running_poll: Callable[[], bool] = control_poll
         started = time.monotonic()
         abandon_poll()
         # A stop that is already pending still sends the turn: the run's
@@ -892,16 +753,20 @@ class CodexSession:
             start would end every turn before the configured timeout could ever
             fire (3C-B-8).
             """
-            idle = time.monotonic() + idle_timeout
+            idle = time.monotonic() + read_timeout
             return idle if cancel_deadline is None else min(idle, cancel_deadline)
 
         def _want_cancel() -> None:
-            """Cancel this turn. The interrupt names the turn it ends, so it
-            goes out as soon as the worker has said which turn is running."""
+            """Start the grace and interrupt once the worker accepts the turn."""
             nonlocal cancel_wanted, cancel_deadline
             if not cancel_wanted:
                 cancel_wanted = True
-                cancel_deadline = time.monotonic() + CANCEL_GRACE_SECONDS
+                grace = (
+                    SIGNAL_INTERRUPT_GRACE_SECONDS
+                    if interrupt is Interrupt.SIGINT
+                    else CANCEL_GRACE_SECONDS
+                )
+                cancel_deadline = time.monotonic() + grace
             _flush_cancel()
 
         def _flush_cancel() -> None:
@@ -909,6 +774,9 @@ class CodexSession:
             if cancel_sent or not cancel_wanted or self.turn_id is None:
                 return
             cancel_sent = True
+            if interrupt is Interrupt.SIGINT:
+                signal_group(self.proc, signal.SIGINT)
+                return
             _send_frame(
                 self.writer,
                 {
@@ -984,22 +852,22 @@ class CodexSession:
             # egress check is asked from here too.
             self.writer.pump()
             egress_poll()
-            if not cancel_wanted and cancel_asked():
-                _want_cancel()
             try:
-                frame = self.reader.read_frame(
-                    read_deadline(),
-                    on_poll=running_poll if not cancel_wanted else cancelled_poll,
-                )
+                frame = self.reader.read_frame(read_deadline(), on_poll=control_poll)
             except RunError as error:
-                if not (
+                signal_exit = (
+                    cancel_sent
+                    and interrupt is Interrupt.SIGINT
+                    and isinstance(error, _WorkerExited)
+                )
+                grace_expired = (
                     cancel_wanted
                     and error.code == "worker_timeout"
                     and self.turn_id is not None
-                ):
+                )
+                if not (signal_exit or grace_expired):
                     raise
-                # The worker kept its turn past the grace. Stopping it is an
-                # exit romper caused, so the turn is not failed for it.
+                # Teardown still drains the group and scope before snapshotting.
                 self.escalated = True
                 return (
                     TurnOutcome.TURN_TIMEOUT if timed_out else TurnOutcome.INTERRUPTED
@@ -1320,3 +1188,157 @@ class CodexSession:
                     "codex fixture emitted invalid agentMessage",
                 )
             on_event("message.assistant", {"text": text})
+
+
+def _run_handshake(
+    layout: RunsLayout,
+    launch: launcher.WorkerLaunch,
+    pinned: PinnedBinary,
+    agent: str,
+    *,
+    way_out: egress.WorkerEgress | None,
+    allow_account_probe: bool,
+) -> ProbeResult:
+    deadline = time.monotonic() + HANDSHAKE_DEADLINE_SECONDS
+    with credentials.handover(layout, agent) as credential:
+        account_kind = credential.kind is credentials.CredentialKind.ACCOUNT
+        if account_kind and not allow_account_probe:
+            return ProbeResult.SKIPPED
+        if credential.kind is credentials.CredentialKind.NONE:
+            raise RunError(
+                "credential_missing",
+                "the stored credential was cleared before the handshake read it",
+            )
+        if account_kind:
+            if way_out is None:
+                raise RunError(
+                    "egress_unavailable",
+                    "a handshake that hands over a stored account login has to "
+                    "reach the agent's provider, and this root gives a "
+                    "sandboxed worker no way out",
+                )
+            launch = _probe_launch(launch, way_out)
+        # The hand-off for an account login is the spawn: bubblewrap copies the
+        # stored file into the agent's private home from a descriptor, and the
+        # shared lock is held until that call returns. For an API key it is the
+        # login request below, over the agent's stdin.
+        proc = launcher.start_probe(
+            launch,
+            binary=pinned.path,
+            auth_file=credentials.account_file(credential) if account_kind else None,
+            code_mode_host=(
+                None if pinned.code_mode_host is None else pinned.code_mode_host.path
+            ),
+        )
+        reader: _FrameReader | None = None
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            reader = _FrameReader(proc.stdout.fileno())
+            writer = _FrameWriter(proc.stdin)
+            _initialize(writer, reader, deadline)
+            if not account_kind:
+                assert credential.key is not None
+                _request(
+                    writer,
+                    reader,
+                    deadline,
+                    PROBE_LOGIN_ID,
+                    "account/login/start",
+                    {"type": "apiKey", "apiKey": credential.key},
+                )
+            account = _request(
+                writer, reader, deadline, ACCOUNT_READ_ID, "account/read", {}
+            )
+            named = account.get("account")
+            # An account naming nothing is an agent that read no account: the
+            # reply has the shape and says nothing, which is not an answer.
+            if not isinstance(named, dict) or not named:
+                raise RunError(
+                    "worker_protocol_error", "the agent named no account it reads"
+                )
+            if account_kind:
+                _check_account_read(account)
+        finally:
+            if reader is not None:
+                reader.close()
+            _end_probe(proc)
+    return ProbeResult.VERIFIED
+
+
+def _check_account_read(account: dict[str, object]) -> None:
+    """Refuse an `account/read` that leaves out a field a stored account login
+    comes back with.
+
+    Only the names are read; what they hold is the account's own and reaches
+    no reason, no log and no caller. A missing field is named, because the
+    name is the protocol's, not the account's.
+    """
+    for table, field in ACCOUNT_READ_REQUIRED:
+        held = account.get(table)
+        value = held.get(field) if isinstance(held, dict) else None
+        if not isinstance(value, str) or not value:
+            raise RunError(
+                "worker_protocol_error",
+                f"the account the agent read names no {table}.{field}",
+            )
+
+
+def _probe_launch(
+    launch: launcher.WorkerLaunch, way_out: egress.WorkerEgress
+) -> launcher.WorkerLaunch:
+    """The same sandbox with the worker's way out attached, which a handshake
+    for a stored account login runs in.
+
+    The agent reads an account login through the provider: with no network at
+    all its `account/read` answers `workspace routing discovery timed out`
+    (measured on HOST at C15's Tier 2A), so an account handshake gets the way
+    out the device-code login already gets. An API key names its account
+    without reaching anything, so that handshake keeps the empty network
+    namespace it was designed with.
+    """
+    return launcher.WorkerLaunch(
+        bwrap=launch.bwrap, run_ids=launch.run_ids, egress=way_out
+    )
+
+
+def _end_probe(proc: subprocess.Popen[bytes]) -> None:
+    """End the probe's sandbox. Its stdin closes first, which every app-server
+    takes as its stop, so the agent writes what it has to and exits on its
+    own; whatever is left after the grace is signalled and reaped."""
+    _close_stream(proc.stdin)
+    try:
+        proc.wait(timeout=PROBE_EXIT_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+    _reap_process_group(proc)
+
+
+def _request(
+    writer: _FrameWriter,
+    reader: _FrameReader,
+    deadline: float,
+    request_id: int,
+    method: str,
+    params: dict[str, object],
+) -> dict[str, object]:
+    """One request and the reply that names it. Frames the agent sends in
+    between are read and dropped: a handshake asks for nothing else."""
+    _send_frame(
+        writer,
+        {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
+    )
+    frame = _read_reply(writer, reader, deadline, request_id)
+    error = frame.get("error")
+    if isinstance(error, dict):
+        code = error.get("code")
+        # The number is the agent's own, so only one of the size the protocol
+        # defines is printed: a reason the operator reads carries a code, not
+        # thousands of digits of whatever the agent put there.
+        shown = (
+            code if type(code) is int and abs(code) < MAX_ERROR_CODE else "of no number"
+        )
+        raise RunError("worker_failed", f"{method} was refused with error {shown}")
+    result = frame.get("result")
+    if not isinstance(result, dict):
+        raise RunError("worker_protocol_error", f"{method} got no result")
+    return result

@@ -18,10 +18,11 @@ make runs in a worker thread, so one slow read cannot stall the loop.
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import BinaryIO
 
 import anyio
 from mcp import types
@@ -31,7 +32,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from romper.runs import (
@@ -44,7 +45,7 @@ from romper.runs import (
     valid_run_id,
     wakeup,
 )
-from romper.runs.authz import RunAction
+from romper.runs.authz import RunAction, authorize
 from romper.runs.errors import error_status, remote_body
 from romper.runs.layout import RunsLayout
 from romper.runs.mcp_tools import TOOLS, ToolCall
@@ -66,12 +67,19 @@ BASE_PATH = "/v1"
 # The grant of the request being served. The gate sets it, and a handler reads
 # it instead of being handed a principal through every call.
 GRANT: ContextVar[Grant] = ContextVar("runs_grant")
-# How many blocking calls the app may have in flight, and how many of them may
-# be a `git diff`. Both are sized to leave room beyond the stream cap D7 adds;
-# no measurement backs either number.
+# How many blocking calls the app may have in flight, how many of them may be
+# a `git diff`, and how many may be a readiness probe. All three are sized to
+# leave room beyond the stream cap D7 adds; no measurement backs any of the
+# numbers. A probe runs a sandboxed handshake for each configured worker, so
+# it is capped the way a diff is: a read token cannot make this host start a
+# sandbox per agent as fast as it can send requests.
 THREAD_LIMIT = 64
 DIFF_LIMIT = 4
+PROBE_LIMIT = 2
 NO_STORE = {"Cache-Control": "no-store"}
+# How much of an artifact one read takes. The file is a recording, so it is
+# read in pieces rather than held in memory.
+ARTIFACT_CHUNK_BYTES = 1024 * 1024
 AUTHENTICATE = {"WWW-Authenticate": "Bearer"}
 _SCHEME = re.compile(r"[Bb][Ee][Aa][Rr][Ee][Rr]")
 # The two filters a listing takes, as a client writes them.
@@ -124,6 +132,9 @@ class RestRoute:
 
 
 ROUTES: tuple[RestRoute, ...] = (
+    # Which agents this host could run. It names no run and no repository, so
+    # it is the one read whose grant is judged on its scope alone.
+    RestRoute("/agents", "GET", RunAction.AGENTS),
     RestRoute("/runs", "GET", RunAction.LIST),
     RestRoute("/runs", "POST", RunAction.CREATE, body=True),
     RestRoute("/runs/{run_id}", "GET", RunAction.GET),
@@ -220,6 +231,20 @@ async def _in_thread[T](work: Callable[[], T]) -> T:
     return await anyio.to_thread.run_sync(work)
 
 
+def _artifact_chunks(handle: BinaryIO) -> Iterator[bytes]:
+    """The bytes of one artifact, from the file the fetch opened and checked.
+
+    Starlette reads a synchronous iterator in its own thread, so a large file
+    does not block the loop, and the file is closed whether the client read
+    it to the end or went away.
+    """
+    try:
+        while chunk := handle.read(ARTIFACT_CHUNK_BYTES):
+            yield chunk
+    finally:
+        handle.close()
+
+
 def _wants_stream(request: Request) -> bool:
     """Whether this request asked for the stream. Anything else, including a
     request with no `Accept` at all, gets the JSON page."""
@@ -295,6 +320,7 @@ def create_app(
         allowed_hosts.append(f"{tailnet_host}:{https_port}")
         allowed_origins.append(f"https://{tailnet_host}:{https_port}")
     diffs = anyio.Semaphore(DIFF_LIMIT)
+    probes = anyio.Semaphore(PROBE_LIMIT)
 
     def _check_headers(request: Request, *, body: bool) -> None:
         """The ladder every route answers before it reads anything.
@@ -342,6 +368,29 @@ def create_app(
                 return _refused(RunError("run_failed", "run operation failed"))
 
         return endpoint
+
+    async def probe_agents[T](caller: Caller, work: Callable[[], T]) -> T:
+        authorize(caller, RunAction.AGENTS, None)
+        try:
+            probes.acquire_nowait()
+        except anyio.WouldBlock:
+            raise RunError(
+                "readiness_busy", "all readiness probe slots are in use"
+            ) from None
+        try:
+            return await _in_thread(work)
+        finally:
+            probes.release()
+
+    async def list_agents(request: Request) -> Response:
+        """Which agents this host could run. It takes no filter: the answer is
+        every adapter row, and a client reads the row it cares about."""
+        caller = _caller()
+        _only_query(request, frozenset())
+        listed = await probe_agents(
+            caller, lambda: operations.read_agents(layout, config, caller=caller)
+        )
+        return JSONResponse(listed, headers=NO_STORE)
 
     async def list_runs(request: Request) -> Response:
         caller = _caller()
@@ -456,10 +505,12 @@ def create_app(
     async def run_artifacts(request: Request) -> Response:
         """A run's artifacts, or the bytes of one of them.
 
-        The bytes stream from the root-only path the store names, with the
-        content type the row carries, which came from the fixed media-type
-        table and never from the file or the request. A recording or a failed
-        artifact answers 409 with its state instead of a partial file.
+        The bytes stream from the one file the fetch opened and checked, with
+        the content type the row carries, which came from the fixed
+        media-type table and never from the file or the request. The file is
+        never reopened by name, so what this answers is what was checked. A
+        recording or a failed artifact answers 409 with its state instead of
+        a partial file.
         """
         caller = _caller()
         run_id = _run_id(request)
@@ -478,10 +529,14 @@ def create_app(
                 layout, run_id=run_id, artifact_id=str(artifact_id), caller=caller
             )
         )
-        return FileResponse(
-            fetched.path,
+        return StreamingResponse(
+            _artifact_chunks(fetched.handle),
             media_type=fetched.media_type,
-            headers={**NO_STORE, "X-Content-Type-Options": "nosniff"},
+            headers={
+                **NO_STORE,
+                "X-Content-Type-Options": "nosniff",
+                "Content-Length": str(fetched.size),
+            },
         )
 
     async def create_run(request: Request) -> Response:
@@ -657,9 +712,13 @@ def create_app(
                     "invalid_request", "arguments are not the fields this tool takes"
                 ) from None
             call = ToolCall(layout, config, GRANT.get().caller(Transport.MCP))
-            if tool.action is RunAction.DIFF:
-                # The same cap the diff route takes: a token cannot fill the
-                # thread pool with large patches.
+            # The same caps the routes take: a token cannot fill the thread
+            # pool with large patches, nor the host with readiness probes.
+            if tool.action is RunAction.AGENTS:
+                result = await probe_agents(
+                    call.caller, lambda: tool.call(call, values)
+                )
+            elif tool.action is RunAction.DIFF:
                 async with diffs:
                     result = await _in_thread(lambda: tool.call(call, values))
             else:
@@ -688,6 +747,7 @@ def create_app(
 
     handlers: dict[RunAction, Callable[[Request], Awaitable[Reply]]] = {
         RunAction.LIST: list_runs,
+        RunAction.AGENTS: list_agents,
         RunAction.GET: get_run,
         RunAction.EVENTS: run_events,
         RunAction.DIFF: run_diff,

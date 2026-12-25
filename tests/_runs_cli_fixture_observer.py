@@ -21,7 +21,7 @@ def _install_frame_observer(frames_path: Path) -> None:
     protocol test reads them back and checks each frame against the pinned
     schema, so it needs no Codex binary. Frames go to their own file: the
     launch observer's callers compare its lines one by one."""
-    from romper.runs import codex as codex_mod
+    from romper.runs.adapters import codex as codex_mod
 
     original_send = codex_mod._send_frame
 
@@ -46,7 +46,7 @@ def _install_fixture_observer(observer_path: Path) -> None:
     session really ran, and the PID it started. In the sandbox that PID is the
     only one this host can see, because the worker's own PIDs belong to the
     sandbox PID namespace."""
-    from romper.runs import codex as codex_mod
+    from romper.runs.adapters import codex as codex_mod
 
     original_start = codex_mod.CodexSession.start
 

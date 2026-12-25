@@ -5,6 +5,7 @@ snapshot and the settle through their modules, so a test can patch one
 attribute for each.
 """
 
+import errno
 import fcntl
 import os
 import stat
@@ -12,23 +13,23 @@ import subprocess
 import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from romper import display
 from romper.runs import (
-    CODEX_WORKER,
     DEFAULT_TURN_TIMEOUT_MINUTES,
     DISPLAY_UNAVAILABLE,
     FIXTURE_WORKER,
     GUI_UNAVAILABLE,
+    SCOPE_UNDRAINED,
     AgentConfig,
     GuiConfig,
     RepoConfig,
     RunError,
     SandboxConfig,
     artifacts,
-    codex,
     egress,
     launcher,
     readiness,
@@ -36,6 +37,16 @@ from romper.runs import (
     store,
     usage,
     worktree,
+)
+from romper.runs.adapters import (
+    ADAPTERS,
+    AdapterSpec,
+    LaunchContext,
+    Steer,
+    WorkerAbandoned,
+    WorkerSession,
+    adapter_for,
+    group_gone,
 )
 from romper.runs.layout import HOME, WORKTREE, RunsLayout, RunsMode
 from romper.runs.transitions import RunState, Snapshot, TurnOutcome
@@ -45,8 +56,6 @@ SCOPE_GRACE_SECONDS = 5.0
 # How long the daemon waits for the scope systemd-run created to be loaded and
 # to carry an invocation id. The worker has already answered a frame by then.
 INVOCATION_WAIT_SECONDS = 5.0
-# Why a run whose scope would not drain is failed closed.
-SCOPE_UNDRAINED = "scope_undrained"
 # Why a resumed run whose checkout no longer holds its snapshot is refused.
 WORKTREE_CHANGED = "worktree_changed"
 # How long one minute of `[runs] turn_timeout` is. The fault driver scales it
@@ -60,6 +69,15 @@ MAX_TURN_EVENTS = 5000
 # How long a run's display has to make its socket and its cookie, and how
 # often that is asked. Xvfb with no desktop on it needs well under a second.
 DISPLAY_READY_SECONDS = 30.0
+# How long a display stop waits for systemd when its caller has no budget of
+# its own, which is every settle. Xvfb ends well under a second after its
+# signal. The run's row names a display this gave up on, and the proof pass
+# asks for it again, so nothing waits longer: a stopping daemon has a minute
+# for all its runs.
+DISPLAY_STOP_SECONDS = 5.0
+# The least a display stop waits for systemd, however little its caller has
+# left: a request cut off before systemd has it would never be carried out.
+DISPLAY_STOP_FLOOR_SECONDS = 1.0
 DISPLAY_POLL_SECONDS = 0.05
 
 
@@ -85,6 +103,11 @@ def acquire_display(
     cookie are there and belong to the run account, so no launch binds a path
     somebody else created. `/tmp/.X11-unix` is world-writable on every host
     romper runs on, which makes that an ownership check and no boundary.
+
+    The lease keeps the two descriptors that check opened, and every launch of
+    this run binds and reads those, so a unit replaced after the check cannot
+    put another socket or another cookie in a worker's reach. The run closes
+    the lease once its display is released.
     """
     if not gui.enabled:
         raise RunError(
@@ -102,12 +125,15 @@ def acquire_display(
         socket_path = manager.x11 / f"X{number}"
         authority = Path(record.authority)
         _wait_for_display(socket_path, authority)
-        _check_display_owner(layout, socket_path, authority)
+        socket_fd, authority_fd = _check_display_owner(layout, socket_path, authority)
     except BaseException:
         # No worker was given this display, so it goes back here rather than
-        # waiting for a settle to notice.
-        _stop_display(manager, number=number, generation=record.generation)
-        runs.clear_display(run_id=run_id, display=number, generation=record.generation)
+        # waiting for a settle to notice. A stop that did not take leaves the
+        # row naming it, because the row is what asks for the stop again.
+        if _stop_display(manager, number=number, generation=record.generation):
+            runs.clear_display(
+                run_id=run_id, display=number, generation=record.generation
+            )
         raise
     return launcher.DisplayLease(
         display=number,
@@ -115,6 +141,8 @@ def acquire_display(
         socket=socket_path,
         authority=authority,
         invocation_id=invocation_id,
+        socket_fd=socket_fd,
+        authority_fd=authority_fd,
     )
 
 
@@ -142,32 +170,96 @@ def check_display_live(screen: launcher.DisplayLease) -> None:
 
 
 def release_display(
-    runs: store.RunStore, *, run_id: str, number: int, generation: str
+    runs: store.RunStore,
+    *,
+    run_id: str,
+    number: int,
+    generation: str,
+    deadline: float | None = None,
 ) -> bool:
     """Release the display this run holds, once.
 
     The row is what says the run still holds it, so a second release finds
-    nothing to do and stops nothing. The display is stopped before the row is
-    cleared, and a stop that refuses because the display is already gone still
-    clears the row, so a row never keeps naming a number another run may hold
-    by now.
+    nothing to do and stops nothing. The row is cleared only once the display
+    this run was given is gone, so a stop that did not take leaves a row that
+    still names exactly the display to end, which is what the claim loop's next
+    pass reads. The answer is whether this call released it.
+
+    A caller with a budget passes the `time.monotonic()` it ends at. The stop
+    waits no longer than that for systemd, down to a floor of its own, and the
+    write that clears the row no longer than that for the store. Without one
+    the stop waits `DISPLAY_STOP_SECONDS`.
     """
     if not runs.holds_display(run_id=run_id, display=number, generation=generation):
         return False
-    _stop_display(display_manager(), number=number, generation=generation)
-    return runs.clear_display(run_id=run_id, display=number, generation=generation)
+    if not _stop_display(
+        display_manager(), number=number, generation=generation, deadline=deadline
+    ):
+        return False
+    return runs.clear_display(
+        run_id=run_id,
+        display=number,
+        generation=generation,
+        busy=store.busy_left(deadline),
+    )
 
 
-def _stop_display(manager, *, number: int, generation: str) -> None:
-    """Stop one run's display by its own number, generation and kind. A display
-    that is already gone, or that belongs to somebody else by now, is left
-    alone: the caller's row is cleared either way."""
+def _stop_display(
+    manager, *, number: int, generation: str, deadline: float | None = None
+) -> bool:
+    """Stop one run's display by its own number, generation and kind, and
+    answer whether that display is gone.
+
+    The record is the decision, not the exception: the allocator removes a
+    display's record only after its `systemctl stop` returns, and it refuses
+    before it stops anything when the record is missing or names another
+    generation or kind. So a display is gone for this caller when this
+    number's own record no longer names this run's display, whether this call
+    stopped it, somebody else already had, or it was superseded. A stop that
+    could not be completed, and this number's own record read as bytes,
+    fields or a number this host cannot read, answer False: the caller keeps
+    whatever asks for the stop again, and no other display's lease is decided
+    by this one's record (B9).
+
+    A record that is not a session raises `ValueError` wherever it is read
+    (`display.read_session`), so both handlers hold for a record of any
+    shape: this display's own, and a sibling's that the firewall rewrite at
+    the end of a stop reads.
+    """
+    timeout = DISPLAY_STOP_SECONDS
+    if deadline is not None:
+        timeout = max(DISPLAY_STOP_FLOOR_SECONDS, deadline - time.monotonic())
     try:
         manager.stop(
-            f":{number}", expected_generation=generation, kind=display.RUN_KIND
+            f":{number}",
+            expected_generation=generation,
+            kind=display.RUN_KIND,
+            timeout=timeout,
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
+    try:
+        held = manager.record(f":{number}")
+        return (
+            held is None
+            or held.kind != display.RUN_KIND
+            or held.generation != generation
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def display_record_broken(number: int) -> bool:
+    """Whether what lies at this display's record can never decide a stop: it
+    is a link, or it holds no session. A read that failed for another reason
+    may work the next time, so it says nothing about the record."""
+    try:
+        display_manager().record(f":{number}")
+    except ValueError:
+        return True
+    except OSError as error:
+        return error.errno == errno.ELOOP
+    return False
 
 
 def _wait_for_display(socket_path: Path, authority: Path) -> None:
@@ -185,29 +277,51 @@ def _wait_for_display(socket_path: Path, authority: Path) -> None:
 
 def _check_display_owner(
     layout: RunsLayout, socket_path: Path, authority: Path
-) -> None:
-    """Refuse a socket or a cookie that is not the run account's own."""
-    for path, kind in ((socket_path, "socket"), (authority, "cookie")):
-        try:
-            fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
-        except OSError:
-            raise RunError(
-                DISPLAY_UNAVAILABLE, f"the run display's {kind} could not be opened"
-            ) from None
-        try:
+) -> tuple[int, int]:
+    """Refuse a socket or a cookie that is not the run account's own, and keep
+    the two descriptors that were checked.
+
+    The caller holds them for the run's life, so every launch binds and reads
+    exactly what was checked here. A socket cannot be opened for reading, so
+    its descriptor is `O_PATH`, which is all a bind mount needs; the cookie is
+    opened for reading, because its bytes are what a launch copies.
+    """
+    opened: list[int] = []
+    try:
+        for path, kind in ((socket_path, "socket"), (authority, "cookie")):
+            flags = os.O_PATH if kind == "socket" else os.O_RDONLY
+            try:
+                fd = os.open(path, flags | os.O_NOFOLLOW)
+            except OSError:
+                raise RunError(
+                    DISPLAY_UNAVAILABLE, f"the run display's {kind} could not be opened"
+                ) from None
+            opened.append(fd)
             info = os.fstat(fd)
-        finally:
-            os.close(fd)
-        wrong = (
-            not stat.S_ISSOCK(info.st_mode)
-            if kind == "socket"
-            else not stat.S_ISREG(info.st_mode) or bool(info.st_mode & 0o022)
-        )
-        if wrong or info.st_uid != layout.worker_uid:
-            raise RunError(
-                DISPLAY_UNAVAILABLE,
-                f"the run display's {kind} is not one its own unit made",
+            wrong = (
+                not stat.S_ISSOCK(info.st_mode)
+                if kind == "socket"
+                else not stat.S_ISREG(info.st_mode) or bool(info.st_mode & 0o022)
             )
+            if wrong or info.st_uid != layout.worker_uid:
+                raise RunError(
+                    DISPLAY_UNAVAILABLE,
+                    f"the run display's {kind} is not one its own unit made",
+                )
+    except BaseException:
+        for fd in opened:
+            os.close(fd)
+        raise
+    socket_fd, authority_fd = opened
+    return socket_fd, authority_fd
+
+
+class LaunchStopped(Exception):
+    """A stop ended the wait for a worker that never took the turn.
+
+    No failure ended the launch, so the run settles as one stopped before its
+    worker was spawned does.
+    """
 
 
 class LaunchFailed(Exception):
@@ -220,6 +334,33 @@ class LaunchFailed(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+class ScopeUndrained(RunError):
+    """The turn's scope would not drain, so a process of this run may still be
+    writing and spending.
+
+    The run fails closed with this reason, and it keeps its agent's slot until
+    something proves the worker gone, so no second worker of that agent starts
+    beside a live one.
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(SCOPE_UNDRAINED, f"the run scope is not drained: {detail}")
+
+
+@dataclass
+class DrainProof:
+    """Whether this run's worker is proved gone, read by every exit.
+
+    A turn sets it unproved before anything of the run can start, and only
+    that turn's own drain sets it back, so a failure that leaves the question
+    open keeps the run's agent slot however the driver leaves the turn. The
+    daemon's release pass gives the slot back once it has proved the worker
+    gone, read-only.
+    """
+
+    proved: bool = True
 
 
 class MonotonicClock:
@@ -310,7 +451,7 @@ def abandon_if_stopping(stopping: Callable[[], bool] | None) -> None:
     """Leave the run where it is when the daemon is shutting down, so the
     daemon's own settle decides it with the recovery table."""
     if stopping is not None and stopping():
-        raise codex.WorkerAbandoned("the run daemon is shutting down")
+        raise WorkerAbandoned("the run daemon is shutting down")
 
 
 def start_scope(
@@ -338,8 +479,26 @@ def drain_scope(
 ) -> str | None:
     """Drain the scope a host worker ran in, with the live launcher handle when
     this daemon still holds one. None when nothing can write to the run any
-    more; otherwise why the scope is not drained."""
+    more; otherwise why the worker is not proved gone.
+
+    A local worker runs in a process group and has no scope, so its group is
+    the only proof a local root has: a leader the teardown's reap has not
+    collected is a process that may still write, and so is anything the
+    leader left in its group. The session signalled that group while its
+    leader was unreaped, so this only waits for it to empty. A group that does
+    not keeps the run's slot, and the release pass frees it by the run's
+    worker lock. A sandboxed local
+    worker's own processes are in bubblewrap's pid namespace, which ends with
+    bubblewrap, the leader. A turn that never launched holds no handle and
+    proves what it always did.
+    """
     if scope is None:
+        if handle is None:
+            return None
+        if handle.poll() is None:
+            return "the local worker's own process was not reaped"
+        if not group_gone(handle, SCOPE_GRACE_SECONDS):
+            return "a process of the local worker's group is still running"
         return None
     result = scopes.stop(
         handle, scope, grace=SCOPE_GRACE_SECONDS, cgroup_root=layout.cgroup_root
@@ -363,7 +522,10 @@ def drive_turn(
     prompt_digest: dict[str, int | str],
     clock: MonotonicClock,
     lock_fd: int,
-    pin: readiness.PinnedBinary | None = None,
+    drain: DrainProof,
+    spec: AdapterSpec = ADAPTERS[FIXTURE_WORKER],
+    pin: readiness.WorkerPin | None = None,
+    settings: AgentConfig | None = None,
     sandbox: SandboxConfig | None = None,
     egress_watch: egress.EgressWatch | None = None,
     stopping: Callable[[], bool] | None = None,
@@ -378,8 +540,9 @@ def drive_turn(
     `parent_sha` is the revision this turn builds on: the run's base commit
     for its first turn, and the revision the last verified turn left for a
     later one. A failure before the worker accepts the input raises
-    `LaunchFailed`, because the turn never started; one after it settles the
-    turn `failed` with the checkout the worker left. Returns the state the
+    `LaunchFailed`, because the turn never started, and a stop that ended the
+    wait for it raises `LaunchStopped`; a failure after it settles the turn
+    `failed` with the checkout the worker left. Returns the state the
     settle left the run in: `starting` when another turn is queued behind
     this one.
 
@@ -391,10 +554,23 @@ def drive_turn(
     recording is started before the worker and stopped at the teardown, and
     neither call can fail this turn: an artifact is evidence attached to a
     run, never a condition of it (Q13).
+
+    `drain` is the caller's record of whether this turn's worker is proved
+    gone. The teardown is the only thing that can prove it, so any other way
+    out of this turn leaves the caller holding the run's slot.
     """
     run_dir = layout.run_dir(run_id)
     scope = start_scope(layout, runs, run_id=run_id, turn_id=turn_id, turn_seq=turn_seq)
-    session: codex.CodexSession | None = None
+    # From here a worker of this run can exist, and nothing but this turn's own
+    # teardown can say it is gone again.
+    drain.proved = False
+    session: WorkerSession | None = None
+    handle: subprocess.Popen[bytes] | None = None
+
+    def record_worker(proc: subprocess.Popen[bytes]) -> None:
+        nonlocal handle
+        handle = proc
+
     recording: artifacts.Recording | None = None
     undrained: str | None = None
     started = False
@@ -402,6 +578,7 @@ def drive_turn(
     # ranks it above a stop, so the run reports what ended the turn.
     failure: str | None = None
     outcome = TurnOutcome.COMPLETED
+    launch_error: RunError | None = None
     # What this turn's worker had stored, and what the cap turned away.
     events_stored = 0
     events_dropped = 0
@@ -427,20 +604,21 @@ def drive_turn(
                 gui=GuiConfig(enabled=True) if gui is None else gui,
                 clock=clock,
             )
-        session = codex.CodexSession.start(
-            worktree=run_dir / WORKTREE,
-            home_dir=run_dir / HOME,
-            lock_fd=lock_fd,
-            sandbox=launch,
-            thread_id=thread_id,
-            pinned=pin,
-            layout=layout,
-            startup_timeout=(
-                codex.FIXTURE_TIMEOUT_SECONDS
-                if pin is None
-                else codex.HANDSHAKE_DEADLINE_SECONDS
+        session = adapter_for(spec).session(
+            spec,
+            LaunchContext(
+                layout=layout,
+                worktree=run_dir / WORKTREE,
+                home_dir=run_dir / HOME,
+                lock_fd=lock_fd,
+                sandbox=launch,
+                thread_id=thread_id,
+                pinned=pin,
+                display=screen,
+                prompt=prompt or "",
+                settings=settings,
+                on_spawn=record_worker,
             ),
-            display=screen,
         )
         if scope is not None:
             # The worker answered its first frame, so systemd-run has started
@@ -454,7 +632,6 @@ def drive_turn(
                 runs.record_scope_invocation_id(
                     run_id=run_id, turn_id=turn_id, invocation_id=invocation_id
                 )
-        opened_thread = session.thread_id
 
         def record_started() -> None:
             # The worker accepted the input, so the turn is its own from here,
@@ -469,9 +646,12 @@ def drive_turn(
                 base_sha=base_sha,
                 message_at=clock.now(),
                 prompt_digest=prompt_digest,
-                thread_id=opened_thread,
+                thread_id=session.thread_id,
             )
             started = True
+
+        def record_thread_id(thread_id: str) -> None:
+            runs.record_thread_id(run_id=run_id, turn_id=turn_id, thread_id=thread_id)
 
         def event_fits() -> bool:
             # C19: what the worker chose to send is capped per turn. Past the
@@ -547,23 +727,18 @@ def drive_turn(
                 payload={"turn_seq": turn_seq, **payload},
             )
 
-        def claim_steer() -> tuple[int, str] | None:
-            # D5: read, then claim. A stop or an interrupt that settles the
-            # steer in between makes the claim match nothing.
-            seq = runs.next_pending_steer(run_id)
-            if seq is None:
-                return None
-            text = runs.claim_steer(run_id=run_id, seq=seq)
-            return None if text is None else (seq, text)
-
         def settle_steer(seq: int, code: str | None) -> None:
             runs.settle_steer(run_id=run_id, seq=seq, code=code, settled_at=clock.now())
+
+        def claim_steer(seq: int) -> str | None:
+            return runs.claim_steer(run_id=run_id, seq=seq)
 
         timeout_seconds = turn_timeout * SECONDS_PER_MINUTE
         outcome = session.run_turn(
             prompt=prompt or "",
             on_event=record_event,
             on_started=record_started,
+            on_thread_id=record_thread_id,
             on_request=record_approval,
             on_usage=record_usage,
             read_control=lambda: runs.read_control(run_id),
@@ -571,33 +746,40 @@ def drive_turn(
                 None if egress_watch is None else egress.EgressPoll(egress_watch)
             ),
             should_abandon=stopping,
-            claim_steer=claim_steer,
+            claim_steer=None if spec.steer is Steer.NONE else claim_steer,
             on_steer=settle_steer,
-            idle_timeout=(
-                codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS
-                if pin is None
-                else timeout_seconds + codex.CANCEL_GRACE_SECONDS
-            ),
+            interrupt=spec.interrupt,
+            idle_timeout=None,
             turn_timeout=timeout_seconds,
         )
-        if not session.escalated:
-            # A worker the driver had to stop is reaped below instead.
+        if started:
             session.verify_exited()
+        elif outcome is not TurnOutcome.INTERRUPTED:
+            # The timeout ended the wait for a worker that never took the turn.
+            # The store holds a launch and no turn to settle.
+            raise RunError("worker_timeout", "worker never took the turn")
     except RunError as error:
         if not started:
-            raise LaunchFailed(error.code) from error
-        # The worker had accepted the input, so this is the turn's own
-        # failure: it settles with the checkout the worker left, by the
-        # ranking, instead of failing the run with no snapshot.
-        failure = error.code
-        outcome = TurnOutcome.FAILED
+            launch_error = error
+        else:
+            # The worker accepted the input, so the turn settles with the
+            # checkout it left, by the usual ranking.
+            failure = error.code
+            outcome = TurnOutcome.FAILED
     finally:
         # Nothing of this turn may still write to the run before it is read,
         # and a launch that never finished its handshake leaves a scope too.
-        handle = None if session is None else session.proc
-        if session is not None:
-            session.close()
-        undrained = drain_scope(layout, scope, handle)
+        # The process is the one the launch reported, because a handshake that
+        # failed gives back no session and may leave its worker alive.
+        try:
+            if session is not None:
+                session.close()
+        finally:
+            # The drain is both the only thing that stops the scope and the
+            # only thing that proves the worker gone, so a close that failed
+            # does not skip it, and a drain that fails proves nothing.
+            undrained = drain_scope(layout, scope, handle)
+            drain.proved = undrained is None
         if recording is not None:
             # The worker is gone, so the recorder has every frame of this turn
             # there will be. Its own unit is stopped here and its row settled.
@@ -609,8 +791,13 @@ def drive_turn(
                 clock=clock,
             )
     if undrained is not None:
-        raise RunError(SCOPE_UNDRAINED, f"the run scope is not drained: {undrained}")
+        raise ScopeUndrained(undrained)
+    if launch_error is not None:
+        raise LaunchFailed(launch_error.code) from launch_error
+    if not started:
+        raise LaunchStopped
 
+    counts = None if session is None else session.worker_counts()
     previous_revision = parent_sha if turn_seq > 1 else None
     snapshot = worktree.capture_snapshot(
         run_dir_fd, run_dir, parent_sha or base_sha, layout, turn_seq=turn_seq
@@ -640,16 +827,7 @@ def drive_turn(
                 failure=failure,
                 events_dropped=events_dropped,
                 worker_counts=(
-                    None
-                    if pin is None or session is None
-                    else {
-                        "frames": session.reader.frames_read,
-                        "bytes": session.reader.bytes_read,
-                        "items_started": session.items_started,
-                        "peak_open_items": session.peak_open_items,
-                        "paths_skipped": session.paths_skipped,
-                        "events": events_stored,
-                    }
+                    None if counts is None else {**counts, "events": events_stored}
                 ),
                 before_commit=publish_refs,
             )
@@ -671,18 +849,24 @@ def drive_claimed_run(
     """Build a claimed run's workspace, then drive its turns: the claimed
     one, and each turn queued behind it, on the checkout the turn before it
     left. Any error settles the run failed. A shutdown instead leaves the run
-    as it is, for the daemon to settle with the recovery table."""
+    as it is, for the daemon to settle with the recovery table.
+
+    A failure keeps the run's agent slot unless the turn's teardown proved its
+    worker gone. One rule, read by every handler here, so no way out of a turn
+    can free a slot beside a worker that may still be alive."""
     runs = store.RunStore(layout)
     clock = MonotonicClock()
     run_dir_fd: int | None = None
     lock_fd: int | None = None
     screen: launcher.DisplayLease | None = None
+    drain = DrainProof()
     try:
         # Stored values are parsed here, inside the handler, so a bad one
         # settles the run failed instead of ending the thread.
         clock = MonotonicClock(claim.created_at)
         abandon_if_stopping(stopping)
-        store.check_worker(claim.worker)
+        spec = store.check_worker(claim.worker)
+        adapter = adapter_for(spec)
         launcher.check_worker_launch(layout)
         egress_watch = egress.watch_for(layout, sandbox)
         # Asked before a workspace exists, so a root whose rules do not
@@ -704,8 +888,7 @@ def drive_claimed_run(
                 run_dir_fd = layout.open_run_dir(claim.run_id, create=False)
             except OSError as error:
                 raise LaunchFailed(WORKTREE_CHANGED) from error
-            if claim.worker == FIXTURE_WORKER:
-                codex.ensure_codex_fixture_available()
+            adapter.check_available(spec)
             try:
                 worktree.check_resumed_worktree(
                     run_dir_fd, run_dir, layout, tree_sha=str(claim.tree_sha or "")
@@ -714,8 +897,7 @@ def drive_claimed_run(
                 raise LaunchFailed(error.code) from error
         else:
             run_dir_fd = layout.open_run_dir(claim.run_id, create=True)
-            if claim.worker == FIXTURE_WORKER:
-                codex.ensure_codex_fixture_available()
+            adapter.check_available(spec)
             src_git_dir, _ = worktree.resolve_source_repo(
                 layout, repo.path, repo.base_ref
             )
@@ -767,35 +949,50 @@ def drive_claimed_run(
                 lock_fd = take_worker_lock(layout, run_dir_fd)
             pin = (
                 readiness.require_pinned_binary(
-                    layout, settings or AgentConfig(agent="codex")
+                    layout, settings or AgentConfig(agent=spec.key)
                 )
-                if claim.worker == CODEX_WORKER
+                if spec.requires_pin
                 else None
             )
-            settled = drive_turn(
-                layout,
-                runs,
-                run_dir_fd,
-                run_id=claim.run_id,
-                turn_id=claim.turn_id,
-                turn_seq=claim.turn_seq,
-                delivery=claim.delivery,
-                base_sha=claim.base_sha,
-                parent_sha=claim.revision_sha,
-                thread_id=claim.thread_id,
-                prompt=claim.prompt,
-                prompt_digest=claim.prompt_digest,
-                clock=clock,
-                lock_fd=lock_fd,
-                pin=pin,
-                sandbox=sandbox,
-                egress_watch=egress_watch,
-                stopping=stopping,
-                stop_lock=stop_lock,
-                turn_timeout=turn_timeout,
-                screen=screen,
-                gui=gui,
-            )
+            try:
+                settled = drive_turn(
+                    layout,
+                    runs,
+                    run_dir_fd,
+                    run_id=claim.run_id,
+                    turn_id=claim.turn_id,
+                    turn_seq=claim.turn_seq,
+                    delivery=claim.delivery,
+                    base_sha=claim.base_sha,
+                    parent_sha=claim.revision_sha,
+                    thread_id=claim.thread_id,
+                    prompt=claim.prompt,
+                    prompt_digest=claim.prompt_digest,
+                    clock=clock,
+                    lock_fd=lock_fd,
+                    drain=drain,
+                    spec=spec,
+                    pin=pin,
+                    settings=settings,
+                    sandbox=sandbox,
+                    egress_watch=egress_watch,
+                    stopping=stopping,
+                    stop_lock=stop_lock,
+                    turn_timeout=turn_timeout,
+                    screen=screen,
+                    gui=gui,
+                )
+            except LaunchStopped:
+                abort_launch(
+                    layout,
+                    runs,
+                    run_dir_fd,
+                    claim=claim,
+                    clock=clock,
+                    stopping=stopping,
+                    stop_lock=stop_lock,
+                )
+                return
             if settled != RunState.STARTING:
                 return
             # The turn settled with another queued behind it, which launches
@@ -805,7 +1002,7 @@ def drive_claimed_run(
             if following is None:
                 return
             claim = following
-    except codex.WorkerAbandoned:
+    except WorkerAbandoned:
         # The daemon settles this run before it exits, so the row is left
         # exactly as it is and no event is appended here.
         pass
@@ -819,25 +1016,59 @@ def drive_claimed_run(
             clock=clock,
         )
     except RunError as error:
-        fail_run(runs, claim.run_id, claim.turn_id, error.code, clock)
+        # `ScopeUndrained` arrives here too, with its own reason code. Its
+        # hold is the same rule as every other failure's: a worker that may
+        # still be alive keeps the run's slot, which only a later proof of its
+        # exit gives back.
+        fail_run(
+            runs,
+            claim.run_id,
+            claim.turn_id,
+            error.code,
+            clock,
+            worker_held=not drain.proved,
+        )
     except BaseException:
-        fail_run(runs, claim.run_id, claim.turn_id, "run_failed", clock)
+        fail_run(
+            runs,
+            claim.run_id,
+            claim.turn_id,
+            "run_failed",
+            clock,
+            worker_held=not drain.proved,
+        )
         raise
     finally:
-        if screen is not None:
-            # No worker of this run can start again under this claim, so the
-            # display goes back now. A release the row says has happened
-            # already stops nothing.
-            release_display(
-                runs,
-                run_id=claim.run_id,
-                number=screen.display,
-                generation=screen.generation,
-            )
-        if lock_fd is not None:
-            os.close(lock_fd)
-        if run_dir_fd is not None:
-            os.close(run_dir_fd)
+        # The lock and the run directory go last and always: one left open
+        # reads as a worker that still holds this run, for as long as this
+        # daemon lives.
+        try:
+            if screen is not None:
+                # No worker of this run can start again under this claim, so
+                # the display goes back now, unless this turn's own drain
+                # proved nothing: a worker that may still be alive may still
+                # be drawing, so it keeps the screen as well as the slot, and
+                # the pass that proves its exit releases both. That is one
+                # rule, read in one place, and `drain.proved` is the place.
+                #
+                # A release the row says has happened already stops nothing.
+                # The lease's own descriptors go either way: no launch of this
+                # run can use them again.
+                try:
+                    if drain.proved:
+                        release_display(
+                            runs,
+                            run_id=claim.run_id,
+                            number=screen.display,
+                            generation=screen.generation,
+                        )
+                finally:
+                    screen.close()
+        finally:
+            if lock_fd is not None:
+                os.close(lock_fd)
+            if run_dir_fd is not None:
+                os.close(run_dir_fd)
 
 
 def fail_launch(
@@ -915,7 +1146,7 @@ def abort_launch(
     stopping: Callable[[], bool] | None = None,
     stop_lock: AbstractContextManager[bool] | None = None,
 ) -> None:
-    """Settle a launch a stop ended before its worker was spawned, with a
+    """Settle a launch a stop ended before a worker took its turn, with a
     snapshot of the checkout it had marked ready. Like a turn's settle, it
     publishes and commits under the daemon's stop lock."""
     run_dir = layout.run_dir(claim.run_id)
@@ -959,15 +1190,26 @@ def abort_launch(
 
 
 def fail_run(
-    runs: store.RunStore, run_id: str, turn_id: int, reason: str, clock: MonotonicClock
+    runs: store.RunStore,
+    run_id: str,
+    turn_id: int,
+    reason: str,
+    clock: MonotonicClock,
+    *,
+    worker_held: bool = False,
 ) -> None:
-    """Settle an active run failed. A settled run keeps its committed row."""
+    """Settle an active run failed. A settled run keeps its committed row.
+
+    `worker_held` keeps the run's slot, for a failure that could not prove the
+    run's worker gone.
+    """
     try:
         runs.fail_run(
             run_id=run_id,
             turn_id=turn_id,
             reason=reason,
             finished_at=clock.now(),
+            worker_held=worker_held,
         )
     except (RunError, OSError):
         pass

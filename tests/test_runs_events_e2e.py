@@ -59,13 +59,13 @@ def _append_synthetic_events(runs_env: LocalRunsEnv, run_id: str, total: int) ->
 
 def _quiet_completed_run(runs_env: LocalRunsEnv, run_daemon, prompt: str) -> str:
     """One completed daemon run, with its daemon stopped afterwards, so the
-    local root stops changing before a read-only check. One read after the
-    kill lets SQLite drain the WAL the daemon left behind."""
+    local root stops changing before a read-only check. The WAL the daemon
+    leaves may still hold frames, which only a writer empties (#90), so the
+    checks here leave SQLite's sidecars out of what they compare."""
     daemon = run_daemon(runs_env.local_root, runs_env.config_path)
     assert daemon.notify == "READY=1", daemon.output()
     run_id = _completed_run(runs_env, prompt)
     daemon.stop()
-    assert _events(runs_env, run_id).returncode == 0
     return run_id
 
 

@@ -64,13 +64,30 @@ record_package() {
   done
 }
 
+# How long one download may take, retries and all. Setup is one program run
+# over ssh with nothing above it to end a step that waits, so a server that
+# accepts the connection and then answers nothing would stop the whole run
+# here, with no log line and no failure. Every download is one release
+# artifact over a link that either works now or does not.
+FETCH_DEADLINE=600
+
 # fetch URL SHA256 DEST downloads URL and moves it to DEST only if its
-# sha256 matches.
+# sha256 matches. A download that passes $FETCH_DEADLINE is ended and fails.
 fetch() {
-  local url=$1 sha=$2 dest=$3 temp
+  local url=$1 sha=$2 dest=$3 temp status=0
   temp=$(mktemp "${dest}.XXXXXX")
-  if ! curl -fsSL --retry 3 -o "$temp" "$url"; then
+  # One deadline, held around curl rather than inside it, so a transfer that
+  # stalls and a curl that answers no term end the same way and at the same
+  # time. curl's own connect timeout is what makes a host that cannot be
+  # reached fail now instead of at the deadline, and its retry window keeps
+  # the retries inside it.
+  timeout --kill-after=30 "$FETCH_DEADLINE" \
+    curl -fsSL --connect-timeout 30 --retry 3 \
+    --retry-max-time "$FETCH_DEADLINE" -o "$temp" "$url" || status=$?
+  if ((status)); then
     rm -f "$temp"
+    ((status != 124)) ||
+      die "downloading $url took longer than ${FETCH_DEADLINE}s, so setup stopped waiting for it"
     die "could not download $url"
   fi
   if ! printf '%s  %s\n' "$sha" "$temp" | sha256sum --check --status; then
@@ -286,6 +303,32 @@ private_home() {
   fi
 }
 
+# unsafe_ancestor LAST reports the first unsafe directory from / through LAST.
+# Anyone who can write to a parent can replace a checked directory with a link.
+# Setup may create missing directories under a safe parent.
+unsafe_ancestor() {
+  local current=/ rest=${1#/} owner mode
+  while :; do
+    if [[ -L $current ]]; then
+      printf '%s is a link, not a directory romper made\n' "$current"
+      return 0
+    fi
+    [[ -e $current ]] || return 1
+    read -r owner mode < <(stat -c '%u %a' "$current" 2>/dev/null) || true
+    if [[ ! -d $current || -z $mode || $owner != "$EUID" ]] || ((8#$mode & 8#022)); then
+      printf '%s is not a directory uid %s owns alone\n' "$current" "$EUID"
+      return 0
+    fi
+    [[ -n $rest ]] || return 1
+    current=${current%/}/${rest%%/*}
+    if [[ $rest == */* ]]; then
+      rest=${rest#*/}
+    else
+      rest=
+    fi
+  done
+}
+
 # owned_marker succeeds when $OPT_MARKER is a regular file, not a link, owned
 # by the account running setup (root): install.sh wrote it.
 owned_marker() {
@@ -297,7 +340,7 @@ owned_marker() {
 # an account, home folder or command with romper's names that romper did not
 # create, or a romper-run account in any group but its own.
 preflight() {
-  local name groups
+  local name groups unsafe
   for name in romper romper-tunnel romper-run; do
     owned_account "$name" || true
   done
@@ -314,6 +357,7 @@ preflight() {
   if [[ -e $LINK || -L $LINK ]] && [[ $(readlink "$LINK") != "$OPT/bin/romper" ]]; then
     die "$LINK exists and is not romper's link. romper will not replace it."
   fi
+  if unsafe=$(unsafe_ancestor "$OPT"); then die "$unsafe"; fi
   if [[ -e $OPT ]] && ! owned_marker; then
     die "$OPT exists, but romper did not install it. romper will not replace it."
   fi

@@ -7,7 +7,7 @@ import socket
 import stat
 import subprocess
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 from romper.provision import host
@@ -22,6 +22,9 @@ DIRECTORY = Path("/run/romper-displays")
 DESKTOP_KIND = "desktop"
 RUN_KIND = "run"
 KINDS = (DESKTOP_KIND, RUN_KIND)
+# How long one systemctl or nft command may take: longer than systemd gives a
+# unit to stop before it kills it.
+COMMAND_TIMEOUT_SECONDS = 130.0
 
 
 def display_number(display: str) -> int:
@@ -112,6 +115,43 @@ class DisplaySession:
     # the only kind that existed then.
     kind: str = DESKTOP_KIND
 
+    def __post_init__(self) -> None:
+        """Refuse a session whose fields are not the types it declares.
+
+        A record is JSON another process wrote, and splatting a dict into a
+        dataclass reads no type: a generation of `[]` passed construction and
+        raised a `TypeError` where the daemon put it in a set, after the
+        release pass had already decided what to stop. Every field but the
+        stream port is text, so a field of another type is a record this host
+        did not write, and saying so here is one `ValueError` at the read,
+        which every reader of a record already handles.
+        """
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if field.name == "stream_port":
+                if value is not None and type(value) is not int:
+                    raise ValueError("a display record's stream port is not a port")
+            elif not isinstance(value, str):
+                raise ValueError(f"a display record's {field.name} is not text")
+
+
+def read_session(path: Path) -> DisplaySession:
+    """One record, as the display session it names.
+
+    `read_record` answers with whatever JSON is in the file, and the fields a
+    session has are not that file's to choose: a record holding a field no
+    session has, or missing one every session has, raises a `TypeError` from
+    the construction. Readers of a record handle `OSError` and `ValueError`,
+    because those are what a file this host cannot read raises, and one of
+    them reads a record while another display's release is in flight. So
+    every way a record can fail to be a session is a `ValueError` here, at
+    the one place a record becomes one.
+    """
+    try:
+        return DisplaySession(**read_record(path))
+    except TypeError:
+        raise ValueError("display record does not hold a display session") from None
+
 
 class DisplayManager:
     def __init__(
@@ -128,8 +168,10 @@ class DisplayManager:
         # of what says a number is taken.
         self.locks = locks
 
-    def _run(self, *args: str):
-        result = self.runner(list(args), capture_output=True, text=True, timeout=130)
+    def _run(self, *args: str, timeout: float = COMMAND_TIMEOUT_SECONDS):
+        result = self.runner(
+            list(args), capture_output=True, text=True, timeout=timeout
+        )
         if result.returncode:
             raise ValueError("display lifecycle command failed")
         return result
@@ -161,11 +203,41 @@ class DisplayManager:
     def _path(self, display: str) -> Path:
         return self.directory / f"{display_number(display)}.json"
 
+    def _record_paths(self) -> list[Path]:
+        return sorted(self.directory.glob("*.json"))
+
     def _records(self) -> list[DisplaySession]:
-        return [
-            DisplaySession(**read_record(path))
-            for path in sorted(self.directory.glob("*.json"))
-        ]
+        return [read_session(path) for path in self._record_paths()]
+
+    def _readable_records(self) -> list[DisplaySession]:
+        """Every record this host can read as a session, each read on its own,
+        for the one caller that must not fail over somebody else's record."""
+        found = []
+        for path in self._record_paths():
+            try:
+                found.append(read_session(path))
+            except (OSError, ValueError):
+                continue
+        return found
+
+    def records(self, kind: str) -> list[DisplaySession]:
+        """Every record of this kind, whatever its unit is doing. A run's
+        record is its lease, so for that kind this is every number a run was
+        given and has not released."""
+        return [record for record in self._records() if record.kind == kind]
+
+    def record(self, display: str) -> DisplaySession | None:
+        """This one display's record, or None when it has none.
+
+        One record is one lease, so a caller asking about one number reads
+        that number's own file and no other: a record it cannot read raises
+        here rather than taking every other display's lease down with it, as
+        reading them as one list does.
+        """
+        path = self._path(display)
+        if not path.exists():
+            return None
+        return read_session(path)
 
     def _occupied(self, number: int) -> bool:
         """Whether something already holds this number: the X socket, or the
@@ -196,7 +268,7 @@ class DisplayManager:
                 display, display_unit(display), "/run/romper", "/run/romper/Xauthority"
             )
         else:
-            record = DisplaySession(**read_record(self._path(display)))
+            record = read_session(self._path(display))
         if self._state(record.unit) != "active":
             raise ValueError("display is not active")
         return record
@@ -273,7 +345,7 @@ class DisplayManager:
                     # back at the number it had.
                     if kind == RUN_KIND:
                         continue
-                    record = DisplaySession(**read_record(path))
+                    record = read_session(path)
                     if self._state(record.unit) == "active":
                         continue
                     if stream_port != record.stream_port or record.kind != kind:
@@ -288,7 +360,7 @@ class DisplayManager:
         if path.exists():
             if kind == RUN_KIND:
                 raise ValueError(f"{display} is already reserved")
-            record = DisplaySession(**read_record(path))
+            record = read_session(path)
             if record.kind != kind:
                 raise ValueError("display is reserved for another kind of display")
             if stream_port is not None and stream_port != record.stream_port:
@@ -355,7 +427,7 @@ class DisplayManager:
             path = self._path(record.display)
             if not path.exists():
                 raise ValueError("display is no longer reserved")
-            if DisplaySession(**read_record(path)) != record:
+            if read_session(path) != record:
                 raise ValueError("display is no longer the caller's reservation")
             self._run("systemctl", "start", record.unit)
             if self._state(record.unit) != "active":
@@ -446,9 +518,22 @@ class DisplayManager:
             return record
 
     def write_firewall(self):
+        """Write the set of stream ports the displays hold, from the records
+        this host can read.
+
+        Every stop and every reservation ends here, so this is the one place
+        that reads all the records while another display's lease is being
+        decided: a record this host cannot read would end that display's stop
+        after its unit had gone and its own record had been removed, leaving
+        the release unfinished and every release after it undone (B9). So a
+        record that is not a session is left out of the set instead. A port
+        left out is a port the firewall closes, which is the safe way to be
+        wrong about one, and the number whose record cannot be read keeps its
+        lease until a start can read it.
+        """
         ports = sorted(
             record.stream_port
-            for record in self._records()
+            for record in self._readable_records()
             if record.stream_port is not None
         )
         elements = (
@@ -481,6 +566,7 @@ class DisplayManager:
         *,
         expected_generation: str | None = None,
         kind: str | None = None,
+        timeout: float = COMMAND_TIMEOUT_SECONDS,
     ) -> None:
         """Stop the display this record names, and remove the record.
 
@@ -493,6 +579,9 @@ class DisplayManager:
         stop a desktop display and the desktop path can never stop a run's.
         Both are checked before anything is stopped, so a refusal leaves the
         display and its record exactly as they were.
+
+        `timeout` bounds the wait for systemd. A stop it cuts short keeps the
+        record, and systemd goes on with it, so a later stop ends at once.
         """
         if display_number(display) == 77:
             raise ValueError("the primary desktop cannot be stopped by an agent")
@@ -500,7 +589,7 @@ class DisplayManager:
             path = self._path(display)
             if not path.exists():
                 raise ValueError("display is not managed by romper")
-            record = DisplaySession(**read_record(path))
+            record = read_session(path)
             if kind is not None and record.kind != kind:
                 raise ValueError(f"{display} is not a {kind} display")
             if (
@@ -514,7 +603,7 @@ class DisplayManager:
                 if record.kind == RUN_KIND
                 else [f"romper-display-stream@{number}.service", record.unit]
             )
-            self._run("systemctl", "stop", *units)
+            self._run("systemctl", "stop", *units, timeout=timeout)
             if record.stream_port is not None:
                 self._remove_stream_port(record.stream_port)
             path.unlink()

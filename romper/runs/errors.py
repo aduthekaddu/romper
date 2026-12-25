@@ -49,6 +49,7 @@ HTTP_STATUS: Mapping[str, int] = {
     "snapshot_unverified": 409,
     "steer_rejected": 409,
     "steer_unavailable": 409,
+    "steer_unsupported": 409,
     "diff_too_large": 413,
     # The host's own work failed. The body carries the code and a fixed
     # message, and nothing from the request.
@@ -61,6 +62,7 @@ HTTP_STATUS: Mapping[str, int] = {
     # the caller's way on.
     "audit_unavailable": 503,
     "daemon_unavailable": 503,
+    "readiness_busy": 503,
     "store_unavailable": 503,
     "too_many_streams": 503,
 }
@@ -91,11 +93,13 @@ LOCAL_ONLY: frozenset[str] = frozenset(
         # `run credential` and `run agents`: no route manages either.
         "binary_mismatch",
         "credential_changed",
+        "credential_channel_absent",
         "credential_missing",
         "credential_store_unsafe",
         "credential_too_large",
         "credential_unreadable",
         "invalid_credential",
+        "runtime_absent",
         "invalid_login",
         "login_failed",
         "login_timeout",
@@ -148,11 +152,15 @@ def error_body(error: RunError) -> dict[str, object]:
     if error.state is not None:
         body["state"] = error.state
     # `DiffTooLargeError` carries the file list its patch was too large to
-    # hold. It is read by attribute, so this module needs no import of the
-    # module that raises it.
+    # hold, and `NotReady` the codes of the prerequisites the agent is
+    # missing. Both are read by attribute, so this module needs no import of
+    # the modules that raise them.
     files = getattr(error, "files", None)
     if files is not None:
         body["files"] = files
+    reasons = getattr(error, "reasons", None)
+    if reasons is not None:
+        body["reasons"] = reasons
     return body
 
 

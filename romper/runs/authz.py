@@ -30,6 +30,10 @@ class RunAction(StrEnum):
     these, and every one has a row in `ACTIONS`."""
 
     LIST = "list"
+    # Which agents this host could run. It is a fact about the host, not
+    # about one repository, so the row names no repository and the request
+    # carries none.
+    AGENTS = "agents"
     GET = "get"
     EVENTS = "events"
     DIFF = "diff"
@@ -54,6 +58,7 @@ _READ = _one(SCOPE_READ)
 # `interrupt` has two sets, so it needs no special case anywhere.
 ACTIONS: Mapping[RunAction, frozenset[frozenset[str]]] = {
     RunAction.LIST: _READ,
+    RunAction.AGENTS: _READ,
     RunAction.GET: _READ,
     RunAction.EVENTS: _READ,
     RunAction.DIFF: _READ,

@@ -77,3 +77,14 @@ def test_module_without_register_is_rejected(make_commands):
     package = make_commands({"broken": "VALUE = 1\n"})
     with pytest.raises(TypeError, match=r"\.broken must define register"):
         main(["--help"], package=package)
+
+
+def test_run_create_help_says_where_its_commands_run(capsys):
+    """A command that operates romper carries `[host]` or `[mac]` in help text
+    (3E-NN-1)."""
+    with pytest.raises(SystemExit):
+        main(["run", "create", "--help"])
+    shown = " ".join(capsys.readouterr().out.split())
+    about = shown.partition("[--json] ")[2].partition(" options:")[0]
+    assert "[host] romper run agents" in about, about
+    assert "romper run" not in about.replace("[host] romper run", ""), about

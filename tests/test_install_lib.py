@@ -1,4 +1,5 @@
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 
@@ -68,19 +69,39 @@ systemd-analyze() {
   if [[ -e $T/compiled-paths ]]; then cat "$T/compiled-paths"
   else printf '%s\\n' "$T/vendor"; fi
 }
-# GNU stat -c '%U %a' and -c '%u' on any system, macOS included.
+"""
+
+# Treat the directories above the fixture as trusted system directories.
+STAT = """
 stat() {
+  local path=${@: -1}
+  if [[ $2 == '%u %a' && $path != "$T" && $T/ == "${path%/}/"* ]]; then
+    echo "$EUID 755"
+    return
+  fi
+  if [[ $2 == '%h' ]]; then
+    command stat "$@"
+    return
+  fi
   python3 -c 'import os, pwd, sys
 s = os.stat(sys.argv[2])
+mode = format(s.st_mode & 0o777, "o")
 if sys.argv[1] == "%u":
     print(s.st_uid)
+elif sys.argv[1] == "%u %a":
+    print(s.st_uid, mode)
 else:
-    print(pwd.getpwuid(s.st_uid).pw_name, format(s.st_mode & 0o777, "o"))' "$2" "${@: -1}"
+    print(pwd.getpwuid(s.st_uid).pw_name, mode)' "$2" "${@: -1}"
 }
 """
 
 
-def run(tmp_path: Path, script: str) -> subprocess.CompletedProcess:
+def run(
+    tmp_path: Path, script: str, *, deadline: float | None = None
+) -> subprocess.CompletedProcess:
+    """Run SCRIPT against the real lib.sh. `deadline` bounds the run itself,
+    for a test whose subject is a helper's own bound: without one a helper
+    that lost its bound would hang this test instead of failing it."""
     program = (
         f"set -euo pipefail\nsource {LIB}\nT={tmp_path}\n"
         f"ACCOUNTS={tmp_path}/accounts\nOPT={tmp_path}/opt\nLINK={tmp_path}/link\n"
@@ -89,10 +110,14 @@ def run(tmp_path: Path, script: str) -> subprocess.CompletedProcess:
         f"UNIT_DIR={tmp_path}/units\nSUDOERS={tmp_path}/sudoers\n"
         f"POLKIT={tmp_path}/polkit\nOWNED={tmp_path}/owned\nLOCK={tmp_path}/lock\n"
         f"PROFILE_D={tmp_path}/profile.d/romper-apps.sh\nAPPARMOR_DIR={tmp_path}/apparmor.d\n"
-        f"{STUBS}\n{script}"
+        f"{STUBS}\n{STAT}\n{script}"
     )
     return subprocess.run(
-        ["bash", "-c", program], capture_output=True, text=True, check=False
+        ["bash", "-c", program],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=deadline,
     )
 
 
@@ -416,6 +441,76 @@ def test_preflight_refuses_a_home_folder_without_its_account(tmp_path):
     assert "will not reuse it" in result.stderr
 
 
+def run_opt_step(tmp_path, name):
+    source = (LIB.parent / name).read_text().split("\nlock_host\n", 1)[1]
+    end = 'rm -f "$OPT_MARKER"' if name == "install.sh" else "found=$(unowned)"
+    step = source[: source.index(end)].replace("/opt/romper", "$OPT")
+    return run(tmp_path, 'install() { touch "$T/install-called"; }\n' + step)
+
+
+@pytest.mark.parametrize("name", ["install.sh", "uninstall.sh"])
+@pytest.mark.parametrize("mode", [0o775, 0o757])
+def test_setup_refuses_a_writable_parent_even_with_a_marker(tmp_path, name, mode):
+    opt = tmp_path / "opt"
+    opt.mkdir()
+    (opt / "marker").write_text("romper\n")
+    tmp_path.chmod(mode)
+
+    result = run_opt_step(tmp_path, name)
+
+    assert result.returncode == 1, result.stderr
+    assert f"{tmp_path} is " in result.stderr
+    assert not (tmp_path / "install-called").exists()
+
+
+@pytest.mark.parametrize("child", ["bin", "share", "libexec", "tools"])
+def test_install_refuses_a_link_before_creating_directories(tmp_path, child):
+    opt = tmp_path / "opt"
+    opt.mkdir()
+    (opt / "marker").write_text("romper\n")
+    (opt / child).symlink_to(tmp_path / "elsewhere")
+
+    result = run_opt_step(tmp_path, "install.sh")
+
+    assert result.returncode == 1, result.stderr
+    assert str(opt / child) in result.stderr
+    assert not (tmp_path / "install-called").exists()
+
+
+def test_preflight_rejects_a_foreign_root(tmp_path):
+    result = run(
+        tmp_path,
+        """
+stat() {
+  if [[ $3 == / ]]; then echo "$((EUID + 1)) 755"
+  else echo "$EUID 755"; fi
+}
+preflight
+""",
+    )
+    assert result.returncode == 1
+    assert "/ is " in result.stderr
+
+
+def test_install_refuses_a_file_in_place_of_a_directory(tmp_path):
+    opt = tmp_path / "opt"
+    opt.mkdir()
+    (opt / "marker").write_text("romper\n")
+    (opt / "bin").touch()
+
+    result = run_opt_step(tmp_path, "install.sh")
+
+    assert result.returncode == 1, result.stderr
+    assert str(opt / "bin") in result.stderr
+    assert not (tmp_path / "install-called").exists()
+
+
+def test_install_creates_directories_when_opt_is_absent(tmp_path):
+    result = run_opt_step(tmp_path, "install.sh")
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "install-called").exists()
+
+
 def test_preflight_refuses_an_opt_folder_romper_did_not_install(tmp_path):
     (tmp_path / "opt").mkdir()
     assert run(tmp_path, "preflight").returncode == 1
@@ -682,3 +777,32 @@ def test_preflight_refuses_unowned_mcp_unit(tmp_path):
     result = run(tmp_path, "preflight")
     assert result.returncode == 1
     assert "romper-mcp.service" in result.stderr
+
+
+def test_a_download_that_answers_nothing_ends_with_a_deadline(tmp_path):
+    """A download that connects and then answers nothing must end by itself.
+
+    Setup is one program, run over ssh, with nothing above it to end a curl
+    that waits: a fetch with no deadline leaves the whole run of setup stopped
+    at this line, with no log line and no failure. A listener that accepts the
+    connection and writes nothing is what that looks like with no network.
+    """
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    try:
+        result = run(
+            tmp_path,
+            f"FETCH_DEADLINE=2\nfetch http://127.0.0.1:{port}/script {'0' * 64} "
+            '"$T/script"',
+            deadline=30,
+        )
+    finally:
+        listener.close()
+
+    assert result.returncode == 1
+    assert "longer than 2s" in result.stderr
+    # Nothing was left at the destination, as with any download that failed.
+    assert not (tmp_path / "script").exists()
+    assert not list(tmp_path.glob("script.*"))

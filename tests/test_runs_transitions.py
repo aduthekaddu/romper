@@ -15,7 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from romper.runs import RunError
+from romper.runs import AgentConfig, RunError, RunsConfig
+from romper.runs.adapters import ADAPTERS
 from romper.runs.audit import digest_text
 from romper.runs.layout import WORKTREE, RunsLayout
 from romper.runs.store import RunStore
@@ -77,7 +78,14 @@ def _store(tmp_path: Path) -> tuple[RunsLayout, RunStore]:
     root.mkdir(mode=0o700)
     root.chmod(0o700)
     layout = RunsLayout.local(root)
-    runs = RunStore(layout)
+    runs = RunStore(
+        layout,
+        scheduler=RunsConfig(
+            repos={},
+            sandbox=None,
+            agents={"codex": AgentConfig("codex", max_concurrent=2)},
+        ),
+    )
     # Only a run daemon builds a store, so these tests stand in for one before
     # they drive the write paths.
     runs.prepare_store()
@@ -161,31 +169,41 @@ def _turn(state: TurnState) -> TurnView:
 
 # One view per run state, each the shape the driver and the commands really
 # meet, so a matrix cell reads as the answer to a question somebody asks.
+FIXTURE_CAPABILITIES = ADAPTERS["fixture"]
 VIEWS: dict[str, RunView] = {
     "none": RunView(state=None),
-    "queued": RunView(state=RunState.QUEUED, queued_turns=(_turn(TurnState.QUEUED),)),
+    "queued": RunView(
+        state=RunState.QUEUED,
+        capabilities=FIXTURE_CAPABILITIES,
+        queued_turns=(_turn(TurnState.QUEUED),),
+    ),
     "starting": RunView(
         state=RunState.STARTING,
+        capabilities=FIXTURE_CAPABILITIES,
         worktree_ready=True,
         queued_turns=(_turn(TurnState.QUEUED),),
     ),
     "running": RunView(
         state=RunState.RUNNING,
+        capabilities=FIXTURE_CAPABILITIES,
         worktree_ready=True,
         active_turn=_turn(TurnState.RUNNING),
     ),
     "interrupting": RunView(
         state=RunState.RUNNING,
+        capabilities=FIXTURE_CAPABILITIES,
         worktree_ready=True,
         active_turn=_turn(TurnState.INTERRUPTING),
     ),
     "stopping": RunView(
         state=RunState.STOPPING,
+        capabilities=FIXTURE_CAPABILITIES,
         worktree_ready=True,
         active_turn=_turn(TurnState.RUNNING),
     ),
     "completed": RunView(
         state=RunState.COMPLETED,
+        capabilities=FIXTURE_CAPABILITIES,
         snapshot_status=SnapshotStatus.VERIFIED,
         worktree_ready=True,
         has_verified_revision=True,
@@ -193,6 +211,7 @@ VIEWS: dict[str, RunView] = {
     ),
     "interrupted": RunView(
         state=RunState.INTERRUPTED,
+        capabilities=FIXTURE_CAPABILITIES,
         snapshot_status=SnapshotStatus.VERIFIED,
         worktree_ready=True,
         has_verified_revision=True,
@@ -200,6 +219,7 @@ VIEWS: dict[str, RunView] = {
     ),
     "stopped": RunView(
         state=RunState.STOPPED,
+        capabilities=FIXTURE_CAPABILITIES,
         snapshot_status=SnapshotStatus.VERIFIED,
         worktree_ready=True,
         has_verified_revision=True,
@@ -207,6 +227,7 @@ VIEWS: dict[str, RunView] = {
     ),
     "failed": RunView(
         state=RunState.FAILED,
+        capabilities=FIXTURE_CAPABILITIES,
         snapshot_status=SnapshotStatus.FAILED,
         worktree_ready=True,
         failure_reason="worker_failed",

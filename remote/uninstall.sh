@@ -14,6 +14,7 @@ cloudflare=0
 source "$stage/remote/lib.sh"
 [[ $EUID -eq 0 ]] || die 'uninstall.sh must run as root.'
 lock_host
+if unsafe=$(unsafe_ancestor "$OPT"); then die "$unsafe"; fi
 
 # Remove nothing unless romper recorded creating every romper-named unit,
 # root-access file, config folder and table here; a partial uninstall could leave
@@ -138,7 +139,48 @@ for path in "$APPARMOR_DIR"/romper-*; do
     forget "$path"
   fi
 done
-if [[ -e $OPT ]] && owned_marker; then rm -rf "$OPT"; fi
+# The Hermes runtime a coding run drives, one tree per version that setup
+# built and recorded. Removing $OPT below takes them with it, and the record
+# has to go with the tree: the ledger outlives an uninstall, and a path still
+# in it is a path the next setup would take over. The install the desktop
+# uses, in the romper home, is not named here at all and stays where it is.
+#
+# $OPT is romper's own folder: install.sh made it and wrote the marker inside
+# it, setup refuses a folder of that name it did not make, and uninstall
+# removes it whole. So a tree under it that romper did not record goes with
+# the folder, and uninstall says so, because the line that removes the folder
+# is a few lines below. With no marker the folder is not romper's to remove,
+# and a tree romper did not record stays where it is.
+#
+# Only the last component of a recorded path is the path's own: the glob below
+# walks through whatever stands above it and `rm -rf` follows what it finds, so
+# a link at $OPT or at either directory under it points every recorded path
+# into a tree romper never made, and a directory another account may write is
+# one it can swap for its own between the glob and the removal. Then nothing
+# under it is romper's to remove, whatever the ledger says, and the record
+# stays for a next setup to judge against the chain it finds.
+opt_goes=0
+if [[ -e $OPT ]] && owned_marker; then opt_goes=1; fi
+hermes_runtimes=$OPT/apps/hermes-run
+if unsafe=$(unsafe_ancestor "$hermes_runtimes"); then
+  log "Left the Hermes runtimes coding runs drive: $unsafe"
+else
+  for path in "$hermes_runtimes"/*; do
+    if [[ -d $path && ! -L $path ]] && owned "$path"; then
+      log "Removing the Hermes runtime ${path##*/} that coding runs drive"
+      rm -rf "$path"
+      forget "$path"
+    elif [[ -e $path || -L $path ]]; then
+      if ((opt_goes)); then
+        log "Removing $path with $OPT: romper did not record creating it, and $OPT is romper's own folder"
+      else
+        log "Left $path: romper did not create it"
+      fi
+    fi
+  done
+  rmdir "$hermes_runtimes" 2>/dev/null || true
+fi
+if ((opt_goes)); then rm -rf "$OPT"; fi
 if [[ -L $LINK && $(readlink "$LINK") == "$OPT/bin/romper" ]]; then rm -f "$LINK"; fi
 
 if ((cloudflare)); then

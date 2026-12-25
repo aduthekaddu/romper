@@ -33,6 +33,8 @@ bubblewrap copy. The whole chain is one process until bubblewrap execs the
 worker, so the daemon holds one handle for it and the scope owns the tree.
 """
 
+import contextlib
+import hashlib
 import os
 import shutil
 import stat
@@ -42,10 +44,26 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from romper.runs import DISPLAY_UNAVAILABLE, RunError, SandboxConfig, scopes
+from romper.runs import (
+    COMMAND_FIELD_RE,
+    DISPLAY_UNAVAILABLE,
+    PROMPT_FILE_ARG,
+    SESSION_ARG,
+    RunError,
+    SandboxConfig,
+    scopes,
+)
+from romper.runs.adapters import CODEX_CREDENTIAL
+from romper.runs.adapters.hermes import Runtime
 from romper.runs.egress import HELPER_FLAGS, WorkerEgress
 from romper.runs.layout import HOME_MOUNT, WORKTREE_MOUNT, RunsLayout, RunsMode
 
+COMMAND_MOUNT = "/opt/romper-worker"
+PROMPT_MOUNT = "/run/romper-prompt"
+NDJSON_WRAPPER_MOUNT = "/opt/romper-ndjson-worker.py"
+_NDJSON_WRAPPER = Path(__file__).resolve().with_name("_ndjson_worker.py")
+MAX_COMMAND_BYTES = 1024 * 1024 * 1024
+HASH_CHUNK_BYTES = 1024 * 1024
 FIXTURE_MOUNT = "/opt/romper-fixture/codex_fixture.py"
 WALKER_MOUNT = "/opt/romper-walker/walker.py"
 LOGIN_MOUNT = "/opt/romper-login/codex_login.py"
@@ -88,8 +106,9 @@ REQUIRED_SANDBOX_OPTIONS = (
 )
 # The worker's private Codex home, and the two places in its run home that
 # outlive the turn.
-CODEX_HOME_MOUNT = "/run/codex"
-CODEX_AUTH_FILE = f"{CODEX_HOME_MOUNT}/auth.json"
+CODEX_HOME_MOUNT = str(CODEX_CREDENTIAL.path.parent)
+CODEX_AUTH_FILE = str(CODEX_CREDENTIAL.path)
+CODEX_AUTH_PERMS = format(CODEX_CREDENTIAL.mode, "04o")
 # Where the run home's rollouts appear inside the sandbox, which is the
 # path Codex writes them through.
 CODEX_SESSIONS_MOUNT = f"{CODEX_HOME_MOUNT}/sessions"
@@ -397,14 +416,22 @@ def sandbox_argv(bwrap: Path) -> list[str]:
 @dataclass(frozen=True)
 class DisplayLease:
     """One run's display, while it holds it: the number, the generation its
-    record was written with, the verified path of its single X socket and the
-    verified path of its single cookie file, plus the invocation the display's
-    unit started with.
+    record was written with, the two descriptors the acquire checked, the
+    paths they were opened from, and the invocation the display's unit started
+    with.
+
+    The descriptors are what a launch uses, because a path is checked once and
+    opened again: a unit replaced between the check and the launch would
+    otherwise hand the worker whatever answered to those two names. The paths
+    stay for what a message or a recorder names. `socket_fd` is `O_PATH` (a
+    socket cannot be opened for reading) and `authority_fd` is open for
+    reading; a lease that binds nothing, as a recorder's is, carries neither.
 
     It lives in the daemon's memory and is passed to a launch. No adapter and
     no worker learns anything about the display but `DISPLAY` and the two
     mounts; the generation and the invocation are what let a teardown stop the
-    display this run was given and no other.
+    display this run was given and no other. The run that took the lease
+    closes it.
     """
 
     display: int
@@ -412,6 +439,25 @@ class DisplayLease:
     socket: Path
     authority: Path
     invocation_id: str
+    socket_fd: int | None = None
+    authority_fd: int | None = None
+
+    def close(self) -> None:
+        """Give up the two descriptors. A lease is closed once, by the run
+        that took it, after its display is released."""
+        for fd in (self.socket_fd, self.authority_fd):
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    def _bound(self) -> tuple[int, int]:
+        if self.socket_fd is None or self.authority_fd is None:
+            raise RunError(
+                DISPLAY_UNAVAILABLE,
+                "a worker's display is bound from the descriptors its own "
+                "unit was checked by",
+            )
+        return self.socket_fd, self.authority_fd
 
 
 def display_argv(lease: DisplayLease, cookie_fd: int) -> list[str]:
@@ -426,14 +472,19 @@ def display_argv(lease: DisplayLease, cookie_fd: int) -> list[str]:
     reaches holds nothing (3B measured this; Decision 18). That is why
     `DISPLAY=:<N>` is enough: the X client libraries try the abstract address
     first and fall back to this path.
+
+    The socket is bound from the descriptor the acquire checked, through this
+    process's own `/proc`, so bubblewrap mounts that one socket however its
+    path answers by now.
     """
+    socket_fd, _ = lease._bound()
     number = lease.display
     socket_mount = f"{X11_DIR}/X{number}"
     return [
         "--dir",
         X11_DIR,
         "--bind",
-        str(lease.socket),
+        f"/proc/self/fd/{socket_fd}",
         socket_mount,
         "--ro-bind-data",
         str(cookie_fd),
@@ -450,17 +501,15 @@ def display_argv(lease: DisplayLease, cookie_fd: int) -> list[str]:
 def display_cookie_fd(lease: DisplayLease) -> int:
     """A descriptor holding this display's cookie, for the read-only mount.
 
-    The bytes are read from the authority file the display's own unit wrote
-    and reach no disk of romper's: bubblewrap copies them into the sandbox's
-    tmpfs and closes the descriptor before it execs, so the worker holds the
-    file and nothing else.
+    The bytes are read from the descriptor the acquire opened on the
+    authority file the display's own unit wrote, never from its path again,
+    and they reach no disk of romper's: bubblewrap copies them into the
+    sandbox's tmpfs and closes the descriptor before it execs, so the worker
+    holds the file and nothing else.
     """
+    _, authority_fd = lease._bound()
     try:
-        fd = os.open(lease.authority, os.O_RDONLY | os.O_NOFOLLOW)
-        try:
-            cookie = os.read(fd, MAX_COOKIE_BYTES + 1)
-        finally:
-            os.close(fd)
+        cookie = os.pread(authority_fd, MAX_COOKIE_BYTES + 1, 0)
     except OSError:
         raise RunError(
             DISPLAY_UNAVAILABLE, "a display cookie could not be read"
@@ -468,6 +517,16 @@ def display_cookie_fd(lease: DisplayLease) -> int:
     if not cookie or len(cookie) > MAX_COOKIE_BYTES:
         raise RunError(DISPLAY_UNAVAILABLE, "a display cookie is not one romper wrote")
     return _memfd_holding(cookie, "romper-run-xauth")
+
+
+def _leased_fds(display: "DisplayLease | None") -> tuple[int, ...]:
+    """The descriptors a launch with a screen inherits from its lease. Only
+    the socket is mounted from one: the cookie travels as a memfd of its own
+    bytes, as every credential does."""
+    if display is None:
+        return ()
+    socket_fd, _ = display._bound()
+    return (socket_fd,)
 
 
 def netns_argv(egress: WorkerEgress, keep_fds: Sequence[int]) -> list[str]:
@@ -489,6 +548,28 @@ def netns_argv(egress: WorkerEgress, keep_fds: Sequence[int]) -> list[str]:
     return [*argv, "--"]
 
 
+@dataclass(frozen=True)
+class CommandLaunch:
+    program: int | Runtime
+    arguments: tuple[str, ...]
+    session: str
+    prompt_fd: int | None
+    interrupt_fd: int | None
+    credentials: tuple[tuple[Path, int], ...]
+    prompt_stdin: bool = False
+
+    @property
+    def fds(self) -> tuple[int, ...]:
+        return (
+            *(
+                fd
+                for fd in (self.program, self.prompt_fd, self.interrupt_fd)
+                if isinstance(fd, int)
+            ),
+            *(fd for _, fd in self.credentials),
+        )
+
+
 def worker_argv(
     launch: WorkerLaunch,
     *,
@@ -502,6 +583,7 @@ def worker_argv(
     display: DisplayLease | None = None,
     cookie_fd: int | None = None,
     keep_fds: Sequence[int] = (),
+    launch_command: CommandLaunch | None = None,
 ) -> list[str]:
     """How one sandboxed worker runs. Its checkout and its home are mounted
     from descriptors the caller already holds, and the bundled fixture is
@@ -519,7 +601,43 @@ def worker_argv(
     With `code_mode_host` the second executable the agent spawns to run a
     command is mounted read only beside the agent's own binary, where the
     agent looks for it."""
-    if binary is None:
+    if launch_command is not None:
+        program = launch_command.program
+        if isinstance(program, int):
+            entry = COMMAND_MOUNT
+            executable = ["--ro-bind", f"/proc/self/fd/{program}", entry]
+        else:
+            entry = str(program.sandbox_tree / program.binary.relative_to(program.tree))
+            executable = ["--ro-bind", str(program.tree), str(program.sandbox_tree)]
+        if launch_command.prompt_fd is not None:
+            executable += [
+                "--ro-bind-data",
+                str(launch_command.prompt_fd),
+                PROMPT_MOUNT,
+            ]
+        for path, credential_fd in launch_command.credentials:
+            executable += ["--ro-bind-data", str(credential_fd), str(path)]
+        fields = {PROMPT_FILE_ARG: PROMPT_MOUNT, SESSION_ARG: launch_command.session}
+        command = [
+            entry,
+            *(
+                COMMAND_FIELD_RE.sub(lambda match: fields[match[0]], arg)
+                for arg in launch_command.arguments
+            ),
+        ]
+        if launch_command.interrupt_fd is not None:
+            executable += ["--ro-bind", str(_NDJSON_WRAPPER), NDJSON_WRAPPER_MOUNT]
+            command = [
+                SANDBOX_PYTHON,
+                "-I",
+                "-B",
+                NDJSON_WRAPPER_MOUNT,
+                str(launch_command.interrupt_fd),
+                str(keep_fds[0]),
+                PROMPT_MOUNT if launch_command.prompt_stdin else "",
+                *command,
+            ]
+    elif binary is None:
         assert script is not None
         executable = ["--ro-bind", str(script), FIXTURE_MOUNT]
         command = [SANDBOX_PYTHON, "-I", "-B", FIXTURE_MOUNT]
@@ -527,14 +645,17 @@ def worker_argv(
         executable = ["--ro-bind", str(binary), CODEX_BINARY_MOUNT]
         args = CODEX_HANDSHAKE_ARGS if auth_fd is None else CODEX_ACCOUNT_HANDSHAKE_ARGS
         command = [CODEX_BINARY_MOUNT, *args]
-    inner = [
-        *sandbox_argv(launch.bwrap),
-        "--setenv",
-        "CODEX_HOME",
-        CODEX_HOME_MOUNT,
-        "--setenv",
-        "CODEX_SQLITE_HOME",
-        CODEX_SQLITE_HOME,
+    inner = sandbox_argv(launch.bwrap)
+    if launch_command is None:
+        inner += [
+            "--setenv",
+            "CODEX_HOME",
+            CODEX_HOME_MOUNT,
+            "--setenv",
+            "CODEX_SQLITE_HOME",
+            CODEX_SQLITE_HOME,
+        ]
+    inner += [
         "--bind-fd",
         str(worktree_fd),
         WORKTREE_MOUNT,
@@ -542,22 +663,23 @@ def worker_argv(
         str(home_fd),
         HOME_MOUNT,
         *executable,
-        # Each path below is made by bwrap inside the sandbox, after the run
-        # home is mounted, so no host path in the home is ever named here.
-        "--perms",
-        "0700",
-        "--tmpfs",
-        CODEX_HOME_MOUNT,
-        "--dir",
-        CODEX_SESSIONS_DIR,
-        "--symlink",
-        CODEX_SESSIONS_DIR,
-        CODEX_SESSIONS_MOUNT,
     ]
+    if launch_command is None:
+        inner += [
+            "--perms",
+            "0700",
+            "--tmpfs",
+            CODEX_HOME_MOUNT,
+            "--dir",
+            CODEX_SESSIONS_DIR,
+            "--symlink",
+            CODEX_SESSIONS_DIR,
+            CODEX_SESSIONS_MOUNT,
+        ]
     if code_mode_host is not None:
         inner += ["--ro-bind", str(code_mode_host), CODEX_CODE_MODE_HOST_MOUNT]
     if auth_fd is not None:
-        inner += ["--perms", "0600", "--file", str(auth_fd), CODEX_AUTH_FILE]
+        inner += ["--perms", CODEX_AUTH_PERMS, "--file", str(auth_fd), CODEX_AUTH_FILE]
     if display is not None:
         if cookie_fd is None:
             raise RunError(
@@ -601,6 +723,12 @@ def worker_argv(
     ]
     if launch.egress is not None:
         mounted = [worktree_fd, home_fd, auth_fd, resolv_fd, cookie_fd]
+        if display is not None:
+            # The socket is bound from this descriptor, so the helper that
+            # spawns bubblewrap has to keep it too.
+            mounted.append(display.socket_fd)
+        if launch_command is not None:
+            mounted.extend(launch_command.fds)
         inner = [
             *netns_argv(
                 launch.egress,
@@ -666,7 +794,7 @@ def _agent_sandbox_argv(
     if code_mode_host is not None:
         argv += ["--ro-bind", str(code_mode_host), CODEX_CODE_MODE_HOST_MOUNT]
     if auth_fd is not None:
-        argv += ["--perms", "0600", "--file", str(auth_fd), CODEX_AUTH_FILE]
+        argv += ["--perms", CODEX_AUTH_PERMS, "--file", str(auth_fd), CODEX_AUTH_FILE]
     if resolv_fd is not None:
         argv += [
             "--tmpfs",
@@ -943,7 +1071,7 @@ def _popen(
             pass_fds=pass_fds,
         )
     except OSError:
-        raise RunError("worker_failed", "could not launch codex fixture") from None
+        raise RunError("worker_failed", "could not launch worker") from None
 
 
 def _memfd_holding(content: bytes, name: str) -> int:
@@ -961,6 +1089,51 @@ def _memfd_holding(content: bytes, name: str) -> int:
     return fd
 
 
+def pinned_digest(fd: int, *, byte_limit: int) -> str:
+    """Hash at most the limit, and read one extra byte to detect growth."""
+    digest = hashlib.sha256()
+    remaining = byte_limit
+    while chunk := os.read(fd, min(HASH_CHUNK_BYTES, remaining + 1)):
+        remaining -= len(chunk)
+        if remaining < 0:
+            raise RunError("binary_mismatch", "the pinned file exceeds its byte limit")
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def open_command(path: Path, digest: str, trusted_uid: int) -> int:
+    """Return the checked descriptor so the sandbox mounts the same file."""
+    if not path.is_absolute():
+        raise RunError("binary_mismatch", "the worker command must be absolute")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+    except OSError:
+        raise RunError(
+            "binary_mismatch", "the worker command cannot be opened"
+        ) from None
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != trusted_uid
+            or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or not info.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            or info.st_size > MAX_COMMAND_BYTES
+        ):
+            raise RunError(
+                "binary_mismatch", "the worker command is not a trusted executable"
+            )
+        checked = pinned_digest(fd, byte_limit=MAX_COMMAND_BYTES)
+        if checked != digest:
+            raise RunError(
+                "binary_mismatch", "the worker command does not match its digest"
+            )
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def start_worker(
     *,
     script: Path | None = None,
@@ -972,8 +1145,9 @@ def start_worker(
     binary: Path | None = None,
     code_mode_host: Path | None = None,
     display: DisplayLease | None = None,
+    launch_command: CommandLaunch | None = None,
 ) -> subprocess.Popen[bytes]:
-    """Start the bundled worker in its own process group, holding the run's
+    """Start the worker in its own process group, holding the run's
     worker lock through an inherited descriptor, so the lock stays taken while
     any process of that group can still write to the run.
 
@@ -989,10 +1163,10 @@ def start_worker(
     Without a sandbox there is no such home, so a credential is refused.
     """
     if sandbox is None:
-        if auth_file is not None or binary is not None:
+        if auth_file is not None or binary is not None or launch_command is not None:
             raise RunError(
                 "sandbox_unavailable",
-                "a Codex worker or credential requires the run sandbox",
+                "a pinned worker or credential requires the run sandbox",
             )
         if display is not None:
             raise RunError(
@@ -1031,6 +1205,7 @@ def start_worker(
                 sandbox.egress.resolv_conf, "romper-worker-resolv"
             )
             opened.append(resolv_fd)
+        inherited = () if launch_command is None else launch_command.fds
         return _popen(
             worker_argv(
                 sandbox,
@@ -1044,10 +1219,14 @@ def start_worker(
                 display=display,
                 cookie_fd=cookie_fd,
                 keep_fds=(lock_fd,),
+                launch_command=launch_command,
             ),
             cwd=None,
             env={} if sandbox.scope is None else dict(HOST_LAUNCH_ENV),
-            pass_fds=(lock_fd, *opened),
+            # The lease's own descriptor travels with the launch and is not
+            # one of `opened`: it belongs to the run, which closes it when its
+            # display is released.
+            pass_fds=(lock_fd, *opened, *inherited, *_leased_fds(display)),
         )
     finally:
         for fd in opened:

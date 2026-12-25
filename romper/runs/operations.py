@@ -16,10 +16,11 @@ which door. Nothing here opens a layout, loads a config or writes to a
 terminal: that is each surface's own work.
 """
 
+import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from typing import BinaryIO
 
 from romper.runs import (
     GUI_UNAVAILABLE,
@@ -27,12 +28,14 @@ from romper.runs import (
     Caller,
     RunError,
     RunsConfig,
+    Transport,
     check_idempotency_key,
     readiness,
     valid_idempotency_key,
     valid_repo_slug,
     valid_run_id,
 )
+from romper.runs.adapters import ADAPTERS
 from romper.runs.artifacts import (
     ARTIFACT_ID_RE,
     ARTIFACT_NOT_FOUND,
@@ -48,7 +51,7 @@ from romper.runs.authz import (
     settled_state,
     turn_action,
 )
-from romper.runs.layout import RunsLayout
+from romper.runs.layout import RunsLayout, RunsMode
 from romper.runs.manager import Created, LocalRunManager
 from romper.runs.store import RUN_STATES, RUNS_PAGE_LIMIT, RunStore
 from romper.runs.transitions import Action, RunState
@@ -159,13 +162,20 @@ def read_artifacts(
 
 @dataclass(frozen=True)
 class ArtifactFile:
-    """One artifact a caller may have: what it is, and where this host holds
-    it. The path is for the surface that streams or copies the bytes, and it
-    reaches no client."""
+    """One artifact a caller may have: what it is, and the file itself.
+
+    The file is open and verified, and the surface that streams or copies the
+    bytes reads it as it is: no path of this host reaches a client, and no
+    second open can be given another file. The surface closes `handle`.
+    `name` is the file name for a copy a caller asked to keep, and `size` is
+    what that one read holds.
+    """
 
     artifact: dict[str, object]
     media_type: str
-    path: Path
+    name: str
+    size: int
+    handle: BinaryIO
 
 
 def read_artifact_file(
@@ -194,11 +204,51 @@ def read_artifact_file(
             "artifact is not a finished file",
             state=str(record["state"]),
         )
+    handle = open_artifact_file(layout, run_id=str(run["run_id"]), name=name)
+    try:
+        size = os.fstat(handle.fileno()).st_size
+    except BaseException:
+        handle.close()
+        raise
     return ArtifactFile(
         artifact=record,
         media_type=str(record["media_type"]),
-        path=open_artifact_file(layout, run_id=str(run["run_id"]), name=name),
+        name=name,
+        size=size,
+        handle=handle,
     )
+
+
+def agent_reports(
+    layout: RunsLayout, config: RunsConfig, *, caller: Caller
+) -> list[readiness.AgentReport]:
+    """Every agent's readiness, probed once.
+
+    Each call probes: there is no cache, so the answer is about the root as it
+    stands. The command line renders the reports as text and a remote caller
+    gets `read_agents`, which is their JSON form; both carry a missing
+    prerequisite as its code alone.
+    """
+    authorize(caller, RunAction.AGENTS, None)
+    return readiness.report(
+        layout,
+        config,
+        active=RunStore(layout).active_counts(),
+        allow_account_probe=caller.transport is Transport.CLI,
+    )
+
+
+def read_agents(
+    layout: RunsLayout, config: RunsConfig, *, caller: Caller
+) -> dict[str, object]:
+    """Which agents this root could run now, one row per adapter.
+
+    A row carries kinds, versions, capabilities, slot counts and the reasons a
+    worker could not start. The serializer's own allowlist is what keeps a
+    path, a credential or a fact about this host out of it.
+    """
+    reports = agent_reports(layout, config, caller=caller)
+    return {"agents": [one.as_json() for one in reports]}
 
 
 def read_runs(
@@ -218,6 +268,34 @@ def read_runs(
         limit=RUNS_PAGE_LIMIT,
     )
     return {"runs": page.runs, "has_more": page.has_more}
+
+
+def _no_screen(
+    layout: RunsLayout, config: RunsConfig, *, agent: str, gui: bool
+) -> RunError | None:
+    """Why this root gives this request no display of its own, or None.
+
+    Every reason a screen is refused is here, so each one is refused where the
+    run was asked for: before anything is stored, with the reason in the
+    create's own audit record. A display and the data it leaves are a second
+    kind of resource on the host, so the request alone does not earn one (O5).
+    """
+    if not gui:
+        return None
+    if not config.gui.enabled:
+        return RunError(
+            GUI_UNAVAILABLE, "this root gives no run a display of its own (runs.gui)"
+        )
+    if layout.mode is RunsMode.LOCAL:
+        # A display is a systemd unit running as the run account, and a local
+        # root has neither. The driver holds the same line at the acquire,
+        # because that is where the display is taken.
+        return RunError(
+            GUI_UNAVAILABLE, "a local root has no display unit to give a run (runs.gui)"
+        )
+    if not ADAPTERS[config.agent(agent).worker].gui:
+        return RunError(GUI_UNAVAILABLE, "the run's adapter has no GUI support")
+    return None
 
 
 def create(
@@ -246,17 +324,14 @@ def create(
     configured = config.repos.get(repo)
     key_valid = idempotency_key is None or valid_idempotency_key(idempotency_key)
     fits = _prompt_fits(prompt)
-    # A display and the data it leaves are a second kind of resource on the
-    # host, so the request alone does not earn one: a root that configured no
-    # screen refuses here, before anything is stored (O5).
-    gui_allowed = not gui or config.gui.enabled
+    no_screen = _no_screen(layout, config, agent=agent, gui=gui)
     not_ready: RunError | None = None
     if (
         unauthorized is None
         and configured is not None
         and key_valid
         and fits
-        and gui_allowed
+        and no_screen is None
     ):
         try:
             readiness.check_ready_to_create(layout, config, agent)
@@ -271,8 +346,8 @@ def create(
         if not key_valid
         else PROMPT_TOO_LONG
         if not fits
-        else GUI_UNAVAILABLE
-        if not gui_allowed
+        else no_screen.code
+        if no_screen is not None
         else not_ready.code
         if not_ready is not None
         else None
@@ -310,10 +385,8 @@ def create(
         check_idempotency_key(idempotency_key)
     if not fits:
         raise _prompt_refusal()
-    if not gui_allowed:
-        raise RunError(
-            GUI_UNAVAILABLE, "this root gives no run a display of its own (runs.gui)"
-        )
+    if no_screen is not None:
+        raise no_screen
     if not_ready is not None:
         raise not_ready
     return LocalRunManager(layout).create(

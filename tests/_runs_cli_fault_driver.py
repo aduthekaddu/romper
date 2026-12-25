@@ -37,6 +37,9 @@ SCALED_TURN_OUTPUT_BYTES = 1024 * 1024
 # A turn's stored-event cap, scaled so a test crosses it without paying for
 # thousands of store writes.
 SCALED_TURN_EVENT_CAP = 200
+# The grace an interrupt allows while a write deadline is held, long enough
+# that the grace ends no turn a test is holding and the held deadline decides.
+HELD_CANCEL_GRACE_SECONDS = 120.0
 GROUP_WRITE_HOOKS = {
     "group_write_after_resolve": "resolve_source_repo",
     "group_write_after_tree_check": "validate_base_tree",
@@ -305,7 +308,7 @@ def _install_append_event_error(observer_path: Path) -> None:
     kills its worker. The worker's own pid is recorded because the fault can
     fire before the fixture has written anything about itself.
     """
-    from romper.runs import codex
+    from romper.runs.adapters import codex
     from romper.runs.store import RunStore
 
     original_start = codex.CodexSession.start
@@ -642,7 +645,7 @@ def _install_settle_and_fail_error(observer_path: Path) -> None:
 
 def _install_short_fixture_timeout(observer_path: Path) -> None:
     """Shorten the run thread's fixture timeout, so a held turn reaches it."""
-    from romper.runs import codex
+    from romper.runs.adapters import codex
 
     codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS = SHORT_FIXTURE_TIMEOUT_SECONDS
     _append_observer_line(
@@ -666,12 +669,40 @@ def _install_ignore_stop(observer_path: Path) -> None:
         _append_observer_line(observer_path, {"fault": "ignore_stop", "run_id": run_id})
         return False
 
-    def wrapped_read_control(self: RunStore, run_id: str) -> Control:
-        control = original_read_control(self, run_id)
-        return Control.RUN if control is Control.STOP else control
+    def wrapped_read_control(self: RunStore, run_id: str) -> tuple[Control, int | None]:
+        control, steer_seq = original_read_control(self, run_id)
+        return (Control.RUN if control is Control.STOP else control), steer_seq
 
     RunStore.is_stop_requested = wrapped_is_stop_requested  # type: ignore[method-assign]
     RunStore.read_control = wrapped_read_control  # type: ignore[method-assign]
+
+
+def _install_control_read_error_after_interrupt(observer_path: Path) -> None:
+    from romper.runs import RunError
+    from romper.runs.store import RunStore
+    from romper.runs.transitions import Control
+
+    original = RunStore.read_control
+    reads_after_interrupt: int | None = None
+    fault = "control_read_error_after_interrupt"
+
+    def wrapped(self: RunStore, run_id: str) -> tuple[Control, int | None]:
+        nonlocal reads_after_interrupt
+        if reads_after_interrupt is not None:
+            reads_after_interrupt += 1
+            if reads_after_interrupt == 1:
+                _append_observer_line(observer_path, {"fault": fault, "failed": True})
+                raise RunError(
+                    SYNTHETIC_STORE_ERROR_CODE, "synthetic control read error"
+                )
+        control, steer_seq = original(self, run_id)
+        if reads_after_interrupt == 2:
+            _append_observer_line(observer_path, {"fault": fault, "retried": True})
+        if reads_after_interrupt is None and control is Control.INTERRUPT:
+            reads_after_interrupt = 0
+        return control, steer_seq
+
+    RunStore.read_control = wrapped  # type: ignore[method-assign]
 
 
 def _install_hold_in_write_tx(observer_path: Path, release: Path) -> None:
@@ -728,11 +759,11 @@ def _install_readonly_recovery(observer_path: Path) -> None:
             raise error
         return original_open(database, **kwargs)
 
-    def wrapped_recover(database: Path) -> None:
+    def wrapped_recover(database: Path, **kwargs: object) -> None:
         _append_observer_line(
             observer_path, {"fault": "readonly_recovery", "recovered": True}
         )
-        original_recover(database)
+        original_recover(database, **kwargs)
 
     store._open_read_tx = wrapped_open
     store._recover_wal = wrapped_recover
@@ -1034,7 +1065,7 @@ def _install_kill_before_turn_start(observer_path: Path) -> None:
     turn never started."""
     import signal
 
-    from romper.runs import codex as codex_mod
+    from romper.runs.adapters import codex as codex_mod
 
     original_send = codex_mod._send_frame
 
@@ -1273,24 +1304,49 @@ def _install_kill_after_approval_record(observer_path: Path) -> None:
     RunStore.append_event = wrapped_append  # type: ignore[method-assign]
 
 
-def _install_log_worker_writes(observer_path: Path) -> None:
+def _install_log_worker_writes(observer_path: Path, release: Path) -> None:
     """Log every control read the driver makes and every frame it sends, with
     the bytes the worker has not accepted yet. A test reads them back to see
-    that a pending write never stops the control poll (C19)."""
+    that a pending write never stops the control poll (C19).
+
+    Until `release` exists, the frame at the front of the queue keeps getting
+    its write deadline back, and the grace an interrupt allows is long enough
+    that it decides nothing. So the turn ends when the test says the commands
+    it wanted read are in, not after however long the test took to commit
+    them: whether a command was read in time is what the test reads from the
+    lines above, and neither answer may depend on how loaded the host is.
+    """
     import time
 
-    from romper.runs import codex as codex_mod
+    from romper.runs.adapters import codex as codex_mod
+    from romper.runs.adapters import stdio
     from romper.runs.store import RunStore
+
+    codex_mod.CANCEL_GRACE_SECONDS = HELD_CANCEL_GRACE_SECONDS
+    original_pump = stdio.FrameWriter.pump
+
+    def wrapped_pump(self: object) -> bool:
+        queue = self._queue  # type: ignore[attr-defined]
+        if queue and not release.exists():
+            data, _, on_written = queue[0]
+            queue[0] = (
+                data,
+                time.monotonic() + stdio.WRITE_DEADLINE_SECONDS,
+                on_written,
+            )
+        return bool(original_pump(self))
+
+    stdio.FrameWriter.pump = wrapped_pump  # type: ignore[method-assign]
 
     original_control = RunStore.read_control
 
     def wrapped_control(self: RunStore, run_id: str) -> object:
-        control = original_control(self, run_id)
+        control, steer_seq = original_control(self, run_id)
         _append_observer_line(
             observer_path,
             {"fault": "log_worker_writes", "control": str(control), "at": time.time()},
         )
-        return control
+        return control, steer_seq
 
     RunStore.read_control = wrapped_control  # type: ignore[method-assign]
 
@@ -1315,7 +1371,7 @@ def _install_log_worker_writes(observer_path: Path) -> None:
 def _install_scale_output_limit(observer_path: Path) -> None:
     """Scale the bytes one turn may read from its worker down to 1 MiB, so a
     test crosses the byte bound in a second instead of in minutes."""
-    from romper.runs import codex as codex_mod
+    from romper.runs.adapters import codex as codex_mod
 
     codex_mod.MAX_TURN_OUTPUT_BYTES = SCALED_TURN_OUTPUT_BYTES
     _append_observer_line(
@@ -1447,7 +1503,7 @@ def _install_minute_scale(observer_path: Path) -> None:
 def _install_hold_after_timeout_decided(observer_path: Path, release: Path) -> None:
     """Scale the minute as `minute_scale` does, then hold the run thread once
     the driver has decided a turn timed out, before it sends the interrupt."""
-    from romper.runs import codex
+    from romper.runs.adapters import codex
 
     _install_minute_scale(observer_path)
     original = codex.turn_timed_out
@@ -1500,6 +1556,7 @@ def main(argv: list[str] | None = None) -> int:
             "walker_dies_mid_stream",
             "walker_sends_file",
             "walker_stalls",
+            "use_bundled_worker",
             "record_claims",
             "hold_claims",
             "hold_after_claim",
@@ -1542,6 +1599,7 @@ def main(argv: list[str] | None = None) -> int:
             "hold_after_timeout_decided",
             "kill_after_approval_record",
             "log_worker_writes",
+            "control_read_error_after_interrupt",
             "scale_output_limit",
             "scale_event_cap",
             "record_maxrss",
@@ -1585,6 +1643,10 @@ def main(argv: list[str] | None = None) -> int:
         _install_walker_sends_file(parsed.observer, parsed.target)
     elif parsed.fault == "walker_stalls":
         _install_walker_stalls(parsed.observer)
+    elif parsed.fault == "use_bundled_worker":
+        from romper.runs import readiness
+
+        readiness.require_pinned_binary = lambda *_args: None
     elif parsed.fault == "record_claims":
         _install_record_claims(parsed.observer, None)
     elif parsed.fault == "hold_claims":
@@ -1715,7 +1777,11 @@ def main(argv: list[str] | None = None) -> int:
     elif parsed.fault == "kill_after_approval_record":
         _install_kill_after_approval_record(parsed.observer)
     elif parsed.fault == "log_worker_writes":
-        _install_log_worker_writes(parsed.observer)
+        if parsed.target is None:
+            raise SystemExit("--fault log_worker_writes requires --target RELEASE")
+        _install_log_worker_writes(parsed.observer, parsed.target)
+    elif parsed.fault == "control_read_error_after_interrupt":
+        _install_control_read_error_after_interrupt(parsed.observer)
     elif parsed.fault == "scale_output_limit":
         _install_scale_output_limit(parsed.observer)
     elif parsed.fault == "scale_event_cap":

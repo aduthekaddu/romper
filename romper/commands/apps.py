@@ -215,8 +215,9 @@ def run_dock(args: argparse.Namespace) -> int:
         env = desktop.current_env()
         xfconf = dock.Xfconf(env)
         if dock.sync(installed, xfconf):
-            dock.restart_panel(env)
-            print("Dock updated")
+            quit_status = dock.restart_panel(env)
+            note = f"; xfce4-panel --quit exited {quit_status}" if quit_status else ""
+            print(f"Dock updated{note}")
     except (
         catalog.CatalogError,
         apps.AppError,

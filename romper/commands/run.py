@@ -11,6 +11,7 @@ from pathlib import Path
 from romper import config as host_config
 from romper.provision import host
 from romper.runs import (
+    CODEX_WORKER,
     LOCAL_CLI,
     MAX_IDEMPOTENCY_KEY_LENGTH,
     RunError,
@@ -22,11 +23,15 @@ from romper.runs import (
     load_host_config,
     load_local_config,
     operations,
+    parse_agents_table,
     parse_count,
+    read_host_settings,
     readiness,
     valid_run_id,
     webhooks,
 )
+from romper.runs.adapters import ADAPTERS
+from romper.runs.adapters.base import BoundData, credential_target
 from romper.runs.audit import RunsAudit
 from romper.runs.errors import error_body
 from romper.runs.layout import (
@@ -91,8 +96,10 @@ def register(subparsers) -> None:
         description=(
             "[host] Queue a run for the daemon that serves these runs. "
             "With no daemon the run is refused and nothing is stored, so start "
-            "'romper run daemon' first. The agent's worker setting selects "
-            "the bundled fixture or the pinned Codex app-server."
+            "'[host] romper run daemon' first. The agent's worker setting "
+            "selects romper's bundled fixture, one of the pinned vendor CLIs, "
+            "or a command this root pins itself; '[host] romper run agents' "
+            "says which of them this host can run."
         ),
     )
     create.add_argument(
@@ -101,8 +108,8 @@ def register(subparsers) -> None:
     create.add_argument(
         "--agent",
         required=True,
-        choices=("codex",),
-        help="worker adapter",
+        metavar="AGENT",
+        help="built-in or configured agent",
     )
     create.add_argument("--prompt", required=True, help="prompt text")
     create.add_argument(
@@ -284,10 +291,11 @@ def register(subparsers) -> None:
 
     steer = actions.add_parser(
         "steer",
-        help="[host] Send more input to a fixture run's running turn.",
+        help="[host] Send more input to a running turn.",
         description=(
-            "[host] Send more input to the turn a fixture run is running, in "
-            "the same worker. Waits up to 15 s for the worker's answer: exits "
+            "[host] Send more input to a running turn in the same worker. "
+            "An adapter without live steering returns steer_unsupported. "
+            "Waits up to 15 s for the worker's answer: exits "
             "0 once the steer is delivered, and otherwise prints the steer "
             "with steer_rejected and its reason, or wait_timeout. With no "
             "daemon it is refused and nothing is stored."
@@ -340,7 +348,8 @@ def register(subparsers) -> None:
         help="[host] Hold one coding agent's run-only credential.",
         description=(
             "[host] Store, show or clear the run-only credential of one coding "
-            "agent. 'set' reads one line at a prompt without echo and keeps it "
+            "agent. 'set' reads it at a prompt without echo and keeps it "
+            "(an API key for Codex or a JSON account file for a configured file channel) "
             f"in {HOST_SECRETS_DIR}, which root alone can read; it is never "
             "printed, logged or passed in a command line. "
             "'login' signs the agent's own CLI in inside the run sandbox with "
@@ -362,9 +371,7 @@ def register(subparsers) -> None:
         choices=("set", "login", "status", "clear"),
         help="set, login, status or clear",
     )
-    credential.add_argument(
-        "agent", metavar="AGENT", help=f"coding agent ({', '.join(credentials.AGENTS)})"
-    )
+    credential.add_argument("agent", metavar="AGENT", help="run agent name")
     credential.add_argument("--json", action="store_true", help="print JSON")
     # A credential belongs to the host alone, so there is no local-root mode,
     # and a login reads the host's own settings for the binary it signs in.
@@ -376,8 +383,11 @@ def register(subparsers) -> None:
         description=(
             "[host] Print, for each coding agent, the worker its runs would "
             "use, the version of the binary behind it, which kind of "
-            "credential this host holds, and either ready or every "
-            "prerequisite that is missing. An agent whose worker is the "
+            "credential this host holds, what that worker can do, how many of "
+            "its runs may hold a slot and hold one now, the checks that "
+            "passed, and either ready or every prerequisite that is missing. "
+            "A check the report could not run is absent from the verified "
+            "list rather than counted as passed. An agent whose worker is the "
             "bundled fixture is always ready: it needs no binary and no "
             "credential. One on its own CLI needs a romper adapter for it, "
             "the pinned binary with the digest the pin names, a stored "
@@ -763,26 +773,31 @@ def _run_artifacts(args: argparse.Namespace, layout: RunsLayout) -> int:
         return 0
     if not args.out.is_dir() or args.out.is_symlink():
         raise RunError("invalid_request", "--out must name an existing directory")
+    finished = [one for one in entries if one["state"] == artifacts.STATE_COMPLETE]
+    for one in finished:
+        target = args.out / artifacts.artifact_name(one["artifact_id"])
+        if os.path.lexists(target):
+            raise RunError("invalid_request", f"{target} is already there")
     written: list[str] = []
-    for one in entries:
-        assert isinstance(one, dict)
-        if one["state"] != artifacts.STATE_COMPLETE:
-            continue
+    for one in finished:
         fetched = operations.read_artifact_file(
             layout,
             run_id=args.run_id,
             artifact_id=str(one["artifact_id"]),
             caller=LOCAL_CLI,
         )
-        target = args.out / fetched.path.name
-        try:
-            fd = os.open(
-                target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
-            )
-        except FileExistsError:
-            raise RunError("invalid_request", f"{target} is already there") from None
-        with os.fdopen(fd, "wb") as handle, fetched.path.open("rb") as source:
-            shutil.copyfileobj(source, handle)
+        target = args.out / fetched.name
+        with fetched.handle as source:
+            try:
+                fd = os.open(
+                    target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+                )
+            except FileExistsError:
+                raise RunError(
+                    "invalid_request", f"{target} is already there"
+                ) from None
+            with os.fdopen(fd, "wb") as handle:
+                shutil.copyfileobj(source, handle)
         written.append(str(target))
     result = {**listed, "written": written}
     if args.json:
@@ -804,7 +819,11 @@ def _emit_credential(
     return 0
 
 
-def _run_credential(args: argparse.Namespace, layout: RunsLayout) -> int:
+def _run_credential(
+    args: argparse.Namespace,
+    layout: RunsLayout,
+    target: BoundData | None = None,
+) -> int:
     """set, status or clear for one agent's run credential."""
     if args.operation == "status":
         return _emit_credential(
@@ -817,14 +836,51 @@ def _run_credential(args: argparse.Namespace, layout: RunsLayout) -> int:
     credentials.check_store(layout)
     if args.operation == "login":
         return _run_login(args, layout)
+    if args.operation == "set" and args.agent != CODEX_WORKER:
+        if target is None:
+            raise RunError(
+                "credential_channel_absent", "this adapter declares no credential file"
+            )
+        previous = credentials.read_credential(layout, args.agent)
+        typed = credentials.read_secret(
+            f"{args.agent} account JSON, or Ctrl-D on an empty line to stop "
+            "(not shown): ",
+            whole=credentials.whole_account,
+        )
+        try:
+            auth = credentials.parse_login_result(typed)
+        except RunError:
+            raise RunError("invalid_credential", "enter one JSON object") from None
+        credentials.bound_files(
+            credentials.Credential(
+                kind=credentials.CredentialKind.ACCOUNT,
+                generation=previous.generation,
+                auth=auth,
+            ),
+            target,
+        )
+        _audit_credential(args, layout, "account")
+        stored = credentials.set_account(
+            layout, args.agent, auth, expect_generation=previous.generation
+        )
+        return _emit_credential(args.agent, stored, as_json=args.json)
     key = (
         credentials.parse_credential_line(
-            credentials.read_secret_line(f"{args.agent} API key (not shown): ")
+            credentials.read_secret(f"{args.agent} API key (not shown): ")
         )
         if args.operation == "set"
         else None
     )
-    kind = "api_key" if key is not None else "none"
+    _audit_credential(args, layout, "api_key" if key is not None else "none")
+    stored = (
+        credentials.set_api_key(layout, args.agent, key)
+        if key is not None
+        else credentials.clear_credential(layout, args.agent)
+    )
+    return _emit_credential(args.agent, stored, as_json=args.json)
+
+
+def _audit_credential(args: argparse.Namespace, layout: RunsLayout, kind: str) -> None:
     try:
         RunsAudit(layout).record_credential(
             operation=args.operation, agent=args.agent, kind=kind
@@ -833,12 +889,6 @@ def _run_credential(args: argparse.Namespace, layout: RunsLayout) -> int:
         raise RunError(
             "audit_unavailable", "audit log could not be written safely"
         ) from None
-    stored = (
-        credentials.set_api_key(layout, args.agent, key)
-        if key is not None
-        else credentials.clear_credential(layout, args.agent)
-    )
-    return _emit_credential(args.agent, stored, as_json=args.json)
 
 
 def _open_tokens(layout: RunsLayout) -> RunsTokens:
@@ -945,14 +995,7 @@ def _run_login(args: argparse.Namespace, layout: RunsLayout) -> int:
     signed_in = readiness.run_login(
         layout, _load_config(args, layout), args.agent, output=sys.stderr.buffer
     )
-    try:
-        RunsAudit(layout).record_credential(
-            operation="login", agent=args.agent, kind="account"
-        )
-    except (OSError, ValueError):
-        raise RunError(
-            "audit_unavailable", "audit log could not be written safely"
-        ) from None
+    _audit_credential(args, layout, "account")
     stored = credentials.set_account(
         layout,
         args.agent,
@@ -972,18 +1015,42 @@ def run(args: argparse.Namespace) -> int:
             credentials.harden_credential_process()
             credentials.check_agent(args.agent)
             layout = _open_layout(args)
-            return _run_credential(args, layout)
+            target = None
+            # A stored credential can be read and cleared whatever the settings
+            # say: an agent taken out of them leaves its credential behind.
+            kept = args.operation in ("status", "clear") and (
+                credentials.read_credential(layout, args.agent).generation > 0
+            )
+            if args.agent != CODEX_WORKER and not kept:
+                if args.operation == "login":
+                    raise RunError(
+                        "invalid_credential", "device login is only available for Codex"
+                    )
+                settings = read_host_settings(layout.settings, layout.trusted_uid)
+                agents = (
+                    parse_agents_table(settings["runs"]) if "runs" in settings else {}
+                )
+                agent = agents.get(args.agent)
+                if agent is None:
+                    raise RunError("unknown_agent", "the run agent is not configured")
+                declared = credential_target(ADAPTERS[agent.worker], agent)
+                if isinstance(declared, BoundData):
+                    target = declared
+            return _run_credential(args, layout, target)
 
         if args.action == "agents":
             layout = _open_layout(args)
-            reports = readiness.report(layout, _load_config(args, layout))
+            config = _load_config(args, layout)
+            # The same functions the route and the tool call, so the three
+            # surfaces answer one question with one answer.
             if args.json:
-                print(json.dumps({"agents": [one.as_json() for one in reports]}))
+                print(
+                    json.dumps(operations.read_agents(layout, config, caller=LOCAL_CLI))
+                )
             else:
-                for one in reports:
-                    print(one.headline())
-                    for reason in one.reasons:
-                        print(f"  {reason.code}: {reason.message}")
+                for one in operations.agent_reports(layout, config, caller=LOCAL_CLI):
+                    for line in one.lines():
+                        print(line)
             return 0
 
         if args.action == "egress-plan":
@@ -1001,12 +1068,14 @@ def run(args: argparse.Namespace) -> int:
                 raise RunError("invalid_run_id", "run id is invalid")
             layout = _open_layout(args)
             if args.json:
-                config = (
-                    RunsConfig(repos={}, sandbox=None)
-                    if args.local_root is not None and args.config is None
-                    else _load_config(args, layout)
+                result = RunStore(layout).show_run(
+                    args.run_id,
+                    load_queue_config=lambda: (
+                        RunsConfig(repos={}, sandbox=None)
+                        if args.local_root is not None and args.config is None
+                        else _load_config(args, layout)
+                    ),
                 )
-                result = RunStore(layout).show_run(args.run_id, queue_config=config)
             else:
                 result = LocalRunManager(layout).show(args.run_id)
             return _emit_result(result, as_json=args.json)

@@ -222,6 +222,9 @@ EARLY_TURN_REPLY_FILE = "fixture-early-turn-reply.txt"
 HOLD_CHILD_ARG = "--hold-child"
 STUBBORN_ARG = "--stubborn"
 STUBBORN_MARKER_CONTENT = b"stubborn\n"
+SIGINT_MARKER_CONTENT = b"sigint\n"
+SIGINT_CHILD_ARG = "--sigint-child"
+SIGINT_CHILD_FILE = "fixture-sigint-child.txt"
 HOLD_CHILD_READY_LINE = b"ready\n"
 README_APPEND = b"Updated by romper codex fixture.\n"
 OUTPUT_CONTENT = b"romper codex fixture output\n"
@@ -528,6 +531,8 @@ def _hold_mode() -> str | None:
     content = _read_marker(HOLD_MARKER_FILE, MAX_HOLD_MARKER_BYTES)
     if content is None:
         return None
+    if content == SIGINT_MARKER_CONTENT:
+        return "sigint"
     return "stubborn" if content == STUBBORN_MARKER_CONTENT else "hold"
 
 
@@ -962,8 +967,12 @@ def _reap_child_unclean(child: subprocess.Popen[bytes]) -> None:
         pass
 
 
-def _start_hold_child(*, stubborn: bool) -> subprocess.Popen[bytes]:
-    child_args = [HOLD_CHILD_ARG, STUBBORN_ARG] if stubborn else [HOLD_CHILD_ARG]
+def _start_hold_child(mode: str) -> subprocess.Popen[bytes]:
+    child_args = [HOLD_CHILD_ARG]
+    if mode == "stubborn":
+        child_args.append(STUBBORN_ARG)
+    elif mode == "sigint":
+        child_args.append(SIGINT_CHILD_ARG)
     child = subprocess.Popen(
         [sys.executable, "-I", "-B", os.path.abspath(__file__), *child_args],
         stdin=subprocess.PIPE,
@@ -1815,14 +1824,16 @@ def _run_held_turn(
     req_id: object,
     stop_state: list[bool],
     *,
-    stubborn: bool,
+    mode: str,
 ) -> int:
     child: subprocess.Popen[bytes] | None = None
     try:
         try:
             _write_safe_file(PARTIAL_FILE, PARTIAL_CONTENT)
             _item_completed(_file_change("fixture-item-partial", PARTIAL_FILE, "add"))
-            child = _start_hold_child(stubborn=stubborn)
+            if mode == "sigint":
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+            child = _start_hold_child(mode)
             worker_pid = os.getpid()
             pgid = os.getpgid(0)
             _write_safe_file(
@@ -1841,7 +1852,9 @@ def _run_held_turn(
             _send_error(req_id, -32000, "fixture partial workspace edit failed")
             return 1
 
-        if stubborn:
+        if mode == "sigint":
+            return _wait_to_be_stopped(stop_state)
+        if mode == "stubborn":
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             time.sleep(HOLD_TIMEOUT_SECONDS)
             _send_error(req_id, -32001, "fixture hold timed out")
@@ -1911,6 +1924,10 @@ def _run_held_turn(
             _reap_child_unclean(child)
 
 
+def _record_sigint(_signum: int, _frame: object) -> None:
+    _write_safe_file(SIGINT_CHILD_FILE, b"SIGINT\n")
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv:
@@ -1918,6 +1935,9 @@ def main(argv: list[str] | None = None) -> int:
             return _run_hold_child(stubborn=False)
         if raw_argv == [HOLD_CHILD_ARG, STUBBORN_ARG]:
             return _run_hold_child(stubborn=True)
+        if raw_argv == [HOLD_CHILD_ARG, SIGINT_CHILD_ARG]:
+            signal.signal(signal.SIGINT, _record_sigint)
+            return _run_hold_child(stubborn=False)
         return 1
 
     stop_state = [False]
@@ -2191,7 +2211,7 @@ def main(argv: list[str] | None = None) -> int:
                         reader,
                         req_id,
                         stop_state,
-                        stubborn=hold_mode == "stubborn",
+                        mode=hold_mode,
                     )
                 try:
                     _apply_deterministic_edits()

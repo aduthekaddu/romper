@@ -3,17 +3,35 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from test_install_lib import STAT
 from test_install_lib import run as run_lib
 
 ROOT = Path(__file__).resolve().parent.parent
+LIB = ROOT / "remote/lib.sh"
 INSTALLER = ROOT / "remote/install.d/96-runs.sh"
 UNIT = ROOT / "remote/units/romper-runs.service"
 INSTALL = ROOT / "remote/install.sh"
 UNINSTALL = ROOT / "remote/uninstall.sh"
 VERSIONS = ROOT / "remote/versions.env"
+
+
+def shipped_helper(name: str) -> str:
+    """One helper's own text out of the real lib.sh.
+
+    The stand-ins below put a lib.sh of their own in front of the step, so a
+    helper the step calls is a stand-in unless a test asks for the shipped one
+    by name. A check that decides whether setup touches a path has to be the
+    shipped one, or the test proves nothing about the host.
+    """
+    text = LIB.read_text()
+    start = text.index(f"\n{name}() {{\n")
+    end = text.index("\n}\n", start)
+    return text[start : end + 3]
+
 
 # Stand-ins for the lib.sh helpers 96-runs.sh calls. The ownership ledger, the
 # modes and the paths are real, so each test reads back what the step wrote.
@@ -31,6 +49,19 @@ own() {
 }
 unit() { printf 'unit %s\n' "$*" >> "$T/calls"; }
 apt_install() { printf 'apt_install %s\n' "$*" >> "$T/calls"; }
+forget() {
+  printf 'forget %s\n' "$1" >> "$T/calls"
+  [[ ! -f $OWNED ]] || { grep -vxF "$1" "$OWNED" > "$T/kept" || true; }
+  [[ ! -f $T/kept ]] || mv "$T/kept" "$OWNED"
+}
+# The pinned install script, delivered only when a test put one at
+# $T/hermes-script. With none, the download fails the way it does on a host
+# that cannot reach the vendor, and the step is expected to leave no runtime.
+fetch() {
+  printf 'fetch %s %s\n' "$1" "$2" >> "$T/calls"
+  [[ -f $T/hermes-script ]] || die "could not download $1"
+  command install -m 0755 "$T/hermes-script" "$3"
+}
 put() {
   printf 'put %s %s %s\n' "${1##*/}" "$2" "$3" >> "$T/calls"
   command install -D -m "$3" "$1" "$2"
@@ -130,10 +161,23 @@ def run_installer(
     profiles_readable: bool = True,
     http_code: str = "401",
     socket: bool = True,
+    commit_deadline: int = 60,
+    deadline: float | None = None,
+    git_dir: Path | None = None,
 ) -> subprocess.CompletedProcess:
+    """Run the step against stand-ins for the helpers a test user cannot call.
+
+    `commit_deadline` is the step's own bound on the commit check, in seconds,
+    so a test can give a git that never answers a bound it can wait for.
+    `git_dir` goes in front of the trusted lookup path the step builds, which
+    is the only way to stand in for the one program it looks up by name rather
+    than naming by path. `deadline` bounds the run itself, for a test whose
+    subject is one of the step's bounds: without one a step that lost its
+    bound would hang the test instead of failing it.
+    """
     remote = tmp_path / "remote"
     remote.mkdir(exist_ok=True)
-    (remote / "lib.sh").write_text(STUBS)
+    (remote / "lib.sh").write_text(STUBS + STAT + shipped_helper("unsafe_ancestor"))
     if ship_profile:
         # The profile romper ships, not a stand-in, so these tests read back
         # the bytes a host would load.
@@ -197,6 +241,14 @@ def run_installer(
             (held / "raw_sha256").write_text(f"{loaded_hash}\n")
         else:
             (held / "raw_sha256").unlink(missing_ok=True)
+    # The pinned Hermes recipe the runtime step reads. A test that builds the
+    # runtime writes its own recipe and install script under $T, as
+    # tests/test_runs_hermes_runtime_install.py does; every other test reads
+    # the recipe romper ships and leaves the download failing, which is the
+    # step's own no-runtime path.
+    hermes_catalog = tmp_path / "catalog" / "hermes.toml"
+    if not hermes_catalog.is_file():
+        hermes_catalog = ROOT / "catalog" / "hermes.toml"
     # No flag or environment variable moves a host path, so the test rewrites
     # the paths the step names and leaves the rest of it alone.
     assert INSTALLER.is_file(), f"{INSTALLER} does not exist"
@@ -223,6 +275,27 @@ def run_installer(
         )
         .replace("runtime=/run/romper-runs", f"runtime={tmp_path}/runtime/romper-runs")
         .replace(
+            "hermes_catalog=/opt/romper/share/catalog/hermes.toml",
+            f"hermes_catalog={hermes_catalog}",
+        )
+        .replace(
+            "hermes_runtimes=/opt/romper/apps/hermes-run",
+            f"hermes_runtimes={tmp_path}/apps/hermes-run",
+        )
+        .replace(
+            "romper_python=/opt/romper/tools/romper/bin/python",
+            f"romper_python={sys.executable}",
+        )
+        # The one program the step looks up rather than naming by path is the
+        # git its commit check reads the checkout with.
+        .replace(
+            "hermes_path=/usr",
+            f"hermes_path={git_dir}:/usr" if git_dir else "hermes_path=/usr",
+        )
+        .replace(
+            "hermes_commit_deadline=60", f"hermes_commit_deadline={commit_deadline}"
+        )
+        .replace(
             "profiles=/sys/kernel/security/apparmor/profiles",
             f"profiles={profiles}",
         )
@@ -247,10 +320,18 @@ def run_installer(
         assert outside not in code, f"the step still names {outside}"
     return subprocess.run(
         ["bash", "-c", program],
-        env=os.environ | {"T": str(tmp_path), "ROMPER_REMOTE": str(remote)},
+        env=os.environ
+        | {
+            "T": str(tmp_path),
+            "ROMPER_REMOTE": str(remote),
+            # The step makes a temporary directory of its own for the install
+            # script it downloads. Keep it inside the test's root.
+            "TMPDIR": str(tmp_path),
+        },
         capture_output=True,
         text=True,
         check=False,
+        timeout=deadline,
     )
 
 
@@ -696,13 +777,15 @@ def run_uninstall(
     stop_fails: bool = False,
     stays_active: bool = False,
     query_fails: bool = False,
+    ledger: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess:
     """Run uninstall.sh's removal phase, which starts after its ownership gate.
 
     The knobs are `run_wheel_install`'s: `load` is systemd's `LoadState`,
     `active` whether the daemon still runs, `stays_active` whether a stop
     leaves it running, and `query_fails` whether systemd answers the state
-    question at all.
+    question at all. `ledger` adds paths to the ownership ledger beside the
+    ones this harness records, for what a later step of setup created.
     """
     state = tmp_path / "lib" / "runs"
     state.mkdir(parents=True)
@@ -714,7 +797,15 @@ def run_uninstall(
     units.mkdir()
     (units / "romper-runs.service").write_text("[Unit]\n")
     (tmp_path / "owned").write_text(
-        f"{units}/romper-runs.service\n{state}\n{audit}\n",
+        "".join(
+            f"{line}\n"
+            for line in (
+                f"{units}/romper-runs.service",
+                str(state),
+                str(audit),
+                *ledger,
+            )
+        )
     )
     if active:
         (tmp_path / "active").touch()
@@ -816,3 +907,87 @@ def test_runs_service_waits_for_the_daemon_and_outlives_its_workers():
     assert service["EnvironmentFile"] == "/etc/romper/romper.env"
     assert unit["Unit"]["Requires"] == "romper-firewall.service"
     assert "romper-firewall.service" in unit["Unit"]["After"]
+
+
+XAUTH_HELPER = ROOT / "remote/desktop/romper-run-xauth"
+# The stub every program the helper runs is wrapped in: it records its own
+# command line, as another account could read it from /proc, and then runs the
+# real program.
+ARGV_WRAPPER = """#!/usr/bin/env bash
+printf '%s %s\\n' "${{0##*/}}" "$*" >> "$RECORDED"
+exec {real} "$@"
+"""
+
+
+def _wrapped_path(tmp_path: Path, *programs: str) -> Path:
+    """A PATH holding a recording wrapper for each of these programs."""
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    for program in programs:
+        real = shutil.which(program)
+        assert real is not None, program
+        wrapper = stubs / program
+        wrapper.write_text(ARGV_WRAPPER.format(real=real), encoding="utf-8")
+        wrapper.chmod(0o755)
+    return stubs
+
+
+def test_the_run_display_cookie_never_reaches_a_command_line(tmp_path):
+    """The cookie is the only thing between another local account and a GUI
+    run's screen, and `/proc` on an Ubuntu host hides no process's arguments
+    from any account, so no program the helper runs may hold it in its own.
+
+    The helper is run for real, with its runtime directory rewritten the way
+    this file rewrites the installer's paths, and with each program it calls
+    wrapped in a recorder that then runs the real one.
+    """
+    for program in ("xauth", "mcookie"):
+        if shutil.which(program) is None:
+            pytest.skip(f"this machine has no {program}")
+    runtime = tmp_path / "romper-run-display-78"
+    runtime.mkdir()
+    helper = tmp_path / "romper-run-xauth"
+    text = XAUTH_HELPER.read_text(encoding="utf-8")
+    assert "/run/romper-run-display-" in text
+    helper.write_text(
+        text.replace("/run/romper-run-display-", f"{tmp_path}/romper-run-display-"),
+        encoding="utf-8",
+    )
+    helper.chmod(0o755)
+    recorded = tmp_path / "argv"
+
+    result = subprocess.run(
+        [str(helper), "78"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={
+            "PATH": f"{_wrapped_path(tmp_path, 'xauth', 'mcookie')}:/usr/bin:/bin",
+            "RECORDED": str(recorded),
+            "HOME": str(tmp_path),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+
+    # The cookie the helper really wrote, read back through xauth itself.
+    authority = runtime / "Xauthority"
+    assert oct(authority.stat().st_mode & 0o777) == "0o600"
+    listed = subprocess.run(
+        ["xauth", "-f", str(authority), "list"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    ).stdout.split()
+    assert listed[1] == "MIT-MAGIC-COOKIE-1", listed
+    cookie = listed[2]
+    assert len(cookie) == 32, listed
+
+    command_lines = recorded.read_text(encoding="utf-8")
+    # Both programs really ran, and the one that took the cookie took it
+    # from its input: `source -` is xauth reading its commands from stdin.
+    assert "mcookie " in command_lines, command_lines
+    assert "xauth -q -f" in command_lines, command_lines
+    assert command_lines.rstrip().endswith("source -"), command_lines
+    assert cookie not in command_lines, command_lines

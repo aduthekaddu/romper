@@ -21,4 +21,12 @@ authority=$runtime/Xauthority
 umask 077
 rm -f -- "$authority"
 : >"$authority"
-xauth -q -f "$authority" add ":$number" . "$(mcookie)"
+
+# The cookie reaches xauth through its standard input, never through an
+# argument: /proc on an Ubuntu host hides no process's command line from any
+# local account, and this cookie is the whole of what keeps another account
+# off a run's screen. printf is a shell builtin, so the line it writes starts
+# no process of its own, and a pipe leaves nothing on disk the way a
+# here-document's temporary file would.
+cookie=$(mcookie)
+printf 'add :%s . %s\n' "$number" "$cookie" | xauth -q -f "$authority" source -

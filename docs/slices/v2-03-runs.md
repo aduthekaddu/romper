@@ -47,12 +47,12 @@ This slice builds a self-hosted cloud-agent run manager modeled on how coordinat
 4. **Canonical normalized event stream**: `run.queued`, `run.started`, `message.user`, `message.assistant`, `tool.started`, `tool.finished`, `command.output`, `file.changed`, `approval.requested`, `artifact.created`, `usage.updated`, `run.finished`.
 5. **Worker adapters** in `romper/runs/adapters/`:
    - **Codex (`codex`)**: `codex app-server` over JSON-RPC stdio for live turn steering and interrupts, with `codex exec --json` and `codex exec resume` fallback (see [non-interactive Codex docs](https://developers.openai.com/codex/noninteractive)).
-   - **Claude Code (`claude`)**: `claude -p --output-format stream-json --input-format stream-json --resume <session-id>`.
-   - **Grok Build (`grok`)**: `grok agent stdio` (ACP) and `grok -p --output-format streaming-json --session-id <id> --resume <id>`.
+   - **Claude Code (`claude`)**: `claude -p --output-format stream-json --input-format stream-json --verbose --permission-mode bypassPermissions --resume <session-id>`.
+   - **Grok Build (`grok`)**: `grok agent --always-approve stdio` (ACP) and `grok -p --output-format streaming-json --session-id <id> --resume <id>`.
    - **Antigravity (`agy`)**: `agy acp` (ACP stdio) and `agy -p --output-format stream-json --input-format stream-json --conversation <id>`.
    - **Cursor CLI (`cursor-agent`)**: `cursor-agent -p --output-format stream-json --stream-partial-output --resume <chatId>`.
-   - **OpenCode (`opencode`)**: `opencode serve` and `opencode run --format json --session <id>`.
-   - **Hermes Agent (`hermes`)**: `hermes chat -q <prompt> --format stream-json --resume <id>` backed by a standalone root-owned runtime outside `/home/romper`.
+   - **OpenCode (`opencode`)**: One process per turn with `opencode run --format json --session <id>`.
+   - **Hermes Agent (`hermes`)**: `hermes chat --format stream-json --query-file - --resume <id>`, with the prompt on its standard input, backed by a standalone root-owned runtime outside `/home/romper`.
    - **Generic ACP and CLI adapters**: configurable command templates speaking the [Agent Client Protocol](https://agentclientprotocol.com/protocol/v1/session-setup) or newline-delimited JSON.
    - *(Exact vendor CLI flags, sandbox flags, and wire frames remain unverified against the pinned binaries until their Tier 2A/2B gates.)*
 6. **Concurrency, worktree isolation, and sandboxing**: Configured global and per-agent concurrency limits; isolated per-run worker checkout at `/var/lib/romper/runs/<id>/worktree` materialized from the operator-provisioned repository path (Decision 2); authoritative trusted snapshot store at `/var/lib/romper/runs/<id>/snapshots.git` (`root:root`, `0700`); workers running as dedicated non-root `romper-run` inside `bwrap` (with optional Docker backend only if explicitly configured and already installed) binding only the run worktree read-write and explicitly approved run-only provider credentials when required; never exposing `/home/romper`, `/etc/romper/secrets/`, or `agent_root`.
@@ -68,6 +68,7 @@ The maintainer settled Decisions 1 and 2 on 2026-12-09. Entries 16 and 17 in [do
    - *Recorded scope decision*: Slice 3 intentionally drops the original baseline's opt-in root worker profile and approval-bypass flags, keeping all three host root doors closed (`AGENTS.md`, `docs/threat-model.md`). Workers run strictly as unprivileged `romper-run` and retain adapter approval boundaries.
    - *Decision, 2026-12-09*: Slice 3 keeps the bounded fail-closed denial. The event stream records each `approval.requested` frame from a worker, redacted, and the run denies the request. The denial is a structured refusal over the adapter protocol. If the protocol has no refusal reply, the run interrupts or fails the turn cleanly. Runs never hang, and the sandbox boundary stays intact.
    - *Out of Slice 3*: Slice 3 ships no interactive approval-response command, tool, or route. Auto-approve and approval-bypass flags stay ruled out.
+   - *Changed, 2026-12-24*: `claude` and `grok` edit files and run commands without asking, inside the sandbox only. Entry 56 in [docs/decisions.md](../decisions.md) records why and what it costs. Every request that still arrives is denied as above.
 2. **Production repository source: Option A, decided 2026-12-09**:
    - *Decision (Option A)*: The operator provisions a local bare mirror or local repository path under `[runs.repos.<slug>]` in `/etc/romper/romper.toml`. `create` resolves the configured `base_ref` to an immutable 40-hex `base_sha`. It records `base_sha` in SQLite and seeds trusted `snapshots.git`. It performs no network fetch and uses no host credential.
    - *Option B, not chosen for Slice 3 (daemon-managed read-only fetch)*: `romper-runs` fetches an operator-configured upstream URL into `/var/lib/romper/runs/repos/<slug>.git` (`root:root`, `0700`) using a strictly **read-only** host credential stored in `/etc/romper/secrets/` (`0600`, never exposed to `romper-run`), executed outside worker checkouts with `GIT_CONFIG_GLOBAL=/dev/null` and `core.hooksPath=/dev/null`, failing closed on fetch errors and pinning the resolved 40-hex `base_sha` before worktree creation. (In Slice 4, private-repo fetch can converge on the read-scoped GitHub App installation token per [v2-04-publish.md](v2-04-publish.md).)
@@ -309,6 +310,32 @@ sandbox process. The process resumes the stored thread when the run has one.
 The daemon records command start, bounded command output and command finish
 events. A settled Codex turn's event includes frame, byte, item and event counts.
 
+Set `worker` to `claude`, `grok`, `agy`, `cursor-agent`, `opencode` or
+`hermes` in the matching agent's table to use its catalog row. The six
+invocations, frame formats and credential paths await Level 3 checks.
+`agy` and `cursor-agent` have no declared credential file channel.
+
+For a configured file channel, `[host] sudo romper run credential set AGENT`
+takes the run account's JSON object at a prompt, on one line or several. For
+Hermes, the object holds three JSON objects under the keys `auth.json`,
+`nous_auth.json` and `shared/nous_auth.json`. The worker gets one read-only
+memory-backed file for each declared path.
+
+For a generic ACP agent, set `worker = "acp"` and give `command` and
+`binary_sha256`. The ACP process receives the prompt over stdin. If it needs
+an account file, set `credential_path` to a path below `/home/run`. The same
+file setting works for generic CLI workers.
+
+A `[runs.agents.<key>]` table with `command` and `binary_sha256` selects the
+generic `cli` worker. `command` is an array whose first value is an absolute
+path. On a host, root must own the executable and only root may write it.
+Use `{prompt_file}` once to pass the sandbox path of the read-only prompt
+file. An optional `{session}` expands to the stored session ID, or to an empty
+string on the first turn. The worker emits one JSON object per line. It can
+start with `{"type":"session","id":"session-id"}` to supply a resume ID, emit
+assistant text with `{"type":"message","text":"..."}`, and finish with
+`{"type":"done","outcome":"completed"}` and a zero exit status.
+
 ### Mandatory Red/Green E2E loop for every sub-slice
 
 Every sub-slice and behavioral increment MUST follow this strict Red/Green sequence with **E2E tests at the real public entry point as the sole test mechanism** (no post-hoc unit tests written after implementation):
@@ -326,6 +353,57 @@ Every sub-slice and behavioral increment MUST follow this strict Red/Green seque
 | **Tier 1: Deterministic Protocol Fixture E2E** (default in `make check` & CI) | Local dev Mac and GitHub-hosted `ubuntu-24.04` (`.github/workflows/check.yml`), **zero vendor login or internet** | Real `romper` CLI subprocess, real git repos/trusted snapshot store/worktrees, real SQLite WAL DB, real `0600` audit JSONL, real HTTP/SSE/MCP server, and real child subprocess fixtures speaking the wire protocols (`codex app-server` JSON-RPC stdio, ACP stdio, NDJSON streams). | Provides deterministic regression evidence for Romper's CLI/REST/SSE/MCP contracts, state transitions, concurrency queueing, idempotency, ordered SQLite SSE drain, HMAC webhook signing/SSRF checks, trusted snapshots, usage deduplication, and crash recovery. **Cannot prove** live vendor CLI flags/wire compatibility, Ubuntu 24.04 AppArmor+`bwrap` confinement, `systemd-run --scope` cgroup drain, `inet romper` IPv4/IPv6/`tailscale0` nftables, live Tailscale Serve updates, bare-Xvfb recording, or `host-diff.sh`. |
 | **Tier 2A: Opt-in Real Adapter Smoke** (explicit operator opt-in, starting only in 3C after 3B sandbox verification) | Operator's Ubuntu host (or explicitly configured isolated test environment) with verified isolation and run-only credentials; **never enabled by default in `make check`** | Drives each pinned catalog binary (`codex 0.163.0` in 3C, remaining CLIs + standalone `hermes 0.22.2` in 3E) against an approved scratch repo when explicitly enabled (e.g., proposed `ROMPER_RUNS_REAL_ADAPTER=codex`). | Tests real wire-protocol and outer-sandbox compatibility for each pinned CLI. If a real CLI emits a different frame or requires a different flag than the Tier 1 fixture, update the fixture + E2E test first (Red), then fix the adapter (Green). |
 | **Tier 2B: Isolated Ubuntu 24.04 Host Proof (Level 3)** | Operator's isolated Ubuntu 24.04 x86_64 host accessed through the operator's authorized SSH alias (`HOST` in tracked docs), wrapped in [host-session.md](../../.agents/skills/verify-romper/references/host-session.md) | Deploys checkout via `[mac] ./setup HOST`, runs phase-matched host checks (3B sandbox/restart, 3D Serve/auth, 3E real CLIs/GUI artifacts) and final proposed `[mac] uv run --locked python tests/runs_smoke.py HOST --out "$proof/runs"`, finishing with `remote/host-diff.sh compare` + parameterized `compare_serve` + `without_serve_sockets`. | Provides live Ubuntu host evidence for real `romper-runs.service`, `romper-run` + `bwrap` + `romper-run-bwrap` confinement, enforced denials of the configured source repository/`/home/romper`/`/etc/romper/secrets`/loopback/IMDS/tailnet/abstract Unix sockets/host ports, Tailscale Serve ETag ownership, dual MCP + REST/SSE drivers, per-adapter verdicts, GUI & private artifact isolation, crash recovery + zero-orphan owned-scope drain, and 401/403/cross-repo refusals. Missing host, credentials, or sign-in is reported **BLOCKED** — never substituted with a fixture. |
+
+Run the opt-in single-adapter host smoke with
+`[host] sudo env ROMPER_RUNS_REAL_ADAPTER=AGENT python3 tests/runs_real_adapter_smoke.py --repo REPO`.
+For a configured generic agent, set the environment value to `acp` or `cli`
+and pass its name with `--agent`.
+
+The Sub-slice 3E host readback is
+`[host] sudo python3 tests/runs_host_proof.py --local --slice3e --out DIR`.
+`DIR` must not exist yet or must be empty: the proof refuses any other before
+it asks the host anything, and it creates each evidence file new and never
+through a link. It reads back what setup made, readiness on each surface, the scheduler under a
+burst of runs, one run's private screen and the file its turn left, and a
+daemon restart with live runs. It drives the bundled fixture, so it needs no
+vendor install, and it takes the real-adapter steps only for the agent
+`ROMPER_RUNS_REAL_ADAPTER` names. The host it runs on needs
+`[runs] max_concurrent = 2`, `[runs.gui] enabled = true` and the default limit
+of one run for each agent on the bundled fixture; a claim that host
+cannot answer prints `BLOCKED`, and a run with one blocked check and no failure
+exits 2 and calls the verdict inconclusive. The burst's limit claim is counted
+from the store's own times once every run of the burst has settled. A claim
+holds its slot from the turn's `claimed_at` to the last `finished_at` of the
+turns it ran, and a resumed run counts once for each claim. The claim is
+`BLOCKED` when a hold inside its window is one the store does not bound: a run
+that settled `failed` after its launch may have kept its slot past
+`finished_at` and given it back at a time the store does not keep, and a turn
+an older version launched has no `claimed_at`. It is `BLOCKED` as well when the
+host's clock was set during the burst, because the times of different runs are
+in order only on a clock nobody set. Step 9 restarts the run service,
+which settles every active run on the host whoever created it, so it runs only
+with `--allow-service-restart`. That flag is the operator's word that no other
+client creates runs on this host while the proof runs: a read of the store
+cannot close the window between the read and the restart, and the run service
+has no maintenance state that would refuse a create for a proof's length,
+which issue #105 holds. Without the flag step 9 creates nothing and reports
+its claims `BLOCKED`, and with it the store is read once more immediately
+before the restart and a run of somebody else's still blocks the step. The
+blocked line and the proved line both say what the flag covers. The same flag
+gates the 3B gate's restart and SIGKILL steps. It stops every run it created
+and removes that run's directory before it ends, however the steps went, and
+the rows of those runs stay in the database. A run it could not stop keeps its
+directory, and so does a run whose row still holds its worker; the step names
+each one it kept. The host outside romper's runs is compared after that
+cleanup, however the cleanup ended, because the cleanup is part of what the
+mode does to the host. For
+the recordings denial it reads a recording the desktop already made, because a
+page that lists nothing of a run proves nothing unless it is listing
+something. It asks `romper record` for nothing: starting a recording prunes
+the oldest recordings to free its own budget, and listing them as root
+rewrites the metadata of one whose unit has gone. A host that holds no
+complete recording blocks that claim, and a host whose recorder left failures
+and no complete recording fails it.
 
 > **Unverified live behavior until Tier 2A/2B execution:** Vendor CLI flags and protocol frames (`codex 0.163.0` outer-`bwrap` configuration and `app-server` steering, `claude-code 2.1.304`, `grok 1.0.62`, `agy 1.5.0`, `cursor-agent 2026.10.22-27dcf5f`, `opencode 1.19.3`, `hermes 0.22.2` standalone runtime), Ubuntu 24.04 `bubblewrap` + `romper-run-bwrap` AppArmor userns confinement, `romper-run-display@.service` bare-Xvfb recording, `nftables` `oifname "tailscale0"` + IPv6 egress blocking, and live Tailscale Serve socket publishing are unverified at planning time. Do not treat static design or Tier 1 fixtures as proof of these live boundaries.
 

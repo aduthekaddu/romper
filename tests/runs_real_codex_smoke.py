@@ -57,7 +57,7 @@ from romper.runs import (
     load_host_config,
     readiness,
 )
-from romper.runs import codex as codex_driver
+from romper.runs.adapters import codex as codex_driver
 from romper.runs.layout import WORKTREE_MOUNT, RunsLayout
 
 # The probe program one agent command runs, and what it is called inside the

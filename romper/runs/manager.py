@@ -53,18 +53,28 @@ def _create_request_digest(
     repo: RepoConfig,
     agent: str,
     prompt: str,
+    gui: bool = False,
 ) -> str:
-    """What a `create` request asked for (version 2)."""
-    return _request_digest(
-        {
-            "version": 2,
-            "repo": repo.slug,
-            "repo_path": str(repo.path),
-            "base_ref": repo.base_ref,
-            "agent": agent,
-            "prompt": prompt,
-        }
-    )
+    """What a `create` request asked for (version 2).
+
+    A screen is part of the request, so one key cannot answer both a headless
+    create and a GUI one: with `gui` left out of this the second request
+    replays the first run and its screen is silently dropped. A field a
+    request did not ask for is absent rather than false, so the digest of a
+    headless request is the one version 2 has always had and a retry in
+    flight still replays.
+    """
+    payload: dict[str, object] = {
+        "version": 2,
+        "repo": repo.slug,
+        "repo_path": str(repo.path),
+        "base_ref": repo.base_ref,
+        "agent": agent,
+        "prompt": prompt,
+    }
+    if gui:
+        payload["gui"] = True
+    return _request_digest(payload)
 
 
 def _replay_key(
@@ -168,15 +178,13 @@ class LocalRunManager:
     ) -> Created:
         """Return the run this create owns: a new queued row, or the run an
         identical request this actor already claimed."""
-        if agent != "codex":
-            raise RunError("unsupported_agent", "only the codex adapter is supported")
         if idempotency_key is not None:
             check_idempotency_key(idempotency_key)
 
         clock = _MonotonicClock(audit_time)
         prompt_digest = digest_text(prompt)
         request_sha256 = (
-            _create_request_digest(repo=repo, agent=agent, prompt=prompt)
+            _create_request_digest(repo=repo, agent=agent, prompt=prompt, gui=gui)
             if idempotency_key is not None
             else None
         )

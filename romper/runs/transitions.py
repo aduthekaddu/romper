@@ -24,6 +24,8 @@ Four rules hold for every outcome, so no cell of the table can forget one:
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 
+from romper.runs.adapters.base import AdapterSpec, Steer
+
 
 class RunState(StrEnum):
     QUEUED = "queued"
@@ -172,6 +174,7 @@ class RunView:
     turns: tuple[TurnView, ...] = ()
     # The reason a settled run gives for its failure.
     failure_reason: str | None = None
+    capabilities: AdapterSpec | None = None
 
     @property
     def launching_turn(self) -> TurnView | None:
@@ -308,7 +311,8 @@ class StartFailed:
 
 @dataclass(frozen=True)
 class LaunchAborted:
-    """The driver read a stop before it spawned the launching turn's worker.
+    """A stop ended the launch before a worker took the launching turn: the
+    driver read it before it spawned one, or while it waited for one to answer.
 
     `snapshot` is what capturing a ready checkout produced, and `code` why it
     failed; a checkout that was never marked ready is not captured.
@@ -584,9 +588,9 @@ def _kept_status(view: RunView) -> SnapshotStatus:
 
 
 def _abort_launch(view: RunView, event: LaunchAborted) -> Outcome | Refusal:
-    """A stop the driver read after the checkout check and before it spawned
-    a worker: no worker starts, and the run settles stopped with what its
-    checkout holds."""
+    """A stop the driver read after the checkout check and before a worker
+    took the turn: the turn never starts, and the run settles stopped with
+    what its checkout holds."""
     if view.state not in ACTIVE_RUN_STATES:
         return Refusal("store_unavailable", "run settled before its launch ended")
     turn = view.launching_turn
@@ -757,6 +761,8 @@ def _steer_of(view: RunView, seq: int) -> SteerView | None:
 
 def _request_steer(view: RunView) -> Outcome | Refusal:
     """More input for the turn that runs, held until the driver claims it."""
+    if view.capabilities is None or view.capabilities.steer is Steer.NONE:
+        return Refusal("steer_unsupported", "the run's adapter does not support steer")
     if view.state in (RunState.QUEUED, RunState.STARTING):
         return Refusal("steer_unavailable", "run has no running turn to steer")
     if view.state is RunState.STOPPING:

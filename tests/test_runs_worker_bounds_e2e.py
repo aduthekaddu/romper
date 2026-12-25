@@ -22,6 +22,7 @@ import pytest
 from _runs_cli_fault_driver import SCALED_TURN_EVENT_CAP
 from test_runs_approval_e2e import _approval_records, _failed_with, _seed_approval
 from test_runs_core_e2e import (
+    TERMINAL_RUN_STATES,
     LocalRunsEnv,
     _cli_output,
     _end_cli_if_running,
@@ -74,7 +75,6 @@ ONE_MIB = 1024 * 1024
 MAX_ITEM_OUTPUT_BYTES = 16 * 1024
 MAX_OPEN_ITEMS = 64
 WRITE_DEADLINE_SECONDS = 5.0
-INTERRUPT_GRACE_SECONDS = 10.0
 # The events a turn of this fixture writes of its own, after any flood: two
 # file changes and one assistant message.
 TURN_OWN_EVENTS = 3
@@ -90,6 +90,11 @@ MAX_DEAF_STEERS = 24
 # refusal is a run that broke, which is a failure of the test's own premise.
 TURN_OVER_CODES = frozenset({"steer_unavailable", "run_stopping", "run_not_active"})
 STEER_STORE_SECONDS = 10.0
+# What a gate run waits before each operator command it commits while a write
+# waits. A loaded host pays as much in process start-up alone, so this puts
+# that cost inside the window the bound is read in, and no test has to load
+# the machine every other test shares to prove the bound holds there.
+COMMIT_DELAY_SECONDS = float(os.environ.get("ROMPER_TEST_COMMIT_DELAY", "0"))
 
 
 class _RawFixture:
@@ -769,16 +774,25 @@ def test_pending_write_never_stops_the_control_poll(
     runs_env: LocalRunsEnv, run_daemon, tmp_path: Path
 ) -> None:
     """A frame waiting for a deaf worker never stops the driver from reading
-    what the operator asked for: an interrupt committed while the write waits
-    is read within 200 ms, the reads keep coming while it waits, and the turn
-    ends on the write deadline with both commands saying so."""
+    what the operator asked for: an interrupt and a stop committed while the
+    write waits are each read within 200 ms, the reads keep coming, and the turn
+    ends on the write deadline with both commands saying so.
+
+    The driver holds that deadline until this test releases it, so the write
+    waits for as long as committing two commands takes here and the turn ends
+    on the release. Reading a command late is then the one thing that fails
+    this, whatever else the host is running."""
     observer = tmp_path / "log-worker-writes.jsonl"
+    release = tmp_path / "release-write-deadline"
     _start(
-        run_daemon, runs_env, launcher=_fault_launcher("log_worker_writes", observer)
+        run_daemon,
+        runs_env,
+        launcher=_fault_launcher("log_worker_writes", observer, release),
     )
     _seed_deaf(runs_env, requests=20)
     run_id = _start_background_run(runs_env, P1)
-    _wait_for_run_state(runs_env, run_id, RUNNING)
+    shown = _wait_for_run_state(runs_env, run_id, RUNNING | TERMINAL_RUN_STATES)
+    assert shown["state"] == "running", _turn_states(shown)
 
     _steer_the_deaf_worker(
         runs_env, run_id, until=lambda: _queued_write(observer) is not None
@@ -786,11 +800,17 @@ def test_pending_write_never_stops_the_control_poll(
     blocked = _queued_write(observer)
     assert blocked is not None, "no write ever waited for the worker"
 
+    time.sleep(COMMIT_DELAY_SECONDS)
     interrupt = _spawn_interrupt(runs_env, run_id)
-    committed = time.time()
+    interrupt_committed = time.time()
     try:
+        time.sleep(COMMIT_DELAY_SECONDS)
         stop = _spawn_stop(runs_env, run_id)
+        stop_committed = time.time()
         try:
+            # Both commands are in, so the frame may run out its deadline.
+            release.write_text("go\n", encoding="utf-8")
+            released = time.time()
             _failed_with(runs_env, run_id, "worker_unresponsive")
             settled = time.time()
             stopped = _finish_cli(stop)
@@ -806,16 +826,18 @@ def test_pending_write_never_stops_the_control_poll(
     assert json.loads(interrupted.stdout)["error"] == "worker_unresponsive", (
         interrupted.stdout
     )
-    assert settled - blocked < (
-        WRITE_DEADLINE_SECONDS + INTERRUPT_GRACE_SECONDS + 1.0 + MARGIN_SECONDS
-    ), settled - blocked
+    assert settled - released < (WRITE_DEADLINE_SECONDS + 1.0 + MARGIN_SECONDS), (
+        settled - released
+    )
 
     reads = _control_reads(observer)
-    asked = [at for at, control in reads if control == "interrupt"]
-    assert asked and min(asked) <= committed + 0.2, (committed, asked)
-    # The reads keep coming the whole time the write waits. One poll interval
-    # plus the read's own throttle puts them about 100 ms apart, which a
-    # loaded host stretches, so what this holds is that none of them stalls.
-    waiting = [at for at, _ in reads if blocked <= at <= min(asked)]
+    interrupts = [at for at, control in reads if control == "interrupt"]
+    stops = [at for at, control in reads if control == "stop"]
+    assert interrupts and min(interrupts) <= interrupt_committed + 0.2, (
+        interrupt_committed,
+        interrupts,
+    )
+    assert stops and min(stops) <= stop_committed + 0.2, (stop_committed, stops)
+    waiting = [at for at, _ in reads if blocked <= at <= min(stops)]
     gaps = [later - earlier for earlier, later in pairwise(waiting)]
     assert waiting and max(gaps, default=0.0) <= 1.0, gaps

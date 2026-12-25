@@ -28,8 +28,10 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from romper import display as display_module
 from romper import record
@@ -38,9 +40,10 @@ from romper.runs import (
     GuiConfig,
     RunError,
     _run_capture,
+    scopes,
 )
 from romper.runs.layout import ARTIFACTS, RunsLayout
-from romper.runs.store import ArtifactRecord, RunStore
+from romper.runs.store import ArtifactRecord, RunStore, busy_left
 
 # The one kind of artifact a run produces. The directory every artifact of a
 # run lives in is the layout's, re-exported here because this module is what
@@ -59,6 +62,12 @@ SUFFIXES = {RECORDING: ".mp4"}
 # The unit one recording runs in. The id is the whole variable part, so a unit
 # name can hold nothing a client ever sent.
 UNIT_PREFIX = "romper-run-record-"
+# What systemd may say about a recorder unit. A state outside this set is a
+# systemd this code does not know, which is never read as "the file is
+# finished": the display tables do the same (`romper/display.py`).
+ACTIVE_STATES = frozenset(
+    {"active", "activating", "deactivating", "reloading", "inactive", "failed"}
+)
 ARTIFACT_ID_RE = re.compile(r"[0-9a-f]{32}")
 # Why an artifact is `failed`. Each is the artifact's own reason and never a
 # run's: no code here reaches a client as a refusal.
@@ -74,6 +83,17 @@ DAEMON_RESTARTED = "daemon_restarted"
 # the host's disk however long its screen is busy. How long one may run is
 # `[runs.gui] max_recording_seconds`, whose default this re-exports.
 MAX_RECORDING_BYTES = 2 * 1024**3
+# How long a turn's own settle waits for its recorder to finish the file, past
+# the unit's `TimeoutStopSec`, and for systemd to say whether it has.
+STOP_SECONDS = 90.0
+STATE_SECONDS = 30.0
+# How long one pass over the recorders earlier turns left waits for systemd,
+# and a turn for one that did not start. A start, the claim loop and a stopping
+# daemon wait for these, and each artifact fails whatever its file holds.
+RECOVERY_SECONDS = 5.0
+# The least such a pass waits for one answer, however little it has left: a
+# request cut off before systemd has it would never be carried out.
+RECOVERY_FLOOR_SECONDS = 1.0
 # The event every settled artifact appends, which is one of the canonical event
 # types the store already holds.
 ARTIFACT_EVENT = "artifact.created"
@@ -156,6 +176,7 @@ class RecorderUnits:
                 "--quiet",
                 "--collect",
                 f"--unit={recording.unit}",
+                "--slice=system.slice",
                 f"--property=BindsTo={display_unit}",
                 f"--property=After={display_unit}",
                 "--property=BindsTo=romper-runs.service",
@@ -178,17 +199,45 @@ class RecorderUnits:
         if result.returncode:
             raise ValueError("recorder unit failed to start")
 
-    def stop(self, unit: str) -> None:
+    def stop(self, unit: str, *, timeout: float = STOP_SECONDS) -> None:
         # The name is read back through `unit_id`, so a row the store somehow
         # holds cannot reach systemd unchecked.
         checked = recorder_unit(unit_id(unit))
         result = self.runner(
             ["systemctl", "stop", f"{checked}.service"],
             capture_output=True,
-            timeout=90,
+            timeout=timeout,
         )
         if result.returncode:
             raise ValueError("recorder unit failed to stop")
+
+    def active(self, unit: str, *, timeout: float = STATE_SECONDS) -> bool:
+        """Whether systemd still has this recorder's own unit running.
+
+        The stop cannot answer this: `systemctl stop` refuses a transient unit
+        that already finished its file and was collected, and it can return
+        for a unit it did not manage to end. `ActiveState` answers both, and a
+        name systemd never heard of reads `inactive`.
+        """
+        checked = recorder_unit(unit_id(unit))
+        result = self.runner(
+            [
+                "systemctl",
+                "show",
+                "--property=ActiveState",
+                "--value",
+                f"{checked}.service",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if result.returncode:
+            raise ValueError("recorder unit state could not be read")
+        state = str(result.stdout).strip()
+        if state not in ACTIVE_STATES:
+            raise ValueError("recorder unit state is unknown")
+        return state not in {"inactive", "failed"}
 
 
 def unit_id(unit: object) -> str:
@@ -218,14 +267,16 @@ def open_artifacts_dir(layout: RunsLayout, run_dir_fd: int) -> int:
         return layout.open_run_subdir(run_dir_fd, ARTIFACTS, create=True)
 
 
-def open_artifact_file(layout: RunsLayout, *, run_id: str, name: str) -> Path:
-    """The verified path of one artifact's file, or a refusal.
+def open_artifact_file(layout: RunsLayout, *, run_id: str, name: str) -> BinaryIO:
+    """One artifact's file, open for reading, or a refusal.
 
     The file is reached through the run's own directory and the private
     artifacts directory inside it, so every rule those two are held to is
     checked again on the way: no symlink anywhere, the trusted user's own
     directory, and a plain file with nothing of it readable by any other
-    account. A client is given the bytes, never this path.
+    account. The caller is given that file and never its path, because a path
+    is checked once and opened again: whatever answered to the name at the
+    second open would be what a client was served. The caller closes it.
 
     The name comes from a row this daemon wrote, and it is built again from
     the id inside it before it is used, so it is one file name of one kind and
@@ -265,9 +316,10 @@ def open_artifact_file(layout: RunsLayout, *, run_id: str, name: str) -> Path:
                 "store_unavailable",
                 f"{path} is not a private file of uid {layout.trusted_uid}",
             )
-    finally:
+    except BaseException:
         os.close(fd)
-    return path
+        raise
+    return os.fdopen(fd, "rb")
 
 
 def start(
@@ -326,6 +378,19 @@ def start(
     try:
         recorder_units().start(recording)
     except (OSError, ValueError, subprocess.SubprocessError):
+        # systemd may have taken the job before the start failed, and the turn
+        # keeps no handle: the unit the row already names is stopped here. The
+        # row keeps its claim on a stop until this host sees that unit stop,
+        # so a stop that could not be completed is asked for again at the next
+        # start, whatever this settle writes about the artifact. No file is
+        # kept, so the turn waits no longer than a recovery does.
+        _drop_claim_once_stopped(
+            runs,
+            run_id=run_id,
+            artifact_id=recording.artifact_id,
+            unit=recording.unit,
+            deadline=time.monotonic() + RECOVERY_SECONDS,
+        )
         _settle_row(
             runs,
             run_id=run_id,
@@ -349,10 +414,19 @@ def settle(
 ) -> None:
     """Stop this recording's own unit, read what it left, and write the row.
 
-    The unit is stopped by the exact name the row holds and waited for, so the
-    file is finished before it is read. A file that is not a playable video is
-    `failed` with a reason rather than a partial artifact a client could
-    fetch. Nothing raises: this runs in a turn's teardown.
+    The unit is stopped by the exact name the row holds, and the file is read
+    only once systemd says that unit is not running any more. The capture
+    writes a fragmented mp4, so a file something is still writing can be a
+    playable video: reading its size and digest then would publish a `sha256`
+    of bytes that are not the bytes a fetch returns. A recorder still running
+    is the artifact's failure, with nothing published about its file. A file
+    that is not a playable video is `failed` with a reason rather than a
+    partial artifact a client could fetch. Nothing raises: this runs in a
+    turn's teardown.
+
+    A recorder this settle cannot see stop keeps the row's claim on another
+    stop, which the next start reads. That claim and the artifact are two
+    answers: the artifact fails here either way.
     """
     stop_failed = _stop_quietly(recording.unit)
     state = STATE_FAILED
@@ -361,6 +435,20 @@ def settle(
     )
     size: int | None = None
     digest: str | None = None
+    running = _still_running(runs, recording.unit)
+    if not running:
+        _drop_recorder_claim(runs, run_id=run_id, artifact_id=recording.artifact_id)
+    if running:
+        _settle_row(
+            runs,
+            run_id=run_id,
+            recording=recording,
+            turn_seq=turn_seq,
+            state=STATE_FAILED,
+            reason=RECORDER_UNAVAILABLE,
+            clock=clock,
+        )
+        return
     try:
         info = recording.path.lstat()
         if (
@@ -386,17 +474,26 @@ def settle(
 
 
 def settle_recorded(runs: RunStore, run, *, clock) -> None:
-    """Settle every recording a run of an earlier daemon left running.
+    """Finish every recording a run of an earlier daemon left behind.
 
     Its row names the exact unit, which is stopped by that name and no other;
     the artifact is then `failed`, because nothing proved what the file holds
     and this daemon did not start the recorder. A run that recorded nothing
     has no row, so there is nothing to do.
+
+    A row is here for its artifact, for its recorder, or for both: a stop an
+    earlier pass could not complete keeps the row's claim after the artifact
+    settled, so the unit is asked again here and the settle below leaves an
+    artifact that has already settled as it is. A row whose claim has gone is
+    a unit this host has already seen stop, so nothing asks it again: its
+    artifact is the only thing left to write, which is what a daemon that
+    ended between the two writes left behind.
     """
     if run is None:
         return
-    for row in runs.recording_artifacts(run.run_id):
-        _stop_quietly(row.unit)
+    unfinished = runs.unfinished_recordings(run.run_id)
+    _stop_left_recorders(runs, [row for row in unfinished if row.recorder_held])
+    for row in unfinished:
         runs.settle_artifact(
             run_id=run.run_id,
             artifact_id=row.artifact_id,
@@ -415,7 +512,119 @@ def settle_recorded(runs: RunStore, run, *, clock) -> None:
         )
 
 
-def _stop_quietly(unit: str) -> str | None:
+def settle_outlived(runs: RunStore, *, clock) -> None:
+    """Fail every recording whose run has settled and left it unfinished.
+
+    The recorder's stop, the artifact and the run are three writes. A store
+    that refused only the second leaves a settled run with a row that still
+    says `recording`, and nothing that reads active runs or recorder claims
+    finds it again. A start asks here. The run's log has ended, so the row
+    changes and no event follows the run's last one. A write that is refused
+    again leaves the row for the next start.
+    """
+    for row in runs.outlived_recordings():
+        try:
+            runs.settle_artifact(
+                run_id=row.run_id,
+                artifact_id=row.artifact_id,
+                state=STATE_FAILED,
+                size=None,
+                sha256=None,
+                reason=DAEMON_RESTARTED,
+                finished_at=clock.now(),
+            )
+        except (OSError, RunError, sqlite3.Error):
+            continue
+
+
+def release_held_recorders(runs: RunStore) -> None:
+    """Ask again for every recorder stop an artifact row still claims.
+
+    A claim says this host has not seen one unit stop. The run that made it
+    settles on its own clock: a stop that could not be proved leaves the
+    claim, and the run's row goes terminal after it, so a pass that looked for
+    claims among the active runs alone left exactly those recorders unasked,
+    writing to a display the next run may be given. This pass reads the claims
+    and no run state, and a start runs it before it releases any display.
+
+    A unit this host still cannot see stop keeps its claim for the next start,
+    and the artifact each row holds is left exactly as it settled: what a
+    client may fetch is that row's own state, which this asks nothing about.
+    """
+    _stop_left_recorders(runs, runs.held_recorders())
+
+
+def _stop_left_recorders(runs: RunStore, claims: list[ArtifactRecord]) -> None:
+    """Ask each recorder these rows claim to stop, in one bounded pass.
+
+    Each gets an equal share of what is left, so one that hangs leaves the
+    ones after it their time. systemd goes on with a stop this gave up on, and
+    a claim the pass did not drop stays for the next start.
+    """
+    deadline = time.monotonic() + RECOVERY_SECONDS
+    for index, row in enumerate(claims):
+        began = time.monotonic()
+        if began >= deadline:
+            return
+        _drop_claim_once_stopped(
+            runs,
+            run_id=row.run_id,
+            artifact_id=row.artifact_id,
+            unit=row.unit,
+            deadline=began + (deadline - began) / (len(claims) - index),
+        )
+
+
+def _drop_claim_once_stopped(
+    runs: RunStore,
+    *,
+    run_id: str,
+    artifact_id: str,
+    unit: str,
+    deadline: float,
+) -> None:
+    """Stop one recorder by the unit its row names, and drop the row's claim
+    on another stop once this host can see that unit is not running.
+
+    A stop that could not be completed, and a unit whose state this host cannot
+    read, leave the claim where it is: the next start asks again. `deadline` is
+    the `time.monotonic()` the caller's budget ends at.
+    """
+    failure = _stop_quietly(unit, deadline=deadline)
+    if isinstance(failure, subprocess.TimeoutExpired):
+        # The stop hung, so the unit has not been seen to stop and the time
+        # left is the next recorder's. A stop that answered counts even past
+        # its share, or a pass of small shares would drop no claim at all.
+        return
+    if not _still_running(runs, unit, deadline=deadline):
+        _drop_recorder_claim(
+            runs, run_id=run_id, artifact_id=artifact_id, deadline=deadline
+        )
+
+
+def _wait(usual: float, deadline: float | None) -> float:
+    """How long to wait for one answer of systemd's: the usual time, or what
+    is left of the caller's budget, down to the floor."""
+    if deadline is None:
+        return usual
+    return max(RECOVERY_FLOOR_SECONDS, deadline - time.monotonic())
+
+
+def _drop_recorder_claim(
+    runs: RunStore, *, run_id: str, artifact_id: str, deadline: float | None = None
+) -> None:
+    """Write that the recorder has stopped, and let a store that cannot be
+    written leave the claim: this runs in a teardown that raises nothing, and
+    a claim that stays costs one more stop of a unit that has gone."""
+    try:
+        runs.drop_recorder_claim(
+            run_id=run_id, artifact_id=artifact_id, busy=busy_left(deadline)
+        )
+    except (OSError, RunError, sqlite3.Error):
+        pass
+
+
+def _stop_quietly(unit: str, *, deadline: float | None = None) -> Exception | None:
     """Stop one recorder unit by its own name, and answer what went wrong.
 
     A stop that fails is not the turn's failure: the file the recorder left is
@@ -423,10 +632,34 @@ def _stop_quietly(unit: str) -> str | None:
     is `failed` on its own row.
     """
     try:
-        recorder_units().stop(unit)
+        recorder_units().stop(unit, timeout=_wait(STOP_SECONDS, deadline))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return str(error)
+        return error
     return None
+
+
+def _still_running(runs: RunStore, unit: str, *, deadline: float | None = None) -> bool:
+    """Whether anything of this recorder may still be running: systemd reports
+    its unit running, or the unit's own cgroup still holds a process.
+
+    `inactive` and `failed` are what systemd decided about the unit, not that
+    every process of it has gone: a stop whose final SIGKILL left a process
+    behind ends the unit `failed` with that process still in its cgroup. So a
+    recorder is gone only once its cgroup is gone or reads `populated 0`, the
+    rule a run scope's drain reads.
+
+    A state or a cgroup that cannot be read is taken as running. Nothing about
+    the file is published then, which is the answer that keeps a partial
+    recording and a digest of bytes that are still changing out of a client's
+    reach, and the claim stays for the next start to ask again.
+    """
+    try:
+        if recorder_units().active(unit, timeout=_wait(STATE_SECONDS, deadline)):
+            return True
+        service = f"{recorder_unit(unit_id(unit))}.service"
+        return scopes.cgroup_state(runs.layout.cgroup_root, service) == "populated"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return True
 
 
 def _file_digest(path: Path) -> tuple[int, str]:
@@ -498,9 +731,9 @@ def _settle_row(
             ),
         )
     except (OSError, ValueError, RunError, sqlite3.Error):
-        # A store that refused this write leaves the row `recording`, which is
-        # what the next daemon's recovery settles. The turn's own settle must
-        # not fail for it.
+        # A store that refused this write leaves the row `recording`, which the
+        # next start settles, with its run or in `settle_outlived`. The turn's
+        # own settle must not fail for it.
         return
 
 
@@ -532,7 +765,9 @@ __all__ = [
     "open_artifacts_dir",
     "recorder_unit",
     "recorder_units",
+    "release_held_recorders",
     "settle",
+    "settle_outlived",
     "settle_recorded",
     "start",
 ]

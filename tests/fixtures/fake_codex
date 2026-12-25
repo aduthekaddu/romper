@@ -33,7 +33,11 @@ Markers in the same directory ask for one departure each:
   thin-account-read  answer `account/read` with an account object that names
                      nothing, which is a reply that says the agent read no
                      account at all.
-  login-hold         in login mode, write `held` and wait for `release` before
+  read-no-account-type  answer `account/read` for a stored account login with
+                     no `type` in the account it names.
+  read-no-account-id  answer `account/read` for a stored account login with
+                     no `chatgptAccountId` in its workspace routing.
+  login-hold       in login mode, write `held` and wait for `release` before
                      the account file is written, so a test can hold a login.
   login-body         in login mode, write this marker's own bytes as the
                      account file, which is how a test asks for output the
@@ -69,6 +73,8 @@ HELD_MARKER = "held"
 RELEASE_MARKER = "release"
 FAIL_READ_MARKER = "fail-account-read"
 THIN_READ_MARKER = "thin-account-read"
+READ_NO_TYPE_MARKER = "read-no-account-type"
+READ_NO_ID_MARKER = "read-no-account-id"
 LOGIN_HOLD_MARKER = "login-hold"
 LOGIN_BODY_MARKER = "login-body"
 LOGIN_NO_FILE_MARKER = "login-no-file"
@@ -78,6 +84,8 @@ LOGIN_ESCAPE_MARKER = "login-escape"
 # file outlives the process, and the line the command to run stands on.
 THREAD_ID = "fake-thread-1"
 TURN_ID = "fake-turn-1"
+# The account a stored login reads back as.
+ACCOUNT_ID = "fake-account-1"
 ITEM_ID = "fake-item-1"
 FAKE_MODEL = "fake-model"
 CLI_VERSION = "0.163.0"
@@ -205,6 +213,33 @@ def _auth_digest() -> dict | None:
     except OSError:
         return None
     return {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw)}
+
+
+def _account_read() -> dict:
+    """What `account/read` answers.
+
+    For a stored account login the pinned agent names the account it read and
+    where that account's turns are routed (measured on HOST, C18 Tier 2A); for
+    an API key it names the account alone. A marker drops one field, which is
+    an agent that read a login it cannot name or cannot route to.
+    """
+    if _auth_digest() is None:
+        return {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True}
+    account = {"type": "chatgpt", "planType": "team"}
+    routing = {
+        "accountRoutingOverride": "NO_CONSTRAINT",
+        "backendOrigin": "https://example.com",
+        "chatgptAccountId": ACCOUNT_ID,
+    }
+    if os.path.exists(_marker(READ_NO_TYPE_MARKER)):
+        del account["type"]
+    if os.path.exists(_marker(READ_NO_ID_MARKER)):
+        del routing["chatgptAccountId"]
+    return {
+        "account": account,
+        "requiresOpenaiAuth": True,
+        "workspaceRouting": routing,
+    }
 
 
 def _terminal() -> dict:
@@ -636,7 +671,7 @@ def _serve(seen: list[dict], held: list[bool]) -> None:
             if os.path.exists(_marker(THIN_READ_MARKER)):
                 _reply(frame, {"account": {}, "requiresOpenaiAuth": True})
                 continue
-            _reply(frame, {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True})
+            _reply(frame, _account_read())
         else:
             _error(frame, f"fake_codex does not answer {method}")
             break
