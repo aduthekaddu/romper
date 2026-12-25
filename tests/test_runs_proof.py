@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import textwrap
 
 import pytest
 
@@ -965,6 +966,43 @@ def test_restart_phase_requires_an_unrelated_scope_to_survive(
     assert verdicts["restart unrelated scope"] is runs_smoke.Verdict[verdict]
     assert report.passed() is (verdict == "PASS"), report.text()
     assert service.calls.count("resume") == 2 and not host.unrelated
+
+
+def test_a_desktop_token_of_every_scope_reaches_the_drive(tmp_path):
+    """The refusal matrix needs one token of each scope a desktop has. The
+    helper hands a bearer over only once the host's records accept it, so it
+    must ask them about the scope it minted."""
+    from mcp_smoke import create_token
+
+    from romper.mcp.tokens import SCOPES, Tokens
+
+    stub = tmp_path / "romper"
+    here = f"import sys; from pathlib import Path; secrets = Path({str(tmp_path)!r})\n"
+    stub.write_text(
+        f"#!{sys.executable}\n{here}from romper.mcp.tokens import Tokens\n"
+        "name, scope = sys.argv[3], sys.argv[5]\n"
+        "print(Tokens(secrets / 'mcp-tokens').add(name, scope=scope))\n"
+    )
+    stub.chmod(0o700)
+
+    class Host:
+        def python(self, source, *args):
+            source = textwrap.dedent(source).replace(
+                "/opt/romper/bin/romper", str(stub)
+            )
+            patch = "import romper.provision.host as host; host.SECRETS = secrets\n"
+            return subprocess.run(
+                [sys.executable, "-c", here + patch + source, *args],
+                capture_output=True,
+                check=True,
+            ).stdout
+
+    for number, scope in enumerate(SCOPES):
+        bearer = create_token(Host(), f"proof-{number}", scope)
+        accepted = Tokens(tmp_path / "mcp-tokens").authenticate(
+            bearer, scope.split(",")[0]
+        )
+        assert accepted == f"proof-{number}", scope
 
 
 def test_drive_revokes_every_token_it_minted_when_it_stops(tmp_path):
