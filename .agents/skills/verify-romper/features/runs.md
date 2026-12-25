@@ -240,8 +240,7 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
    ```bash
    # [mac]
-   { printf 'https://%s/
-' pypi.org files.pythonhosted.org; grep -rhoE 'https://[a-z][^"[:space:]]+' remote catalog; } | cut -d/ -f3 | sort -u |
+   { printf 'https://%s/\n' pypi.org files.pythonhosted.org; grep -rhoE 'https://[a-z][^"[:space:]]+' remote catalog; } | cut -d/ -f3 | sort -u |
      while read -r server; do timeout 30 ssh "$HOST" curl -sS -o /dev/null "https://$server/" </dev/null || echo "no answer from $server"; done
    ssh "$HOST" sudo -n bash -s < remote/host-diff.sh >"$proof/before-uninstall.private"
    uninstall_rc=0
