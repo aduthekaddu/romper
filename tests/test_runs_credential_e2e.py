@@ -373,10 +373,11 @@ def _type_credential(
             for wait, text in ((0, f"{typed}{end}"), (pause, later)):
                 time.sleep(wait if text else 0)
                 rest = memoryview(text.encode())
-                while rest and proc.poll() is None:
+                while rest:
                     try:
                         rest = rest[os.write(master, rest[:512]) :]
                     except BlockingIOError:
+                        assert proc.poll() is None, "nobody reads the rest"
                         time.sleep(0.01)
             stdout, stderr = proc.communicate()
             watchdog.cancel()
@@ -544,9 +545,16 @@ def test_an_account_piped_on_several_lines_is_read_to_its_end(tmp_path: Path) ->
     assert json.loads(path.read_text("utf-8"))["auth"] == login
 
 
-@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize(
+    ("agent", "pause", "end"),
+    [
+        # An account has no other end than a whole object and the end key.
+        pytest.param("claude", 1.5, "\x04", id="account"),
+        pytest.param("codex", 0.05, "", id="key"),
+    ],
+)
 def test_the_rest_of_a_refused_paste_never_reaches_the_shell(
-    tmp_path: Path, agent: str
+    tmp_path: Path, agent: str, pause: float, end: str
 ) -> None:
     """A paste the prompt refuses at its first line, here one that lost its
     opening brace, went on arriving after echo was back (3E-TT-8)."""
@@ -556,7 +564,8 @@ def test_the_rest_of_a_refused_paste_never_reaches_the_shell(
         root,
         *("set", agent, "--json"),
         typed='"name": "example",',
-        later=f'"token": "{SYNTHETIC_KEY}"\n}}\n',
+        later=f'"token": "{SYNTHETIC_KEY}"\n}}\n{end}',
+        pause=pause,
     )
 
     assert _payload(refused)["error"] == "invalid_credential"
@@ -576,7 +585,7 @@ def test_a_paste_the_terminal_marks_is_read_to_its_end_however_long_it_stalls(
         root,
         *("set", agent, "--json"),
         typed=f'{PASTE_BEGINS}"name": "example",',
-        later=f'"token": "{SYNTHETIC_KEY}"\n}}\n{PASTE_ENDS}',
+        later=f'"token": "{SYNTHETIC_KEY}"\n}}\n{PASTE_ENDS}\x04',
         pause=1.5,
     )
 
@@ -624,22 +633,10 @@ def test_a_key_pasted_on_two_lines_is_refused_whole(
     assert not list(_secrets_dir(root).glob("codex*"))
 
 
-@pytest.mark.parametrize("typed", ['{"token": "right",}', "no object", '"quoted"'])
-def test_an_account_no_further_line_can_repair_is_refused_at_once(
-    tmp_path: Path, typed: str
-) -> None:
-    root = _claude_account_root(tmp_path)
-
-    refused, _echoed, restored = _type_credential(
-        root, "set", "claude", "--json", typed=typed
-    )
-
-    assert _payload(refused)["error"] == "invalid_credential"
-    assert not list(_secrets_dir(root).glob("claude*"))
-    assert restored
-
-
-@pytest.mark.parametrize("typed", ["", '{"token": "unfinished",\n'])
+@pytest.mark.parametrize(
+    "typed",
+    ["", '{"token": "unfinished",\n', '{"token": "right",}\n', "no object\n", "{}\n"],
+)
 def test_ctrl_d_ends_the_account_prompt(tmp_path: Path, typed: str) -> None:
     """With the terminal's own editing off, Ctrl-D was one more character and
     the prompt went on waiting (3E-TT-1)."""
@@ -674,7 +671,12 @@ def test_ctrl_d_inside_a_key_does_not_store_the_part_before_it(tmp_path: Path) -
     root = _credential_root(tmp_path)
 
     stored, _echoed, _restored = _type_credential(
-        root, "set", "codex", "--json", typed=f"{OTHER_KEY[:9]}\x04{OTHER_KEY[9:]}"
+        root,
+        *("set", "codex", "--json"),
+        typed=f"{OTHER_KEY[:9]}\x04",
+        end="",
+        later=f"{OTHER_KEY[9:]}\n",
+        pause=1.0,
     )
 
     assert _payload(stored) == {"agent": "codex", "credential": "api_key"}
