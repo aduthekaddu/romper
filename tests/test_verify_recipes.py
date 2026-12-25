@@ -4,6 +4,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -94,8 +96,10 @@ SKILL = ROOT / ".agents" / "skills" / "verify-romper"
 # snapshot must already exist when the first of them runs.
 RUNS_HOST_CHANGES = (
     "./setup",
+    "tests/runs_probe_marker.py",
     "run serve enable",
     "romper run create",
+    "tests/runs_host_proof.py",
     "tests/runs_smoke.py",
     "romper uninstall",
 )
@@ -178,6 +182,56 @@ def test_runs_recipe_spends_a_turn_only_on_a_ready_agent_with_a_real_worker():
         )
 
     assert done.stdout.split() == ["claude"]
+
+
+def test_runs_recipe_settings_are_the_ones_both_host_proofs_need():
+    """A slug, a branch or a limit missing here is a phase that stops on the
+    host, after its snapshot and its deploy."""
+    import runs_probe_marker
+    import runs_smoke
+
+    from romper.runs import DEFAULT_MAX_CONCURRENT, parse_agents_table, parse_runs_table
+
+    text = (FEATURES / "runs.md").read_text()
+    [block] = re.findall(r"^ *```toml\n(.*?)^ *```", text, re.DOTALL | re.MULTILINE)
+    runs = tomllib.loads(textwrap.dedent(block))["runs"]
+
+    repos = parse_runs_table(runs)
+    assert {slug: repo.base_ref for slug, repo in repos.items()} == {
+        "scratch": "refs/heads/main",
+        "hold": "refs/heads/hold",
+        "probe": "refs/heads/probe",
+        "gate": "refs/heads/gate",
+    }
+    assert {str(repo.path) for repo in repos.values()} == {runs_probe_marker.MIRROR}
+    assert {runs_smoke.REPO, runs_smoke.OTHER_REPO} <= repos.keys()
+    agent = parse_agents_table(runs)[runs_smoke.AGENT]
+    assert (agent.worker, agent.max_concurrent) == ("fixture", 2)
+    assert runs.get("max_concurrent", DEFAULT_MAX_CONCURRENT) == 2
+    assert runs["gui"]["enabled"] is True
+
+
+def test_runs_recipe_makes_the_mirror_and_runs_every_host_proof():
+    """The two proofs cover different ground, so a recipe with one of them is
+    no acceptance. The egress check needs its own marker in the mirror, and
+    the exit gate the other one."""
+    script = runs_recipe()
+    uninstall = script.find(RUNS_UNINSTALL)
+
+    def at(text):
+        assert text in script, text
+        return script.index(text)
+
+    assert at("- mirror matrix") < at("gate --unrelated-scope") < uninstall
+    assert (
+        at("- mirror egress") < at("egress --egress") < script.rindex("- mirror matrix")
+    )
+    for mode in ("service --service", "slice3e --slice3e"):
+        assert at(mode) < uninstall
+    for flag in ("--token-file", "--scope-poor-token-file", "--other-repo-token-file"):
+        at(flag)
+    # A failed or blocked host proof ends the recipe, as the driver's does.
+    assert at('test "$proof_rc" -eq 0') > uninstall
 
 
 def test_feature_map_row_names_the_runs_recipe():
