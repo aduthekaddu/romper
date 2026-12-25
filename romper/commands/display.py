@@ -4,7 +4,7 @@ import sys
 from dataclasses import asdict
 
 from romper import desktop
-from romper.display import DisplayManager
+from romper.display import DESKTOP_KIND, DisplayManager
 from romper.provision import services
 
 
@@ -35,7 +35,9 @@ def run(args):
         if args.action == "start":
             result = asdict(manager.start(args.display, stream_port=args.stream_port))
         elif args.action == "stop":
-            manager.stop(args.display)
+            # The desktop surface stops desktop displays alone: a run's
+            # display belongs to its run.
+            manager.stop(args.display, kind=DESKTOP_KIND)
             result = {"stopped": args.display}
         elif args.action == "status":
             result = asdict(manager.status(args.display))

@@ -44,6 +44,14 @@ class CodexHost:
         assert proc.returncode == expected, _output(proc)
         return json.loads(proc.stdout)
 
+    def codex_report(self) -> dict:
+        """Codex's row of the readiness report, which lists every agent a run
+        can name."""
+        (agent,) = [
+            row for row in self.cli("agents")["agents"] if row["agent"] == "codex"
+        ]
+        return agent
+
     def create(self, prompt: str = PRINT) -> dict:
         run = self.cli(
             "create",
@@ -120,7 +128,7 @@ def test_codex_worker_can_be_quiet_past_the_fixture_deadline(
 
 def test_codex_worker_logs_in_over_stdin_only(codex_host: CodexHost) -> None:
     codex_host.create()
-    (agent,) = codex_host.cli("agents")["agents"]
+    agent = codex_host.codex_report()
     assert agent["status"] == "ready"
     (turn,) = codex_host.turns()
     assert turn["settings"]["cli_auth_credentials_store"] == "ephemeral"
@@ -241,7 +249,7 @@ def test_account_copy_reaches_the_turn_and_ends_with_it(codex_host: CodexHost) -
         json.dumps({"kind": "account", "auth": SYNTHETIC_AUTH, "generation": 2}) + "\n",
         encoding="utf-8",
     )
-    (agent,) = codex_host.cli("agents")["agents"]
+    agent = codex_host.codex_report()
     assert (agent["status"], agent["credential"]) == ("ready", "account")
 
     run = codex_host.create()

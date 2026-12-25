@@ -16,19 +16,32 @@ which door. Nothing here opens a layout, loads a config or writes to a
 terminal: that is each surface's own work.
 """
 
+import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import BinaryIO
 
 from romper.runs import (
+    GUI_UNAVAILABLE,
     MAX_PROMPT_BYTES,
     Caller,
     RunError,
     RunsConfig,
+    Transport,
     check_idempotency_key,
     readiness,
     valid_idempotency_key,
     valid_repo_slug,
     valid_run_id,
+)
+from romper.runs.adapters import ADAPTERS
+from romper.runs.artifacts import (
+    ARTIFACT_ID_RE,
+    ARTIFACT_NOT_FOUND,
+    ARTIFACT_UNAVAILABLE,
+    STATE_COMPLETE,
+    open_artifact_file,
 )
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.authz import (
@@ -38,7 +51,7 @@ from romper.runs.authz import (
     settled_state,
     turn_action,
 )
-from romper.runs.layout import RunsLayout
+from romper.runs.layout import RunsLayout, RunsMode
 from romper.runs.manager import Created, LocalRunManager
 from romper.runs.store import RUN_STATES, RUNS_PAGE_LIMIT, RunStore
 from romper.runs.transitions import Action, RunState
@@ -136,6 +149,108 @@ def read_diff(layout: RunsLayout, *, run_id: str, caller: Caller) -> dict[str, o
     return read_snapshot_diff(layout, run)
 
 
+def read_artifacts(
+    layout: RunsLayout, *, run_id: str, caller: Caller
+) -> dict[str, object]:
+    """Every artifact one run left, as `run artifacts --json` prints it. No
+    object carries a path: the bytes come only from the fetch below."""
+    run = authorized_run(
+        layout, action=RunAction.ARTIFACTS, run_id=run_id, caller=caller
+    )
+    return {"artifacts": RunStore(layout).list_artifacts(str(run["run_id"]))}
+
+
+@dataclass(frozen=True)
+class ArtifactFile:
+    """One artifact a caller may have: what it is, and the file itself.
+
+    The file is open and verified, and the surface that streams or copies the
+    bytes reads it as it is: no path of this host reaches a client, and no
+    second open can be given another file. The surface closes `handle`.
+    `name` is the file name for a copy a caller asked to keep, and `size` is
+    what that one read holds.
+    """
+
+    artifact: dict[str, object]
+    media_type: str
+    name: str
+    size: int
+    handle: BinaryIO
+
+
+def read_artifact_file(
+    layout: RunsLayout, *, run_id: str, artifact_id: str, caller: Caller
+) -> ArtifactFile:
+    """The one file of one artifact, once its caller may read that run.
+
+    A fetch passes the gate the listing passes, and then the artifact's own
+    state: only a `complete` artifact is a finished file, so a recording or a
+    failed one answers `artifact_unavailable` with its state rather than a
+    partial file (4.7). The media type comes from the row, which took it from
+    the fixed table, and never from the file.
+    """
+    run = authorized_run(
+        layout, action=RunAction.ARTIFACTS, run_id=run_id, caller=caller
+    )
+    if not ARTIFACT_ID_RE.fullmatch(artifact_id):
+        raise RunError("invalid_request", "artifact id is invalid")
+    record = RunStore(layout).read_artifact(str(run["run_id"]), artifact_id)
+    if record is None:
+        raise RunError(ARTIFACT_NOT_FOUND, "artifact was not found")
+    name = str(record.pop("name"))
+    if record["state"] != STATE_COMPLETE:
+        raise RunError(
+            ARTIFACT_UNAVAILABLE,
+            "artifact is not a finished file",
+            state=str(record["state"]),
+        )
+    handle = open_artifact_file(layout, run_id=str(run["run_id"]), name=name)
+    try:
+        size = os.fstat(handle.fileno()).st_size
+    except BaseException:
+        handle.close()
+        raise
+    return ArtifactFile(
+        artifact=record,
+        media_type=str(record["media_type"]),
+        name=name,
+        size=size,
+        handle=handle,
+    )
+
+
+def agent_reports(
+    layout: RunsLayout, config: RunsConfig, *, caller: Caller
+) -> list[readiness.AgentReport]:
+    """Every agent's readiness, probed once.
+
+    Each call probes: there is no cache, so the answer is about the root as it
+    stands. The command line renders the reports as text and a remote caller
+    gets `read_agents`, which is their JSON form; both carry a missing
+    prerequisite as its code alone.
+    """
+    authorize(caller, RunAction.AGENTS, None)
+    return readiness.report(
+        layout,
+        config,
+        active=RunStore(layout).active_counts(),
+        allow_account_probe=caller.transport is Transport.CLI,
+    )
+
+
+def read_agents(
+    layout: RunsLayout, config: RunsConfig, *, caller: Caller
+) -> dict[str, object]:
+    """Which agents this root could run now, one row per adapter.
+
+    A row carries kinds, versions, capabilities, slot counts and the reasons a
+    worker could not start. The serializer's own allowlist is what keeps a
+    path, a credential or a fact about this host out of it.
+    """
+    reports = agent_reports(layout, config, caller=caller)
+    return {"agents": [one.as_json() for one in reports]}
+
+
 def read_runs(
     layout: RunsLayout, *, repo: str | None, state: str | None, caller: Caller
 ) -> dict[str, object]:
@@ -155,6 +270,34 @@ def read_runs(
     return {"runs": page.runs, "has_more": page.has_more}
 
 
+def _no_screen(
+    layout: RunsLayout, config: RunsConfig, *, agent: str, gui: bool
+) -> RunError | None:
+    """Why this root gives this request no display of its own, or None.
+
+    Every reason a screen is refused is here, so each one is refused where the
+    run was asked for: before anything is stored, with the reason in the
+    create's own audit record. A display and the data it leaves are a second
+    kind of resource on the host, so the request alone does not earn one (O5).
+    """
+    if not gui:
+        return None
+    if not config.gui.enabled:
+        return RunError(
+            GUI_UNAVAILABLE, "this root gives no run a display of its own (runs.gui)"
+        )
+    if layout.mode is RunsMode.LOCAL:
+        # A display is a systemd unit running as the run account, and a local
+        # root has neither. The driver holds the same line at the acquire,
+        # because that is where the display is taken.
+        return RunError(
+            GUI_UNAVAILABLE, "a local root has no display unit to give a run (runs.gui)"
+        )
+    if not ADAPTERS[config.agent(agent).worker].gui:
+        return RunError(GUI_UNAVAILABLE, "the run's adapter has no GUI support")
+    return None
+
+
 def create(
     layout: RunsLayout,
     config: RunsConfig,
@@ -165,6 +308,7 @@ def create(
     idempotency_key: str | None,
     wait: bool,
     caller: Caller,
+    gui: bool = False,
 ) -> Created:
     """Queue a new run of one configured repository.
 
@@ -180,8 +324,15 @@ def create(
     configured = config.repos.get(repo)
     key_valid = idempotency_key is None or valid_idempotency_key(idempotency_key)
     fits = _prompt_fits(prompt)
+    no_screen = _no_screen(layout, config, agent=agent, gui=gui)
     not_ready: RunError | None = None
-    if unauthorized is None and configured is not None and key_valid and fits:
+    if (
+        unauthorized is None
+        and configured is not None
+        and key_valid
+        and fits
+        and no_screen is None
+    ):
         try:
             readiness.check_ready_to_create(layout, config, agent)
         except RunError as error:
@@ -195,6 +346,8 @@ def create(
         if not key_valid
         else PROMPT_TOO_LONG
         if not fits
+        else no_screen.code
+        if no_screen is not None
         else not_ready.code
         if not_ready is not None
         else None
@@ -232,6 +385,8 @@ def create(
         check_idempotency_key(idempotency_key)
     if not fits:
         raise _prompt_refusal()
+    if no_screen is not None:
+        raise no_screen
     if not_ready is not None:
         raise not_ready
     return LocalRunManager(layout).create(
@@ -239,6 +394,7 @@ def create(
         agent=agent,
         worker=config.agent(agent).worker,
         prompt=prompt,
+        gui=gui,
         audit_time=audit_time,
         idempotency_key=idempotency_key,
         wait=wait,

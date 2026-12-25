@@ -114,13 +114,19 @@ class RestService:
 
 
 @pytest.fixture
-def rest_env(unserved_runs_env: LocalRunsEnv, run_daemon) -> LocalRunsEnv:
+def rest_env(
+    unserved_runs_env: LocalRunsEnv, run_daemon, request: pytest.FixtureRequest
+) -> LocalRunsEnv:
     """A local root with two approved repositories, served by a run daemon. The
     second repository is what a cross-repository refusal is about."""
     env = unserved_runs_env
     other = env.local_root / "repos" / "other"
     _seed_scratch_repo(other, ceiling=env.local_root)
-    _write_runs_config(env.config_path, {"scratch": env.scratch_repo, "other": other})
+    _write_runs_config(
+        env.config_path,
+        {"scratch": env.scratch_repo, "other": other},
+        codex_max_concurrent=getattr(request, "param", None),
+    )
     daemon = run_daemon(env.local_root, env.config_path)
     assert daemon.notify == "READY=1", daemon.output()
     return env

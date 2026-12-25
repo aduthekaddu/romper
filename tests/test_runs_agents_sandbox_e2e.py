@@ -184,10 +184,21 @@ def test_agents_reports_codex_handshake_through_the_sandbox(
 
     assert result.returncode == 0, _output(result)
     report = _report(result)
-    # The handshake passed, so the worker is ready.
+    # The handshake passed, so the worker is ready and the handshake is the
+    # last of the checks this report verified.
     assert report["reasons"] == [], _output(result)
     assert report["status"] == "ready"
     assert report["credential"] == "api_key"
+    assert report["verified"] == [
+        "worker",
+        "transport",
+        "sandbox",
+        "binary",
+        "digest",
+        "credential",
+        "egress",
+        "handshake",
+    ], _output(result)
 
     seen = _reports(log)
     assert len(seen) == 1, seen
@@ -359,8 +370,9 @@ def test_agents_never_repeats_what_the_agent_said_about_a_credential(
     tmp_path: Path, sandbox_binary: Path
 ) -> None:
     """A refusal the agent writes is the agent's own words about a credential
-    it was just handed, so none of it is printed: the report names the request
-    that was refused and the error number, and nothing the agent chose."""
+    it was just handed, so none of it is printed: the report names the check
+    that failed by its code, and carries no sentence the agent could have
+    chosen the words of."""
     root, log = _probe_root(tmp_path, sandbox_binary)
     (log / FAIL_READ_MARKER).write_text("", encoding="utf-8")
 
@@ -372,7 +384,12 @@ def test_agents_never_repeats_what_the_agent_said_about_a_credential(
     # The agent did repeat the key in its own refusal, which is the whole
     # point: what it says is never copied on.
     assert "fake_codex" not in result.stdout + result.stderr
-    assert "account/read was refused" in result.stdout
+    # A reason prints as its code alone. The sentence a reason carries is
+    # built from the error the check hit, and the error here is the worker's
+    # own refusal, so no line of the report can carry a word of it.
+    assert [line for line in result.stdout.splitlines() if "handshake" in line] == [
+        "  handshake_failed"
+    ], _output(result)
 
 
 def test_agents_names_an_account_the_agent_read_nothing_for(

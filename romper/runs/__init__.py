@@ -25,6 +25,37 @@ MAX_PROMPT_BYTES = 64 * 1024
 DEFAULT_TURN_TIMEOUT_MINUTES = 120
 MIN_TURN_TIMEOUT_MINUTES = 1
 MAX_TURN_TIMEOUT_MINUTES = 1440
+DEFAULT_MAX_CONCURRENT = 2
+DEFAULT_AGENT_MAX_CONCURRENT = 1
+MAX_CONCURRENCY_LIMIT = 16
+# `[runs.gui] size`: the screen a run's display starts at. Xvfb cannot grow
+# past the size it starts with, and a fixed size is what keeps a run display
+# from needing anything of the desktop account to measure.
+DEFAULT_GUI_SIZE = "1280x800"
+GUI_SIZE_RE = re.compile(r"[1-9][0-9]{2,3}x[1-9][0-9]{2,3}")
+# `[runs.gui] max_recording_seconds`: how long one turn's recording may run.
+# One file per turn is bounded by this and by the recorder's own byte cap
+# (O6), and there is no retention budget past the run's own directory (O7).
+DEFAULT_RECORDING_SECONDS = 3600
+MAX_RECORDING_SECONDS = 86400
+# Why a run that asked for a screen is refused: this root gives none.
+GUI_UNAVAILABLE = "gui_unavailable"
+# Why a run that may have a screen gets none: the display did not come up as
+# romper's own, or it is no longer the one the run was given.
+DISPLAY_UNAVAILABLE = "display_unavailable"
+# Why a run whose scope would not drain is failed closed: a process of it may
+# still be writing and spending.
+SCOPE_UNDRAINED = "scope_undrained"
+# Why a recovery fails a run closed: its worker lock was still held when the
+# bounded wait for it ran out.
+WORKER_HELD_REASON = "worker_unavailable"
+# The reasons a run settles closed with a process of it possibly still alive.
+# Either settle keeps the run's agent slot until something proves the worker
+# gone, and they are also the two reasons a store written before that column
+# existed recorded for exactly that state, which is what the upgrade to it
+# reads. The three readers are the driver, the daemon's recovery and that
+# upgrade, so the codes live here rather than in one of them.
+UNPROVED_WORKER_REASONS = (SCOPE_UNDRAINED, WORKER_HELD_REASON)
 REPO_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RUN_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 # A cursor or a limit as a caller wrote it: ASCII digits, no sign, no spaces.
@@ -38,10 +69,12 @@ SHA256_RE = re.compile(r"[0-9a-f]{64}")
 BASE_REF_PREFIXES = ("refs/heads/", "refs/tags/")
 # The coding agents a run can name, and the workers one of them can run on:
 # romper's own bundled fixture, or the agent's real CLI.
-AGENTS = ("codex",)
 FIXTURE_WORKER = "fixture"
 CODEX_WORKER = "codex"
-WORKERS = (FIXTURE_WORKER, CODEX_WORKER)
+CLI_WORKER = "cli"
+ACP_WORKER = "acp"
+COMMAND_WORKERS = (CLI_WORKER, ACP_WORKER)
+WORKERS = (FIXTURE_WORKER, CODEX_WORKER, *COMMAND_WORKERS)
 
 
 class RunError(RuntimeError):
@@ -137,6 +170,26 @@ class AgentConfig:
     worker: str = FIXTURE_WORKER
     binary: Path | None = None
     binary_sha256: str | None = None
+    max_concurrent: int = DEFAULT_AGENT_MAX_CONCURRENT
+    arguments: tuple[str, ...] = ()
+    credential_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class GuiConfig:
+    """The `[runs.gui]` table: whether this root gives a run a screen at all,
+    and the size the screen starts at.
+
+    Off by default. A display and the data it leaves are a second kind of
+    resource on a host, so a run that asks for one needs both the request and
+    an operator who configured one; without the table every GUI request is
+    refused with `gui_unavailable` and nothing is stored.
+    """
+
+    enabled: bool = False
+    size: str = DEFAULT_GUI_SIZE
+    # The bound on one turn's recording. The recording itself is E11's.
+    max_recording_seconds: int = DEFAULT_RECORDING_SECONDS
 
 
 @dataclass(frozen=True)
@@ -152,6 +205,9 @@ class RunsConfig:
     # The one destination signed event deliveries go to, when the config
     # names one. Nothing a client sends can reach this field.
     webhooks: "webhooks.WebhookConfig | None" = None
+    max_concurrent: int = DEFAULT_MAX_CONCURRENT
+    # What this root gives a run that asks for a screen.
+    gui: GuiConfig = field(default_factory=GuiConfig)
 
     def agent(self, name: str) -> AgentConfig:
         """What this config says about one agent, named or not."""
@@ -311,6 +367,43 @@ def _parse_sandbox_table(sandbox: object) -> SandboxConfig:
     )
 
 
+PROMPT_FILE_ARG = "{prompt_file}"
+SESSION_ARG = "{session}"
+COMMAND_FIELD_RE = re.compile(r"\{prompt_file\}|\{session\}")
+
+
+def _parse_command(
+    command: object, key: str, worker: str
+) -> tuple[str, tuple[str, ...]]:
+    if (
+        not isinstance(command, list)
+        or not command
+        or any(not isinstance(arg, str) or "\0" in arg for arg in command)
+    ):
+        raise RunError("invalid_config", f"{key}.command must be an argv array")
+    binary, *arguments = command
+    if "{" in binary or "}" in binary:
+        raise RunError(
+            "invalid_config",
+            f"{key}.command cannot use a placeholder as its executable",
+        )
+    fields = [field for arg in arguments for field in COMMAND_FIELD_RE.findall(arg)]
+    if worker == ACP_WORKER:
+        if any("{" in arg or "}" in arg for arg in arguments):
+            raise RunError("invalid_config", f"{key}.command uses no ACP placeholders")
+        return binary, tuple(arguments)
+    if (
+        fields.count(PROMPT_FILE_ARG) != 1
+        or fields.count(SESSION_ARG) > 1
+        or any(re.search(r"[{}]", COMMAND_FIELD_RE.sub("", arg)) for arg in arguments)
+    ):
+        raise RunError(
+            "invalid_config",
+            f"{key}.command needs one {{prompt_file}} and may use {{session}} once",
+        )
+    return binary, tuple(arguments)
+
+
 def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
     """Check the shape of the `[runs.agents]` tables, and return them.
 
@@ -319,36 +412,73 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
     """
     if not isinstance(runs, dict) or "agents" not in runs:
         return {}
+    global_limit = _parse_max_concurrent(runs)
     agents = runs["agents"]
     if not isinstance(agents, dict) or not agents:
         raise RunError(
             "invalid_config", "[runs.agents] must declare at least one agent"
         )
+    from romper.runs.adapters import ADAPTERS, AGENT_KEYS
+    from romper.runs.layout import HOME_MOUNT
+
+    catalog_workers = {spec.key for spec in ADAPTERS.values() if spec.catalog_id}
+    workers = (*WORKERS, *sorted(catalog_workers.difference(WORKERS)))
     parsed: dict[str, AgentConfig] = {}
     for name, section in agents.items():
         key = f"runs.agents.{name}"
-        if name not in AGENTS:
-            raise RunError(
-                "invalid_config",
-                f"[runs.agents] names no agent {name!r}; the agents are "
-                f"{', '.join(AGENTS)}",
-            )
         if not isinstance(section, dict) or not set(section) <= {
             "worker",
             "binary",
             "binary_sha256",
+            "command",
+            "credential_path",
+            "max_concurrent",
         }:
+            raise RunError("invalid_config", f"[{key}] has unknown fields")
+        limit_key = f"{key}.max_concurrent"
+        max_concurrent = _concurrency_limit(
+            section.get("max_concurrent", DEFAULT_AGENT_MAX_CONCURRENT), limit_key
+        )
+        if max_concurrent > global_limit:
             raise RunError(
-                "invalid_config",
-                f"[{key}] may set only worker, binary and binary_sha256",
+                "invalid_config", f"{limit_key} must not exceed runs.max_concurrent"
             )
-        worker = section.get("worker", FIXTURE_WORKER)
-        if worker not in WORKERS:
+        default_worker = CLI_WORKER if "command" in section else FIXTURE_WORKER
+        worker = section.get("worker", default_worker)
+        if name not in AGENT_KEYS and (
+            worker not in COMMAND_WORKERS or not valid_repo_slug(name)
+        ):
+            raise RunError("invalid_config", f"[runs.agents] names no agent {name!r}")
+        if worker not in workers:
             raise RunError(
                 "invalid_config",
-                f"{key}.worker must be one of {', '.join(WORKERS)}",
+                f"{key}.worker must be one of {', '.join(workers)}",
+            )
+        if worker in catalog_workers and worker != name:
+            raise RunError("invalid_config", f"{key}.worker belongs to another agent")
+        path = section.get("credential_path")
+        if path is not None and (
+            worker not in COMMAND_WORKERS
+            or not _valid_absolute_path(path)
+            or Path(path) == Path(HOME_MOUNT)
+            or not Path(path).is_relative_to(HOME_MOUNT)
+        ):
+            raise RunError(
+                "invalid_config",
+                f"{key}.credential_path must name a file below {HOME_MOUNT} for a cli or acp worker",
             )
         binary = section.get("binary")
+        arguments: tuple[str, ...] = ()
+        if worker in COMMAND_WORKERS:
+            if binary is not None:
+                raise RunError(
+                    "invalid_config", f"[{key}] use command with the {worker} worker"
+                )
+            binary, arguments = _parse_command(section.get("command"), key, worker)
+        elif "command" in section:
+            raise RunError(
+                "invalid_config", f"{key}.command requires the cli or acp worker"
+            )
         digest = section.get("binary_sha256")
         if (binary is None) != (digest is None):
             raise RunError(
@@ -372,8 +502,70 @@ def parse_agents_table(runs: object) -> dict[str, AgentConfig]:
             worker=str(worker),
             binary=None if binary is None else Path(str(binary)),
             binary_sha256=None if digest is None else str(digest),
+            max_concurrent=max_concurrent,
+            arguments=arguments,
+            credential_path=None if path is None else Path(path),
         )
     return parsed
+
+
+def parse_gui_table(runs: object) -> GuiConfig:
+    """Check the shape of the `[runs.gui]` table, and return it. With no table
+    a root gives no run a screen."""
+    if not isinstance(runs, dict) or "gui" not in runs:
+        return GuiConfig()
+    gui = runs["gui"]
+    if not isinstance(gui, dict) or not set(gui) <= {
+        "enabled",
+        "size",
+        "max_recording_seconds",
+    }:
+        raise RunError(
+            "invalid_config",
+            "[runs.gui] may set only enabled, size and max_recording_seconds "
+            "(runs.gui)",
+        )
+    enabled = gui.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise RunError("invalid_config", "runs.gui.enabled must be true or false")
+    size = gui.get("size", DEFAULT_GUI_SIZE)
+    if not isinstance(size, str) or not GUI_SIZE_RE.fullmatch(size):
+        raise RunError(
+            "invalid_config",
+            "runs.gui.size must be a screen size like 1280x800, from 100 to 9999 "
+            "pixels each way",
+        )
+    seconds = gui.get("max_recording_seconds", DEFAULT_RECORDING_SECONDS)
+    if (
+        not isinstance(seconds, int)
+        or isinstance(seconds, bool)
+        or not 1 <= seconds <= MAX_RECORDING_SECONDS
+    ):
+        raise RunError(
+            "invalid_config",
+            "runs.gui.max_recording_seconds must be a whole number of seconds "
+            f"from 1 to {MAX_RECORDING_SECONDS}",
+        )
+    return GuiConfig(enabled=enabled, size=size, max_recording_seconds=seconds)
+
+
+def _concurrency_limit(value: object, key: str) -> int:
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or not 1 <= value <= MAX_CONCURRENCY_LIMIT
+    ):
+        raise RunError(
+            "invalid_config",
+            f"{key} must be a whole number from 1 to {MAX_CONCURRENCY_LIMIT}",
+        )
+    return value
+
+
+def _parse_max_concurrent(runs: dict[str, object]) -> int:
+    return _concurrency_limit(
+        runs.get("max_concurrent", DEFAULT_MAX_CONCURRENT), "runs.max_concurrent"
+    )
 
 
 def parse_turn_timeout(runs: dict[str, object]) -> int:
@@ -409,16 +601,20 @@ def parse_runs_table(runs: object) -> dict[str, RepoConfig]:
         "agents",
         "turn_timeout",
         "webhooks",
+        "max_concurrent",
+        "gui",
     }:
         raise RunError(
             "invalid_config",
-            "[runs] may contain only turn_timeout, [runs.repos], [runs.egress], "
-            "[runs.agents] and [runs.webhooks]",
+            "[runs] may contain only turn_timeout, max_concurrent, [runs.repos], "
+            "[runs.egress], [runs.agents], [runs.webhooks] and [runs.gui]",
         )
     parse_egress_table(runs)
     parse_webhooks_table(runs)
     parse_agents_table(runs)
     parse_turn_timeout(runs)
+    parse_gui_table(runs)
+    _parse_max_concurrent(runs)
     if "repos" not in runs:
         raise RunError(
             "invalid_config", "[runs.repos] must declare at least one repository"
@@ -878,6 +1074,8 @@ def load_host_config(layout: "RunsLayout") -> RunsConfig:
         turn_timeout=parse_turn_timeout(data["runs"]),
         agents=parse_agents_table(data["runs"]),
         webhooks=_webhooks(data["runs"]),
+        max_concurrent=_parse_max_concurrent(data["runs"]),
+        gui=parse_gui_table(data["runs"]),
     )
 
 
@@ -925,6 +1123,8 @@ def load_local_config(
         turn_timeout=parse_turn_timeout(runs),
         agents=parse_agents_table(runs),
         webhooks=_webhooks(runs),
+        max_concurrent=_parse_max_concurrent(runs),
+        gui=parse_gui_table(runs),
     )
 
 

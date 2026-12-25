@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# One run display's X cookie. romper-run-display@.service runs it as the
+# romper-run account, in the runtime directory systemd made for that unit, so
+# the cookie belongs to the account the display's server runs as and to nobody
+# else. The run daemon reads it as root and mounts it read-only into the one
+# worker that holds the display.
+#
+# usage: romper-run-xauth N   (the display number, as the unit's instance)
+
+number=${1:?display number}
+[[ $number =~ ^(7[89]|[89][0-9]|1[0-9][0-9])$ ]] ||
+  { printf 'romper-run-xauth: %s is not a run display number\n' "$number" >&2; exit 1; }
+
+runtime=/run/romper-run-display-$number
+authority=$runtime/Xauthority
+[[ -d $runtime && ! -L $runtime ]] ||
+  { printf 'romper-run-xauth: %s is not the runtime directory of this display\n' "$runtime" >&2; exit 1; }
+
+umask 077
+rm -f -- "$authority"
+: >"$authority"
+
+# The cookie reaches xauth through its standard input, never through an
+# argument: /proc on an Ubuntu host hides no process's command line from any
+# local account, and this cookie is the whole of what keeps another account
+# off a run's screen. printf is a shell builtin, so the line it writes starts
+# no process of its own, and a pipe leaves nothing on disk the way a
+# here-document's temporary file would.
+cookie=$(mcookie)
+printf 'add :%s . %s\n' "$number" "$cookie" | xauth -q -f "$authority" source -

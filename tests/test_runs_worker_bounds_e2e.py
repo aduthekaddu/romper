@@ -22,6 +22,7 @@ import pytest
 from _runs_cli_fault_driver import SCALED_TURN_EVENT_CAP
 from test_runs_approval_e2e import _approval_records, _failed_with, _seed_approval
 from test_runs_core_e2e import (
+    TERMINAL_RUN_STATES,
     LocalRunsEnv,
     _cli_output,
     _end_cli_if_running,
@@ -790,7 +791,8 @@ def test_pending_write_never_stops_the_control_poll(
     )
     _seed_deaf(runs_env, requests=20)
     run_id = _start_background_run(runs_env, P1)
-    _wait_for_run_state(runs_env, run_id, RUNNING)
+    shown = _wait_for_run_state(runs_env, run_id, RUNNING | TERMINAL_RUN_STATES)
+    assert shown["state"] == "running", _turn_states(shown)
 
     _steer_the_deaf_worker(
         runs_env, run_id, until=lambda: _queued_write(observer) is not None

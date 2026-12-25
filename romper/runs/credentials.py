@@ -19,21 +19,24 @@ import ctypes
 import fcntl
 import json
 import os
+import re
 import resource
 import secrets
+import select
 import stat
 import sys
 import termios
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 
-from romper.runs import AGENTS, RunError
+from romper.runs import RunError, valid_repo_slug
+from romper.runs.adapters.base import BoundData
 from romper.runs.layout import RunsLayout
 
 __all__ = [
-    "AGENTS",
     "Credential",
     "CredentialKind",
     "account_file",
@@ -47,15 +50,21 @@ __all__ = [
     "parse_credential_line",
     "parse_login_result",
     "read_credential",
-    "read_secret_line",
+    "read_secret",
     "set_account",
     "set_api_key",
+    "whole_account",
 ]
 # A stored credential is small: an API key, or the object Codex wrote. The
 # record holds the kind and the generation beside it, so a write that would
 # pass this bound is refused rather than stored where no reader takes it.
 MAX_CREDENTIAL_BYTES = 64 * 1024
 MAX_KEY_LENGTH = 4096
+# How long a terminal is silent before a paste is over.
+PASTE_QUIET_SECONDS = 0.5
+# Bracketed paste: what asks a terminal to mark each paste, and the marks.
+MARK_PASTES, MARK_NO_PASTES = "\x1b[?2004h", "\x1b[?2004l"
+PASTE_BEGINS, PASTE_ENDS = b"\x1b[200~", b"\x1b[201~"
 # The largest account file a login may hand back, and the most of a login's
 # own output the operator is shown. Both are the same bound the wrapper
 # inside the sandbox holds itself to.
@@ -110,51 +119,132 @@ def harden_credential_process() -> None:
 
 
 def check_agent(agent: str) -> str:
-    """The agent a credential belongs to. An unknown name is refused before
-    any path is opened, so a typo reaches no directory."""
-    if agent not in AGENTS:
-        raise RunError(
-            "unknown_agent",
-            f"no agent named {agent!r} holds a run credential; "
-            f"the agents are {', '.join(AGENTS)}",
-        )
+    """Validate a name before using it to address a credential file."""
+    if not valid_repo_slug(agent):
+        raise RunError("unknown_agent", "the run agent name is invalid")
     return agent
 
 
-def read_secret_line(prompt: str) -> str:
-    """One line typed at the prompt with no echo. When stdin is not a terminal
-    it is read as it comes, which is how the tests drive this."""
-    if not sys.stdin.isatty():
-        return sys.stdin.readline()
-    fd = sys.stdin.fileno()
-    previous = termios.tcgetattr(fd)
-    quiet = list(previous)
-    quiet[3] &= ~termios.ECHO
-    # Echo is off first, so nothing typed ahead of the prompt is shown.
-    termios.tcsetattr(fd, termios.TCSADRAIN, quiet)
-    sys.stderr.write(prompt)
-    sys.stderr.flush()
+def _first_line(typed: bytes) -> bool:
+    return bool(typed)
+
+
+def whole_account(typed: bytes) -> bool:
+    """Whether the lines typed so far are an account romper takes. Nothing else
+    but the end key ends that prompt: a refusal at the first bad line would
+    leave the rest of a paste to the operator's shell, which shows it."""
     try:
-        return sys.stdin.readline()
+        parse_login_result(typed)
+    except RunError:
+        return False
+    return True
+
+
+def _read_typed(
+    fd: int, keys: Sequence[bytes], whole: Callable[[bytes], bool]
+) -> bytes:
+    """What is typed, up to the line that makes it whole, where a paste the
+    terminal marks counts as one line. The keys are the ones a terminal that
+    does the editing itself takes on the line being typed: erase takes a
+    character back, word erase a word, and kill the line. End ends the input on
+    an empty line and does nothing on any other."""
+    erase, word_erase, kill, end = keys
+    typed = line = b""
+    pasting = False
+    while char := os.read(fd, 1):
+        if pasting or char not in keys:
+            line += char
+            if line.endswith(PASTE_BEGINS):
+                line, pasting = line.removesuffix(PASTE_BEGINS), True
+            elif line.endswith(PASTE_ENDS):
+                line, pasting = line.removesuffix(PASTE_ENDS), False
+            if line.endswith(b"\n") and not pasting:
+                typed, line = typed + line, b""
+                if whole(typed):
+                    break
+        elif char == erase:
+            line = line[:-1]
+        elif char == word_erase:
+            line = re.sub(rb"\w*\W*\Z", b"", line, count=1)
+        elif char == kill:
+            line = b""
+        elif char == end and not line:
+            break
+    return typed + line
+
+
+def _rest_of_paste(fd: int) -> bytes:
+    """What still arrives until the terminal has been quiet for a moment. Left
+    unread, it would go to the operator's shell, which shows it."""
+    rest = b""
+    while select.select([fd], [], [], PASTE_QUIET_SECONDS)[0]:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        rest += chunk
+    return rest
+
+
+def _read_terminal(fd: int, prompt: str, whole: Callable[[bytes], bool]) -> bytes:
+    """What is typed at the prompt with no echo.
+
+    A terminal keeps at most 4,095 characters of a line it edits and drops the
+    rest without a word, so romper does the editing itself. Text that follows
+    a whole input at once is part of the same paste, so it is kept for the
+    parser to refuse. Text that follows the end key is not.
+    """
+    previous = termios.tcgetattr(fd)
+    keys = [
+        previous[6][key]
+        for key in (termios.VERASE, termios.VWERASE, termios.VKILL, termios.VEOF)
+    ]
+    quiet = [*previous]
+    quiet[3] &= ~(termios.ECHO | termios.ICANON)
+    quiet[6] = [*previous[6]]
+    quiet[6][termios.VMIN], quiet[6][termios.VTIME] = 1, 0
+    try:
+        # Echo is off first, so nothing typed ahead of the prompt is shown.
+        termios.tcsetattr(fd, termios.TCSADRAIN, quiet)
+        sys.stderr.write(f"{MARK_PASTES}{prompt}")
+        sys.stderr.flush()
+        try:
+            typed = _read_typed(fd, keys, whole)
+        finally:
+            rest = _rest_of_paste(fd)
+        return typed + rest if whole(typed) and rest.strip() else typed
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, previous)
-        sys.stderr.write("\n")
+        sys.stderr.write(f"{MARK_NO_PASTES}\n")
         sys.stderr.flush()
 
 
-def parse_credential_line(line: str) -> str:
+def read_secret(prompt: str, *, whole: Callable[[bytes], bool] = _first_line) -> bytes:
+    """What is typed at the prompt: one line, or as many as `whole` asks for.
+    When stdin is not a terminal it is read as it comes, with no prompt, and no
+    further than a credential can be long."""
+    if sys.stdin.isatty():
+        return _read_terminal(sys.stdin.fileno(), prompt, whole)
+    typed = b""
+    while line := sys.stdin.buffer.readline(MAX_AUTH_BYTES + 1):
+        typed += line
+        if whole(typed) or len(typed) > MAX_AUTH_BYTES:
+            break
+    return typed
+
+
+def parse_credential_line(line: bytes) -> str:
     """The typed value, as one line of printable ASCII. A refusal says what
     the value must look like and never repeats what was typed."""
-    key = line.removesuffix("\n").removesuffix("\r")
+    key = line.removesuffix(b"\n").removesuffix(b"\r")
     if not 1 <= len(key) <= MAX_KEY_LENGTH or not all(
-        33 <= ord(char) <= 126 for char in key
+        33 <= char <= 126 for char in key
     ):
         raise RunError(
             "invalid_credential",
             f"a run credential must be one line of 1 to {MAX_KEY_LENGTH} "
             "printable ASCII characters with no space",
         )
-    return key
+    return key.decode("ascii")
 
 
 def credential_file(agent: str) -> str:
@@ -450,6 +540,29 @@ def account_file(credential: Credential) -> bytes:
             "credential_missing", "no account login is stored for this agent"
         )
     return (json.dumps(credential.auth) + "\n").encode("utf-8")
+
+
+def bound_files(
+    credential: Credential, target: BoundData
+) -> tuple[tuple[Path, bytes], ...]:
+    """Give each declared mount its own JSON object."""
+    if not target.additional_paths:
+        return ((target.path, account_file(credential)),)
+    if credential.kind is not CredentialKind.ACCOUNT or credential.auth is None:
+        raise RunError(
+            "credential_missing", "no account login is stored for this agent"
+        )
+    files = []
+    for path in target.paths:
+        name = path.relative_to(target.path.parent).as_posix()
+        data = credential.auth.get(name)
+        if not isinstance(data, dict):
+            raise RunError(
+                "credential_unreadable",
+                "the stored account is missing a declared credential file",
+            )
+        files.append((path, (json.dumps(data) + "\n").encode("utf-8")))
+    return tuple(files)
 
 
 def parse_login_result(raw: bytes) -> dict[str, object]:

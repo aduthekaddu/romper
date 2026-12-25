@@ -19,6 +19,10 @@ runtime=/run/romper-runs
 romper=/opt/romper/bin/romper
 bwrap=/usr/bin/bwrap
 sandbox=/opt/romper/libexec/romper-run-bwrap
+xauth_helper=/opt/romper/libexec/romper-run-xauth
+hermes_catalog=/opt/romper/share/catalog/hermes.toml
+hermes_runtimes=/opt/romper/apps/hermes-run
+romper_python=/opt/romper/tools/romper/bin/python
 
 # A record of the path is not proof that the thing at it is still the one
 # romper made: a link sends the next write or the next policy load somewhere
@@ -175,6 +179,188 @@ apparmor_parser -r -W "$profile"
 # romper-run, so the firewall judges each of its sockets like any other
 # romper-run socket. libslirp0 is the library it uses.
 apt_install slirp4netns libslirp0
+
+# A run that drives Hermes cannot use the install the desktop uses: that one
+# is in the romper account's home, which no sandbox mounts, and its sign-ins
+# are the desktop's. So setup builds a second copy of the pinned tree here,
+# from the same script and the same commit the catalog names, owned by root
+# and writable by nobody else, which a run binds read-only. Nothing of the
+# desktop's install is read, changed or removed.
+#
+# Three things about that script are unmeasured: whether it runs with no
+# answers as root outside a home it owns, whether it needs the network, and
+# whether Hermes writes inside its own checkout at run time. So every failure
+# here removes the tree it was building and leaves the rest of setup alone:
+# `romper run agents` then reports hermes `not_ready(runtime_absent)` and the
+# other agents' runs are unaffected. git reads the checkout's commit, and
+# libatomic1 is what the script's own build needs.
+apt_install git libatomic1
+
+# The directories the one program setup runs as root outside its own control,
+# and the git it reads the checkout with, are looked up in. Setup is reached
+# through sudo, which replaces PATH with its own list, but what a vendor
+# script runs as root is not left to that: this list is romper's own.
+hermes_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# How long the commit check may read the built tree. It reads local files, so
+# this is not a budget: it is what keeps a git that answers nothing from
+# holding the whole run of setup at that line.
+hermes_commit_deadline=60
+
+# hermes_pins prints the pinned recipe, NUL separated: the version, the
+# commit, the install script's address and digest, the checkout and the
+# program relative to the home the script is given, then the script's own
+# arguments. The parser `romper apps` uses is the only reader of that file.
+hermes_pins() {
+  "$romper_python" -I - "$hermes_catalog" <<'PYTHON'
+import sys
+from pathlib import Path
+
+from romper import catalog
+
+recipe = catalog.load_file(Path(sys.argv[1]))
+source = recipe.source
+if source.format != "script" or source.download is None:
+    sys.exit(f"{recipe.id} is not installed by a pinned script")
+inside = []
+for value in (source.checkout, source.binary):
+    if value is None or not value.startswith("~/"):
+        sys.exit(f"{recipe.id} names no path inside the home its script writes")
+    inside.append(value[2:])
+sys.stdout.write(
+    "\0".join(
+        [
+            recipe.version,
+            source.commit,
+            source.download.url,
+            source.download.sha256,
+            *inside,
+            *source.args,
+        ]
+    )
+)
+PYTHON
+}
+
+# Nothing from here to the display unit ends setup. Every way this step can
+# fail costs the Hermes runtime and nothing else: $hermes_reason says which
+# one, the log says so once, and `romper run agents` reads hermes
+# not_ready(runtime_absent) until a later setup gets it right.
+hermes_reason=
+hermes_home=
+pins=()
+mapfile -d '' -t pins < <(hermes_pins)
+if ((${#pins[@]} >= 6)); then
+  hermes_home=$hermes_runtimes/${pins[0]}
+  hermes_commit=${pins[1]}
+  hermes_url=${pins[2]}
+  hermes_sha=${pins[3]}
+  hermes_checkout=$hermes_home/${pins[4]}
+  hermes_binary=$hermes_home/${pins[5]}
+  hermes_args=("${pins[@]:6}")
+else
+  hermes_reason="setup could not read the pinned Hermes recipe at $hermes_catalog"
+fi
+# Every removal below names this one path, so it has to be a path under the
+# runtime directory and never that directory itself.
+if [[ -z $hermes_reason && $hermes_home != "$hermes_runtimes"/?* ]]; then
+  hermes_reason="the Hermes recipe at $hermes_catalog names no version, so setup has no path to build a runtime at"
+fi
+# The chain above that path is read before anything below reads the path
+# itself: the removal that starts a build, the install that follows it and the
+# commit check all go through every directory on it.
+if [[ -z $hermes_reason ]] && hermes_unsafe=$(unsafe_ancestor "$hermes_runtimes"); then
+  hermes_reason="$hermes_unsafe, so setup read nothing under it and removed nothing there"
+fi
+
+# hermes_built succeeds when the tree holds the checkout the catalog pins and
+# the program a run would launch. The commit is read the way romper apps
+# reads it, after the tree is root's own, so what the check reads is what
+# nobody else could have changed.
+#
+# git reads one repository here and names it itself: the checkout's own
+# `.git`. With an empty environment no GIT_DIR can send it to another
+# repository, and with the repository named it cannot walk up to the first one
+# above the checkout, so a plain directory where the checkout should be reads
+# as what it is rather than as its parent's commit.
+#
+# A git that answers nothing is ended by the deadline, and the check then
+# fails the way an unreadable commit fails: setup keeps none of the tree and
+# says Hermes is unavailable.
+hermes_built() {
+  [[ -d $hermes_checkout && ! -L $hermes_checkout ]] || return 1
+  [[ -f $hermes_binary && ! -L $hermes_binary ]] || return 1
+  local head
+  head=$(env -i PATH="$hermes_path" \
+    timeout --kill-after=10 "$hermes_commit_deadline" \
+    git -C "$hermes_checkout" --git-dir=.git \
+    rev-parse --verify --quiet 'HEAD^{commit}') || return 1
+  [[ $head == "$hermes_commit" ]]
+}
+
+# hermes_hold makes the whole tree root's own, readable and runnable by
+# everyone else and writable by nobody else.
+hermes_hold() {
+  chown -R root:root "$hermes_home" && chmod -R u=rwX,go=rX "$hermes_home"
+}
+
+# hermes_build runs the pinned script as root with the tree as its home. The
+# empty environment keeps romper's own out of a vendor script, the empty
+# stdin is every answer it can read, and timeout ends one that waits for an
+# answer anyway, so setup cannot hang here.
+hermes_build() {
+  local work script status=0
+  work=$(mktemp -d) || return 1
+  script=$work/install.sh
+  (fetch "$hermes_url" "$hermes_sha" "$script") || status=1
+  if ((!status)); then
+    chmod 0644 "$script"
+    rm -rf "$hermes_home"
+    install -d -o root -g root -m 0755 "$hermes_home"
+    (
+      cd "$hermes_home" &&
+        env -i HOME="$hermes_home" USER=root LOGNAME=root PATH="$hermes_path" \
+          LANG=C.UTF-8 TERM=dumb \
+          timeout --kill-after=60 1h bash "$script" "${hermes_args[@]}" \
+          </dev/null
+    ) || status=1
+  fi
+  rm -rf "$work"
+  return "$status"
+}
+
+# Anything at that path romper did not record is somebody else's: setup
+# builds nothing there and removes nothing of theirs.
+if [[ -z $hermes_reason ]] && [[ -e $hermes_home || -L $hermes_home ]] &&
+  ! owned "$hermes_home"; then
+  hermes_reason="$hermes_home exists but romper did not create it, so setup left it as it is"
+fi
+if [[ -z $hermes_reason ]]; then
+  # A path romper did record is romper's own to rebuild. A recorded path that
+  # is not a plain directory is rebuilt rather than read, because a link there
+  # could stand in for the checkout the commit check reads.
+  if { plain_dir "$hermes_home" && hermes_built; } || hermes_build; then
+    hermes_hold && hermes_built ||
+      hermes_reason="setup could not make the pinned Hermes runtime at $hermes_home root's own"
+  else
+    hermes_reason="setup could not build the pinned Hermes runtime at $hermes_home"
+  fi
+  if [[ -z $hermes_reason ]]; then
+    own "$hermes_home"
+  else
+    rm -rf "$hermes_home"
+    forget "$hermes_home"
+  fi
+fi
+if [[ -n $hermes_reason ]]; then
+  log "Hermes runs are unavailable: $hermes_reason. Runs of every other agent are unaffected."
+fi
+
+# A run that asks for a screen gets this unit: one Xvfb as the run account,
+# with a cookie of its own and nothing of the desktop. The run daemon starts
+# an instance of it per GUI run and stops the instance it reserved; setup only
+# installs it, so a host with [runs.gui] off never starts one.
+put "$ROMPER_REMOTE/desktop/romper-run-xauth" "$xauth_helper" 0755 || true
+unit romper-run-display@.service
 
 unit romper-runs.service
 systemctl enable --quiet romper-runs.service

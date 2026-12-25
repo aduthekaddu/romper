@@ -43,6 +43,11 @@ USAGE_DATABASE = "usage.sqlite3"
 WORKTREE = "worktree"
 HOME = "home"
 SNAPSHOTS = "snapshots.git"
+# Where a run's own files live, inside its run directory. It is the trusted
+# user's private 0700 directory, like the snapshot store beside it, and it is
+# never one of the two directories the run account is given: a worker has no
+# path to a recording. `romper/runs/artifacts.py` owns what goes in it.
+ARTIFACTS = "artifacts"
 # Where those two directories appear inside the worker sandbox. A worker never
 # learns the host path of anything, so these are the only run paths it sees.
 WORKTREE_MOUNT = "/work"

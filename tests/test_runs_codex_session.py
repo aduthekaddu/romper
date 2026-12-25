@@ -20,8 +20,9 @@ import pytest
 from test_runs_store_reads import _running
 from test_runs_transitions import _store
 
-from romper.runs import RunError, codex
-from romper.runs.codex import (
+from romper.runs import RunError
+from romper.runs.adapters import stdio
+from romper.runs.adapters.codex import (
     TURN_START_ID,
     CodexSession,
     _FrameReader,
@@ -230,7 +231,7 @@ def _run(
 
 def test_a_held_worker_polls_every_100_ms(monkeypatch) -> None:
     clock = SimpleNamespace(now=0.0)
-    monkeypatch.setattr(codex, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(stdio, "time", SimpleNamespace(monotonic=lambda: clock.now))
     read_fd, write_fd = os.pipe()
     reader = _FrameReader(read_fd)
     polls: list[float] = []

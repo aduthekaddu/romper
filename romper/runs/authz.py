@@ -30,9 +30,16 @@ class RunAction(StrEnum):
     these, and every one has a row in `ACTIONS`."""
 
     LIST = "list"
+    # Which agents this host could run. It is a fact about the host, not
+    # about one repository, so the row names no repository and the request
+    # carries none.
+    AGENTS = "agents"
     GET = "get"
     EVENTS = "events"
     DIFF = "diff"
+    # One row for the listing and the fetch: both are a read of the same run,
+    # and both need the same grant, so neither door can be the loose one.
+    ARTIFACTS = "artifacts"
     CREATE = "create"
     RESUME = "resume"
     MESSAGE = "message"
@@ -51,9 +58,11 @@ _READ = _one(SCOPE_READ)
 # `interrupt` has two sets, so it needs no special case anywhere.
 ACTIONS: Mapping[RunAction, frozenset[frozenset[str]]] = {
     RunAction.LIST: _READ,
+    RunAction.AGENTS: _READ,
     RunAction.GET: _READ,
     RunAction.EVENTS: _READ,
     RunAction.DIFF: _READ,
+    RunAction.ARTIFACTS: _READ,
     RunAction.CREATE: _one(SCOPE_CREATE),
     # A turn onto a settled run starts that run again, which is what a create
     # does, so it needs the scope a create needs.

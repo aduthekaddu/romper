@@ -308,7 +308,7 @@ def _install_append_event_error(observer_path: Path) -> None:
     kills its worker. The worker's own pid is recorded because the fault can
     fire before the fixture has written anything about itself.
     """
-    from romper.runs import codex
+    from romper.runs.adapters import codex
     from romper.runs.store import RunStore
 
     original_start = codex.CodexSession.start
@@ -645,7 +645,7 @@ def _install_settle_and_fail_error(observer_path: Path) -> None:
 
 def _install_short_fixture_timeout(observer_path: Path) -> None:
     """Shorten the run thread's fixture timeout, so a held turn reaches it."""
-    from romper.runs import codex
+    from romper.runs.adapters import codex
 
     codex.BACKGROUND_FIXTURE_TIMEOUT_SECONDS = SHORT_FIXTURE_TIMEOUT_SECONDS
     _append_observer_line(
@@ -759,11 +759,11 @@ def _install_readonly_recovery(observer_path: Path) -> None:
             raise error
         return original_open(database, **kwargs)
 
-    def wrapped_recover(database: Path) -> None:
+    def wrapped_recover(database: Path, **kwargs: object) -> None:
         _append_observer_line(
             observer_path, {"fault": "readonly_recovery", "recovered": True}
         )
-        original_recover(database)
+        original_recover(database, **kwargs)
 
     store._open_read_tx = wrapped_open
     store._recover_wal = wrapped_recover
@@ -1065,7 +1065,7 @@ def _install_kill_before_turn_start(observer_path: Path) -> None:
     turn never started."""
     import signal
 
-    from romper.runs import codex as codex_mod
+    from romper.runs.adapters import codex as codex_mod
 
     original_send = codex_mod._send_frame
 
@@ -1318,20 +1318,25 @@ def _install_log_worker_writes(observer_path: Path, release: Path) -> None:
     """
     import time
 
-    from romper.runs import codex as codex_mod
+    from romper.runs.adapters import codex as codex_mod
+    from romper.runs.adapters import stdio
     from romper.runs.store import RunStore
 
     codex_mod.CANCEL_GRACE_SECONDS = HELD_CANCEL_GRACE_SECONDS
-    original_pump = codex_mod._FrameWriter.pump
+    original_pump = stdio.FrameWriter.pump
 
     def wrapped_pump(self: object) -> bool:
         queue = self._queue  # type: ignore[attr-defined]
         if queue and not release.exists():
-            data, _ = queue[0]
-            queue[0] = (data, time.monotonic() + codex_mod.WRITE_DEADLINE_SECONDS)
+            data, _, on_written = queue[0]
+            queue[0] = (
+                data,
+                time.monotonic() + stdio.WRITE_DEADLINE_SECONDS,
+                on_written,
+            )
         return bool(original_pump(self))
 
-    codex_mod._FrameWriter.pump = wrapped_pump  # type: ignore[method-assign]
+    stdio.FrameWriter.pump = wrapped_pump  # type: ignore[method-assign]
 
     original_control = RunStore.read_control
 
@@ -1366,7 +1371,7 @@ def _install_log_worker_writes(observer_path: Path, release: Path) -> None:
 def _install_scale_output_limit(observer_path: Path) -> None:
     """Scale the bytes one turn may read from its worker down to 1 MiB, so a
     test crosses the byte bound in a second instead of in minutes."""
-    from romper.runs import codex as codex_mod
+    from romper.runs.adapters import codex as codex_mod
 
     codex_mod.MAX_TURN_OUTPUT_BYTES = SCALED_TURN_OUTPUT_BYTES
     _append_observer_line(
@@ -1498,7 +1503,7 @@ def _install_minute_scale(observer_path: Path) -> None:
 def _install_hold_after_timeout_decided(observer_path: Path, release: Path) -> None:
     """Scale the minute as `minute_scale` does, then hold the run thread once
     the driver has decided a turn timed out, before it sends the interrupt."""
-    from romper.runs import codex
+    from romper.runs.adapters import codex
 
     _install_minute_scale(observer_path)
     original = codex.turn_timed_out
@@ -1551,6 +1556,7 @@ def main(argv: list[str] | None = None) -> int:
             "walker_dies_mid_stream",
             "walker_sends_file",
             "walker_stalls",
+            "use_bundled_worker",
             "record_claims",
             "hold_claims",
             "hold_after_claim",
@@ -1637,6 +1643,10 @@ def main(argv: list[str] | None = None) -> int:
         _install_walker_sends_file(parsed.observer, parsed.target)
     elif parsed.fault == "walker_stalls":
         _install_walker_stalls(parsed.observer)
+    elif parsed.fault == "use_bundled_worker":
+        from romper.runs import readiness
+
+        readiness.require_pinned_binary = lambda *_args: None
     elif parsed.fault == "record_claims":
         _install_record_claims(parsed.observer, None)
     elif parsed.fault == "hold_claims":

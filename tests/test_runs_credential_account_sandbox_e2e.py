@@ -602,9 +602,11 @@ def test_account_probe_refuses_a_read_without_a_field_the_login_names(
     assert [frame["method"] for frame in _reports(log)[0]["frames"]][-1] == (
         "account/read"
     )
-    # The operator reads which field the reply left out; the codes alone are
-    # what `--json` carries.
-    assert missing in _run_agents(root, no_uid_switch=True).stdout
+    # The report prints reason codes only, so neither the field the reply left
+    # out nor any word of the reply reaches a terminal.
+    plain = _run_agents(root, no_uid_switch=True).stdout
+    assert "  handshake_failed" in plain.splitlines(), plain
+    assert missing not in plain, plain
 
 
 def test_a_login_signs_in_whatever_worker_the_runs_use(

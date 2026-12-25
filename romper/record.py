@@ -18,6 +18,12 @@ from romper.provision import host
 
 DIRECTORY = Path("/var/lib/romper/recordings")
 IDENTIFIER = re.compile(r"[a-f0-9]{32}")
+# How long the recorder waits for the group it killed to go. SIGKILL cannot be
+# caught, so this is the moment a process already on its way out needs, not a
+# chance to finish: a process stuck in the kernel is one nothing can reap, and
+# a wait with no bound there would hold this recorder and its record open for
+# as long as that lasts.
+KILL_REAP_SECONDS = 30
 
 
 @dataclass(frozen=True)
@@ -304,12 +310,41 @@ def valid_video(path: Path, *, runner=subprocess.run) -> bool:
         return False
 
 
+def interrupt_group(pid: int, number: int) -> None:
+    """Pass a signal to ffmpeg's own process group, and treat a group that has
+    already gone as stopped.
+
+    ffmpeg can finish between the moment the recorder reads whether it is
+    running and the moment it passes the signal on, and a group whose last
+    member has been reaped no longer exists: the kernel answers that there is
+    no such process. ffmpeg has stopped by itself, which is what the signal
+    was for, so nothing is left to signal and nothing has failed.
+    """
+    try:
+        os.killpg(pid, number)
+    except ProcessLookupError:
+        pass
+
+
 def capture(ident: str):
+    process = None
+    stopping = False
+
+    def stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+        if process is not None and process.poll() is None:
+            interrupt_group(process.pid, signal.SIGINT)
+
+    # The stop is taken first, so one that lands as ffmpeg starts reaches
+    # ffmpeg, which has a session of its own, instead of killing this process
+    # on the default action and leaving ffmpeg writing and the record running.
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
     recorder = Recorder.configured()
     record = recorder.get(ident)
     path = recorder.directory / f"{record.id}.mp4"
     fd = None
-    process = None
     try:
         env = desktop.current_env(display=record.display)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
@@ -369,20 +404,24 @@ def capture(ident: str):
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-
-        def stop(signum, frame):
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGINT)
-
-        signal.signal(signal.SIGINT, stop)
-        signal.signal(signal.SIGTERM, stop)
+        if stopping:
+            # The stop arrived before there was a process to pass it to.
+            interrupt_group(process.pid, signal.SIGINT)
         result = process.wait(timeout=record.duration + 30)
         state = "complete" if result in (0, 255) and valid_video(path) else "failed"
         recorder.save(replace(record, state=state))
     except BaseException:
         if process is not None and process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            interrupt_group(process.pid, signal.SIGKILL)
+            try:
+                process.wait(timeout=KILL_REAP_SECONDS)
+            except subprocess.TimeoutExpired:
+                print(
+                    f"romper: ffmpeg {process.pid} did not end within "
+                    f"{KILL_REAP_SECONDS}s of the kill, so this recorder is "
+                    "settling the recording and leaving it to the host",
+                    file=sys.stderr,
+                )
         recorder.save(replace(record, state="failed"))
         raise
     finally:

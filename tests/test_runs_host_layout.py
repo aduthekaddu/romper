@@ -21,7 +21,14 @@ import pytest
 from _runs_egress_stubs import HostEgress
 from test_runs_core_e2e import _seed_scratch_repo
 
-from romper.runs import LOCAL_CLI, RepoConfig, RunError, driver, load_host_config
+from romper.runs import (
+    LOCAL_CLI,
+    RepoConfig,
+    RunError,
+    RunsConfig,
+    driver,
+    load_host_config,
+)
 from romper.runs.audit import RunsAudit, digest_text
 from romper.runs.layout import HOME, SNAPSHOTS, WORKTREE, RunsLayout
 from romper.runs.store import RunStore
@@ -56,6 +63,10 @@ def _host_root(tmp_path: Path) -> Path:
     current.chmod(RUNS_DIR_MODE)
     os.chown(current, TRUSTED_UID, RUN_GID)
     _host_egress(root)
+    # The cgroup v2 slice every host has, which says what still runs.
+    system = root.joinpath("sys", "fs", "cgroup", "system.slice")
+    system.mkdir(parents=True)
+    (system / "cgroup.events").write_text("populated 1\nfrozen 0\n")
     return root
 
 
@@ -678,7 +689,7 @@ def test_host_placeholder_launcher_fails_run_before_workspace(tmp_path: Path) ->
     repo, base_sha = _seeded_repo(root)
     layout = _host_layout(root)
     try:
-        runs = RunStore(layout)
+        runs = RunStore(layout, scheduler=RunsConfig(repos={}, sandbox=None))
         # No daemon runs here, so this test builds the store the way one does.
         runs.prepare_store()
         run_id = "hostplaceholder1"

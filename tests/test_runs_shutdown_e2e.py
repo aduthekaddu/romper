@@ -33,6 +33,7 @@ from test_runs_core_e2e import (
     _wait_for_observer_line,
     _wait_for_run_state,
     _wait_group_gone,
+    _write_runs_config,
 )
 from test_runs_recovery_e2e import (
     LATEST_REF,
@@ -297,6 +298,9 @@ def test_sigterm_during_recovery_reports_stopping_without_finishing_it(
     """A stop that arrives while a start is recovering ends that pass: the
     daemon reports STOPPING=1 without recovering the runs it will never
     serve, and its budget starts there."""
+    _write_runs_config(
+        runs_env.config_path, {"scratch": runs_env.scratch_repo}, codex_max_concurrent=2
+    )
     _seed_hold_scratch_repo(runs_env)
     first = _start(run_daemon, runs_env)
     assert first.notify == "READY=1", first.output()

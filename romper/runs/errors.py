@@ -29,8 +29,9 @@ HTTP_STATUS: Mapping[str, int] = {
     "insufficient_scope": 403,
     "repo_not_allowed": 403,
     "run_not_found": 404,
-    # The run's own state refuses the action. A different request, or the same
-    # one later, is the caller's way on.
+    "artifact_not_found": 404,
+    # The run's own state, or what this host gives a run, refuses the action.
+    # A different request, or the same one later, is the caller's way on.
     "agent_not_ready": 409,
     "idempotency_conflict": 409,
     "invalid_transition": 409,
@@ -42,10 +43,13 @@ HTTP_STATUS: Mapping[str, int] = {
     "run_not_resumable": 409,
     "run_stopped": 409,
     "run_stopping": 409,
+    "artifact_unavailable": 409,
+    "gui_unavailable": 409,
     "snapshot_unavailable": 409,
     "snapshot_unverified": 409,
     "steer_rejected": 409,
     "steer_unavailable": 409,
+    "steer_unsupported": 409,
     "diff_too_large": 413,
     # The host's own work failed. The body carries the code and a fixed
     # message, and nothing from the request.
@@ -58,6 +62,7 @@ HTTP_STATUS: Mapping[str, int] = {
     # the caller's way on.
     "audit_unavailable": 503,
     "daemon_unavailable": 503,
+    "readiness_busy": 503,
     "store_unavailable": 503,
     "too_many_streams": 503,
 }
@@ -88,11 +93,13 @@ LOCAL_ONLY: frozenset[str] = frozenset(
         # `run credential` and `run agents`: no route manages either.
         "binary_mismatch",
         "credential_changed",
+        "credential_channel_absent",
         "credential_missing",
         "credential_store_unsafe",
         "credential_too_large",
         "credential_unreadable",
         "invalid_credential",
+        "runtime_absent",
         "invalid_login",
         "login_failed",
         "login_timeout",
@@ -103,6 +110,9 @@ LOCAL_ONLY: frozenset[str] = frozenset(
         # turn, reading a scope. A client learns of these through the run's
         # state and its events, never as the answer to its own request.
         "daemon_running",
+        # The display a GUI run was given: reserved, started and released by
+        # the daemon alone.
+        "display_unavailable",
         "egress_stale",
         "egress_unavailable",
         "not_queued",
@@ -142,11 +152,15 @@ def error_body(error: RunError) -> dict[str, object]:
     if error.state is not None:
         body["state"] = error.state
     # `DiffTooLargeError` carries the file list its patch was too large to
-    # hold. It is read by attribute, so this module needs no import of the
-    # module that raises it.
+    # hold, and `NotReady` the codes of the prerequisites the agent is
+    # missing. Both are read by attribute, so this module needs no import of
+    # the modules that raise them.
     files = getattr(error, "files", None)
     if files is not None:
         body["files"] = files
+    reasons = getattr(error, "reasons", None)
+    if reasons is not None:
+        body["reasons"] = reasons
     return body
 
 

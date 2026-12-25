@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from conftest import CLI_TIMEOUT_SECONDS, RunDaemon
 from test_runs_core_e2e import (
+    FIXTURE_HOLD_MARKER,
     FIXTURE_PARTIAL_FILE,
     STUBBORN_HOLD,
     LocalRunsEnv,
@@ -27,6 +28,7 @@ from test_runs_core_e2e import (
     _read_audit_records,
     _read_runs_table,
     _ref_exists,
+    _run_git,
     _run_git_bytes,
     _run_id_args,
     _seed_hold_scratch_repo,
@@ -328,6 +330,35 @@ def test_restart_fails_a_run_whose_worker_is_still_alive(
         assert [record["outcome"] for record in _recovery_records(runs_env)] == [
             "failed"
         ]
+        _run_git(
+            runs_env.scratch_repo,
+            "rm",
+            FIXTURE_HOLD_MARKER,
+            ceiling=runs_env.local_root,
+        )
+        _run_git(
+            runs_env.scratch_repo,
+            "commit",
+            "-qm",
+            "Remove hold marker for the next run",
+            ceiling=runs_env.local_root,
+        )
+        waiting = _start_background_run(runs_env, "SYNTHETIC-WAITS-FOR-DRAIN")
+        queued, waiting_run = _cli_payload(
+            runs_env,
+            [
+                *_run_id_args(runs_env, "show", waiting),
+                "--config",
+                str(runs_env.config_path),
+            ],
+        )
+        assert queued.returncode == 0, _cli_output(queued)
+        assert waiting_run["state"] == "queued", waiting_run
+        assert waiting_run["queue"]["blocked_by"] == "agent_limit", waiting_run
+
+        _kill_leftover_group(pids)
+        assert _wait_group_gone(pids) == []
+        _wait_for_run_state(runs_env, waiting, frozenset({"completed"}))
     finally:
         _kill_leftover_group(pids)
 

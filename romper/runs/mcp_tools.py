@@ -1,4 +1,4 @@
-"""The run service's MCP tools: the same ten actions, for a tool client.
+"""The run service's MCP tools: the same actions, for a tool client.
 
 One row of `TOOLS` is one tool: the arguments it takes, the action the scope
 matrix judges it by, and the `romper.runs.operations` function it calls. That
@@ -95,6 +95,12 @@ def _create(call: ToolCall, arguments: CreateArguments) -> dict[str, object]:
     return {**created.run, "replayed": created.replayed}
 
 
+def _agents(call: ToolCall, arguments: ToolArguments) -> dict[str, object]:
+    """Which agents this host could run, with what each one can do. It takes
+    no arguments: the answer is the host's own and names no run."""
+    return operations.read_agents(call.layout, call.config, caller=call.caller)
+
+
 def _list(call: ToolCall, arguments: ListArguments) -> dict[str, object]:
     return operations.read_runs(
         call.layout, repo=arguments.repo, state=arguments.state, caller=call.caller
@@ -117,6 +123,15 @@ def _events(call: ToolCall, arguments: EventsArguments) -> dict[str, object]:
 
 def _diff(call: ToolCall, arguments: RunArguments) -> dict[str, object]:
     return operations.read_diff(
+        call.layout, run_id=arguments.run_id, caller=call.caller
+    )
+
+
+def _artifacts(call: ToolCall, arguments: RunArguments) -> dict[str, object]:
+    """The artifacts a run left. There is no tool for the bytes: a tool result
+    is text, and an artifact is a file a client fetches over REST or copies
+    with `run artifacts --out`."""
+    return operations.read_artifacts(
         call.layout, run_id=arguments.run_id, caller=call.caller
     )
 
@@ -194,6 +209,12 @@ TOOLS: Mapping[str, RunTool] = {
         _create,
         "Queue a run of one configured repository and answer at once.",
     ),
+    "agents_list": RunTool(
+        ToolArguments,
+        RunAction.AGENTS,
+        _agents,
+        "List every coding agent this host can run, and whether each is ready.",
+    ),
     "run_list": RunTool(
         ListArguments,
         RunAction.LIST,
@@ -217,6 +238,12 @@ TOOLS: Mapping[str, RunTool] = {
         RunAction.DIFF,
         _diff,
         "Read the file changes and patch of a settled run.",
+    ),
+    "run_artifacts": RunTool(
+        RunArguments,
+        RunAction.ARTIFACTS,
+        _artifacts,
+        "List the artifacts a run left, with the digest of each one's bytes.",
     ),
     "run_message": RunTool(
         MessageArguments,

@@ -46,9 +46,6 @@ from romper.usage.store import Ledger
 if TYPE_CHECKING:
     from romper.runs.store import RunStore
 
-# The agent every run of a Codex-shaped worker is recorded under. Agents
-# outside the ledger's catalog are 3E's.
-AGENT = "codex"
 # The machine a run of this host records under, as `romper usage refresh` does.
 MACHINE = "host"
 # How a row of the outbox stands.

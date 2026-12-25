@@ -37,11 +37,13 @@ MCP_ACCEPT = "application/json, text/event-stream"
 PROMPT = "SYNTHETIC-MCP-PROMPT"
 # One call of each tool, with the run id filled in where a tool takes one.
 _ARGUMENTS: dict[str, dict[str, object]] = {
+    "agents_list": {},
     "run_create": {"repo": "scratch", "agent": "codex", "prompt": PROMPT},
     "run_list": {},
     "run_get": {"run_id": ""},
     "run_events": {"run_id": ""},
     "run_diff": {"run_id": ""},
+    "run_artifacts": {"run_id": ""},
     "run_message": {"run_id": "", "prompt": PROMPT},
     "run_steer": {"run_id": "", "prompt": PROMPT},
     "run_resume": {"run_id": "", "prompt": PROMPT},

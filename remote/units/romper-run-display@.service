@@ -1,0 +1,23 @@
+[Unit]
+Description=romper run display :%i
+# The display belongs to the run daemon: it goes when the daemon goes, and
+# nothing else on the host starts or wants it.
+BindsTo=romper-runs.service
+After=romper-runs.service
+
+[Service]
+Type=exec
+User=romper-run
+Group=romper-run
+EnvironmentFile=/run/romper-displays/%i.env
+RuntimeDirectory=romper-run-display-%i
+RuntimeDirectoryMode=0700
+# The cookie is made before the server starts, in the runtime directory
+# systemd just made, so the server comes up with an authority file of its own.
+ExecStartPre=/opt/romper/libexec/romper-run-xauth %i
+# Xvfb cannot grow past the size it starts with, so the size comes from
+# [runs.gui] size through the display's environment file. No TCP, no reset
+# between clients, and no extension a desktop would want.
+ExecStart=/usr/bin/Xvfb :%i -screen 0 ${ROMPER_RUN_DISPLAY_SIZE}x24 \
+  -auth /run/romper-run-display-%i/Xauthority -nolisten tcp -noreset -dpi 96
+NoNewPrivileges=yes

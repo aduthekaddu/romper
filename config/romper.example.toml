@@ -82,6 +82,10 @@ install = "all"
 # [host] sudo romper run token add NAME --scope LIST --repo LIST.
 # [runs]
 # turn_timeout = 120
+# max_concurrent = 2
+#
+# Both concurrency limits take whole numbers from 1 to 16. Starting, running
+# and stopping runs each use a slot. Each agent's queue starts in arrival order.
 #
 # Each [runs.repos.SLUG] table approves one repository on
 # the host that runs may start from, with the full ref each run checks out.
@@ -106,8 +110,8 @@ install = "all"
 # [runs.egress]
 # dns = ["RESOLVER"]
 
-# Which worker each coding agent's runs use. Without a table an agent runs
-# romper's own bundled fixture, which needs no binary and no credential.
+# Which worker each coding agent uses. Codex defaults to romper's bundled
+# fixture, which needs no binary or credential. Declare the other agents here.
 # worker = "codex" runs the agent's own CLI instead, which needs a romper
 # adapter for it, the binary the app catalog pins, a stored credential and a
 # worker egress plan the loaded firewall rules enforce.
@@ -119,8 +123,29 @@ install = "all"
 # the catalog's own pin installs both files.
 # [runs.agents.codex]
 # worker = "fixture"
+# max_concurrent = 1
 # binary = "/opt/codex/codex"
 # binary_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+# Available catalog workers are claude, grok, agy, cursor-agent, opencode
+# and hermes. The agy and cursor-agent rows lack a credential file channel.
+# The six catalog invocations and their output formats await host verification.
+# [runs.agents.claude]
+# worker = "claude"
+
+# A generic ACP worker reads the prompt over stdin. A generic cli worker uses
+# one {prompt_file} placeholder and may use {session}. Root owns the program
+# and pins its hash. A generic worker that needs a credential can name a
+# read-only file below /home/run using credential_path.
+# [runs.agents.my-agent]
+# worker = "acp"
+# command = ["/opt/my-agent", "acp"]
+# binary_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+# credential_path = "/home/run/.my-agent/auth.json"
+
+# Set each agent's limit at or below the global limit.
+# For a queued run, [host] romper run show RUN_ID --json reports how many
+# runs of that agent are ahead and which limit, if any, is full. With
+# --local-root, pass the daemon's --config if it sets custom limits.
 
 # Where romper posts a signed request for each run event you asked for. One
 # destination, https only, with a host and no query or fragment. Each request
@@ -139,3 +164,17 @@ install = "all"
 # url = "https://hooks.example.com/romper"
 # events = ["run.queued", "run.started", "run.finished"]
 # allow_addresses = []
+
+# A run that asks for a screen, with [host] romper run create --gui, gets a
+# private X display of its own: one Xvfb as the romper-run account, with its
+# own cookie, and nothing of the desktop. Off unless you set it here, so
+# --gui alone is refused with gui_unavailable. size is where the screen
+# starts; Xvfb cannot grow past it. Each turn of such a run leaves one
+# recording in the run's own directory, which only root can read and which
+# reaches a client only through a run token that holds runs:read and the run's
+# repository. max_recording_seconds is how long one recording may run.
+# Nothing prunes them: a run's recordings last as long as its run directory.
+# [runs.gui]
+# enabled = true
+# size = "1280x800"
+# max_recording_seconds = 3600

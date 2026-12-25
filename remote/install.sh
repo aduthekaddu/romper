@@ -20,13 +20,17 @@ source /etc/os-release
   die "romper supports Ubuntu 24.04 on x86_64, not $PRETTY_NAME on $(uname -m)."
 lock_host
 preflight
+install_dirs=("$OPT/bin" "$OPT/libexec" "$OPT/share")
+for dir in "${install_dirs[@]}" "$OPT/tools"; do
+  if unsafe=$(unsafe_ancestor "$dir"); then die "$unsafe"; fi
+done
 
 ROMPER_RUN=$(mktemp -d)
 export ROMPER_RUN
 trap 'rm -rf "$ROMPER_RUN"' EXIT
 umask 022
 
-install -d -m 0755 /opt/romper /opt/romper/bin /opt/romper/libexec /opt/romper/share
+install -d -m 0755 "$OPT" "${install_dirs[@]}"
 rm -f "$OPT_MARKER"
 printf 'romper\n' >"$OPT_MARKER"
 install -d -m 0700 "$ETC" "$ETC/secrets"

@@ -105,8 +105,17 @@ def _seed_scratch_repo(repo_dir: Path, *, ceiling: Path) -> str:
     return _run_git(repo_dir, "rev-parse", "HEAD", ceiling=ceiling).stdout.strip()
 
 
-def _write_runs_config(config_path: Path, repos: dict[str, Path]) -> Path:
+def _write_runs_config(
+    config_path: Path,
+    repos: dict[str, Path],
+    *,
+    codex_max_concurrent: int | None = None,
+) -> Path:
     lines: list[str] = []
+    if codex_max_concurrent is not None:
+        lines.extend(
+            ("[runs.agents.codex]", f"max_concurrent = {codex_max_concurrent}", "")
+        )
     for slug, repo_path in repos.items():
         lines.append(f"[runs.repos.{slug}]")
         lines.append(f"path = {json.dumps(str(repo_path))}")
