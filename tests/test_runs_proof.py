@@ -629,6 +629,10 @@ def test_denial_probe_fails_when_the_target_is_reachable(case):
     assert verdicts[f"{family} {reached}"] is runs_smoke.Verdict.FAIL
 
 
+# What `run agents` answers while the drive's agent is on romper's own fixture.
+FIXTURE_AGENTS = {"agents": [{"agent": "codex", "worker": "fixture"}]}
+
+
 class CommandHost:
     """A host whose `romper run` commands answer what `answers` names by the
     command's own words, and whose every other command succeeds."""
@@ -1057,6 +1061,9 @@ def test_drive_revokes_every_token_it_minted_when_it_stops(tmp_path):
             self.mints = 0
             self.calls = set()
 
+        def cli(self, *args):
+            return FIXTURE_AGENTS
+
         def python(self, source, *args):
             self.mints += 1
             if self.mints == 2:
@@ -1353,6 +1360,9 @@ def test_the_uninstall_drive_leaves_one_run_active_and_only_then_uninstalls(
     state = {"r1": "queued"}
 
     class Host(FakeUninstallHost):
+        def cli(self, *args):
+            return FIXTURE_AGENTS
+
         def python(self, source, *args):
             if source is runs_smoke.URL:
                 return json.dumps({"url": "https://node"}).encode()
@@ -1643,6 +1653,62 @@ def test_each_store_readback_answers_one_line_against_a_real_store(tmp_path):
     # The ledger's expected text is the entry's own, so the two cannot drift.
     kept = {entry.name: entry.want for entry in runs_smoke.KEPT}
     assert answers["ownership ledger"] == kept["ownership ledger"]
+
+
+@pytest.mark.parametrize(
+    ("started_at", "snapshot", "said"),
+    [
+        (None, "pending", "live 0 unverified 0"),
+        ("2026-12-25T02:00:00+00:00", "verified", "live 0 unverified 0"),
+        ("2026-12-25T02:00:00+00:00", "pending", "live 0 unverified 1"),
+        ("2026-12-25T02:00:00+00:00", "failed", "live 0 unverified 1"),
+    ],
+)
+def test_a_run_stopped_before_it_started_has_no_snapshot_to_verify(
+    tmp_path, started_at, snapshot, said
+):
+    """The drive's own burst stops a run that is still queued. No worker ever
+    touched it, so it settles with nothing to snapshot, and it must not read
+    as a run the uninstall failed to settle."""
+    import sqlite3
+
+    import runs_smoke
+    from test_runs_transitions import _create, _store
+
+    layout, runs = _store(tmp_path)
+    _create(runs, layout, "readbackstopped")
+    with sqlite3.connect(layout.database) as conn:
+        conn.execute(
+            "UPDATE runs SET state = 'stopped', started_at = ?, snapshot_status = ?",
+            (started_at, snapshot),
+        )
+
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", runs_smoke.STORE_SETTLED, str(layout.database)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert done.stdout.strip() == said
+
+
+@pytest.mark.parametrize("drive", ["drive", "uninstall_drive"])
+def test_neither_drive_spends_a_turn_of_a_real_agent(tmp_path, drive):
+    """Every run of this proof is the fixture's. A host whose agent has its
+    own worker would answer the same calls with paid turns."""
+    import runs_smoke
+    from mcp_smoke import ProofError
+
+    host = CommandHost(
+        {"run agents": {"agents": [{"agent": "codex", "worker": "codex"}]}}
+    )
+    report = runs_smoke.Report()
+
+    with pytest.raises(ProofError, match="codex runs its own worker"):
+        getattr(runs_smoke, drive)(host, tmp_path, report)
+
+    assert host.attempts == [] and report.checks == []
 
 
 def test_a_readback_that_cannot_ask_answers_nothing(tmp_path):
