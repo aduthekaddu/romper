@@ -843,7 +843,8 @@ def _run_credential(
             )
         previous = credentials.read_credential(layout, args.agent)
         typed = credentials.read_secret(
-            f"{args.agent} account JSON, or Ctrl-D to stop (not shown): ",
+            f"{args.agent} account JSON, or Ctrl-D on an empty line to stop "
+            "(not shown): ",
             whole=credentials.whole_account,
         )
         try:
