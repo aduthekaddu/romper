@@ -1431,7 +1431,7 @@ UNIT_FILES = "/etc/systemd/system"
 DISPLAY_SERVICE = "romper-run-display@.service"
 # `systemctl show` takes an instance and never the template itself. No run
 # gets this one, and nothing starts it.
-DISPLAY_INSTANCE = "romper-run-display@proof.service"
+DISPLAY_INSTANCE = DISPLAY_SERVICE.replace("@", "@proof")
 OPT = "/opt/romper"
 HERMES_RUNTIME = f"{OPT}/apps/hermes-run"
 # The Xvfb cookie helper, which is what sits in libexec beside the sandbox
