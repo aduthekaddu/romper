@@ -137,29 +137,27 @@ def _read_edited_line(terminal: list[bytes]) -> str:
     return "".join(line)
 
 
-def read_secret_line(prompt: str, *, any_size: bool = False) -> str:
+def read_secret_line(prompt: str) -> str:
     """One line typed at the prompt with no echo. When stdin is not a terminal
     it is read as it comes.
 
     A terminal keeps at most 4,095 characters of a line it edits and drops the
-    rest, so for a value that may be longer romper does the editing itself.
+    rest without a word, so romper does the editing itself.
     """
     if not sys.stdin.isatty():
         return sys.stdin.readline()
     fd = sys.stdin.fileno()
     previous = termios.tcgetattr(fd)
-    quiet = list(previous)
-    quiet[3] &= ~termios.ECHO
-    if any_size:
-        quiet[3] &= ~termios.ICANON
-        quiet[6] = [*previous[6]]
-        quiet[6][termios.VMIN], quiet[6][termios.VTIME] = 1, 0
-    # Echo is off first, so nothing typed ahead of the prompt is shown.
-    termios.tcsetattr(fd, termios.TCSADRAIN, quiet)
-    sys.stderr.write(prompt)
-    sys.stderr.flush()
+    quiet = [*previous]
+    quiet[3] &= ~(termios.ECHO | termios.ICANON)
+    quiet[6] = [*previous[6]]
+    quiet[6][termios.VMIN], quiet[6][termios.VTIME] = 1, 0
     try:
-        return _read_edited_line(previous[6]) if any_size else sys.stdin.readline()
+        # Echo is off first, so nothing typed ahead of the prompt is shown.
+        termios.tcsetattr(fd, termios.TCSADRAIN, quiet)
+        sys.stderr.write(prompt)
+        sys.stderr.flush()
+        return _read_edited_line(previous[6])
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, previous)
         sys.stderr.write("\n")
