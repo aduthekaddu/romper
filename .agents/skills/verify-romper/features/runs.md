@@ -119,9 +119,11 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    # [mac]
    proof_rc=0
    host_proof() {
-     local name=$1
+     local name=$1 rc=0
      shift
-     uv run --locked --no-dev python tests/runs_host_proof.py "$HOST" --out "$proof/$name" "$@" || proof_rc=$?
+     uv run --locked --no-dev python tests/runs_host_proof.py "$HOST" --out "$proof/$name" "$@" || rc=$?
+     # 2 is a proof with a BLOCKED check and no failed one.
+     case $rc in 0 | 2) ;; *) proof_rc=$rc ;; esac
    }
    unrelated=romper-proof-unrelated.scope
    ssh "$HOST" "sudo -n sh -c 'setsid -f systemd-run --scope --quiet --unit=$unrelated sleep 3600 </dev/null >/dev/null 2>&1'"
@@ -134,6 +136,8 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    host_proof egress --egress
    ssh "$HOST" sudo -n python3 -I - mirror matrix <tests/runs_probe_marker.py
    ```
+
+   The `slice3e` proof always ends INCONCLUSIVE, because another step answers some of its rows. The driver below asks the MCP `agents_list`. Step 5 drives the real agents, and a `--gui` run of one of them shows a worker its own screen. The two `romper-web` rows need one finished desktop recording on the host to compare with, and stay BLOCKED without it.
 
    `tests/runs_smoke.py` proves what a client sees. It mints its proof tokens through `run token add` in a host terminal, so each bearer reaches client memory and never a file, and revokes every token it made. It drives each MCP tool, each REST and SSE route and the `romper run` commands, and compares their answers. It then runs the event catch-up across a disconnect and a `Last-Event-ID` reconnect, the token refusals, a recording, the idempotency replay, the concurrency burst and a service restart. The last line names whatever its table lists and the drive never called.
 

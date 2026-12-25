@@ -230,7 +230,8 @@ def test_runs_recipe_makes_the_mirror_and_runs_every_host_proof():
         assert at(mode) < uninstall
     for flag in ("--token-file", "--scope-poor-token-file", "--other-repo-token-file"):
         at(flag)
-    # A failed or blocked host proof ends the recipe, as the driver's does.
+    # A failed host proof ends the recipe. A blocked check is a row of its own.
+    assert at("0 | 2) ;; *) proof_rc=$rc ;;") < uninstall
     assert at('test "$proof_rc" -eq 0') > uninstall
 
 
