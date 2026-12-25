@@ -196,7 +196,9 @@ def test_the_driver_releases_a_turn_by_the_name_the_fixture_looks_for() -> None:
     assert runs_smoke.GATE_RELEASE == fixture.GATE_RELEASE_FILE
 
 
-@pytest.mark.parametrize("held", ["a repository", "a link", "a linked folder"])
+@pytest.mark.parametrize(
+    "held", ["a repository", "a link", "a linked folder", "in its place"]
+)
 def test_the_mirror_never_takes_the_place_of_something_it_did_not_make(
     held: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -209,6 +211,13 @@ def test_the_mirror_never_takes_the_place_of_something_it_did_not_make(
     folder = tmp_path / "romper-proof"
     if held == "a linked folder":
         folder.symlink_to(theirs.parent)
+    elif held == "in its place":
+        # The mirror was made here once, then removed for another repository.
+        mirror, _ = _make_mirror("matrix", tmp_path, monkeypatch)
+        mirror.rename(tmp_path / "old.git")
+        theirs.rename(mirror)
+        theirs = mirror
+        before = sorted(str(path) for path in theirs.rglob("*"))
     else:
         folder.mkdir()
         if held == "a link":

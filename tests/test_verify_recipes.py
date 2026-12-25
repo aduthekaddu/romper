@@ -189,9 +189,9 @@ def test_runs_recipe_prompts_reach_the_host_as_one_argument(tmp_path):
     again, so a prompt quoted once arrives as many arguments."""
     script = runs_recipe()
     commands = re.findall(
-        r"ssh \"\$HOST\" (sudo -n romper run (?:create|steer) .*?--json)", script
+        r"ssh \"\$HOST\" (sudo -n romper run (?:create|steer) [^|]*?--json)", script
     )
-    assert len(commands) == 2
+    assert len(commands) == 3
     for command in commands:
         split = f'joined="$(echo {command})"; eval "set -- $joined"; '
         argv = subprocess.run(
@@ -210,7 +210,16 @@ def test_runs_recipe_waits_for_an_agent_only_so_long():
     script = runs_recipe()
 
     assert "until ssh" not in script
-    assert re.search(r"for \(\(.*\)\); do\n[^\n]*run show", script)
+    # Each question ends on its own too, or one that hangs is the last one.
+    assert re.search(r"for \(\(.*\)\); do\n *timeout \d+ ssh [^\n]*run show", script)
+
+
+def test_runs_recipe_shows_a_real_agent_its_own_screen():
+    """The host proof's fixture has no way to look at a display, so its row
+    stays BLOCKED and this run answers it."""
+    [asks] = re.findall(r"run create [^|]*--gui[^|]*--json", runs_recipe())
+
+    assert "xdpyinfo" in asks and "/tmp/.X11-unix" in asks
 
 
 def test_runs_recipe_publishes_the_desktop_mcp_service_again():

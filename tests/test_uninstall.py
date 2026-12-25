@@ -316,12 +316,16 @@ def test_the_cloudflare_uninstall_never_follows_a_link_out_of_etc(tmp_path, link
     elsewhere = tmp_path / "elsewhere"
     (etc / linked).rename(elsewhere)
     (etc / linked).symlink_to(elsewhere)
-    kept = {path for path in elsewhere.rglob("*") if path.is_file()}
+    if linked == "secrets":
+        # An empty folder of the same name is not romper's either.
+        for path in (elsewhere / "runs").iterdir():
+            path.unlink()
+    kept = set(elsewhere.rglob("*"))
 
     result = run_lib(tmp_path, 'own "$ETC" && cleanup_etc')
 
     assert result.returncode == 0, result.stderr
-    assert {path for path in elsewhere.rglob("*") if path.is_file()} == kept
+    assert set(elsewhere.rglob("*")) == kept
     assert f"Kept {etc / linked}" in result.stdout
 
 
