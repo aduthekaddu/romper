@@ -348,7 +348,7 @@ def register(subparsers) -> None:
         help="[host] Hold one coding agent's run-only credential.",
         description=(
             "[host] Store, show or clear the run-only credential of one coding "
-            "agent. 'set' reads one line at a prompt without echo and keeps it "
+            "agent. 'set' reads it at a prompt without echo and keeps it "
             "(an API key for Codex or a JSON account file for a configured file channel) "
             f"in {HOST_SECRETS_DIR}, which root alone can read; it is never "
             "printed, logged or passed in a command line. "
@@ -842,13 +842,15 @@ def _run_credential(
                 "credential_channel_absent", "this adapter declares no credential file"
             )
         previous = credentials.read_credential(layout, args.agent)
-        line = credentials.read_secret_line(f"{args.agent} account JSON (not shown): ")
+        typed = credentials.read_secret(
+            f"{args.agent} account JSON, or Ctrl-D on an empty line to stop "
+            "(not shown): ",
+            whole=credentials.whole_account,
+        )
         try:
-            auth = credentials.parse_login_result(line.encode("utf-8"))
+            auth = credentials.parse_login_result(typed)
         except RunError:
-            raise RunError(
-                "invalid_credential", "enter one JSON object on one line"
-            ) from None
+            raise RunError("invalid_credential", "enter one JSON object") from None
         credentials.bound_files(
             credentials.Credential(
                 kind=credentials.CredentialKind.ACCOUNT,
@@ -864,7 +866,7 @@ def _run_credential(
         return _emit_credential(args.agent, stored, as_json=args.json)
     key = (
         credentials.parse_credential_line(
-            credentials.read_secret_line(f"{args.agent} API key (not shown): ")
+            credentials.read_secret(f"{args.agent} API key (not shown): ")
         )
         if args.operation == "set"
         else None

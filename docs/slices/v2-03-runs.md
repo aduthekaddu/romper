@@ -316,10 +316,10 @@ invocations, frame formats and credential paths await Level 3 checks.
 `agy` and `cursor-agent` have no declared credential file channel.
 
 For a configured file channel, `[host] sudo romper run credential set AGENT`
-takes the run account's JSON object on one line at a prompt. For Hermes, the
-object holds three JSON objects under the keys `auth.json`, `nous_auth.json`
-and `shared/nous_auth.json`. The worker gets one read-only memory-backed
-file for each declared path.
+takes the run account's JSON object at a prompt, on one line or several. For
+Hermes, the object holds three JSON objects under the keys `auth.json`,
+`nous_auth.json` and `shared/nous_auth.json`. The worker gets one read-only
+memory-backed file for each declared path.
 
 For a generic ACP agent, set `worker = "acp"` and give `command` and
 `binary_sha256`. The ACP process receives the prompt over stdin. If it needs
