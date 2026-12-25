@@ -7,11 +7,14 @@ fails here until the driver names a step for it.
 """
 
 import copy
+import json
 import os
+import pwd
 import shutil
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -184,7 +187,6 @@ def test_driver_expects_every_canonical_event_type(monkeypatch):
 def test_failure_writes_private_details_and_exits_one(
     tmp_path, monkeypatch, capsys, error, reason, details
 ):
-    import json
     import sys
 
     import runs_smoke
@@ -339,7 +341,6 @@ def test_rest_and_mcp_results_are_compared_not_just_called(odd):
 
 
 def test_transports_send_each_step_as_its_route_and_its_tool():
-    import json
 
     import httpx
     import runs_smoke
@@ -518,7 +519,6 @@ class FakeHost:
         self.commands = []
 
     def python(self, source, *args):
-        import json
 
         return json.dumps(self.limits).encode()
 
@@ -670,7 +670,6 @@ class CommandHost:
         return self.answers[" ".join(args)]
 
     def command(self, argv):
-        import json
 
         self.attempts.append(argv)
         return json.dumps(self.answers[" ".join(argv[2:])]).encode()
@@ -681,7 +680,6 @@ class CommandHost:
 
 
 def test_the_command_transport_answers_in_the_shape_of_the_other_two():
-    import json
 
     import runs_smoke
 
@@ -1114,7 +1112,7 @@ class FakeUninstallHost:
     Every `GONE` thing is there while romper is installed and answers what
     the data wants once it is gone; every `KEPT` and `RESTORED` entry
     answers a reading of its own. `breaks` names an entry the uninstall
-    changes, `doubles` one the reinstall changes, which is what a store
+    adds to, `shrinks` one it takes from, `doubles` one the reinstall changes, which is what a store
     counted twice looks like, `again` one that only the second run of
     `moment`'s command changes, and `wrong` one that never reads the way the
     data says.
@@ -1124,11 +1122,19 @@ class FakeUninstallHost:
     """
 
     def __init__(
-        self, *, breaks=(), doubles=(), again=(), wrong=(), moment="uninstall"
+        self,
+        *,
+        breaks=(),
+        shrinks=(),
+        doubles=(),
+        again=(),
+        wrong=(),
+        moment="uninstall",
     ):
         import runs_smoke
 
         self.calls = set()
+        self.shrinks = set(shrinks)
         self.wrong = set(wrong)
         self.breaks = set(breaks)
         self.doubles = set(doubles)
@@ -1154,21 +1160,24 @@ class FakeUninstallHost:
             return runs_smoke.ABSENT
         if entry.want not in (runs_smoke.SAME, runs_smoke.STILL):
             return "another reading" if entry.name in self.wrong else entry.want
+        rows = 3
         if entry.name in self.breaks and self.uninstalls:
-            return f"{entry.name} changed"
+            rows += 1
+        if entry.name in self.shrinks and self.uninstalls:
+            rows -= 1
         if entry.name in self.doubles and self.setups:
-            return f"{entry.name} doubled"
+            rows *= 2
         twice = self.uninstalls if self.moment == "uninstall" else self.setups
         if entry.name in self.again and twice > 1:
-            return f"{entry.name} again"
-        return f"{entry.name} reading"
+            rows += 10
+        return f"{entry.name} {rows}"
 
     def attempt(self, argv):
         import runs_smoke
 
         reading = self._reading(self.entries[tuple(argv)])
         if reading == runs_smoke.ABSENT:
-            return 1, b""
+            return 0, b""
         return 0, f"{reading}\n".encode()
 
     def uninstall(self):
@@ -1390,7 +1399,6 @@ def test_the_uninstall_drive_leaves_one_run_active_and_only_then_uninstalls(
 ):
     """Stopping the daemon under a live run is what this phase is for. So the
     drive starts one, and with none running it leaves the host as it is."""
-    import json
 
     import runs_smoke
 
@@ -1479,7 +1487,6 @@ def test_a_unit_readback_names_a_unit_systemctl_can_show():
 def test_the_policy_readback_matches_the_profile_setup_writes():
     """The kernel lists a profile by its name and its mode. romper's own is
     unconfined, so a readback that asks for `enforce` can never hold."""
-    from pathlib import Path
 
     import runs_smoke
 
@@ -1488,7 +1495,7 @@ def test_the_policy_readback_matches_the_profile_setup_writes():
     assert f"profile {name} " in profile and "flags=(unconfined)" in profile
     listed = f"{name} (unconfined)"
     asked = [
-        entry.argv[entry.argv.index("-F") + 1]
+        entry.argv[-2]
         for entry in runs_smoke.GONE + runs_smoke.RESTORED
         if runs_smoke.APPARMOR_POLICIES in entry.argv
     ]
@@ -1584,6 +1591,7 @@ shown("label", lines)
 def _readback_fixture(tmp_path):
     """A store, a run directory, an artifact, a usage ledger, an /etc tree
     and the two ledgers, laid out as the readbacks expect to find them."""
+    import hashlib
     import sqlite3
 
     import runs_smoke
@@ -1594,7 +1602,7 @@ def _readback_fixture(tmp_path):
     layout, runs = _store(tmp_path)
     run_id = "readbackcompleted"
     _create(runs, layout, run_id)
-    digest = "c" * 64
+    digest = hashlib.sha256(b"mp4").hexdigest()
     with sqlite3.connect(layout.database) as conn:
         conn.execute(
             "UPDATE runs SET state = 'completed', revision_sha = ?, tree_sha = ?,"
@@ -1612,6 +1620,22 @@ def _readback_fixture(tmp_path):
             " 'proof.mp4', 'video/mp4', 'complete', 3, ?, ?)",
             (run_id, digest, AT),
         )
+    git = ["git", "--git-dir", str(layout.run_dir(run_id) / "snapshots.git")]
+    subprocess.run([*git, "init", "--quiet", "--bare"], check=True)
+    empty = subprocess.run(
+        [*git, "mktree"], input=b"", capture_output=True, check=True
+    ).stdout.strip()
+    for ref in ("refs/romper/base", "refs/romper/latest"):
+        revision = subprocess.run(
+            [*git, "-c", "user.name=proof", "-c", "user.email=you@example.com"]
+            + ["commit-tree", empty.decode(), "-m", ref],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        subprocess.run([*git, "update-ref", ref, revision], check=True)
+    with sqlite3.connect(layout.database) as conn:
+        conn.execute("UPDATE runs SET revision_sha = ?", (revision,))
     artifacts = layout.run_dir(run_id) / "artifacts"
     artifacts.mkdir(parents=True, exist_ok=True)
     (artifacts / "proof.mp4").write_bytes(b"mp4")
@@ -1685,8 +1709,9 @@ def test_each_store_readback_answers_one_line_against_a_real_store(tmp_path):
     assert answers["settled runs"] == "live 0 unverified 0"
     assert answers["store rows"] == "turns 1 events 2 artifacts 1"
     assert answers["store"].startswith(f"version {SCHEMA_VERSION} runs 1 ")
-    assert answers["completed runs"].startswith("completed runs 1 ")
-    assert answers["usage ledger"] == "events 0 tokens None None None None"
+    assert answers["completed runs"].startswith("completed runs, 1 whole 1 ")
+    assert answers["artifacts"].startswith("artifacts, 1 whole 1 ")
+    assert answers["usage ledger"] == "events 0 tokens 0 0 0 0"
     assert answers["packages"] == "recorded 1 installed 1"
     # The ledger's expected text is the entry's own, so the two cannot drift.
     gone = {entry.name: entry.want for entry in runs_smoke.GONE}
@@ -1734,16 +1759,18 @@ def test_the_secrets_are_counted_and_the_files_the_uninstall_takes_are_not(tmp_p
 
 
 @pytest.mark.parametrize(
-    ("started_at", "snapshot", "said"),
+    ("state", "started_at", "snapshot", "said"),
     [
-        (None, "pending", "live 0 unverified 0"),
-        ("2026-12-25T02:00:00+00:00", "verified", "live 0 unverified 0"),
-        ("2026-12-25T02:00:00+00:00", "pending", "live 0 unverified 1"),
-        ("2026-12-25T02:00:00+00:00", "failed", "live 0 unverified 1"),
+        ("stopped", None, "pending", "live 0 unverified 0"),
+        ("stopped", "2026-12-25T02:00:00+00:00", "verified", "live 0 unverified 0"),
+        ("stopped", "2026-12-25T02:00:00+00:00", "pending", "live 0 unverified 1"),
+        ("stopped", "2026-12-25T02:00:00+00:00", "failed", "live 0 unverified 1"),
+        ("starting", None, "pending", "live 1 unverified 0"),
+        ("stopping", "2026-12-25T02:00:00+00:00", "pending", "live 1 unverified 0"),
     ],
 )
 def test_a_run_stopped_before_it_started_has_no_snapshot_to_verify(
-    tmp_path, started_at, snapshot, said
+    tmp_path, state, started_at, snapshot, said
 ):
     """The drive's own burst stops a run that is still queued. No worker ever
     touched it, so it settles with nothing to snapshot, and it must not read
@@ -1757,8 +1784,8 @@ def test_a_run_stopped_before_it_started_has_no_snapshot_to_verify(
     _create(runs, layout, "readbackstopped")
     with sqlite3.connect(layout.database) as conn:
         conn.execute(
-            "UPDATE runs SET state = 'stopped', started_at = ?, snapshot_status = ?",
-            (started_at, snapshot),
+            "UPDATE runs SET state = ?, started_at = ?, snapshot_status = ?",
+            (state, started_at, snapshot),
         )
 
     done = subprocess.run(
@@ -1809,3 +1836,222 @@ def test_a_readback_that_cannot_ask_answers_nothing(tmp_path):
         )
         assert done.returncode != 0, source
         assert done.stdout == ""
+
+
+def _said_by(source, *args, path=None):
+    """What one readback's own program says, run here."""
+    return subprocess.run(
+        [sys.executable, "-I", "-c", source, *(str(arg) for arg in args)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=None if path is None else {"PATH": f"{path}:/usr/bin:/bin"},
+    )
+
+
+@pytest.mark.parametrize("how", ["refused", "timed out"])
+def test_a_reading_the_host_did_not_answer_is_not_an_absence(how):
+    """A lost connection, a refused sudo and a hung command say nothing about
+    what is on the host. Read as gone, each would pass the uninstall."""
+    import runs_smoke
+
+    class Host:
+        def attempt(self, argv):
+            if how == "timed out":
+                raise subprocess.TimeoutExpired(argv, 180)
+            return 255, b""
+
+    for entry in _entries(runs_smoke):
+        assert runs_smoke.read_back(Host(), entry) == runs_smoke.UNREAD
+        assert entry.want != runs_smoke.UNREAD
+
+
+def test_a_path_is_gone_only_when_the_host_says_so(tmp_path):
+    import runs_smoke
+
+    held = tmp_path / "held"
+    held.write_text("x")
+    held.chmod(0o640)
+    link = tmp_path / "link"
+    link.symlink_to(held)
+
+    there = _said_by(runs_smoke.PATH_MODE, held)
+    assert there.returncode == 0 and there.stdout.startswith("640 ")
+    assert _said_by(runs_smoke.LINK_TARGET, link).stdout.strip() == str(held)
+    for source in (runs_smoke.PATH_MODE, runs_smoke.LINK_TARGET):
+        gone = _said_by(source, tmp_path / "gone")
+        assert (gone.returncode, gone.stdout) == (0, "")
+        # A path that cannot be asked about is neither there nor gone.
+        assert _said_by(source, held / "below-a-file").returncode != 0
+
+
+def test_a_count_of_lines_or_processes_needs_the_thing_it_counts(tmp_path):
+    import runs_smoke
+
+    log = tmp_path / "log"
+    log.write_text("one\ntwo one\n")
+    assert _said_by(runs_smoke.LINES_WITH, "one", log).stdout.strip() == "2"
+    assert _said_by(runs_smoke.LINES_WITH, "three", log).stdout.strip() == "0"
+    assert _said_by(runs_smoke.LINES_WITH, "one", tmp_path / "gone").returncode != 0
+
+    me = pwd.getpwuid(os.getuid()).pw_name
+    assert int(_said_by(runs_smoke.ACCOUNT_PROCESSES, me).stdout) >= 1
+    assert _said_by(runs_smoke.ACCOUNT_PROCESSES, "no-such-account").returncode != 0
+
+
+def _program(tmp_path, name, answers):
+    """A stand-in for one host command: it prints what `answers` names by the
+    command's own words, and fails for every other word."""
+    path = tmp_path / name
+    path.write_text(
+        f"#!{sys.executable}\nimport json, sys\n"
+        f"answers = json.loads({json.dumps(answers)!r})\n"
+        "said = answers.get(' '.join(sys.argv[1:]))\n"
+        "sys.exit(1) if said is None else print(said)\n"
+    )
+    path.chmod(0o700)
+
+
+def test_another_serve_entry_may_not_change_behind_the_same_port(tmp_path):
+    """The operator's own entry has to survive whole. A port that is still
+    published and now leads somewhere else did not survive."""
+    import runs_smoke
+
+    def config(target, *, romper=True):
+        ports = {"443": target} | ({"8445": "unix:/run/romper"} if romper else {})
+        return {
+            "TCP": {port: {"HTTPS": True} for port in ports},
+            "Web": {
+                f"node:{port}": {"Handlers": {"/": {"Proxy": to}}}
+                for port, to in ports.items()
+            },
+        }
+
+    def reading(which, served):
+        _program(tmp_path, "tailscale", {"serve status --json": json.dumps(served)})
+        done = _said_by(runs_smoke.SERVE_PORTS, which, "8443", "8445", path=tmp_path)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+    mine = config("http://127.0.0.1:3000")
+    before = reading("other", mine)
+    assert reading("other", config("http://127.0.0.1:3000", romper=False)) == before
+    assert reading("other", config("http://127.0.0.1:4000")) != before
+    assert "3000" not in before
+    assert reading("romper", mine) == "1 8445"
+    assert reading("romper", {}) == "0"
+    assert reading("other", {}) == reading("other", {"TCP": {}, "Web": {}})
+
+
+def test_the_firewall_is_held_to_its_rules_and_not_to_its_words(tmp_path):
+    """A table that lost a rule and still names its address elsewhere is not
+    the table the setup loaded. Counters, handles and the ports of open
+    displays move by themselves."""
+    import runs_smoke
+
+    def table(*rules, handle=1, displays=()):
+        return {
+            "nftables": [
+                {"metainfo": {}},
+                {"table": {"name": "romper", "handle": handle, "comment": "plan"}},
+                {"set": {"name": "display_ports", "elem": list(displays)}},
+                *(
+                    {"rule": {"handle": handle + n, "expr": rule}}
+                    for n, rule in enumerate(rules)
+                ),
+            ]
+        }
+
+    def reading(loaded):
+        listed = "table inet other\n" + ("table inet romper" if loaded else "")
+        answers = {"list tables": listed}
+        if loaded:
+            answers["-j -s list table inet romper"] = json.dumps(loaded)
+        _program(tmp_path, "nft", answers)
+        done = _said_by(runs_smoke.FIREWALL_RULES, path=tmp_path)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+    accept, reject = [{"accept": None}], [{"match": "100.64.0.0/10"}, {"reject": None}]
+    before = reading(table(accept, reject))
+    assert before.startswith("rules 2 ")
+    assert reading(table(accept, reject, handle=9, displays=[8790])) == before
+    assert reading(table(accept)) != before
+    assert reading(table(reject, accept)) != before
+    assert reading(None) == ""
+
+
+@pytest.mark.parametrize("gone", ["snapshot", "recording"])
+def test_nothing_left_to_lose_is_no_proof_that_it_survived(tmp_path, gone):
+    """A host whose completed runs have no snapshot, or whose recordings have
+    no file, reads the same before and after whatever the uninstall does."""
+    import runs_smoke
+
+    paths = _readback_fixture(tmp_path)
+    source = {
+        "snapshot": runs_smoke.COMPLETED_RUNS,
+        "recording": runs_smoke.ARTIFACT_FILES,
+    }[gone]
+    assert _said_by(source, paths["database"], paths["runs"]).returncode == 0
+
+    [run] = [one for one in Path(paths["runs"]).iterdir() if one.is_dir()]
+    if gone == "snapshot":
+        shutil.rmtree(run / "snapshots.git" / "refs" / "romper")
+    else:
+        (run / "artifacts" / "proof.mp4").write_bytes(b"other")
+
+    assert _said_by(source, paths["database"], paths["runs"]).returncode != 0
+
+
+def test_the_service_must_list_the_runs_the_store_holds(tmp_path):
+    """As many runs is not the same runs."""
+    import runs_smoke
+
+    paths = _readback_fixture(tmp_path)
+
+    def reading(answer):
+        _program(tmp_path, "romper", {"run list --json": answer} if answer else {})
+        return _said_by(
+            runs_smoke.STORE_AND_DAEMON, paths["database"], tmp_path / "romper"
+        )
+
+    same = reading(json.dumps({"runs": [{"run_id": "readbackcompleted"}]}))
+    assert same.stdout.strip() == "store 1 daemon 1 the same runs"
+    other = reading(json.dumps({"runs": [{"run_id": "another"}]}))
+    assert other.stdout.strip() == "store 1 daemon 1 other runs"
+    assert reading(None).returncode != 0
+
+
+def test_a_reading_that_may_grow_with_the_uninstall_may_not_shrink(monkeypatch):
+    """The uninstall settles a run, which adds rows. Rows it lost are lost,
+    and their smaller number is no baseline for the reinstall."""
+    import runs_smoke
+
+    monkeypatch.setenv("reuse_expected", "1")
+    lost = _same_entry(runs_smoke, runs_smoke.STILL)
+    host = FakeUninstallHost(shrinks={lost})
+    report = runs_smoke.Report()
+
+    runs_smoke.uninstall_phase(host, runs_smoke.pre_uninstall(host), report)
+
+    failed = [c.name for c in report.checks if c.verdict is runs_smoke.Verdict.FAIL]
+    assert failed == [f"uninstall {lost}"]
+
+
+def test_the_reinstall_is_held_to_every_unit_ledger_and_serve_entry():
+    """romper is more than its run service, and the setup has to bring all of
+    it back."""
+    import runs_smoke
+
+    back = {entry.name: entry for entry in runs_smoke.RESTORED}
+    units = back["romper units"]
+    assert units.want.split() == ["active"] * 7
+    assert {unit for unit in units.argv if unit.startswith("romper-")} == {
+        f"romper-{one}.service"
+        for one in ("desktop", "firewall", "mcp", "runs", "stream", "tunnel", "web")
+    }
+    for name in ("romper ledgers", "serve entries", "firewall rules"):
+        assert back[name].want == runs_smoke.SAME
+    assert back["romper ledgers"].argv[-3:] == tuple(
+        f"/var/lib/romper/{one}" for one in ("owned", "accounts", "packages")
+    )
