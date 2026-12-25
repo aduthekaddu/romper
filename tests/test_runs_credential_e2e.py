@@ -24,7 +24,8 @@ import pytest
 from test_runs_core_e2e import _romper_executable
 from test_runs_host_layout import _host_root, _mkdir
 
-from romper.runs.credentials import MAX_KEY_LENGTH
+from romper.runs.adapters import AGENT_KEYS
+from romper.runs.credentials import MAX_KEY_LENGTH, credential_file
 
 CLI_TIMEOUT_SECONDS = 30
 HARDEN_TIMEOUT_SECONDS = 20
@@ -895,21 +896,29 @@ def _lib_sh(tmp_path: Path, script: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-@pytest.mark.parametrize("unknown", [None, "secrets/runs/other.json"])
-def test_uninstall_removes_the_run_credential(
+@pytest.mark.parametrize("unknown", [None, "secrets/runs/notes"])
+def test_uninstall_removes_every_run_credential(
     tmp_path: Path, unknown: str | None
 ) -> None:
+    """The store holds one file per agent, a command an operator named
+    included, and a crash can leave the copy it was writing. The uninstall
+    that deletes romper's secrets leaves none of them, and still leaves a file
+    the store never writes."""
     etc = tmp_path / "etc"
-    (etc / "secrets" / RUNS_SECRETS_DIR).mkdir(parents=True)
-    credential = etc / "secrets" / RUNS_SECRETS_DIR / CREDENTIAL_FILE
-    credential.write_text('{"kind": "none", "generation": 1}\n', encoding="utf-8")
+    store = etc / "secrets" / RUNS_SECRETS_DIR
+    store.mkdir(parents=True)
+    agents = [*AGENT_KEYS, "my-agent"]
+    held = [store / credential_file(agent) for agent in agents]
+    held.append(store / ".0123456789abcdef.tmp")
+    for credential in held:
+        credential.write_text('{"kind": "none", "generation": 1}\n', encoding="utf-8")
     if unknown:
         (etc / unknown).write_text("keep\n", encoding="utf-8")
 
     result = _lib_sh(tmp_path, 'own "$ETC" && cleanup_etc')
 
     assert result.returncode == 0, result.stderr
-    assert not credential.exists()
+    assert [path.name for path in held if path.exists()] == []
     if unknown:
         assert (etc / unknown).read_text("utf-8") == "keep\n"
         assert str(etc / unknown) in result.stdout
