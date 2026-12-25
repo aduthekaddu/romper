@@ -1815,10 +1815,12 @@ class FakeUninstallDrive(FakeUninstallHost):
         foreign_at=(),
         agent_after_setup=False,
         slow=False,
+        file="a" * 64,
         **moved,
     ):
         super().__init__(**moved)
         self.slow = slow
+        self.file = file
         self.agent_after_setup = agent_after_setup
         self.order = []
         self.starts = starts
@@ -1864,6 +1866,9 @@ class FakeUninstallDrive(FakeUninstallHost):
             if self.installed:
                 self.live.remove(argv[-1])
             return (0 if self.installed else 127), b""
+        if "sha256sum" in " ".join(argv):
+            self.order.append(argv[-1])
+            return (0, f"{self.file}  -\n".encode()) if self.file else (22, b"")
         self.order.append("read")
         if self.slow:
             self.state["r1"] = "completed"
@@ -1920,6 +1925,8 @@ def uninstall_drive(tmp_path, monkeypatch):
     monkeypatch.setenv("reuse_expected", "1")
     monkeypatch.setattr(runs_smoke, "SETTLE_SECONDS", 0)
     monkeypatch.setattr(runs_smoke.time, "sleep", lambda seconds: None)
+    pins = {"https://example.com/uv": "a" * 64}
+    monkeypatch.setattr(runs_smoke, "pinned_files", lambda: pins)
 
     def drive(host):
         monkeypatch.setattr(runs_smoke, "Rest", host.service)
@@ -1944,6 +1951,7 @@ def test_the_uninstall_drive_leaves_one_run_active_and_only_then_uninstalls(
 
     assert stopped is None and report.passed(), report.text()
     order = host.order
+    assert order.index("https://example.com/uv") < order.index("setup")
     assert order.index("setup") < order.index("create") < order.index("read")
     assert order.index("read") < order.index("uninstall")
     assert (host.uninstalls, host.setups) == (2, 3)
@@ -1960,7 +1968,11 @@ def test_the_uninstall_drive_leaves_one_run_active_and_only_then_uninstalls(
         # whose turns cost money.
         ({"agent_after_setup": True}, "its own worker"),
         ({"fails": ("setup",)}, "setup exited 1"),
-        # The turn holds for 45 seconds, and the readings took longer.
+        # The installed uv is all the first setup asks for. The one after the
+        # uninstall downloads it again, and it is gone or is another file.
+        ({"file": None}, "https://example.com/uv"),
+        ({"file": "b" * 64}, "https://example.com/uv"),
+        # The turn holds for three minutes, and the readings took longer.
         ({"slow": True}, "is not running any more"),
     ],
 )
@@ -1979,6 +1991,49 @@ def test_the_uninstall_drive_takes_nothing_away_when_it_cannot_put_it_back(
     # needs the way back too.
     if host.setups:
         assert "./setup" in capsys.readouterr().err
+
+
+def test_every_file_a_setup_from_nothing_downloads_is_asked_for(tmp_path, monkeypatch):
+    """The installer's own lines and the settings say which, so a download
+    added later is asked for too, and one this host never makes is not."""
+    import runs_smoke
+
+    checkout = runs_smoke.CHECKOUT
+    for name in ("remote", "catalog"):
+        (tmp_path / name).symlink_to(checkout / name)
+    settings = (checkout / "config/romper.example.toml").read_text()
+    settings = re.sub(r"(?m)^install = .*$", 'install = ["claude-code"]', settings)
+    (tmp_path / "romper.toml").write_text(settings)
+    monkeypatch.setattr(runs_smoke, "CHECKOUT", tmp_path)
+
+    files = runs_smoke.pinned_files()
+
+    assert all(re.fullmatch("[0-9a-f]{64}", digest) for digest in files.values())
+    assert not any("$" in url or url.endswith(".deb") for url in files)
+    said = " ".join(files)
+    assert "/uv-x86_64" in said and "claude-code-releases" in said
+    assert "hermes-agent" in said and "openai/codex" not in said
+    scripts = "".join(p.read_text() for p in (checkout / "remote").rglob("*.sh"))
+    # Selkies is a package, which an uninstall leaves.
+    fetched = scripts.count('fetch "https://') - 1
+    assert fetched >= 4 and said.count("https://github.com/") == fetched
+
+
+def test_a_file_is_the_pinned_one_only_by_its_digest(tmp_path):
+    import hashlib
+
+    import runs_smoke
+
+    held = tmp_path / "uv"
+    held.write_bytes(b"uv")
+
+    def said(path):
+        return subprocess.run(
+            [*runs_smoke.fetches(path.as_uri())], capture_output=True, check=False
+        )
+
+    assert said(held).stdout.split()[0].decode() == hashlib.sha256(b"uv").hexdigest()
+    assert said(tmp_path / "gone").returncode != 0
 
 
 def test_the_uninstall_drive_needs_the_saved_expected_file(

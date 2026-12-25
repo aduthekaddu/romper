@@ -195,7 +195,7 @@ def test_runs_recipe_prompts_reach_the_host_as_one_argument(tmp_path):
     commands = re.findall(
         r"ssh \"\$HOST\" (sudo -n romper run (?:create|steer) [^|]*?--json)", script
     )
-    assert len(commands) == 3
+    assert len(commands) == 4
     for command in commands:
         split = f'joined="$(echo {command})"; eval "set -- $joined"; '
         argv = subprocess.run(
@@ -203,42 +203,93 @@ def test_runs_recipe_prompts_reach_the_host_as_one_argument(tmp_path):
             capture_output=True,
             text=True,
             check=True,
-            env={"PATH": os.environ["PATH"], "agent": "claude", "run_id": "r1"},
+            env={"PATH": os.environ["PATH"], "agent": "claude", "run_id": "r1"}
+            | {"gui_agent": "claude", "beside": "77 78"},
         ).stdout.splitlines()
         prompt = argv.index("--prompt") + 1
         assert " " in argv[prompt] and argv[prompt + 1] == "--json", argv
 
 
+def _adapters(tmp_path, state, blocks=1, **answers):
+    """Run step 5 with one ready agent whose run is in `state`, with its two
+    limits cut to a second."""
+    steps = [
+        block
+        for block in shell_blocks(FEATURES / "runs.md")
+        if "within 600" in block or "gui_agent=" in block
+    ]
+    assert len(steps) == 2
+    script = "\n".join(steps[:blocks])
+    for limit in ("within 120 ", "within 600 "):
+        assert limit in script
+        script = script.replace(limit, "within 1 ")
+    listed = {"agent": "claude", "worker": "claude", "status": "ready"}
+    ssh = {
+        "run agents": (0, json.dumps({"agents": [listed]})),
+        "run show": (0, json.dumps({"state": state})),
+        "run create": (0, json.dumps({"run_id": "r1"})),
+    }
+    done, asked = _in_the_session(
+        tmp_path, f"proof={tmp_path}\n{script}", ssh=answers | ssh
+    )
+    return done, [line for line in asked if line.startswith("ssh")]
+
+
+def test_runs_recipe_steers_an_agent_only_once_its_turn_runs(tmp_path):
+    """A queued run refuses a steer, and a turn spent on that proves nothing."""
+    done, asked = _adapters(tmp_path, "completed")
+
+    assert done.returncode == 0 and "FAIL" not in done.stdout, done.stderr
+    [created], [steered] = (
+        [n for n, line in enumerate(asked) if f"run {word} " in line]
+        for word in ("create", "steer")
+    )
+    assert any("run show r1" in line for line in asked[created:steered])
+    assert "'Also add a second line.'" in asked[steered]
+
+
 def test_runs_recipe_waits_for_an_agent_only_so_long(tmp_path):
     """An agent that never settles must not hold the host session open. One
     deadline holds for all the questions together, and each ends on its own."""
-    script = runs_recipe()
-    wait = re.search(r"^ *ended=no(?:.*\n)*?^ *fi\n", script, re.MULTILINE)
-    settled = re.search(r"^ *settled=.*\n", script, re.MULTILINE)
-    assert wait is not None and "+ 600" in wait[0] and settled is not None
-    assert re.search(r"timeout \d+ ssh [^\n]*run show", wait[0])
-    waits = settled[0] + "agent=claude run_id=r1\n" + wait[0].replace("+ 600", "+ 1")
+    assert re.search(r"timeout \d+ ssh [^\n]*run show", runs_recipe())
 
-    def shown(state):
-        said = {"run show": (0, json.dumps({"state": state}))}
-        return _in_the_session(tmp_path, waits, ssh=said)
+    done, asked = _adapters(tmp_path, "running")
 
-    done, asked = shown("completed")
-    assert done.returncode == 0 and "FAIL" not in done.stdout, done.stderr
-    assert len(asked) == 1
-    done, asked = shown("running")
     assert done.returncode == 0 and "FAIL runs.adapters claude" in done.stdout
-    assert "run stop r1" in asked[-1]
+    assert any("run stop r1" in line for line in asked)
 
 
-def test_runs_recipe_shows_a_real_agent_its_own_screen():
+@pytest.mark.parametrize("sockets", ["X77\nX78", "X77"])
+def test_runs_recipe_shows_a_real_agent_its_own_screen(tmp_path, sockets):
     """The host proof's fixture has no way to look at a display, so its row
-    stays BLOCKED and this run answers it."""
-    [asks] = re.findall(r"run create [^|]*--gui[^|]*--json", runs_recipe())
+    stays BLOCKED and this run answers it. The desktop's display and another
+    run's are both up beside it, and neither may answer."""
+    done, asked = _adapters(
+        tmp_path,
+        "running",
+        blocks=2,
+        **{
+            "sudo -n ls /tmp/.X11-unix": (0, sockets),
+            "--repo gate": (0, json.dumps({"run_id": "held"})),
+            "--repo scratch --agent claude --gui": (0, json.dumps({"run_id": "seen"})),
+            "run show seen": (0, json.dumps({"state": "completed"})),
+        },
+    )
 
-    assert "xdpyinfo" in asks and "/tmp/.X11-unix" in asks
-    # The desktop's own display runs beside it, and must not answer.
-    assert "xdpyinfo -display :77" in asks
+    asks = [n for n, line in enumerate(asked) if "--agent claude --gui" in line]
+    if sockets == "X77":
+        assert done.returncode != 0 and not asks
+        return
+    assert done.returncode == 0, done.stderr
+    [ask] = asks
+    assert "for n in 77 78; do xdpyinfo -display :$n" in asked[ask]
+    assert "xdpyinfo -display $DISPLAY" in asked[ask]
+    assert any("--repo gate" in line and "--gui" in line for line in asked[:ask])
+    # The other run is up until the agent has looked, and is then stopped.
+    [ended] = [n for n, line in enumerate(asked) if "run show seen" in line]
+    [stopped] = [n for n, line in enumerate(asked) if "run stop held" in line]
+    assert ask < ended < stopped
+    assert any("run show held" in line for line in asked[ended:stopped])
 
 
 def _in_the_session(tmp_path, script, **answers):
@@ -302,26 +353,6 @@ def test_runs_recipe_deploys_only_on_a_host_with_no_active_run(tmp_path, active)
         assert [line.split("--state ")[1].split()[0] for line in asked[1:]] == [*states]
 
 
-@pytest.mark.parametrize(
-    "silent", [None, "//pypi.org/", "/uv/releases/download/", "//x.ai/cli/"]
-)
-def test_runs_recipe_uninstalls_only_when_every_file_it_needs_is_there(
-    tmp_path, silent
-):
-    """The setup that brings romper back downloads each of them again. A
-    server that answers may still have dropped the file."""
-    script = runs_recipe()
-    check = re.search(r"^ *files=(?:.*\n)*? *test -z .*\n", script, re.MULTILINE)
-    assert check is not None and check.end() < script.index(RUNS_UNINSTALL)
-
-    refused = {silent: (22, "")} if silent else {}
-    done, asked = _in_the_session(tmp_path, check[0], ssh=refused)
-
-    assert (done.returncode == 0) is (silent is None), done.stderr
-    assert len(asked) > 5 and not any("$" in one for one in asked), asked
-    assert silent is None or silent in done.stdout + done.stderr
-
-
 @pytest.mark.parametrize("ends", ["true", "false", "exit 7", "host gone"])
 def test_runs_recipe_revokes_its_tokens_however_the_session_ends(tmp_path, ends):
     """`finish` only compares. A token left behind still opens the service."""
@@ -332,6 +363,8 @@ def test_runs_recipe_revokes_its_tokens_however_the_session_ends(tmp_path, ends)
     made = re.search(r"3<<'TOKENS'\n((?:.*\n)*?) *TOKENS\n", script)
     assert cleanup is not None and made is not None
     assert cleanup.end() < made.start()
+    # One that hangs would keep every line after it from running.
+    assert len(re.findall(r"\bssh ", cleanup[0])) == cleanup[0].count("timeout 60 ssh ")
 
     finish = 'finish() { echo "finish $?"; }\n'
     # With the host out of reach nothing is revoked, and the session says so.

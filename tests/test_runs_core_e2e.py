@@ -4070,7 +4070,8 @@ def test_list_filters_by_repo_and_state_together(
     }
     for args, run_ids in expected_run_ids.items():
         assert _list_json(runs_env, *args) == {
-            "runs": [entries[run_id] for run_id in run_ids]
+            "runs": [entries[run_id] for run_id in run_ids],
+            "has_more": False,
         }, args
 
 
