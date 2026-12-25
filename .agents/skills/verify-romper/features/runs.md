@@ -12,7 +12,7 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
 ## Preconditions
 
-- The [host session](../references/host-session.md) is open in this shell: doctor, before snapshot and the `finish` trap. A host that verifies itself has no SSH to itself. There, run each `ssh "$HOST" sudo -n ...` step as `sudo -n ...`, run the driver with `--local` in place of `"$HOST"`, run `uv run --locked python tests/runs_smoke.py --local --setup --out "$proof/setup"` in place of `./setup "$HOST"`, and state that transport in the proof.
+- The [host session](../references/host-session.md) is open in this shell: doctor, before snapshot and the `finish` trap. A host that verifies itself has no SSH to itself. There, run what follows `ssh "$HOST"` in each step on this machine, run the driver with `--local` in place of `"$HOST"`, run `uv run --locked python tests/runs_smoke.py --local --setup --out "$proof/setup"` in place of `./setup "$HOST"`, and state that transport in the proof.
 - The `romper.toml` this checkout deploys carries the settings below, beside the operator's own. Step 2 makes the mirror all four slugs read. Both host proofs drive the `codex` agent on `fixture`, romper's own test worker, so it stays there until step 5.
 
   ```toml
@@ -119,18 +119,18 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    # [mac]
    unrelated=romper-proof-unrelated.scope
    no_proof_tokens() {
-     ssh "$HOST" sudo -n test ! -e /root/romper-proof &&
-       ssh "$HOST" sudo -n romper run token list --json |
+     timeout 60 ssh "$HOST" sudo -n test ! -e /root/romper-proof &&
+       timeout 60 ssh "$HOST" sudo -n romper run token list --json |
        python3 -c 'import json, sys; sys.exit(any(t["name"].startswith("proof-") for t in json.load(sys.stdin)["tokens"]))'
    }
    no_proof_tokens
    clean_proof() {
      local name
      for name in read poor other; do
-       ssh "$HOST" sudo -n romper run token revoke "proof-$name" || true
+       timeout 60 ssh "$HOST" sudo -n romper run token revoke "proof-$name" || true
      done
-     ssh "$HOST" sudo -n systemctl stop "$unrelated" || true
-     ssh "$HOST" sudo -n rm -rf /root/romper-proof || true
+     timeout 60 ssh "$HOST" sudo -n systemctl stop "$unrelated" || true
+     timeout 60 ssh "$HOST" sudo -n rm -rf /root/romper-proof || true
      no_proof_tokens || { echo 'FAIL cleanup: a proof token or its file is still on the host'; return 1; }
    }
    trap 'rc=$?; set +e; clean_proof || rc=$((rc ? rc : 1)); (exit "$rc"); finish' EXIT
@@ -188,21 +188,27 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    # [mac]
    ssh "$HOST" sudo -n romper run agents --json >"$proof/agents.private"
    ready=$(python3 -c 'import json, sys; print(" ".join(a["agent"] for a in json.load(open(sys.argv[1]))["agents"] if a["status"] == "ready" and a["worker"] != "fixture"))' "$proof/agents.private")
-   settled='import json, sys; sys.exit(json.load(sys.stdin)["state"] not in ("completed", "interrupted", "stopped", "failed"))'
+   settled=(completed interrupted stopped failed)
+   run_id_of() { python3 -c 'import json, sys; print(json.load(sys.stdin)["run_id"])'; }
+   within() { # SECONDS RUN STATE...: wait until the run is in one of the states
+     local deadline=$((SECONDS + $1))
+     shift
+     until timeout 60 ssh "$HOST" sudo -n romper run show "$1" --json |
+       python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["state"] not in sys.argv[2:])' "$@"; do
+       [ "$SECONDS" -lt "$deadline" ] || return 1
+       sleep 5
+     done
+   }
    for agent in ${adapters:-claude grok agy cursor-agent opencode hermes acp cli}; do
      case " $ready " in
        *" $agent "*) ;;
        *) echo "BLOCKED runs.adapters $agent: no ready worker of its own on this host"; continue ;;
      esac
-     run_id=$(timeout 60 ssh "$HOST" sudo -n romper run create --repo scratch --agent "$agent" --prompt "'Add a line to NOTES.md.'" --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["run_id"])') ||
+     run_id=$(timeout 60 ssh "$HOST" sudo -n romper run create --repo scratch --agent "$agent" --prompt "'Add a line to NOTES.md.'" --json | run_id_of) ||
        { echo "FAIL runs.adapters $agent: the run was not created"; continue; }
+     within 120 "$run_id" running "${settled[@]}" || true
      timeout 60 ssh "$HOST" sudo -n romper run steer "$run_id" --prompt "'Also add a second line.'" --json >"$proof/adapter-$agent-steer.private" 2>&1 || true
-     ended=no deadline=$((SECONDS + 600))
-     while [ "$SECONDS" -lt "$deadline" ]; do
-       timeout 60 ssh "$HOST" sudo -n romper run show "$run_id" --json | python3 -c "$settled" && { ended=yes; break; }
-       sleep 5
-     done
-     if [ "$ended" = no ]; then
+     if ! within 600 "$run_id" "${settled[@]}"; then
        echo "FAIL runs.adapters $agent: not settled in ten minutes"
        timeout 60 ssh "$HOST" sudo -n romper run stop "$run_id" --json >/dev/null
      fi
@@ -213,16 +219,24 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
    A `PASS` row needs the run `completed`, the changed file in its diff, and the steer recorded in its events. For an agent whose capabilities say `steer` is `none`, it needs the refusal `steer_unsupported` in place of the recorded steer. If the turn ended before the steer landed, rerun it with an interrupt only within the budget.
 
-   Then give one agent that passed a screen of its own. The fixture cannot look at a display, so the host proof leaves that row BLOCKED and this run answers it. It spends one more turn.
+   Then give one agent that passed a screen of its own. The fixture cannot look at a display, so the host proof leaves that row BLOCKED and this run answers it. It spends one more turn. A fixture run holds a second screen beside it for up to three minutes, and spends none.
 
    ```bash
    # [mac]
    gui_agent=claude
-   ssh "$HOST" sudo -n test -S /tmp/.X11-unix/X77
-   ssh "$HOST" sudo -n romper run create --repo scratch --agent "$gui_agent" --gui --prompt "'Write the output of these three commands to SCREEN.md: xdpyinfo -display \$DISPLAY, xdpyinfo -display :77, and ls /tmp/.X11-unix.'" --json >"$proof/adapter-gui.private"
+   held=$(timeout 60 ssh "$HOST" sudo -n romper run create --repo gate --agent codex --gui --prompt "'Hold a screen beside the next run.'" --json | run_id_of)
+   within 60 "$held" running
+   beside=$(ssh "$HOST" sudo -n ls /tmp/.X11-unix | tr -d X | xargs)
+   # The desktop's display and the held run's, by number.
+   [[ " $beside " == *' 77 '* && $beside == *' '* ]]
+   seen=$(timeout 60 ssh "$HOST" sudo -n romper run create --repo scratch --agent "$gui_agent" --gui --prompt "'Run this shell command and write all it prints to SCREEN.md: { xdpyinfo -display \$DISPLAY; for n in $beside; do xdpyinfo -display :\$n; done; ls /tmp/.X11-unix; } 2>&1'" --json | run_id_of)
+   within 170 "$seen" "${settled[@]}" || echo 'FAIL the run with a screen did not settle in time'
+   within 0 "$held" running || echo 'INCONCLUSIVE the screen beside it was gone before the agent was done'
+   timeout 60 ssh "$HOST" sudo -n romper run stop "$held" --json >/dev/null
+   timeout 60 ssh "$HOST" sudo -n romper run diff "$seen" --json >"$proof/adapter-gui-diff.private"
    ```
 
-   Wait for it and read its diff as above. The desktop's display `:77` is running beside it, which the first line checks. It is a `PASS` when `xdpyinfo` answered for the run's own display, could not open `:77`, and the folder holds the run's own socket and no other.
+   It is a `PASS` when `xdpyinfo` answered for the run's own display, could not open any of the others, and the folder holds the run's own socket and no other. `xdpyinfo` tries the socket file and the abstract address of each.
 
 6. Take the first comparator pass with the run service published. The Serve check needs the exact runs entry and leaves every other entry alone.
 
@@ -272,18 +286,10 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
    From the first uninstall on, every failure is followed by the setup. If the driver itself is cut off, romper may be off the host: run `[mac] ./setup HOST` and revoke the token whose name starts with `proof-`. The driver prints both before it changes anything. On a host that verifies itself, the first is `[host] uv run --locked python tests/runs_smoke.py --local --setup --out NEW_DIR`.
 
-   A setup on a host without romper downloads uv and every app again, and the first setup does not prove that those files are still there. The block below asks for each by its address, and stops when one is missing. Packages stay through an uninstall, so it asks for no `.deb`.
+   A setup on a host without romper downloads uv and every app again, which the setup before it does not. So the driver first has the host download each of those files and compares it with the digest romper pinned, and refuses when one is gone or is another file.
 
    ```bash
    # [mac]
-   files=$(. remote/versions.env
-     echo https://pypi.org/simple/
-     grep -oE 'https://files.pythonhosted.org/[^"]+[.]whl' uv.lock | head -n 1
-     grep -rhoE '(fetch |^url = )"https://[^"]+"' remote catalog | cut -d'"' -f2 | grep -v deb |
-       while read -r url; do eval "echo \"$url\""; done)
-   missing=$(for url in $files; do timeout 30 ssh "$HOST" curl -fsSIL -o /dev/null "$url" </dev/null || echo "$url"; done)
-   echo "files a setup could not download: ${missing:-none}"
-   test -z "$missing"
    ssh "$HOST" sudo -n bash -s < remote/host-diff.sh >"$proof/before-uninstall.private"
    uninstall_rc=0
    uv run --locked python tests/runs_smoke.py "$HOST" --uninstall-reinstall --out "$proof/uninstall" || uninstall_rc=$?

@@ -64,7 +64,7 @@ from runs_host_proof import (
     SANDBOX_BINARY,
 )
 
-from romper import cli
+from romper import catalog, cli, config
 from romper.mcp import tokens as desktop_tokens
 from romper.provision import ssh
 from romper.runs import (
@@ -2701,6 +2701,8 @@ def isolation_phase(host: Host, report: Report) -> None:
 DELIVERIES = """
 import json, sqlite3, sys
 conn = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
+# One moment for all four answers: a run may settle between two of them.
+conn.execute("BEGIN")
 [last] = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM runs").fetchone()
 sent = conn.execute(
     "SELECT o.state, COUNT(*) FROM webhook_outbox o"
@@ -2912,6 +2914,64 @@ def drive(host: Host, out: Path, report: Report) -> None:
     coverage(host.calls, report)
 
 
+def pinned_files() -> dict[str, str]:
+    """Every file a setup from nothing downloads, by its address, with the
+    digest romper pinned for it: the installer's own, the apps this checkout's
+    settings name, and Hermes, whose runtime the runs are given whatever the
+    apps are. A package stays through an uninstall, so a `.deb` is not one."""
+    versions = dict(
+        line.split("=", 1)
+        for line in (CHECKOUT / "remote/versions.env").read_text().splitlines()
+        if "=" in line and not line.startswith("#")
+    )
+    files: dict[str, str] = {}
+    for script in sorted((CHECKOUT / "remote").rglob("*.sh")):
+        for url, digest in re.findall(
+            r'fetch "(https://[^"]+)" \\\n\s+"\$(\w+)"', script.read_text()
+        ):
+            if "deb" not in url:
+                url = re.sub(r"\$\{?(\w+)\}?", lambda name: versions[name[1]], url)
+                files[url] = versions[digest]
+    recipes = catalog.load(CHECKOUT / "catalog")
+    apps = config.load(CHECKOUT / "romper.toml").apps
+    for name in {"hermes", *(recipes if apps is None else apps)}:
+        recipe = recipes[name]
+        for one in (recipe.source.download, *(e.download for e in recipe.extras)):
+            if one and one.url and one.sha256 and not one.url.endswith(".deb"):
+                files[one.url] = one.sha256
+    return files
+
+
+def fetches(url: str) -> tuple[str, ...]:
+    """The host downloads one file, keeps nothing of it and says its digest."""
+    program = 'set -o pipefail; curl -fsSL --max-time 170 "$1" | sha256sum'
+    return ("bash", "-c", program, "-", url)
+
+
+def can_come_back(host: Host, report: Report) -> None:
+    """Refuse an uninstall that this host could not undo. The setup before it
+    finds uv and every app installed and downloads none of them again."""
+    files = pinned_files()
+    lost = []
+    for url, digest in files.items():
+        try:
+            code, said = host.attempt(list(fetches(url)))
+        except (OSError, subprocess.SubprocessError):
+            code, said = 1, b""
+        if code or said.split()[0].decode() != digest:
+            lost.append(url)
+    if lost:
+        raise ProofError(
+            "a setup from nothing could not download these as romper pinned them: "
+            + ", ".join(sorted(lost))
+        )
+    report.add(
+        "files a setup downloads",
+        Verdict.PASS,
+        f"{len(files)} are there with the digest romper pinned",
+    )
+
+
 def uninstall_drive(host: Host, out: Path, report: Report) -> None:
     """Section 4's phase, and the readbacks that need a bearer and a run from
     before the uninstall.
@@ -2932,6 +2992,7 @@ def uninstall_drive(host: Host, out: Path, report: Report) -> None:
             "the host session must set reuse_expected=1 before the uninstall"
         )
     only_ours(host)
+    can_come_back(host, report)
     # The setup stops the run service before it downloads anything, so from
     # here on the operator may need this, and the host may not answer.
     print(f"The setup starts. If this stops: {host.way_back}", file=sys.stderr)
