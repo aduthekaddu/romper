@@ -40,6 +40,8 @@ CREDENTIAL_FILE = "codex.json"
 # No vendor prefix, so no secret scanner reads it as a real key.
 SYNTHETIC_KEY = "SYNTHETIC-RUN-CREDENTIAL-0123456789"
 OTHER_KEY = "SYNTHETIC-RUN-CREDENTIAL-second-value"
+# What a terminal puts around a paste when a program asked it to.
+PASTE_BEGINS, PASTE_ENDS = "\x1b[200~", "\x1b[201~"
 # Every path a refused host command could reach outside a temporary root.
 HOST_PATHS = (
     Path("/etc/romper"),
@@ -338,7 +340,12 @@ def test_a_credential_outlives_its_agents_table_and_can_still_be_cleared(
 
 
 def _type_credential(
-    root: Path, *args: str, typed: str, end: str = "\n", later: str = ""
+    root: Path,
+    *args: str,
+    typed: str,
+    end: str = "\n",
+    later: str = "",
+    pause: float = 0.05,
 ) -> tuple[subprocess.CompletedProcess[str], bytes, bool]:
     """The command at a terminal, with this line typed once its prompt shows,
     and the rest of a paste a moment later. Answers its result, what the
@@ -370,7 +377,7 @@ def _type_credential(
                 except BlockingIOError:
                     time.sleep(0.01)
             if later:
-                time.sleep(0.05)
+                time.sleep(pause)
                 os.write(master, later.encode())
             stdout, stderr = proc.communicate()
             watchdog.cancel()
@@ -549,6 +556,66 @@ def test_the_rest_of_a_refused_paste_never_reaches_the_shell(
     assert _payload(refused)["error"] == "invalid_credential"
     assert SYNTHETIC_KEY.encode() not in echoed
     assert restored
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_a_paste_the_terminal_marks_is_read_to_its_end_however_long_it_stalls(
+    tmp_path: Path, agent: str
+) -> None:
+    """No quiet moment is long enough for every connection. A terminal that is
+    asked to marks where a paste begins and ends (3E-TT-8)."""
+    root = _claude_account_root(tmp_path)
+
+    refused, echoed, restored = _type_credential(
+        root,
+        *("set", agent, "--json"),
+        typed=f'{PASTE_BEGINS}"name": "example",',
+        later=f'"token": "{SYNTHETIC_KEY}"\n}}\n{PASTE_ENDS}',
+        pause=1.5,
+    )
+
+    assert _payload(refused)["error"] == "invalid_credential"
+    assert SYNTHETIC_KEY.encode() not in echoed
+    assert restored
+
+
+def test_a_marked_paste_is_stored_without_its_marks(tmp_path: Path) -> None:
+    root = _claude_account_root(tmp_path)
+    login = {"token": SYNTHETIC_KEY}
+    pasted = json.dumps(login, indent=2)
+
+    stored, _echoed, restored = _type_credential(
+        root, "set", "claude", "--json", typed=f"{PASTE_BEGINS}{pasted}{PASTE_ENDS}"
+    )
+
+    assert _payload(stored) == {"agent": "claude", "credential": "account"}
+    [path] = _secrets_dir(root).glob("claude*")
+    assert json.loads(path.read_text("utf-8"))["auth"] == login
+    assert restored
+
+
+@pytest.mark.parametrize(
+    ("typed", "later"),
+    [
+        pytest.param("first-part\nsecond-part", "", id="at-once"),
+        pytest.param("first-part", "second-part\n", id="late"),
+        pytest.param(
+            f"{PASTE_BEGINS}first-part\nsecond-part{PASTE_ENDS}", "", id="marked"
+        ),
+    ],
+)
+def test_a_key_pasted_on_two_lines_is_refused_whole(
+    tmp_path: Path, typed: str, later: str
+) -> None:
+    """Its first line took the place of the stored key (3E-TT-10)."""
+    root = _credential_root(tmp_path)
+
+    refused, _echoed, _restored = _type_credential(
+        root, "set", "codex", "--json", typed=typed, later=later
+    )
+
+    assert _payload(refused)["error"] == "invalid_credential"
+    assert not list(_secrets_dir(root).glob("codex*"))
 
 
 @pytest.mark.parametrize("typed", ['{"token": "right",}', "no object", '"quoted"'])
