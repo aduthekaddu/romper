@@ -600,6 +600,21 @@ def test_concurrency_phase_reads_the_limit_from_the_host_config_not_a_constant(
     assert report.checks and report.passed(), report.text()
 
 
+def test_a_burst_with_nothing_running_isolates_nothing(monkeypatch):
+    import runs_smoke
+
+    monkeypatch.setattr(runs_smoke, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(runs_smoke.time, "sleep", lambda seconds: None)
+    service = FakeLimitedService(0, "agent_limit")
+    host = FakeHost({"max_concurrent": 2, "agent_max_concurrent": 2})
+    report = runs_smoke.Report()
+
+    runs_smoke.concurrency_phase(service, service.by_command(), host, report)
+
+    said = {check.name: check.verdict.value for check in report.checks}
+    assert said == {"concurrency burst": "FAIL", "concurrency isolation": "FAIL"}
+
+
 @pytest.mark.parametrize("phase", ["concurrency", "restart"])
 def test_a_host_that_runs_one_at_a_time_proves_nothing_about_two(phase):
     """Both phases need two runs side by side. The default is one per agent,
@@ -906,7 +921,9 @@ def test_the_isolation_phase_compares_the_plan_with_the_loaded_firewall(
 @pytest.mark.parametrize(
     ("status", "sent", "verdict"),
     [
-        ({}, {"delivered": 2}, "PASS"),
+        ({}, {"delivered": 3}, "PASS"),
+        # The last event of a run is swept later than its first ones.
+        ({}, {"delivered": 2}, "FAIL"),
         ({}, {"delivered": 2, "failed": 1}, "FAIL"),
         ({}, {"delivered": 2, "pending": 1}, "FAIL"),
         ({}, {}, "FAIL"),
@@ -925,9 +942,14 @@ def test_the_webhook_phase_needs_a_receiver_and_then_a_delivery(
     monkeypatch.setattr(runs_smoke, "SETTLE_SECONDS", 0)
     monkeypatch.setattr(runs_smoke.time, "sleep", lambda seconds: None)
     host = CommandHost(
-        {"run webhook status": {"configured": True, "signed": True} | status}
+        {
+            "run webhook status": {"configured": True, "signed": True}
+            | {"events": ["run.finished"]}
+            | status
+        }
     )
-    host.python = lambda source, *args: json.dumps({"last": 9, "sent": sent}).encode()
+    said = {"last": 9, "sent": sent, "due": 3}
+    host.python = lambda source, *args: json.dumps(said).encode()
     report = runs_smoke.Report()
 
     runs_smoke.webhook_phase(host, 7, report)
@@ -953,18 +975,18 @@ def test_only_deliveries_of_the_drives_own_runs_are_counted(tmp_path):
             )
 
     def read(last):
-        done = _said_by(runs_smoke.DELIVERIES, layout.database, last)
+        done = _said_by(runs_smoke.DELIVERIES, layout.database, last, "run.queued")
         assert done.returncode == 0, done.stderr
         return json.loads(done.stdout)
 
-    assert read(0) == {"last": 0, "sent": {}}
+    assert read(0) == {"last": 0, "sent": {}, "due": 0}
     _create(runs, layout, "older")
     start = read(0)["last"]
     deliver("older", "delivered")
-    assert read(start) == {"last": start, "sent": {}}
+    assert read(start) == {"last": start, "sent": {}, "due": 0}
     _create(runs, layout, "ours")
     deliver("ours", "delivered")
-    assert read(start) == {"last": start + 1, "sent": {"delivered": 1}}
+    assert read(start) == {"last": start + 1, "sent": {"delivered": 1}, "due": 1}
 
 
 @pytest.mark.parametrize(
@@ -1015,6 +1037,29 @@ def test_a_replay_that_gets_no_answer_leaves_no_run_behind():
         runs_smoke.idempotency_phase(Service(), runs_smoke.Report())
 
     assert asked == ["create", "create", "stop"]
+
+
+@pytest.mark.parametrize("target", [None, "HOST"])
+def test_the_way_back_is_a_command_that_works_on_that_host(
+    tmp_path, monkeypatch, target
+):
+    """A host that verifies itself has no SSH to itself, so `./setup` cannot
+    bring romper back there. The drive's own setup can, and does only that."""
+    import runs_smoke
+
+    way = runs_smoke.Host(target, evidence=tmp_path).way_back
+    if target:
+        assert "./setup HOST" in way
+        return
+    [command] = re.findall(r"`uv run --locked python (.*?) --out", way)
+    ran = []
+    monkeypatch.setattr(runs_smoke.Host, "setup", lambda self: ran.append(1) or "ok")
+    monkeypatch.setattr(runs_smoke, "drive", lambda *args: pytest.fail("drove"))
+    out = str(tmp_path / "back")
+    monkeypatch.setattr(sys, "argv", [*command.split(), "--out", out])
+
+    assert runs_smoke.main() == 0
+    assert ran == [1]
 
 
 def test_each_drive_writes_into_a_directory_of_its_own(tmp_path, monkeypatch, capsys):
@@ -1375,8 +1420,7 @@ class FakeUninstallHost:
     data says.
 
     A readback two entries share is answered from the state the host is in,
-    as the host itself would answer it. Setup publishes the run service again
-    and not the desktop's MCP service, which takes a command of its own.
+    as the host itself would answer it.
     `fails` names the commands that fail: `uninstall`, `second uninstall`,
     `setup` or `second setup`.
     """
@@ -1390,7 +1434,6 @@ class FakeUninstallHost:
         again=(),
         wrong=(),
         fails=(),
-        absent=(),
         moment="uninstall",
     ):
         import runs_smoke
@@ -1405,9 +1448,7 @@ class FakeUninstallHost:
         self.installed = True
         self.uninstalls = 0
         self.setups = 0
-        self.published = 0
         self.fails = set(fails)
-        self.absent = set(absent)
         self.usage = None
         self.way_back = "run ./setup HOST"
         self.entries = {}
@@ -1422,16 +1463,12 @@ class FakeUninstallHost:
             return groups["GONE"].want
         entry = groups.get("KEPT") or groups.get("RESTORED")
         if entry is None:
-            gone = groups["GONE"].name in self.absent
-            return runs_smoke.ABSENT if gone else "present"
-        if entry.name == "serve entries":
-            again = self.published or not self.uninstalls
-            return "2 8443 8445" if again else "1 8445"
+            return "present"
         if "KEPT" not in groups and not self.installed:
             return runs_smoke.ABSENT
         if entry.want not in (runs_smoke.SAME, runs_smoke.STILL):
             return "another reading" if entry.name in self.wrong else entry.want
-        if entry.name == "usage ledger" and self.usage:
+        if entry.name == "run usage" and self.usage:
             return self.usage
         rows = 3
         if entry.name in self.breaks and self.uninstalls:
@@ -1448,9 +1485,6 @@ class FakeUninstallHost:
     def attempt(self, argv):
         import runs_smoke
 
-        if argv[-2:] == ["mcp", "publish"]:
-            self.published += 1
-            return 0, b""
         reading = self._reading(self.entries[tuple(argv)])
         if reading == runs_smoke.ABSENT:
             return 0, b""
@@ -1744,8 +1778,17 @@ class FakeUninstallDrive(FakeUninstallHost):
     """The host and the service of one `--uninstall-reinstall` drive, which
     write down what they were asked, in order."""
 
-    def __init__(self, *, starts=True, foreign_at=(), agent_after_setup=False, **moved):
+    def __init__(
+        self,
+        *,
+        starts=True,
+        foreign_at=(),
+        agent_after_setup=False,
+        slow=False,
+        **moved,
+    ):
         super().__init__(**moved)
+        self.slow = slow
         self.agent_after_setup = agent_after_setup
         self.order = []
         self.starts = starts
@@ -1792,6 +1835,8 @@ class FakeUninstallDrive(FakeUninstallHost):
                 self.live.remove(argv[-1])
             return (0 if self.installed else 127), b""
         self.order.append("read")
+        if self.slow:
+            self.state["r1"] = "completed"
         return super().attempt(argv)
 
     def uninstall(self):
@@ -1871,11 +1916,7 @@ def test_the_uninstall_drive_leaves_one_run_active_and_only_then_uninstalls(
     order = host.order
     assert order.index("setup") < order.index("create") < order.index("read")
     assert order.index("read") < order.index("uninstall")
-    assert (host.uninstalls, host.setups, host.published) == (2, 3, 1)
-
-    unpublished = FakeUninstallDrive(absent={"mcp serve record"})
-    uninstall_drive(unpublished)
-    assert unpublished.published == 0
+    assert (host.uninstalls, host.setups) == (2, 3)
     assert order[-1] == "stop" and host.live == []
 
 
@@ -1889,10 +1930,12 @@ def test_the_uninstall_drive_leaves_one_run_active_and_only_then_uninstalls(
         # whose turns cost money.
         ({"agent_after_setup": True}, "its own worker"),
         ({"fails": ("setup",)}, "setup exited 1"),
+        # The turn holds for 45 seconds, and the readings took longer.
+        ({"slow": True}, "is not running any more"),
     ],
 )
 def test_the_uninstall_drive_takes_nothing_away_when_it_cannot_put_it_back(
-    uninstall_drive, host, reason
+    uninstall_drive, capsys, host, reason
 ):
     """With no run of its own to interrupt, with a run of another client, and
     with a setup that fails on this host today, the host stays as it is."""
@@ -1902,6 +1945,10 @@ def test_the_uninstall_drive_takes_nothing_away_when_it_cannot_put_it_back(
 
     assert reason in stopped
     assert host.uninstalls == 0 and host.live == []
+    # The setup stops the run service before it replaces it, so one that fails
+    # needs the way back too.
+    if host.setups:
+        assert "./setup" in capsys.readouterr().err
 
 
 def test_the_uninstall_drive_needs_the_saved_expected_file(
@@ -2325,8 +2372,10 @@ def test_a_readback_that_cannot_ask_answers_nothing(tmp_path):
     import runs_smoke
 
     missing = tmp_path / "no-such-command"
+    settings = tmp_path / "romper.toml"
+    settings.write_text("")
     for source, args in (
-        (runs_smoke.SERVE_PORTS, ["romper", "8445"]),
+        (runs_smoke.SERVE_PORTS, ["romper", str(settings)]),
         (runs_smoke.FIREWALL_TABLE, ["8786"]),
         (runs_smoke.STORE_AND_LIST, [str(tmp_path / "none.sqlite3"), str(missing)]),
     ):
@@ -2415,6 +2464,29 @@ def _program(tmp_path, name, answers):
     path.chmod(0o700)
 
 
+def test_the_drive_calls_the_port_the_host_publishes_runs_at(tmp_path):
+    import runs_smoke
+
+    settings = tmp_path / "romper.toml"
+    example = Path(runs_smoke.CHECKOUT, "config/romper.example.toml").read_text()
+    settings.write_text(example.replace("runs_https = 8445", "runs_https = 9000"))
+    answer = json.dumps({"Self": {"DNSName": "node."}, "BackendState": "Running"})
+    _program(tmp_path, "tailscale", {"status --json": answer})
+    here = "import pathlib, romper.provision.host as h; "
+    here += f"h.SETTINGS = pathlib.Path({str(settings)!r})\n"
+
+    done = subprocess.run(
+        [sys.executable, "-c", here + textwrap.dedent(runs_smoke.URL)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == {"url": "https://node:9000"}
+
+
 def test_another_serve_entry_may_not_change_behind_the_same_port(tmp_path):
     """The operator's own entry has to survive whole. A port that is still
     published and now leads somewhere else did not survive."""
@@ -2432,16 +2504,21 @@ def test_another_serve_entry_may_not_change_behind_the_same_port(tmp_path):
 
     def reading(which, served):
         _program(tmp_path, "tailscale", {"serve status --json": json.dumps(served)})
-        done = _said_by(runs_smoke.SERVE_PORTS, which, "8443", "8445", path=tmp_path)
+        done = _said_by(runs_smoke.SERVE_PORTS, which, settings, path=tmp_path)
         assert done.returncode == 0, done.stderr
         return done.stdout.strip()
 
+    settings = tmp_path / "romper.toml"
+    settings.write_text("")
     mine = config("http://127.0.0.1:3000")
     before = reading("other", mine)
     assert reading("other", config("http://127.0.0.1:3000", romper=False)) == before
     assert reading("other", config("http://127.0.0.1:4000")) != before
     assert "3000" not in before
     assert reading("romper", mine) == "1 8445"
+    settings.write_text("[ports]\nmcp_https = 443\nruns_https = 9000\n")
+    assert reading("romper", mine) == "1 443"
+    settings.write_text("")
     assert reading("romper", {}) == "0"
     assert reading("other", {}) == reading("other", {"TCP": {}, "Web": {}})
 
@@ -2526,7 +2603,7 @@ def test_the_command_must_list_the_runs_the_store_holds(tmp_path):
     assert reading(None).returncode != 0
 
 
-@pytest.mark.parametrize("lost", ["store rows", "usage ledger"])
+@pytest.mark.parametrize("lost", ["store rows", "usage ledger", "run usage"])
 def test_a_reading_that_may_grow_with_the_uninstall_may_not_shrink(monkeypatch, lost):
     """The uninstall settles a run, which adds rows. Rows it lost are lost,
     and their smaller number is no baseline for the reinstall."""
@@ -2542,19 +2619,60 @@ def test_a_reading_that_may_grow_with_the_uninstall_may_not_shrink(monkeypatch, 
     assert failed == [f"uninstall {lost}"]
 
 
-def test_an_empty_usage_ledger_cannot_show_a_turn_counted_twice(monkeypatch):
+def test_a_host_with_no_usage_of_a_run_cannot_show_that_it_survived(monkeypatch):
     import runs_smoke
 
     host = FakeUninstallHost()
-    before = runs_smoke.pre_uninstall(host)
-    before["usage ledger"] = "events 0 tokens 0 0 0 0"
-    host.usage = before["usage ledger"]
+    host.usage = "run turns 0 tokens 0 0 0 0"
     report = runs_smoke.Report()
 
-    runs_smoke.uninstall_phase(host, before, report)
+    runs_smoke.uninstall_phase(host, runs_smoke.pre_uninstall(host), report)
 
-    [said] = [c for c in report.checks if c.name == "reinstall usage ledger"]
+    [said] = [c for c in report.checks if c.name == "reinstall run usage"]
     assert said.verdict is runs_smoke.Verdict.INCONCLUSIVE
+
+
+def test_the_usage_of_runs_is_told_from_the_usage_of_the_desktop(tmp_path):
+    """The ledger holds both. Only the turns the run service delivered say
+    that the reinstall kept what it holds of runs."""
+    import sqlite3
+
+    import runs_smoke
+    from test_runs_transitions import AT, _store
+
+    from romper.usage.store import SCHEMA
+
+    layout, _ = _store(tmp_path)
+    turn = {"run_id": "r1", "agent": "claude", "model": "m", "timestamp": AT}
+    turn |= {"observed_at": AT, "input": 1, "output": 2}
+    turn |= {"cache_read": 0, "cache_write": 0}
+    with sqlite3.connect(layout.database) as conn:
+        for number, state in enumerate(("delivered", "pending"), 1):
+            row = turn | {"event_id": state, "turn_id": number, "state": state}
+            names, marks = ", ".join(row), ", ".join("?" * len(row))
+            conn.execute(
+                f"INSERT INTO usage_outbox ({names}) VALUES ({marks})",
+                list(row.values()),
+            )
+    usage = tmp_path / "usage.sqlite3"
+    with sqlite3.connect(usage) as conn:
+        conn.executescript(SCHEMA)
+        for event in ("desktop", "delivered"):
+            conn.execute(
+                "INSERT INTO events VALUES ('m', 'claude', ?, 'm', ?, 1, 2, 0, 0, ?,"
+                " NULL)",
+                (event, AT, AT),
+            )
+
+    def reading():
+        done = _said_by(runs_smoke.RUN_USAGE, layout.database, usage)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+    assert reading() == "run turns 1 tokens 1 2 0 0"
+    with sqlite3.connect(usage) as conn:
+        conn.execute("DELETE FROM events WHERE event_id = 'delivered'")
+    assert reading() == "run turns 0 tokens 0 0 0 0"
 
 
 def test_the_reinstall_is_held_to_every_unit_ledger_and_serve_entry():

@@ -1,12 +1,15 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
 import textwrap
 import tomllib
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 FEATURES = ROOT / ".agents" / "skills" / "verify-romper" / "features"
@@ -205,13 +208,26 @@ def test_runs_recipe_prompts_reach_the_host_as_one_argument(tmp_path):
         assert " " in argv[prompt] and argv[prompt + 1] == "--json", argv
 
 
-def test_runs_recipe_waits_for_an_agent_only_so_long():
-    """An agent that never settles must not hold the host session open."""
+def test_runs_recipe_waits_for_an_agent_only_so_long(tmp_path):
+    """An agent that never settles must not hold the host session open. One
+    deadline holds for all the questions together, and each ends on its own."""
     script = runs_recipe()
+    wait = re.search(r"^ *ended=no(?:.*\n)*?^ *fi\n", script, re.MULTILINE)
+    settled = re.search(r"^ *settled=.*\n", script, re.MULTILINE)
+    assert wait is not None and "+ 600" in wait[0] and settled is not None
+    assert re.search(r"timeout \d+ ssh [^\n]*run show", wait[0])
+    waits = settled[0] + "agent=claude run_id=r1\n" + wait[0].replace("+ 600", "+ 1")
 
-    assert "until ssh" not in script
-    # Each question ends on its own too, or one that hangs is the last one.
-    assert re.search(r"for \(\(.*\)\); do\n *timeout \d+ ssh [^\n]*run show", script)
+    def shown(state):
+        said = {"run show": (0, json.dumps({"state": state}))}
+        return _in_the_session(tmp_path, waits, ssh=said)
+
+    done, asked = shown("completed")
+    assert done.returncode == 0 and "FAIL" not in done.stdout, done.stderr
+    assert len(asked) == 1
+    done, asked = shown("running")
+    assert done.returncode == 0 and "FAIL runs.adapters claude" in done.stdout
+    assert "run stop r1" in asked[-1]
 
 
 def test_runs_recipe_shows_a_real_agent_its_own_screen():
@@ -220,14 +236,104 @@ def test_runs_recipe_shows_a_real_agent_its_own_screen():
     [asks] = re.findall(r"run create [^|]*--gui[^|]*--json", runs_recipe())
 
     assert "xdpyinfo" in asks and "/tmp/.X11-unix" in asks
+    # The desktop's own display runs beside it, and must not answer.
+    assert "xdpyinfo -display :77" in asks
 
 
-def test_runs_recipe_publishes_the_desktop_mcp_service_again():
-    """The uninstall takes its Serve entry and setup does not bring it back.
-    The driver does, and a session the driver could not finish must."""
-    text = (FEATURES / "runs.md").read_text()
+def _in_the_session(tmp_path, script, **answers):
+    """Run a piece of the recipe under the session's own shell options. `ssh`
+    and the commands of the host are stand-ins: each writes down its words,
+    and prints and exits as `answers` says for the words that hold a key."""
+    asked = tmp_path / "asked"
+    asked.write_text("")
+    for name in ("ssh", "romper", "systemctl", "sleep"):
+        cases = "".join(
+            f'  *"{key}"*) printf "%s\\n" {shlex.quote(said)}; exit {code} ;;\n'
+            for key, (code, said) in answers.get(name, {}).items()
+        )
+        stub = tmp_path / name
+        stub.write_text(
+            f'#!/bin/bash\necho "{name} $*" >>{asked}\ncase "$*" in\n{cases}esac\n'
+        )
+        stub.chmod(0o700)
+    done = subprocess.run(
+        ["bash", "-c", "set -euo pipefail\n" + script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "HOST": "HOST"},
+    )
+    return done, asked.read_text().splitlines()
 
-    assert "romper mcp publish" in text
+
+@pytest.mark.parametrize("active", [None, "queued", "stopping"])
+def test_runs_recipe_deploys_only_on_a_host_with_no_active_run(tmp_path, active):
+    """Setup stops the run service, which interrupts whatever it is running."""
+    script = runs_recipe()
+    checks = [
+        block
+        for block in re.finditer(
+            r"<<'SH'\n(.*?)^ *SH\n", script, re.DOTALL | re.MULTILINE
+        )
+        if "for state in" in block[1]
+    ]
+    assert len(checks) == 1
+    assert checks[0].start() < script.index('./setup "$HOST"')
+
+    states = ("queued", "starting", "running", "stopping")
+    lists = {
+        f"--state {state}": (0, json.dumps({"runs": [{}] if state == active else []}))
+        for state in states
+    }
+    done, asked = _in_the_session(tmp_path, checks[0][1], romper=lists)
+
+    assert (done.returncode == 0) is (active is None), done.stderr
+    assert active is None or active in done.stderr
+    if active is None:
+        assert [line.split("--state ")[1].split()[0] for line in asked[1:]] == [*states]
+
+
+@pytest.mark.parametrize("silent", [None, "pypi.org"])
+def test_runs_recipe_uninstalls_only_when_every_download_server_answers(
+    tmp_path, silent
+):
+    """The setup that brings romper back downloads from each of them."""
+    script = runs_recipe()
+    check = re.search(r"^ *no_answer=(?:.*\n)*? *test -z .*\n", script, re.MULTILINE)
+    assert check is not None and check.end() < script.index(RUNS_UNINSTALL)
+
+    refused = {f"//{silent}/": (7, "")} if silent else {}
+    done, asked = _in_the_session(tmp_path, check[0], ssh=refused)
+
+    assert (done.returncode == 0) is (silent is None), done.stderr
+    assert len(asked) > 5
+    assert silent is None or silent in done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("ends", ["true", "false", "exit 7"])
+def test_runs_recipe_revokes_its_tokens_however_the_session_ends(tmp_path, ends):
+    """`finish` only compares. A token left behind still opens the service."""
+    script = runs_recipe()
+    cleanup = re.search(
+        r"^ *unrelated=(?:.*\n)*? *trap .* EXIT\n", script, re.MULTILINE
+    )
+    made = re.search(r"3<<'TOKENS'\n((?:.*\n)*?) *TOKENS\n", script)
+    assert cleanup is not None and made is not None
+    assert cleanup.end() < made.start()
+
+    finish = 'finish() { echo "finish $?"; }\n'
+    done, asked = _in_the_session(
+        tmp_path, finish + cleanup[0] + ends + "\n", ssh={"token revoke": (1, "")}
+    )
+
+    code = {"true": 0, "false": 1, "exit 7": 7}[ends]
+    assert done.stdout.splitlines()[-1] == f"finish {code}"
+    for line in made[1].splitlines():
+        name = line.split()[0]
+        assert any(f"run token revoke proof-{name}" in one for one in asked), name
+    assert any("rm -rf /root/romper-proof" in one for one in asked)
 
 
 def test_runs_recipe_settings_are_the_ones_both_host_proofs_need():
