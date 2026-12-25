@@ -220,13 +220,14 @@ def _read_terminal(fd: int, prompt: str, whole: Callable[[bytes], bool]) -> byte
 
 def read_secret(prompt: str, *, whole: Callable[[bytes], bool] = _first_line) -> bytes:
     """What is typed at the prompt: one line, or as many as `whole` asks for.
-    When stdin is not a terminal it is read as it comes, with no prompt."""
+    When stdin is not a terminal it is read as it comes, with no prompt, and no
+    further than a credential can be long."""
     if sys.stdin.isatty():
         return _read_terminal(sys.stdin.fileno(), prompt, whole)
     typed = b""
-    while line := sys.stdin.buffer.readline():
+    while line := sys.stdin.buffer.readline(MAX_AUTH_BYTES + 1):
         typed += line
-        if whole(typed):
+        if whole(typed) or len(typed) > MAX_AUTH_BYTES:
             break
     return typed
 
