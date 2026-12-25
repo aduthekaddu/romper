@@ -319,6 +319,10 @@ def test_transports_send_each_step_as_its_route_and_its_tool():
     import httpx
     import runs_smoke
 
+    from romper.runs.errors import RunError, remote_body
+
+    # The service's own refusal, so the driver reads the key it really sends.
+    refusal = remote_body(RunError("repo_not_allowed", "no"))
     seen = []
 
     def answer(request):
@@ -334,7 +338,7 @@ def test_transports_send_each_step_as_its_route_and_its_tool():
         )
         if request.url.path == "/mcp":
             call = json.loads(body)["params"]
-            text = json.dumps({"code": "repo_not_allowed", "message": "no"})
+            text = json.dumps(refusal)
             refused = call["name"] == "run_get"
             result = {"content": [{"type": "text", "text": text if refused else "{}"}]}
             return httpx.Response(200, json={"result": result | {"isError": refused}})
@@ -344,8 +348,9 @@ def test_transports_send_each_step_as_its_route_and_its_tool():
         return httpx.Response(status, json={"run_id": "r1"})
 
     http = httpx.Client(base_url="https://node", transport=httpx.MockTransport(answer))
-    rest = runs_smoke.Rest(http, "Bearer token")
-    mcp = runs_smoke.Mcp(http, "Bearer token")
+    calls = set()
+    rest = runs_smoke.Rest(http, "Bearer token", calls)
+    mcp = runs_smoke.Mcp(http, "Bearer token", calls)
 
     assert rest.call(
         "create", {"repo": "scratch", "agent": "codex", "prompt": "p"}
@@ -362,9 +367,17 @@ def test_transports_send_each_step_as_its_route_and_its_tool():
         {"run_id": "r1", "artifact_id": "a1"},
     )
     assert fetched.body["bytes"] == 9 and len(fetched.body["sha256"]) == 64
-    assert mcp.call("get", {"run_id": "r1"}) == runs_smoke.Answer(
-        403, {"code": "repo_not_allowed", "message": "no"}
-    )
+    refused = mcp.call("get", {"run_id": "r1"})
+    assert refused == runs_smoke.Answer(403, refusal)
+    assert runs_smoke._said(refused) == "403 repo_not_allowed"
+    assert calls == {
+        "POST /v1/runs",
+        "POST /v1/runs/{run_id}/messages",
+        "POST /v1/runs/{run_id}/interrupt",
+        "GET /v1/runs/{run_id}/events",
+        "GET /v1/runs/{run_id}/artifacts/{artifact_id}",
+        "run_get",
+    }
 
     assert seen[0][:2] == ("POST", "/v1/runs") and seen[1][3] == "k1"
     assert "idempotency_key" not in seen[1][4]
@@ -561,30 +574,6 @@ def test_scope_matrix_names_a_repository_only_where_the_request_does():
     assert not any(name.endswith(" agents") for name in asked)
 
 
-def _sandbox_case(runs_smoke):
-    names = ("etc-secrets", "public-name", "public-tls")
-    targets = [{"name": n, "kind": "read"} for n in names]
-    outcomes = {
-        "etc-secrets": "read",
-        "public-name": "resolved",
-        "public-tls": "handshake",
-    }
-    probes = runs_smoke.sandbox_probes(outcomes, targets)
-    return probes, "etc-secrets"
-
-
-def _display_case(runs_smoke):
-    names = ("own-display", "display-77-abstract", "sibling-path")
-    targets = [{"name": n, "kind": "x11"} for n in names]
-    outcomes = {
-        "own-display": "connected",
-        "display-77-abstract": "connected",
-        "sibling-path": "ECONNREFUSED",
-    }
-    probes = runs_smoke.display_probes(outcomes, targets)
-    return probes, "display-77-abstract"
-
-
 def _artifact_case(runs_smoke):
     owner = Answering(200, {"sha256": "ab", "bytes": 3})
     probes = runs_smoke.artifact_probes(
@@ -595,17 +584,7 @@ def _artifact_case(runs_smoke):
     return probes, "other repo"
 
 
-def _web_case(runs_smoke):
-    def web_get(path):
-        return 200, "recordings desk-1 a1"
-
-    return runs_smoke.web_probes(web_get, "a1", "desk-1"), "listing"
-
-
-@pytest.mark.parametrize(
-    "case",
-    [_auth_case, _scope_case, _sandbox_case, _display_case, _artifact_case, _web_case],
-)
+@pytest.mark.parametrize("case", [_auth_case, _scope_case, _artifact_case])
 def test_denial_probe_fails_when_the_target_is_reachable(case):
     import runs_smoke
 
@@ -619,38 +598,302 @@ def test_denial_probe_fails_when_the_target_is_reachable(case):
     assert verdicts[f"{family} {reached}"] is runs_smoke.Verdict.FAIL
 
 
-@pytest.mark.parametrize(
-    ("records", "verdict"),
-    [
-        ([], "INCONCLUSIVE"),
-        ([{"id": "desk-1", "state": "recording"}], "INCONCLUSIVE"),
-        ([{"id": "desk-1", "state": "complete"}], "PASS"),
-        (
-            [{"id": "desk-1", "state": "complete"}, {"id": "a1", "state": "complete"}],
-            "FAIL",
-        ),
-    ],
-)
-def test_web_recordings_denial_needs_a_desktop_recording_control(records, verdict):
+class CommandHost:
+    """A host whose `romper run` commands answer what `answers` names by the
+    command's own words, and whose every other command succeeds."""
+
+    def __init__(self, answers=None, *, failing=()):
+        self.answers = answers or {}
+        self.failing = set(failing)
+        self.calls = set()
+        self.attempts = []
+
+    def cli(self, *args):
+        return self.answers[" ".join(args)]
+
+    def command(self, argv):
+        import json
+
+        self.attempts.append(argv)
+        return json.dumps(self.answers[" ".join(argv[2:])]).encode()
+
+    def attempt(self, argv):
+        self.attempts.append(argv)
+        return (3 if self.failing & set(argv) else 0), b""
+
+
+def test_the_command_transport_answers_in_the_shape_of_the_other_two():
     import json
 
     import runs_smoke
 
-    complete = {r["id"] for r in records if r["state"] == "complete"}
+    from romper.runs.errors import RunError, error_body
 
-    def web_get(path):
-        if path.endswith(".mp4"):
-            return (200 if path.rsplit("/", 1)[1][:-4] in complete else 404), ""
-        return 200, json.dumps(records)
+    asked = []
 
+    class Host:
+        def attempt(self, argv):
+            asked.append(argv)
+            if "steer" in argv:
+                refusal = error_body(RunError("steer_unavailable", "no"))
+                return 1, json.dumps(refusal).encode()
+            return 0, b'{"run_id": "r1"}'
+
+    cli = runs_smoke.Cli(Host())
+
+    assert cli.call("create", {"repo": "gate", "agent": "codex", "prompt": "a b"}) == (
+        runs_smoke.Answer(200, {"run_id": "r1"})
+    )
+    assert cli.call("events", {"run_id": "r1", "after_seq": 3, "limit": 2}).ok
+    refused = cli.call("steer", {"run_id": "r1", "prompt": "p"})
+    assert runs_smoke._said(refused) == "409 steer_unavailable"
+
+    run = ["sudo", "-n", runs_smoke.ROMPER, "run"]
+    assert asked == [
+        [*run, "create", "--repo", "gate", "--agent", "codex"]
+        + ["--prompt", "a b", "--json"],
+        [*run, "events", "r1", "--after-seq", "3", "--limit", "2", "--json"],
+        [*run, "steer", "r1", "--prompt", "p", "--json"],
+    ]
+
+
+def test_a_host_command_counts_as_the_run_command_it_makes(tmp_path, monkeypatch):
+    import runs_smoke
+
+    def run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    host = runs_smoke.Host(None, evidence=tmp_path)
+
+    host.cli("run", "webhook", "status")
+    host.attempt(["sudo", "-n", runs_smoke.ROMPER, "run", "token", "revoke", "n"])
+    host.command(["sudo", "-n", "systemctl", "restart", "romper-runs.service"])
+    runs_smoke.mint(host, "n", frozenset({"runs:read"}), "gate")
+
+    assert host.calls == {"run webhook status", "run token revoke", "run token add"}
+
+
+def test_the_drive_names_each_surface_it_declared_and_never_called():
+    """A step in the table is a claim that the drive makes the call, so what
+    was never called is said by name and leaves the proof partial."""
+    import runs_smoke
+
+    every = {
+        name
+        for step in runs_smoke.STEPS
+        for name in (*step.tools, *step.routes, *step.commands, *step.events)
+    }
+    assert runs_smoke.uncalled(every) == []
+    assert runs_smoke.uncalled(every - {"run steer", "artifact.created"}) == [
+        "artifact.created",
+        "run steer",
+    ]
+    for calls, verdict in ((every, "PASS"), (every - {"run steer"}, "INCONCLUSIVE")):
+        report = runs_smoke.Report()
+        runs_smoke.coverage(calls, report)
+        assert [c.verdict for c in report.checks] == [runs_smoke.Verdict[verdict]]
+    assert "run steer" in report.text()
+
+
+@pytest.mark.parametrize("odd", [None, "steer", "diff", "list"])
+def test_the_cli_phase_makes_every_write_and_compares_every_read(odd):
+    import runs_smoke
+
+    class Service(FakeService):
+        def call(self, step, fields):
+            answer = super().call(step, fields)
+            if step == "list":
+                return runs_smoke.Answer(200, {"runs": [answer.body]})
+            if step == self.odd == "steer":
+                return runs_smoke.Answer(409, {"error": "steer_rejected"})
+            return answer
+
+    state = {}
+    cli, rest = Service("cli", state, odd=odd), Service("rest", state)
     report = runs_smoke.Report()
 
-    # The run's artifact "a1" is absent in the first three; only a desktop
-    # recording the pages show and serve makes that absence a PASS.
-    assert runs_smoke.web_phase(web_get, "a1", report) is runs_smoke.Verdict[verdict]
-    if verdict == "INCONCLUSIVE":
-        # And no line of the published table claims a refusal it cannot show.
-        assert runs_smoke.Verdict.PASS not in {c.verdict for c in report.checks}
+    runs_smoke.cli_phase(cli, rest, report)
+
+    writes = {move.step for move in runs_smoke.LIFECYCLE}
+    assert set(cli.calls) == writes | set(runs_smoke.READS)
+    verdicts = {check.name: check.verdict.value for check in report.checks}
+    assert verdicts == {
+        f"cli {name}": "FAIL" if name == odd else "PASS"
+        for name in writes | set(runs_smoke.READS)
+    }
+
+
+@pytest.mark.parametrize(
+    ("served", "failing", "verdicts"),
+    [
+        ({"published": True, "endpoint": "https://node:8445"}, (), ["PASS", "PASS"]),
+        ({"published": True, "endpoint": "https://other:8445"}, (), ["PASS", "FAIL"]),
+        ({"published": False}, (), ["PASS", "FAIL"]),
+        (
+            {"published": True, "endpoint": "https://node:8445"},
+            ("romper-runs.service",),
+            ["FAIL", "PASS"],
+        ),
+    ],
+)
+def test_the_service_phase_holds_the_published_address_to_the_one_it_calls(
+    served, failing, verdicts
+):
+    import runs_smoke
+
+    host = CommandHost({"run serve status": served}, failing=failing)
+    report = runs_smoke.Report()
+
+    runs_smoke.service_phase(host, "https://node:8445", report)
+
+    assert [check.verdict.value for check in report.checks] == verdicts
+
+
+@pytest.mark.parametrize(
+    ("listed", "verdict"), [("account", "PASS"), ("absent", "FAIL")]
+)
+def test_the_credential_status_agrees_with_the_agent_list(listed, verdict):
+    import runs_smoke
+
+    said = {"agent": "codex", "credential": "account"}
+    host = CommandHost({"run credential status codex": said})
+    rest = Answering(200, {"agents": [{"agent": "codex", "credential": listed}]})
+    report = runs_smoke.Report()
+
+    runs_smoke.credential_phase(host, rest, report)
+
+    assert [check.verdict.value for check in report.checks] == [verdict]
+
+
+@pytest.mark.parametrize(
+    ("loaded", "verdict"), [("a" * 64, "PASS"), ("b" * 64, "FAIL")]
+)
+def test_the_isolation_phase_compares_the_plan_with_the_loaded_firewall(
+    loaded, verdict
+):
+    import runs_smoke
+
+    from romper.runs import egress
+
+    table = {"comment": f"{egress.DIGEST_MARKER}{loaded}"}
+    host = CommandHost(
+        {
+            f"{runs_smoke.ROMPER} run egress-plan": {"digest": "a" * 64},
+            "nft -j list table inet romper": {
+                "nftables": [{"metainfo": {}}, {"table": table}]
+            },
+        }
+    )
+    report = runs_smoke.Report()
+
+    runs_smoke.isolation_phase(host, report)
+
+    assert [check.verdict.value for check in report.checks] == [verdict]
+
+
+@pytest.mark.parametrize(
+    ("change", "verdict"),
+    [
+        ({"delivered": 7}, "PASS"),
+        ({"delivered": 7, "failed": 31}, "FAIL"),
+        ({"configured": False}, "BLOCKED"),
+        ({"signed": False}, "BLOCKED"),
+        ({}, "FAIL"),
+    ],
+)
+def test_the_webhook_phase_needs_a_receiver_and_then_a_delivery(
+    monkeypatch, change, verdict
+):
+    """With no receiver or no key nothing can be delivered, which is a thing
+    the host lacks and no failure. With both, the drive's own runs must have
+    been delivered and none of them may have failed."""
+    import runs_smoke
+
+    monkeypatch.setattr(runs_smoke, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(runs_smoke.time, "sleep", lambda seconds: None)
+    before = {"configured": True, "signed": True, "delivered": 6, "failed": 30}
+    host = CommandHost({"run webhook status": before | change})
+    report = runs_smoke.Report()
+
+    runs_smoke.webhook_phase(host, before | change, before, report)
+
+    assert [check.verdict.value for check in report.checks] == [verdict]
+
+
+class FakeGuiService:
+    """A run service with or without `[runs.gui]`, whose released run leaves
+    one recording."""
+
+    def __init__(self, *, enabled=True, state="complete"):
+        self.enabled = enabled
+        self.state = state
+        self.gui = None
+        self.calls = []
+
+    def call(self, step, fields):
+        import runs_smoke
+
+        self.calls.append(step)
+        if step == "create":
+            self.gui = fields.get("gui")
+            if not self.enabled:
+                return runs_smoke.Answer(409, {"error": "gui_unavailable"})
+            return runs_smoke.Answer(201, {"run_id": "r1"})
+        if step == "events":
+            events = [{"seq": 1, "type": "artifact.created"}]
+            return runs_smoke.Answer(200, {"events": events, "has_more": False})
+        if step == "artifacts":
+            entry = {"run_id": "r1", "artifact_id": "a1", "sha256": "ab"}
+            return runs_smoke.Answer(
+                200, {"artifacts": [entry | {"state": self.state}]}
+            )
+        state = "completed" if self.calls.count("get") > 1 else "running"
+        return runs_smoke.Answer(200, {"run_id": "r1", "state": state})
+
+    def route(self, route, fields):
+        import runs_smoke
+
+        return runs_smoke.Answer(200, {"sha256": "ab", "bytes": 3})
+
+
+@pytest.mark.parametrize(
+    ("service", "verdict"),
+    [({}, "PASS"), ({"state": "failed"}, "FAIL"), ({"enabled": False}, "BLOCKED")],
+)
+def test_the_recording_phase_fetches_the_file_a_gui_run_left(
+    monkeypatch, service, verdict
+):
+    import runs_smoke
+
+    monkeypatch.setattr(runs_smoke.time, "sleep", lambda seconds: None)
+    rest = FakeGuiService(**service)
+    fetchers = {"owner": rest, "other repo": Answering(403), "no token": Answering(401)}
+
+    class Host(CommandHost):
+        def attempt(self, argv):
+            super().attempt(argv)
+            return (1 if "test" in argv and "runuser" in argv else 0), b""
+
+    host = Host()
+    host.command = lambda argv: host.attempts.append(argv) or b""
+    report = runs_smoke.Report()
+
+    runs_smoke.recording_phase(fetchers, host, report)
+
+    assert rest.gui is True
+    verdicts = {check.name: check.verdict.value for check in report.checks}
+    assert verdicts["recording"] == verdict
+    assert ("artifact owner" in verdicts) is (verdict == "PASS")
+    assert ("artifact.created" in host.calls) is (verdict != "BLOCKED")
+    # The run held at the gate until the drive let it go, as the run account.
+    released = [argv for argv in host.attempts if "touch" in argv]
+    assert len(released) == (0 if verdict == "BLOCKED" else 1)
+    for argv in released:
+        assert argv[:6] == ["sudo", "-n", "runuser", "-u", "romper-run", "--"]
+        assert argv[-1].endswith("/r1/worktree/fixture-release.txt")
+    if verdict == "PASS":
+        assert report.passed(), report.text()
 
 
 class FakeRestartHost:
@@ -732,6 +975,7 @@ def test_drive_revokes_every_token_it_minted_when_it_stops(tmp_path):
         def __init__(self):
             self.revoked = []
             self.mints = 0
+            self.calls = set()
 
         def python(self, source, *args):
             self.mints += 1
@@ -774,6 +1018,7 @@ class FakeUninstallHost:
     ):
         import runs_smoke
 
+        self.calls = set()
         self.wrong = set(wrong)
         self.breaks = set(breaks)
         self.doubles = set(doubles)
@@ -963,20 +1208,25 @@ def test_the_uninstall_phase_runs_only_when_it_is_asked_for(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize(
-    ("status", "runs", "token", "resume"),
+    ("run", "token", "resume"),
     [
         (
-            200,
-            [{"run_id": "r1", "state": "interrupted", "resumable": True}],
+            {
+                "state": "interrupted",
+                "resumable": True,
+                "snapshot_status": "verified",
+            },
             "PASS",
             "PASS",
         ),
-        (200, [{"run_id": "r1", "state": "completed"}], "PASS", "INCONCLUSIVE"),
-        (401, [], "FAIL", "stopped"),
+        # Another run on this host may well be resumable. This one is the run
+        # the uninstall found active, so this one is the check.
+        ({"state": "failed", "resumable": False}, "PASS", "FAIL"),
+        (None, "FAIL", "stopped"),
     ],
 )
 def test_the_token_and_the_run_from_before_the_uninstall_are_read_back(
-    status, runs, token, resume
+    run, token, resume
 ):
     """The bearer minted before the uninstall reads the reinstalled
     service's runs, and the run it left interrupted resumes. A refused read
@@ -984,31 +1234,137 @@ def test_the_token_and_the_run_from_before_the_uninstall_are_read_back(
     import runs_smoke
     from mcp_smoke import ProofError
 
-    class Listing(Answering):
-        def __init__(self):
-            super().__init__(status, {"runs": runs})
-            self.calls = []
+    asked = []
 
+    class Service:
         def call(self, step, fields):
-            self.calls.append(step)
-            return super().call(step, fields)
+            asked.append((step, fields.get("run_id")))
+            if run is None:
+                return runs_smoke.Answer(401, None)
+            return runs_smoke.Answer(200, {"run_id": "r1", **run})
 
-    remote = Listing()
+    remote = Service()
     report = runs_smoke.Report()
 
     runs_smoke.surviving_token(remote, report)
     if resume == "stopped":
         with pytest.raises(ProofError):
-            runs_smoke.resumes_after_reinstall(remote, report)
+            runs_smoke.resumes_after_reinstall(remote, "r1", report)
     else:
-        runs_smoke.resumes_after_reinstall(remote, report)
+        runs_smoke.resumes_after_reinstall(remote, "r1", report)
 
-    verdicts = {check.name: check.verdict for check in report.checks}
-    assert verdicts["surviving token"] is runs_smoke.Verdict[token]
-    assert verdicts.get("surviving resume") == (
-        None if resume == "stopped" else runs_smoke.Verdict[resume]
-    )
-    assert remote.calls.count("stop") == (1 if resume == "PASS" else 0)
+    verdicts = {check.name: check.verdict.value for check in report.checks}
+    assert verdicts["surviving token"] == token
+    assert verdicts.get("surviving resume") == (None if resume == "stopped" else resume)
+    assert (("resume", "r1") in asked) is (resume == "PASS")
+
+
+@pytest.mark.parametrize("starts", [True, False])
+def test_the_uninstall_drive_leaves_one_run_active_and_only_then_uninstalls(
+    tmp_path, monkeypatch, starts
+):
+    """Stopping the daemon under a live run is what this phase is for. So the
+    drive starts one, and with none running it leaves the host as it is."""
+    import json
+
+    import runs_smoke
+
+    order = []
+    state = {"r1": "queued"}
+
+    class Host(FakeUninstallHost):
+        def python(self, source, *args):
+            if source is runs_smoke.URL:
+                return json.dumps({"url": "https://node"}).encode()
+            return b"x" * 43
+
+        def attempt(self, argv):
+            if "revoke" in argv:
+                return 0, b""
+            order.append("read")
+            return super().attempt(argv)
+
+        def uninstall(self):
+            order.append("uninstall")
+            state["r1"] = "interrupted"
+            return super().uninstall()
+
+    class Service:
+        def __init__(self, http, authorization, calls):
+            pass
+
+        def call(self, step, fields):
+            order.append(step)
+            if step == "create":
+                state["r1"] = "running" if starts else "failed"
+            run = {"run_id": "r1", "state": state["r1"]}
+            if state["r1"] == "interrupted":
+                run |= {"resumable": True, "snapshot_status": "verified"}
+            return runs_smoke.Answer(200, run)
+
+    monkeypatch.setenv("reuse_expected", "1")
+    monkeypatch.setattr(runs_smoke, "Rest", Service)
+    monkeypatch.setattr(runs_smoke, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(runs_smoke.time, "sleep", lambda seconds: None)
+    host = Host()
+    report = runs_smoke.Report()
+
+    if starts:
+        runs_smoke.uninstall_drive(host, tmp_path, report)
+        assert report.passed(), report.text()
+        assert order.index("create") < order.index("read") < order.index("uninstall")
+        assert order[-1] == "stop"
+    else:
+        with pytest.raises(runs_smoke.ProofError):
+            runs_smoke.uninstall_drive(host, tmp_path, report)
+        assert host.uninstalls == 0 and "uninstall" not in order
+
+
+def test_the_phase_refuses_while_a_reading_it_must_restore_does_not_hold(monkeypatch):
+    """romper is installed when the phase starts, so what the reinstall must
+    bring back reads right already. A reading that does not is a readback that
+    cannot tell, and finding that out must not cost an uninstall."""
+    import runs_smoke
+    from mcp_smoke import ProofError
+
+    monkeypatch.setenv("reuse_expected", "1")
+    wrong = next(e.name for e in runs_smoke.RESTORED if e.want != runs_smoke.SAME)
+    host = FakeUninstallHost(wrong={wrong})
+    report = runs_smoke.Report()
+
+    with pytest.raises(ProofError, match=wrong):
+        runs_smoke.uninstall_phase(host, runs_smoke.pre_uninstall(host), report)
+
+    assert (host.uninstalls, host.setups) == (0, 0)
+
+
+def test_a_unit_readback_names_a_unit_systemctl_can_show():
+    """`systemctl show` refuses a template with no instance, which read as
+    absent whether the unit was there or not."""
+    import runs_smoke
+
+    shown = [entry.argv[-1] for entry in _entries(runs_smoke) if "show" in entry.argv]
+    assert len(shown) == 3
+    assert not any("@." in unit for unit in shown), shown
+
+
+def test_the_policy_readback_matches_the_profile_setup_writes():
+    """The kernel lists a profile by its name and its mode. romper's own is
+    unconfined, so a readback that asks for `enforce` can never hold."""
+    from pathlib import Path
+
+    import runs_smoke
+
+    name = runs_smoke.APPARMOR_NAME
+    profile = Path(runs_smoke.CHECKOUT, "remote/apparmor", name).read_text()
+    assert f"profile {name} " in profile and "flags=(unconfined)" in profile
+    listed = f"{name} (unconfined)"
+    asked = [
+        entry.argv[entry.argv.index("-F") + 1]
+        for entry in runs_smoke.GONE + runs_smoke.RESTORED
+        if runs_smoke.APPARMOR_POLICIES in entry.argv
+    ]
+    assert len(asked) == 2 and all(text in listed for text in asked), asked
 
 
 def test_the_uninstall_may_move_a_reading_the_reinstall_may_not(monkeypatch):
