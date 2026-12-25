@@ -504,6 +504,20 @@ def test_ctrl_d_ends_the_account_prompt(tmp_path: Path) -> None:
     assert restored
 
 
+def test_ctrl_d_inside_a_key_does_not_store_the_part_before_it(tmp_path: Path) -> None:
+    """Ctrl-D ends an empty line only. It ended any line, so a part of an API
+    key took the place of the stored one (3E-TT-4)."""
+    root = _credential_root(tmp_path)
+
+    stored, _echoed, _restored = _type_credential(
+        root, "set", "codex", "--json", typed=f"{OTHER_KEY[:9]}\x04{OTHER_KEY[9:]}"
+    )
+
+    assert _payload(stored) == {"agent": "codex", "credential": "api_key"}
+    [path] = _secrets_dir(root).glob("codex*")
+    assert json.loads(path.read_text("utf-8"))["key"] == OTHER_KEY
+
+
 def test_credential_refuses_an_unknown_agent(tmp_path: Path) -> None:
     root = _credential_root(tmp_path)
 

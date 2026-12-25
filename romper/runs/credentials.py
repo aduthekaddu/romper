@@ -119,14 +119,18 @@ def check_agent(agent: str) -> str:
 
 def _read_edited_line(terminal: list[bytes]) -> str:
     """One line from a terminal that no longer edits it: its erase key takes the
-    last character back, its kill key the whole line, and its end key ends it."""
+    last character back, its kill key the whole line, and its end key ends an
+    empty line and does nothing to any other."""
     erase, kill, end = (
         terminal[key].decode("latin-1")
         for key in (termios.VERASE, termios.VKILL, termios.VEOF)
     )
     line: list[str] = []
-    while (char := sys.stdin.read(1)) not in ("", end):
-        if char == erase:
+    while char := sys.stdin.read(1):
+        if char == end:
+            if not line:
+                break
+        elif char == erase:
             del line[-1:]
         elif char == kill:
             line.clear()
