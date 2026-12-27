@@ -1860,14 +1860,21 @@ shown("runs lines", lines)
 )
 # The three lists in which romper records what it made, whole. The uninstall
 # shortens them and the setup writes the same lines again.
+# The profile of an app the settings do not name is left out: an uninstall takes
+# it with the app, and only the operator who added that app brings it back.
 LEDGERS = (
     _LINES
     + """
-import os, sys
+import os, re, sys, tomllib
+with open(sys.argv[1], "rb") as handle:
+    named = {"run", *tomllib.load(handle).get("apps", {}).get("install", [])}
 lines = []
-for path in sys.argv[1:]:
+for path in sys.argv[2:]:
     with open(path) as handle:
-        lines += [os.path.basename(path) + " " + line.strip() for line in handle]
+        for line in map(str.strip, handle):
+            app = re.fullmatch("/etc/apparmor.d/romper-(.+)-bwrap", line)
+            if app is None or app[1] in named:
+                lines.append(os.path.basename(path) + " " + line)
 digested("ledger lines", lines)
 """
 )
@@ -2175,7 +2182,7 @@ KEPT: tuple[Entry, ...] = (
 # Brought back by `./setup HOST` in the same session.
 RESTORED: tuple[Entry, ...] = (
     Entry("ownership ledger", reads(LEDGER, OWNED_LEDGER), SAME),
-    Entry("romper ledgers", reads(LEDGERS, *LEDGER_FILES), SAME),
+    Entry("romper ledgers", reads(LEDGERS, SETTINGS, *LEDGER_FILES), SAME),
     Entry("romper units", root("systemctl", "is-active", *UNITS), "\n".join(ACTIVE)),
     Entry(
         "display unit",

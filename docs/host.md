@@ -60,7 +60,7 @@ bash remote/host-diff.sh compare before.txt after.txt deps.txt expected.txt
 
 `[mac] uv run romper uninstall HOST` stops the run service, which interrupts the runs going at the time, and keeps what a later setup can use again. That includes every sign-in and key you stored. With `--cloudflare` it also deletes what the table below marks as removed. The backup's credentials and encryption key stay either way.
 
-The next `[mac] ./setup HOST` publishes the run service and the desktop's MCP service on your tailnet again. It does not start the fast lane. Run `[host] sudo romper fast-lane start` if you had it on.
+The next `[mac] ./setup HOST` publishes the run service and the desktop's MCP service on your tailnet again. It does not start the fast lane. Run `[host] sudo romper fast-lane start` if you had it on. An uninstall also removes the agent programs in `/opt/romper/apps`, and setup installs only the apps named in `[apps] install`. Add any other again with `[host] sudo romper apps install APP`.
 
 | On the host | Without the flag | With `--cloudflare` |
 | --- | --- | --- |
