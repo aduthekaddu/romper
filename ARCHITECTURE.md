@@ -40,7 +40,7 @@ The worker is the agent's own CLI, or a program the operator pins. It runs as `r
 
 romper does not trust the worker's checkout. When a turn ends, it copies the files into `snapshots.git`, a Git store of that run that only root can enter. The patch is read from that store. A resumed run goes on in its checkout only while the checkout still matches the last snapshot.
 
-A run started with `--gui` gets a private Xvfb that runs as `romper-run`, with no desktop session on it. romper records each of its turns into the run's own `artifacts/` directory, which only root can read. When a recording fails, romper marks it failed and the turn goes on. Every request that changes a run is written to `/var/log/romper/runs-audit.jsonl` before it acts.
+A run started with `--gui` gets a private Xvfb that runs as `romper-run`, with no desktop session on it. romper records each of its turns into the run's own `artifacts/` directory, which only root can read. When a recording fails, the turn goes on without it. Every request that changes a run is written to `/var/log/romper/runs-audit.jsonl` before it acts.
 
 ## Isolated displays and recordings
 
