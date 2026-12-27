@@ -346,7 +346,8 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
    ```bash
    # [mac]
-   ssh "$HOST" sudo -n rm -rf /srv/romper-proof/scratch.git /srv/romper-proof/.made-by-runs-probe-marker
+   ssh "$HOST" sudo -n grep -q runs_probe_marker.py /srv/romper-proof/scratch.git/description
+   ssh "$HOST" sudo -n rm -rf /srv/romper-proof/scratch.git
    ssh "$HOST" sudo -n rmdir /srv/romper-proof
    test "$proof_rc" -eq 0
    test "$serve_rc" -eq 0

@@ -253,26 +253,18 @@ def git(repository: Path, *arguments: str) -> None:
     )
 
 
-# The file this script leaves beside the mirror, so a later run can tell the
-# repository it made from one somebody else put there: it names the folder it
-# made. It sits beside it because the run service refuses a repository with
-# settings it does not know.
-MADE_HERE = ".made-by-runs-probe-marker"
+# What this script writes into the mirror's own `description`, so a later run
+# can tell the repository it made from one somebody else put there. Git gives
+# every other repository, a clone of this one too, a description of its own.
+MADE_HERE = "Made by tests/runs_probe_marker.py, which replaces every branch.\n"
 
 
 def _made_here(mirror: Path) -> bool:
     """Whether the repository that is there is this script's own."""
     try:
-        named = (mirror.parent / MADE_HERE).read_text()
-    except FileNotFoundError:
+        return (mirror / "description").read_text() == MADE_HERE
+    except OSError:
         return False
-    return named == _folder(mirror)
-
-
-def _folder(path: Path) -> str:
-    """The folder itself, which another one in its place is not."""
-    info = path.lstat()
-    return f"{info.st_dev}:{info.st_ino}"
 
 
 def make_mirror(probe: str) -> None:
@@ -288,11 +280,11 @@ def make_mirror(probe: str) -> None:
     }
     os.umask(0o022)
     mirror = Path(MIRROR)
-    linked = mirror.parent.is_symlink()
+    linked = mirror.parent.is_symlink() or mirror.is_symlink()
     if linked or (os.path.lexists(mirror) and not _made_here(mirror)):
         raise SystemExit(f"{mirror} is there and this script did not make it")
     mirror.mkdir(parents=True, exist_ok=True)
-    (mirror.parent / MADE_HERE).write_text(_folder(mirror))
+    (mirror / "description").write_text(MADE_HERE)
     git(mirror, "-c", "init.defaultBranch=main", "init", "--quiet", "--bare")
     with tempfile.TemporaryDirectory(prefix="romper-proof-") as made:
         seed = Path(made)
