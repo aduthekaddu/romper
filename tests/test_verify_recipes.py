@@ -164,10 +164,22 @@ def test_runs_recipe_reads_the_store_version_from_the_installed_code():
     assert not re.search(r"user_version[^\n]*== *\d", script)
 
 
-@pytest.mark.parametrize("missing", [None, "8786", "romper-run-bwrap"])
-def test_runs_recipe_readback_reads_a_long_answer_to_its_end(tmp_path, missing):
+@pytest.mark.parametrize(
+    ("missing", "failing"),
+    [
+        (None, None),
+        ("8786", None),
+        ("romper-run-bwrap", None),
+        (None, "nft"),
+        (None, "aa-status"),
+    ],
+)
+def test_runs_recipe_readback_reads_a_long_answer_to_its_end(
+    tmp_path, missing, failing
+):
     """`grep -q` leaves at its first match. A command that still has more to
-    say then dies of the closed pipe, and `pipefail` fails a good readback."""
+    say then dies of the closed pipe, and `pipefail` fails a good readback. A
+    command that breaks off after the match has not given a whole answer."""
     [block] = [
         found
         for found in re.findall(
@@ -182,8 +194,8 @@ def test_runs_recipe_readback_reads_a_long_answer_to_its_end(tmp_path, missing):
 systemctl() {{ :; }}
 stat() {{ case "$3" in /run/romper-runs) echo 700 root:root ;; *) echo 600 root:root ;; esac; }}
 /opt/romper/tools/romper/bin/python() {{ :; }}
-nft() {{ cat {long}; }}
-aa-status() {{ cat {long}; }}
+nft() {{ cat {long}; [ {failing} != nft ]; }}
+aa-status() {{ cat {long}; [ {failing} != aa-status ]; }}
 grep() {{ case "${{@: -1}}" in /var/lib/romper/owned) ;; *) command grep "$@" ;; esac; }}
 """
     done = subprocess.run(
@@ -194,8 +206,9 @@ grep() {{ case "${{@: -1}}" in /var/lib/romper/owned) ;; *) command grep "$@" ;;
         timeout=60,
     )
 
-    assert (done.returncode == 0) is (missing is None), done.returncode
-    assert ("PASS setup readback" in done.stdout) is (missing is None)
+    whole = missing is None and failing is None
+    assert (done.returncode == 0) is whole, done.returncode
+    assert ("PASS setup readback" in done.stdout) is whole
 
 
 def test_runs_recipe_spends_a_turn_only_on_a_ready_agent_with_a_real_worker():
@@ -244,9 +257,10 @@ def test_runs_recipe_prompts_reach_the_host_as_one_argument(tmp_path):
         assert " " in argv[prompt] and argv[prompt + 1] == "--json", argv
 
 
-def _adapters(tmp_path, state, blocks=1, **answers):
-    """Run step 5 with one ready agent whose run is in `state`, with its two
-    limits cut to a second."""
+def _adapters(tmp_path, *state, blocks=1, **answers):
+    """Run step 5 with one ready agent whose run is in `state`, or in one state
+    after another, with its limits cut to a second. Then end the session as
+    step 8 does."""
     steps = [
         block
         for block in shell_blocks(FEATURES / "runs.md")
@@ -254,24 +268,34 @@ def _adapters(tmp_path, state, blocks=1, **answers):
     ]
     assert len(steps) == 2
     script = "\n".join(steps[:blocks])
-    for limit in ("within 120 ", "within 600 "):
+    for limit in ("within 120 ", "within 600 ", "within 170 ")[: blocks + 1]:
         assert limit in script
         script = script.replace(limit, "within 1 ")
+    [end] = re.findall(r"^ *(\[\[ .*adapter-.*\]\])$", runs_recipe(), re.MULTILINE)
+    script += f"\necho 'the steps ran'\n{end}"
     listed = {"agent": "claude", "worker": "claude", "status": "ready"}
     ssh = {
         "run agents": (0, json.dumps({"agents": [listed]})),
-        "run show": (0, json.dumps({"state": state})),
+        "run show": (0, [json.dumps({"state": one}) for one in state]),
         "run create": (0, json.dumps({"run_id": "r1"})),
     }
+    proof = tmp_path / "proof"
+    proof.mkdir(exist_ok=True)
     done, asked = _in_the_session(
-        tmp_path, f"proof={tmp_path}\n{script}", ssh=answers | ssh
+        tmp_path, f"proof={proof}\n{script}", ssh=answers | ssh
     )
+    # A failed row stops nothing before the end.
+    assert "the steps ran" in done.stdout or blocks == 2, done.stderr
     return done, [line for line in asked if line.startswith("ssh")]
+
+
+# A turn that starts, still runs when it is steered, and then ends.
+RAN = ("queued", "running", "running", "completed")
 
 
 def test_runs_recipe_steers_an_agent_only_once_its_turn_runs(tmp_path):
     """A queued run refuses a steer, and a turn spent on that proves nothing."""
-    done, asked = _adapters(tmp_path, "completed")
+    done, asked = _adapters(tmp_path, *RAN)
 
     assert done.returncode == 0 and "FAIL" not in done.stdout, done.stderr
     [created], [steered] = (
@@ -286,22 +310,68 @@ def test_runs_recipe_interrupts_an_agent_that_takes_no_steer(tmp_path):
     """Its row needs one or the other, and one turn answers both that and
     the changed file."""
     refused = {"run steer": (1, '{"error": "steer_unsupported"}')}
-    done, asked = _adapters(tmp_path, "completed", **refused)
+    done, asked = _adapters(tmp_path, *RAN, **refused)
 
     assert done.returncode == 0, done.stderr
     words = [line.split("romper run ")[1].split()[0] for line in asked[1:]]
     assert words.index("steer") < words.index("interrupt") < words.index("diff")
-    assert not any(
-        "run interrupt" in line for line in _adapters(tmp_path, "completed")[1]
-    )
+    assert not any("run interrupt" in line for line in _adapters(tmp_path, *RAN)[1])
 
 
 def test_runs_recipe_steers_no_run_that_never_ran(tmp_path):
     done, asked = _adapters(tmp_path, "queued")
 
-    assert done.returncode == 0 and "FAIL runs.adapters claude" in done.stdout
+    assert done.returncode == 1 and "FAIL runs.adapters claude" in done.stdout
     assert not any("run steer" in line for line in asked)
     assert "run stop r1" in asked[-1]
+
+
+@pytest.mark.parametrize("ended", ["failed", "completed"])
+def test_runs_recipe_steers_no_turn_that_is_over(tmp_path, ended):
+    """It proves no steer, and what it left still says why it ended."""
+    done, asked = _adapters(tmp_path, "queued", ended)
+
+    assert done.returncode == 1 and "FAIL runs.adapters claude" in done.stdout
+    assert not any("run steer" in line for line in asked)
+    assert any("run events r1" in line for line in asked)
+
+
+def test_runs_recipe_judges_an_agent_by_its_last_turn(tmp_path):
+    """Step 5 runs its block again for Codex, and for an agent whose turn
+    ended too early. The second answer is the one that counts, and only for
+    the agent that gave it."""
+    assert _adapters(tmp_path, "queued", "failed")[0].returncode == 1
+    (tmp_path / "proof" / "adapter-grok-failed.private").write_text("")
+    done, _ = _adapters(tmp_path, *RAN)
+    assert done.returncode == 1 and "FAIL" not in done.stdout
+
+    (tmp_path / "proof" / "adapter-grok-failed.private").unlink()
+    assert _adapters(tmp_path, *RAN)[0].returncode == 0
+
+
+def test_runs_recipe_puts_its_stand_in_for_ssh_before_the_first_use(tmp_path):
+    """The host session asks the host over ssh in its first block, so a host
+    without ssh to itself never got as far as the stand-in."""
+    [stand_in] = [b for b in shell_blocks(FEATURES / "runs.md") if "<<'SSH'" in b]
+    session = shell_blocks(SKILL / "references" / "host-session.md")[0]
+    asked = tmp_path / "asked"
+    for name, does in {"ssh": "exit 255", "sudo": "exit 1"}.items():
+        stub = tmp_path / name
+        stub.write_text(f'#!/bin/bash\necho "{name} $*" >>{asked}\n{does}\n')
+        stub.chmod(0o700)
+
+    done = subprocess.run(
+        ["bash", "-c", f"{textwrap.dedent(stand_in)}\n{session}"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
+    )
+
+    assert done.returncode == 1 and "BLOCKED: HOST" in done.stdout, done.stderr
+    assert asked.read_text() == "sudo -n true\n"
 
 
 def test_runs_recipe_works_on_a_host_without_ssh_to_itself(tmp_path):
@@ -330,24 +400,28 @@ def test_runs_recipe_waits_for_an_agent_only_so_long(tmp_path):
 
     done, asked = _adapters(tmp_path, "running")
 
-    assert done.returncode == 0 and "FAIL runs.adapters claude" in done.stdout
+    assert done.returncode == 1 and "FAIL runs.adapters claude" in done.stdout
     assert any("run stop r1" in line for line in asked)
 
 
-@pytest.mark.parametrize("sockets", ["X77\nX78", "X77"])
-def test_runs_recipe_shows_a_real_agent_its_own_screen(tmp_path, sockets):
+@pytest.mark.parametrize(
+    ("sockets", "state"),
+    [("X77\nX78", "completed"), ("X77", "completed"), ("X77\nX78", "running")],
+)
+def test_runs_recipe_shows_a_real_agent_its_own_screen(tmp_path, sockets, state):
     """The host proof's fixture has no way to look at a display, so its row
     stays BLOCKED and this run answers it. The desktop's display and another
     run's are both up beside it, and neither may answer."""
     done, asked = _adapters(
         tmp_path,
-        "running",
+        *RAN,
         blocks=2,
         **{
             "sudo -n ls /tmp/.X11-unix": (0, sockets),
             "--repo gate": (0, json.dumps({"run_id": "held"})),
             "--repo scratch --agent claude --gui": (0, json.dumps({"run_id": "seen"})),
-            "run show seen": (0, json.dumps({"state": "completed"})),
+            "run show seen": (0, json.dumps({"state": state})),
+            "run show held": (0, json.dumps({"state": "running"})),
         },
     )
 
@@ -355,13 +429,13 @@ def test_runs_recipe_shows_a_real_agent_its_own_screen(tmp_path, sockets):
     if sockets == "X77":
         assert done.returncode != 0 and not asks
         return
-    assert done.returncode == 0, done.stderr
+    assert done.returncode == (0 if state == "completed" else 1), done.stderr
     [ask] = asks
     assert "for n in 77 78; do xdpyinfo -display :$n" in asked[ask]
     assert "xdpyinfo -display $DISPLAY" in asked[ask]
     assert any("--repo gate" in line and "--gui" in line for line in asked[:ask])
     # The other run is up until the agent has looked, and is then stopped.
-    [ended] = [n for n, line in enumerate(asked) if "run show seen" in line]
+    ended = max(n for n, line in enumerate(asked) if "run show seen" in line)
     [stopped] = [n for n, line in enumerate(asked) if "run stop held" in line]
     assert ask < ended < stopped
     assert any("run show held" in line for line in asked[ended:stopped])
@@ -370,12 +444,15 @@ def test_runs_recipe_shows_a_real_agent_its_own_screen(tmp_path, sockets):
 def _in_the_session(tmp_path, script, **answers):
     """Run a piece of the recipe under the session's own shell options. `ssh`
     and the commands of the host are stand-ins: each writes down its words,
-    and prints and exits as `answers` says for the words that hold a key."""
+    and prints and exits as `answers` says for the words that hold a key. A
+    list is printed one a time, and its last again and again."""
     asked = tmp_path / "asked"
     asked.write_text("")
     for name in ("ssh", "romper", "systemctl", "sleep"):
         cases = "".join(
-            f'  *"{key}"*) printf "%s\\n" {shlex.quote(said)}; exit {code} ;;\n'
+            f'  *"{key}"*) said=({shlex.join([said] if isinstance(said, str) else said)})\n'
+            f'    n=$(grep -cF -- "{key}" {asked}); n=$((n < ${{#said[@]}} ? n : ${{#said[@]}}))\n'
+            f'    printf "%s\\n" "${{said[n - 1]}}"; exit {code} ;;\n'
             for key, (code, said) in answers.get(name, {}).items()
         )
         stub = tmp_path / name
