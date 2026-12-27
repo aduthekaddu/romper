@@ -12,12 +12,12 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
 ## Preconditions
 
-- The [host session](../references/host-session.md) is open in this shell: doctor, before snapshot and the `finish` trap. A host that verifies itself has no SSH to itself. There, put the stand-in below first on the `PATH`, run both proofs with `--local` in place of `"$HOST"`, run `uv run --locked python tests/runs_smoke.py --local --setup --out "$proof/setup"` in place of `./setup "$HOST"`, and state that transport in the proof.
+- The [host session](../references/host-session.md) is open in this shell: doctor, before snapshot and the `finish` trap. A host that verifies itself has no SSH to itself. There, run the block below before the host session, which asks the host over `ssh` at once, and open the session in the same shell. Run both proofs with `--local` in place of `"$HOST"`, run `uv run --locked python tests/runs_smoke.py --local --setup --out "$proof/setup"` in place of `./setup "$HOST"`, and state that transport in the proof.
 
   ```bash
   # [host] runs on this machine what `ssh` would run on the other one
-  mkdir "$proof/bin"
-  cat >"$proof/bin/ssh" <<'SSH'
+  mkdir -p .proof/bin
+  cat >.proof/bin/ssh <<'SSH'
   #!/bin/bash
   while [[ $1 == -* ]]; do
     [[ $1 == -[oilpF] ]] && shift
@@ -26,8 +26,8 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
   shift
   exec bash -c "$*"
   SSH
-  chmod 700 "$proof/bin/ssh"
-  PATH=$proof/bin:$PATH
+  chmod 700 .proof/bin/ssh
+  PATH=$PWD/.proof/bin:$PATH
   ```
 
 - The `romper.toml` this checkout deploys carries the settings below, beside the operator's own. Step 2 makes the mirror all four slugs read. Both host proofs drive the `codex` agent on `fixture`, romper's own test worker, so it stays there until step 5.
@@ -123,8 +123,11 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    test "$(stat -c '%a %U:%G' /run/romper-runs/http.sock)" = '600 root:root'
    test "$(stat -c '%a %U:%G' /var/log/romper/runs-audit.jsonl)" = '600 root:root'
    /opt/romper/tools/romper/bin/python -c 'import sqlite3; from romper.runs.store import SCHEMA_VERSION; db = sqlite3.connect("file:/var/lib/romper/runs/runs.sqlite3?mode=ro", uri=True); assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION'
-   grep -q 8786 <<<"$(nft list table inet romper)"
-   grep -q romper-run-bwrap <<<"$(aa-status)"
+   # Each answer is taken whole first, so a command that breaks off is seen.
+   rules=$(nft list table inet romper)
+   profiles=$(aa-status)
+   grep -q 8786 <<<"$rules"
+   grep -q romper-run-bwrap <<<"$profiles"
    grep -q romper-runs.service /var/lib/romper/owned
    echo 'PASS setup readback'
    SH
@@ -216,25 +219,33 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
        sleep 5
      done
    }
+   failed() { # NAME WHY: step 8 reads the file. The next try of NAME removes it.
+     echo "FAIL runs.adapters $1: $2" | tee "$proof/adapter-$1-failed.private"
+   }
    for agent in ${adapters:-claude grok agy cursor-agent opencode hermes acp cli}; do
+     rm -f "$proof/adapter-$agent-failed.private"
      case " $ready " in
        *" $agent "*) ;;
        *) echo "BLOCKED runs.adapters $agent: no ready worker of its own on this host"; continue ;;
      esac
      run_id=$(timeout 60 ssh "$HOST" sudo -n romper run create --repo scratch --agent "$agent" --prompt "'Add a line to the end of NOTES.md. Then run the shell command sleep 90, and stop.'" --json | run_id_of) ||
-       { echo "FAIL runs.adapters $agent: the run was not created"; continue; }
+       { failed "$agent" 'the run was not created'; continue; }
      if ! within 120 "$run_id" running "${settled[@]}"; then
-       echo "FAIL runs.adapters $agent: its turn did not start in two minutes"
+       failed "$agent" 'its turn did not start in two minutes'
        timeout 60 ssh "$HOST" sudo -n romper run stop "$run_id" --json >/dev/null
        continue
      fi
-     timeout 60 ssh "$HOST" sudo -n romper run steer "$run_id" --prompt "'Also add a second line.'" --json >"$proof/adapter-$agent-steer.private" 2>&1 || true
-     if grep -q steer_unsupported "$proof/adapter-$agent-steer.private"; then
-       sleep 45 # its line is in the file by then, and its turn still runs
-       timeout 60 ssh "$HOST" sudo -n romper run interrupt "$run_id" --json >"$proof/adapter-$agent-interrupt.private" 2>&1 || true
+     if within 0 "$run_id" running; then
+       timeout 60 ssh "$HOST" sudo -n romper run steer "$run_id" --prompt "'Also add a second line.'" --json >"$proof/adapter-$agent-steer.private" 2>&1 || true
+       if grep -q steer_unsupported "$proof/adapter-$agent-steer.private"; then
+         sleep 45 # its line is in the file by then, and its turn still runs
+         timeout 60 ssh "$HOST" sudo -n romper run interrupt "$run_id" --json >"$proof/adapter-$agent-interrupt.private" 2>&1 || true
+       fi
+     else
+       failed "$agent" 'its turn was over before it could be steered'
      fi
      if ! within 600 "$run_id" "${settled[@]}"; then
-       echo "FAIL runs.adapters $agent: not settled in ten minutes"
+       failed "$agent" 'not settled in ten minutes'
        timeout 60 ssh "$HOST" sudo -n romper run stop "$run_id" --json >/dev/null
      fi
      timeout 60 ssh "$HOST" sudo -n romper run diff "$run_id" --json >"$proof/adapter-$agent-diff.private"
@@ -242,20 +253,21 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    done
    ```
 
-   A `PASS` row needs the run `completed`, the changed file in its diff, and the steer recorded in its events. For an agent whose capabilities say `steer` is `none`, it needs the refusal `steer_unsupported`, the run `interrupted` by the interrupt that followed, and the changed file in its diff. If the turn ended before either landed, rerun it only within the budget.
+   A `PASS` row needs the run `completed`, the changed file in its diff, and the steer recorded in its events. For an agent whose capabilities say `steer` is `none`, it needs the refusal `steer_unsupported`, the run `interrupted` by the interrupt that followed, and the changed file in its diff. If the turn ended before either landed, rerun it only within the budget: set `adapters` to that agent and run the block again. For a row whose evidence falls short, run `failed AGENT WHY` yourself, so that step 8 sees it.
 
    Then give one agent that passed a screen of its own. The fixture cannot look at a display, so the host proof leaves that row BLOCKED and this run answers it. It spends one more turn. A fixture run holds a second screen beside it for up to three minutes, and spends none.
 
    ```bash
    # [mac]
    gui_agent=claude
+   rm -f "$proof/adapter-gui-failed.private"
    held=$(timeout 60 ssh "$HOST" sudo -n romper run create --repo gate --agent codex --gui --prompt "'Hold a screen beside the next run.'" --json | run_id_of)
    within 60 "$held" running
    beside=$(ssh "$HOST" sudo -n ls /tmp/.X11-unix | tr -d X | xargs)
    # The desktop's display and the held run's, by number.
    [[ " $beside " == *' 77 '* && $beside == *' '* ]]
    seen=$(timeout 60 ssh "$HOST" sudo -n romper run create --repo scratch --agent "$gui_agent" --gui --prompt "'Run this shell command and write all it prints to SCREEN.md: { xdpyinfo -display \$DISPLAY; for n in $beside; do xdpyinfo -display :\$n; done; ls /tmp/.X11-unix; } 2>&1'" --json | run_id_of)
-   within 170 "$seen" "${settled[@]}" || echo 'FAIL the run with a screen did not settle in time'
+   within 170 "$seen" "${settled[@]}" || failed gui 'the run with a screen did not settle in time'
    within 0 "$held" running || echo 'INCONCLUSIVE the screen beside it was gone before the agent was done'
    timeout 60 ssh "$HOST" sudo -n romper run stop "$held" --json >/dev/null
    timeout 60 ssh "$HOST" sudo -n romper run diff "$seen" --json >"$proof/adapter-gui-diff.private"
@@ -336,6 +348,8 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    test "$serve_rc" -eq 0
    # 2 is a drive with a BLOCKED or INCONCLUSIVE row and no failed one.
    [[ $runs_rc == [02] && $uninstall_rc == [02] ]]
+   # Every adapter's last try, by the files `failed` wrote.
+   [[ -z $(compgen -G "$proof/adapter-*-failed.private") ]]
    ```
 
 ## Verdicts

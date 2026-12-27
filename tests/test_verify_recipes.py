@@ -337,15 +337,15 @@ def test_runs_recipe_steers_no_turn_that_is_over(tmp_path, ended):
 
 
 def test_runs_recipe_judges_an_agent_by_its_last_turn(tmp_path):
-    """Step 5 runs its block again for Codex, and for an agent whose turn
-    ended too early. The second answer is the one that counts, and only for
-    the agent that gave it."""
+    """Step 5 runs its block again for an agent whose turn ended too early.
+    The second answer is the one that counts, and it says nothing of Codex,
+    which this block leaves for later."""
     assert _adapters(tmp_path, "queued", "failed")[0].returncode == 1
-    (tmp_path / "proof" / "adapter-grok-failed.private").write_text("")
+    (tmp_path / "proof" / "adapter-codex-failed.private").write_text("")
     done, _ = _adapters(tmp_path, *RAN)
     assert done.returncode == 1 and "FAIL" not in done.stdout
 
-    (tmp_path / "proof" / "adapter-grok-failed.private").unlink()
+    (tmp_path / "proof" / "adapter-codex-failed.private").unlink()
     assert _adapters(tmp_path, *RAN)[0].returncode == 0
 
 
