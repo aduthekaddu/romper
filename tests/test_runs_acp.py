@@ -257,15 +257,27 @@ def test_acp_passes_over_a_reply_to_no_request_of_its_own(monkeypatch):
     assert (outcome, ended) == (TurnOutcome.COMPLETED, 5)
 
 
-@pytest.mark.parametrize("answered", [1, 2, 4, None])
-def test_acp_a_numbered_reply_to_another_request_fails_the_turn(monkeypatch, answered):
+@pytest.mark.parametrize(
+    "reply",
+    [
+        *({"id": answered, "result": {}} for answered in (1, 2, 4, None)),
+        # A number stays a number of romper's between quotes.
+        {"id": "5", "error": {"code": -32000, "message": "refused"}},
+        {"id": "skills-reload"},
+        {"id": "skills-reload", "result": {}, "error": {}},
+        {"id": "skills-reload", "error": "refused"},
+    ],
+)
+def test_acp_a_reply_that_is_no_other_requests_fails_the_turn(monkeypatch, reply):
+    """Only a whole reply to a request that is plainly not romper's is passed
+    over. Any other may be the answer the turn waits for."""
     with pytest.raises(RunError) as refused:
         _one_turn(
             monkeypatch,
             reply_at=5,
             reason="end_turn",
             on_started=Mock(),
-            after_the_prompt=({"id": answered, "result": {}},),
+            after_the_prompt=(reply,),
         )
 
     assert refused.value.code == "worker_protocol_error"

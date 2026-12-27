@@ -1249,7 +1249,8 @@ def test_the_recording_phase_fetches_the_file_a_gui_run_left(
     class Host(CommandHost):
         def attempt(self, argv):
             super().attempt(argv)
-            return (1 if "test" in argv and "runuser" in argv else 0), b""
+            runs_as_itself = "runuser" in argv
+            return 0, b"romper-run refused" if runs_as_itself else b"root reads"
 
     host = Host()
     host.command = lambda argv: host.attempts.append(argv) or b""

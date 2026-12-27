@@ -80,6 +80,7 @@ from romper.runs import (
 from romper.runs.authz import RunAction
 from romper.runs.errors import error_status
 from romper.runs.transitions import (
+    DAEMON_RESTART,
     SETTLED_RUN_STATES,
     STEER_DELIVERY,
     Action,
@@ -1338,24 +1339,23 @@ def artifact_probes(
             )
         )
     directory = f"{RUNS_DIR}/{artifact['run_id']}/{layout.ARTIFACTS}"
-    for name, argv, control in (
-        ("root reads", ["sudo", "-n", "test", "-r", directory], True),
-        (
-            "run account reads",
-            ["sudo", "-n", "runuser", "-u", RUN_ACCOUNT, "--", "test", "-r", directory],
-            False,
-        ),
-    ):
-        code, _ = host.attempt(argv)
+    # `sudo` and `runuser` fail with 1 as `test` does, so the account that ran
+    # the test says who it is and what it found.
+    tried = 'test -r "$1" && found=reads || found=refused; echo "$(id -un) $found"'
+    for account in ("root", RUN_ACCOUNT):
+        became = [] if account == "root" else ["runuser", "-u", account, "--"]
+        argv = ["sudo", "-n", *became, "sh", "-c", tried, "sh", directory]
+        code, printed = host.attempt(argv)
+        said = printed.decode().strip()
         probes.append(
             Probe(
                 "artifact",
-                name,
-                " ".join(argv),
-                f"exit {code}",
-                code == 0,
-                code == 1,
-                control,
+                f"{'root' if account == 'root' else 'run account'} reads",
+                f"test -r {directory} as {account}",
+                f"exit {code}: {said}",
+                said == f"{account} reads",
+                said == f"{account} refused",
+                account == "root",
             )
         )
     return probes
@@ -1475,7 +1475,7 @@ def restart_phase(rest: Remote, host: Host, report: Report) -> None:
         runs = [wait_for(rest, run_id, SETTLED_RUN_STATES) for run_id in run_ids]
         left = [r for r in run_ids if active(scopes.unit_name(r, 1))]
         after = active(unrelated), display()
-        settled = all(_left_resumable(run) for run in runs)
+        settled = all(_left_resumable(rest, run) for run in runs)
         report.add(
             "restart settles",
             Verdict.PASS if settled else Verdict.FAIL,
@@ -1862,18 +1862,19 @@ shown("runs lines", lines)
 # shortens them and the setup writes the same lines again.
 # The profile of an app the settings do not name is left out: an uninstall takes
 # it with the app, and only the operator who added that app brings it back.
+# Settings with no list name every app, as `"all"` does.
 LEDGERS = (
     _LINES
     + """
 import os, re, sys, tomllib
 with open(sys.argv[1], "rb") as handle:
-    named = {"run", *tomllib.load(handle).get("apps", {}).get("install", [])}
+    install = tomllib.load(handle).get("apps", {}).get("install", "all")
 lines = []
 for path in sys.argv[2:]:
     with open(path) as handle:
         for line in map(str.strip, handle):
             app = re.fullmatch("/etc/apparmor.d/romper-(.+)-bwrap", line)
-            if app is None or app[1] in named:
+            if app is None or install == "all" or app[1] in ["run", *install]:
                 lines.append(os.path.basename(path) + " " + line)
 digested("ledger lines", lines)
 """
@@ -2422,13 +2423,23 @@ def surviving_token(remote: Remote, report: Report) -> None:
     )
 
 
-def _left_resumable(run: Mapping[str, object]) -> bool:
-    """What stopping the daemon must leave of a run that was active."""
-    return (
-        run.get("state") == "interrupted"
-        and run.get("resumable") is True
-        and run.get("snapshot_status") == "verified"
-    )
+def _left_resumable(remote: Remote, run: Mapping[str, object]) -> bool:
+    """What stopping the daemon must leave of a run that was active. A turn
+    that met its own time limit leaves the same state, so the run's last
+    event has to name the stop."""
+    if (
+        run.get("state") != "interrupted"
+        or run.get("resumable") is not True
+        or run.get("snapshot_status") != "verified"
+    ):
+        return False
+    fields = {"run_id": run["run_id"], "after_seq": 0, "limit": 1000}
+    ended = [
+        event["payload"].get("reason")
+        for event in _body(remote.call("events", fields))["events"]
+        if event["type"] == "run.finished"
+    ]
+    return ended[-1:] == [DAEMON_RESTART]
 
 
 def finished_recording(remote: Remote) -> Mapping[str, object]:
@@ -2501,7 +2512,7 @@ def resumes_after_reinstall(
     the worktree and the snapshot that survived it."""
     run = _body(remote.call("get", {"run_id": run_id}))
     said = f"the run active before the uninstall settled {run.get('state')}"
-    if not _left_resumable(run):
+    if not _left_resumable(remote, run):
         report.add("surviving resume", Verdict.FAIL, said)
         return
     whole, then = resumes(remote, host, run_id)
@@ -2787,16 +2798,26 @@ def run_scopes(host: Host) -> set[str]:
     return {line.split()[0] for line in said.decode().splitlines() if line.strip()}
 
 
+def workers(rest: Remote, host: Host) -> set[str]:
+    """The scopes of the workers active now, and the first scope of every run
+    the service lists: a worker that is done has no scope, and its run stays
+    in the list."""
+    runs = _body(rest.call("list", {}))["runs"]
+    return run_scopes(host) | {scopes.unit_name(run["run_id"], 1) for run in runs}
+
+
 def one_worker(
     rest: Remote, host: Host, run_id: str, earlier: set[str], report: Report
 ) -> None:
-    """Of the workers active now, the replayed run's own first turn is the only
-    one that was not there before the key was used."""
+    """The replayed run's own first turn is active, and is the only worker
+    that was not there before the key was used."""
     wait_for(rest, run_id, frozenset({"running"}))
-    started = run_scopes(host) - earlier
+    started = workers(rest, host) - earlier
+    own = scopes.unit_name(run_id, 1)
+    whole = started == {own} and own in run_scopes(host)
     report.add(
         "idempotency worker",
-        Verdict.PASS if started == {scopes.unit_name(run_id, 1)} else Verdict.FAIL,
+        Verdict.PASS if whole else Verdict.FAIL,
         f"{len(started)} workers started for one key used twice",
     )
 
@@ -2804,7 +2825,7 @@ def one_worker(
 def idempotency_phase(rest: Remote, host: Host, report: Report) -> None:
     """One key replayed names one run and starts one worker; the same key with
     a changed prompt is refused with 409."""
-    earlier = run_scopes(host)
+    earlier = workers(rest, host)
     key = f"proof-{uuid.uuid4().hex}"
     fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT, "idempotency_key": key}
     first = rest.call("create", fields)

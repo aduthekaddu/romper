@@ -896,7 +896,19 @@ def _lib_sh(tmp_path: Path, script: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-@pytest.mark.parametrize("unknown", [None, "secrets/runs/notes"])
+@pytest.mark.parametrize(
+    "unknown",
+    [
+        None,
+        "secrets/runs/notes",
+        # No agent can have one of these names, and no copy the last two.
+        "secrets/runs/Backup Copy.json",
+        "secrets/runs/.hidden.json",
+        f"secrets/runs/{'a' * 65}.json",
+        "secrets/runs/.notes.tmp",
+        "secrets/runs/.0123456789ABCDEF.tmp",
+    ],
+)
 def test_uninstall_removes_every_run_credential(
     tmp_path: Path, unknown: str | None
 ) -> None:
