@@ -164,6 +164,40 @@ def test_runs_recipe_reads_the_store_version_from_the_installed_code():
     assert not re.search(r"user_version[^\n]*== *\d", script)
 
 
+@pytest.mark.parametrize("missing", [None, "8786", "romper-run-bwrap"])
+def test_runs_recipe_readback_reads_a_long_answer_to_its_end(tmp_path, missing):
+    """`grep -q` leaves at its first match. A command that still has more to
+    say then dies of the closed pipe, and `pipefail` fails a good readback."""
+    [block] = [
+        found
+        for found in re.findall(
+            r"<<'SH'\n(.*?)^ *SH\n", runs_recipe(), re.DOTALL | re.MULTILINE
+        )
+        if "PASS setup readback" in found
+    ]
+    long = tmp_path / "long"
+    said = [word for word in ("8786", "romper-run-bwrap") if word != missing]
+    long.write_text("\n".join([*said, *["another line"] * 100_000]) + "\n")
+    host = f"""
+systemctl() {{ :; }}
+stat() {{ case "$3" in /run/romper-runs) echo 700 root:root ;; *) echo 600 root:root ;; esac; }}
+/opt/romper/tools/romper/bin/python() {{ :; }}
+nft() {{ cat {long}; }}
+aa-status() {{ cat {long}; }}
+grep() {{ case "${{@: -1}}" in /var/lib/romper/owned) ;; *) command grep "$@" ;; esac; }}
+"""
+    done = subprocess.run(
+        ["bash", "-c", host + textwrap.dedent(block)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+    assert (done.returncode == 0) is (missing is None), done.returncode
+    assert ("PASS setup readback" in done.stdout) is (missing is None)
+
+
 def test_runs_recipe_spends_a_turn_only_on_a_ready_agent_with_a_real_worker():
     """romper's own fixture is every agent's default worker, and it is always
     ready. A row it answered says nothing about the agent it is named for."""
