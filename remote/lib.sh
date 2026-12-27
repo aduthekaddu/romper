@@ -140,8 +140,8 @@ forget() {
 
 # The run credentials are matched by the two shapes of name their store writes,
 # not by agent: an operator can name an agent of their own. The first shape is
-# REPO_SLUG in romper/runs/__init__.py. A folder that is a link leads to files
-# romper may never have written, so nothing in it is removed.
+# valid_repo_slug in romper/runs/__init__.py. A folder that is a link leads to
+# files romper may never have written, so nothing in it is removed.
 cleanup_etc() {
   local path
   local -r stored='^([a-z0-9][a-z0-9._-]{0,63}\.json|\.[0-9a-f]{16}\.tmp)$'
@@ -154,7 +154,9 @@ cleanup_etc() {
       "$ETC/secrets/tailscale-auth-key" "$ETC/secrets/runs-webhook.key"
     if [[ ! -L $ETC/secrets/runs ]]; then
       for path in "$ETC"/secrets/runs/*.json "$ETC"/secrets/runs/.*.tmp; do
-        if [[ -f $path && ${path##*/} =~ $stored ]]; then rm -f "$path"; fi
+        if [[ -f $path && ${path##*/} =~ $stored && ${path%.json} != *..* ]]; then
+          rm -f "$path"
+        fi
       done
     fi
     rmdir "$ETC/secrets/runs" 2>/dev/null || true

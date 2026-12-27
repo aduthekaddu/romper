@@ -383,7 +383,12 @@ class AcpSession:
                 )
                 # romper numbers its requests. Grok puts the answers to requests
                 # of its own on the wire as well, each under a name.
-                if whole and isinstance(answered, str) and not answered.isdecimal():
+                if (
+                    whole
+                    and not ("result" in frame and "error" in frame)
+                    and isinstance(answered, str)
+                    and not answered.isdecimal()
+                ):
                     continue
                 if type(answered) is not int or answered != request_id:
                     raise RunError(
