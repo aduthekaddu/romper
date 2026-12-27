@@ -123,8 +123,8 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    test "$(stat -c '%a %U:%G' /run/romper-runs/http.sock)" = '600 root:root'
    test "$(stat -c '%a %U:%G' /var/log/romper/runs-audit.jsonl)" = '600 root:root'
    /opt/romper/tools/romper/bin/python -c 'import sqlite3; from romper.runs.store import SCHEMA_VERSION; db = sqlite3.connect("file:/var/lib/romper/runs/runs.sqlite3?mode=ro", uri=True); assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION'
-   nft list table inet romper | grep -q 8786
-   aa-status | grep -q romper-run-bwrap
+   grep -q 8786 <<<"$(nft list table inet romper)"
+   grep -q romper-run-bwrap <<<"$(aa-status)"
    grep -q romper-runs.service /var/lib/romper/owned
    echo 'PASS setup readback'
    SH
