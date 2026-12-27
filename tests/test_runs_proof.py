@@ -730,12 +730,14 @@ def test_denial_probe_fails_when_the_target_is_reachable(case):
         ("closed", "PASS"),
         ("open", "FAIL"),
         ("gone", "FAIL"),
+        ("no ls", "FAIL"),
         # `sudo` and `runuser` never got as far as the look itself.
         ("not run", "FAIL"),
         # It ran as somebody else.
         ("as root", "FAIL"),
     ],
 )
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a closed folder")
 def test_only_the_run_account_itself_can_say_it_was_refused(
     tmp_path, monkeypatch, tried, verdict
 ):
@@ -743,8 +745,6 @@ def test_only_the_run_account_itself_can_say_it_was_refused(
     import runs_smoke
 
     account = pwd.getpwuid(os.geteuid()).pw_name
-    if account == "root" and tried == "closed":
-        pytest.skip("root reads a closed folder")
     monkeypatch.setattr(runs_smoke, "RUN_ACCOUNT", account)
     monkeypatch.setattr(runs_smoke, "RUNS_DIR", tmp_path)
     held = tmp_path / "r1" / "artifacts"
@@ -760,9 +760,15 @@ def test_only_the_run_account_itself_can_say_it_was_refused(
             if tried == "not run":
                 return 1, b""
             if tried == "as root":
-                return 0, b"root Permission denied\n"
+                said = f"root ls: cannot open directory '{held}': Permission denied"
+                return 0, said.encode()
+            shell, flag, script, *rest = argv[argv.index("--") + 1 :]
+            if tried == "no ls":
+                script = (
+                    f"ls() {{ echo 'sh: ls: Permission denied' >&2; false; }}; {script}"
+                )
             done = subprocess.run(
-                argv[argv.index("--") + 1 :], capture_output=True, check=False
+                [shell, flag, script, *rest], capture_output=True, check=False
             )
             return done.returncode, done.stdout
 
@@ -1272,9 +1278,10 @@ def test_the_recording_phase_fetches_the_file_a_gui_run_left(
     class Host(CommandHost):
         def attempt(self, argv):
             super().attempt(argv)
-            runs_as_itself = "runuser" in argv
-            said = b"romper-run Permission denied" if runs_as_itself else b"root reads"
-            return 0, said
+            if "runuser" not in argv:
+                return 0, b"root reads"
+            said = f"ls: cannot open directory '{argv[-1]}': Permission denied"
+            return 0, f"romper-run {said}".encode()
 
     host = Host()
     host.command = lambda argv: host.attempts.append(argv) or b""

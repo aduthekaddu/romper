@@ -366,6 +366,28 @@ def test_runs_recipe_judges_an_agent_by_its_last_turn(tmp_path):
     assert _adapters(tmp_path, *RAN)[0].returncode == 0
 
 
+@pytest.mark.parametrize("missing", [None, "timeout", "sha256sum"])
+def test_runs_recipe_asks_for_the_tools_a_mac_does_not_have(tmp_path, missing):
+    """The deploy is behind them by the time the first of them is used."""
+    [first] = [b for b in shell_blocks(FEATURES / "runs.md") if "displays-before" in b]
+    (tmp_path / "before.private").write_text("tailscale-serve absent\n")
+    for name in ("grep", "ssh", "timeout", "sha256sum"):
+        if name != missing:
+            (tmp_path / name).write_text("#!/bin/sh\nexit 0\n")
+            (tmp_path / name).chmod(0o700)
+
+    done = subprocess.run(
+        ["/bin/bash", "-c", f"set -euo pipefail\nproof={tmp_path}\n{first}"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": str(tmp_path), "HOST": "HOST"},
+    )
+
+    assert (done.returncode == 0) is (missing is None), done.stderr
+    assert (tmp_path / "displays-before.private").exists() is (missing is None)
+
+
 def test_runs_recipe_puts_its_stand_in_for_ssh_before_the_first_use(tmp_path):
     """The host session asks the host over ssh in its first block, so a host
     without ssh to itself never got as far as the stand-in."""
