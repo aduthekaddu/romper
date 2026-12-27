@@ -1819,7 +1819,7 @@ for artifact in rows(
     )
 if not whole:
     raise SystemExit(1)
-digested("artifacts: %d with its file of" % whole, lines)
+digested("artifacts: %d with a matching file of" % whole, lines)
 """
 )
 # What the usage ledger holds for every agent on this host. The reinstall
@@ -2820,22 +2820,24 @@ def workers_started(host: Host, since: str) -> list[str]:
 def one_worker(
     rest: Remote, host: Host, run_id: str, since: str, report: Report
 ) -> None:
-    """The replayed run's own first turn is the only worker started since the
-    key was first used. A create that lost its answer may start its run late,
-    so after a failure another run's worker says nothing of this key."""
-    wait_for(rest, run_id, frozenset({"running"}))
-    started = workers_started(host, since)
-    own = [unit for unit in started if unit.startswith(f"romper-run-{run_id}-")]
-    if own != [scopes.unit_name(run_id, 1)]:
-        verdict = Verdict.FAIL
-    elif started == own:
-        verdict = Verdict.PASS
-    else:
-        failed = any(check.verdict is Verdict.FAIL for check in report.checks)
-        verdict = Verdict.INCONCLUSIVE if failed else Verdict.FAIL
+    """Of the workers started since the key was first used, the replayed run's
+    own first turn is the only one with this key's prompt. Other runs may start
+    at any time, one whose create lost its answer too."""
+
+    def asked(run: object) -> object:
+        return run["turns"][0]["prompt"]["sha256"]
+
+    prompt = asked(wait_for(rest, run_id, frozenset({"running"})))
+    started = []
+    for unit in workers_started(host, since):
+        named = scopes.RUN_SCOPE_RE.fullmatch(unit)["run_id"]
+        answer = rest.call("get", {"run_id": named})
+        # A run of a repository this token may not read is none of this key's.
+        if answer.status != 403 and asked(_body(answer)) == prompt:
+            started.append(unit)
     report.add(
         "idempotency worker",
-        verdict,
+        Verdict.PASS if started == [scopes.unit_name(run_id, 1)] else Verdict.FAIL,
         f"{len(started)} workers started for one key used twice",
     )
 
@@ -2845,12 +2847,13 @@ def idempotency_phase(rest: Remote, host: Host, report: Report) -> None:
     a changed prompt is refused with 409."""
     since = journal_end(host)
     key = f"proof-{uuid.uuid4().hex}"
-    fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT, "idempotency_key": key}
+    prompt = f"{PROMPT} {key}"
+    fields = {"repo": REPO, "agent": AGENT, "prompt": prompt, "idempotency_key": key}
     first = rest.call("create", fields)
     run_id = _body(first)["run_id"]
     try:
         again = rest.call("create", fields)
-        changed = rest.call("create", {**fields, "prompt": PROMPT + " changed"})
+        changed = rest.call("create", {**fields, "prompt": prompt + " changed"})
         # The run goes on between the two, so its state is not compared.
         replayed = again.ok and again.body["replayed"] is True
         replayed = replayed and again.body["run_id"] == run_id

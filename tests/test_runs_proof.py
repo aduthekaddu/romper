@@ -1138,6 +1138,8 @@ def test_a_replay_names_the_first_run_wherever_that_run_has_got_to(
         # Other runs, of this repository and of one this token may not read. A
         # create whose answer was lost may start its run at any time.
         (("other-1", "r1-1", "hidden-1"), "PASS"),
+        # A run the service cannot read may be the second one.
+        (("r1-1", "unread-1"), None),
         # A second worker of the same run, and a second launch of the same turn.
         (("r1-1", "r1-2"), "FAIL"),
         (("r1-1", "r1-1"), "FAIL"),
@@ -1170,6 +1172,8 @@ def test_a_replayed_key_starts_one_worker(started, verdict):
             assert step == "get"
             if fields["run_id"] == "hidden":
                 return runs_smoke.Answer(403, {"error": "repo_not_allowed"})
+            if fields["run_id"] == "unread":
+                return runs_smoke.Answer(503, {"error": "store_unavailable"})
             asked = "other" if fields["run_id"] == "other" else "this key's prompt"
             turns = [{"prompt": {"sha256": asked}}]
             return runs_smoke.Answer(200, {"state": "running", "turns": turns})
@@ -1178,6 +1182,10 @@ def test_a_replayed_key_starts_one_worker(started, verdict):
     report = runs_smoke.Report()
 
     since = runs_smoke.journal_end(host)
+    if verdict is None:
+        with pytest.raises(runs_smoke.ProofError):
+            runs_smoke.one_worker(Service(), host, "r1", since, report)
+        return
     runs_smoke.one_worker(Service(), host, "r1", since, report)
 
     assert [check.verdict.value for check in report.checks] == [verdict]
