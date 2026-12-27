@@ -2818,12 +2818,17 @@ def workers_started(host: Host, since: str) -> list[str]:
 
 
 def one_worker(
-    rest: Remote, host: Host, run_id: str, since: str, report: Report
+    rest: Remote, host: Host, run_id: str, since: str, older: set[str], report: Report
 ) -> None:
     """The replayed run's own first turn is the only worker started since the
-    key was first used."""
+    key was first used, but for those of `older` runs: one that waited for its
+    turn can start at any time."""
     wait_for(rest, run_id, frozenset({"running"}))
-    started = workers_started(host, since)
+    started = [
+        unit
+        for unit in workers_started(host, since)
+        if scopes.RUN_SCOPE_RE.fullmatch(unit)["run_id"] not in older
+    ]
     report.add(
         "idempotency worker",
         Verdict.PASS if started == [scopes.unit_name(run_id, 1)] else Verdict.FAIL,
@@ -2835,6 +2840,7 @@ def idempotency_phase(rest: Remote, host: Host, report: Report) -> None:
     """One key replayed names one run and starts one worker; the same key with
     a changed prompt is refused with 409."""
     since = journal_end(host)
+    older = {run["run_id"] for run in _body(rest.call("list", {}))["runs"]}
     key = f"proof-{uuid.uuid4().hex}"
     fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT, "idempotency_key": key}
     first = rest.call("create", fields)
@@ -2857,7 +2863,7 @@ def idempotency_phase(rest: Remote, host: Host, report: Report) -> None:
             Verdict.PASS if conflict else Verdict.FAIL,
             f"changed prompt answered {_said(changed)}",
         )
-        one_worker(rest, host, str(run_id), since, report)
+        one_worker(rest, host, str(run_id), since, older, report)
     finally:
         stop_all(rest, [run_id])
 

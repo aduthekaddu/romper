@@ -74,7 +74,7 @@ A turn is one prompt and the agent's work on it. Over REST a steer is a message 
 
 A run can read and write its own copy of the repository, and it can reach the public internet. It holds its agent's credential while a turn runs. The agent asks nobody before it edits a file or runs a command.
 
-A run cannot reach your files, the desktop, the desktop's sign-ins, another run, this host's own services, your local network or your tailnet. There is one exception, which you make yourself: port 53 of each name server you list in `[runs.egress] dns`, wherever that server is. A run holds no login for your Git host, and the repository you approved does not change.
+A run cannot reach your files, the desktop, the desktop's sign-ins, another run, this host's own services, your local network or your tailnet. There is one exception, which you make yourself: port 53 of each name server you list in `[runs.egress] dns`. That server may be on your local network, but not on your tailnet. A run holds no login for your Git host, and the repository you approved does not change.
 
 So a run that reads a hostile file or web page can still send the repository's code and that one credential to any public address. Approve only repositories whose code may leave the host. The [threat model](threat-model.md#what-a-run-worker-can-reach) has the details.
 

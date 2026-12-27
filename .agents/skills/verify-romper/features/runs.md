@@ -73,7 +73,8 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
 
    ```bash
    # [mac]
-   type timeout sha256sum >/dev/null # on a Mac: brew install coreutils
+   type timeout >/dev/null # on a Mac, this and the next: brew install coreutils
+   type sha256sum >/dev/null
    test -s "$proof/before.private"
    grep -q '^tailscale-serve ' "$proof/before.private"
    ssh "$HOST" sudo -n romper display list --json >"$proof/displays-before.private"
