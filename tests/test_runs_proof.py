@@ -1114,31 +1114,37 @@ def test_a_replay_names_the_first_run_wherever_that_run_has_got_to(
         runs_smoke.Answer(200, first),
     ]
 
+    asked = []
+
     class Service:
         def call(self, step, fields):
+            asked.append(fields.get("prompt"))
             return answers.pop(0)
 
     report = runs_smoke.Report()
     runs_smoke.idempotency_phase(Service(), CommandHost(), report)
 
     assert [check.verdict.value for check in report.checks] == [verdict, "PASS"]
+    # The prompt is this key's alone, so a run it made can be told by it.
+    assert asked[0] == asked[1] != asked[2] and asked[0] != runs_smoke.PROMPT
 
 
 @pytest.mark.parametrize(
-    ("started", "earlier", "verdict"),
+    ("started", "verdict"),
     [
-        (("r1-1",), "PASS", "PASS"),
-        (("r1-1",), "FAIL", "PASS"),
-        (("r1-1", "r2-1"), "PASS", "FAIL"),
-        # A create that lost its answer before this may start its run late.
-        (("r1-1", "r2-1"), "FAIL", "INCONCLUSIVE"),
+        (("r1-1",), "PASS"),
+        # The key made a second run, which asks the same.
+        (("r1-1", "r2-1"), "FAIL"),
+        # Other runs, of this repository and of one this token may not read. A
+        # create whose answer was lost may start its run at any time.
+        (("other-1", "r1-1", "hidden-1"), "PASS"),
         # A second worker of the same run, and a second launch of the same turn.
-        (("r1-1", "r1-2"), "FAIL", "FAIL"),
-        (("r1-1", "r1-1"), "FAIL", "FAIL"),
-        ((), "PASS", "FAIL"),
+        (("r1-1", "r1-2"), "FAIL"),
+        (("r1-1", "r1-1"), "FAIL"),
+        ((), "FAIL"),
     ],
 )
-def test_a_replayed_key_starts_one_worker(started, earlier, verdict):
+def test_a_replayed_key_starts_one_worker(started, verdict):
     """Two answers that name one run say nothing of what was started. The
     host's journal does, also of a worker that is done."""
     import runs_smoke
@@ -1161,17 +1167,20 @@ def test_a_replayed_key_starts_one_worker(started, earlier, verdict):
 
     class Service:
         def call(self, step, fields):
-            assert (step, fields) == ("get", {"run_id": "r1"})
-            return runs_smoke.Answer(200, {"run_id": "r1", "state": "running"})
+            assert step == "get"
+            if fields["run_id"] == "hidden":
+                return runs_smoke.Answer(403, {"error": "repo_not_allowed"})
+            asked = "other" if fields["run_id"] == "other" else "this key's prompt"
+            turns = [{"prompt": {"sha256": asked}}]
+            return runs_smoke.Answer(200, {"state": "running", "turns": turns})
 
     host = Host()
     report = runs_smoke.Report()
 
-    report.add("recording", runs_smoke.Verdict[earlier], "")
     since = runs_smoke.journal_end(host)
     runs_smoke.one_worker(Service(), host, "r1", since, report)
 
-    assert [check.verdict.value for check in report.checks] == [earlier, verdict]
+    assert [check.verdict.value for check in report.checks] == [verdict]
 
 
 def test_a_replay_that_gets_no_answer_leaves_no_run_behind(monkeypatch):
@@ -2503,7 +2512,7 @@ def test_each_store_readback_answers_one_line_against_a_real_store(tmp_path):
     assert answers["store rows"] == "turns 1 events 2 artifacts 1"
     assert answers["store"].startswith(f"version {SCHEMA_VERSION} runs 1 ")
     assert answers["completed runs"].startswith("completed runs: 1 at its commit of 1 ")
-    assert answers["artifacts"].startswith("artifacts: 1 with its file of 1 ")
+    assert answers["artifacts"].startswith("artifacts: 1 with a matching file of 1 ")
     assert answers["usage ledger"] == "events 0 tokens 0 0 0 0"
     assert answers["packages"] == "recorded 1 installed 1"
     # The ledger's expected text is the entry's own, so the two cannot drift.
