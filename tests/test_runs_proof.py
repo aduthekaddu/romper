@@ -653,11 +653,14 @@ class Answering:
 
 
 class AttemptingHost:
-    def __init__(self, code):
+    """A host on which every command exits `code` and prints `said`."""
+
+    def __init__(self, code, said=b""):
         self.code = code
+        self.said = said
 
     def attempt(self, argv):
-        return self.code, b""
+        return self.code, self.said
 
 
 def _auth_case(runs_smoke):
@@ -719,6 +722,39 @@ def test_denial_probe_fails_when_the_target_is_reachable(case):
 
     verdicts = {check.name: check.verdict for check in report.checks}
     assert verdicts[f"{family} {reached}"] is runs_smoke.Verdict.FAIL
+
+
+@pytest.mark.parametrize(
+    ("tried", "verdict"),
+    [
+        ((0, b"romper-run refused\n"), "PASS"),
+        ((0, b"romper-run reads\n"), "FAIL"),
+        # `sudo` and `runuser` exit 1 as well when they never ran the test.
+        ((1, b""), "FAIL"),
+        # The test ran as somebody else.
+        ((0, b"root refused\n"), "FAIL"),
+    ],
+)
+def test_only_the_run_account_itself_can_say_it_was_refused(tried, verdict):
+    import runs_smoke
+
+    class Host:
+        def attempt(self, argv):
+            return tried if "runuser" in argv else (0, b"root reads\n")
+
+    owner = Answering(200, {"sha256": "ab", "bytes": 3})
+    probes = runs_smoke.artifact_probes(
+        {"owner": owner, "other repo": Answering(403), "no token": Answering(401)},
+        Host(),
+        {"run_id": "r1", "artifact_id": "a1", "sha256": "ab"},
+    )
+    report = runs_smoke.Report()
+
+    runs_smoke.judge(report, "artifact", probes)
+
+    verdicts = {check.name: check.verdict.value for check in report.checks}
+    assert verdicts["artifact root reads"] == "PASS"
+    assert verdicts["artifact run account reads"] == verdict
 
 
 # What `run agents` answers while the drive's agent is on romper's own fixture.
@@ -1044,6 +1080,8 @@ def test_a_replay_names_the_first_run_wherever_that_run_has_got_to(
 
     class Service:
         def call(self, step, fields):
+            if step == "list":
+                return runs_smoke.Answer(200, {"runs": []})
             return answers.pop(0)
 
     report = runs_smoke.Report()
@@ -1059,6 +1097,9 @@ def test_a_replay_names_the_first_run_wherever_that_run_has_got_to(
         # Another client's worker was there all the time.
         (("old-1",), ("old-1", "r1-1"), "PASS"),
         ((), ("r1-1", "r2-1"), "FAIL"),
+        # The second worker is done already. Its run is still listed.
+        ((), ("r1-1", "r2-1 ended"), "FAIL"),
+        (("old-1 ended",), ("old-1 ended", "r1-1"), "PASS"),
         ((), (), "FAIL"),
     ],
 )
@@ -1066,21 +1107,29 @@ def test_a_replayed_key_starts_one_worker(before, after, verdict):
     """Two answers that name one run say nothing of what was started."""
     import runs_smoke
 
+    now = before
+
     class Host:
         def attempt(self, argv):
             assert argv[-1] == "romper-run-*.scope"
             listed = "".join(
-                f"romper-run-{one}.scope loaded active x\n" for one in after
+                f"romper-run-{one}.scope loaded active x\n"
+                for one in now
+                if not one.endswith(" ended")
             )
             return 0, listed.encode()
 
     class Service:
         def call(self, step, fields):
+            if step == "list":
+                runs = [{"run_id": one.split("-")[0]} for one in now]
+                return runs_smoke.Answer(200, {"runs": runs})
             assert (step, fields) == ("get", {"run_id": "r1"})
             return runs_smoke.Answer(200, {"run_id": "r1", "state": "running"})
 
     report = runs_smoke.Report()
-    earlier = {f"romper-run-{one}.scope" for one in before}
+    earlier = runs_smoke.workers(Service(), Host())
+    now = after
 
     runs_smoke.one_worker(Service(), Host(), "r1", earlier, report)
 
@@ -1098,13 +1147,15 @@ def test_a_replay_that_gets_no_answer_leaves_no_run_behind():
             asked.append(step)
             if asked.count("create") == 2 and step == "create":
                 raise httpx.ReadTimeout("no answer")
+            if step == "list":
+                return runs_smoke.Answer(200, {"runs": []})
             first = {"run_id": "r1", "state": "queued", "replayed": False}
             return runs_smoke.Answer(201, first)
 
     with pytest.raises(httpx.ReadTimeout):
         runs_smoke.idempotency_phase(Service(), CommandHost(), runs_smoke.Report())
 
-    assert asked == ["create", "create", "stop"]
+    assert asked == ["list", "create", "create", "stop"]
 
 
 @pytest.mark.parametrize("target", [None, "HOST"])
@@ -1223,6 +1274,15 @@ def test_the_recording_phase_fetches_the_file_a_gui_run_left(
         assert report.passed(), report.text()
 
 
+def _ended_by(reason):
+    """The events of a run whose first turn ended for `reason`."""
+    ended = {"type": "run.finished", "payload": {"reason": reason}}
+    return {
+        "events": [{"type": "run.started", "payload": {}}, ended],
+        "has_more": False,
+    }
+
+
 class FakeRestartHost:
     """A host whose service restart kills the unrelated scope unless it
     survives, and whose run scopes are gone after the restart."""
@@ -1278,6 +1338,8 @@ class FakeRestartService:
         import runs_smoke
 
         self.calls.append(step)
+        if step == "events":
+            return runs_smoke.Answer(200, _ended_by("daemon_restart"))
         if step == "create":
             self.runs.append(f"r{len(self.runs)}")
             return runs_smoke.Answer(201, {"run_id": self.runs[-1], "state": "queued"})
@@ -1726,6 +1788,17 @@ def test_the_uninstall_phase_runs_only_when_it_is_asked_for(tmp_path, monkeypatc
             "PASS",
             "PASS",
         ),
+        # Its own time limit ended it, before the uninstall stopped anything.
+        (
+            {
+                "state": "interrupted",
+                "resumable": True,
+                "snapshot_status": "verified",
+                "ended_by": "turn_timeout",
+            },
+            "PASS",
+            "FAIL",
+        ),
         # Another run on this host may well be resumable. This one is the run
         # the uninstall found active, so this one is the check.
         ({"state": "failed", "resumable": False}, "PASS", "FAIL"),
@@ -1763,6 +1836,9 @@ def test_the_token_and_the_run_from_before_the_uninstall_are_read_back(
             asked.append(step)
             if run is None:
                 return runs_smoke.Answer(401, None)
+            if step == "events":
+                ended_by = run.get("ended_by", "daemon_restart")
+                return runs_smoke.Answer(200, _ended_by(ended_by))
             now = {key: value for key, value in run.items() if key != "then"}
             if "resume" in asked:
                 now["state"] = run.get("then", "completed")
@@ -1942,7 +2018,7 @@ class FakeUninstallDrive(FakeUninstallHost):
                 if step == "resume":
                     host.state["r1"] = "running"
                 run = {"run_id": run_id, "state": host.state[run_id]}
-                run |= {"events": [{"type": "run.finished"}], "has_more": False}
+                run |= _ended_by("daemon_restart")
                 run |= {"revision_sha": "a", "tree_sha": "b"}
                 if host.state[run_id] in ("interrupted", "completed"):
                     run |= {"resumable": True, "snapshot_status": "verified"}
@@ -2815,6 +2891,9 @@ def test_the_usage_of_runs_is_told_from_the_usage_of_the_desktop(tmp_path):
         ([], "romper-codex-bwrap", True),
         (["codex"], "romper-codex-bwrap", False),
         ([], "romper-run-bwrap", False),
+        # Both of these name every app.
+        ("all", "romper-codex-bwrap", False),
+        (None, "romper-codex-bwrap", False),
     ],
 )
 def test_an_app_added_by_hand_is_no_line_the_setup_must_bring_back(
@@ -2826,7 +2905,8 @@ def test_an_app_added_by_hand_is_no_line_the_setup_must_bring_back(
     import runs_smoke
 
     settings = tmp_path / "romper.toml"
-    settings.write_text(f"[apps]\ninstall = {json.dumps(install)}\n")
+    named = "" if install is None else f"[apps]\ninstall = {json.dumps(install)}\n"
+    settings.write_text(named)
     lines = [f"/etc/apparmor.d/romper-{one}-bwrap" for one in ("run", "codex")]
     owned = tmp_path / "owned"
 
