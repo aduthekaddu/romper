@@ -266,6 +266,7 @@ def test_acp_passes_over_a_reply_to_no_request_of_its_own(monkeypatch):
         {"id": "skills-reload"},
         {"id": "skills-reload", "result": {}, "error": {}},
         {"id": "skills-reload", "error": "refused"},
+        {"id": "skills-reload", "result": {}, "error": "refused"},
     ],
 )
 def test_acp_a_reply_that_is_no_other_requests_fails_the_turn(monkeypatch, reply):

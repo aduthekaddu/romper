@@ -904,6 +904,7 @@ def _lib_sh(tmp_path: Path, script: str) -> subprocess.CompletedProcess[str]:
         # No agent can have one of these names, and no copy the last two.
         "secrets/runs/Backup Copy.json",
         "secrets/runs/.hidden.json",
+        "secrets/runs/backup..old.json",
         f"secrets/runs/{'a' * 65}.json",
         "secrets/runs/.notes.tmp",
         "secrets/runs/.0123456789ABCDEF.tmp",

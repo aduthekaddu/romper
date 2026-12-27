@@ -271,18 +271,21 @@ def _adapters(tmp_path, *state, blocks=1, **answers):
     for limit in ("within 120 ", "within 600 ", "within 170 ")[: blocks + 1]:
         assert limit in script
         script = script.replace(limit, "within 1 ")
-    [end] = re.findall(r"^ *(\[\[ .*adapter-.*\]\])$", runs_recipe(), re.MULTILINE)
+    end = re.search(
+        r"^ *for one in .*\n(?:.*\n)*? *done$", runs_recipe(), re.MULTILINE
+    )[0]
     script += f"\necho 'the steps ran'\n{end}"
     listed = {"agent": "claude", "worker": "claude", "status": "ready"}
     ssh = {
         "run agents": (0, json.dumps({"agents": [listed]})),
-        "run show": (0, [json.dumps({"state": one}) for one in state]),
+        "run show": (0, [json.dumps({"state": one}) if one else "" for one in state]),
         "run create": (0, json.dumps({"run_id": "r1"})),
     }
-    proof = tmp_path / "proof"
+    # A checkout may lie in a folder whose name reads as a pattern.
+    proof = tmp_path / "proof [x]"
     proof.mkdir(exist_ok=True)
     done, asked = _in_the_session(
-        tmp_path, f"proof={proof}\n{script}", ssh=answers | ssh
+        tmp_path, f"proof={shlex.quote(str(proof))}\n{script}", ssh=answers | ssh
     )
     # A failed row stops nothing before the end.
     assert "the steps ran" in done.stdout or blocks == 2, done.stderr
@@ -326,6 +329,14 @@ def test_runs_recipe_steers_no_run_that_never_ran(tmp_path):
     assert "run stop r1" in asked[-1]
 
 
+def test_runs_recipe_does_not_take_an_unread_state_for_an_ended_turn(tmp_path):
+    """The connection drops once, right after the turn was seen to run."""
+    done, asked = _adapters(tmp_path, "queued", "running", None, "completed")
+
+    assert done.returncode == 0 and "FAIL" not in done.stdout, done.stdout
+    assert any("run steer" in line for line in asked)
+
+
 @pytest.mark.parametrize("ended", ["failed", "completed"])
 def test_runs_recipe_steers_no_turn_that_is_over(tmp_path, ended):
     """It proves no steer, and what it left still says why it ended."""
@@ -341,11 +352,17 @@ def test_runs_recipe_judges_an_agent_by_its_last_turn(tmp_path):
     The second answer is the one that counts, and it says nothing of Codex,
     which this block leaves for later."""
     assert _adapters(tmp_path, "queued", "failed")[0].returncode == 1
-    (tmp_path / "proof" / "adapter-codex-failed.private").write_text("")
+    (tmp_path / "proof [x]" / "adapter-codex-failed.private").write_text("")
     done, _ = _adapters(tmp_path, *RAN)
     assert done.returncode == 1 and "FAIL" not in done.stdout
 
-    (tmp_path / "proof" / "adapter-codex-failed.private").unlink()
+    (tmp_path / "proof [x]" / "adapter-codex-failed.private").unlink()
+    # An agent that is not ready any more had no second try.
+    assert _adapters(tmp_path, "queued", "failed")[0].returncode == 1
+    gone = {"run agents": (0, json.dumps({"agents": []}))}
+    done, _ = _adapters(tmp_path, *RAN, **gone)
+    assert done.returncode == 1 and "BLOCKED runs.adapters claude" in done.stdout
+
     assert _adapters(tmp_path, *RAN)[0].returncode == 0
 
 

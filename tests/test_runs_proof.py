@@ -727,20 +727,44 @@ def test_denial_probe_fails_when_the_target_is_reachable(case):
 @pytest.mark.parametrize(
     ("tried", "verdict"),
     [
-        ((0, b"romper-run refused\n"), "PASS"),
-        ((0, b"romper-run reads\n"), "FAIL"),
-        # `sudo` and `runuser` exit 1 as well when they never ran the test.
-        ((1, b""), "FAIL"),
-        # The test ran as somebody else.
-        ((0, b"root refused\n"), "FAIL"),
+        ("closed", "PASS"),
+        ("open", "FAIL"),
+        ("gone", "FAIL"),
+        # `sudo` and `runuser` never got as far as the look itself.
+        ("not run", "FAIL"),
+        # It ran as somebody else.
+        ("as root", "FAIL"),
     ],
 )
-def test_only_the_run_account_itself_can_say_it_was_refused(tried, verdict):
+def test_only_the_run_account_itself_can_say_it_was_refused(
+    tmp_path, monkeypatch, tried, verdict
+):
+    """The shell runs for real, on a folder this account may or may not read."""
     import runs_smoke
+
+    account = pwd.getpwuid(os.geteuid()).pw_name
+    if account == "root" and tried == "closed":
+        pytest.skip("root reads a closed folder")
+    monkeypatch.setattr(runs_smoke, "RUN_ACCOUNT", account)
+    monkeypatch.setattr(runs_smoke, "RUNS_DIR", tmp_path)
+    held = tmp_path / "r1" / "artifacts"
+    if tried != "gone":
+        held.mkdir(parents=True)
+        held.chmod(0o755 if tried == "open" else 0)
 
     class Host:
         def attempt(self, argv):
-            return tried if "runuser" in argv else (0, b"root reads\n")
+            assert argv[:2] == ["sudo", "-n"]
+            if "runuser" not in argv:
+                return 0, b"root reads\n"
+            if tried == "not run":
+                return 1, b""
+            if tried == "as root":
+                return 0, b"root Permission denied\n"
+            done = subprocess.run(
+                argv[argv.index("--") + 1 :], capture_output=True, check=False
+            )
+            return done.returncode, done.stdout
 
     owner = Answering(200, {"sha256": "ab", "bytes": 3})
     probes = runs_smoke.artifact_probes(
@@ -751,6 +775,8 @@ def test_only_the_run_account_itself_can_say_it_was_refused(tried, verdict):
     report = runs_smoke.Report()
 
     runs_smoke.judge(report, "artifact", probes)
+    if tried != "gone":
+        held.chmod(0o700)
 
     verdicts = {check.name: check.verdict.value for check in report.checks}
     assert verdicts["artifact root reads"] == "PASS"
@@ -1070,6 +1096,7 @@ def test_a_replay_names_the_first_run_wherever_that_run_has_got_to(
     import runs_smoke
 
     monkeypatch.setattr(runs_smoke, "one_worker", lambda *args: None)
+    monkeypatch.setattr(runs_smoke, "journal_end", lambda host: "s=1", raising=False)
     first = {"run_id": "r1", "state": "queued", "replayed": False}
     answers = [
         runs_smoke.Answer(201, first),
@@ -1080,8 +1107,6 @@ def test_a_replay_names_the_first_run_wherever_that_run_has_got_to(
 
     class Service:
         def call(self, step, fields):
-            if step == "list":
-                return runs_smoke.Answer(200, {"runs": []})
             return answers.pop(0)
 
     report = runs_smoke.Report()
@@ -1091,52 +1116,51 @@ def test_a_replay_names_the_first_run_wherever_that_run_has_got_to(
 
 
 @pytest.mark.parametrize(
-    ("before", "after", "verdict"),
+    ("started", "verdict"),
     [
-        ((), ("r1-1",), "PASS"),
-        # Another client's worker was there all the time.
-        (("old-1",), ("old-1", "r1-1"), "PASS"),
-        ((), ("r1-1", "r2-1"), "FAIL"),
-        # The second worker is done already. Its run is still listed.
-        ((), ("r1-1", "r2-1 ended"), "FAIL"),
-        (("old-1 ended",), ("old-1 ended", "r1-1"), "PASS"),
-        ((), (), "FAIL"),
+        (("r1-1",), "PASS"),
+        (("r1-1", "r2-1"), "FAIL"),
+        # A second worker of the same run, and a second launch of the same turn.
+        (("r1-1", "r1-2"), "FAIL"),
+        (("r1-1", "r1-1"), "FAIL"),
+        ((), "FAIL"),
     ],
 )
-def test_a_replayed_key_starts_one_worker(before, after, verdict):
-    """Two answers that name one run say nothing of what was started."""
+def test_a_replayed_key_starts_one_worker(started, verdict):
+    """Two answers that name one run say nothing of what was started. The
+    host's journal does, also of a worker that is done."""
     import runs_smoke
-
-    now = before
 
     class Host:
         def attempt(self, argv):
-            assert argv[-1] == "romper-run-*.scope"
-            listed = "".join(
-                f"romper-run-{one}.scope loaded active x\n"
-                for one in now
-                if not one.endswith(" ended")
-            )
-            return 0, listed.encode()
+            assert argv[:3] == ["sudo", "-n", "journalctl"]
+            if "--sync" in argv:
+                return 0, b""
+            if "--show-cursor" in argv:
+                return 0, b"-- cursor: s=1;i=2\n"
+            assert "--after-cursor=s=1;i=2" in argv
+            unit_started = "39f53479d3a045ac8e11786248231fbf"
+            lines = [{"UNIT": "romper-run-r1-1.scope", "MESSAGE_ID": "resources"}]
+            lines += [
+                {"UNIT": f"romper-run-{one}.scope", "MESSAGE_ID": unit_started}
+                for one in started
+            ]
+            return 0, "".join(json.dumps(line) + "\n" for line in lines).encode()
 
     class Service:
         def call(self, step, fields):
-            if step == "list":
-                runs = [{"run_id": one.split("-")[0]} for one in now]
-                return runs_smoke.Answer(200, {"runs": runs})
             assert (step, fields) == ("get", {"run_id": "r1"})
             return runs_smoke.Answer(200, {"run_id": "r1", "state": "running"})
 
+    host = Host()
     report = runs_smoke.Report()
-    earlier = runs_smoke.workers(Service(), Host())
-    now = after
 
-    runs_smoke.one_worker(Service(), Host(), "r1", earlier, report)
+    runs_smoke.one_worker(Service(), host, "r1", runs_smoke.journal_end(host), report)
 
     assert [check.verdict.value for check in report.checks] == [verdict]
 
 
-def test_a_replay_that_gets_no_answer_leaves_no_run_behind():
+def test_a_replay_that_gets_no_answer_leaves_no_run_behind(monkeypatch):
     import httpx
     import runs_smoke
 
@@ -1147,15 +1171,14 @@ def test_a_replay_that_gets_no_answer_leaves_no_run_behind():
             asked.append(step)
             if asked.count("create") == 2 and step == "create":
                 raise httpx.ReadTimeout("no answer")
-            if step == "list":
-                return runs_smoke.Answer(200, {"runs": []})
             first = {"run_id": "r1", "state": "queued", "replayed": False}
             return runs_smoke.Answer(201, first)
 
+    monkeypatch.setattr(runs_smoke, "journal_end", lambda host: "s=1", raising=False)
     with pytest.raises(httpx.ReadTimeout):
         runs_smoke.idempotency_phase(Service(), CommandHost(), runs_smoke.Report())
 
-    assert asked == ["list", "create", "create", "stop"]
+    assert asked == ["create", "create", "stop"]
 
 
 @pytest.mark.parametrize("target", [None, "HOST"])
@@ -1275,13 +1298,8 @@ def test_the_recording_phase_fetches_the_file_a_gui_run_left(
         assert report.passed(), report.text()
 
 
-def _ended_by(reason):
-    """The events of a run whose first turn ended for `reason`."""
-    ended = {"type": "run.finished", "payload": {"reason": reason}}
-    return {
-        "events": [{"type": "run.started", "payload": {}}, ended],
-        "has_more": False,
-    }
+# The turns of a run whose worker a stop of the service ended.
+STOPPED_TURNS = [{"seq": 1, "state": "interrupted", "reason": "daemon_restart"}]
 
 
 class FakeRestartHost:
@@ -1339,8 +1357,6 @@ class FakeRestartService:
         import runs_smoke
 
         self.calls.append(step)
-        if step == "events":
-            return runs_smoke.Answer(200, _ended_by("daemon_restart"))
         if step == "create":
             self.runs.append(f"r{len(self.runs)}")
             return runs_smoke.Answer(201, {"run_id": self.runs[-1], "state": "queued"})
@@ -1356,6 +1372,7 @@ class FakeRestartService:
                 "state": "interrupted",
                 "resumable": True,
                 "snapshot_status": "verified",
+                "turns": STOPPED_TURNS,
             }
         return runs_smoke.Answer(200, run)
 
@@ -1795,7 +1812,7 @@ def test_the_uninstall_phase_runs_only_when_it_is_asked_for(tmp_path, monkeypatc
                 "state": "interrupted",
                 "resumable": True,
                 "snapshot_status": "verified",
-                "ended_by": "turn_timeout",
+                "turns": [{"seq": 1, "reason": "turn_timeout"}],
             },
             "PASS",
             "FAIL",
@@ -1837,10 +1854,8 @@ def test_the_token_and_the_run_from_before_the_uninstall_are_read_back(
             asked.append(step)
             if run is None:
                 return runs_smoke.Answer(401, None)
-            if step == "events":
-                ended_by = run.get("ended_by", "daemon_restart")
-                return runs_smoke.Answer(200, _ended_by(ended_by))
-            now = {key: value for key, value in run.items() if key != "then"}
+            now = {"turns": STOPPED_TURNS}
+            now |= {key: value for key, value in run.items() if key != "then"}
             if "resume" in asked:
                 now["state"] = run.get("then", "completed")
                 if now["state"] == "completed" and not host.attempts:
@@ -2019,7 +2034,8 @@ class FakeUninstallDrive(FakeUninstallHost):
                 if step == "resume":
                     host.state["r1"] = "running"
                 run = {"run_id": run_id, "state": host.state[run_id]}
-                run |= _ended_by("daemon_restart")
+                run |= {"events": [{"type": "run.finished"}], "has_more": False}
+                run |= {"turns": STOPPED_TURNS}
                 run |= {"revision_sha": "a", "tree_sha": "b"}
                 if host.state[run_id] in ("interrupted", "completed"):
                     run |= {"resumable": True, "snapshot_status": "verified"}
