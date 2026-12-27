@@ -19,7 +19,7 @@ Read `AGENTS.md`, [ARCHITECTURE.md](../../../ARCHITECTURE.md), and the affected 
 | Fast lane | Level 1 and the [fast lane Level 3 recipe](references/planned-slices.md#v1-slice-8-webrtc-fast-lane). |
 | v2 slice 1 (multi-agent catalog, sign-in checks, and hooks) | Level 1 and the [v2 slice 1 proof gate](references/planned-slices.md#v2-slice-1-multi-agent-catalog-sign-in-checks-and-hooks). |
 | v2 slice 2 (human desktop MCP, per-agent displays, and session recording) | Level 1 and the [v2 slice 2 proof gate](references/planned-slices.md#v2-slice-2-human-desktop-mcp-per-agent-displays-and-session-recording). |
-| v2 slice 3 (cloud-agent run manager and live steering) | Level 1 and the [v2 slice 3 proof gate](references/planned-slices.md#v2-slice-3-cloud-agent-run-manager-and-live-steering). |
+| v2 slice 3 (cloud-agent run manager and live steering) | Level 1 and the [runs Level 3 recipe](features/runs.md). |
 | v2 slice 4 (draft pull request publisher and bot triggers) | Level 1 and the [v2 slice 4 proof gate](references/planned-slices.md#v2-slice-4-draft-pull-request-publisher-and-bot-triggers). |
 | v2 slice 5 (operational alerts, persistent backup status, and web wall) | Level 1 and the [v2 slice 5 proof gate](references/planned-slices.md#v2-slice-5-operational-alerts-persistent-backup-status-and-web-wall). |
 

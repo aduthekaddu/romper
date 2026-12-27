@@ -237,3 +237,48 @@ def test_acp_an_answer_to_a_prompt_that_was_never_taken_completes_nothing(monkey
 
     assert failure.value.code == "worker_failed"
     assert (on_started.call_count, on_event.call_count) == (0, 0)
+
+
+def test_acp_passes_over_a_reply_to_no_request_of_its_own(monkeypatch):
+    """Grok answers its own `skills-reload` on the wire, in the middle of a
+    turn. romper numbers its requests, so an answer under a name is to none of
+    them, and it failed a turn that was going well (F7)."""
+    outcome, ended = _one_turn(
+        monkeypatch,
+        reply_at=5,
+        reason="end_turn",
+        on_started=Mock(),
+        after_the_prompt=(
+            _text_of("test-session", "working"),
+            {"id": "skills-reload", "result": {"result": {"reloaded": 1}}},
+        ),
+    )
+
+    assert (outcome, ended) == (TurnOutcome.COMPLETED, 5)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        *({"id": answered, "result": {}} for answered in (1, 2, 4, None)),
+        # A number stays a number of romper's between quotes.
+        {"id": "5", "error": {"code": -32000, "message": "refused"}},
+        {"id": "skills-reload"},
+        {"id": "skills-reload", "result": {}, "error": {}},
+        {"id": "skills-reload", "error": "refused"},
+        {"id": "skills-reload", "result": {}, "error": "refused"},
+    ],
+)
+def test_acp_a_reply_that_is_no_other_requests_fails_the_turn(monkeypatch, reply):
+    """Only a whole reply to a request that is plainly not romper's is passed
+    over. Any other may be the answer the turn waits for."""
+    with pytest.raises(RunError) as refused:
+        _one_turn(
+            monkeypatch,
+            reply_at=5,
+            reason="end_turn",
+            on_started=Mock(),
+            after_the_prompt=(reply,),
+        )
+
+    assert refused.value.code == "worker_protocol_error"

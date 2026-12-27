@@ -138,16 +138,30 @@ forget() {
   rm -f "$temp"
 }
 
+# The run credentials are matched by the two shapes of name their store writes,
+# not by agent: an operator can name an agent of their own. The first shape is
+# valid_repo_slug in romper/runs/__init__.py. A folder that is a link leads to
+# files romper may never have written, so nothing in it is removed.
 cleanup_etc() {
   local path
+  local -r stored='^([a-z0-9][a-z0-9._-]{0,63}\.json|\.[0-9a-f]{16}\.tmp)$'
   owned "$ETC" || return 0
   rm -f "$ETC/romper.toml" "$ETC/romper.env" "$ETC/nftables.nft" \
     "$ETC/cloudflare.json" "$ETC/tailscale.json" \
-    "$ETC/runs-serve.json" "$ETC/runs-serve.lock" \
-    "$ETC/secrets/cloudflare-api-token" "$ETC/secrets/tunnel-token" \
-    "$ETC/secrets/tailscale-auth-key" "$ETC/secrets/runs-webhook.key" \
-    "$ETC/secrets/runs/codex.json"
-  rmdir "$ETC/secrets/runs" "$ETC/secrets" "$ETC" 2>/dev/null || true
+    "$ETC/runs-serve.json" "$ETC/runs-serve.lock"
+  if [[ ! -L $ETC/secrets ]]; then
+    rm -f "$ETC/secrets/cloudflare-api-token" "$ETC/secrets/tunnel-token" \
+      "$ETC/secrets/tailscale-auth-key" "$ETC/secrets/runs-webhook.key"
+    if [[ ! -L $ETC/secrets/runs ]]; then
+      for path in "$ETC"/secrets/runs/*.json "$ETC"/secrets/runs/.*.tmp; do
+        if [[ -f $path && ${path##*/} =~ $stored && ${path%.json} != *..* ]]; then
+          rm -f "$path"
+        fi
+      done
+    fi
+    rmdir "$ETC/secrets/runs" 2>/dev/null || true
+  fi
+  rmdir "$ETC/secrets" "$ETC" 2>/dev/null || true
   if [[ -e $ETC || -L $ETC ]]; then
     log "Kept $ETC"
     while IFS= read -r path; do log "Kept $path"; done < <(find "$ETC" -mindepth 1 -print)

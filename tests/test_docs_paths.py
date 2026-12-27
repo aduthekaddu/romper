@@ -1,10 +1,11 @@
-"""The host documents name only paths romper's own code holds.
+"""The documents name only host paths romper's own code holds.
 
-`docs/host.md` and `docs/threat-model.md` tell an operator where romper keeps
-things on the host. A path that is wrong there is worse than no path: the
-operator reads the wrong file, or trusts an owner and a mode that nothing
-sets. So every absolute path those two documents print in backticks, under the
-four trees romper writes to, has to be a path the code itself names.
+`docs/host.md`, `docs/threat-model.md`, `docs/runs.md` and `ARCHITECTURE.md`
+tell an operator where romper keeps things on the host. A path that is wrong
+there is worse than no path: the operator reads the wrong file, or trusts an
+owner and a mode that nothing sets. So every absolute path those documents
+print in backticks, under the trees romper writes to, has to be a path the
+code itself names.
 
 The paths the code names are collected, never listed here. A test that held
 the same strings as the documents would only prove the two copies agree. They
@@ -28,12 +29,23 @@ import pytest
 import romper
 
 ROOT = Path(__file__).resolve().parent.parent
-DOCUMENTS = ("docs/host.md", "docs/threat-model.md")
-# The four trees romper writes to on a host. A path outside them, such as
+DOCUMENTS = (
+    "docs/host.md",
+    "docs/threat-model.md",
+    "docs/runs.md",
+    "ARCHITECTURE.md",
+)
+# The trees romper writes to on a host. A path outside them, such as
 # `/etc/ssl/certs`, belongs to the distribution and is not romper's to hold.
 # `/opt/romper` is in the list because the Hermes runtime a run executes and
 # the sandbox copy it runs inside both live there.
-TREES = ("/etc/romper", "/opt/romper", "/run", "/var/lib/romper")
+TREES = (
+    "/etc/romper",
+    "/opt/romper",
+    "/run",
+    "/var/lib/romper",
+    "/var/log/romper",
+)
 BACKTICKED = re.compile(r"`([^`\n]+)`")
 # An absolute path as a document or a shell script writes one. A shell variable
 # or a brace makes it not a literal path, so those characters end the match.
@@ -45,7 +57,7 @@ def _under_a_tree(text: str) -> bool:
 
 
 def documented_paths(text: str) -> set[str]:
-    """Every absolute path under the four trees this document backticks."""
+    """Every absolute path under those trees this document backticks."""
     found = set()
     for match in BACKTICKED.finditer(text):
         token = match.group(1).rstrip("/")
@@ -144,7 +156,7 @@ def test_a_path_the_code_does_not_hold_is_reported(named: frozenset[str]) -> Non
     assert unnamed(documented_paths("`/etc/romper/secrets`"), named) == []
 
 
-def test_only_backticked_absolute_paths_under_the_four_trees_are_read() -> None:
+def test_only_backticked_absolute_paths_under_those_trees_are_read() -> None:
     text = (
         "`/etc/romper/romper.toml` and /etc/romper/loose and `/etc/ssl/certs` "
         "and `romper run serve` and `/run/romper-runs/` and `$ETC/romper.toml`"

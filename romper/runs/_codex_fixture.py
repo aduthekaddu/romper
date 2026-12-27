@@ -50,6 +50,9 @@ EAI_NAMES = {
 MAX_CHILD_READY_BYTES = 64
 IDLE_TIMEOUT_SECONDS = 60.0
 HOLD_TIMEOUT_SECONDS = 45.0
+# A turn at the gate waits for whoever drives it, who may read a whole host over
+# SSH before letting it go.
+GATE_TIMEOUT_SECONDS = 180.0
 HOLD_CHILD_START_TIMEOUT_SECONDS = 5.0
 HOLD_CHILD_DRAIN_TIMEOUT_SECONDS = 4.0
 HOLD_CHILD_LIFETIME_SECONDS = HOLD_TIMEOUT_SECONDS + 5.0
@@ -1087,7 +1090,7 @@ def _run_gated_turn(
         _send_error(req_id, -32000, "fixture partial workspace edit failed")
         return 1
     _item_completed(_file_change("fixture-item-partial", PARTIAL_FILE, "add"))
-    deadline = time.monotonic() + HOLD_TIMEOUT_SECONDS
+    deadline = time.monotonic() + GATE_TIMEOUT_SECONDS
     while True:
         try:
             if _read_marker(GATE_RELEASE_FILE, MAX_HOLD_MARKER_BYTES) is not None:

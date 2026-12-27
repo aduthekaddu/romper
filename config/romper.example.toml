@@ -128,7 +128,7 @@ install = "all"
 # binary_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 # Available catalog workers are claude, grok, agy, cursor-agent, opencode
 # and hermes. The agy and cursor-agent rows lack a credential file channel.
-# The six catalog invocations and their output formats await host verification.
+# [host] romper run create refuses those two.
 # [runs.agents.claude]
 # worker = "claude"
 

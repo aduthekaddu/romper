@@ -13,11 +13,11 @@ With HOST every host command runs through `ssh HOST sudo -n bash -s`; with
 host that has no SSH to itself. The transport is the only difference.
 
 The host needs three repository slugs in `/etc/romper/romper.toml`, all three
-pointing at one root-owned mirror the caller created, each with its own
-`base_ref`: `scratch` (a plain run), `hold` (a run whose worker holds until it
-is stopped) and `probe` (a run whose worker probes what it can reach). Every
-command's output is kept under --out, which may hold host names and addresses,
-so only the check names and verdicts are printed.
+pointing at one root-owned mirror, which `tests/runs_probe_marker.py mirror`
+makes, each with its own `base_ref`: `scratch` (a plain run), `hold` (a run
+whose worker holds until it is stopped) and `probe` (a run whose worker probes
+what it can reach). Every command's output is kept under --out, which may hold
+host names and addresses, so only the check names and verdicts are printed.
 
 With --slice3e it runs 3E's checks instead: steps 2 and 5 to 10 of that
 sub-slice's Level 3 plan, which are the store's own version and what setup
