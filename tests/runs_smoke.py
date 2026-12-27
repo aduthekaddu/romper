@@ -1341,11 +1341,11 @@ def artifact_probes(
     directory = f"{RUNS_DIR}/{artifact['run_id']}/{layout.ARTIFACTS}"
     # `sudo` and `runuser` can fail before anything is tried, and a look can fail
     # for another reason than a refusal. So the account that looked says who it
-    # is and what it was told.
+    # is and what `ls` said of this very folder.
     tried = (
-        'said=$(LC_ALL=C ls "$1" 2>&1 >/dev/null) && said=reads; '
-        'echo "$(id -un) ${said##*: }"'
+        'said=$(LC_ALL=C ls "$1" 2>&1 >/dev/null) && said=reads; echo "$(id -un) $said"'
     )
+    closed = f"ls: cannot open directory '{directory}': Permission denied"
     for account in ("root", RUN_ACCOUNT):
         became = [] if account == "root" else ["runuser", "-u", account, "--"]
         argv = ["sudo", "-n", *became, "sh", "-c", tried, "sh", directory]
@@ -1358,7 +1358,7 @@ def artifact_probes(
                 f"ls {directory} as {account}",
                 f"exit {code}: {said}",
                 said == f"{account} reads",
-                said == f"{account} Permission denied",
+                said == f"{account} {closed}",
                 account == "root",
             )
         )

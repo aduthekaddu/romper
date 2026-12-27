@@ -268,9 +268,12 @@ def _adapters(tmp_path, *state, blocks=1, **answers):
     ]
     assert len(steps) == 2
     script = "\n".join(steps[:blocks])
-    for limit in ("within 120 ", "within 600 ", "within 170 ")[: blocks + 1]:
+    # States that follow each other come to an end, so they need no short limit.
+    short = 1 if len(state) == 1 else 30
+    limits = {"within 120 ": short, "within 600 ": short, "within 170 ": 1}
+    for limit, seconds in list(limits.items())[: blocks + 1]:
         assert limit in script
-        script = script.replace(limit, "within 1 ")
+        script = script.replace(limit, f"within {seconds} ")
     end = re.search(
         r"^ *for one in .*\n(?:.*\n)*? *done$", runs_recipe(), re.MULTILINE
     )[0]
