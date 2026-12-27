@@ -210,11 +210,13 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    ready=$(python3 -c 'import json, sys; print(" ".join(a["agent"] for a in json.load(open(sys.argv[1]))["agents"] if a["status"] == "ready" and a["worker"] != "fixture"))' "$proof/agents.private")
    settled=(completed interrupted stopped failed)
    run_id_of() { python3 -c 'import json, sys; print(json.load(sys.stdin)["run_id"])'; }
-   within() { # SECONDS RUN STATE...: wait until the run is in one of the states
-     local deadline=$((SECONDS + $1))
-     shift
-     until timeout 60 ssh "$HOST" sudo -n romper run show "$1" --json |
-       python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["state"] not in sys.argv[2:])' "$@"; do
+   within() { # SECONDS RUN STATE...: wait until the run is in one of the states, and leave the last one read in $state
+     local deadline=$((SECONDS + $1)) run=$2
+     shift 2
+     while :; do
+       state=$(timeout 60 ssh "$HOST" sudo -n romper run show "$run" --json |
+         python3 -c 'import json, sys; print(json.load(sys.stdin)["state"])') || state=unread
+       case " $* " in *" $state "*) return 0 ;; esac
        [ "$SECONDS" -lt "$deadline" ] || return 1
        sleep 5
      done
@@ -223,11 +225,11 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
      echo "FAIL runs.adapters $1: $2" | tee "$proof/adapter-$1-failed.private"
    }
    for agent in ${adapters:-claude grok agy cursor-agent opencode hermes acp cli}; do
-     rm -f "$proof/adapter-$agent-failed.private"
      case " $ready " in
        *" $agent "*) ;;
        *) echo "BLOCKED runs.adapters $agent: no ready worker of its own on this host"; continue ;;
      esac
+     rm -f "$proof/adapter-$agent-failed.private"
      run_id=$(timeout 60 ssh "$HOST" sudo -n romper run create --repo scratch --agent "$agent" --prompt "'Add a line to the end of NOTES.md. Then run the shell command sleep 90, and stop.'" --json | run_id_of) ||
        { failed "$agent" 'the run was not created'; continue; }
      if ! within 120 "$run_id" running "${settled[@]}"; then
@@ -235,14 +237,14 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
        timeout 60 ssh "$HOST" sudo -n romper run stop "$run_id" --json >/dev/null
        continue
      fi
-     if within 0 "$run_id" running; then
+     if [ "$state" = running ]; then
        timeout 60 ssh "$HOST" sudo -n romper run steer "$run_id" --prompt "'Also add a second line.'" --json >"$proof/adapter-$agent-steer.private" 2>&1 || true
        if grep -q steer_unsupported "$proof/adapter-$agent-steer.private"; then
          sleep 45 # its line is in the file by then, and its turn still runs
          timeout 60 ssh "$HOST" sudo -n romper run interrupt "$run_id" --json >"$proof/adapter-$agent-interrupt.private" 2>&1 || true
        fi
      else
-       failed "$agent" 'its turn was over before it could be steered'
+       failed "$agent" "its turn was over before it could be steered: $state"
      fi
      if ! within 600 "$run_id" "${settled[@]}"; then
        failed "$agent" 'not settled in ten minutes'
@@ -349,7 +351,9 @@ Configure `[runs.repos.<slug>]` in the host's `romper.toml`. Create a token in a
    # 2 is a drive with a BLOCKED or INCONCLUSIVE row and no failed one.
    [[ $runs_rc == [02] && $uninstall_rc == [02] ]]
    # Every adapter's last try, by the files `failed` wrote.
-   [[ -z $(compgen -G "$proof/adapter-*-failed.private") ]]
+   for one in "$proof"/adapter-*-failed.private; do
+     if [ -e "$one" ]; then cat "$one"; exit 1; fi
+   done
    ```
 
 ## Verdicts

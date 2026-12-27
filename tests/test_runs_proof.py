@@ -1273,7 +1273,8 @@ def test_the_recording_phase_fetches_the_file_a_gui_run_left(
         def attempt(self, argv):
             super().attempt(argv)
             runs_as_itself = "runuser" in argv
-            return 0, b"romper-run refused" if runs_as_itself else b"root reads"
+            said = b"romper-run Permission denied" if runs_as_itself else b"root reads"
+            return 0, said
 
     host = Host()
     host.command = lambda argv: host.attempts.append(argv) or b""

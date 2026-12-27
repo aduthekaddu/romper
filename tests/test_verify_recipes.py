@@ -359,7 +359,7 @@ def test_runs_recipe_judges_an_agent_by_its_last_turn(tmp_path):
     (tmp_path / "proof [x]" / "adapter-codex-failed.private").unlink()
     # An agent that is not ready any more had no second try.
     assert _adapters(tmp_path, "queued", "failed")[0].returncode == 1
-    gone = {"run agents": (0, json.dumps({"agents": []}))}
+    gone = {"run agents --json": (0, json.dumps({"agents": []}))}
     done, _ = _adapters(tmp_path, *RAN, **gone)
     assert done.returncode == 1 and "BLOCKED runs.adapters claude" in done.stdout
 

@@ -1339,9 +1339,13 @@ def artifact_probes(
             )
         )
     directory = f"{RUNS_DIR}/{artifact['run_id']}/{layout.ARTIFACTS}"
-    # `sudo` and `runuser` fail with 1 as `test` does, so the account that ran
-    # the test says who it is and what it found.
-    tried = 'test -r "$1" && found=reads || found=refused; echo "$(id -un) $found"'
+    # `sudo` and `runuser` can fail before anything is tried, and a look can fail
+    # for another reason than a refusal. So the account that looked says who it
+    # is and what it was told.
+    tried = (
+        'said=$(LC_ALL=C ls "$1" 2>&1 >/dev/null) && said=reads; '
+        'echo "$(id -un) ${said##*: }"'
+    )
     for account in ("root", RUN_ACCOUNT):
         became = [] if account == "root" else ["runuser", "-u", account, "--"]
         argv = ["sudo", "-n", *became, "sh", "-c", tried, "sh", directory]
@@ -1351,10 +1355,10 @@ def artifact_probes(
             Probe(
                 "artifact",
                 f"{'root' if account == 'root' else 'run account'} reads",
-                f"test -r {directory} as {account}",
+                f"ls {directory} as {account}",
                 f"exit {code}: {said}",
                 said == f"{account} reads",
-                said == f"{account} refused",
+                said == f"{account} Permission denied",
                 account == "root",
             )
         )
@@ -1475,7 +1479,7 @@ def restart_phase(rest: Remote, host: Host, report: Report) -> None:
         runs = [wait_for(rest, run_id, SETTLED_RUN_STATES) for run_id in run_ids]
         left = [r for r in run_ids if active(scopes.unit_name(r, 1))]
         after = active(unrelated), display()
-        settled = all(_left_resumable(rest, run) for run in runs)
+        settled = all(_left_resumable(run) for run in runs)
         report.add(
             "restart settles",
             Verdict.PASS if settled else Verdict.FAIL,
@@ -2423,23 +2427,16 @@ def surviving_token(remote: Remote, report: Report) -> None:
     )
 
 
-def _left_resumable(remote: Remote, run: Mapping[str, object]) -> bool:
+def _left_resumable(run: Mapping[str, object]) -> bool:
     """What stopping the daemon must leave of a run that was active. A turn
-    that met its own time limit leaves the same state, so the run's last
-    event has to name the stop."""
-    if (
-        run.get("state") != "interrupted"
-        or run.get("resumable") is not True
-        or run.get("snapshot_status") != "verified"
-    ):
-        return False
-    fields = {"run_id": run["run_id"], "after_seq": 0, "limit": 1000}
-    ended = [
-        event["payload"].get("reason")
-        for event in _body(remote.call("events", fields))["events"]
-        if event["type"] == "run.finished"
-    ]
-    return ended[-1:] == [DAEMON_RESTART]
+    that met its own time limit leaves the same state, so the last turn has to
+    name the stop."""
+    return (
+        run.get("state") == "interrupted"
+        and run.get("resumable") is True
+        and run.get("snapshot_status") == "verified"
+        and run["turns"][-1]["reason"] == DAEMON_RESTART
+    )
 
 
 def finished_recording(remote: Remote) -> Mapping[str, object]:
@@ -2512,7 +2509,7 @@ def resumes_after_reinstall(
     the worktree and the snapshot that survived it."""
     run = _body(remote.call("get", {"run_id": run_id}))
     said = f"the run active before the uninstall settled {run.get('state')}"
-    if not _left_resumable(remote, run):
+    if not _left_resumable(run):
         report.add("surviving resume", Verdict.FAIL, said)
         return
     whole, then = resumes(remote, host, run_id)
@@ -2789,35 +2786,43 @@ def coverage(calls: Iterable[str], report: Report) -> None:
     )
 
 
-def run_scopes(host: Host) -> set[str]:
-    """The scope of every worker that is active now."""
-    listing = ["systemctl", "list-units", "--plain", "--no-legend", "--state=active"]
-    code, said = host.attempt([*listing, "romper-run-*.scope"])
+# systemd's own name for "this unit has started", in every journal entry of it.
+UNIT_STARTED = "39f53479d3a045ac8e11786248231fbf"
+
+
+def _journal(host: Host, *asked: str) -> list[str]:
+    code, said = host.attempt(["sudo", "-n", "journalctl", *asked])
     if code:
-        raise ProofError("systemd did not list the run scopes")
-    return {line.split()[0] for line in said.decode().splitlines() if line.strip()}
+        raise ProofError("the host's journal did not answer")
+    return said.decode().splitlines()
 
 
-def workers(rest: Remote, host: Host) -> set[str]:
-    """The scopes of the workers active now, and the first scope of every run
-    the service lists: a worker that is done has no scope, and its run stays
-    in the list."""
-    runs = _body(rest.call("list", {}))["runs"]
-    return run_scopes(host) | {scopes.unit_name(run["run_id"], 1) for run in runs}
+def journal_end(host: Host) -> str:
+    """Where the host's journal ends now."""
+    [last] = _journal(host, "--quiet", "--lines=0", "--show-cursor")
+    return last.removeprefix("-- cursor: ")
+
+
+def workers_started(host: Host, since: str) -> list[str]:
+    """The scope of every worker started after `since`, once for each start.
+    The journal keeps the start of a worker that is done."""
+    _journal(host, "--sync")
+    fields = "--output-fields=UNIT,MESSAGE_ID"
+    asked = ["--quiet", "--output=json", fields, f"--after-cursor={since}"]
+    entries = map(json.loads, _journal(host, *asked, "--unit=romper-run-*.scope"))
+    return [one["UNIT"] for one in entries if one.get("MESSAGE_ID") == UNIT_STARTED]
 
 
 def one_worker(
-    rest: Remote, host: Host, run_id: str, earlier: set[str], report: Report
+    rest: Remote, host: Host, run_id: str, since: str, report: Report
 ) -> None:
-    """The replayed run's own first turn is active, and is the only worker
-    that was not there before the key was used."""
+    """The replayed run's own first turn is the only worker started since the
+    key was first used."""
     wait_for(rest, run_id, frozenset({"running"}))
-    started = workers(rest, host) - earlier
-    own = scopes.unit_name(run_id, 1)
-    whole = started == {own} and own in run_scopes(host)
+    started = workers_started(host, since)
     report.add(
         "idempotency worker",
-        Verdict.PASS if whole else Verdict.FAIL,
+        Verdict.PASS if started == [scopes.unit_name(run_id, 1)] else Verdict.FAIL,
         f"{len(started)} workers started for one key used twice",
     )
 
@@ -2825,7 +2830,7 @@ def one_worker(
 def idempotency_phase(rest: Remote, host: Host, report: Report) -> None:
     """One key replayed names one run and starts one worker; the same key with
     a changed prompt is refused with 409."""
-    earlier = workers(rest, host)
+    since = journal_end(host)
     key = f"proof-{uuid.uuid4().hex}"
     fields = {"repo": REPO, "agent": AGENT, "prompt": PROMPT, "idempotency_key": key}
     first = rest.call("create", fields)
@@ -2848,7 +2853,7 @@ def idempotency_phase(rest: Remote, host: Host, report: Report) -> None:
             Verdict.PASS if conflict else Verdict.FAIL,
             f"changed prompt answered {_said(changed)}",
         )
-        one_worker(rest, host, str(run_id), earlier, report)
+        one_worker(rest, host, str(run_id), since, report)
     finally:
         stop_all(rest, [run_id])
 
