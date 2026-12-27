@@ -2809,6 +2809,40 @@ def test_the_usage_of_runs_is_told_from_the_usage_of_the_desktop(tmp_path):
     assert reading() == "run turns 0 tokens 0 0 0 0"
 
 
+@pytest.mark.parametrize(
+    ("install", "lost", "same"),
+    [
+        ([], "romper-codex-bwrap", True),
+        (["codex"], "romper-codex-bwrap", False),
+        ([], "romper-run-bwrap", False),
+    ],
+)
+def test_an_app_added_by_hand_is_no_line_the_setup_must_bring_back(
+    tmp_path, install, lost, same
+):
+    """An uninstall takes every app's sandbox profile, and a setup brings back
+    those of the apps the settings name. A Codex added with `romper apps
+    install` failed a reinstall that had lost nothing."""
+    import runs_smoke
+
+    settings = tmp_path / "romper.toml"
+    settings.write_text(f"[apps]\ninstall = {json.dumps(install)}\n")
+    lines = [f"/etc/apparmor.d/romper-{one}-bwrap" for one in ("run", "codex")]
+    owned = tmp_path / "owned"
+
+    def read(held):
+        owned.write_text("".join(f"{line}\n" for line in ["/opt/romper", *held]))
+        return subprocess.run(
+            [sys.executable, "-c", runs_smoke.LEDGERS, str(settings), str(owned)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+
+    kept = [line for line in lines if not line.endswith(lost)]
+    assert (read(lines) == read(kept)) is same
+
+
 def test_the_reinstall_is_held_to_every_unit_ledger_and_serve_entry():
     """romper is more than its run service, and the setup has to bring all of
     it back."""
@@ -2823,6 +2857,7 @@ def test_the_reinstall_is_held_to_every_unit_ledger_and_serve_entry():
     }
     for name in ("romper ledgers", "serve entries", "firewall rules"):
         assert back[name].want == runs_smoke.SAME
+    assert back["romper ledgers"].argv[-4] == runs_smoke.SETTINGS
     assert back["romper ledgers"].argv[-3:] == tuple(
         f"/var/lib/romper/{one}" for one in ("owned", "accounts", "packages")
     )
