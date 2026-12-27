@@ -1696,12 +1696,13 @@ print("live %d unverified %d" % (live, unverified))
 # snapshot values and its last seq are what the reinstalled service must
 # still answer with, and its snapshot repository must still hold both refs. A
 # run whose directory was cleaned away before has nothing left to lose, so a
-# host needs at least one whole run for this to say anything.
+# host needs at least one whole run for this to say anything. A repository that
+# is there and does not answer ends the reading.
 COMPLETED_RUNS = (
     _LINES
     + _STORE
     + """
-import subprocess
+import os, subprocess
 lines, whole = [], 0
 for run in rows(
     sys.argv[1],
@@ -1709,6 +1710,7 @@ for run in rows(
     " WHERE state = 'completed'",
 ):
     run_id = str(run["run_id"])
+    store = "%s/%s/snapshots.git" % (sys.argv[2], run_id)
     last = rows(
         sys.argv[1], "SELECT MAX(seq) FROM events WHERE run_id = ?", run_id
     )[0][0]
@@ -1718,7 +1720,7 @@ for run in rows(
             [
                 "git",
                 "--git-dir",
-                "%s/%s/snapshots.git" % (sys.argv[2], run_id),
+                store,
                 "rev-parse",
                 "--verify",
                 ref + "^{commit}",
@@ -1727,7 +1729,9 @@ for run in rows(
             text=True,
             check=False,
         )
-        refs.append(git.stdout.strip() if git.returncode == 0 else "absent")
+        if git.returncode and os.path.isdir(store):
+            raise SystemExit("a snapshot store does not answer")
+        refs.append("absent" if git.returncode else git.stdout.strip())
     whole += "absent" not in refs and refs[1] == run["revision_sha"]
     lines.append(
         " ".join(
