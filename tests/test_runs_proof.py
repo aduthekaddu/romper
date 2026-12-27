@@ -2811,6 +2811,34 @@ def test_nothing_left_to_lose_is_no_proof_that_it_survived(tmp_path, gone):
     assert _said_by(source, paths["database"], paths["runs"]).returncode != 0
 
 
+@pytest.mark.parametrize("lost", ["the folder", "its refs"])
+def test_a_snapshot_store_that_does_not_answer_is_no_reading(tmp_path, lost):
+    """A run whose folder was cleaned away has nothing left to lose. A store
+    that is there and does not answer would read the same on both sides."""
+    import sqlite3
+
+    import runs_smoke
+
+    paths = _readback_fixture(tmp_path)
+    [run] = [one for one in Path(paths["runs"]).iterdir() if one.is_dir()]
+    with sqlite3.connect(paths["database"]) as conn:
+        held = conn.execute("SELECT * FROM runs").fetchone()
+        named = [column[1] for column in conn.execute("PRAGMA table_info(runs)")]
+        copy = [
+            "other" if n == "run_id" else v for n, v in zip(named, held, strict=True)
+        ]
+        marks = ", ".join("?" * len(copy))
+        conn.execute(f"INSERT INTO runs VALUES ({marks})", copy)
+    if lost == "its refs":
+        (run.parent / "other" / "snapshots.git").mkdir(parents=True)
+
+    done = _said_by(runs_smoke.COMPLETED_RUNS, paths["database"], paths["runs"])
+
+    assert (done.returncode == 0) is (lost == "the folder"), done.stderr
+    if lost == "the folder":
+        assert done.stdout.startswith("completed runs: 1 whole of 2 ")
+
+
 def test_the_command_must_list_the_runs_the_store_holds(tmp_path):
     """As many runs is not the same runs."""
     import runs_smoke
