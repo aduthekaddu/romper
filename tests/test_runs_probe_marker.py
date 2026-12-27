@@ -197,7 +197,15 @@ def test_the_driver_releases_a_turn_by_the_name_the_fixture_looks_for() -> None:
 
 
 @pytest.mark.parametrize(
-    "held", ["a repository", "a link", "a linked folder", "in its place"]
+    "held",
+    [
+        "a repository",
+        "a link",
+        "a link to a mirror",
+        "a linked folder",
+        "in its place",
+        "in its very folder",
+    ],
 )
 def test_the_mirror_never_takes_the_place_of_something_it_did_not_make(
     held: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -211,12 +219,27 @@ def test_the_mirror_never_takes_the_place_of_something_it_did_not_make(
     folder = tmp_path / "romper-proof"
     if held == "a linked folder":
         folder.symlink_to(theirs.parent)
-    elif held == "in its place":
-        # The mirror was made here once, then removed for another repository.
+    elif held.startswith("in its"):
+        # The mirror was made here once, then removed for another repository. A
+        # file system may give the new folder the number of the old one.
         mirror, _ = _make_mirror("matrix", tmp_path, monkeypatch)
-        mirror.rename(tmp_path / "old.git")
-        theirs.rename(mirror)
+        old = tmp_path / "old.git"
+        if held == "in its place":
+            mirror.rename(old)
+            theirs.rename(mirror)
+        else:
+            old.mkdir()
+            for part in list(mirror.iterdir()):
+                part.rename(old / part.name)
+            for part in list(theirs.iterdir()):
+                part.rename(mirror / part.name)
         theirs = mirror
+        before = sorted(str(path) for path in theirs.rglob("*"))
+    elif held == "a link to a mirror":
+        mirror, _ = _make_mirror("matrix", tmp_path, monkeypatch)
+        theirs = tmp_path / "elsewhere.git"
+        mirror.rename(theirs)
+        mirror.symlink_to(theirs)
         before = sorted(str(path) for path in theirs.rglob("*"))
     else:
         folder.mkdir()
