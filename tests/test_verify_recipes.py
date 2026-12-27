@@ -389,6 +389,8 @@ def test_runs_recipe_asks_for_the_tools_a_mac_does_not_have(tmp_path, missing):
 
     assert (done.returncode == 0) is (missing is None), done.stderr
     assert (tmp_path / "displays-before.private").exists() is (missing is None)
+    # The Bash of a Mac takes one name it finds for all of them.
+    assert not re.search(r"^ *type \S+ [^>\s]", first, re.MULTILINE)
 
 
 def test_runs_recipe_puts_its_stand_in_for_ssh_before_the_first_use(tmp_path):

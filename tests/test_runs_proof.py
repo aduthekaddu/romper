@@ -737,7 +737,10 @@ def test_denial_probe_fails_when_the_target_is_reachable(case):
         ("as root", "FAIL"),
     ],
 )
-@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a closed folder")
+@pytest.mark.skipif(
+    os.geteuid() == 0 or sys.platform != "linux",
+    reason="root reads a closed folder, and another ls words a refusal its own way",
+)
 def test_only_the_run_account_itself_can_say_it_was_refused(
     tmp_path, monkeypatch, tried, verdict
 ):
@@ -1113,6 +1116,8 @@ def test_a_replay_names_the_first_run_wherever_that_run_has_got_to(
 
     class Service:
         def call(self, step, fields):
+            if step == "list":
+                return runs_smoke.Answer(200, {"runs": []})
             return answers.pop(0)
 
     report = runs_smoke.Report()
@@ -1129,6 +1134,8 @@ def test_a_replay_names_the_first_run_wherever_that_run_has_got_to(
         # A second worker of the same run, and a second launch of the same turn.
         (("r1-1", "r1-2"), "FAIL"),
         (("r1-1", "r1-1"), "FAIL"),
+        # A run from before the key, whose worker had to wait for its turn.
+        (("old-1", "r1-1"), "PASS"),
         ((), "FAIL"),
     ],
 )
@@ -1161,7 +1168,8 @@ def test_a_replayed_key_starts_one_worker(started, verdict):
     host = Host()
     report = runs_smoke.Report()
 
-    runs_smoke.one_worker(Service(), host, "r1", runs_smoke.journal_end(host), report)
+    since = runs_smoke.journal_end(host)
+    runs_smoke.one_worker(Service(), host, "r1", since, {"old"}, report)
 
     assert [check.verdict.value for check in report.checks] == [verdict]
 
@@ -1178,13 +1186,13 @@ def test_a_replay_that_gets_no_answer_leaves_no_run_behind(monkeypatch):
             if asked.count("create") == 2 and step == "create":
                 raise httpx.ReadTimeout("no answer")
             first = {"run_id": "r1", "state": "queued", "replayed": False}
-            return runs_smoke.Answer(201, first)
+            return runs_smoke.Answer(201, first | {"runs": []})
 
     monkeypatch.setattr(runs_smoke, "journal_end", lambda host: "s=1", raising=False)
     with pytest.raises(httpx.ReadTimeout):
         runs_smoke.idempotency_phase(Service(), CommandHost(), runs_smoke.Report())
 
-    assert asked == ["create", "create", "stop"]
+    assert asked == ["list", "create", "create", "stop"]
 
 
 @pytest.mark.parametrize("target", [None, "HOST"])
