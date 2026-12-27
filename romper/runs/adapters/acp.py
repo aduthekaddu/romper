@@ -377,17 +377,19 @@ class AcpSession:
                     return None
                 if handle_notification_or_request(frame):
                     continue
+                answered = frame.get("id")
+                whole = isinstance(frame.get("result"), dict) != isinstance(
+                    frame.get("error"), dict
+                )
                 # romper numbers its requests. Grok puts the answers to requests
                 # of its own on the wire as well, each under a name.
-                if isinstance(frame.get("id"), str):
+                if whole and isinstance(answered, str) and not answered.isdecimal():
                     continue
-                if type(frame.get("id")) is not int or frame["id"] != request_id:
+                if type(answered) is not int or answered != request_id:
                     raise RunError(
                         WORKER_PROTOCOL_ERROR, "ACP replied to the wrong request"
                     )
-                if isinstance(frame.get("result"), dict) == isinstance(
-                    frame.get("error"), dict
-                ):
+                if not whole:
                     raise RunError(WORKER_PROTOCOL_ERROR, "ACP sent an invalid reply")
                 return frame
 
