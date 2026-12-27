@@ -1116,8 +1116,6 @@ def test_a_replay_names_the_first_run_wherever_that_run_has_got_to(
 
     class Service:
         def call(self, step, fields):
-            if step == "list":
-                return runs_smoke.Answer(200, {"runs": []})
             return answers.pop(0)
 
     report = runs_smoke.Report()
@@ -1127,19 +1125,20 @@ def test_a_replay_names_the_first_run_wherever_that_run_has_got_to(
 
 
 @pytest.mark.parametrize(
-    ("started", "verdict"),
+    ("started", "earlier", "verdict"),
     [
-        (("r1-1",), "PASS"),
-        (("r1-1", "r2-1"), "FAIL"),
+        (("r1-1",), "PASS", "PASS"),
+        (("r1-1",), "FAIL", "PASS"),
+        (("r1-1", "r2-1"), "PASS", "FAIL"),
+        # A create that lost its answer before this may start its run late.
+        (("r1-1", "r2-1"), "FAIL", "INCONCLUSIVE"),
         # A second worker of the same run, and a second launch of the same turn.
-        (("r1-1", "r1-2"), "FAIL"),
-        (("r1-1", "r1-1"), "FAIL"),
-        # A run from before the key, whose worker had to wait for its turn.
-        (("old-1", "r1-1"), "PASS"),
-        ((), "FAIL"),
+        (("r1-1", "r1-2"), "FAIL", "FAIL"),
+        (("r1-1", "r1-1"), "FAIL", "FAIL"),
+        ((), "PASS", "FAIL"),
     ],
 )
-def test_a_replayed_key_starts_one_worker(started, verdict):
+def test_a_replayed_key_starts_one_worker(started, earlier, verdict):
     """Two answers that name one run say nothing of what was started. The
     host's journal does, also of a worker that is done."""
     import runs_smoke
@@ -1168,10 +1167,11 @@ def test_a_replayed_key_starts_one_worker(started, verdict):
     host = Host()
     report = runs_smoke.Report()
 
+    report.add("recording", runs_smoke.Verdict[earlier], "")
     since = runs_smoke.journal_end(host)
-    runs_smoke.one_worker(Service(), host, "r1", since, {"old"}, report)
+    runs_smoke.one_worker(Service(), host, "r1", since, report)
 
-    assert [check.verdict.value for check in report.checks] == [verdict]
+    assert [check.verdict.value for check in report.checks] == [earlier, verdict]
 
 
 def test_a_replay_that_gets_no_answer_leaves_no_run_behind(monkeypatch):
@@ -1186,13 +1186,13 @@ def test_a_replay_that_gets_no_answer_leaves_no_run_behind(monkeypatch):
             if asked.count("create") == 2 and step == "create":
                 raise httpx.ReadTimeout("no answer")
             first = {"run_id": "r1", "state": "queued", "replayed": False}
-            return runs_smoke.Answer(201, first | {"runs": []})
+            return runs_smoke.Answer(201, first)
 
     monkeypatch.setattr(runs_smoke, "journal_end", lambda host: "s=1", raising=False)
     with pytest.raises(httpx.ReadTimeout):
         runs_smoke.idempotency_phase(Service(), CommandHost(), runs_smoke.Report())
 
-    assert asked == ["list", "create", "create", "stop"]
+    assert asked == ["create", "create", "stop"]
 
 
 @pytest.mark.parametrize("target", [None, "HOST"])
@@ -2502,8 +2502,8 @@ def test_each_store_readback_answers_one_line_against_a_real_store(tmp_path):
     assert answers["settled runs"] == "live 0 unverified 0"
     assert answers["store rows"] == "turns 1 events 2 artifacts 1"
     assert answers["store"].startswith(f"version {SCHEMA_VERSION} runs 1 ")
-    assert answers["completed runs"].startswith("completed runs: 1 whole of 1 ")
-    assert answers["artifacts"].startswith("artifacts: 1 whole of 1 ")
+    assert answers["completed runs"].startswith("completed runs: 1 at its commit of 1 ")
+    assert answers["artifacts"].startswith("artifacts: 1 with its file of 1 ")
     assert answers["usage ledger"] == "events 0 tokens 0 0 0 0"
     assert answers["packages"] == "recorded 1 installed 1"
     # The ledger's expected text is the entry's own, so the two cannot drift.
@@ -2851,7 +2851,7 @@ def test_a_snapshot_store_that_does_not_answer_is_no_reading(tmp_path, lost):
 
     assert (done.returncode == 0) is (lost == "the folder"), done.stderr
     if lost == "the folder":
-        assert done.stdout.startswith("completed runs: 1 whole of 2 ")
+        assert done.stdout.startswith("completed runs: 1 at its commit of 2 ")
 
 
 def test_the_command_must_list_the_runs_the_store_holds(tmp_path):
