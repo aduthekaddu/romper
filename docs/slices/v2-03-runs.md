@@ -581,11 +581,12 @@ Verdict: **INCONCLUSIVE**. No check failed that romper has to answer for, and th
 | What | Verdict | What was seen |
 | --- | --- | --- |
 | Install | PASS | All 106 installed Python files equal the checkout. The host differs only in what romper owns. |
-| Service, CLI, REST, SSE, MCP, tokens, limits, recovery, usage | PASS | `tests/runs_smoke.py`, 113 checks. |
+| Service, CLI, REST, SSE, MCP, tokens, limits, recovery | PASS | `tests/runs_smoke.py`, 113 checks. |
 | Worker sandbox, its way out, its screen, restart and crash | PASS | `tests/runs_host_proof.py`, 71 checks. |
 | Signed webhooks | PASS | 10 checks, with a refused delivery and its retry. |
 | Request from a second device | PASS | A browser on another device reached the run service over the tailnet and got its error page. A request with no token is answered 401. |
-| Uninstall and reinstall | PASS | Runs, events, recordings, usage, tokens and sign-ins read the same before and after. A token from before still worked and an interrupted run resumed. One of the 82 checks failed at first: it expected setup to bring back an app that was added by hand. The check was wrong and is corrected. |
+| Uninstall and reinstall | PASS | Equal before and after: the list of 417 runs, the counts of turns and recordings, the stored results and the recording files, the usage totals, and the number and file modes of tokens and sign-ins. Their contents were not compared. The run that was active added its closing event. For one completed run the service gave the same events, patch and recording. A token from before still worked and the interrupted run resumed. Most of the older runs' files had been removed earlier: the whole result was on disk for 112 of 137 completed runs, and the whole file for 15 of 55 recordings. One of the 82 checks failed at first: it expected setup to bring back an app that was added by hand. The check was wrong and is corrected. |
+| Token counts of each turn | INCONCLUSIVE | Only Codex reports them to the usage ledger, and no Codex turn ran. That each is counted once is held by tests, not by this run. |
 
 | Adapter | Verdict | What was seen |
 | --- | --- | --- |
