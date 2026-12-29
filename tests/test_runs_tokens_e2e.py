@@ -509,3 +509,77 @@ def test_token_add_refuses_a_record_its_reader_would_refuse(tmp_path: Path) -> N
         len(fits)
     )
     assert tokens.authenticate(bearer) is not None
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["linked_tokens", "dangling_tokens", "open_tokens", "open_state", "linked_state"],
+)
+def test_token_cli_refuses_linked_or_open_token_directory(
+    local_root: Path, tmp_path: Path, fault: str
+) -> None:
+    returncode, output = _add(
+        local_root, "good", "--scope", "runs:read", "--repo", "scratch"
+    )
+    assert returncode == 0, output
+    tokens_dir = _tokens_dir(local_root)
+    state_dir = local_root / "state"
+    elsewhere = tmp_path / "elsewhere"
+    moved_record: Path | None = None
+
+    try:
+        if fault == "linked_tokens":
+            shutil.move(str(tokens_dir), str(elsewhere))
+            elsewhere.chmod(0o700)
+            tokens_dir.symlink_to(elsewhere)
+            moved_record = elsewhere / "good.json"
+        elif fault == "dangling_tokens":
+            shutil.rmtree(tokens_dir)
+            tokens_dir.symlink_to(tmp_path / "missing")
+        elif fault == "open_tokens":
+            tokens_dir.chmod(0o750)
+            moved_record = tokens_dir / "good.json"
+        elif fault == "open_state":
+            state_dir.chmod(0o755)
+            moved_record = tokens_dir / "good.json"
+        else:
+            shutil.move(str(state_dir), str(elsewhere))
+            elsewhere.chmod(0o700)
+            state_dir.symlink_to(elsewhere)
+            moved_record = elsewhere / "runs-tokens" / "good.json"
+
+        listed = _piped(local_root, *_token_args(local_root, "list"))
+        assert listed.returncode == 1, listed.stdout + listed.stderr
+        assert json.loads(listed.stdout)["error"] == "store_unavailable", listed.stdout
+
+        added_code, added_out = _add(
+            local_root, "second", "--scope", "runs:read", "--repo", "scratch"
+        )
+        assert added_code == 1, added_out
+        assert (
+            json.loads(added_out.strip().splitlines()[-1])["error"]
+            == "store_unavailable"
+        ), added_out
+
+        revoked = _piped(local_root, *_token_args(local_root, "revoke", "good"))
+        assert revoked.returncode == 1, revoked.stdout + revoked.stderr
+        assert json.loads(revoked.stdout)["error"] == "store_unavailable", (
+            revoked.stdout
+        )
+
+        revoked_all = _piped(local_root, *_token_args(local_root, "revoke", "--all"))
+        assert revoked_all.returncode == 1, revoked_all.stdout + revoked_all.stderr
+        assert json.loads(revoked_all.stdout)["error"] == "store_unavailable", (
+            revoked_all.stdout
+        )
+
+        if moved_record is not None:
+            assert moved_record.is_file()
+            assert not (moved_record.parent / "second.json").exists()
+        if fault == "open_tokens":
+            assert stat.S_IMODE(tokens_dir.lstat().st_mode) == 0o750
+    finally:
+        if state_dir.is_dir() and not state_dir.is_symlink():
+            state_dir.chmod(0o700)
+            if tokens_dir.is_dir() and not tokens_dir.is_symlink():
+                tokens_dir.chmod(0o700)

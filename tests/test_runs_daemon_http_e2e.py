@@ -468,3 +468,36 @@ def test_shutdown_closes_open_streams_before_runs_settle(
     events = payload["events"]
     assert isinstance(events, list) and events[-1]["type"] == "run.finished", events
     assert not served.rest.socket_path.exists()
+
+
+@pytest.mark.parametrize("fault", ["linked_tokens", "open_tokens"])
+def test_http_gate_refuses_bearer_when_token_directory_is_linked_or_open(
+    runs_env: LocalRunsEnv, serve_daemon, tmp_path: Path, fault: str
+) -> None:
+    served = serve_daemon(runs_env)
+    bearer = served.rest.bearer("gate-dir-check", scopes=READER)
+    assert served.rest.get("/v1/runs", bearer).status_code == 200
+
+    tokens_dir = runs_env.local_root / "state" / "runs-tokens"
+    elsewhere = tmp_path / "elsewhere-tokens"
+    try:
+        if fault == "linked_tokens":
+            os.rename(tokens_dir, elsewhere)
+            elsewhere.chmod(0o700)
+            tokens_dir.symlink_to(elsewhere)
+        else:
+            tokens_dir.chmod(0o750)
+
+        refused = served.rest.get("/v1/runs", bearer)
+        assert refused.status_code == 401, refused.text
+    finally:
+        if fault == "linked_tokens":
+            if tokens_dir.is_symlink():
+                tokens_dir.unlink()
+            if elsewhere.exists() and not tokens_dir.exists():
+                os.rename(elsewhere, tokens_dir)
+        elif tokens_dir.is_dir():
+            tokens_dir.chmod(0o700)
+
+    restored = served.rest.get("/v1/runs", bearer)
+    assert restored.status_code == 200, restored.text
