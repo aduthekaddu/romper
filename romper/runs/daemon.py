@@ -1065,7 +1065,7 @@ class HttpService:
         app = create_app(
             self._layout,
             self._config,
-            RunsTokens(self._layout.tokens_dir),
+            RunsTokens(self._layout),
             tailnet_host=tailnet_host,
             https_port=https_port,
         )

@@ -40,7 +40,6 @@ from romper.runs.layout import (
     HOST_TOKENS_DIR,
     HOST_WEBHOOK_KEY,
     RunsLayout,
-    RunsMode,
 )
 from romper.runs.manager import CREATE_WAIT_TIMEOUT_SECONDS, LocalRunManager
 from romper.runs.serve import STATE as SERVE_STATE
@@ -891,15 +890,6 @@ def _audit_credential(args: argparse.Namespace, layout: RunsLayout, kind: str) -
         ) from None
 
 
-def _open_tokens(layout: RunsLayout) -> RunsTokens:
-    """This layout's run token store. A local root's state directory is the
-    caller's own, so it is created private here; a host's secrets directory
-    belongs to the installer and is never created by a command."""
-    if layout.mode is RunsMode.LOCAL:
-        os.close(layout.open_state_dir(create=True))
-    return RunsTokens(layout.tokens_dir)
-
-
 def _run_webhook(args: argparse.Namespace, layout: RunsLayout) -> int:
     """Rotate the key, or report how the outbox stands."""
     if args.webhook_action == "key":
@@ -932,7 +922,7 @@ def _run_webhook(args: argparse.Namespace, layout: RunsLayout) -> int:
 
 
 def _run_token(args: argparse.Namespace, layout: RunsLayout) -> int:
-    tokens = _open_tokens(layout)
+    tokens = RunsTokens(layout)
     if args.token_action == "list":
         grants = tokens.grants()
         if args.json:

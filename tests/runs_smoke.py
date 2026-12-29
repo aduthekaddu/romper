@@ -2546,14 +2546,18 @@ try:
                 break
     if p.wait(timeout=2):
         raise SystemExit(1)
-    tokens = RunsTokens(RunsLayout.host().tokens_dir)
-    for candidate in re.findall(rb'[A-Za-z0-9_-]{43,}', raw):
-        grant = tokens.authenticate(candidate.decode())
-        if grant is not None and grant.name == name:
-            sys.stdout.write(candidate.decode())
-            break
-    else:
-        raise SystemExit(1)
+    layout = RunsLayout.host()
+    try:
+        tokens = RunsTokens(layout)
+        for candidate in re.findall(rb'[A-Za-z0-9_-]{43,}', raw):
+            grant = tokens.authenticate(candidate.decode())
+            if grant is not None and grant.name == name:
+                sys.stdout.write(candidate.decode())
+                break
+        else:
+            raise SystemExit(1)
+    finally:
+        layout.close()
 finally:
     if p.poll() is None:
         p.terminate()
@@ -2665,7 +2669,11 @@ import json, sys
 from romper.mcp.tokens import Tokens
 from romper.runs.layout import RunsLayout
 from romper.runs.tokens import RunsTokens
-names = [grant.name for grant in RunsTokens(RunsLayout.host().tokens_dir).grants()]
+layout = RunsLayout.host()
+try:
+    names = [grant.name for grant in RunsTokens(layout).grants()]
+finally:
+    layout.close()
 names += Tokens().names()
 print(json.dumps(sorted(name for name in names if name.startswith(sys.argv[1]))))
 """

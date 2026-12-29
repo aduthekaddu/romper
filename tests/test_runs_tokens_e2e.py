@@ -10,14 +10,17 @@ import shutil
 import stat
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from conftest import CLI_TIMEOUT_SECONDS, romper_executable
+from test_runs_host_layout import _host_layout, _host_root, _mkdir
 
 from romper.mcp.tokens import AUTH_SCOPES, Tokens
 from romper.runs import RunError
+from romper.runs.layout import RunsLayout
 from romper.runs.tokens import MAX_RECORD_BYTES, RunsTokens
 
 ALL_SCOPES = ("runs:create", "runs:publish", "runs:read", "runs:steer", "runs:stop")
@@ -48,6 +51,17 @@ def local_root(tmp_path: Path) -> Path:
 
 def _tokens_dir(local_root: Path) -> Path:
     return local_root.joinpath(*LOCAL_TOKENS_PARTS)
+
+
+@contextmanager
+def _local_tokens(root: Path) -> Iterator[RunsTokens]:
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root.chmod(0o700)
+    layout = RunsLayout.local(root)
+    try:
+        yield RunsTokens(layout)
+    finally:
+        layout.close()
 
 
 def _records(local_root: Path) -> list[str]:
@@ -170,22 +184,23 @@ def test_token_add_prints_one_bearer_and_writes_a_private_record(local_root):
         if path.is_file() and not path.is_symlink():
             assert bearer.encode() not in path.read_bytes(), path
 
-    grant = RunsTokens(directory).authenticate(bearer)
-    assert grant is not None and _grant_fields(grant) == (
-        "proof",
-        digest,
-        frozenset({"runs:read", "runs:steer"}),
-        frozenset({"scratch"}),
-    )
+    with _local_tokens(local_root) as tokens:
+        grant = tokens.authenticate(bearer)
+        assert grant is not None and _grant_fields(grant) == (
+            "proof",
+            digest,
+            frozenset({"runs:read", "runs:steer"}),
+            frozenset({"scratch"}),
+        )
 
-    before = record.read_bytes()
-    again, refusal = _add(
-        local_root, "proof", "--scope", "runs:read", "--repo", "scratch"
-    )
-    assert again == 1, refusal
-    assert json.loads(refusal.strip().splitlines()[-1])["error"] == "token_exists"
-    assert record.read_bytes() == before
-    assert RunsTokens(directory).authenticate(bearer) is not None
+        before = record.read_bytes()
+        again, refusal = _add(
+            local_root, "proof", "--scope", "runs:read", "--repo", "scratch"
+        )
+        assert again == 1, refusal
+        assert json.loads(refusal.strip().splitlines()[-1])["error"] == "token_exists"
+        assert record.read_bytes() == before
+        assert tokens.authenticate(bearer) is not None
 
 
 @pytest.mark.parametrize("redirected", ["stdout", "stdin"])
@@ -303,67 +318,67 @@ def test_revoked_token_stops_authenticating(local_root):
         )
         assert returncode == 0, output
         bearers[name] = output.strip()
-    tokens = RunsTokens(_tokens_dir(local_root))
-    assert {_name(tokens.authenticate(b)) for b in bearers.values()} == {
-        "first",
-        "second",
-    }
+    with _local_tokens(local_root) as tokens:
+        assert {_name(tokens.authenticate(b)) for b in bearers.values()} == {
+            "first",
+            "second",
+        }
 
-    revoked = _piped(local_root, *_token_args(local_root, "revoke", "first"))
-    assert revoked.returncode == 0, revoked.stderr
-    assert json.loads(revoked.stdout) == {"revoked": 1}
-    assert tokens.authenticate(bearers["first"]) is None
-    assert _name(tokens.authenticate(bearers["second"])) == "second"
+        revoked = _piped(local_root, *_token_args(local_root, "revoke", "first"))
+        assert revoked.returncode == 0, revoked.stderr
+        assert json.loads(revoked.stdout) == {"revoked": 1}
+        assert tokens.authenticate(bearers["first"]) is None
+        assert _name(tokens.authenticate(bearers["second"])) == "second"
 
-    again = _piped(local_root, *_token_args(local_root, "revoke", "first"))
-    assert again.returncode == 0, again.stderr
-    assert json.loads(again.stdout) == {"revoked": 0}
+        again = _piped(local_root, *_token_args(local_root, "revoke", "first"))
+        assert again.returncode == 0, again.stderr
+        assert json.loads(again.stdout) == {"revoked": 0}
 
-    everything = _piped(local_root, *_token_args(local_root, "revoke", "--all"))
-    assert everything.returncode == 0, everything.stderr
-    assert json.loads(everything.stdout) == {"revoked": 1}
-    assert tokens.authenticate(bearers["second"]) is None
-    assert _records(local_root) == []
+        everything = _piped(local_root, *_token_args(local_root, "revoke", "--all"))
+        assert everything.returncode == 0, everything.stderr
+        assert json.loads(everything.stdout) == {"revoked": 1}
+        assert tokens.authenticate(bearers["second"]) is None
+        assert _records(local_root) == []
 
 
 def test_mcp_token_never_authenticates_to_runs(tmp_path):
     mcp = Tokens(tmp_path / "secrets" / "mcp-tokens")
-    runs = RunsTokens(tmp_path / "secrets" / "runs-tokens")
-    control = runs.add("control", scopes=ALL_SCOPES, repos=["scratch"])
-    assert _name(runs.authenticate(control)) == "control"
-    for index, scope in enumerate(("mcp", "usage-sync", "mcp,mcp:exec")):
-        name = f"desktop-{index}"
-        bearer = mcp.add(name, scope=scope)
-        assert mcp.authenticate(bearer, scope.split(",")[-1]) == name
-        assert runs.authenticate(bearer) is None
-        # Even the MCP record itself, dropped into the run token directory
-        # under either suffix, is not a run token.
-        for suffix in (".json", ".sha256"):
-            copy = runs.directory / f"{name}{suffix}"
-            shutil.copyfile(mcp.directory / f"{name}.sha256", copy)
-            copy.chmod(0o600)
+    with _local_tokens(tmp_path / "runs-root") as runs:
+        control = runs.add("control", scopes=ALL_SCOPES, repos=["scratch"])
+        assert _name(runs.authenticate(control)) == "control"
+        for index, scope in enumerate(("mcp", "usage-sync", "mcp,mcp:exec")):
+            name = f"desktop-{index}"
+            bearer = mcp.add(name, scope=scope)
+            assert mcp.authenticate(bearer, scope.split(",")[-1]) == name
             assert runs.authenticate(bearer) is None
-    assert _name(runs.authenticate(control)) == "control"
+            # Even the MCP record itself, dropped into the run token directory
+            # under either suffix, is not a run token.
+            for suffix in (".json", ".sha256"):
+                copy = runs.directory / f"{name}{suffix}"
+                shutil.copyfile(mcp.directory / f"{name}.sha256", copy)
+                copy.chmod(0o600)
+                assert runs.authenticate(bearer) is None
+        assert _name(runs.authenticate(control)) == "control"
 
 
 def test_run_token_never_authenticates_to_mcp(tmp_path):
     mcp = Tokens(tmp_path / "secrets" / "mcp-tokens")
-    runs = RunsTokens(tmp_path / "secrets" / "runs-tokens")
-    control = mcp.add("control", scope="mcp,mcp:exec")
-    assert mcp.authenticate(control, "mcp:exec") == "control"
-    bearer = runs.add("proof", scopes=ALL_SCOPES, repos=["scratch", "other"])
-    assert _name(runs.authenticate(bearer)) == "proof"
-    for scope in sorted(AUTH_SCOPES):
-        assert mcp.authenticate(bearer, scope) is None
-    # Even the run record itself, dropped into the MCP token directory under
-    # either suffix, is not an MCP token.
-    for suffix in (".json", ".sha256"):
-        copy = mcp.directory / f"proof{suffix}"
-        shutil.copyfile(runs.directory / "proof.json", copy)
-        copy.chmod(0o600)
+    with _local_tokens(tmp_path / "runs-root") as runs:
+        control = mcp.add("control", scope="mcp,mcp:exec")
+        assert mcp.authenticate(control, "mcp:exec") == "control"
+        bearer = runs.add("proof", scopes=ALL_SCOPES, repos=["scratch", "other"])
+        assert _name(runs.authenticate(bearer)) == "proof"
         for scope in sorted(AUTH_SCOPES):
             assert mcp.authenticate(bearer, scope) is None
-    assert mcp.authenticate(control, "mcp:exec") == "control"
+        # Even the run record itself, dropped into the MCP token directory under
+        # either suffix, is not an MCP token.
+        for suffix in (".json", ".sha256"):
+            copy = mcp.directory / f"proof{suffix}"
+            shutil.copyfile(runs.directory / "proof.json", copy)
+            copy.chmod(0o600)
+            for scope in sorted(AUTH_SCOPES):
+                assert mcp.authenticate(bearer, scope) is None
+        assert mcp.authenticate(control, "mcp:exec") == "control"
 
 
 def test_romper_token_revoke_all_keeps_run_tokens(tmp_path, monkeypatch, capsys):
@@ -372,20 +387,20 @@ def test_romper_token_revoke_all_keeps_run_tokens(tmp_path, monkeypatch, capsys)
 
     secrets = tmp_path / "secrets"
     mcp = Tokens(secrets / "mcp-tokens")
-    runs = RunsTokens(secrets / "runs-tokens")
-    desktop = mcp.add("shared-name")
-    run_bearer = runs.add("shared-name", scopes=["runs:read"], repos=["scratch"])
-    monkeypatch.setattr(mcp_command.services, "become_root", lambda: None)
-    monkeypatch.setattr(mcp_command, "Tokens", lambda: mcp)
+    with _local_tokens(tmp_path / "runs-root") as runs:
+        desktop = mcp.add("shared-name")
+        run_bearer = runs.add("shared-name", scopes=["runs:read"], repos=["scratch"])
+        monkeypatch.setattr(mcp_command.services, "become_root", lambda: None)
+        monkeypatch.setattr(mcp_command, "Tokens", lambda: mcp)
 
-    assert main(["token", "revoke", "--all"]) == 0
-    assert "Revoked 1 clients." in capsys.readouterr().out
-    assert mcp.authenticate(desktop) is None
-    assert _name(runs.authenticate(run_bearer)) == "shared-name"
-    assert sorted(p.name for p in runs.directory.iterdir()) == [
-        ".lock",
-        "shared-name.json",
-    ]
+        assert main(["token", "revoke", "--all"]) == 0
+        assert "Revoked 1 clients." in capsys.readouterr().out
+        assert mcp.authenticate(desktop) is None
+        assert _name(runs.authenticate(run_bearer)) == "shared-name"
+        assert sorted(p.name for p in runs.directory.iterdir()) == [
+            ".lock",
+            "shared-name.json",
+        ]
 
 
 def _valid(digest: str) -> dict[str, object]:
@@ -475,9 +490,9 @@ def test_malformed_token_file_authenticates_nothing_and_blocks_no_other_token(
     # Sorted before "good", so a reader that stopped at it would miss "good".
     MALFORMED[defect](directory / "bad.json", bad_digest)
 
-    tokens = RunsTokens(directory)
-    assert tokens.authenticate(bad_bearer) is None
-    assert _name(tokens.authenticate(good)) == "good"
+    with _local_tokens(local_root) as tokens:
+        assert tokens.authenticate(bad_bearer) is None
+        assert _name(tokens.authenticate(good)) == "good"
 
     listed = _piped(local_root, *_token_args(local_root, "list"))
     assert listed.returncode == 0, listed.stderr
@@ -492,23 +507,23 @@ def test_token_add_refuses_a_record_its_reader_would_refuse(tmp_path: Path) -> N
     defect, so a record that many repositories push past the bound has to be
     refused where it is written and not where it is read.
     """
-    tokens = RunsTokens(tmp_path / "secrets" / "runs-tokens")
-    many = [f"repo-{index:04d}" for index in range(MAX_RECORD_BYTES // 8)]
+    with _local_tokens(tmp_path / "runs-root") as tokens:
+        many = [f"repo-{index:04d}" for index in range(MAX_RECORD_BYTES // 8)]
 
-    with pytest.raises(RunError) as refusal:
-        tokens.add("too-big", scopes=("runs:read",), repos=many)
+        with pytest.raises(RunError) as refusal:
+            tokens.add("too-big", scopes=("runs:read",), repos=many)
 
-    assert refusal.value.code == "token_too_large"
-    assert str(MAX_RECORD_BYTES) in refusal.value.message
-    assert not (tokens.directory / "too-big.json").exists()
-    # The bound the writer holds is the reader's own: one more repository than
-    # a record can hold is refused, and the record just inside it is kept.
-    fits = many[: len(many) // 2]
-    bearer = tokens.add("fits", scopes=("runs:read",), repos=fits)
-    assert len(json.loads((tokens.directory / "fits.json").read_bytes())["repos"]) == (
-        len(fits)
-    )
-    assert tokens.authenticate(bearer) is not None
+        assert refusal.value.code == "token_too_large"
+        assert str(MAX_RECORD_BYTES) in refusal.value.message
+        assert not (tokens.directory / "too-big.json").exists()
+        # The bound the writer holds is the reader's own: one more repository than
+        # a record can hold is refused, and the record just inside it is kept.
+        fits = many[: len(many) // 2]
+        bearer = tokens.add("fits", scopes=("runs:read",), repos=fits)
+        assert len(
+            json.loads((tokens.directory / "fits.json").read_bytes())["repos"]
+        ) == len(fits)
+        assert tokens.authenticate(bearer) is not None
 
 
 @pytest.mark.parametrize(
@@ -583,3 +598,226 @@ def test_token_cli_refuses_linked_or_open_token_directory(
             state_dir.chmod(0o700)
             if tokens_dir.is_dir() and not tokens_dir.is_symlink():
                 tokens_dir.chmod(0o700)
+
+
+def _host_secrets_root(tmp_path: Path) -> Path:
+    root = _host_root(tmp_path)
+    current = root
+    for part in ("etc", "romper", "secrets"):
+        current = _mkdir(current / part, 0o755)
+    current.chmod(0o700)
+    return root
+
+
+def test_host_token_store_creates_only_runs_tokens_and_handles_absent_dir(
+    tmp_path: Path,
+) -> None:
+    root = _host_secrets_root(tmp_path)
+    layout = _host_layout(root)
+    try:
+        tokens = RunsTokens(layout)
+        assert tokens.grants() == []
+        assert tokens.authenticate("absent-bearer-" + "x" * 32) is None
+        assert tokens.read("missing") is None
+        assert tokens.revoke("missing") is False
+        assert tokens.revoke_all() == 0
+        assert not layout.tokens_dir.exists()
+
+        bearer = tokens.add("host-client", scopes=["runs:read"], repos=["scratch"])
+        assert stat.S_IMODE(layout.tokens_dir.lstat().st_mode) == 0o700
+        assert _name(tokens.authenticate(bearer)) == "host-client"
+        assert _name(tokens.read("host-client")) == "host-client"
+    finally:
+        layout.close()
+
+
+def test_host_token_store_never_creates_missing_secrets_parent(tmp_path: Path) -> None:
+    root = _host_root(tmp_path)
+    layout = _host_layout(root)
+    try:
+        tokens = RunsTokens(layout)
+        assert tokens.authenticate("any-bearer-" + "x" * 32) is None
+        assert tokens.read("any") is None
+        for call in (
+            tokens.grants,
+            lambda: tokens.add("first", scopes=["runs:read"], repos=["scratch"]),
+            lambda: tokens.revoke("first"),
+            tokens.revoke_all,
+        ):
+            with pytest.raises(RunError) as refusal:
+                call()
+            assert refusal.value.code == "store_unavailable"
+        assert not (root / "etc" / "romper" / "secrets").exists()
+    finally:
+        layout.close()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "linked_tokens",
+        "open_tokens",
+        "open_secrets",
+        "linked_secrets",
+        "writable_etc_romper",
+    ],
+)
+def test_host_token_store_refuses_linked_or_open_directory_chain(
+    tmp_path: Path, fault: str
+) -> None:
+    root = _host_secrets_root(tmp_path)
+    layout = _host_layout(root)
+    secrets_dir = root / "etc" / "romper" / "secrets"
+    tokens_dir = layout.tokens_dir
+    elsewhere = tmp_path / "elsewhere"
+    try:
+        tokens = RunsTokens(layout)
+        bearer = tokens.add("good", scopes=["runs:read"], repos=["scratch"])
+        assert _name(tokens.authenticate(bearer)) == "good"
+
+        if fault == "linked_tokens":
+            shutil.move(str(tokens_dir), str(elsewhere))
+            elsewhere.chmod(0o700)
+            tokens_dir.symlink_to(elsewhere)
+        elif fault == "open_tokens":
+            tokens_dir.chmod(0o750)
+        elif fault == "open_secrets":
+            secrets_dir.chmod(0o750)
+        elif fault == "linked_secrets":
+            shutil.move(str(secrets_dir), str(elsewhere))
+            elsewhere.chmod(0o700)
+            secrets_dir.symlink_to(elsewhere)
+        else:
+            (root / "etc" / "romper").chmod(0o775)
+
+        assert tokens.authenticate(bearer) is None
+        assert tokens.read("good") is None
+        for call in (
+            tokens.grants,
+            lambda: tokens.add("second", scopes=["runs:read"], repos=["scratch"]),
+            lambda: tokens.revoke("good"),
+            tokens.revoke_all,
+        ):
+            with pytest.raises(RunError) as refusal:
+                call()
+            assert refusal.value.code == "store_unavailable"
+    finally:
+        etc_romper = root / "etc" / "romper"
+        if etc_romper.is_dir():
+            etc_romper.chmod(0o755)
+        if secrets_dir.is_dir() and not secrets_dir.is_symlink():
+            secrets_dir.chmod(0o700)
+        if tokens_dir.is_dir() and not tokens_dir.is_symlink():
+            tokens_dir.chmod(0o700)
+        layout.close()
+
+
+@pytest.mark.parametrize("defect", ["symlink", "open_mode", "hardlink"])
+def test_token_store_refuses_tampered_lock_file(
+    local_root: Path, tmp_path: Path, defect: str
+) -> None:
+    with _local_tokens(local_root) as tokens:
+        bearer = tokens.add("good", scopes=["runs:read"], repos=["scratch"])
+        lock = tokens.directory / ".lock"
+        outside = tmp_path / "outside.lock"
+        outside.write_text("", encoding="utf-8")
+        outside.chmod(0o600)
+        if defect == "symlink":
+            lock.unlink()
+            lock.symlink_to(outside)
+        elif defect == "open_mode":
+            lock.chmod(0o644)
+        else:
+            lock.unlink()
+            os.link(outside, lock)
+
+        for call in (
+            lambda: tokens.add("second", scopes=["runs:read"], repos=["scratch"]),
+            lambda: tokens.revoke("good"),
+            tokens.revoke_all,
+        ):
+            with pytest.raises(RunError) as refusal:
+                call()
+            assert refusal.value.code == "store_unavailable"
+
+        assert _name(tokens.authenticate(bearer)) == "good"
+        assert not (tokens.directory / "second.json").exists()
+
+
+def test_token_write_refuses_directory_swapped_after_lock_open(
+    local_root: Path, tmp_path: Path, monkeypatch
+) -> None:
+    from romper import token_files as token_module
+
+    with _local_tokens(local_root) as tokens:
+        bearer = tokens.add("good", scopes=["runs:read"], repos=["scratch"])
+        tokens_dir = tokens.directory
+        elsewhere = tmp_path / "swapped"
+        real_flock = token_module.fcntl.flock
+        swapped = False
+
+        def swap_during_lock(fd: int, operation: int) -> None:
+            nonlocal swapped
+            real_flock(fd, operation)
+            if not swapped:
+                swapped = True
+                os.rename(tokens_dir, elsewhere)
+                tokens_dir.mkdir(mode=0o700)
+
+        monkeypatch.setattr(token_module.fcntl, "flock", swap_during_lock)
+        with pytest.raises(RunError) as refusal:
+            tokens.add("second", scopes=["runs:read"], repos=["scratch"])
+        assert refusal.value.code == "store_unavailable"
+        assert not (elsewhere / "second.json").exists()
+        assert not (tokens_dir / "second.json").exists()
+        assert (elsewhere / "good.json").is_file()
+        assert tokens.authenticate(bearer) is None
+
+
+@pytest.mark.parametrize("tamper", ["replace", "widen"])
+def test_token_write_refuses_lock_file_tampered_during_flock(
+    local_root: Path, monkeypatch, tamper: str
+) -> None:
+    from romper import token_files as token_module
+
+    with _local_tokens(local_root) as tokens:
+        tokens.add("good", scopes=["runs:read"], repos=["scratch"])
+        lock = tokens.directory / ".lock"
+        real_flock = token_module.fcntl.flock
+        tampered = False
+
+        def tamper_during_lock(fd: int, operation: int) -> None:
+            nonlocal tampered
+            real_flock(fd, operation)
+            if not tampered:
+                tampered = True
+                if tamper == "replace":
+                    lock.unlink()
+                    lock.write_text("", encoding="utf-8")
+                    lock.chmod(0o600)
+                else:
+                    lock.chmod(0o644)
+
+        monkeypatch.setattr(token_module.fcntl, "flock", tamper_during_lock)
+        with pytest.raises(RunError) as refusal:
+            tokens.add("second", scopes=["runs:read"], repos=["scratch"])
+        assert refusal.value.code == "store_unavailable"
+        assert not (tokens.directory / "second.json").exists()
+
+
+def test_grants_scandir_oserror_fails_closed_without_crashing_authenticate(
+    local_root: Path, monkeypatch
+) -> None:
+    import romper.runs.tokens as tokens_module
+
+    with _local_tokens(local_root) as tokens:
+        bearer = tokens.add("good", scopes=["runs:read"], repos=["scratch"])
+
+        def fail_scandir(fd: int):
+            raise OSError("too many open files")
+
+        monkeypatch.setattr(tokens_module.os, "scandir", fail_scandir)
+        with pytest.raises(RunError) as refusal:
+            tokens.grants()
+        assert refusal.value.code == "store_unavailable"
+        assert tokens.authenticate(bearer) is None

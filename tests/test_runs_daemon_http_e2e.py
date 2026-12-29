@@ -94,7 +94,7 @@ def rest_client():
         return RestService(
             env=env,
             client=client,
-            tokens=RunsTokens(layout.tokens_dir),
+            tokens=RunsTokens(layout),
             socket_path=layout.http_socket,
         )
 
@@ -501,3 +501,30 @@ def test_http_gate_refuses_bearer_when_token_directory_is_linked_or_open(
 
     restored = served.rest.get("/v1/runs", bearer)
     assert restored.status_code == 200, restored.text
+
+
+def test_open_stream_closes_when_token_directory_becomes_open(
+    runs_env: LocalRunsEnv, serve_daemon
+) -> None:
+    from test_runs_sse_e2e import REASON_REVOKED
+
+    _seed_gate(runs_env)
+    served = serve_daemon(runs_env)
+    bearer = served.rest.bearer("stream-dir-check", scopes=READER)
+    run_id = _gated_run(runs_env)
+    tokens_dir = runs_env.local_root / "state" / "runs-tokens"
+
+    try:
+        with _stream(
+            served.rest, run_id, bearer, timeout=CLIENT_TIMEOUT_SECONDS
+        ) as stream:
+            stream.until(lambda frame: frame.event == "run.started")
+            tokens_dir.chmod(0o750)
+            closed = stream.until_end()
+    finally:
+        if tokens_dir.is_dir():
+            tokens_dir.chmod(0o700)
+        _release_turn(runs_env, run_id)
+
+    assert closed[-1].event == END_EVENT, closed[-1]
+    assert closed[-1].data == {"reason": REASON_REVOKED}, closed[-1]
