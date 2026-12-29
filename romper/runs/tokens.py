@@ -11,12 +11,13 @@ import hmac
 import json
 import os
 import secrets
-import stat
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from romper.runs import Caller, RunError, Transport, valid_repo_slug
+from romper.runs.layout import RunsLayout
 from romper.token_files import DIGEST, NAME, create, digest, locked, read_private
 
 # What an audit record and a replay key call a token's holder.
@@ -104,24 +105,42 @@ def _normalized(
 
 
 class RunsTokens:
-    """The records in one directory. Every call reads the files again, so a
-    revoked or changed token takes effect on the next request."""
+    """The records in one layout's token directory. Every call walks the root
+    down to that directory and opens records relative to its descriptor, so a
+    revoked, changed or unsafe token store takes effect on the next request."""
 
-    def __init__(self, directory: Path):
-        self.directory = directory
+    def __init__(self, layout: RunsLayout):
+        self.layout = layout
 
-    def _path(self, name: str) -> Path:
+    @property
+    def directory(self) -> Path:
+        return self.layout.tokens_dir
+
+    def _filename(self, name: str) -> str:
         if not isinstance(name, str) or not NAME.fullmatch(name):
             raise RunError(
                 "invalid_token_name",
                 "token name must be 1 to 64 letters, digits, underscores or "
                 "hyphens, starting with a letter or digit",
             )
-        return self.directory / f"{name}{SUFFIX}"
+        return f"{name}{SUFFIX}"
+
+    @contextmanager
+    def _locked_dir(self, dir_fd: int) -> Iterator[None]:
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(locked(dir_fd=dir_fd))
+            except OSError as error:
+                raise RunError(
+                    "store_unavailable",
+                    f"{self.directory} lock could not be held safely: {error}",
+                ) from None
+            self.layout.verify_tokens_dir(dir_fd)
+            yield
 
     def add(self, name: str, scopes: Iterable[str], repos: Iterable[str]) -> str:
         """Write a new record and return its bearer, the only copy there is."""
-        path = self._path(name)
+        filename = self._filename(name)
         record = {
             "scopes": _normalized(
                 scopes,
@@ -144,24 +163,34 @@ class RunsTokens:
                 f"a token record holds at most {MAX_RECORD_BYTES} bytes; name "
                 "fewer repositories",
             )
-        with locked(self.directory):
-            try:
-                create(path, text)
-            except FileExistsError:
-                raise RunError(
-                    "token_exists", "a run token with that name already exists"
-                ) from None
+        dir_fd = self.layout.open_tokens_dir(create=True)
+        assert dir_fd is not None, "a created token directory is always opened"
+        try:
+            with self._locked_dir(dir_fd):
+                try:
+                    create(filename, text, dir_fd=dir_fd)
+                except FileExistsError:
+                    raise RunError(
+                        "token_exists", "a run token with that name already exists"
+                    ) from None
+                os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
         return bearer
 
-    def _read(self, path: Path) -> Grant | None:
-        name = path.name.removesuffix(SUFFIX)
-        if not path.name.endswith(SUFFIX) or not NAME.fullmatch(name):
+    def _read(self, dir_fd: int, filename: str) -> Grant | None:
+        name = filename.removesuffix(SUFFIX)
+        if not filename.endswith(SUFFIX) or not NAME.fullmatch(name):
             return None
-        read = read_private(path, MAX_RECORD_BYTES + 1)
+        read = read_private(filename, MAX_RECORD_BYTES + 1, dir_fd=dir_fd)
         if read is None:
             return None
         info, raw = read
-        if info.st_nlink != 1 or len(raw) > MAX_RECORD_BYTES:
+        if (
+            info.st_uid != self.layout.trusted_uid
+            or info.st_nlink != 1
+            or len(raw) > MAX_RECORD_BYTES
+        ):
             return None
         return parse_record(name, raw)
 
@@ -169,46 +198,95 @@ class RunsTokens:
         """The grant one named record holds now, or None when it is gone or
         fails the rules. An open stream reads its own record this way on every
         pass, so a revoked or narrowed token reaches it within one tick."""
-        return self._read(self._path(name))
+        filename = self._filename(name)
+        try:
+            dir_fd = self.layout.open_tokens_dir(create=False)
+        except RunError:
+            return None
+        if dir_fd is None:
+            return None
+        try:
+            return self._read(dir_fd, filename)
+        finally:
+            os.close(dir_fd)
 
     def grants(self) -> list[Grant]:
         """Every record that passes the rules, by name. A refused record is
         skipped and never stops another from being read."""
-        return [
-            grant
-            for path in sorted(self.directory.glob(f"*{SUFFIX}"))
-            if (grant := self._read(path)) is not None
-        ]
+        dir_fd = self.layout.open_tokens_dir(create=False)
+        if dir_fd is None:
+            return []
+        try:
+            try:
+                with os.scandir(dir_fd) as entries:
+                    names = sorted(
+                        entry.name
+                        for entry in entries
+                        if entry.name.endswith(SUFFIX)
+                        and NAME.fullmatch(entry.name.removesuffix(SUFFIX))
+                    )
+            except OSError as error:
+                raise RunError(
+                    "store_unavailable",
+                    f"{self.directory} could not be listed: {error}",
+                ) from None
+            return [
+                grant
+                for filename in names
+                if (grant := self._read(dir_fd, filename)) is not None
+            ]
+        finally:
+            os.close(dir_fd)
 
     def authenticate(self, bearer: str) -> Grant | None:
         if not isinstance(bearer, str) or not bearer or len(bearer) > MAX_BEARER_LENGTH:
             return None
         wanted = digest(bearer)
-        for grant in self.grants():
+        try:
+            grants = self.grants()
+        except RunError:
+            return None
+        for grant in grants:
             if hmac.compare_digest(grant.digest, wanted):
                 return grant
         return None
 
     def revoke(self, name: str) -> bool:
-        path = self._path(name)
-        with locked(self.directory):
-            try:
-                path.unlink()
+        filename = self._filename(name)
+        dir_fd = self.layout.open_tokens_dir(create=False)
+        if dir_fd is None:
+            return False
+        try:
+            with self._locked_dir(dir_fd):
+                try:
+                    os.unlink(filename, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    return False
+                os.fsync(dir_fd)
                 return True
-            except FileNotFoundError:
-                return False
+        finally:
+            os.close(dir_fd)
 
     def revoke_all(self) -> int:
         """Remove every run token record, refused ones too. Nothing outside
         this directory, and so no MCP token, is touched."""
-        with locked(self.directory):
-            paths = [
-                path
-                for path in self.directory.iterdir()
-                if path.name.endswith(SUFFIX)
-                and NAME.fullmatch(path.name.removesuffix(SUFFIX))
-                and not stat.S_ISDIR(os.lstat(path).st_mode)
-            ]
-            for path in paths:
-                path.unlink()
-            return len(paths)
+        dir_fd = self.layout.open_tokens_dir(create=False)
+        if dir_fd is None:
+            return 0
+        try:
+            with self._locked_dir(dir_fd):
+                with os.scandir(dir_fd) as entries:
+                    names = [
+                        entry.name
+                        for entry in entries
+                        if entry.name.endswith(SUFFIX)
+                        and NAME.fullmatch(entry.name.removesuffix(SUFFIX))
+                        and not entry.is_dir(follow_symlinks=False)
+                    ]
+                for filename in names:
+                    os.unlink(filename, dir_fd=dir_fd)
+                if names:
+                    os.fsync(dir_fd)
+                return len(names)
+        finally:
+            os.close(dir_fd)

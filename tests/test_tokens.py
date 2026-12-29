@@ -155,3 +155,36 @@ def test_failed_token_creation_leaves_name_available_for_retry(
     assert not (tokens.directory / "retry-client.sha256").exists()
     bearer = tokens.add("retry-client")
     assert tokens.authenticate(bearer) == "retry-client"
+
+
+def test_dir_fd_create_failure_unlinks_inside_dir_fd_not_cwd(
+    tmp_path, monkeypatch
+) -> None:
+    import os
+
+    from romper import token_files as token_module
+
+    target = tmp_path / "tokens"
+    target.mkdir(mode=0o700)
+    cwd_file = tmp_path / "cwd"
+    cwd_file.mkdir(mode=0o700)
+    decoy = cwd_file / "retry.json"
+    decoy.write_text("keep\n", encoding="utf-8")
+    monkeypatch.chdir(cwd_file)
+
+    def fail_fsync(fd: int) -> None:
+        raise OSError("synthetic sync failure")
+
+    dir_fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(token_module.os, "fsync", fail_fsync)
+            with pytest.raises(OSError):
+                token_module.create("retry.json", "payload\n", dir_fd=dir_fd)
+        assert not (target / "retry.json").exists()
+        assert decoy.read_text(encoding="utf-8") == "keep\n"
+        token_module.create("retry.json", "payload\n", dir_fd=dir_fd)
+        read = token_module.read_private("retry.json", 64, dir_fd=dir_fd)
+        assert read is not None and read[1] == b"payload\n"
+    finally:
+        os.close(dir_fd)

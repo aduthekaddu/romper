@@ -94,7 +94,7 @@ def rest_client():
         return RestService(
             env=env,
             client=client,
-            tokens=RunsTokens(layout.tokens_dir),
+            tokens=RunsTokens(layout),
             socket_path=layout.http_socket,
         )
 
@@ -468,3 +468,63 @@ def test_shutdown_closes_open_streams_before_runs_settle(
     events = payload["events"]
     assert isinstance(events, list) and events[-1]["type"] == "run.finished", events
     assert not served.rest.socket_path.exists()
+
+
+@pytest.mark.parametrize("fault", ["linked_tokens", "open_tokens"])
+def test_http_gate_refuses_bearer_when_token_directory_is_linked_or_open(
+    runs_env: LocalRunsEnv, serve_daemon, tmp_path: Path, fault: str
+) -> None:
+    served = serve_daemon(runs_env)
+    bearer = served.rest.bearer("gate-dir-check", scopes=READER)
+    assert served.rest.get("/v1/runs", bearer).status_code == 200
+
+    tokens_dir = runs_env.local_root / "state" / "runs-tokens"
+    elsewhere = tmp_path / "elsewhere-tokens"
+    try:
+        if fault == "linked_tokens":
+            os.rename(tokens_dir, elsewhere)
+            elsewhere.chmod(0o700)
+            tokens_dir.symlink_to(elsewhere)
+        else:
+            tokens_dir.chmod(0o750)
+
+        refused = served.rest.get("/v1/runs", bearer)
+        assert refused.status_code == 401, refused.text
+    finally:
+        if fault == "linked_tokens":
+            if tokens_dir.is_symlink():
+                tokens_dir.unlink()
+            if elsewhere.exists() and not tokens_dir.exists():
+                os.rename(elsewhere, tokens_dir)
+        elif tokens_dir.is_dir():
+            tokens_dir.chmod(0o700)
+
+    restored = served.rest.get("/v1/runs", bearer)
+    assert restored.status_code == 200, restored.text
+
+
+def test_open_stream_closes_when_token_directory_becomes_open(
+    runs_env: LocalRunsEnv, serve_daemon
+) -> None:
+    from test_runs_sse_e2e import REASON_REVOKED
+
+    _seed_gate(runs_env)
+    served = serve_daemon(runs_env)
+    bearer = served.rest.bearer("stream-dir-check", scopes=READER)
+    run_id = _gated_run(runs_env)
+    tokens_dir = runs_env.local_root / "state" / "runs-tokens"
+
+    try:
+        with _stream(
+            served.rest, run_id, bearer, timeout=CLIENT_TIMEOUT_SECONDS
+        ) as stream:
+            stream.until(lambda frame: frame.event == "run.started")
+            tokens_dir.chmod(0o750)
+            closed = stream.until_end()
+    finally:
+        if tokens_dir.is_dir():
+            tokens_dir.chmod(0o700)
+        _release_turn(runs_env, run_id)
+
+    assert closed[-1].event == END_EVENT, closed[-1]
+    assert closed[-1].data == {"reason": REASON_REVOKED}, closed[-1]

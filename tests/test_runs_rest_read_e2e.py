@@ -141,7 +141,7 @@ def rest(rest_env: LocalRunsEnv):
     """
     layout = RunsLayout.local(rest_env.local_root)
     config = load_local_config(layout, rest_env.local_root, rest_env.config_path)
-    tokens = RunsTokens(layout.tokens_dir)
+    tokens = RunsTokens(layout)
     app = create_app(
         layout, config, tokens, tailnet_host=TAILNET_HOST, https_port=HTTPS_PORT
     )

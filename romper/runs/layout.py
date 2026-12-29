@@ -626,6 +626,74 @@ class RunsLayout:
                 f"{self.secrets_dir} changed while the credential was written",
             )
 
+    def open_tokens_dir(self, *, create: bool) -> int | None:
+        """Open the directory that holds the run service's bearer token records.
+
+        Only its owner may reach it or its parent directory. Returns None when
+        the directory does not exist yet and the caller is only reading. Refuses
+        with `invalid_local_root` when a local root itself moved or opened, and
+        with `store_unavailable` for every other defect, so a token record is
+        never read, written or removed through a directory somebody else could
+        have redirected or opened.
+        """
+        self.verify_root()
+        if self.mode is RunsMode.HOST:
+            try:
+                parent_fd = self.open_dir_chain(self.root_fd, _HOST_SECRETS_PARTS)
+            except OSError as error:
+                raise RunError("store_unavailable", str(error)) from None
+        else:
+            try:
+                parent_fd = open_private_subdir(self.root_fd, _STATE_DIR, create=create)
+            except FileNotFoundError:
+                if not create:
+                    return None
+                raise RunError(
+                    "store_unavailable", f"{self.state_dir} could not be created"
+                ) from None
+            except OSError as error:
+                raise RunError(
+                    "store_unavailable",
+                    f"{self.state_dir} must be a private directory owned by uid "
+                    f"{self.trusted_uid}: {error}",
+                ) from None
+        try:
+            dir_fd = open_private_subdir(parent_fd, _TOKENS_DIR, create=create)
+            try:
+                if os.fstat(dir_fd).st_uid != self.trusted_uid:
+                    raise OSError(f"directory must be owned by uid {self.trusted_uid}")
+                return dir_fd
+            except BaseException:
+                os.close(dir_fd)
+                raise
+        except OSError as error:
+            if isinstance(error, FileNotFoundError) and not create:
+                return None
+            raise RunError(
+                "store_unavailable",
+                f"{self.tokens_dir} must be a directory owned by uid "
+                f"{self.trusted_uid} that nobody else can reach: {error}",
+            ) from None
+        finally:
+            os.close(parent_fd)
+
+    def verify_tokens_dir(self, dir_fd: int) -> None:
+        """Prove this descriptor is still the directory its path names, by
+        walking the root down to it again with the same rules."""
+        expected = os.fstat(dir_fd)
+        check_fd = self.open_tokens_dir(create=False)
+        if check_fd is None:
+            raise RunError("store_unavailable", f"{self.tokens_dir} is no longer there")
+        try:
+            current = os.fstat(check_fd)
+        finally:
+            os.close(check_fd)
+        if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
+            raise RunError(
+                "store_unavailable",
+                f"{self.tokens_dir} changed while the token store was locked",
+            )
+
     @property
     def git_ceiling(self) -> Path:
         """The directory git may never walk above. A local root holds the
